@@ -74,6 +74,7 @@ pub(super) enum HalfMoveOp {
     HighStore,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Op {
     MaskMove,
     MoveDword,

@@ -9,14 +9,24 @@ use iced_x86::{
     Code, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
 };
 
+pub mod backend;
 mod memory;
 mod simd;
+mod tier0;
+pub use backend::*;
 #[cfg(unix)]
 pub use memory::NativeAperture;
 pub use memory::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
+use tier0::Operation;
+pub use tier0::Tier0;
+pub use {GuestAddressSpace as SparseMemory, ScalarState as Amd64State};
 
 /// DAZ and FTZ are both supported.
 const MXCSR_MASK: u32 = 0xffff;
+
+fn x87_control_word(raw: u16) -> u16 {
+    (raw & crate::ArchitecturalState::WRITABLE_X87_CONTROL) | 0x40
+}
 
 /// AMD64 state for the checked instruction step, not an NT thread context.
 #[repr(C, align(16))]
@@ -47,6 +57,10 @@ pub struct ScalarState {
     // Keep the JIT-visible prefix stable. TOP lives in x87_status.
     pub x87_regs: [crate::X87Register; 8],
     pub x87_tag: u16,
+    pub abi: GuestAbi,
+    pub x87_fop: u16,
+    pub x87_fip: u64,
+    pub x87_fdp: u64,
 }
 
 /// A reported return has already committed RIP and popped its stack slot.
@@ -64,7 +78,9 @@ pub enum ScalarStepError {
     NonCanonicalTarget(u64),
     MisalignedSimd(u64),
     SimdException,
+    X87Exception,
     DivideError,
+    IntegerOverflow,
     GeneralProtection,
     Incomplete,
     InvalidEncoding,
@@ -92,18 +108,16 @@ impl ScalarState {
             tsc: crate::timestamp::Counter::new(),
             x87_regs: [crate::X87Register([0; 10]); 8],
             x87_tag: 0xffff,
+            abi: GuestAbi::MsX64,
+            x87_fop: 0,
+            x87_fip: 0,
+            x87_fdp: 0,
         }
     }
 
     /// Step from executable guest memory, retaining RIP on failure.
     pub fn step(&mut self, space: &mut GuestAddressSpace) -> Result<ScalarStep, ScalarStepError> {
-        let fetch = space.fetch(self.rip);
-        let insn = match (decode(self.rip, fetch.bytes()), fetch.stopped) {
-            (Err(ScalarStepError::Incomplete), Some(error)) => {
-                return Err(ScalarStepError::Fetch(error));
-            }
-            (result, _) => result?,
-        };
+        let insn = fetch_decode(self.rip, space)?;
         self.execute(&insn, Some(space))
     }
 
@@ -114,7 +128,22 @@ impl ScalarState {
 
     fn execute(
         &mut self,
+        decoded: &Decoded,
+        space: Option<&mut GuestAddressSpace>,
+    ) -> Result<ScalarStep, ScalarStepError> {
+        let insn = &decoded.insn;
+        let step = self.execute_operation(insn, decoded.operation, space)?;
+        // An unfinished REP element is a restart point, not retirement.
+        if self.rip != insn.ip() || !insn.is_string_instruction() {
+            self.rflags &= !RF;
+        }
+        Ok(step)
+    }
+
+    fn execute_operation(
+        &mut self,
         insn: &Instruction,
+        operation: Operation,
         mut space: Option<&mut GuestAddressSpace>,
     ) -> Result<ScalarStep, ScalarStepError> {
         use Mnemonic as M;
@@ -159,7 +188,7 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
-        if let Some(op) = simd::Op::decode(insn.code()) {
+        if let Operation::Simd(op) = operation {
             op.execute(self, insn, space)?;
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
@@ -175,8 +204,8 @@ impl ScalarState {
         ) {
             return self.execute_fx(insn, space);
         }
-        if let Some(value) = crate::floating::ValueInstruction::amd64_x87(insn) {
-            return self.execute_x87(insn, value, space);
+        if let Operation::X87(value, fop) = operation {
+            return self.execute_x87(insn, value, fop, space);
         }
         if insn.mnemonic() == M::Mov
             && (is_segment(insn.op0_register()) || is_segment(insn.op1_register()))
@@ -555,7 +584,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q > u16::from(u8::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = (self.regs[0] & !0xffff) | u64::from(q) | (u64::from(r) << 8);
             }
@@ -569,7 +598,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q > u32::from(u16::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = (self.regs[0] & !0xffff) | u64::from(q as u16);
                 self.regs[2] = (self.regs[2] & !0xffff) | u64::from(r as u16);
@@ -584,7 +613,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q > u64::from(u32::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = q;
                 self.regs[2] = r;
@@ -598,7 +627,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q > u128::from(u64::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = q as u64;
                 self.regs[2] = r as u64;
@@ -619,7 +648,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q < i32::from(i8::MIN) || q > i32::from(i8::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 let al = u64::from((q as i8) as u8);
                 let ah = u64::from((r as i8) as u8);
@@ -635,7 +664,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q < i64::from(i16::MIN) || q > i64::from(i16::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = (self.regs[0] & !0xffff) | u64::from(q as i16 as u16);
                 self.regs[2] = (self.regs[2] & !0xffff) | u64::from(r as i16 as u16);
@@ -650,7 +679,7 @@ impl ScalarState {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q < i128::from(i32::MIN) || q > i128::from(i32::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = u64::from(q as i32 as u32);
                 self.regs[2] = u64::from(r as i32 as u32);
@@ -663,12 +692,12 @@ impl ScalarState {
                 let raw = (u128::from(self.regs[2]) << 64) | u128::from(self.regs[0]);
                 let dividend = raw as i128;
                 if dividend == i128::MIN && divisor == -1 {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 let q = dividend / divisor;
                 let r = dividend % divisor;
                 if q < i128::from(i64::MIN) || q > i128::from(i64::MAX) {
-                    return Err(ScalarStepError::DivideError);
+                    return Err(ScalarStepError::IntegerOverflow);
                 }
                 self.regs[0] = q as i64 as u64;
                 self.regs[2] = r as i64 as u64;
@@ -1025,7 +1054,6 @@ impl ScalarState {
             }
             _ => unreachable!(),
         }
-        self.rflags = next_flags;
         if repeated {
             let remaining = self.regs[RCX].wrapping_sub(1) & address_mask;
             self.regs[RCX] = remaining;
@@ -1033,12 +1061,17 @@ impl ScalarState {
                 || (matches!(kind, 2 | 3)
                     && ((insn.has_rep_prefix() && (next_flags & ZF == 0))
                         || (insn.has_repne_prefix() && (next_flags & ZF != 0))));
-            if stop {
-                self.rip = insn.next_ip();
+            if !stop {
+                // A later CMPS/SCAS fault needs the instruction's input flags.
+                // Only a delivered single step exposes an intermediate compare.
+                if self.rflags & TF != 0 {
+                    self.rflags = next_flags;
+                }
+                return Ok(ScalarStep::Advanced);
             }
-        } else {
-            self.rip = insn.next_ip();
         }
+        self.rflags = next_flags;
+        self.rip = insn.next_ip();
         Ok(ScalarStep::Advanced)
     }
 
@@ -1306,7 +1339,7 @@ impl ScalarState {
             Code::Pushfq | Code::Pushfw => {
                 let width = if insn.code() == Code::Pushfw { 2 } else { 8 };
                 let sp = self.regs[RSP].wrapping_sub(width as u64);
-                let value = self.rflags | 2;
+                let value = (self.rflags & !RF) | 2;
                 space
                     .write(sp, &value.to_le_bytes()[..width])
                     .map_err(ScalarStepError::Write)?;
@@ -1379,6 +1412,7 @@ impl ScalarState {
         &mut self,
         insn: &Instruction,
         value: crate::floating::ValueInstruction,
+        fop: Option<u16>,
         mut space: Option<&mut GuestAddressSpace>,
     ) -> Result<ScalarStep, ScalarStepError> {
         use crate::floating::{ValueAccess, ValueFrame, ValueOutcome};
@@ -1397,7 +1431,7 @@ impl ScalarState {
         }
         let operands = value.x87_operands().ok_or(unsupported)?;
         if operands.waits && self.x87_status & 0x80 != 0 {
-            return Err(ScalarStepError::SimdException);
+            return Err(ScalarStepError::X87Exception);
         }
         let mut frame = ValueFrame {
             eflags: self.rflags as u32,
@@ -1434,13 +1468,25 @@ impl ScalarState {
                     .write(address, &frame.operand[..usize::from(len)])
                     .map_err(ScalarStepError::Write)?;
             }
-            ValueOutcome::Exception(16) => return Err(ScalarStepError::SimdException),
+            ValueOutcome::Exception(16) => return Err(ScalarStepError::X87Exception),
             _ => return Err(unsupported),
         }
         self.x87_regs = frame.x87.regs;
         self.x87_tag = frame.x87.tag;
-        self.x87_control = frame.x87.control;
+        self.x87_control = x87_control_word(frame.x87.control);
         self.x87_status = frame.x87.status;
+        if matches!(insn.mnemonic(), Mnemonic::Fninit | Mnemonic::Finit) {
+            self.x87_fop = 0;
+            self.x87_fip = 0;
+            self.x87_fdp = 0;
+        } else if let Some(fop) = fop {
+            self.x87_fop = fop;
+            self.x87_fip = insn.ip();
+            // EXEC-CORE-8: only an unmasked exception records the data pointer.
+            if operands.access.is_some() && self.x87_status & 0x80 != 0 {
+                self.x87_fdp = address;
+            }
+        }
         if operands.flags.write_flags {
             self.rflags = (self.rflags & !0xffff_ffff) | u64::from(frame.eflags);
         }
@@ -1471,8 +1517,13 @@ impl ScalarState {
                     .check(addr, 512, Access::Write)
                     .map_err(ScalarStepError::Write)?;
                 let mut image = [0u8; 464];
-                image[0..2].copy_from_slice(&self.x87_control.to_le_bytes());
+                image[0..2].copy_from_slice(&x87_control_word(self.x87_control).to_le_bytes());
                 image[2..4].copy_from_slice(&self.x87_status.to_le_bytes());
+                image[6..8].copy_from_slice(&self.x87_fop.to_le_bytes());
+                // REX.W selects 64-bit FIP/FDP instead of 32-bit offsets.
+                let width = if insn.mnemonic() == M::Fxsave64 { 8 } else { 4 };
+                image[8..8 + width].copy_from_slice(&self.x87_fip.to_le_bytes()[..width]);
+                image[16..16 + width].copy_from_slice(&self.x87_fdp.to_le_bytes()[..width]);
                 for logical in 0..8 {
                     let slot = ((self.x87_status >> 11) as usize + logical) & 7;
                     if self.x87_tag >> (slot * 2) & 3 != 3 {
@@ -1495,10 +1546,22 @@ impl ScalarState {
                     .read(addr, &mut image)
                     .map_err(ScalarStepError::Read)?;
                 let mxcsr = u32::from_le_bytes(image[24..28].try_into().unwrap());
-                if mxcsr & !MXCSR_MASK != 0 {
+                let fop = u16::from_le_bytes(image[6..8].try_into().unwrap());
+                if mxcsr & !MXCSR_MASK != 0 || fop & !0x7ff != 0 {
                     return Err(ScalarStepError::GeneralProtection);
                 }
-                self.x87_control = u16::from_le_bytes(image[0..2].try_into().unwrap());
+                let pointer = |at: usize| {
+                    if insn.mnemonic() == M::Fxrstor64 {
+                        u64::from_le_bytes(image[at..at + 8].try_into().unwrap())
+                    } else {
+                        u64::from(u32::from_le_bytes(image[at..at + 4].try_into().unwrap()))
+                    }
+                };
+                self.x87_fop = fop;
+                self.x87_fip = pointer(8);
+                self.x87_fdp = pointer(16);
+                self.x87_control =
+                    x87_control_word(u16::from_le_bytes(image[0..2].try_into().unwrap()));
                 self.x87_status = u16::from_le_bytes(image[2..4].try_into().unwrap());
                 self.x87_tag = 0;
                 for logical in 0..8 {
@@ -1637,11 +1700,27 @@ pub fn check_target(target: u64) -> Result<(), ScalarStepError> {
     memory::canonical(target).map_err(|_| ScalarStepError::NonCanonicalTarget(target))
 }
 
-fn decode(rip: u64, bytes: &[u8]) -> Result<Instruction, ScalarStepError> {
+struct Decoded {
+    insn: Instruction,
+    operation: Operation,
+}
+
+fn fetch_decode(rip: u64, space: &GuestAddressSpace) -> Result<Decoded, ScalarStepError> {
+    let fetch = space.fetch(rip);
+    match (decode(rip, fetch.bytes()), fetch.stopped) {
+        (Err(ScalarStepError::Incomplete), Some(error)) => Err(ScalarStepError::Fetch(error)),
+        (result, _) => result,
+    }
+}
+
+fn decode(rip: u64, bytes: &[u8]) -> Result<Decoded, ScalarStepError> {
     let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
     let insn = decoder.decode();
     if !insn.is_invalid() {
-        Ok(insn)
+        Ok(Decoded {
+            insn,
+            operation: Operation::decode(&insn, &bytes[..insn.len()]),
+        })
     } else if decoder.last_error() == DecoderError::NoMoreBytes {
         Err(ScalarStepError::Incomplete)
     } else {
@@ -1704,8 +1783,10 @@ const PF: u64 = 1 << 2;
 const AF: u64 = 1 << 4;
 const ZF: u64 = 1 << 6;
 const SF: u64 = 1 << 7;
+const TF: u64 = 1 << 8;
 const DF: u64 = 1 << 10;
 const OF: u64 = 1 << 11;
+const RF: u64 = 1 << 16;
 
 #[derive(Clone, Copy)]
 enum Condition {
@@ -2908,7 +2989,7 @@ mod tests {
         let mut s = ScalarState::new(0);
         s.regs[0] = 7;
         s.step_scalar(&[0x0f, 0xa2]).unwrap();
-        assert_eq!(s.regs[3], 1 << 3);
+        assert_eq!(s.regs[3], (1 << 3) | (1 << 6) | (1 << 13));
         assert_eq!(crate::cpu_profile::cpuid_amd64(7, 1), [0; 4]);
         for (input, count, flags) in [(0, 64, CF), (1, 0, ZF), (8, 3, 0)] {
             s.regs[1] = input;
@@ -3663,7 +3744,7 @@ mod tests {
         let before = s.clone();
         assert_eq!(
             s.step_scalar(&[0x48, 0xf7, 0xf9]),
-            Err(ScalarStepError::DivideError)
+            Err(ScalarStepError::IntegerOverflow)
         );
         assert_eq!(s, before);
     }

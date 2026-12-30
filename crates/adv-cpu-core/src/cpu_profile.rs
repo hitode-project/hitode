@@ -199,7 +199,8 @@ pub fn cpuid_amd64(leaf: u32, subleaf: u32) -> [u32; 4] {
             // EDX: FPU, TSC, CX8, CMOV, FXSR, SSE, SSE2
             (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 24) | (1 << 25) | (1 << 26),
         ],
-        7 if subleaf == 0 => [0, 1 << 3, 0, 0], // EBX.BMI1
+        // EBX: BMI1, FDP_EXCPTN_ONLY and deprecated FPU CS/DS selectors.
+        7 if subleaf == 0 => [0, (1 << 3) | (1 << 6) | (1 << 13), 0, 0],
         0x8000_0000 => [0x8000_0001, 0, 0, 0],
         // ECX: LZCNT (ABM); EDX: NX, LM
         0x8000_0001 => [0, 0, 1 << 5, (1 << 20) | (1 << 29)],

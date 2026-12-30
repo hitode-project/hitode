@@ -1,5 +1,6 @@
 //! Sparse AMD64 guest pages with an optional bounded native aperture.
 //! The guest page table owns permissions even on hosts with larger pages.
+use rustc_hash::FxHashSet;
 use std::{
     collections::BTreeMap,
     iter::from_fn,
@@ -136,14 +137,14 @@ impl NativeAperture {
     pub fn width(&self) -> usize {
         self.width
     }
-    pub fn host_base(&self) -> usize {
+    /// Byte offsets within the reservation. Host addresses stay private
+    /// so writes to the checked alias always pass through the page store.
+    pub fn guard_offsets(&self) -> Range<usize> {
+        self.width..self.width + self.guard
+    }
+
+    fn host_base(&self) -> usize {
         self.host.as_ptr() as usize
-    }
-    pub fn alias_base(&self) -> usize {
-        self.host_base() + self.width + self.guard
-    }
-    pub fn guard_range(&self) -> Range<usize> {
-        self.host_base() + self.width..self.alias_base()
     }
 
     /// Validate the entire operand before narrowing to a host offset.
@@ -307,7 +308,7 @@ pub struct GuestAddressSpace {
     mapping_generation: u64,
     code_generation: u64,
     version: u64,
-    dirty_code_pages: Vec<u64>,
+    dirty_code_pages: FxHashSet<u64>,
 }
 
 fn slot(address: u64) -> usize {
@@ -326,7 +327,7 @@ impl GuestAddressSpace {
             mapping_generation: 0,
             code_generation: 0,
             version: 0,
-            dirty_code_pages: Vec::new(),
+            dirty_code_pages: FxHashSet::default(),
         }
     }
 
@@ -406,6 +407,8 @@ impl GuestAddressSpace {
     }
 
     pub fn clear_code_watches(&mut self) {
+        // A decoded entry must not outlive the watch that tracked its writes.
+        self.version += 1;
         for (&start, leaf) in &mut self.leaves {
             for (i, slot) in leaf.iter_mut().enumerate() {
                 if let Some(page) = slot
@@ -418,6 +421,7 @@ impl GuestAddressSpace {
                             .expect("restore unwatched permissions");
                     }
                     page.code_lines = 0;
+                    page.version = self.version;
                 }
             }
         }
@@ -426,7 +430,11 @@ impl GuestAddressSpace {
     }
 
     pub fn take_dirty_code_pages(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.dirty_code_pages)
+        self.dirty_code_pages.drain().collect()
+    }
+
+    pub(super) fn discard_dirty_code_pages(&mut self) {
+        self.dirty_code_pages.clear();
     }
 
     fn changed(&mut self, base: u64) {
@@ -435,7 +443,7 @@ impl GuestAddressSpace {
         self.record_dirty_code(base);
     }
 
-    pub fn fetch_contiguous(&self, address: u64, max_bytes: usize) -> Result<&[u8], MemoryError> {
+    fn fetch_contiguous(&self, address: u64, max_bytes: usize) -> Result<&[u8], MemoryError> {
         canonical(address)?;
         let bytes = self.page_bytes_checked(address, Access::Execute)?;
         let offset = (address & PAGE_MASK) as usize;
@@ -445,9 +453,7 @@ impl GuestAddressSpace {
 
     fn record_dirty_code(&mut self, base: u64) {
         self.code_generation = self.code_generation.wrapping_add(1);
-        if !self.dirty_code_pages.contains(&base) {
-            self.dirty_code_pages.push(base);
-        }
+        self.dirty_code_pages.insert(base);
     }
 
     /// Map a nonempty, page-aligned range. Reject overlap before allocating any
@@ -576,11 +582,19 @@ impl GuestAddressSpace {
             let page = self.page_mut(at);
             let len = part.len();
             page.bytes.write()[offset..offset + len].copy_from_slice(&bytes[part]);
-            if page.code_lines & line_mask(offset, len) != 0 {
-                self.changed(at & !PAGE_MASK);
+            if page.code_lines != 0 {
+                self.invalidate_code_range(at, len);
             }
         }
         Ok(())
+    }
+
+    /// Commit a checked write to a single page before cached code can run.
+    fn invalidate_code_range(&mut self, address: u64, len: usize) {
+        let offset = (address & PAGE_MASK) as usize;
+        if self.page(address).unwrap().code_lines & line_mask(offset, len) != 0 {
+            self.changed(address & !PAGE_MASK);
+        }
     }
 
     fn page_bytes_checked(
@@ -631,12 +645,9 @@ impl GuestAddressSpace {
                 let at = address
                     .checked_add(len as u64)
                     .ok_or(MemoryError::AddressOverflow)?;
-                canonical(at)?;
-                let page_bytes = self.page_bytes_checked(at, Access::Execute)?;
-                let offset = (at & PAGE_MASK) as usize;
-                let take = (PAGE_SIZE - offset).min(FETCH_LEN - len);
-                buf[len..len + take].copy_from_slice(&page_bytes[offset..offset + take]);
-                len += take;
+                let bytes = self.fetch_contiguous(at, FETCH_LEN - len)?;
+                buf[len..len + bytes.len()].copy_from_slice(bytes);
+                len += bytes.len();
             }
             Ok(())
         };
@@ -719,6 +730,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn guard_metadata_and_instruction_fetch_keep_the_write_alias_private() {
+        let width = CHUNK;
+        let mut memory = GuestAddressSpace::with_aperture(1, GuestVa(0), width).unwrap();
+        memory
+            .map_zeroed(
+                0,
+                PAGE,
+                Permissions {
+                    execute: true,
+                    ..RW
+                },
+            )
+            .unwrap();
+        memory.write(0, &[0x90]).unwrap();
+        let aperture = memory.aperture().unwrap();
+        let alias = aperture.chunks[&0].view.alias().unwrap().as_ptr() as usize;
+        let guard = aperture.guard_offsets();
+        assert_eq!(guard.start, width);
+        assert_eq!(guard.end, alias - aperture.host_base());
+        memory
+            .with_executable_bytes(0, |bytes| {
+                assert_eq!(bytes[0], 0x90);
+                assert_ne!(bytes.as_ptr() as usize, alias);
+            })
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn bounded_aperture_uses_sparse_metadata_and_separate_guarded_views() {
         use crate::{FaultClassification as Fault, GuestAccess};
         let host = crate::virtual_memory::host_page_size().unwrap();
@@ -736,10 +776,8 @@ mod tests {
             assert_eq!(window.offset(GuestVa(end), 1), None);
             assert!(window.chunks.is_empty());
             let base = window.host_base();
-            let guard = window.guard_range();
-            assert_eq!(guard.start, base + width);
-            assert_eq!(guard.end, window.alias_base());
-            assert_eq!(guard.len(), host);
+            let guard = window.guard_offsets();
+            assert_eq!(guard, width..width + host);
             m.map_zeroed(g, host as u64, RW).unwrap();
             m.map_zeroed(end - PAGE, 2 * PAGE, RW).unwrap();
             m.map_zeroed(!PAGE_MASK, PAGE, RW).unwrap();
@@ -755,7 +793,7 @@ mod tests {
             // SAFETY: the entire first host page was committed RW.
             assert_eq!(unsafe { (base as *const u8).read() }, 42);
             assert_eq!(
-                view.classify(guard.start, GuestAccess::Read),
+                view.classify(base + guard.start, GuestAccess::Read),
                 Fault::OutsideGuest
             );
             let deps = m.watch_code(g + 63, 2);
@@ -781,7 +819,7 @@ mod tests {
             m.unmap(g, host as u64).unwrap();
             let view = m.aperture().unwrap();
             assert!(view.chunks.is_empty());
-            assert_eq!(view.guard_range(), guard);
+            assert_eq!(view.guard_offsets(), guard);
             assert_eq!(
                 view.classify(base, GuestAccess::Read),
                 Fault::AccessViolation
