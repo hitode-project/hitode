@@ -1,0 +1,43 @@
+Subject: dbghelp: fail safely on zero DWARF divisors
+License: LGPL-2.1-or-later
+
+During DWARF location-expression evaluation in Wine 11.0's dbghelp, register-
+dependent operands can be unavailable during symbol loading and evaluate to
+zero on the stack. Executing DW_OP_div or DW_OP_mod without checking the stack
+depth and divisor raises STATUS_INTEGER_DIVIDE_BY_ZERO and crashes the guest
+instead of rejecting the expression as too complex, whereas Windows dbghelp
+never faults on malformed or unresolvable debug expressions.
+
+Established by inspecting Wine 11.0's dlls/dbghelp/dwarf.c DWARF expression
+evaluator alongside the other stack-checked operators.
+
+Why not host code (WINE-SRC-9): eval_expression() is a static interpreter loop
+inside Wine's dbghelp.dll operating on private DWARF context structs; a host
+native body would have to duplicate dbghelp's DWARF parser and symbol tables.
+
+Regression check: evaluating DW_OP_div or DW_OP_mod with an empty stack or a
+zero divisor returns loc_err_too_complex instead of trapping with divide-by-zero.
+
+--- a/dlls/dbghelp/dwarf.c
++++ b/dlls/dbghelp/dwarf.c
+@@ -1032,8 +1032,18 @@
+         case DW_OP_shr:         stack[stk-1] >>= stack[stk]; stk--; break;
+         case DW_OP_plus_uconst: stack[stk] += dwarf2_leb128_as_unsigned(ctx); break;
+         case DW_OP_shra:        stack[stk-1] = stack[stk-1] / (1 << stack[stk]); stk--; break;
+-        case DW_OP_div:         stack[stk-1] = stack[stk-1] / stack[stk]; stk--; break;
+-        case DW_OP_mod:         stack[stk-1] = stack[stk-1] % stack[stk]; stk--; break;
++        case DW_OP_div:
++            /* Register-dependent operands may be unavailable during symbol loading. */
++            if (!stk || !stack[stk]) return loc_err_too_complex;
++            stack[stk-1] = stack[stk-1] / stack[stk];
++            stk--;
++            break;
++        case DW_OP_mod:
++            /* Register-dependent operands may be unavailable during symbol loading. */
++            if (!stk || !stack[stk]) return loc_err_too_complex;
++            stack[stk-1] = stack[stk-1] % stack[stk];
++            stk--;
++            break;
+         case DW_OP_ge:          stack[stk-1] = (stack[stk-1] >= stack[stk]); stk--; break;
+         case DW_OP_gt:          stack[stk-1] = (stack[stk-1] >  stack[stk]); stk--; break;
+         case DW_OP_le:          stack[stk-1] = (stack[stk-1] <= stack[stk]); stk--; break;

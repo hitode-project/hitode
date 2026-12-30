@@ -399,6 +399,118 @@ printf 'custom legacy other' >"$WINEPREFIX/drive_c/windows/system32/other.dll"
             self.assertFalse((legacy_out / "drive_c/windows/system32/comctl32.dll").exists())
             self.assertEqual((legacy_out / "drive_c/windows/system32/other.dll").read_text(), "custom legacy other")
 
+    # spec: WINE-SES-6
+    def test_standalone_win64_install_uses_win64_arch_and_x86_64_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install = root / "win64-only"
+            binaries = install / "bin"
+            modules64 = install / "lib/wine/x86_64-windows"
+            for directory in (binaries, modules64):
+                directory.mkdir(parents=True)
+            (modules64 / "wbemprox.dll").write_bytes(b"authored win64 wbemprox")
+            wine = binaries / "wine"
+            wine.write_text(r'''#!/bin/sh
+set -eu
+[ "$1" = wineboot ] || exit 0
+if [ "${WINEARCH:-}" != win64 ]; then
+    echo "expected WINEARCH=win64 for standalone win64 install" >&2
+    exit 1
+fi
+m64="$(dirname "$0")/../lib/wine/x86_64-windows"
+mkdir -p "$WINEPREFIX/drive_c/windows/system32/wbem"
+mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+for file in system.reg user.reg userdef.reg; do
+    printf 'WINE REGISTRY Version 2\n#arch=win64\n' >"$WINEPREFIX/$file"
+done
+cp "$m64/wbemprox.dll" "$WINEPREFIX/drive_c/windows/system32/wbemprox.dll"
+cp "$m64/wbemprox.dll" "$WINEPREFIX/drive_c/windows/system32/wbem/wbemprox.dll"
+printf 'excluded' >"$WINEPREFIX/drive_c/windows/syswow64/data"
+''')
+            wine.chmod(0o755)
+            server = binaries / "wineserver"
+            server.write_text("#!/bin/sh\nexit 0\n")
+            server.chmod(0o755)
+
+            output = root / "template-win64"
+            subprocess.run(
+                ["sh", str(Path(__file__).with_name("prefix-template.sh")),
+                 str(install), str(output)],
+                check=True,
+            )
+            self.assertIn("#arch=win64\n", (output / "system.reg").read_text())
+            self.assertEqual(
+                (output / "links.tsv").read_text().splitlines(),
+                ["drive_c/windows/system32/wbem/wbemprox.dll\tx86_64-windows/wbemprox.dll"],
+            )
+            self.assertFalse((output / "drive_c/windows/system32/wbemprox.dll").exists())
+            self.assertFalse((output / "drive_c/windows/syswow64").exists())
+
+    # spec: WINE-SES-6
+    def test_strips_machine_computername_and_tcpip_domain_only_in_identity_sections(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install = root / "install"
+            binaries = install / "bin"
+            modules64 = install / "lib/wine/x86_64-windows"
+            modules32 = install / "lib/wine/i386-windows"
+            for directory in (binaries, modules64, modules32):
+                directory.mkdir(parents=True)
+            wine = binaries / "wine"
+            wine.write_text(r'''#!/bin/sh
+set -eu
+[ "$1" = wineboot ] || exit 0
+mkdir -p "$WINEPREFIX/drive_c/windows/system32"
+cat >"$WINEPREFIX/system.reg" <<'EOF'
+WINE REGISTRY Version 2
+#arch=win64
+
+[System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName] 1700000000
+"ComputerName"="BUILD-HOST-ACTIVE"
+"KeepActive"="yes"
+
+[System\\CurrentControlSet\\Control\\ComputerName\\ComputerName] 1700000000
+"ComputerName"="BUILD-HOST-STATIC"
+"KeepStatic"="yes"
+
+[System\\CurrentControlSet\\Services\\Tcpip\\Parameters] 1700000000
+"Hostname"="build-host"
+"NV Hostname"="build-host"
+"Domain"="corp.internal"
+"DhcpDomain"="dhcp.internal"
+"KeepTcpip"="yes"
+
+[Software\\Example\\Unrelated] 1700000000
+"ComputerName"="preserved-app-value"
+"Domain"="preserved-domain-value"
+EOF
+for file in user.reg userdef.reg; do
+    printf 'WINE REGISTRY Version 2\n#arch=win64\n' >"$WINEPREFIX/$file"
+done
+''')
+            wine.chmod(0o755)
+            server = binaries / "wineserver"
+            server.write_text("#!/bin/sh\nexit 0\n")
+            server.chmod(0o755)
+
+            output = root / "template-identity"
+            subprocess.run(
+                ["sh", str(Path(__file__).with_name("prefix-template.sh")),
+                 str(install), str(output)],
+                check=True,
+            )
+            system_reg = (output / "system.reg").read_text(encoding="utf-8")
+            self.assertNotIn("BUILD-HOST-ACTIVE", system_reg)
+            self.assertNotIn("BUILD-HOST-STATIC", system_reg)
+            self.assertNotIn("build-host", system_reg)
+            self.assertNotIn("corp.internal", system_reg)
+            self.assertNotIn("dhcp.internal", system_reg)
+            self.assertIn('"KeepActive"="yes"', system_reg)
+            self.assertIn('"KeepStatic"="yes"', system_reg)
+            self.assertIn('"KeepTcpip"="yes"', system_reg)
+            self.assertIn('"ComputerName"="preserved-app-value"', system_reg)
+            self.assertIn('"Domain"="preserved-domain-value"', system_reg)
+
 
 if __name__ == "__main__":
     unittest.main()

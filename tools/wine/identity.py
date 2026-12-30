@@ -344,16 +344,25 @@ def main(argv: list[str]) -> int:
         return 2
     dist, stripped = Path(argv[0]), Path(argv[1])
     names = argv[2:]
-    debug_root = next(p for p in (dist / "usr/local" / MODULES, dist / MODULES) if p.is_dir())
+    debug_wine = next(
+        (p for p in (dist / "usr/local/lib/wine", dist / "lib/wine") if p.is_dir()),
+        None,
+    )
+    if debug_wine is None:
+        print(f"missing lib/wine under {dist}", file=sys.stderr)
+        return 1
     output = stripped / OUTPUT
-    write_pe_tables(stripped / MODULES, debug_root, output, names)
-    debug_root64 = debug_root.parent / "x86_64-windows"
+    debug_root = debug_wine / "i386-windows"
+    if (stripped / MODULES).is_dir() and debug_root.is_dir():
+        write_pe_tables(stripped / MODULES, debug_root, output, names)
+    debug_root64 = debug_wine / "x86_64-windows"
     if (stripped / MODULES64).is_dir() and debug_root64.is_dir():
         write_pe_tables(stripped / MODULES64, debug_root64, stripped / OUTPUT64, names)
     if names:
         return 0
-    unix_debug = debug_root.parent / "i386-unix"
+    unix_debug = debug_wine / "i386-unix"
     if (stripped / UNIX_MODULES).is_dir() and unix_debug.is_dir():
+        output.mkdir(parents=True, exist_ok=True)
         for path in sorted((stripped / UNIX_MODULES).glob("*.so")):
             image = Elf(path.read_bytes())
             debug = Elf((unix_debug / path.name).read_bytes())

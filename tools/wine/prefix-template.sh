@@ -46,9 +46,11 @@ modules32=$install/lib/wine/i386-windows
 modules64=$install/lib/wine/x86_64-windows
 nls=$install/share/wine/nls
 if [ -d "$modules64" ] && [ -d "$modules32" ]; then
-    unified=1
+    mode=unified
+elif [ -d "$modules64" ]; then
+    mode=win64
 else
-    unified=0
+    mode=legacy
 fi
 
 work=$(mktemp -d)
@@ -56,7 +58,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home"
 
 wine() {
-    if [ "$unified" -eq 1 ]; then
+    if [ "$mode" != legacy ]; then
         env -i PATH=/usr/bin:/bin LC_CTYPE=C.UTF-8 USER=Player HOME="$work/home" WINEPREFIX="$work/prefix" \
             WINEARCH=win64 WINEDEBUG=-all WINEDLLOVERRIDES=mscoree,mshtml= "$install/bin/wine" "$@"
     else
@@ -67,7 +69,7 @@ wine() {
 wine wineboot --init
 # Register the media filters and transforms, including Wine's filter mapper entries.
 wine regsvr32 /s winegstreamer.dll
-if [ "$unified" -eq 1 ] && [ -f "$work/prefix/drive_c/windows/syswow64/regsvr32.exe" ]; then
+if [ "$mode" = unified ] && [ -f "$work/prefix/drive_c/windows/syswow64/regsvr32.exe" ]; then
     wine 'C:\windows\syswow64\regsvr32.exe' /s winegstreamer.dll
 fi
 wine reg add 'HKCU\Software\Wine\Drivers' /v Audio /d advaudio /f >/dev/null
@@ -78,11 +80,25 @@ rm -rf -- "$output"
 mkdir -p -- "$output"
 output=$(cd -- "$output" >/dev/null && pwd)
 # Wine's drive for the host's root, which only font paths use.
-host_root='="Z:\\\\' # privacy: allow the values naming it are dropped
+host_root='="Z:\\' # privacy: allow the values naming it are dropped
 for file in system.reg user.reg userdef.reg; do
-    # Font paths in the installation and the build machine's host name.
-    grep -v -e "$host_root" -e '^"Hostname"=' -e '^"NV Hostname"=' \
-        "$work/prefix/$file" >"$output/$file"
+    # Strip build-machine host font paths, hostnames, persistent ComputerName
+    # entries, and TCP/IP Domain values from their machine-identity sections.
+    HOST_ROOT="$host_root" awk '
+        BEGIN { host_root = ENVIRON["HOST_ROOT"] }
+        index($0, host_root) > 0 { next }
+        /^\[/ {
+            sec = tolower($0)
+            in_computername = (sec ~ /^\[[^]]*\\+control\\+computername\\+(active)?computername\]/)
+            in_tcpip = (sec ~ /^\[[^]]*\\+services\\+tcpip\\+parameters\]/)
+            print
+            next
+        }
+        /^"Hostname"=/ || /^"NV Hostname"=/ { next }
+        in_computername && /^"ComputerName"=/ { next }
+        in_tcpip && (/^"Domain"=/ || /^"DhcpDomain"=/) { next }
+        { print }
+    ' "$work/prefix/$file" >"$output/$file"
 done
 
 cd "$work/prefix"
@@ -109,7 +125,7 @@ done
 
 file_worker='
 set -eu
-unified=$1
+mode=$1
 output=$2
 links_tmp=$3
 modules32=$4
@@ -174,7 +190,7 @@ record_link() {
 for file do
     reject_unsafe "$file" "file path"
     name=$(basename -- "$file" | tr "[:upper:]" "[:lower:]")
-    if [ "$unified" -eq 0 ]; then
+    if [ "$mode" = legacy ]; then
         case "$file" in
             drive_c/windows/system32/*/*)
                 if module=$(match_module "$file" "$modules32" "" "$name"); then
@@ -194,6 +210,32 @@ for file do
                 ;;
             *)
                 if module=$(match_module "$file" "$modules32" "" "$name"); then
+                    record_link "$file" "$module"
+                else
+                    cp -- "$file" "$output/$file"
+                fi
+                ;;
+        esac
+    elif [ "$mode" = win64 ]; then
+        case "$file" in
+            drive_c/windows/system32/*/*)
+                if module=$(match_module "$file" "$modules64" "x86_64-windows" "$name"); then
+                    record_link "$file" "$module"
+                else
+                    cp -- "$file" "$output/$file"
+                fi
+                ;;
+            drive_c/windows/system32/*)
+                if is_exact_top_level_module "$modules64" "$name"; then
+                    :
+                elif module=$(match_module "$file" "$modules64" "x86_64-windows" "$name"); then
+                    record_link "$file" "$module"
+                else
+                    cp -- "$file" "$output/$file"
+                fi
+                ;;
+            *)
+                if module=$(match_module "$file" "$modules64" "x86_64-windows" "$name"); then
                     record_link "$file" "$module"
                 else
                     cp -- "$file" "$output/$file"
@@ -255,7 +297,7 @@ for file do
 done
 '
 
-if [ "$unified" -eq 0 ]; then
+if [ "$mode" != unified ]; then
     # Sessions link exact-name top-level system32 modules; keep subdirectories,
     # renamed aliases (such as comctl32.dll -> comctl32_v6.dll), and data files.
     find drive_c -path drive_c/windows/syswow64 -prune \
@@ -263,7 +305,7 @@ if [ "$unified" -eq 0 ]; then
         -o -type d -exec sh -c "$dir_worker" _ "$output" {} +
     find drive_c -path drive_c/windows/syswow64 -prune \
         -o -path drive_c/windows/globalization -prune \
-        -o -type f -exec sh -c "$file_worker" _ "$unified" "$output" "$links_tmp" "$modules32" "$modules64" "$nls" {} +
+        -o -type f -exec sh -c "$file_worker" _ "$mode" "$output" "$links_tmp" "$modules32" "$modules64" "$nls" {} +
 else
     # Unified Win64+WoW64: sessions link top-level modules in both system32
     # (x86_64-windows) and syswow64 (i386-windows); keep subdirectories and
@@ -271,6 +313,6 @@ else
     find drive_c -path drive_c/windows/globalization -prune \
         -o -type d -exec sh -c "$dir_worker" _ "$output" {} +
     find drive_c -path drive_c/windows/globalization -prune \
-        -o -type f -exec sh -c "$file_worker" _ "$unified" "$output" "$links_tmp" "$modules32" "$modules64" "$nls" {} +
+        -o -type f -exec sh -c "$file_worker" _ "$mode" "$output" "$links_tmp" "$modules32" "$modules64" "$nls" {} +
 fi
 LC_ALL=C sort "$links_tmp" >"$output/links.tsv"

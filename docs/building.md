@@ -247,6 +247,45 @@ cargo test --release -p adv-runtime --features gpu,media --test wine_media
 cargo test --release -p adv-runtime --test wine_midi --test wine_dmusic
 ```
 
+### Unified Win64+WoW64 distribution
+
+To build a Wine 11.0 distribution with AMD64 (`x86_64-windows`, `x86_64-unix`),
+WoW64 (`i386-windows` including `wineboot.exe` and `apisetschema.dll`), and
+32-bit Unix (`i386-unix` including `win32u.so` and `ws2_32.so`) modules, use a
+Linux `x86_64` host with `gcc` (with 32-bit `-m32` multilib support), `make`,
+`flex`, `bison`, `patch`, `python3`, `strip`, 64-bit and i386 FreeType
+development headers, `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-strip`,
+`i686-w64-mingw32-gcc`, and `i686-w64-mingw32-strip`. Fetch the pinned source
+archive from [wine.json](../tools/release/wine.json) and run
+[build-win64.sh](../tools/wine/build-win64.sh) into a new work directory and an
+empty, non-symlink output directory.
+
+```sh
+python3 tools/release/fetch_wine.py OUT source
+tools/wine/build-win64.sh OUT/wine-11.0.tar.xz WORK DIST "$(nproc)"
+```
+
+By default `build-win64.sh` applies `tools/wine/patches/*.patch`, configures
+both `--enable-win64 --enable-archs=x86_64,i386` and a companion scalar-SSE
+i386 build (supplying `i386-windows/wineboot.exe`, `apisetschema.dll`, and
+`lib/wine/i386-unix/*.so`), preserves unstripped binaries under
+`WORK/debug-dist` for [identity.py](../tools/wine/identity.py), strips debug
+information from staged PE and ELF files, generates `share/hitode/prefix` with
+[prefix-template.sh](../tools/wine/prefix-template.sh), and writes
+`share/hitode/win64-dist.json` with [win64_dist.py](../tools/wine/win64_dist.py).
+Pass `--win64-only` for a standalone `x86_64` build, or use
+[build-ntdll64.sh](../tools/wine/build-ntdll64.sh) for a loader `ntdll`
+component pair. Both build scripts refuse non-Linux `x86_64` hosts before
+starting a build.
+
+Verify a staged Win64 or unified Win64+WoW64 distribution on any host without
+executing its binaries:
+
+```sh
+python3 tools/wine/win64_dist.py verify DIST
+python3 tools/wine/win64_dist.py verify --layout unified --require-prefix-template DIST
+```
+
 ## Text reader DLL
 
 Pinned Wine includes `LunaHook32.dll`. Rebuild it only when updating

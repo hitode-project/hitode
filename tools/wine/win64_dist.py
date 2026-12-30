@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Create or verify the manifest of a Hitode Wine64 or unified Win64+WoW64 build."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import stat
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+PINS = Path(__file__).resolve().parent.parent / "release" / "wine.json"
+WINDOWS64 = "lib/wine/x86_64-windows"
+WINDOWS = WINDOWS64
+WINDOWS32 = "lib/wine/i386-windows"
+UNIX64 = "lib/wine/x86_64-unix"
+UNIX = UNIX64
+UNIX32 = "lib/wine/i386-unix"
+DATA = "share/wine"
+SERVER = "bin/wineserver"
+PREFIX_TEMPLATE = "share/hitode/prefix"
+IDENTITY = "share/hitode/identity"
+MANIFEST_DIR = "share/hitode"
+MANIFEST = "win64-dist.json"
+PE_EXTENSIONS = {
+    ".acm",
+    ".ax",
+    ".com",
+    ".cpl",
+    ".dll",
+    ".dll16",
+    ".drv",
+    ".drv16",
+    ".exe",
+    ".exe16",
+    ".mod16",
+    ".msstyles",
+    ".mui",
+    ".ocx",
+    ".sys",
+    ".tlb",
+    ".vxd",
+}
+REQUIRED_WIN64 = {
+    f"{WINDOWS64}/ntdll.dll",
+    f"{WINDOWS64}/kernel32.dll",
+    f"{WINDOWS64}/kernelbase.dll",
+    f"{WINDOWS64}/win32u.dll",
+    f"{UNIX64}/ntdll.so",
+    f"{UNIX64}/win32u.so",
+}
+REQUIRED = REQUIRED_WIN64
+REQUIRED_WOW64 = {
+    f"{WINDOWS32}/ntdll.dll",
+    f"{WINDOWS32}/apisetschema.dll",
+    f"{WINDOWS32}/wineboot.exe",
+    f"{WINDOWS32}/kernel32.dll",
+    f"{WINDOWS32}/kernelbase.dll",
+    f"{WINDOWS32}/win32u.dll",
+    f"{UNIX32}/ntdll.so",
+    f"{UNIX32}/win32u.so",
+    f"{UNIX32}/ws2_32.so",
+}
+REQUIRED_NLS = {
+    f"{DATA}/nls/l_intl.nls",
+    f"{DATA}/nls/locale.nls",
+}
+REQUIRED_PREFIX_HIVES = ("system.reg", "user.reg", "userdef.reg")
+REQUIRED_PREFIX_TEMPLATE = {
+    *(f"{PREFIX_TEMPLATE}/{hive}" for hive in REQUIRED_PREFIX_HIVES),
+    f"{PREFIX_TEMPLATE}/links.tsv",
+}
+
+
+def directory(root: Path, name: str, *, optional=False, create=False) -> Path | None:
+    path = root
+    for component in name.split("/"):
+        path /= component
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if optional:
+                return None
+            if not create:
+                raise ValueError(f"missing directory: {name}") from None
+            path.mkdir()
+            continue
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"expected a directory, not a link or file: {path.relative_to(root)}")
+    return path
+
+
+def path_lstat(path: Path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def regular_files(root: Path, folder: Path):
+    for path in sorted(folder.iterdir()):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            yield from regular_files(root, path)
+        elif stat.S_ISREG(mode):
+            yield path
+        else:
+            raise ValueError(f"expected a regular file, not a link: {path.relative_to(root)}")
+
+
+def check_pe_header(stream, head: bytes, size: int, name: str, *, arch: str = "x86_64"):
+    if arch == "x86_64":
+        expected_machine = 0x8664
+        expected_magic = 0x020B
+        min_optional = 112
+        label = "AMD64 PE32+"
+    elif arch == "i386":
+        expected_machine = 0x014C
+        expected_magic = 0x010B
+        min_optional = 96
+        label = "i386 PE32"
+    else:
+        raise ValueError(f"unsupported PE architecture check: {arch}")
+
+    if len(head) == 64 and head[:2] == b"MZ":
+        offset = struct.unpack_from("<I", head, 60)[0]
+        if 64 <= offset <= size - 26:
+            stream.seek(offset)
+            pe = stream.read(26)
+            if len(pe) == 26 and pe[:4] == b"PE\0\0":
+                machine, sections = struct.unpack_from("<HH", pe, 4)
+                optional, = struct.unpack_from("<H", pe, 20)
+                magic, = struct.unpack_from("<H", pe, 24)
+                section_table_end = offset + 24 + optional + sections * 40
+                if (
+                    machine == expected_machine
+                    and magic == expected_magic
+                    and optional >= min_optional
+                    and offset + 24 + optional <= size
+                    and section_table_end <= size
+                ):
+                    return
+    raise ValueError(f"{name}: expected an {label} header")
+
+
+def check_elf_header(head: bytes, size: int, name: str, *, arch: str = "x86_64", server: bool = False):
+    if arch == "x86_64":
+        if len(head) == 64 and head[:7] == b"\x7fELF\x02\x01\x01":
+            kind, machine, version = struct.unpack_from("<HHI", head, 16)
+            phoff, = struct.unpack_from("<Q", head, 32)
+            header_size, phentsize, phnum = struct.unpack_from("<HHH", head, 52)
+            ph_valid = (
+                phnum == 0
+                or (
+                    phentsize == 56
+                    and phoff >= 64
+                    and phoff + phnum * phentsize <= size
+                )
+            )
+            if (
+                kind in ((2, 3) if server else (3,))
+                and (machine, version, header_size) == (62, 1, 64)
+                and ph_valid
+            ):
+                return
+        raise ValueError(
+            f"{name}: expected an x86_64 ELF64 {'program' if server else 'shared object'} header"
+        )
+    if arch == "i386":
+        if len(head) >= 52 and head[:7] == b"\x7fELF\x01\x01\x01":
+            kind, machine, version = struct.unpack_from("<HHI", head, 16)
+            phoff, = struct.unpack_from("<I", head, 28)
+            header_size, phentsize, phnum = struct.unpack_from("<HHH", head, 40)
+            ph_valid = (
+                phnum == 0
+                or (
+                    phentsize == 32
+                    and phoff >= 52
+                    and phoff + phnum * phentsize <= size
+                )
+            )
+            if kind == 3 and (machine, version, header_size) == (3, 1, 52) and ph_valid:
+                return
+        raise ValueError(f"{name}: expected an i386 ELF32 shared object header")
+    raise ValueError(f"unsupported ELF architecture check: {arch}")
+
+
+def file_row(
+    path: Path,
+    root: Path,
+    *,
+    pe_arch: str | None = None,
+    unix_arch: str | None = None,
+    server: bool = False,
+) -> dict:
+    name = path.relative_to(root).as_posix()
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"expected a regular file, not a link: {name}")
+    with path.open("rb") as stream:
+        head = stream.read(64)
+        if pe_arch is not None and path.suffix.lower() in PE_EXTENSIONS:
+            check_pe_header(stream, head, metadata.st_size, name, arch=pe_arch)
+        if server:
+            check_elf_header(head, metadata.st_size, name, arch="x86_64", server=True)
+        elif unix_arch is not None and (path.suffix == ".so" or ".so." in path.name):
+            check_elf_header(head, metadata.st_size, name, arch=unix_arch, server=False)
+        if server and not metadata.st_mode & 0o111:
+            raise ValueError(f"{name}: missing executable bit")
+        stream.seek(0)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"path": name, "sha256": digest.hexdigest(), "bytes": metadata.st_size}
+
+
+def validate_registry_hive(path: Path, rel_name: str):
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines or lines[0] != "WINE REGISTRY Version 2":
+        raise ValueError(f"{rel_name}: missing WINE REGISTRY Version 2 signature")
+    arches = set()
+    for line in lines[1:]:
+        stripped = line.lstrip()
+        if stripped.startswith("["):
+            break
+        if stripped.startswith("#arch="):
+            arches.add(stripped)
+    if not arches:
+        raise ValueError(f"{rel_name}: missing #arch=win64 in registry preamble")
+    if arches != {"#arch=win64"}:
+        raise ValueError(
+            f"{rel_name}: expected only #arch=win64 in registry preamble, found {', '.join(sorted(arches))}"
+        )
+
+
+def validate_raw_relpath(raw: str, label: str, *, line_number: int) -> list[str]:
+    if not raw or raw.startswith("/") or raw.endswith("/") or "\\" in raw:
+        raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{line_number}: invalid {label}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{line_number}: control character in {label}")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{line_number}: invalid path segment in {label}")
+    return parts
+
+
+def validate_prefix_template(root: Path, present: set[str], *, unified: bool):
+    missing = REQUIRED_PREFIX_TEMPLATE - present
+    if missing:
+        raise ValueError(f"missing required prefix template file: {', '.join(sorted(missing))}")
+    for hive in REQUIRED_PREFIX_HIVES:
+        validate_registry_hive(root / PREFIX_TEMPLATE / hive, f"{PREFIX_TEMPLATE}/{hive}")
+
+    links_path = root / PREFIX_TEMPLATE / "links.tsv"
+    raw_bytes = links_path.read_bytes()
+    if b"\r" in raw_bytes:
+        raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv: unexpected CR line ending")
+    raw_text = raw_bytes.decode("utf-8")
+    if not raw_text:
+        return
+    if raw_text.endswith("\n"):
+        lines = raw_text[:-1].split("\n")
+    else:
+        lines = raw_text.split("\n")
+    allowed_arches = {"x86_64-windows", "i386-windows"} if unified else {"x86_64-windows"}
+    for number, line in enumerate(lines, 1):
+        if not line:
+            raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{number}: blank entry is not allowed")
+        parts = line.split("\t")
+        if len(parts) != 2:
+            raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{number}: malformed link entry")
+        dst, src = parts
+        dst_parts = validate_raw_relpath(dst, "destination path", line_number=number)
+        src_parts = validate_raw_relpath(src, "module target", line_number=number)
+        if dst_parts[0] != "drive_c" or len(dst_parts) < 2:
+            raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{number}: destination must lie under drive_c/")
+        if len(src_parts) != 2:
+            raise ValueError(
+                f"{PREFIX_TEMPLATE}/links.tsv:{number}: template link must qualify architecture (<arch-dir>/<module>)"
+            )
+        arch_dir, module = src_parts
+        if arch_dir not in allowed_arches or not module:
+            raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{number}: unsupported module target {src}")
+        if ".." in module:
+            raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{number}: unsafe module name {module}")
+        if len(dst_parts) >= 3 and dst_parts[1].lower() == "windows":
+            subdir = dst_parts[2].lower()
+            if subdir == "system32" and arch_dir != "x86_64-windows":
+                raise ValueError(
+                    f"{PREFIX_TEMPLATE}/links.tsv:{number}: system32 link must target x86_64-windows"
+                )
+            if subdir == "syswow64" and arch_dir != "i386-windows":
+                raise ValueError(
+                    f"{PREFIX_TEMPLATE}/links.tsv:{number}: syswow64 link must target i386-windows"
+                )
+        target = f"lib/wine/{arch_dir}/{module}"
+        if target not in present:
+            raise ValueError(f"{PREFIX_TEMPLATE}/links.tsv:{number}: missing linked module {target}")
+
+
+def inventory(root: Path, *, layout: str = "auto", require_prefix_template: bool = False) -> dict:
+    pin = json.loads(PINS.read_text(encoding="utf-8"))["source"]
+    version = pin["directory"].removeprefix("wine-")
+    if not re.fullmatch(r"wine-[0-9]+(?:\.[0-9]+)+(?:-rc[0-9]+)?", pin["directory"]):
+        raise ValueError("Wine source pin does not name a versioned source directory")
+    if not re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]):
+        raise ValueError("Wine source pin has an invalid SHA-256")
+    if layout not in ("auto", "unified", "win64-only"):
+        raise ValueError(f"unsupported layout: {layout}")
+
+    win64_dir = directory(root, WINDOWS64)
+    unix64_dir = directory(root, UNIX64)
+    wow64_dir = directory(root, WINDOWS32, optional=layout != "unified")
+    unix32_dir = directory(root, UNIX32, optional=layout != "unified")
+    if layout == "win64-only":
+        if wow64_dir is not None:
+            raise ValueError(f"unexpected directory in win64-only layout: {WINDOWS32}")
+        if unix32_dir is not None:
+            raise ValueError(f"unexpected directory in win64-only layout: {UNIX32}")
+    unified = wow64_dir is not None or unix32_dir is not None
+    if unified:
+        if wow64_dir is None:
+            raise ValueError(f"missing directory: {WINDOWS32}")
+        if unix32_dir is None:
+            raise ValueError(f"missing directory: {UNIX32}")
+
+    files = []
+    files.extend(file_row(path, root, pe_arch="x86_64") for path in regular_files(root, win64_dir))
+    if wow64_dir is not None:
+        files.extend(file_row(path, root, pe_arch="i386") for path in regular_files(root, wow64_dir))
+    files.extend(file_row(path, root, unix_arch="x86_64") for path in regular_files(root, unix64_dir))
+    if unix32_dir is not None:
+        files.extend(file_row(path, root, unix_arch="i386") for path in regular_files(root, unix32_dir))
+
+    data_dir = directory(root, DATA, optional=True)
+    if data_dir is not None:
+        files.extend(file_row(path, root) for path in regular_files(root, data_dir))
+
+    prefix_dir = directory(root, PREFIX_TEMPLATE, optional=not require_prefix_template)
+    if prefix_dir is not None:
+        files.extend(file_row(path, root) for path in regular_files(root, prefix_dir))
+
+    identity_dir = directory(root, IDENTITY, optional=True)
+    if identity_dir is not None:
+        files.extend(file_row(path, root) for path in regular_files(root, identity_dir))
+
+    if path_lstat(root / "bin") is not None:
+        directory(root, "bin")
+    server_path = root / SERVER
+    has_server = path_lstat(server_path) is not None
+    if has_server:
+        files.append(file_row(server_path, root, server=True))
+
+    present = {row["path"] for row in files}
+    required = set(REQUIRED_WIN64)
+    if unified:
+        required |= REQUIRED_WOW64
+    if unified or prefix_dir is not None:
+        required |= REQUIRED_NLS
+    missing = required - present
+    if missing:
+        raise ValueError(f"missing required distribution file: {', '.join(sorted(missing))}")
+
+    if prefix_dir is not None:
+        validate_prefix_template(root, present, unified=unified)
+
+    return {
+        "schema": 1,
+        "artifact": "hitode-wine64-wow64" if unified else "hitode-wine64",
+        "layout": "unified-win64-wow64" if unified else "win64-only",
+        "wine": version,
+        "guest_arch": "x86_64",
+        "guest_archs": ["x86_64", "i386"] if unified else ["x86_64"],
+        "wineserver_host": "linux-x86_64" if has_server else "in-process",
+        "prefix_template": prefix_dir is not None,
+        "source_archive_sha256": pin["sha256"],
+        "files": sorted(files, key=lambda row: row["path"]),
+    }
+
+
+def create(root: Path, record: dict):
+    parent = directory(root, MANIFEST_DIR, create=True)
+    with tempfile.NamedTemporaryFile(
+        dir=parent, prefix=".win64-dist-", mode="w", encoding="utf-8", newline="\n", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(record, stream, indent=2)
+            stream.write("\n")
+            stream.close()
+            temporary.chmod(0o644)
+            temporary.replace(parent / MANIFEST)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def load_json_no_duplicate_keys(text: str, label: str):
+    def hook(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{label}: duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    return json.loads(text, object_pairs_hook=hook)
+
+
+def verify(root: Path, record: dict):
+    path = directory(root, MANIFEST_DIR) / MANIFEST
+    metadata = path_lstat(path)
+    if metadata is None:
+        raise ValueError(f"missing manifest file: {MANIFEST_DIR}/{MANIFEST}")
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"{MANIFEST_DIR}/{MANIFEST}: expected a regular manifest file")
+    saved = load_json_no_duplicate_keys(
+        path.read_text(encoding="utf-8"),
+        f"{MANIFEST_DIR}/{MANIFEST}",
+    )
+    if json.dumps(saved, sort_keys=True) != json.dumps(record, sort_keys=True):
+        raise ValueError("manifest does not match the project pin or the distribution inventory")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("create", "verify"))
+    parser.add_argument("dist", type=Path)
+    parser.add_argument(
+        "--layout",
+        choices=("auto", "unified", "win64-only"),
+        default="auto",
+        help="expected distribution layout (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--require-prefix-template",
+        action="store_true",
+        help="require share/hitode/prefix to be present and valid",
+    )
+    args = parser.parse_args()
+    try:
+        root = args.dist.resolve(strict=True)
+        record = inventory(
+            root,
+            layout=args.layout,
+            require_prefix_template=args.require_prefix_template,
+        )
+        (create if args.action == "create" else verify)(root, record)
+    except (OSError, ValueError) as error:
+        print(f"Wine64 distribution: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"Wine64 distribution: {args.action} OK ({record['layout']}, {len(record['files'])} files)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

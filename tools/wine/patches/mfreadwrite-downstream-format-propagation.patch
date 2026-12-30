@@ -1,0 +1,94 @@
+Subject: mfreadwrite: propagate transform format changes to the consumer
+License: LGPL-2.1-or-later
+
+On Windows Media Foundation, IMFSourceReader::ReadSample signals
+MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED when a transform's updated output
+format differs from the format the downstream consumer currently uses (such as
+a coded NV12 height change from 1080 to 1088), without spuriously re-signaling
+identical normalized formats on seeks. Established from Microsoft's Media
+Foundation Source Reader specification and Wine 11.0 reader.c transform-chain
+behavior.
+
+Wine 11.0 unconditionally set MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED inside
+transform_entry_update_output_type() whenever MF_E_TRANSFORM_STREAM_CHANGE was
+handled, without comparing the updated output type against the downstream
+transform's input type or stream->current. Compare format data via
+IMFMediaType::IsEqual() and raise CURRENTMEDIATYPECHANGED only when the
+consumer-visible format data differs.
+
+Why not host code (WINE-SRC-9): transform_entry_update_output_type() and the
+transform chain loop live inside static functions over private struct
+transform_entry and struct media_stream state in Wine's mfreadwrite.dll.
+
+Regression check: a decoder signaling MF_E_TRANSFORM_STREAM_CHANGE with a real
+format change (1080 -> 1088) reports CURRENTMEDIATYPECHANGED once to the
+consumer, while a subsequent re-announcement of the same format does not.
+
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -799,12 +799,26 @@
+ }
+ 
+ /* update the transform output type while keeping subtype which matches the old output type */
+-static HRESULT transform_entry_update_output_type(struct transform_entry *entry, IMFMediaType *old_output_type)
++static HRESULT transform_entry_update_output_type(struct transform_entry *entry, IMFMediaType *old_output_type,
++        IMFMediaType *downstream_type)
+ {
++    IMFMediaType *new_output_type = NULL;
++    DWORD flags = 0;
+     HRESULT hr;
+ 
+     if (SUCCEEDED(hr = set_matching_transform_output_type(entry->transform, old_output_type)))
+-        entry->pending_flags |= MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED;
++    {
++        HRESULT get_hr = IMFTransform_GetOutputCurrentType(entry->transform, 0, &new_output_type);
++        HRESULT eq_hr = (new_output_type && downstream_type)
++                ? IMFMediaType_IsEqual(downstream_type, new_output_type, &flags) : E_FAIL;
++
++        if (!downstream_type || FAILED(get_hr) || FAILED(eq_hr)
++                || !(flags & MF_MEDIATYPE_EQUAL_FORMAT_DATA))
++            entry->pending_flags |= MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED;
++
++        if (new_output_type)
++            IMFMediaType_Release(new_output_type);
++    }
+ 
+     return hr;
+ }
+@@ -820,9 +834,10 @@
+     if (FAILED(hr = IMFTransform_SetInputType(entry->transform, 0, input_type, 0)))
+         return hr;
+ 
+-    /* check if transform output type is still valid or if we need to update it as well */
++    /* check if transform output type is still valid or if we need to update it as well;
++     * the downstream of this entry is not known here, so the flag is always set */
+     if (FAILED(hr = IMFTransform_GetOutputCurrentType(entry->transform, 0, &new_output_type)))
+-        hr = transform_entry_update_output_type(entry, old_output_type);
++        hr = transform_entry_update_output_type(entry, old_output_type, NULL);
+     else
+         IMFMediaType_Release(new_output_type);
+ 
+@@ -915,7 +930,22 @@
+ 
+         if (hr == MF_E_TRANSFORM_STREAM_CHANGE && SUCCEEDED(hr = IMFTransform_GetOutputCurrentType(entry->transform, 0, &media_type)))
+         {
+-            hr = transform_entry_update_output_type(entry, media_type);
++            IMFMediaType *downstream_type = NULL;
++
++            /* Compare the new output type with what the downstream consumer
++             * currently uses, so changes that only re-announce the effective
++             * format (e.g. a coded 1920x1088 NV12 size) are propagated once and
++             * not re-signalled. */
++            if (next && FAILED(IMFTransform_GetInputCurrentType(next->transform, 0, &downstream_type)))
++                downstream_type = NULL;
++            if (!next && stream->current)
++            {
++                downstream_type = stream->current;
++                IMFMediaType_AddRef(downstream_type);
++            }
++            hr = transform_entry_update_output_type(entry, media_type, downstream_type);
++            if (downstream_type)
++                IMFMediaType_Release(downstream_type);
+             IMFMediaType_Release(media_type);
+ 
+             if (SUCCEEDED(hr))
