@@ -4,11 +4,11 @@
 //! execution worker behind the same UI as the built-in stack. Either way the
 //! guest's windows reach the host natively: dialogs, the menu bar, IME text,
 //! focus, activation, minimizing and closing, and the control channel.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{Config, Host as WineHost, Session, SessionOptions, Stop};
@@ -469,13 +469,16 @@ fn start(
     let gpu_wake = wake.clone();
     let codec_kernels = options.codec_kernels;
     let fonts = session_options(options);
-    environment.start(&config, wake.clone(), &fonts, move |machine| {
+    let startup_code_index = prepare_session_code_index(options);
+    let warm_observer = options.warm_code_index_observer.clone();
+    let mut session = environment.start(&config, wake.clone(), &fonts, move |machine| {
         if let Some(waker) = host.capture {
             machine.ext.insert(waker);
         }
         Session::install_codec_kernels(machine, codec_kernels);
         machine.cpu.set_background_sender(host.background)?;
         options.configure_machine(machine, &wake, keys)?;
+        install_session_code_index(machine, warm_observer.as_ref(), startup_code_index);
         if let Some(pacer) = host.pacer {
             if let Some(vsync) = &pacer.vsync {
                 machine.ext.insert(vsync.clone());
@@ -491,7 +494,9 @@ fn start(
         }
 
         Ok(())
-    })
+    })?;
+    attach_target_code_index_hooks(&mut session);
+    Ok(session)
 }
 
 fn display_timings_requested(options: &Options) -> bool {
@@ -507,6 +512,746 @@ fn display_timings_requested(options: &Options) -> bool {
 #[cfg(any(target_os = "macos", target_os = "android"))]
 fn run_amd64(_options: &Options, _dist: &Path, meta: &crate::PeMetadata) -> Result<u8, String> {
     Err(crate::arch::win64_unintegrated_error(meta))
+}
+
+struct ActiveCodeIndex {
+    cache: crate::CodeIndexCache,
+    key: crate::CodeCacheKey,
+    meta: crate::PeMetadata,
+    target_name: Option<String>,
+    prior: Option<crate::TranslationIndex>,
+    target_pid: Option<u32>,
+    observed: BTreeMap<u64, crate::IndexedEntry>,
+    dirty: bool,
+    retired_finalized: bool,
+    persisted_entries: Option<usize>,
+}
+
+impl ActiveCodeIndex {
+    fn record(&mut self, rva: u64, kind: u8, flags: u8, count: u32) {
+        let image_limit = u64::from(self.meta.size_of_image);
+        if rva >= image_limit || count == 0 {
+            return;
+        }
+        match self.observed.entry(rva) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(crate::IndexedEntry {
+                    rva,
+                    kind,
+                    flags,
+                    sample_count: count,
+                });
+                self.dirty = true;
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
+                let new_count = existing.sample_count.max(count);
+                let new_flags = existing.flags | flags;
+                let new_kind = if kind == crate::ENTRY_KIND_NATIVE {
+                    kind
+                } else {
+                    existing.kind
+                };
+                if (new_count, new_flags, new_kind)
+                    != (existing.sample_count, existing.flags, existing.kind)
+                {
+                    existing.sample_count = new_count;
+                    existing.flags = new_flags;
+                    existing.kind = new_kind;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn record_addr(
+        &mut self,
+        runtime_base: u64,
+        runtime_end: u64,
+        addr: u64,
+        kind: u8,
+        flags: u8,
+        count: u32,
+    ) {
+        if addr >= runtime_base && addr < runtime_end {
+            self.record(addr - runtime_base, kind, flags, count);
+        }
+    }
+
+    /// Builds a validated [`TranslationIndex`] strictly from genuinely observed
+    /// target-image RVAs. Returns `None` if zero target-specific RVAs were
+    /// observed (e.g., Wine exited during bootstrap before entering the target).
+    fn build_index(&self) -> Option<crate::TranslationIndex> {
+        if self.observed.is_empty() {
+            return None;
+        }
+        let image_limit = u64::from(self.meta.size_of_image);
+        let mut by_rva = self.observed.clone();
+
+        // Retain previously validated entries for the same image without duplicating.
+        if let Some(prior) = &self.prior
+            && prior.image_base == self.meta.image_base
+            && prior.entry_rva == self.meta.entry_rva
+            && prior.size_of_image == self.meta.size_of_image
+        {
+            for entry in &prior.entries {
+                if entry.rva < image_limit && entry.sample_count > 0 {
+                    by_rva.entry(entry.rva).or_insert(*entry);
+                }
+            }
+        }
+
+        let mut entries: Vec<crate::IndexedEntry> = by_rva.into_values().collect();
+        entries.sort_unstable_by(|a, b| {
+            b.sample_count
+                .cmp(&a.sample_count)
+                .then_with(|| a.rva.cmp(&b.rva))
+        });
+        entries.truncate(crate::MAX_INDEX_ENTRIES);
+        Some(crate::TranslationIndex {
+            image_base: self.meta.image_base,
+            entry_rva: self.meta.entry_rva,
+            size_of_image: self.meta.size_of_image,
+            entries,
+        })
+    }
+
+    fn flush_to_cache(&mut self) -> Option<usize> {
+        if !self.dirty && self.persisted_entries.is_some() {
+            return self.persisted_entries;
+        }
+        let index = self.build_index()?;
+        let count = index.entries.len();
+        // Safe non-fatal fallback: cache I/O failures never abort a game run.
+        if self.cache.store_index_checked(&self.key, &index).is_ok() {
+            self.dirty = false;
+            self.persisted_entries = Some(count);
+        }
+        self.persisted_entries
+    }
+
+    /// Performs a single terminal flush for a retired target machine and marks
+    /// the tracker finalized even if persistence fails with an I/O error so
+    /// subsequent child-process slices never retry synchronous disk writes.
+    fn flush_and_finalize_retired(&mut self) -> Option<usize> {
+        if self.retired_finalized {
+            return self.persisted_entries;
+        }
+        self.retired_finalized = true;
+        let persisted = self.flush_to_cache();
+        self.dirty = false;
+        persisted
+    }
+}
+
+struct SessionCodeIndex {
+    telemetry: crate::CodeIndexTelemetry,
+    active: Option<ActiveCodeIndex>,
+}
+
+impl SessionCodeIndex {
+    fn finalize_retired(&mut self) {
+        if let Some(active) = &mut self.active
+            && let Some(count) = active.flush_and_finalize_retired()
+        {
+            self.telemetry.persisted_entries = Some(count);
+        }
+    }
+}
+
+/// Guard attached to the original target machine's `ext`. Chains `context_run`
+/// and `context_wait` hooks to sample target-specific RVAs while the target
+/// process executes, and flushes captured metadata immediately if Wine retires
+/// and drops the target machine when switching to a child process.
+struct TargetMachineCodeIndexGuard {
+    tracker: Arc<Mutex<SessionCodeIndex>>,
+    prev_context_run: Option<fn(&mut adv_machine::Env<'_>)>,
+    prev_context_wait:
+        Option<fn(&mut adv_machine::Env<'_>) -> Option<adv_machine::outcome::Outcome>>,
+}
+
+impl Drop for TargetMachineCodeIndexGuard {
+    fn drop(&mut self) {
+        let mut tracker = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.finalize_retired();
+    }
+}
+
+struct StartupCodeIndex {
+    telemetry: crate::CodeIndexTelemetry,
+    active: Option<ActiveCodeIndex>,
+}
+
+fn prepare_session_code_index(options: &Options) -> StartupCodeIndex {
+    if options.no_code_cache {
+        return StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::Disabled,
+                key_digest: None,
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: None,
+        };
+    }
+    let Some(cache) = options.open_code_cache() else {
+        return StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::Unavailable,
+                key_digest: None,
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: None,
+        };
+    };
+    let Some(path) = crate::arch::host_target_path(options) else {
+        return StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::Unavailable,
+                key_digest: None,
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: None,
+        };
+    };
+    let Some(meta) = crate::arch::inspect_pe_file(path).ok().and_then(Result::ok) else {
+        return StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::Unavailable,
+                key_digest: None,
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: None,
+        };
+    };
+    let Some(key) = options.target_code_cache_key(meta.arch) else {
+        return StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::Unavailable,
+                key_digest: None,
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: None,
+        };
+    };
+    let key_digest = key.digest();
+    let target_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let (status, warm_hints, prior) = match cache
+        .load_validated_index_checked(&key, |index| index.validate_for_image(&key, &meta))
+    {
+        Ok(crate::CacheLookup::Hit((index, hints))) => (
+            crate::CodeIndexLoadStatus::WarmHit {
+                entries: hints.len(),
+            },
+            Some(hints),
+            Some(index),
+        ),
+        Ok(crate::CacheLookup::Miss) => (crate::CodeIndexLoadStatus::ColdMiss, None, None),
+        Ok(crate::CacheLookup::RecoveredCorrupt(reason)) => (
+            crate::CodeIndexLoadStatus::RecoveredCorrupt(reason),
+            None,
+            None,
+        ),
+        Err(_) => (crate::CodeIndexLoadStatus::Unavailable, None, None),
+    };
+    StartupCodeIndex {
+        telemetry: crate::CodeIndexTelemetry {
+            status,
+            key_digest: Some(key_digest),
+            warm_hints,
+            persisted_entries: None,
+        },
+        active: Some(ActiveCodeIndex {
+            cache,
+            key,
+            meta,
+            target_name,
+            prior,
+            target_pid: None,
+            observed: BTreeMap::new(),
+            dirty: false,
+            retired_finalized: false,
+            persisted_entries: None,
+        }),
+    }
+}
+
+fn install_session_code_index(
+    machine: &mut adv_machine::Machine<adv_runtime::Cpu>,
+    observer: Option<&crate::WarmIndexConsumer>,
+    startup: StartupCodeIndex,
+) -> Arc<Mutex<SessionCodeIndex>> {
+    if let Some(hints) = &startup.telemetry.warm_hints {
+        machine.ext.insert(hints.clone());
+        if let Some(consumer) = observer {
+            consumer(hints);
+        }
+    }
+    machine.ext.insert(startup.telemetry.clone());
+    let tracker = Arc::new(Mutex::new(SessionCodeIndex {
+        telemetry: startup.telemetry,
+        active: startup.active,
+    }));
+    machine.ext.insert(TargetMachineCodeIndexGuard {
+        tracker: Arc::clone(&tracker),
+        prev_context_run: None,
+        prev_context_wait: None,
+    });
+    tracker
+}
+
+fn attach_target_code_index_hooks(session: &mut Session) {
+    let target_pid = session.main_process;
+    let Some(guard) = session
+        .machine
+        .ext
+        .try_get_mut::<TargetMachineCodeIndexGuard>()
+    else {
+        return;
+    };
+    {
+        let mut tracker = guard
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = &mut tracker.active {
+            active.target_pid = Some(target_pid);
+        } else {
+            return;
+        }
+    }
+    let prev_run = session
+        .machine
+        .sys
+        .context_run
+        .replace(code_index_context_run);
+    let prev_wait = session
+        .machine
+        .sys
+        .context_wait
+        .replace(code_index_context_wait);
+    if let Some(guard) = session
+        .machine
+        .ext
+        .try_get_mut::<TargetMachineCodeIndexGuard>()
+    {
+        guard.prev_context_run = prev_run;
+        guard.prev_context_wait = prev_wait;
+    }
+}
+
+fn session_code_index_handle(session: &Session) -> Option<Arc<Mutex<SessionCodeIndex>>> {
+    session
+        .machine
+        .ext
+        .try_get::<TargetMachineCodeIndexGuard>()
+        .map(|guard| Arc::clone(&guard.tracker))
+}
+
+fn code_index_context_run(env: &mut adv_machine::Env<'_>) {
+    let (prev, tracker) = match env.ext.try_get::<TargetMachineCodeIndexGuard>() {
+        Some(guard) => (guard.prev_context_run, Some(Arc::clone(&guard.tracker))),
+        None => (None, None),
+    };
+    if let Some(prev) = prev {
+        prev(env);
+    }
+    if let Some(tracker) = tracker {
+        observe_target_env(env, &tracker, false);
+    }
+}
+
+fn code_index_context_wait(
+    env: &mut adv_machine::Env<'_>,
+) -> Option<adv_machine::outcome::Outcome> {
+    let (prev, tracker) = match env.ext.try_get::<TargetMachineCodeIndexGuard>() {
+        Some(guard) => (guard.prev_context_wait, Some(Arc::clone(&guard.tracker))),
+        None => (None, None),
+    };
+    if let Some(tracker) = tracker {
+        observe_target_env(env, &tracker, true);
+    }
+    prev.and_then(|prev| prev(env))
+}
+
+/// Resolves the target executable's live runtime `[base, end)` span in guest
+/// memory from `PEB.ImageBaseAddress`, `adv_nt::identity::Images`, and
+/// `sys.images`. Returns `None` if the target PE is not mapped yet.
+fn resolve_target_runtime_span<G: adv_runtime::wine::session::GuestExt + ?Sized>(
+    cpu: &G,
+    sys: &adv_machine::Sys,
+    ext: &adv_machine::Ext,
+    meta: &crate::PeMetadata,
+    target_name: Option<&str>,
+) -> Option<(u64, u64)> {
+    let image_limit = u64::from(meta.size_of_image);
+    if image_limit == 0 {
+        return None;
+    }
+    let peb_base = (sys.peb != 0)
+        .then(|| cpu.read_u32(sys.peb + 8).ok())
+        .flatten()
+        .filter(|&base| base != 0);
+    let clamp_span = |base: u32, size: u32| -> (u64, u64) {
+        let base = u64::from(base);
+        let size = if size == 0 {
+            image_limit
+        } else {
+            u64::from(size).min(image_limit)
+        };
+        (base, base.saturating_add(size))
+    };
+
+    if let Some(images) = ext.try_get::<adv_runtime::wine::session::Images>() {
+        if let Some(module) = peb_base
+            .and_then(|base| images.containing(base))
+            .filter(|module| !module.is_distribution())
+        {
+            return Some(clamp_span(module.base, module.size));
+        }
+        if let Some(name) = target_name
+            && let Some(module) = images.0.values().find(|module| {
+                !module.is_distribution()
+                    && module
+                        .path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|f| f.to_str())
+                        .is_some_and(|f| f.eq_ignore_ascii_case(name))
+            })
+        {
+            return Some(clamp_span(module.base, module.size));
+        }
+    }
+
+    if let Some(image) = peb_base
+        .and_then(|base| sys.images.iter().find(|img| img.base == base))
+        .or_else(|| {
+            target_name.and_then(|name| {
+                sys.images
+                    .iter()
+                    .find(|img| img.name.eq_ignore_ascii_case(name))
+            })
+        })
+    {
+        return Some(clamp_span(image.base, image.size));
+    }
+
+    if let Some(base) = peb_base {
+        let is_distribution = ext
+            .try_get::<adv_runtime::wine::session::Images>()
+            .and_then(|images| images.containing(base))
+            .is_some_and(|module| module.is_distribution());
+        if !is_distribution {
+            return Some(clamp_span(base, meta.size_of_image));
+        }
+    }
+
+    None
+}
+
+fn observe_target_env(
+    env: &adv_machine::Env<'_>,
+    tracker: &Arc<Mutex<SessionCodeIndex>>,
+    on_wait: bool,
+) {
+    let mut guard = tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(active) = &mut guard.active else {
+        return;
+    };
+    if active.target_pid.is_some_and(|pid| pid != env.sys.pid) {
+        return;
+    }
+    let Some((runtime_base, runtime_end)) = resolve_target_runtime_span(
+        env.cpu,
+        env.sys,
+        env.ext,
+        &active.meta,
+        active.target_name.as_deref(),
+    ) else {
+        return;
+    };
+
+    if on_wait {
+        let caller = env.caller();
+        if caller != 0 {
+            active.record_addr(
+                runtime_base,
+                runtime_end,
+                u64::from(caller),
+                crate::ENTRY_KIND_CALLER_SITE,
+                crate::ENTRY_FLAG_WARM_HINT,
+                1,
+            );
+        }
+        // `sys.recent` is populated only when `sys.diagnostics() != 0`
+        // (tracing, observing, stats, frame_budget or call_limit).
+        let mut recent_counts: BTreeMap<u32, u32> = BTreeMap::new();
+        for &(_ctx, _thunk, caller) in env.sys.recent.iter() {
+            let pc = u64::from(caller);
+            if caller != 0 && pc >= runtime_base && pc < runtime_end {
+                *recent_counts.entry(caller).or_insert(0) = recent_counts
+                    .get(&caller)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+            }
+        }
+        for (caller, count) in recent_counts {
+            active.record_addr(
+                runtime_base,
+                runtime_end,
+                u64::from(caller),
+                crate::ENTRY_KIND_CALLER_SITE,
+                crate::ENTRY_FLAG_WARM_HINT,
+                count,
+            );
+        }
+    }
+
+    if let Some(branch) = env.cpu.last_indirect_branch() {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(branch.source),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(branch.target),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+
+    for fault in [&env.sys.first_cpu_fault, &env.sys.latest_cpu_fault]
+        .into_iter()
+        .flatten()
+    {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(fault.fault.pc),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+}
+
+fn observe_target_machine(
+    machine: &adv_machine::Machine<adv_runtime::Cpu>,
+    tracker: &Arc<Mutex<SessionCodeIndex>>,
+) {
+    let mut guard = tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(active) = &mut guard.active else {
+        return;
+    };
+    if active.target_pid.is_some_and(|pid| pid != machine.sys.pid) {
+        return;
+    }
+    let Some((runtime_base, runtime_end)) = resolve_target_runtime_span(
+        &machine.cpu,
+        &machine.sys,
+        &machine.ext,
+        &active.meta,
+        active.target_name.as_deref(),
+    ) else {
+        return;
+    };
+
+    // 1. Per-PC CPU profile samples inside [runtime_base, runtime_end);
+    //    mark compiled ONLY when `sample.native_entries > 0`.
+    for (pc, sample) in machine.cpu.profile() {
+        let total = sample
+            .native_entries
+            .saturating_add(sample.interpreter_entries);
+        let sample_count = u32::try_from(total).unwrap_or(u32::MAX);
+        let compiled = sample.native_entries > 0;
+        let kind = if compiled {
+            crate::ENTRY_KIND_NATIVE
+        } else {
+            crate::ENTRY_KIND_INTERPRETED
+        };
+        let flags = crate::ENTRY_FLAG_WARM_HINT
+            | if compiled {
+                crate::ENTRY_FLAG_COMPILED
+            } else {
+                0
+            };
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(pc),
+            kind,
+            flags,
+            sample_count,
+        );
+    }
+
+    // 2. Host-call caller return addresses inside the target PE
+    //    (recorded by `adv-machine` only when `machine.sys.diagnostics() != 0`).
+    //    Image-load registrations (`sys.redirects`, `sys.direct_bodies`) are
+    //    deliberately NOT recorded without execution evidence.
+    let mut recent_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(_ctx, _thunk, caller) in machine.sys.recent.iter() {
+        let pc = u64::from(caller);
+        if caller != 0 && pc >= runtime_base && pc < runtime_end {
+            *recent_counts.entry(caller).or_insert(0) = recent_counts
+                .get(&caller)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+        }
+    }
+    for (caller, count) in recent_counts {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(caller),
+            crate::ENTRY_KIND_CALLER_SITE,
+            crate::ENTRY_FLAG_WARM_HINT,
+            count,
+        );
+    }
+
+    // 4. Slow-path / interpreter exit and fault sites genuinely observed inside
+    //    the target PE (recorded conservatively as interpreted, never compiled).
+    for (eip, counts) in machine.cpu.executor().slow_path_sites() {
+        let total = counts[0]
+            .saturating_add(counts[1])
+            .saturating_add(counts[2]);
+        let sample_count = u32::try_from(total).unwrap_or(u32::MAX);
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(eip),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            sample_count,
+        );
+    }
+
+    // 5. Current target EIP, last committed indirect branch, verified stack
+    //    return addresses, and recorded CPU fault PCs strictly inside [base, end).
+    active.record_addr(
+        runtime_base,
+        runtime_end,
+        u64::from(machine.cpu.executor().state.eip),
+        crate::ENTRY_KIND_INTERPRETED,
+        crate::ENTRY_FLAG_WARM_HINT,
+        1,
+    );
+    if let Some(branch) = machine.cpu.executor().state.last_indirect_branch.observed() {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(branch.source),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(branch.target),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+    for addr in adv_runtime::wine::session::current_stack_addresses(machine, 32) {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(addr),
+            crate::ENTRY_KIND_CALLER_SITE,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+    for fault in [&machine.sys.first_cpu_fault, &machine.sys.latest_cpu_fault]
+        .into_iter()
+        .flatten()
+    {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            u64::from(fault.fault.pc),
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+}
+
+fn observe_session_code_index(session: &Session, tracker: Option<&Arc<Mutex<SessionCodeIndex>>>) {
+    let Some(tracker) = tracker else {
+        return;
+    };
+    let target_pid = {
+        let guard = tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(active) = &guard.active else {
+            return;
+        };
+        if active.retired_finalized {
+            return;
+        }
+        active.target_pid
+    };
+    let mut saw_target = false;
+    session.debug_processes(|machine| {
+        if target_pid.is_none_or(|pid| machine.sys.pid == pid) {
+            saw_target = true;
+            observe_target_machine(machine, tracker);
+        }
+    });
+    if !saw_target {
+        // Target machine has already retired (e.g., Wine switched to a child);
+        // finalize once without attributing child PCs or retrying failed I/O.
+        let mut guard = tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finalize_retired();
+    }
+}
+
+fn finalize_session_code_index(
+    session: &mut Session,
+    tracker: Option<&Arc<Mutex<SessionCodeIndex>>>,
+) {
+    let Some(tracker) = tracker else {
+        return;
+    };
+    observe_session_code_index(session, Some(tracker));
+    let telemetry = {
+        let mut guard = tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finalize_retired();
+        guard.telemetry.clone()
+    };
+    session.machine.ext.insert(telemetry);
 }
 
 /// Windowed Win64 Wine session routing branch, ready to dispatch to
@@ -1345,6 +2090,7 @@ fn drive(
         reason: "host_window_closed",
         ..Default::default()
     };
+    let session_code_index = session_code_index_handle(&session);
     let result = (|| -> Result<(), String> {
         'run: loop {
             wake.clear_frontend();
@@ -1725,6 +2471,7 @@ fn drive(
                 } else {
                     session.run(deadline)
                 };
+            observe_session_code_index(&session, session_code_index.as_ref());
             if let Some(controller) = control.as_mut() {
                 controller.after_guest_step(!wake.frontend_pending());
             }
@@ -1824,6 +2571,7 @@ fn drive(
     if let Err(error) = session.machine.cpu.persist() {
         eprintln!("warning: {error}");
     }
+    finalize_session_code_index(&mut session, session_code_index.as_ref());
     if needs_exit_capture(options, session.presented_frames()) {
         outcome.screenshot_error = session.capture().err();
     }
@@ -3287,5 +4035,554 @@ mod tests {
         // Reset on pause/focus loss drops queued clicks cleanly.
         seq.reset();
         assert!(!seq.has_pending());
+    }
+
+    #[test]
+    #[ignore = "subprocess entry for persistent code-index test"]
+    fn persistent_code_index_child() {
+        let root = std::env::current_dir().unwrap();
+        let dist = wine::dist();
+        let mode = std::fs::read_to_string(root.join("mode.txt")).unwrap();
+        let mode = mode.trim();
+        let exe = root.join("probe.exe");
+        let meta = crate::inspect_pe_file(&exe).unwrap().unwrap();
+        let data_dir = root.join("data");
+        let prefix = root.join("prefix");
+
+        let observed: Arc<std::sync::Mutex<Vec<crate::WarmIndexHints>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observer_sink = observed.clone();
+        let mut options = Options::new(exe.clone(), data_dir.clone());
+        options.headless = true;
+        options.codepage = Some(1252);
+        options.wine_prefix = Some(prefix);
+        options.seconds = Some(20.0);
+        options.warm_code_index_observer = Some(Arc::new(move |hints| {
+            observer_sink.lock().unwrap().push(hints.clone());
+        }));
+
+        let wake = WakeEvent::new().unwrap();
+        let mut background = adv_sync::background::Builder::new(wake.clone()).unwrap();
+        let sender = background
+            .sender_with_capacity_wake(8, 8, wake.clone())
+            .unwrap();
+        let mut service = background.start().unwrap();
+        let keys = Arc::new(KeyState::default());
+        let host = Host {
+            capture: None,
+            background: sender.into_local(),
+            gpu: None,
+            pacer: None,
+        };
+        let session = start(
+            &mut WineHost::default(),
+            &options,
+            &dist,
+            wake.clone(),
+            &keys,
+            host,
+        )
+        .unwrap();
+        let (_, session, _) =
+            drive(&options, session, None, &keys, &wake, None, Instant::now()).unwrap();
+        service.shutdown();
+
+        let telemetry = session
+            .machine
+            .ext
+            .try_get::<crate::CodeIndexTelemetry>()
+            .cloned()
+            .expect("code-index telemetry installed");
+        let installed_hints = session
+            .machine
+            .ext
+            .try_get::<crate::WarmIndexHints>()
+            .cloned();
+        let observed_hints = observed.lock().unwrap().clone();
+        let key_digest = telemetry.key_digest.expect("key digest");
+        std::fs::write(root.join("last-key.txt"), crate::hex_digest(&key_digest)).unwrap();
+
+        match mode {
+            "cold" => {
+                assert_eq!(telemetry.status, crate::CodeIndexLoadStatus::ColdMiss);
+                assert!(installed_hints.is_none());
+                assert!(observed_hints.is_empty());
+                assert!(
+                    telemetry.persisted_entries.unwrap_or(0) >= 1,
+                    "cold run must persist real observed entries"
+                );
+            }
+            "warm" => {
+                assert!(
+                    matches!(
+                        telemetry.status,
+                        crate::CodeIndexLoadStatus::WarmHit { entries } if entries >= 1
+                    ),
+                    "expected WarmHit, got {:?}",
+                    telemetry.status
+                );
+                let hints = installed_hints.expect("warm hints must be installed on machine.ext");
+                assert!(!hints.is_empty());
+                assert!(
+                    hints
+                        .rvas()
+                        .iter()
+                        .all(|&rva| rva < u64::from(meta.size_of_image)),
+                    "warm hint RVAs must stay inside image bounds: {:?}",
+                    hints.rvas()
+                );
+                assert_eq!(observed_hints, vec![hints.clone()]);
+                let formatted = hints
+                    .rvas()
+                    .iter()
+                    .map(|rva| format!("{rva:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                std::fs::write(root.join("warm-rvas.txt"), formatted).unwrap();
+            }
+            "patched" => {
+                assert_eq!(telemetry.status, crate::CodeIndexLoadStatus::ColdMiss);
+                assert!(installed_hints.is_none());
+                assert!(observed_hints.is_empty());
+                assert!(telemetry.persisted_entries.unwrap_or(0) >= 1);
+            }
+            other => panic!("unexpected mode {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_index_skips_bootstrap_failure_with_no_target_observations() {
+        struct EmptyResolver;
+        impl adv_machine::Resolver for EmptyResolver {
+            fn host_fn(&self, _: &str, _: &str) -> Option<adv_machine::HostFn> {
+                None
+            }
+            fn provides(&self, _: &str) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "adv-shell-code-index-bootstrap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap();
+        let meta = crate::PeMetadata {
+            arch: crate::GuestArch::X86,
+            machine: crate::GuestArch::X86.machine(),
+            optional_magic: crate::GuestArch::X86.optional_magic(),
+            characteristics: 0x0102,
+            subsystem: crate::PeSubsystem::Gui,
+            image_base: 0x0040_0000,
+            entry_rva: 0x1000,
+            size_of_image: 0x2_0000,
+            sections: 3,
+            is_dll: false,
+        };
+        let key = crate::CodeCacheKey::current(meta.arch, [0x11; 32]);
+        let mut machine = adv_machine::Machine::new(
+            adv_runtime::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+            EmptyResolver,
+            adv_machine::Clock::virtual_time(),
+        )
+        .unwrap();
+        machine.sys.pid = 42;
+        // Simulate process-wide Wine bootstrap activity strictly outside target PE,
+        // PLUS unexecuted in-image redirect and direct_body registrations installed
+        // at load time without execution evidence.
+        machine.sys.host_calls = 500;
+        machine
+            .sys
+            .redirects
+            .insert(0x7bc1_2340, (1, Box::from([0x90u8; 4])));
+        machine
+            .sys
+            .redirects
+            .insert(0x0040_1200, (2, Box::from([0x90u8; 4])));
+        machine
+            .sys
+            .direct_bodies
+            .insert(0x0040_1400, adv_machine::service::TIME_GET_TIME.direct);
+        machine.sys.recent.push(0, 1, 0x7bc1_9999);
+        machine.cpu.executor_mut().state.eip = 0x7bc0_0100;
+        // Even with the target PE mapped and load-time hooks registered inside it,
+        // zero genuine execution observations exist inside the target PE.
+        machine.sys.images.add(adv_machine::process::Image {
+            name: "bootstrap_fail.exe".into(),
+            base: 0x0040_0000,
+            size: meta.size_of_image,
+        });
+
+        let startup = StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::ColdMiss,
+                key_digest: Some(key.digest()),
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: Some(ActiveCodeIndex {
+                cache: crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap(),
+                key,
+                meta,
+                target_name: Some("bootstrap_fail.exe".into()),
+                prior: None,
+                target_pid: Some(42),
+                observed: BTreeMap::new(),
+                dirty: false,
+                retired_finalized: false,
+                persisted_entries: None,
+            }),
+        };
+        let tracker = install_session_code_index(&mut machine, None, startup);
+        observe_target_machine(&machine, &tracker);
+        drop(machine);
+
+        // Must NOT synthesize a fake `entry_rva` or persist unexecuted load-time hooks.
+        assert_eq!(cache.stats().unwrap().entries, 0);
+        assert!(cache.load_index(&key).is_none());
+        assert_eq!(tracker.lock().unwrap().telemetry.persisted_entries, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn code_index_persists_target_metadata_on_early_retirement_before_session_end() {
+        struct EmptyResolver;
+        impl adv_machine::Resolver for EmptyResolver {
+            fn host_fn(&self, _: &str, _: &str) -> Option<adv_machine::HostFn> {
+                None
+            }
+            fn provides(&self, _: &str) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "adv-shell-code-index-retire-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap();
+        let meta = crate::PeMetadata {
+            arch: crate::GuestArch::X86,
+            machine: crate::GuestArch::X86.machine(),
+            optional_magic: crate::GuestArch::X86.optional_magic(),
+            characteristics: 0x0102,
+            subsystem: crate::PeSubsystem::Gui,
+            image_base: 0x0040_0000,
+            entry_rva: 0x1000,
+            size_of_image: 0x3_0000,
+            sections: 3,
+            is_dll: false,
+        };
+        let key = crate::CodeCacheKey::current(meta.arch, [0x22; 32]);
+
+        // Target process runs relocated at 0x0120_0000 with PID 100.
+        let mut target_machine = adv_machine::Machine::new(
+            adv_runtime::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+            EmptyResolver,
+            adv_machine::Clock::virtual_time(),
+        )
+        .unwrap();
+        target_machine.sys.pid = 100;
+        let relocated_base: u32 = 0x0120_0000;
+        target_machine.sys.images.add(adv_machine::process::Image {
+            name: "launcher.exe".into(),
+            base: relocated_base,
+            size: meta.size_of_image,
+        });
+        // Unexecuted load-time redirect & direct_body inside the target image
+        // must NOT be persisted without execution evidence.
+        target_machine
+            .sys
+            .redirects
+            .insert(relocated_base + 0x1234, (1, Box::from([0x90u8; 4])));
+        target_machine.sys.direct_bodies.insert(
+            relocated_base + 0x1400,
+            adv_machine::service::TIME_GET_TIME.direct,
+        );
+        // Genuine execution observations inside the target image.
+        target_machine
+            .sys
+            .recent
+            .push(0, 2, relocated_base + 0x1800);
+        target_machine
+            .sys
+            .recent
+            .push(0, 2, relocated_base + 0x1800);
+        // Out-of-image Wine DLL addresses must be filtered out.
+        target_machine
+            .sys
+            .redirects
+            .insert(0x7bc2_0000, (3, Box::from([0x90u8; 4])));
+        target_machine.sys.recent.push(0, 4, 0x7bc2_4444);
+        target_machine.cpu.executor_mut().state.eip = relocated_base + 0x1950;
+
+        let startup = StartupCodeIndex {
+            telemetry: crate::CodeIndexTelemetry {
+                status: crate::CodeIndexLoadStatus::ColdMiss,
+                key_digest: Some(key.digest()),
+                warm_hints: None,
+                persisted_entries: None,
+            },
+            active: Some(ActiveCodeIndex {
+                cache: crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap(),
+                key,
+                meta: meta.clone(),
+                target_name: Some("launcher.exe".into()),
+                prior: None,
+                target_pid: Some(100),
+                observed: BTreeMap::new(),
+                dirty: false,
+                retired_finalized: false,
+                persisted_entries: None,
+            }),
+        };
+        // Session scope retains the tracker handle independently of the foreground machine.
+        let session_tracker = install_session_code_index(&mut target_machine, None, startup);
+        observe_target_machine(&target_machine, &session_tracker);
+
+        // Wine switches to a child process and retires/drops the original target machine
+        // BEFORE the session ends.
+        drop(target_machine);
+
+        // Original target's metadata must ALREADY be persisted upon retirement,
+        // containing ONLY genuine execution observations (no unexecuted redirect/direct_body).
+        let persisted = cache
+            .load_index(&key)
+            .expect("target index must persist when target machine retires");
+        let persisted_rvas: Vec<u64> = persisted.entries.iter().map(|e| e.rva).collect();
+        assert_eq!(persisted_rvas, vec![0x1800, 0x1950]);
+        assert!(
+            persisted.entries.iter().all(|e| {
+                e.kind != crate::ENTRY_KIND_IMAGE_ENTRY
+                    && e.kind != crate::ENTRY_KIND_REDIRECT
+                    && e.kind != crate::ENTRY_KIND_DIRECT_BODY
+                    && (e.flags & crate::ENTRY_FLAG_COMPILED) == 0
+            }),
+            "non-compiled observations must not be falsely flagged compiled: {:?}",
+            persisted.entries
+        );
+
+        // Subsequent child process (PID 200) running in the same session must never
+        // attribute its own PCs to the retired parent's cache key.
+        let mut child_machine = adv_machine::Machine::new(
+            adv_runtime::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+            EmptyResolver,
+            adv_machine::Clock::virtual_time(),
+        )
+        .unwrap();
+        child_machine.sys.pid = 200;
+        child_machine.sys.images.add(adv_machine::process::Image {
+            name: "launcher.exe".into(),
+            base: relocated_base,
+            size: meta.size_of_image,
+        });
+        child_machine.cpu.executor_mut().state.eip = relocated_base + 0x2222;
+        observe_target_machine(&child_machine, &session_tracker);
+        session_tracker.lock().unwrap().finalize_retired();
+
+        let after_child = cache.load_index(&key).unwrap();
+        assert_eq!(after_child, persisted);
+        assert_eq!(
+            session_tracker.lock().unwrap().telemetry.persisted_entries,
+            Some(2)
+        );
+        assert!(
+            session_tracker
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .retired_finalized
+        );
+
+        // Verify a failed retirement flush finalizes once and does not retry on later slices.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                let fail_dir = dir.join("fail-once");
+                let fail_cache =
+                    crate::CodeIndexCache::open(&fail_dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap();
+                let fail_key = crate::CodeCacheKey::current(meta.arch, [0x33; 32]);
+                let mut fail_machine = adv_machine::Machine::new(
+                    adv_runtime::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+                    EmptyResolver,
+                    adv_machine::Clock::virtual_time(),
+                )
+                .unwrap();
+                fail_machine.sys.pid = 300;
+                fail_machine.sys.images.add(adv_machine::process::Image {
+                    name: "launcher.exe".into(),
+                    base: relocated_base,
+                    size: meta.size_of_image,
+                });
+                fail_machine.cpu.executor_mut().state.eip = relocated_base + 0x1600;
+                let fail_startup = StartupCodeIndex {
+                    telemetry: crate::CodeIndexTelemetry {
+                        status: crate::CodeIndexLoadStatus::ColdMiss,
+                        key_digest: Some(fail_key.digest()),
+                        warm_hints: None,
+                        persisted_entries: None,
+                    },
+                    active: Some(ActiveCodeIndex {
+                        cache: crate::CodeIndexCache::open(
+                            &fail_dir,
+                            crate::DEFAULT_MAX_CACHE_BYTES,
+                        )
+                        .unwrap(),
+                        key: fail_key,
+                        meta: meta.clone(),
+                        target_name: Some("launcher.exe".into()),
+                        prior: None,
+                        target_pid: Some(300),
+                        observed: BTreeMap::new(),
+                        dirty: false,
+                        retired_finalized: false,
+                        persisted_entries: None,
+                    }),
+                };
+                let fail_tracker =
+                    install_session_code_index(&mut fail_machine, None, fail_startup);
+                observe_target_machine(&fail_machine, &fail_tracker);
+                // Make cache dir read-only so the single retirement flush fails cleanly.
+                std::fs::set_permissions(&fail_dir, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                drop(fail_machine);
+                assert!(
+                    fail_tracker
+                        .lock()
+                        .unwrap()
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .retired_finalized
+                );
+                assert_eq!(
+                    fail_tracker.lock().unwrap().telemetry.persisted_entries,
+                    None
+                );
+                // Restore write permissions and call finalize_retired again (simulating later
+                // child slices): must NOT retry synchronous disk writes.
+                std::fs::set_permissions(&fail_dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                fail_tracker.lock().unwrap().finalize_retired();
+                assert_eq!(fail_cache.stats().unwrap().entries, 0);
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persistent_code_index_persists_consumes_warm_hints_and_invalidates_on_patch() {
+        let wine::Wine { dist: _, probes } = wine::wine();
+        let root =
+            std::env::temp_dir().join(format!("adv-shell-warm-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let exe = root.join("probe.exe");
+        std::fs::copy(probes.join("report_stub.exe"), &exe).unwrap();
+        let meta = crate::inspect_pe_file(&exe).unwrap().unwrap();
+        let data_dir = root.join("data");
+
+        let run_child = |mode: &str| -> String {
+            std::fs::write(root.join("mode.txt"), mode).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "wine::tests::persistent_code_index_child",
+                    "--nocapture",
+                ])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read_to_string(root.join("last-key.txt")).unwrap()
+        };
+
+        // 1. Cold launch in fresh process: misses cleanly and persists genuinely
+        //    observed target-image RVAs (never a synthetic fallback entry_rva).
+        let cold_key = run_child("cold");
+        let cache = crate::CodeIndexCache::open(
+            data_dir.join("artifacts/code-index"),
+            crate::DEFAULT_MAX_CACHE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(cache.stats().unwrap().entries, 1);
+        let key1 = crate::CodeCacheKey::current(meta.arch, crate::hash_image_file(&exe).unwrap());
+        assert_eq!(key1.hex_digest(), cold_key);
+        let saved_index = cache
+            .load_index(&key1)
+            .expect("persisted TranslationIndex readable");
+        assert!(!saved_index.entries.is_empty());
+        for entry in &saved_index.entries {
+            assert!(
+                entry.rva < u64::from(meta.size_of_image) && entry.sample_count > 0,
+                "invalid persisted target entry: {entry:?}"
+            );
+            assert!(
+                entry.kind != crate::ENTRY_KIND_IMAGE_ENTRY
+                    && entry.kind != crate::ENTRY_KIND_REDIRECT
+                    && entry.kind != crate::ENTRY_KIND_DIRECT_BODY,
+                "must persist genuinely executed target RVAs only: {:?}",
+                saved_index.entries
+            );
+            if entry.kind != crate::ENTRY_KIND_NATIVE {
+                assert_eq!(
+                    entry.flags & crate::ENTRY_FLAG_COMPILED,
+                    0,
+                    "non-compiled observation must not carry ENTRY_FLAG_COMPILED: {entry:?}"
+                );
+            }
+        }
+        let expected_hints = saved_index
+            .validate_for_image(&key1, &meta)
+            .expect("persisted index must validate cleanly");
+        let expected_rvas = expected_hints
+            .rvas()
+            .iter()
+            .map(|rva| format!("{rva:#x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        // 2. Warm launch in fresh process: loads, validates, and delivers the
+        //    exact persisted target RVAs to `WarmIndexConsumer`.
+        let warm_key = run_child("warm");
+        assert_eq!(warm_key, cold_key);
+        assert_eq!(cache.stats().unwrap().entries, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("warm-rvas.txt")).unwrap(),
+            expected_rvas
+        );
+
+        // 3. Mutate 1 single byte in the middle of the executable (preserving exact file length):
+        // full streaming SHA-256 invalidates the key and triggers a cold miss.
+        let mut exe_bytes = std::fs::read(&exe).unwrap();
+        let original_len = exe_bytes.len();
+        let mid = exe_bytes.len() / 2;
+        let patch_offset = (mid..exe_bytes.len().saturating_sub(16))
+            .find(|&pos| exe_bytes[pos..pos + 16].iter().all(|&b| b == 0))
+            .map_or(mid, |pos| pos + 8);
+        exe_bytes[patch_offset] ^= 0x01;
+        assert_eq!(exe_bytes.len(), original_len);
+        std::fs::write(&exe, &exe_bytes).unwrap();
+
+        let patched_key = run_child("patched");
+        assert_ne!(patched_key, cold_key);
+        assert_eq!(cache.stats().unwrap().entries, 2);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

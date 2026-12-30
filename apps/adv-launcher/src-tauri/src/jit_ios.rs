@@ -87,13 +87,17 @@ impl CodePoolDiagnostics {
         if telemetry.status == adv_shell::CodePoolStatus::Pending && effective_error.is_none() {
             return None;
         }
-        let failure_kind = effective_error
-            .map(|error| adv_shell::CodePoolFailure::classify(error).as_str())
-            .or_else(|| {
-                telemetry
-                    .failure_kind
-                    .map(adv_shell::CodePoolFailure::as_str)
-            });
+        let failure_kind = if telemetry.status == adv_shell::CodePoolStatus::Ready {
+            None
+        } else {
+            effective_error
+                .map(|error| adv_shell::CodePoolFailure::classify(error).as_str())
+                .or_else(|| {
+                    telemetry
+                        .failure_kind
+                        .map(adv_shell::CodePoolFailure::as_str)
+                })
+        };
         Some(Self {
             status: telemetry.status.as_str(),
             prepared_mib: telemetry.prepared_mib,
@@ -235,10 +239,14 @@ pub async fn jit_status(app: AppHandle) -> JitStatus {
     let ready = matches!(state, Some(Ok(())));
     let telemetry = adv_shell::code_pool_telemetry();
     let request = REQUEST.lock().unwrap();
-    let error = request
-        .error
-        .clone()
-        .or_else(|| state.and_then(Result::err));
+    let error = if ready {
+        None
+    } else {
+        request
+            .error
+            .clone()
+            .or_else(|| state.and_then(Result::err))
+    };
     let code_pool = CodePoolDiagnostics::from_telemetry(&telemetry, error.as_deref());
     JitStatus {
         ready,

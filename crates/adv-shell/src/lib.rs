@@ -1,6 +1,7 @@
 //! Native presentation and deadline-driven input for a guest PE process.
 mod arch;
 mod audio;
+mod code_cache;
 mod code_pool;
 mod control;
 mod debug;
@@ -13,6 +14,15 @@ pub use adv_device::android_asset;
 pub use arch::{
     GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, inspect_pe_bytes,
     inspect_pe_file, route_target,
+};
+pub use code_cache::{
+    CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,
+    CodeCacheKey, CodeIndexCache, CodeIndexLoadStatus, CodeIndexTelemetry, CorruptReason,
+    DEFAULT_MAX_CACHE_BYTES, ENTRY_FLAG_COMPILED, ENTRY_FLAG_WARM_HINT, ENTRY_KIND_CALLER_SITE,
+    ENTRY_KIND_DIRECT_BODY, ENTRY_KIND_IMAGE_ENTRY, ENTRY_KIND_INTERPRETED, ENTRY_KIND_NATIVE,
+    ENTRY_KIND_REDIRECT, IndexedEntry, MAX_INDEX_ENTRIES, TranslationIndex, WarmIndexConsumer,
+    WarmIndexHints, current_compact_window, current_host_page_size, hash_image_file, hex_digest,
+    sha256_bytes,
 };
 pub use code_pool::{
     CodePoolFailure, CodePoolSnapshot, CodePoolStatus, CodePoolTelemetry,
@@ -355,6 +365,9 @@ pub struct Options {
     pub console: Option<Console>,
     data_dir: PathBuf,
     no_code_cache: bool,
+    /// Optional programmatic consumer notified at session startup when a validated
+    /// persistent translation index is loaded for the launch target.
+    pub warm_code_index_observer: Option<WarmIndexConsumer>,
     pub cdroms: Vec<(char, PathBuf)>,
     /// Supplies the bytes of a game folder whose files are on a server.
     pub network: Option<std::sync::Arc<network::Store>>,
@@ -460,6 +473,29 @@ impl Options {
         self.gpu_health_dir
             .clone()
             .unwrap_or_else(|| self.gpu_cache_dir())
+    }
+
+    /// Directory for the bounded persistent translation metadata / code-index cache.
+    pub fn code_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("artifacts/code-index")
+    }
+
+    /// Opens the persistent code-index cache when enabled (on by default, bypassed
+    /// by `--no-code-cache`), falling back safely to `None` if the directory is
+    /// unwritable or unsafe.
+    pub fn open_code_cache(&self) -> Option<CodeIndexCache> {
+        if self.no_code_cache {
+            return None;
+        }
+        CodeIndexCache::open_or_fallback(self.code_cache_dir(), DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    /// Builds the persistent code-index cache key for the configured host executable,
+    /// returning `None` for missing files, scripts, or guest disc paths.
+    pub(crate) fn target_code_cache_key(&self, arch: GuestArch) -> Option<CodeCacheKey> {
+        let path = arch::host_target_path(self)?;
+        let image_hash = code_cache::hash_image_file(path).ok()?;
+        Some(CodeCacheKey::current(arch, image_hash))
     }
 
     /// Host execution policy, shared by both personalities before guest execution.
@@ -632,7 +668,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --frames N              stop after N presented guest frames\n\
   --seconds N             stop after N seconds of host wall time\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
-  --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
+  --no-code-cache         troubleshoot startup: bypass persistent translation-index cache\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
   --report PATH           write a JSON execution report\n\
@@ -685,6 +721,7 @@ impl Options {
             console: None,
             data_dir,
             no_code_cache: false,
+            warm_code_index_observer: None,
             cdroms: Vec::new(),
             network: None,
             install_dir: None,
@@ -1850,6 +1887,15 @@ fn native_cache_is_default_and_has_one_diagnostic_bypass() {
     };
     assert!(!parse(&["fixture.exe"]).no_code_cache);
     assert!(parse(&["fixture.exe", "--no-code-cache"]).no_code_cache);
+
+    let dir = std::env::temp_dir().join(format!("adv-shell-opts-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let enabled = Options::new(PathBuf::from("fixture.exe"), dir.clone());
+    assert!(enabled.open_code_cache().is_some());
+    let mut bypassed = Options::new(PathBuf::from("fixture.exe"), dir.clone());
+    bypassed.no_code_cache = true;
+    assert!(bypassed.open_code_cache().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Host reasons the game is not playing. System sleep only silences the

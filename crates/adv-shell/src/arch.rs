@@ -457,7 +457,7 @@ fn is_shell_script(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
 }
 
-fn host_target_path(options: &Options) -> Option<&Path> {
+pub(crate) fn host_target_path(options: &Options) -> Option<&Path> {
     match &options.program {
         Some(program) => match &program.image {
             ProgramImage::Host(path) if !is_shell_script(path) => Some(path.as_path()),

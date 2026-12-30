@@ -244,8 +244,8 @@ Header macros, placeholder names in script examples and names read only to clear
 | Name | Kind | Default |
 |---|---|---|
 | `ADV_A64_BASELINE` | Diagnostic | Off. Set to `1` to hold site plans at Tier-1 baseline and disable resident and worker overlays. |
-| `ADV_A64_CODE_POOL_MIB` | Host override | 512 MiB, 128 on iOS. Read once before translation. Each process leases 64 MiB. iOS halves short leases down to 16 MiB, then falls back to Tier 0 on exhaustion. Other hosts map overflow separately. |
-| `ADV_A64_COMPACT_WINDOW` | Host override | Always on for iOS. Set `1` elsewhere before the first window for one shared family window with 2 GiB of guest space. |
+| `ADV_A64_CODE_POOL_MIB` | Host override | 512 MiB; on iOS, adaptive up to 128 MiB on limited maps or the largest of 128, 256, 384 and 512 MiB on jumbo maps leaving 4 GiB VA free (from iOS 26 also at most a quarter of available memory with 512 MiB left). Overrides obey the same iOS limits. Read once before translation. Caches start at 8 MiB and grow up to 512 MiB; iOS halves short leases down to 4 MiB before falling back to Tier 0, while other hosts map overflow separately. |
+| `ADV_A64_COMPACT_WINDOW` | Host override | Always on for iOS. Set `1` elsewhere before the first window for one shared family window with 2 GiB of guest space, or `tight` to also place the alias in the upper half. |
 | `ADV_ANDROID_SHELL_BUILD` | Fixture | Build-time label `unrecorded` |
 | `ADV_ARTIFACT_ROOT` | Fixture | The repository `target` |
 | `ADV_AUDIO_CAPTURE_CALLBACK` | Diagnostic | No output |
@@ -268,7 +268,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_FONT_PROFILE` | Fixture | No controlled font profile |
 | `ADV_FORCE_D3D9` | Diagnostic | Off. Set to `1` to refuse D3D10 and D3D11 device creation so titles with a D3D9 fallback use it. |
 | `ADV_VERIFY_SOFTWARE_FRAMES` | Diagnostic | Off; any value compares incremental software storage and conversion against full-frame references |
-| `ADV_HOST_FEATURES` | Diagnostic | Every detected feature; can only turn features off |
+| `ADV_HOST_FEATURES` | Diagnostic | Every detected ARM64 feature; comma-separated `-name` tokens can only turn extensions off for the AArch64 translator (also disabling dependent extensions such as `flagm2`, `rpres` and `sve2`), and are included in the persistent translation-index cache key for both x86 and AMD64 targets. |
 | `ADV_HOST_FEATURES_REPORT` | Diagnostic | Off |
 | `ADV_INTERP_TRACE_DIR` | Diagnostic | No output |
 | `ADV_INTERP_TRACE_MAX` | Diagnostic | `4096`, at most 100000 |
@@ -321,7 +321,7 @@ Launcher defaults are [separate](#runtime).
 | `--no-tiering` | Diagnostic | Absent. Set to stay at Tier 1 without optimized loops or worker jobs. |
 | `--no-region-linking` | Diagnostic | Absent. Set to return to the dispatcher between regions. |
 | `--sync-compilation` | Diagnostic | Absent. Set to compile on the execution thread. |
-| `--no-code-cache` | Diagnostic | Absent. Set to bypass native cache and image precompilation. |
+| `--no-code-cache` | Diagnostic | Absent. Set to disable `adv-shell`'s persistent translation-index metadata cache (keyed by full executable SHA-256, `HostFeatures`, host page size and compact-window mode; no raw A64 machine code is persisted under A64-ISA-2). |
 | `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold |
 | `--codepage` | Feature | `auto`: 936 for marked or mostly GB2312 executables, otherwise 932; `932`, `936` and `950` (Big5) override |
 | `--headless` | Fixture | Off: a host window is shown |

@@ -141,7 +141,10 @@ pub fn prepare_jit() {
                 "JIT code pool ready in {:?}: {telemetry}",
                 started.elapsed()
             ),
-            Err(error) => log::warn!("JIT unavailable ({telemetry}), guests run Tier 0: {error}"),
+            Err(error) => {
+                let kind = adv_shell::CodePoolFailure::classify(&error).as_str();
+                log::warn!("JIT unavailable [{kind}] ({telemetry}), guests run Tier 0: {error}");
+            }
         }
     }
     let started = Instant::now();

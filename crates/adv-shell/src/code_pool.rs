@@ -30,6 +30,32 @@ pub struct CodePoolSnapshot {
 }
 
 impl CodePoolSnapshot {
+    /// Builds a snapshot directly from the allocator's captured fields in the
+    /// exact layout of `adv_cpu::CodePoolSnapshot`, ready for `From` conversion
+    /// once `adv_runtime::CodePoolSnapshot` is re-exported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        prepared_bytes: Option<usize>,
+        requested_mib: Option<usize>,
+        va_cap_bytes: usize,
+        txm_cap_bytes: Option<usize>,
+        available_memory_bytes: Option<u64>,
+        jumbo_va: bool,
+        txm_mode: bool,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            prepared_bytes,
+            requested_mib,
+            va_cap_bytes,
+            txm_cap_bytes,
+            available_memory_bytes,
+            jumbo_va,
+            txm_mode,
+            error,
+        }
+    }
+
     /// Prepared executable pool size in MiB, when mapped.
     pub const fn prepared_mib(&self) -> Option<usize> {
         match self.prepared_bytes {
@@ -240,6 +266,15 @@ impl CodePoolTelemetry {
         }
     }
 
+    /// Builds telemetry from observed allocator state and any snapshot type
+    /// convertible via `Into<CodePoolSnapshot>` (such as `adv_runtime::CodePoolSnapshot`).
+    pub fn from_observed_into<S: Into<CodePoolSnapshot>>(
+        state: Option<Result<(), String>>,
+        snapshot: Option<S>,
+    ) -> Self {
+        Self::from_observed(state, snapshot.map(Into::into))
+    }
+
     /// Virtual-address-derived size ceiling in MiB, when a snapshot is present.
     pub fn va_cap_mib(&self) -> Option<usize> {
         self.snapshot.as_ref().map(|s| s.va_cap_bytes >> 20)
@@ -284,6 +319,26 @@ impl CodePoolTelemetry {
     }
 }
 
+impl From<CodePoolSnapshot> for CodePoolTelemetry {
+    fn from(snapshot: CodePoolSnapshot) -> Self {
+        let state = match (&snapshot.error, snapshot.prepared_bytes) {
+            (Some(err), _) => Some(Err(err.clone())),
+            (None, Some(_)) => Some(Ok(())),
+            (None, None) => None,
+        };
+        Self::from_observed(state, Some(snapshot))
+    }
+}
+
+impl From<Option<CodePoolSnapshot>> for CodePoolTelemetry {
+    fn from(snapshot: Option<CodePoolSnapshot>) -> Self {
+        match snapshot {
+            Some(snapshot) => Self::from(snapshot),
+            None => Self::from_observed(None, None),
+        }
+    }
+}
+
 impl fmt::Display for CodePoolTelemetry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.status.as_str())?;
@@ -318,11 +373,12 @@ impl fmt::Display for CodePoolTelemetry {
 
 /// iOS: observed code-pool telemetry from `adv-runtime`.
 ///
-/// Sizing fields remain `None` until `adv_runtime::code_pool_snapshot()` is wired
-/// in after Stage 1.2 integration; pre-attach estimates are never fabricated here.
+/// Sizing fields remain `None` until `adv_runtime::code_pool_snapshot()` is
+/// re-exported and connected through [`CodePoolTelemetry::from_observed_into`];
+/// pre-attach estimates are never fabricated here.
 #[cfg(target_os = "ios")]
 pub fn code_pool_telemetry() -> CodePoolTelemetry {
-    CodePoolTelemetry::from_observed(adv_runtime::code_pool_state(), None)
+    CodePoolTelemetry::from_observed_into::<CodePoolSnapshot>(adv_runtime::code_pool_state(), None)
 }
 
 #[cfg(test)]
@@ -502,5 +558,82 @@ mod tests {
             Err("JIT helper timed out (preparing)".into())
         );
         assert_eq!(merge_helper_and_pool_errors(Ok(()), Ok(())), Ok(()));
+    }
+
+    // spec: IOS-JIT-1, IOS-JIT-2
+    #[test]
+    fn snapshot_from_helpers_convert_ready_failed_and_pending_states_cleanly() {
+        struct RuntimeSnapshotStub {
+            prepared_bytes: Option<usize>,
+            requested_mib: Option<usize>,
+            va_cap_bytes: usize,
+            txm_cap_bytes: Option<usize>,
+            available_memory_bytes: Option<u64>,
+            jumbo_va: bool,
+            txm_mode: bool,
+            error: Option<String>,
+        }
+
+        impl From<RuntimeSnapshotStub> for CodePoolSnapshot {
+            fn from(raw: RuntimeSnapshotStub) -> Self {
+                Self::from_parts(
+                    raw.prepared_bytes,
+                    raw.requested_mib,
+                    raw.va_cap_bytes,
+                    raw.txm_cap_bytes,
+                    raw.available_memory_bytes,
+                    raw.jumbo_va,
+                    raw.txm_mode,
+                    raw.error,
+                )
+            }
+        }
+
+        let ready_stub = RuntimeSnapshotStub {
+            prepared_bytes: Some(256 << 20),
+            requested_mib: None,
+            va_cap_bytes: 512 << 20,
+            txm_cap_bytes: Some(256 << 20),
+            available_memory_bytes: Some(1024 << 20),
+            jumbo_va: true,
+            txm_mode: true,
+            error: None,
+        };
+        let from_into = CodePoolTelemetry::from_observed_into(Some(Ok(())), Some(ready_stub));
+        assert_eq!(from_into.status, CodePoolStatus::Ready);
+        assert_eq!(from_into.prepared_mib, Some(256));
+        assert_eq!(from_into.adaptive_cap_mib(), Some(256));
+
+        let direct_ready = CodePoolTelemetry::from(from_into.snapshot.clone().unwrap());
+        assert_eq!(direct_ready, from_into);
+
+        let failed_snap = CodePoolSnapshot::from_parts(
+            None,
+            Some(512),
+            512 << 20,
+            Some(128 << 20),
+            Some(768 << 20),
+            true,
+            true,
+            Some("insufficient headroom for the iOS code pool".into()),
+        );
+        let direct_failed = CodePoolTelemetry::from(Some(failed_snap));
+        assert_eq!(direct_failed.status, CodePoolStatus::Failed);
+        assert_eq!(direct_failed.prepared_mib, None);
+        assert_eq!(
+            direct_failed.failure_kind,
+            Some(CodePoolFailure::InsufficientHeadroom)
+        );
+        assert_eq!(direct_failed.requested_mib(), Some(512));
+
+        let pending_none = CodePoolTelemetry::from(None);
+        assert_eq!(pending_none.status, CodePoolStatus::Pending);
+        assert_eq!(pending_none.snapshot, None);
+
+        let incomplete_snap =
+            CodePoolSnapshot::from_parts(None, None, 128 << 20, None, None, false, false, None);
+        let pending_incomplete = CodePoolTelemetry::from(incomplete_snap);
+        assert_eq!(pending_incomplete.status, CodePoolStatus::Pending);
+        assert_eq!(pending_incomplete.snapshot, None);
     }
 }
