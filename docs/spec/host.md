@@ -780,6 +780,9 @@ Automatic returns, manual returns and transaction recovery MUST exclude temporar
 
 Subtitle settings travel in protected device heads under the portable work key, including before the first save. Sharing starts on for the device and each game. Either switch being off prevents both publication and local import. The device switch preserves per-game exclusions. Publication checks the switches again after transfers. A settings change advances the passive LAN sequence without creating a save revision. Only H-Code, matching hints, cleanup filters and player vocabulary are shared. For a vocabulary entry both devices keep the later edit or removal. A device otherwise fills missing settings without replacing local choices. These settings are independent of save-set revisions and never write guest files.
 
+Portable library metadata (512 KiB) and preferences (128 KiB) MUST default on only over paired LAN or encrypted repositories. Newer edits win per title, favorite, adult flag, global field and per-work settings record.
+Transfers MUST omit local paths, launch options, credentials and consent. Custom covers MUST pass digest, image signature and 2 MiB checks. Imported games start unlinked and MUST preserve any existing local installation.
+
 ### HOST-SAVE-9 Authenticated LAN peer synchronization
 
 **Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.

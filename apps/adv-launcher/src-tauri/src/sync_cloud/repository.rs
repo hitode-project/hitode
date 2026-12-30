@@ -397,8 +397,12 @@ impl SyncTransport for RepositoryTransport {
                     }
                     None => bytes,
                 };
-                let doc = serde_json::from_slice::<DeviceHeadsDoc>(&plain)
+                let mut doc = serde_json::from_slice::<DeviceHeadsDoc>(&plain)
                     .map_err(|e| format!("decode remote heads for {device_id}: {e}"))?;
+                if !self.protected() {
+                    doc.portable_library.clear();
+                    doc.portable_settings = Default::default();
+                }
                 Ok(HeadFetchResult::Fetched {
                     doc: Box::new(doc),
                     etag: Some(etag),
@@ -408,6 +412,12 @@ impl SyncTransport for RepositoryTransport {
     }
 
     fn put_device_heads(&self, doc: &DeviceHeadsDoc, seen: Seen<'_>) -> Result<HeadPut, String> {
+        if !self.protected()
+            && (!doc.portable_library.is_empty() || !doc.portable_settings.is_empty())
+        {
+            return Err("Portable data requires encryption".into());
+        }
+        save_sync::portable::validate(doc)?;
         let key = Self::heads_key(&doc.device_id)?;
         let json = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
         let (payload, ct) = match self.current_cipher() {

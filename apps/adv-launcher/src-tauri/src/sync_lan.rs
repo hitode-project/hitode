@@ -1551,7 +1551,7 @@ enum LanResponse {
     HeadsNotFound,
     HeadsNotModified,
     HeadsFetched {
-        doc: DeviceHeadsDoc,
+        doc: Box<DeviceHeadsDoc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         etag: Option<String>,
     },
@@ -2031,6 +2031,9 @@ impl LanPeerTransport {
         })
     }
 
+    pub(crate) fn for_portable(data: &Path, peer_id: &str) -> Result<Self, String> {
+        Self::for_service(data, peer_id, |r| matches!(r, LanResponse::Devices { .. }))
+    }
     pub(crate) fn for_hub(data: &Path, peer_id: &str) -> Result<Self, String> {
         Self::for_service(data, peer_id, |r| {
             matches!(r, LanResponse::Devices { hub: Some(1), .. })
@@ -2204,10 +2207,7 @@ impl SyncTransport for LanPeerTransport {
         {
             LanResponse::HeadsNotFound => Ok(HeadFetchResult::NotFound),
             LanResponse::HeadsNotModified => Ok(HeadFetchResult::NotModified),
-            LanResponse::HeadsFetched { doc, etag } => Ok(HeadFetchResult::Fetched {
-                doc: Box::new(doc),
-                etag,
-            }),
+            LanResponse::HeadsFetched { doc, etag } => Ok(HeadFetchResult::Fetched { doc, etag }),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for GetHeads".into()),
         }
@@ -3624,7 +3624,7 @@ fn handle_rpc_request(
                         } else {
                             (
                                 LanResponse::HeadsFetched {
-                                    doc,
+                                    doc: Box::new(doc),
                                     etag: Some(etag),
                                 },
                                 Vec::new(),
@@ -3643,6 +3643,9 @@ fn handle_rpc_request(
                     .and_then(|()| store_inbox_heads(data_dir, authenticated_peer_id, &doc, false));
             match received {
                 Ok(receipt) => {
+                    // An incoming push can stage verified metadata only, never change live games.
+                    let inbox = LocalInboxTransport::new(data_dir.to_owned());
+                    let _ = save_sync::portable::stage(data_dir, &inbox, &doc);
                     receipt.relay(data_dir, authenticated_peer_id, games_provider);
                     (
                         LanResponse::PutHeadsOk {
@@ -4859,6 +4862,7 @@ fn collect_into_inbox(
     };
     let doc = *doc;
     save_sync::validate_device_heads(&doc, peer)?;
+    save_sync::portable::stage(data_dir, transport, &doc)?;
     let Some(sets) = doc.works.get(work_key) else {
         if doc.subtitles.has_work(work_key) {
             store_inbox_heads(data_dir, peer, &doc.for_work(work_key), false)?;
@@ -5860,6 +5864,9 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
         }
     }
 
+    if !is_running() {
+        save_sync::portable::apply_pending(app)?;
+    }
     Ok(LanProbeResult {
         peers: views,
         pulled_games,
@@ -6211,7 +6218,7 @@ pub async fn save_sync_game_lan(
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
         let activity = app_clone.state::<crate::game_storage::Activity>();
         let is_running = || activity.is_busy();
-        crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+        let report = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
             sync_game_over_lan_with_app(
                 Some(&app_clone),
                 &game,
@@ -6222,7 +6229,11 @@ pub async fn save_sync_game_lan(
                 connect_timeout,
                 discover_timeout,
             )
-        })
+        })?;
+        if !is_running() {
+            save_sync::portable::apply_pending(&app_clone)?;
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -7470,6 +7481,8 @@ mod tests {
         };
         // 2. Full snapshot populates work A & work B at seq = 2.
         let mut full_doc = DeviceHeadsDoc {
+            portable_library: Default::default(),
+            portable_settings: Default::default(),
             play_history: BTreeMap::new(),
             subtitles: subtitles("vndb:v2"),
             version: SYNC_SCHEMA_VERSION,
@@ -7494,6 +7507,8 @@ mod tests {
 
         // 3. Incremental push updates ONLY work A at seq = 3 -> work B MUST survive!
         let mut inc_doc = DeviceHeadsDoc {
+            portable_library: Default::default(),
+            portable_settings: Default::default(),
             play_history: BTreeMap::new(),
             subtitles: subtitles("vndb:v1"),
             version: SYNC_SCHEMA_VERSION,

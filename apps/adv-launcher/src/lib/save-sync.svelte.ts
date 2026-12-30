@@ -1,3 +1,6 @@
+import type { Prefs } from "./prefs.svelte";
+import type { GameValues } from "./fake-settings";
+import type { Codepage } from "./host";
 import { device } from "./device.svelte";
 import { pairedComputers } from "./sharing";
 import { collectSaveSources } from "./save-sync-pass";
@@ -1910,4 +1913,68 @@ export async function acceptCloudOffer(peerId: string, replacePrimary = false) {
 
 export function declineCloudOffer(peerId: string) {
   return call("save_sync_lan_decline_cloud_offer", { peerId }, null);
+}
+
+export type PortablePreferences = Pick<Prefs,
+  "skin" | "backdrop" | "immersiveBackground" | "tidyCollage" | "stickerScale" |
+  "theme" | "accent" | "blurAdult" | "cardText" | "dimOfflineCards" | "language" |
+  "librarySort" | "coverQuality" | "coverFilter" | "coverUpscaleThreshold" |
+  "subtitleStyle" | "ankiDeck" | "scale" | "filter" | "dedither" | "displayProfile" |
+  "fastForward" | "pauseInBackground" | "showFps">;
+
+export interface PortableGameSettings {
+  codepage?: Codepage | null;
+  overrides: Partial<GameValues>;
+}
+
+/** Game maps use work keys from PortableSyncResult.workKeys. */
+export interface PortableSettingsInput {
+  global?: Partial<PortablePreferences>;
+  games?: Record<string, PortableGameSettings>;
+}
+
+export interface PortableField<T> { updatedAt: number; value: T }
+
+export interface PortableSettings {
+  global: { [K in keyof PortablePreferences]?: PortableField<PortablePreferences[K]> };
+  games: Record<string, PortableField<PortableGameSettings>>;
+}
+
+export interface PortableSyncResult {
+  syncLibrary: boolean;
+  portableSettings: PortableSettings;
+  workKeys: Record<string, string>;
+  addedGames: number;
+  updatedGames: number;
+  subtitles: Record<string, SharedSubtitles[]>;
+  errors: string[];
+}
+
+async function portable(command: string, args: Record<string, unknown>): Promise<PortableSyncResult> {
+  const result = await call<PortableSyncResult>(command, args, {
+    syncLibrary: true, portableSettings: { global: {}, games: {} }, workKeys: {},
+    addedGames: 0, updatedGames: 0, subtitles: {}, errors: [],
+  });
+  if (result.addedGames || result.updatedGames || command === "save_sync_pull_portable") {
+    await library.refresh();
+  }
+  for (const [id, entries] of Object.entries(result.subtitles)) mergeSubtitleSync(id, entries);
+  return result;
+}
+
+export function portableState() {
+  return portable("save_sync_portable_state", {});
+}
+
+export async function publishPortable(settings: PortableSettingsInput) {
+  await prepareSubtitleSync();
+  return portable("save_sync_portable_publish", { settings });
+}
+
+export function setLibrarySyncEnabled(enabled: boolean) {
+  return call("save_sync_set_library_sync_enabled", { enabled }, null);
+}
+
+export function pullPortable(peerId: string | null = null) {
+  return portable("save_sync_pull_portable", { peerId });
 }

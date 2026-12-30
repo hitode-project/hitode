@@ -73,7 +73,13 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 |---|---|
 | LAN (`lan.json`) | On. While active, listens and advertises this device even before pairing, including in the Windows tray. Pairing permits save sync; sharing games or hosting a repository needs separate grants. |
 | Save repositories (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Primary repository plus up to seven additional destinations across WebDAV, S3 / Cloudflare R2, dedicated directories, SMB shares and paired Windows companion hosts. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to all active destinations. Pausing a repository skips connections without clearing credentials, identity or order. Resume to include it in the next pass. Removing the primary promotes the first additional destination and keeps queued uploads. Replacing the primary leaves additional destinations configured. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
+| Portable library and preferences (`syncLibrary`) | On for paired LAN and end-to-end encrypted repositories. Shares titles, favorites, adult flags, linked metadata, display and reading preferences, per-work overrides and verified custom covers up to 2 MiB each. Consent, credentials, game files, local paths, tools and launch options stay local. Turning it off stops sending and applying these fields without deleting existing copies. |
 | Sync and combine playtime | On for matching keys over paired LAN or encrypted save repositories. Per-game exclusions persist. Disabling tracking pauses sharing. Turning off sync hides remote totals and leaves existing copies on peers. |
+
+A game received before its files appears as unlinked. Select its local
+folder or review the matches from a folder scan. Confirming a batch keeps
+each game’s ID and history. Matching uses the executable fingerprint first,
+then linked titles and executable names. Ambiguous matches are omitted.
 
 In **Saves & sync**, choose **Browse saves…** beside an active repository,
 or **Open repo folder with passphrase…** to read a downloaded copy. Select

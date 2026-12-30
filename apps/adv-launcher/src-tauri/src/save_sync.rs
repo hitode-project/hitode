@@ -49,6 +49,7 @@ mod migration;
 mod pass;
 mod pins;
 mod planning;
+pub(crate) mod portable;
 mod resolution;
 pub(crate) mod subtitles;
 
@@ -170,6 +171,8 @@ pub struct CachedDeviceHeads {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncLocalState {
+    #[serde(default)]
+    portable: portable::Mirror,
     pub version: u32,
     #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
     subtitles: SubtitlePreferences,
@@ -611,7 +614,14 @@ pub fn resolve_work_key(
             }
         }
     }
-    named
+    named.or_else(|| {
+        state
+            .portable
+            .fingerprints
+            .get(&game.id)
+            .filter(|s| valid_sha256(s))
+            .map(|s| format!("exe:{s}"))
+    })
 }
 
 /// Carries what is known about a set over to a new work key. Which revision
@@ -839,6 +849,10 @@ pub(crate) async fn set_subtitle_sync(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceHeadsDoc {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) portable_library: portable::PortableLibrary,
+    #[serde(default, skip_serializing_if = "portable::PortableSettings::is_empty")]
+    pub(crate) portable_settings: portable::PortableSettings,
     pub version: u32,
     #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
     pub(crate) subtitles: SubtitlePreferences,
@@ -998,6 +1012,7 @@ pub(crate) fn validate_device_heads(
     doc: &DeviceHeadsDoc,
     expected_device_id: &str,
 ) -> Result<(), String> {
+    portable::validate(doc)?;
     if doc.version != SYNC_SCHEMA_VERSION {
         return Err(format!(
             "unsupported device heads schema version {}",
@@ -1890,6 +1905,8 @@ fn empty_device_heads(identity: &DeviceIdentity) -> DeviceHeadsDoc {
         seq: 0,
         updated_at: library::now(),
         subtitles: SubtitlePreferences::default(),
+        portable_library: Default::default(),
+        portable_settings: Default::default(),
         play_history: BTreeMap::new(),
         works: BTreeMap::new(),
     }
@@ -2624,6 +2641,9 @@ pub(crate) fn sync_game_core_with_activity(
     is_game_running: &dyn Fn() -> bool,
     activity: Option<&crate::game_storage::Activity>,
 ) -> Result<GameSyncReport, String> {
+    if roots.game_folder.as_os_str().is_empty() {
+        return Err("game is unlinked".into());
+    }
     let _op_guard = lock_sync_op();
     let mut all = GameSyncReport {
         subtitles: Vec::new(),
@@ -2863,6 +2883,10 @@ fn prepare_publication(
     work_key: &str,
 ) -> Result<(), String> {
     with_sync_state_mut(data_dir, |state| {
+        if !transport.protected() || state.portable.disabled {
+            doc.portable_library.clear();
+            doc.portable_settings = Default::default();
+        }
         // A user can opt out while blobs transfer. Conflict resolution can
         // also start from a cached head that predates the current preferences.
         if !transport.protected() || !history::active(state) {
@@ -2996,6 +3020,7 @@ pub(crate) fn drop_unnamed_revisions(data_dir: &Path, grace: Duration) {
 /// Marks every CAS blob referenced by cached remote revisions (`saves-sync/rev-cache/`)
 /// as reachable so `save_sets::prune_and_gc` never deletes pending LAN inbox blobs.
 pub(crate) fn collect_sync_reachable_blobs(data_dir: &Path, reachable: &mut BTreeSet<String>) {
+    portable::reachable(data_dir, reachable);
     let dir = rev_cache_dir(data_dir);
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
@@ -3017,13 +3042,13 @@ pub(crate) fn collect_sync_reachable_blobs(data_dir: &Path, reachable: &mut BTre
     }
 }
 
-/// Builds a read-only `DeviceHeadsDoc` describing this device's currently
-/// persisted save-set heads and tombstones across `games`. Never touches live
-/// game directories; safe for passive LAN peer responses.
+/// Refresh portable metadata and describe persisted save heads for passive
+/// LAN readers. Never capture or materialize live saves here.
 pub(crate) fn build_local_device_heads_doc(
     data_dir: &Path,
     games: &[LibraryGame],
 ) -> Result<DeviceHeadsDoc, String> {
+    portable::capture(data_dir, games, true)?;
     let _guard = saves::lock_profiles();
     let identity = load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
     let state = load_sync_state(data_dir)?;
@@ -3039,6 +3064,9 @@ pub(crate) fn build_local_device_heads_doc(
         history::publish(&state, game, &work_key, &mut play_history);
         if let Some(data) = state.subtitles.portable(&game.id) {
             subtitles.games.insert(work_key.clone(), data.clone());
+        }
+        if game.folder.as_os_str().is_empty() {
+            continue;
         }
         let Ok(index) = ensure_game_sets(data_dir, &game.id, Some(work_key.clone())) else {
             continue;
@@ -3071,7 +3099,7 @@ pub(crate) fn build_local_device_heads_doc(
         }
     }
 
-    Ok(DeviceHeadsDoc {
+    let mut doc = DeviceHeadsDoc {
         version: SYNC_SCHEMA_VERSION,
         device_id: identity.device_id,
         device_name: identity.device_name,
@@ -3081,9 +3109,14 @@ pub(crate) fn build_local_device_heads_doc(
         seq: state.local_head_seq.max(1),
         updated_at: latest_updated,
         subtitles,
+        portable_library: Default::default(),
+        portable_settings: Default::default(),
         play_history,
         works,
-    })
+    };
+    portable::project(&mut doc, &state, true);
+    portable::validate(&doc)?;
+    Ok(doc)
 }
 
 fn passive_set_head(
@@ -3138,6 +3171,9 @@ pub(crate) fn load_local_remote_revision(
         let Some(work_key) = resolve_work_key(game, &state, &identity.device_id, None) else {
             continue;
         };
+        if game.folder.as_os_str().is_empty() {
+            continue;
+        }
         let Ok(index) = ensure_game_sets(data_dir, &game.id, Some(work_key.clone())) else {
             continue;
         };
@@ -3852,6 +3888,78 @@ mod tests {
         assert!(doc.play_history.is_empty());
     }
 
+    // spec: HOST-LIB-1 HOST-SAVE-8 HOST-SAVE-9 HOST-SAVE-10 HOST-SAVE-22
+    #[test]
+    fn portable_metadata_requires_protection_and_verified_covers() {
+        use crate::covers;
+        let mut t = MemorySyncTransport::new();
+        let mut a = TestDevice::new("source", "a", Some("v101"), b"EXE", 932);
+        let b = TestDevice::new("dest", "b", None, b"EXE", 932);
+        let data = &b.data_dir;
+        let mut lib = library::Library::load(data.clone()).unwrap();
+        a.game.vndb.as_mut().unwrap().cover = Some("local-source.jpg".into());
+        a.game.program_files = Some(a.game.folder.clone());
+        a.game.favorite = true;
+        let image = b"\x89PNG\r\n\x1a\ncover";
+        a.game.custom_cover =
+            Some(covers::store(&a.data_dir, "custom", "image/png", image).unwrap());
+        let games = std::slice::from_ref(&a.game);
+        let doc = build_local_device_heads_doc(&a.data_dir, games).unwrap();
+        let json = serde_json::to_string(&doc.portable_library).unwrap();
+        for s in [
+            "folder",
+            "programFiles",
+            "local-source.jpg",
+            "lastRun",
+            "custom-",
+        ] {
+            assert!(!json.contains(s))
+        }
+        assert!(json.contains("sha256"));
+        portable::send(&a.data_dir, &t, games).unwrap();
+        assert!(t.inner.lock().unwrap().heads.is_empty());
+        portable::stage(data, &t, &doc).unwrap();
+        portable::apply(data, &mut lib, &[]).unwrap();
+        assert!(lib.games.is_empty());
+        t.id = "mem:protected".into();
+        portable::send(&a.data_dir, &t, games).unwrap();
+        let mut invalid = serde_json::to_value(&doc).unwrap();
+        invalid["portableLibrary"]["vndb:v101"]["customCover"]["bytes"] =
+            serde_json::json!(2097153);
+        assert!(portable::stage(data, &t, &serde_json::from_value(invalid).unwrap()).is_err());
+        let blobs = t.inner.lock().unwrap().blobs.clone();
+        for raw in t.inner.lock().unwrap().blobs.values_mut() {
+            raw.push(1)
+        }
+        assert!(portable::stage(data, &t, &doc).is_err());
+        t.inner.lock().unwrap().blobs = blobs;
+        let mut docs = vec![];
+        portable::read(data, &t, &mut docs).unwrap();
+        portable::apply(data, &mut lib, &docs).unwrap();
+        assert_eq!(lib.games.len(), 1);
+        let g = &lib.games[0];
+        assert!(g.favorite && g.folder.as_os_str().is_empty());
+        assert_eq!(
+            fs::read(covers::directory(data).join(g.custom_cover.as_ref().unwrap())).unwrap(),
+            image
+        );
+        let id = g.id.clone();
+        lib.games[0].folder = b.game_dir.clone();
+        lib.games[0].exe = "alternate.exe".into();
+        portable::stage(data, &t, &doc).unwrap();
+        portable::apply(data, &mut lib, &docs).unwrap();
+        assert_eq!(lib.games[0].id, id);
+        assert_eq!(lib.games[0].exe, "alternate.exe");
+        assert_eq!(lib.games[0].folder, b.game_dir);
+        with_sync_state_mut(data, |s| s.portable.disabled = true).unwrap();
+        assert!(
+            build_local_device_heads_doc(data, &lib.games)
+                .unwrap()
+                .portable_library
+                .is_empty()
+        );
+    }
+
     // spec: HOST-VNDB-8
     #[test]
     fn history_defaults_on_is_protected_and_deduplicated() {
@@ -4373,6 +4481,8 @@ mod tests {
             seq: 1,
             updated_at: 10,
             subtitles: SubtitlePreferences::default(),
+            portable_library: Default::default(),
+            portable_settings: Default::default(),
             play_history: BTreeMap::new(),
             works: BTreeMap::new(),
         };

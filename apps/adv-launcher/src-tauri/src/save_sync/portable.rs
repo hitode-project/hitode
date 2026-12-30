@@ -1,0 +1,800 @@
+//! Portable library metadata has no local roots, executable paths or launch options.
+//! Background reads stage verified rows. Only the library owner applies them.
+mod settings;
+use super::*;
+use crate::{
+    covers,
+    metadata::{Novel, Work},
+};
+use serde_json::Value;
+pub(crate) use settings::{PortableSettings, PortableSettingsInput};
+use tauri::{AppHandle, Manager};
+
+const SETTINGS_LIMIT: usize = 128 * 1024;
+const LIBRARY_LIMIT: usize = 512 * 1024;
+const COVER_LIMIT: usize = 2 * 1024 * 1024;
+const HEAD_LIMIT: usize = 4 * 1024 * 1024 - 4096;
+
+fn fits(value: &impl Serialize, limit: usize) -> bool {
+    serde_json::to_vec(value).is_ok_and(|v| v.len() <= limit)
+}
+
+pub(crate) type PortableLibrary = BTreeMap<String, Entry>;
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Entry {
+    title: String,
+    title_updated_at: u64,
+    favorite: bool,
+    favorite_updated_at: u64,
+    nsfw: bool,
+    nsfw_updated_at: u64,
+    order: usize,
+    added_at: u64,
+    updated_at: u64,
+    exe: String,
+    codepage: u32,
+    vndb: Option<Value>,
+    works: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_cover: Option<PortableCoverRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exe_fingerprint: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PortableCoverRef {
+    sha256: String,
+    mime: String,
+    bytes: usize,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Mirror {
+    pub(super) disabled: bool,
+    library: PortableLibrary,
+    settings: PortableSettings,
+    pending: PortableLibrary,
+    pub(super) fingerprints: BTreeMap<String, String>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PortableSyncResult {
+    sync_library: bool,
+    portable_settings: PortableSettings,
+    added_games: usize,
+    updated_games: usize,
+    subtitles: BTreeMap<String, Vec<SharedSubtitles>>,
+    work_keys: BTreeMap<String, String>,
+    errors: Vec<String>,
+}
+
+fn local_cover(data: &Path, name: &str) -> Option<PortableCoverRef> {
+    let mime = covers::content_type(name)?;
+    let path = covers::directory(data).join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > COVER_LIMIT as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    covers::validate(mime, &bytes).ok()?;
+    let (sha256, _) = CasStore::new(data).put_blob(name, &bytes).ok()?;
+    Some(PortableCoverRef {
+        sha256,
+        mime: mime.into(),
+        bytes: bytes.len(),
+    })
+}
+
+impl PortableCoverRef {
+    fn verify(&self, data: &Path, source: Option<&dyn SyncTransport>) -> Result<Vec<u8>, String> {
+        if !(1..=COVER_LIMIT).contains(&self.bytes) || !valid_sha256(&self.sha256) {
+            return Err("Invalid cover".into());
+        }
+        let cas = CasStore::new(data);
+        let raw = cas.get_raw_blob(&self.sha256).or_else(|_| {
+            source
+                .filter(|t| t.protected())
+                .ok_or("Missing cover")?
+                .get_blob(&self.sha256)
+        })?;
+        if raw.len() > COVER_LIMIT + 1 {
+            return Err("Oversized cover".into());
+        }
+        let bytes = CasStore::verify_bounded_blob(&self.sha256, &raw, self.bytes)?;
+        if bytes.len() != self.bytes {
+            return Err("Incorrect cover size".into());
+        }
+        covers::validate(&self.mime, &bytes)?;
+        cas.put_raw_blob(&self.sha256, &raw)?;
+        Ok(bytes)
+    }
+}
+
+fn portable_title(title: &str) -> bool {
+    !title.trim().is_empty()
+        && title.len() <= 1024
+        && !title.contains('\\')
+        && !title.starts_with(['/', '~'])
+        && !title.contains(":/")
+        && !title.chars().any(char::is_control)
+}
+
+fn filename(exe: &str) -> bool {
+    exe.len() <= 255
+        && !exe.contains(['/', char::from(92), ':'])
+        && !exe.chars().any(char::is_control)
+        && exe.to_ascii_lowercase().ends_with(".exe")
+}
+
+impl Entry {
+    fn metadata(&mut self, mut novel: Option<Novel>, mut works: Vec<Work>) {
+        if let Some(v) = &mut novel {
+            v.cover = None
+        }
+        self.vndb = novel.and_then(|v| serde_json::to_value(v).ok());
+        self.works = works
+            .iter_mut()
+            .filter_map(|w| {
+                w.cover = None;
+                w.banner = None;
+                serde_json::to_value(w).ok()
+            })
+            .collect();
+    }
+    fn novel(&self) -> Option<Novel> {
+        self.vndb
+            .clone()
+            .and_then(|v| serde_json::from_value::<Novel>(v).ok())
+            .filter(|v| {
+                v.id.strip_prefix('v')
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            })
+    }
+    fn works(&self) -> Vec<Work> {
+        self.works
+            .iter()
+            .filter_map(|v| serde_json::from_value::<Work>(v.clone()).ok())
+            .filter(|w| valid_work_key(&w.id))
+            .collect()
+    }
+    fn merge(&mut self, next: &Self) {
+        let mut row = if next.updated_at > self.updated_at {
+            next.clone()
+        } else {
+            self.clone()
+        };
+        let title = if (next.title_updated_at, &next.title) > (self.title_updated_at, &self.title) {
+            next
+        } else {
+            &*self
+        };
+        row.title.clone_from(&title.title);
+        row.title_updated_at = title.title_updated_at;
+        (row.favorite_updated_at, row.favorite) = (self.favorite_updated_at, self.favorite)
+            .max((next.favorite_updated_at, next.favorite));
+        (row.nsfw_updated_at, row.nsfw) =
+            (self.nsfw_updated_at, self.nsfw).max((next.nsfw_updated_at, next.nsfw));
+        *self = row;
+    }
+}
+
+pub(crate) fn enabled(state: &SyncLocalState) -> bool {
+    !state.portable.disabled
+}
+
+pub(crate) fn fingerprint(state: &SyncLocalState, key: &str) -> Option<String> {
+    state.portable.library.get(key)?.exe_fingerprint.clone()
+}
+
+pub(super) fn capture(data: &Path, games: &[LibraryGame], full: bool) -> Result<(), String> {
+    let own = load_or_create_device_identity(data)
+        .map_err(|e| e.to_string())?
+        .device_id;
+    let state = load_sync_state(data)?;
+    if state.portable.disabled {
+        return Ok(());
+    }
+    let mut rows = PortableLibrary::new();
+    let mut fingerprints = if full {
+        BTreeMap::new()
+    } else {
+        state.portable.fingerprints.clone()
+    };
+    for (order, g) in games.iter().enumerate() {
+        if g.setup.is_some() || !filename(&g.exe) || !portable_title(&g.title) {
+            continue;
+        }
+        let Some(key) = resolve_work_key(g, &state, &own, None) else {
+            continue;
+        };
+        let old = state.portable.library.get(&key);
+        let start = g.added_at.max(1);
+        let now = library::now();
+        let stamp = |same: bool, time: u64| {
+            if same {
+                time
+            } else {
+                now.max(time.saturating_add(1))
+            }
+        };
+        let mut row = Entry {
+            title: g.title.clone(),
+            favorite: g.favorite,
+            nsfw: g.nsfw,
+            exe: g.exe.clone(),
+            codepage: g.codepage,
+            title_updated_at: old.map_or(start, |o| stamp(o.title == g.title, o.title_updated_at)),
+            favorite_updated_at: old.map_or(start, |o| {
+                stamp(o.favorite == g.favorite, o.favorite_updated_at)
+            }),
+            nsfw_updated_at: old.map_or(start, |o| stamp(o.nsfw == g.nsfw, o.nsfw_updated_at)),
+            updated_at: old.map_or(start, |o| o.updated_at),
+            added_at: g.added_at,
+            order: if full {
+                order
+            } else {
+                old.map_or(order, |o| o.order)
+            },
+            custom_cover: g.custom_cover.as_deref().and_then(|n| local_cover(data, n)),
+            exe_fingerprint: if g.folder.as_os_str().is_empty() {
+                old.and_then(|o| o.exe_fingerprint.clone())
+            } else {
+                compute_launch_fingerprint(&g.folder.join(&g.exe), g.codepage)
+                    .ok()
+                    .map(|f| f.exe_sha256)
+                    .or_else(|| old.and_then(|o| o.exe_fingerprint.clone()))
+            },
+            ..Default::default()
+        };
+        row.metadata(g.vndb.clone(), g.works.clone());
+        if old.is_some_and(|o| o != &row) {
+            row.updated_at = stamp(false, row.updated_at)
+        }
+        if let Some(hash) = &row.exe_fingerprint {
+            fingerprints.insert(g.id.clone(), hash.clone());
+        }
+        rows.entry(key).or_insert(row);
+    }
+    let _guard = lock_sync_state();
+    let mut current = load_sync_state_unlocked(data)?;
+    if current.portable.disabled || current.portable.library != state.portable.library {
+        return Ok(());
+    }
+    if !full {
+        for (key, row) in state.portable.library {
+            rows.entry(key).or_insert(row);
+        }
+    }
+    let rows = bounded(rows);
+    if rows != current.portable.library || fingerprints != current.portable.fingerprints {
+        current.portable.fingerprints = fingerprints;
+        current.portable.library = rows;
+        current.local_head_seq = current.local_head_seq.max(1).saturating_add(1);
+        save_sync_state_unlocked(data, &current).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn bounded(rows: PortableLibrary) -> PortableLibrary {
+    let mut left = LIBRARY_LIMIT - 2;
+    rows.into_iter()
+        .filter(|(k, v)| {
+            let size = serde_json::to_vec(v).map_or(usize::MAX, |b| b.len() + k.len() + 4);
+            if size > left {
+                return false;
+            }
+            left -= size;
+            true
+        })
+        .collect()
+}
+
+pub(crate) fn validate(doc: &DeviceHeadsDoc) -> Result<(), String> {
+    if !fits(&doc.portable_library, LIBRARY_LIMIT)
+        || !fits(&doc.portable_settings, SETTINGS_LIMIT)
+        || !fits(doc, 4 * 1024 * 1024)
+    {
+        return Err("Oversized device metadata".into());
+    }
+    Ok(())
+}
+pub(super) fn project(doc: &mut DeviceHeadsDoc, state: &SyncLocalState, protected: bool) -> bool {
+    let old = std::mem::take(&mut doc.portable_library);
+    let settings = std::mem::take(&mut doc.portable_settings);
+    if protected && !state.portable.disabled {
+        doc.portable_library.clone_from(&state.portable.library);
+        doc.portable_settings.clone_from(&state.portable.settings);
+        if !fits(doc, HEAD_LIMIT) {
+            doc.portable_library.clear();
+        }
+        if !fits(doc, HEAD_LIMIT) {
+            doc.portable_settings = Default::default();
+        }
+    }
+    old != doc.portable_library || settings != doc.portable_settings
+}
+pub(super) fn upload(
+    data: &Path,
+    t: &dyn SyncTransport,
+    doc: &DeviceHeadsDoc,
+) -> Result<(), String> {
+    if !t.protected() || t.is_local_only() {
+        return Ok(());
+    }
+    let keys: Vec<_> = doc
+        .portable_library
+        .values()
+        .filter_map(|r| r.custom_cover.as_ref().map(|c| c.sha256.clone()))
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let found = t.existing_blobs(&keys)?;
+    for key in keys {
+        if !found.contains(&key) {
+            t.put_blob(&key, &CasStore::new(data).get_raw_blob(&key)?)?
+        }
+    }
+    Ok(())
+}
+pub(super) fn reachable(data: &Path, out: &mut BTreeSet<String>) {
+    if let Ok(state) = load_sync_state(data) {
+        for row in state
+            .portable
+            .library
+            .values()
+            .chain(state.portable.pending.values())
+        {
+            if let Some(c) = &row.custom_cover {
+                out.insert(c.sha256.clone());
+            }
+        }
+    }
+}
+
+pub(crate) struct Downloaded {
+    rows: PortableLibrary,
+    settings: PortableSettings,
+}
+
+pub(crate) fn stage(
+    data: &Path,
+    t: &dyn SyncTransport,
+    doc: &DeviceHeadsDoc,
+) -> Result<(), String> {
+    if let Some(downloaded) = download(data, t, doc)? {
+        downloaded.store(data)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn download(
+    data: &Path,
+    t: &dyn SyncTransport,
+    doc: &DeviceHeadsDoc,
+) -> Result<Option<Downloaded>, String> {
+    download_with(data, t, doc, |_| true)
+}
+
+pub(crate) fn download_with(
+    data: &Path,
+    t: &dyn SyncTransport,
+    doc: &DeviceHeadsDoc,
+    mut reserve: impl FnMut(usize) -> bool,
+) -> Result<Option<Downloaded>, String> {
+    if !t.protected() || (doc.portable_library.is_empty() && doc.portable_settings.is_empty()) {
+        return Ok(None);
+    }
+    validate(doc)?;
+    if load_sync_state(data)?.portable.disabled {
+        return Ok(None);
+    }
+    let mut rows = PortableLibrary::new();
+    for (key, incoming) in &doc.portable_library {
+        if !valid_work_key(key)
+            || !filename(&incoming.exe)
+            || !portable_title(&incoming.title)
+            || !matches!(incoming.codepage, 932 | 936 | 950)
+        {
+            continue;
+        }
+        let mut row = incoming.clone();
+        row.metadata(incoming.novel(), incoming.works());
+        row.exe_fingerprint = row.exe_fingerprint.filter(|hash| valid_sha256(hash));
+        if let Some(c) = &row.custom_cover {
+            if !CasStore::new(data).has_valid_blob(&c.sha256) && !reserve(c.bytes.saturating_add(1))
+            {
+                return Ok(None);
+            }
+            c.verify(data, Some(t))?;
+        }
+        rows.insert(key.clone(), row);
+    }
+    Ok(Some(Downloaded {
+        rows,
+        settings: doc.portable_settings.clone(),
+    }))
+}
+
+impl Downloaded {
+    pub(crate) fn store(self, data: &Path) -> Result<(), String> {
+        let Self { rows, settings } = self;
+        with_sync_state_mut(data, |state| {
+            if state.portable.disabled {
+                return;
+            }
+            let before = state.portable.settings.clone();
+            state.portable.settings.merge(&settings);
+            if before != state.portable.settings {
+                state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+            }
+            let mut pending = std::mem::take(&mut state.portable.pending);
+            for (key, row) in rows {
+                pending
+                    .entry(key)
+                    .and_modify(|e| e.merge(&row))
+                    .or_insert(row);
+            }
+            state.portable.pending = bounded(pending);
+        })
+    }
+}
+
+fn attach(g: &mut LibraryGame, row: &Entry, new: bool) {
+    let novel = row.novel();
+    if new || (g.vndb.is_none() && g.works.is_empty()) {
+        g.vndb = novel;
+        g.works = row.works();
+        return;
+    }
+    if let Some(v) = novel
+        && g.vndb.is_none()
+        && crate::metadata::work_keys(g).contains(&format!("vndb:{}", v.id))
+    {
+        g.vndb = Some(v);
+    }
+    for w in row.works() {
+        if g.works.iter().any(|old| old.source == w.source) {
+            continue;
+        }
+        if let Some(v) = &g.vndb {
+            if w.vndb.as_ref() != Some(&v.id) {
+                continue;
+            }
+        } else if !g.works.iter().any(|old| old.joined(&w)) {
+            continue;
+        }
+        g.works.push(w);
+    }
+}
+
+pub(super) fn apply(
+    data: &Path,
+    lib: &mut library::Library,
+    docs: &[DeviceHeadsDoc],
+) -> Result<PortableSyncResult, String> {
+    capture(data, &lib.games, true)?;
+    let own = load_or_create_device_identity(data)
+        .map_err(|e| e.to_string())?
+        .device_id;
+    let _guard = lock_sync_state();
+    let mut state = load_sync_state_unlocked(data)?;
+    let mut result = PortableSyncResult {
+        sync_library: !state.portable.disabled,
+        ..Default::default()
+    };
+    if state.portable.disabled {
+        return Ok(result);
+    }
+    let mut games = lib.games.clone();
+    let mut keys = BTreeMap::new();
+    for (i, g) in games.iter().enumerate() {
+        if let Some(k) = resolve_work_key(g, &state, &own, None) {
+            keys.entry(k).or_insert(i);
+            if !state.work_key_overrides.contains_key(&g.id) {
+                for alias in crate::metadata::work_keys(g) {
+                    keys.entry(alias).or_insert(i);
+                }
+            }
+        }
+    }
+    let mut rows: Vec<_> = std::mem::take(&mut state.portable.pending)
+        .into_iter()
+        .collect();
+    rows.sort_by_key(|(_, row)| row.order);
+    for (key, remote) in rows {
+        let existing = keys.get(&key).copied();
+        let mut row = remote.clone();
+        if let Some(local) = state.portable.library.get(&key) {
+            row = local.clone();
+            row.merge(&remote)
+        }
+        let new = existing.is_none();
+        let index = if let Some(i) = existing {
+            i
+        } else {
+            let mut bytes = [0; 8];
+            getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+            let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            games.push(LibraryGame {
+                id,
+                exe: row.exe.clone(),
+                codepage: row.codepage,
+                added_at: row.added_at,
+                ..Default::default()
+            });
+            result.added_games += 1;
+            games.len() - 1
+        };
+        let g = &mut games[index];
+        let before = serde_json::to_value(&*g).ok();
+        g.title.clone_from(&row.title);
+        g.favorite = row.favorite;
+        g.nsfw = row.nsfw;
+        attach(g, &row, new);
+        if new && let Some(hash) = &row.exe_fingerprint {
+            state
+                .portable
+                .fingerprints
+                .insert(g.id.clone(), hash.clone());
+        }
+        if new && !crate::metadata::work_keys(g).contains(&key) {
+            state.work_key_overrides.insert(g.id.clone(), key.clone());
+        }
+        if let Some(cp) = state.portable.settings.codepage(&key) {
+            g.codepage = cp;
+        } else if g.folder.as_os_str().is_empty() {
+            g.codepage = row.codepage;
+        }
+        if row.custom_cover.is_none()
+            && state.portable.library.get(&key).is_some_and(|local| {
+                local.custom_cover.is_some() && row.updated_at > local.updated_at
+            })
+        {
+            g.custom_cover = None;
+        }
+        if let Some(cover) = &row.custom_cover {
+            let bytes = cover.verify(data, None)?;
+            g.custom_cover =
+                Some(covers::store(data, &g.id, &cover.mime, &bytes).map_err(|e| e.to_string())?);
+        }
+        if !new && serde_json::to_value(&*g).ok() != before {
+            result.updated_games += 1;
+        }
+        if !state.work_key_overrides.contains_key(&g.id) {
+            for alias in crate::metadata::work_keys(g) {
+                keys.entry(alias).or_insert(index);
+            }
+        }
+        keys.insert(key.clone(), index);
+        state.portable.library.insert(key, row);
+    }
+    for g in &games {
+        let Some(key) = resolve_work_key(g, &state, &own, None) else {
+            continue;
+        };
+        history::receive(&mut state, g, &key, docs, &own);
+        for doc in docs {
+            if let Some(game) = doc.subtitles.games.get(&key) {
+                result
+                    .subtitles
+                    .entry(g.id.clone())
+                    .or_default()
+                    .push(SharedSubtitles {
+                        game: game.clone(),
+                        global: doc.subtitles.global.clone(),
+                    });
+            }
+        }
+        result.work_keys.insert(g.id.clone(), key);
+    }
+    if result.added_games + result.updated_games > 0 {
+        std::mem::swap(&mut games, &mut lib.games);
+        if let Err(e) = lib.save() {
+            lib.games = games;
+            return Err(e.to_string());
+        }
+        state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+    }
+    state.portable.library = bounded(state.portable.library);
+    save_sync_state_unlocked(data, &state).map_err(|e| e.to_string())?;
+    result.portable_settings = state.portable.settings;
+    Ok(result)
+}
+
+pub(crate) fn apply_pending(app: &AppHandle) -> Result<(), String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if !load_sync_state(&data)?.portable.pending.is_empty() {
+        apply(
+            &data,
+            &mut app.state::<Mutex<library::Library>>().lock().unwrap(),
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn read(
+    data: &Path,
+    t: &dyn SyncTransport,
+    out: &mut Vec<DeviceHeadsDoc>,
+) -> Result<(), String> {
+    if !t.protected() {
+        return Ok(());
+    }
+    let own = load_or_create_device_identity(data)
+        .map_err(|e| e.to_string())?
+        .device_id;
+    let mut cache = load_sync_state(data)?.remote_head_cache;
+    for doc in fetch_all_device_heads(t, &own, false, &mut cache)? {
+        stage(data, t, &doc)?;
+        out.push(doc)
+    }
+    Ok(())
+}
+
+pub(super) fn send(
+    data: &Path,
+    t: &dyn SyncTransport,
+    games: &[LibraryGame],
+) -> Result<(), String> {
+    if !t.protected() {
+        return Ok(());
+    }
+    let own = load_or_create_device_identity(data).map_err(|e| e.to_string())?;
+    let mut state = load_sync_state(data)?;
+    let mut doc = fetch_self_device_heads(t, &own, &mut state.remote_head_cache)?;
+    let key = cache_key(t.transport_id(), &own.device_id);
+    let seen = Seen::of(state.remote_head_cache.get(&key));
+    let local = build_local_device_heads_doc(data, games)?;
+    let before = (doc.play_history.clone(), doc.subtitles.clone());
+    doc.play_history = local.play_history;
+    doc.subtitles = local.subtitles;
+    let changed = project(&mut doc, &load_sync_state(data)?, true);
+    if !changed && before.0 == doc.play_history && before.1 == doc.subtitles {
+        return Ok(());
+    }
+    upload(data, t, &doc)?;
+    with_sync_state_mut(data, |state| {
+        if state.portable.disabled {
+            doc.portable_library.clear();
+            doc.portable_settings = Default::default()
+        }
+        state.local_head_seq = state.local_head_seq.max(doc.seq).saturating_add(1);
+        doc.seq = state.local_head_seq;
+        doc.updated_at = library::now();
+    })?;
+    validate(&doc)?;
+    match t.put_device_heads(&doc, seen)? {
+        HeadPut::Changed => Err("Repository changed during publication".into()),
+        _ => Ok(()),
+    }
+}
+
+fn run(
+    app: AppHandle,
+    input: Option<PortableSettingsInput>,
+    peer: Option<Option<String>>,
+) -> Result<PortableSyncResult, String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let store = app.state::<Mutex<library::Library>>();
+    let mut docs = Vec::new();
+    let mut errors = Vec::new();
+    if !load_sync_state(&data)?.portable.disabled {
+        if let Some(input) = input {
+            with_sync_state_mut(&data, |state| {
+                state.portable.settings.ingest(input, library::now())?;
+                state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+                Ok::<_, String>(())
+            })??;
+            let games = store.lock().unwrap().games.clone();
+            capture(&data, &games, true)?;
+            errors.extend(crate::sync_cloud::portable_sources(&data, true, |t| {
+                send(&data, t, &games)
+            })?);
+        }
+        if let Some(peer) = peer {
+            let cfg = crate::sync_lan::load_lan_config(&data)?;
+            if let Some(id) = peer {
+                let t = crate::sync_lan::LanPeerTransport::for_portable(&data, &id)?;
+                read(&data, &t, &mut docs)?;
+            } else {
+                if cfg.enabled {
+                    for peer in cfg.peers {
+                        if let Err(e) =
+                            crate::sync_lan::LanPeerTransport::for_portable(&data, &peer.device_id)
+                                .and_then(|t| read(&data, &t, &mut docs))
+                        {
+                            errors.push(e)
+                        }
+                    }
+                }
+                errors.extend(crate::sync_cloud::portable_sources(&data, false, |t| {
+                    read(&data, t, &mut docs)
+                })?);
+            }
+        }
+    }
+    let mut result = apply(&data, &mut store.lock().unwrap(), &docs)?;
+    result.errors = errors;
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) async fn save_sync_portable_state(app: AppHandle) -> Result<PortableSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run(app, None, None))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub(crate) async fn save_sync_portable_publish(
+    app: AppHandle,
+    settings: PortableSettingsInput,
+) -> Result<PortableSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run(app, Some(settings), None))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub(crate) async fn save_sync_pull_portable(
+    app: AppHandle,
+    peer_id: Option<String>,
+) -> Result<PortableSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run(app, None, Some(peer_id)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub(crate) fn save_sync_set_library_sync_enabled(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    with_sync_state_mut(&data, |state| {
+        state.portable.disabled = !enabled;
+        if !enabled {
+            state.portable.pending.clear();
+        }
+        state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+    })
+}
+
+// spec: HOST-SAVE-8 HOST-SAVE-10 HOST-SAVE-22
+#[test]
+fn independent_edits_and_bounded_projection() {
+    let mut old = Entry {
+        title: "Local".into(),
+        title_updated_at: 30,
+        nsfw: true,
+        nsfw_updated_at: 20,
+        ..Default::default()
+    };
+    let new = Entry {
+        title: "Remote".into(),
+        title_updated_at: 10,
+        nsfw_updated_at: 50,
+        favorite: true,
+        favorite_updated_at: 40,
+        updated_at: 50,
+        ..Default::default()
+    };
+    old.merge(&new);
+    assert_eq!(old.title, "Local");
+    assert!(old.favorite && !old.nsfw);
+    let rows = bounded(
+        (0..1000)
+            .map(|n| {
+                (
+                    format!("vndb:v{n}"),
+                    Entry {
+                        title: "a".repeat(1024),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+    );
+    assert!(!rows.is_empty() && rows.len() < 1000 && fits(&rows, LIBRARY_LIMIT));
+}

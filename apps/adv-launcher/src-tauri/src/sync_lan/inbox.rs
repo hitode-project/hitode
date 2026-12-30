@@ -103,6 +103,8 @@ impl Record {
         old.platform.clone_from(&doc.platform);
         old.seq = doc.seq;
         old.updated_at = old.updated_at.max(doc.updated_at);
+        old.portable_library.clone_from(&doc.portable_library);
+        old.portable_settings.clone_from(&doc.portable_settings);
         old.subtitles.merge_push(doc);
         old.play_history
             .retain(|key, _| !doc.works.contains_key(key));

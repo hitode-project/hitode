@@ -2510,6 +2510,50 @@ fn sign_aws_v4(
 // High-level Cloud Transport Factory & Sync Entrypoints
 // ---------------------------------------------------------------------------
 
+pub(crate) fn portable_sources(
+    data: &Path,
+    create: bool,
+    mut visit: impl FnMut(&dyn SyncTransport) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    let mut errors = Vec::new();
+    if !load_cloud_config(data).enabled {
+        return Ok(errors);
+    }
+    for dir in std::iter::once(data.to_owned()).chain(profiles::directories(data)?) {
+        let result = (|| {
+            let (cfg, secrets) = {
+                let _guard = lock_cloud_state();
+                let cfg = read_config(&dir);
+                if !cfg.enabled || cfg.paused || !cfg.encrypt {
+                    return Ok(());
+                }
+                (cfg, load_cloud_secrets_unlocked(&dir)?.0)
+            };
+            let t = build_transport_from(
+                data,
+                &cfg,
+                &secrets,
+                Some(dir),
+                Duration::from_secs(3),
+                Duration::from_secs(8),
+            )?;
+            if create {
+                t.ensure_repo()?;
+            } else {
+                t.ensure_existing_repo()?;
+            }
+            if t.protected() {
+                visit(&t)?;
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(e) = result {
+            errors.push(e)
+        }
+    }
+    Ok(errors)
+}
+
 fn build_active_cloud_transport(
     data_dir: &Path,
     connect_timeout: Duration,
@@ -3450,7 +3494,7 @@ pub async fn save_sync_game_cloud(
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
         let activity = app_clone.state::<crate::game_storage::Activity>();
         let is_running = || activity.is_busy();
-        crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+        let report = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
             sync_game_over_cloud_with_app(
                 Some(&app_clone),
                 &game,
@@ -3460,7 +3504,11 @@ pub async fn save_sync_game_cloud(
                 Some(&activity),
                 is_quick,
             )
-        })
+        })?;
+        if !is_running() {
+            save_sync::portable::apply_pending(&app_clone)?;
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4605,6 +4653,8 @@ mod tests {
         );
         let cloud = RepositoryTransport::new(Box::new(store.unwrap()), None, None, false, None);
         let doc = |seq| DeviceHeadsDoc {
+            portable_library: Default::default(),
+            portable_settings: Default::default(),
             play_history: BTreeMap::new(),
             subtitles: Default::default(),
             version: SYNC_SCHEMA_VERSION,

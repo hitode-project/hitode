@@ -68,6 +68,9 @@ fn launch_paths(
     main: &str,
     selected: Option<&str>,
 ) -> io::Result<(PathBuf, PathBuf)> {
+    if folder.as_os_str().is_empty() {
+        return Err(io::Error::other("game is unlinked"));
+    }
     let folder = folder.canonicalize()?;
     let program = entry(&folder, main)?;
     let target = match selected {

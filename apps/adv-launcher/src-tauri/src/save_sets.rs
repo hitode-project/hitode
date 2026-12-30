@@ -968,6 +968,13 @@ impl<'a> CasStore<'a> {
     }
 
     pub(crate) fn verify_encoded_blob(expected_sha: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+        Self::verify_bounded_blob(expected_sha, raw, MAX_BLOB_BYTES)
+    }
+    pub(crate) fn verify_bounded_blob(
+        expected_sha: &str,
+        raw: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
         if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid blob sha256: {expected_sha}"));
         }
@@ -976,7 +983,7 @@ impl<'a> CasStore<'a> {
             .ok_or_else(|| format!("empty corrupt blob {expected_sha}"))?;
         let plain = match header {
             BLOB_HEADER_RAW => {
-                if payload.len() > MAX_BLOB_BYTES {
+                if payload.len() > limit {
                     return Err(format!(
                         "blob {expected_sha} exceeds single-blob limit ({} bytes)",
                         payload.len()
@@ -985,7 +992,7 @@ impl<'a> CasStore<'a> {
                 payload.to_vec()
             }
             BLOB_HEADER_DEFLATE => {
-                miniz_oxide::inflate::decompress_to_vec_with_limit(payload, MAX_BLOB_BYTES)
+                miniz_oxide::inflate::decompress_to_vec_with_limit(payload, limit)
                     .map_err(|e| format!("inflate blob {expected_sha}: {e:?}"))?
             }
             other => return Err(format!("unknown blob header {other} for {expected_sha}")),

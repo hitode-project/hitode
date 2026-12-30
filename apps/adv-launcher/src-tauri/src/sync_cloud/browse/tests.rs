@@ -51,6 +51,8 @@ fn fixture() -> (TestCloudDevice, PathBuf, RepositoryTransport) {
         updated_at: 1,
         works: BTreeMap::new(),
         subtitles: Default::default(),
+        portable_library: Default::default(),
+        portable_settings: Default::default(),
         play_history: Default::default(),
     };
     for (i, (work, set)) in [

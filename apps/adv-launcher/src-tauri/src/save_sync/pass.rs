@@ -68,7 +68,17 @@ pub(super) fn run(
     docs.push(doc.clone());
     doc.device_name.clone_from(&snap.identity.device_name);
     doc.platform.clone_from(&snap.identity.platform);
-    let (dirty, subtitles) = share_metadata(game, transport, &snap, &state, &mut doc, &docs);
+    let (mut dirty, subtitles) = share_metadata(game, transport, &snap, &state, &mut doc, &docs);
+    if transport.protected() && !state.portable.disabled {
+        portable::capture(data_dir, std::slice::from_ref(game), false)?;
+        for remote in &docs {
+            if remote.device_id != snap.identity.device_id {
+                let _ = portable::stage(data_dir, transport, remote);
+            }
+        }
+        state.portable = load_sync_state(data_dir)?.portable;
+    }
+    dirty |= portable::project(&mut doc, &state, transport.protected());
     report.subtitles = subtitles;
     let mut pass = Pass {
         game,
@@ -308,6 +318,8 @@ impl Pass<'_> {
         if !dirty_self_doc {
             return Ok(None);
         }
+        portable::project(&mut self.doc, &self.state, self.transport.protected());
+        portable::upload(data_dir, self.transport, &self.doc)?;
         prepare_publication(
             data_dir,
             &mut self.doc,

@@ -1633,6 +1633,9 @@ pub fn static_candidates(
     now_ms: u64,
 ) -> Vec<TrackedCandidate> {
     let mut out = Vec::new();
+    if game_folder.as_os_str().is_empty() {
+        return out;
+    }
     let mut dir_hits: Vec<(bool, std::time::SystemTime, String)> = Vec::new();
     if let Ok(entries) = fs::read_dir(game_folder) {
         for entry in entries.flatten() {
@@ -2093,6 +2096,7 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
         let is_unsynced = crate::save_sets::load_existing_active_set_meta(&data_dir, &game_id)
             .is_none_or(|meta| meta.head_rev.is_none());
         if !is_busy
+            && !game.folder.as_os_str().is_empty()
             && is_unsynced
             && !crate::save_sets::has_temporary_revert(&data_dir, &game_id)
             && crate::save_sets::load_pending_tx(&data_dir, &game_id).is_none()

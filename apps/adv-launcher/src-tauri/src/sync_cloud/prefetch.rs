@@ -1,6 +1,7 @@
 //! Idle reads warm immutable content only. Heads guide the pass but never
 //! acknowledge delivery, change local lineage or initialize a repository.
 use super::*;
+use crate::save_sync::portable::{self, Downloaded};
 use crate::{game_storage::Activity, save_sets::CasStore};
 use std::sync::{
     Arc,
@@ -138,6 +139,7 @@ fn inspect(
     works: &[String],
     own: &str,
     budget: &Arc<Budget>,
+    metadata: &mut Vec<Downloaded>,
 ) -> Result<(), String> {
     let (cfg, sec) = {
         let _guard = lock_cloud_state();
@@ -175,6 +177,9 @@ fn inspect(
             continue;
         };
         save_sync::validate_device_heads(&doc, &device)?;
+        if let Ok(Some(packet)) = portable::download(data, &source, &doc) {
+            metadata.push(packet);
+        }
         for work in works {
             if let Some(sets) = doc.works.get(work) {
                 for head in sets.values().filter(|head| head.deleted_at.is_none()) {
@@ -195,14 +200,15 @@ pub(super) fn pass(
     activity: &Activity,
     count: usize,
     bytes: usize,
-) -> Result<(), String> {
+) -> Result<Vec<Downloaded>, String> {
+    let mut metadata = Vec::new();
     let budget = Arc::new(Budget {
         activity: activity.clone(),
         deadline: Instant::now() + TIME,
         remaining: AtomicUsize::new(bytes),
     });
     if !budget.available() || !profiles::has_active(data, &load_cloud_config(data)) {
-        return Ok(());
+        return Ok(metadata);
     }
     let state = save_sync::load_sync_state(data)?;
     let own = save_sync::load_or_create_device_identity(data)
@@ -226,15 +232,15 @@ pub(super) fn pass(
             works.push(key);
         }
     }
-    if !works.is_empty() {
+    if !works.is_empty() || portable::enabled(&state) {
         for dir in std::iter::once(data.to_owned()).chain(profiles::directories(data)?) {
             if !budget.available() {
                 break;
             }
-            let _ = inspect(data, &dir, &works, &own, &budget);
+            let _ = inspect(data, &dir, &works, &own, &budget, &mut metadata);
         }
     }
-    Ok(())
+    Ok(metadata)
 }
 
 pub(crate) fn prefetch_recent_games(app: &tauri::AppHandle) -> Result<(), String> {
@@ -253,7 +259,14 @@ pub(crate) fn prefetch_recent_games(app: &tauri::AppHandle) -> Result<(), String
         .unwrap()
         .games
         .clone();
-    pass(&data, &games, &activity, MAX_GAMES, MAX_BYTES)
+    let packets = pass(&data, &games, &activity, MAX_GAMES, MAX_BYTES)?;
+    for packet in packets {
+        packet.store(&data)?;
+    }
+    if !activity.is_busy() {
+        portable::apply_pending(app)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

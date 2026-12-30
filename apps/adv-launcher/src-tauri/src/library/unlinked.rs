@@ -56,7 +56,11 @@ pub(super) fn preview(
             let hash = key
                 .as_deref()
                 .and_then(|k| k.strip_prefix("exe:").or_else(|| k.strip_prefix("fp:")))
-                .map(str::to_owned);
+                .map(str::to_owned)
+                .or_else(|| {
+                    key.as_deref()
+                        .and_then(|k| save_sync::portable::fingerprint(state, k))
+                });
             (g, hash)
         })
         .collect();

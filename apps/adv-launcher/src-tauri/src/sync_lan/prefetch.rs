@@ -49,7 +49,20 @@ impl<'a> Transfer<'a> {
             HeadFetchResult::Fetched { doc, etag } => (*doc, etag),
         };
         save_sync::validate_device_heads(&doc, peer)?;
-        let mut complete = true;
+        let data = self.data;
+        let t = self.transport;
+        let packet = save_sync::portable::download_with(data, t, &doc, |bytes| {
+            if !self.has_budget() || self.bytes_left < bytes {
+                self.deferred = true;
+                return false;
+            }
+            self.bytes_left -= bytes;
+            true
+        })?;
+        if let Some(packet) = packet {
+            packet.store(data)?;
+        }
+        let mut complete = !self.deferred;
         let works = std::mem::take(&mut doc.works);
         let count = works.len();
         for (work, sets) in works {

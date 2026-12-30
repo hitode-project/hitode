@@ -252,6 +252,8 @@ fn audit_synthetic_same_device_conditional_fallback() {
     .unwrap();
     let t = RepositoryTransport::new(Box::new(store), None, None, false, None);
     let doc = |seq| DeviceHeadsDoc {
+        portable_library: Default::default(),
+        portable_settings: Default::default(),
         play_history: BTreeMap::new(),
         subtitles: Default::default(),
         version: SYNC_SCHEMA_VERSION,
