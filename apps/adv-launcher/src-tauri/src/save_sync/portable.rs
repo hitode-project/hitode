@@ -509,7 +509,16 @@ pub(super) fn apply(
     let _guard = lock_sync_state();
     let mut state = load_sync_state_unlocked(data)?;
     if state.portable.disabled {
-        return Ok(PortableSyncResult::default());
+        // Manual file exports still need local work keys to project game overrides.
+        let work_keys = lib
+            .games
+            .iter()
+            .filter_map(|g| Some((g.id.clone(), resolve_work_key(g, &state, &own, None)?)))
+            .collect();
+        return Ok(PortableSyncResult {
+            work_keys,
+            ..Default::default()
+        });
     }
     let rows = std::mem::take(&mut state.portable.pending);
     merge_rows(data, lib, state, &own, rows, docs, None)

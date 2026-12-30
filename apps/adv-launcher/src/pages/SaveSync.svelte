@@ -1,5 +1,6 @@
 <script lang="ts">
   import { browseDefault } from "../lib/save-sync-health";
+  import PortableSettings from "../components/PortableSettings.svelte";
   import SharedLibrary from "../components/SharedLibrary.svelte";
   import LibraryGrants from "../components/LibraryGrants.svelte";
   import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
@@ -28,6 +29,7 @@
     type CloudBackendConfig, type CloudHealthStatus, type CloudStatusView,
   } from "../lib/save-sync.svelte";
 
+  const onboarding = nav.visit.onboarding;
   const statusView = $derived(lanSync.status);
   const cloudView = $derived(cloudSync.status);
   const repositories = $derived(cloudSync.repositories);
@@ -301,6 +303,8 @@
     <p class="empty">{t("正在读取同步设置…")}</p>
   {:else if statusView}
     <div class="section-stack">
+      {#if onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
+      <PortableSettings bind:busy />
       <section class="sec" aria-labelledby="sync-self">
         <h2 id="sync-self">{t("本机")}</h2>
         <div class="row">
@@ -438,7 +442,7 @@
       </section>
     </div>
     <div class="section-stack">
-      <LanPairingPanel {statusView} bind:busy />
+      {#if !onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
 
       <section class="sec" aria-labelledby="sync-cloud">
         <div class="sec-head">

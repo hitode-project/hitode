@@ -192,6 +192,12 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
+    {#if game.offline === "unlinked"}
+      <button class="mi send" role="menuitem" disabled={!!library.relocating} onclick={() => go(g => void library.relocate(g.id))}>
+        <span class="ic"><Icon name="folder" /></span>
+        <span>{t("关联本机文件夹…")}</span>
+      </button>
+    {/if}
     {#if device.windowsNative && !game.setup && !game.offline}
       <button class="mi send" role="menuitem" onclick={() => go(createShortcut)}>
         <span class="ic"><Icon name="play" size={14} /></span>

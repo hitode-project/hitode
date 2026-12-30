@@ -16,6 +16,7 @@
 
   let { gameId }: { gameId: string } = $props();
 
+  const unlinked = $derived(library.get(gameId)?.offline === "unlinked");
   let view = $state<GameSaveSetsBrief | null>(null);
   let switching = $state(false);
   let error = $state("");
@@ -38,13 +39,13 @@
     const id = gameId;
     view = null;
     error = "";
-    void load(id);
+    if (!unlinked) void load(id);
   });
 
   let review = $state("");
   $effect(() => {
     review = "";
-    if (!device.windowsNative) return;
+    if (unlinked || !device.windowsNative) return;
     const id = gameId;
     // A native session can finish while this detail page stays mounted.
     void library.get(id)?.lastPlayed;
@@ -80,7 +81,13 @@
 
 <dt class="save-dt">{t("存档")}</dt>
 <dd class="save-dd">
-  {#if view?.hasPendingTx}
+  {#if unlinked}
+    {#if cloudSync.enabled}
+      <button class="save-link" onclick={() => nav.go({ name: "save-sync" }, { browseCloud: true })}>{t("浏览存档…")}</button>
+    {:else}
+      <span>{t("尚未关联本机游戏文件夹")}</span>
+    {/if}
+  {:else if view?.hasPendingTx}
     <button class="save-link warn" onclick={openSaves}>
       {t("需要恢复存档")} ›
     </button>

@@ -26,6 +26,7 @@ pub(crate) struct PortableFilePreview {
     new_game_count: usize,
     existing_game_count: usize,
     cover_count: usize,
+    settings_count: usize,
     has_settings: bool,
     has_subtitles: bool,
     exported_at: u64,
@@ -216,6 +217,7 @@ impl Archive {
             new_game_count: game_count - existing_game_count,
             existing_game_count,
             cover_count: self.images.len(),
+            settings_count: m.portable_settings.record_count(),
             has_settings: !m.portable_settings.is_empty(),
             has_subtitles: !m.subtitles.is_empty(),
             exported_at: m.exported_at,
@@ -421,6 +423,7 @@ fn portable_file_round_trip_is_private_and_idempotent() {
         ),
         (2, 1, 1, 1)
     );
+    assert_eq!(view.settings_count, 2);
     assert!(view.has_settings && view.has_subtitles);
     let result = archive.import(&dest, &mut lib).unwrap();
     assert!(!result.sync_library);

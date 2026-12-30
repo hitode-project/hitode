@@ -275,6 +275,12 @@ import { library, type LibraryView } from "../lib/library.svelte";
         </label>
       {/if}
       <div class="commands" inert={expanded}>
+        {#if library.games.some(g => g.offline === "unlinked")}
+          <button class="tool" aria-label={t("扫描文件夹并关联游戏…")} title={t("扫描文件夹并关联游戏…")}
+            onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}>
+            <Icon name="folder" size={18} />
+          </button>
+        {/if}
         {#if home || collapsible}
           <button class="tool" aria-label={t("搜索")} onclick={search}><Icon name="search" size={18} /></button>
         {/if}

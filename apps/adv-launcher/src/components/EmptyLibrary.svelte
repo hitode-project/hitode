@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
+  import { nav } from "../lib/nav.svelte";
   import AddGameButton from "./AddGameButton.svelte";
   import EmptyStack from "./EmptyStack.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -9,6 +11,14 @@
   <h2>{t("添加游戏文件夹")}</h2>
   <div class="actions">
     <AddGameButton />
+    {#if device.saveSync}
+      <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { onboarding: true })}>
+        {t("从手机或其他设备导回游戏库与配置")}
+      </button>
+      <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { importLibrary: true })}>
+        {t("从备份文件导入游戏库…")}
+      </button>
+    {/if}
   </div>
 </main>
 
@@ -19,10 +29,12 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    overflow-y: auto;
+    justify-content: safe center;
     text-align: center;
-    padding: 0 24px 96px;
+    padding: 16px 24px clamp(16px, 8vh, 96px);
   }
+  .actions .quiet { min-height: 40px; white-space: normal; color: var(--accent); }
   h2 {
     margin: 0;
     font-size: 24px;

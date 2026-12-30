@@ -3,6 +3,7 @@ import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
 import {
   GAME_DEFAULTS,
+  gameOverrides,
   codepagePreview,
   fakeRegistryFiles,
   fakeRoots,
@@ -175,6 +176,12 @@ export class GameForm {
       return all.length === 1 ? all[0]! : t("{0} 等 {1} 项", all[0]!, all.length);
     });
     $effect(() => saveGameSetup(this.game.id, $state.snapshot(this.setup)));
+    $effect(() => {
+      const incoming = gameOverrides(game.id);
+      if (JSON.stringify(incoming) !== JSON.stringify(this.setup.overrides)) {
+        this.setup.overrides = structuredClone(incoming);
+      }
+    });
     if (inTauri) {
       void this.#inspect();
       void Promise.all([

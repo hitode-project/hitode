@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { nav } from "../lib/nav.svelte";
+  import { onMount, tick } from "svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import { inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
@@ -13,6 +14,13 @@
   } from "../lib/save-sync.svelte";
 
   let { statusView, busy = $bindable() }: { statusView: LanStatusView; busy: boolean } = $props();
+  let toolbar = $state<HTMLElement>();
+  onMount(() => {
+    if (nav.visit.onboarding) {
+      delete nav.visit.onboarding;
+      revealControl(toolbar?.querySelector("button.primary"));
+    }
+  });
   let error = $state("");
   let notice = $state("");
   let discovering = $state(false);
@@ -239,7 +247,7 @@
   </div>
   <p class="meta">{t("启用后，附近设备可在配对前发现本机。共享游戏需要单独授权。")}</p>
 
-  <div class="toolbar">
+  <div class="toolbar" bind:this={toolbar}>
     {#if canScan}
       <button class="primary scan-qr" disabled={busy} onclick={scanCode}>
         <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"

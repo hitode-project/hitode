@@ -113,6 +113,9 @@ fn merge<T: Serialize>(map: &mut BTreeMap<String, Timed<T>>, key: String, next: 
 }
 
 impl PortableSettings {
+    pub(super) fn record_count(&self) -> usize {
+        self.global.len() + self.games.len()
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.global.is_empty() && self.games.is_empty()
     }

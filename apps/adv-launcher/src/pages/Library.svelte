@@ -218,6 +218,7 @@
   }
 
   function offlineLabel(game: Game): string {
+    if (game.offline === "unlinked") return t("未在本机");
     return game.offline === "disk" ? t("未连接") : permissionBlocked(game) ? t("无权限") : t("找不到");
   }
 
@@ -405,6 +406,12 @@
           {/if}
         </label>
         <div class="tools">
+          {#if library.games.some(g => g.offline === "unlinked")}
+            <button class="quiet" aria-label={t("扫描文件夹并关联游戏…")} title={t("扫描文件夹并关联游戏…")}
+              onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}>
+              <Icon name="folder" size={18} />
+            </button>
+          {/if}
           {#if size.choices.length > 1}
             <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
             {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}

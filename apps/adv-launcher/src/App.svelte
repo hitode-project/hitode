@@ -20,6 +20,7 @@
   import { jit } from "./lib/jit.svelte";
   import { LibraryView, library } from "./lib/library.svelte";
   import { runs } from "./lib/launch.svelte";
+  import { startPortableSync } from "./lib/portable-sync.svelte";
   import { notice } from "./lib/notice.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
@@ -223,9 +224,11 @@
       if (previous !== playtimeTracking.applied) await library.refresh();
     });
   });
-  $effect(() =>
-    startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch" || runs.running !== null),
-  );
+  const playing = () => nav.route.name === "game" || nav.route.name === "launch" || runs.running !== null;
+  $effect(() => startSyncCoordinator(playing));
+  $effect(() => {
+    if (device.saveSync && !library.loading) return startPortableSync(playing);
+  });
   $effect(() => {
     if (!notice.status) return;
     const timer = setTimeout(() => notice.status = "", 4000);

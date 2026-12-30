@@ -22,7 +22,7 @@
   const artUrl = $derived(game.coverUrl ?? game.immersiveUrl);
   const wide = $derived(artUrl && size.wide.has(artUrl));
   const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
-  const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
+  const status = $derived(game.offline === "unlinked" ? t("未在本机") : game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
 </script>
 
 <button
@@ -35,7 +35,7 @@
   class:gone={dimmed}
   title={prefs.cardText === "hidden" ? game.title : undefined}
   {...events}
-  aria-label={game.offline === "disk"
+  aria-label={game.offline === "unlinked" ? game.title + " · " + status : game.offline === "disk"
     ? `${game.title}，${t("磁盘未连接")}`
     : blocked
       ? `${game.title}，${t("需要文件访问权限")}`
@@ -46,7 +46,7 @@
   <Cover {game} {lazy} {windowed} scroller={size.scroller} measure={size.measureCover}>
     {#snippet children({ hidden })}
       {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
-      {#if dimmed}
+      {#if dimmed || game.offline === "unlinked"}
         <span class="badge" aria-hidden="true">
           <Icon name={blocked ? "shield" : "unlink"} size={12} stroke={1.6} />
           <span>{status}</span>

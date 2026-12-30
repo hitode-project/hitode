@@ -1,3 +1,4 @@
+import { createSubscriber } from "svelte/reactivity";
 import { writable } from "svelte/store";
 import { call, commandQueue } from "./bridge";
 import { globalTables, saveGlobalTables } from "./glossary";
@@ -125,9 +126,23 @@ function savedSetups(): [string, GameSetup][] {
   }
   catch { return []; }
 }
+let notifyOverrides = () => {};
+const trackOverrides = createSubscriber(update => {
+  notifyOverrides = update;
+  return () => { notifyOverrides = () => {}; };
+});
+
+export function gameOverrides(id: string) {
+  trackOverrides();
+  return setups.get(id)?.overrides ?? {};
+}
+
 let setups = new Map<string, GameSetup>(savedSetups());
 window.addEventListener("storage", event => {
-  if (event.key === SETUP_KEY) setups = new Map(savedSetups());
+  if (event.key === SETUP_KEY) {
+    setups = new Map(savedSetups());
+    notifyOverrides();
+  }
 });
 
 /** The game's run setup; `codepage` is its current code page, taken as native on first load. */
@@ -145,6 +160,7 @@ export function saveGameSetup(gameId: string, setup: GameSetup): void {
   localStorage.setItem(SETUP_KEY, JSON.stringify(saved));
   const previous = setups.get(gameId);
   setups.set(gameId, value);
+  if (JSON.stringify(previous?.overrides ?? {}) !== JSON.stringify(value.overrides)) notifyOverrides();
   if (prefs.syncSubtitles && changed(previous, value)) publishSubtitles();
 }
 

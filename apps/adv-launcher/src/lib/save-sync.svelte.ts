@@ -1976,6 +1976,7 @@ export interface PortableFilePreview {
   newGameCount: number;
   existingGameCount: number;
   coverCount: number;
+  settingsCount: number;
   hasSettings: boolean;
   hasSubtitles: boolean;
   exportedAt: number;
@@ -1997,7 +1998,7 @@ export function pickPortableFile() {
 export function previewPortableFile(path: string) {
   return call<PortableFilePreview>("save_sync_preview_portable_file", { path }, {
     gameCount: 0, newGameCount: 0, existingGameCount: 0, coverCount: 0,
-    hasSettings: false, hasSubtitles: false, exportedAt: 0,
+    settingsCount: 0, hasSettings: false, hasSubtitles: false, exportedAt: 0,
   });
 }
 

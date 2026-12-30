@@ -14,7 +14,8 @@
   let { game, phone = false, variant = "row", children }: {
     game: Game; phone?: boolean; variant?: "row" | "immersive" | "collage"; children: Snippet;
   } = $props();
-  const blocked = $derived(permissionBlocked(game));
+  const unlinked = $derived(game.offline === "unlinked");
+  const blocked = $derived(!unlinked && permissionBlocked(game));
   const iconSize = $derived(phone ? 18 : 16);
   const pendingCloud = $derived(cloudSync.pendingFor(game.id));
 
@@ -24,12 +25,12 @@
   }
 </script>
 
-{#if variant !== "collage" && (game.offline || blocked)}
+{#if unlinked || (variant !== "collage" && (game.offline || blocked))}
   <div class="notice" class:phone role="status" style="margin-top: 22px">
     <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
     <div style="min-width: 0">
       <div style="color: var(--fg); font-weight: 500">
-        {blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
+        {unlinked ? t("尚未关联本机游戏文件夹") : blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
       </div>
       <div class="mono" style="margin-top: 2px">{game.path}</div>
       {#if library.relocateError?.id === game.id}<div style="margin-top: 6px">{library.relocateError.message}</div>{/if}
@@ -43,10 +44,10 @@
       <span>{t("去授权")}</span>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h6v6M12 4l-7.5 7.5"></path></svg>
     </button>
-  {:else if game.offline === "missing"}
+  {:else if unlinked || game.offline === "missing"}
     <button class="primary" data-pad-default disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
       <Icon name="folder" size={phone ? 16 : 15} stroke={1.5} />
-      <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
+      <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : unlinked ? t("关联本机文件夹…") : t("重新定位…")}</span>
     </button>
   {:else if device.nativeLaunch && runs.running === game.id}
     <button class="primary" disabled>{t("正在运行")}</button>
@@ -61,7 +62,17 @@
       <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
     </button>
   {/if}
-  {#if variant === "immersive" && device.saveSets}
+  {#if unlinked && cloudSync.enabled}
+    <button class="ghost saves" aria-label={t("浏览存档…")} title={t("浏览存档…")}
+      onclick={() => nav.go({ name: "save-sync" }, { browseCloud: true })}>
+      <Icon name="disk" /><span>{t("浏览存档…")}</span>
+    </button>
+  {:else if unlinked && !device.windowsNative && device.saveSync}
+    <button class="ghost saves" aria-label={t("从已配对电脑获取…")} title={t("从已配对电脑获取…")}
+      onclick={() => nav.go({ name: "network" })}>
+      <Icon name="folder" /><span>{t("从已配对电脑获取…")}</span>
+    </button>
+  {:else if !unlinked && variant === "immersive" && device.saveSets}
     <button class="ghost saves" aria-label={t("存档")} title={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>
@@ -142,6 +153,7 @@
   .game-actions.phone { margin-top: 26px; }
   .game-actions.tight, :global([data-layout="floating"]) .game-actions { margin-top: 12px; }
   .game-actions .primary { font-size: 13px; }
+  .game-actions:not(.immersive) .saves > span { display: none; }
   .saves { position: relative; }
   .saves .sync-dot {
     position: absolute;
