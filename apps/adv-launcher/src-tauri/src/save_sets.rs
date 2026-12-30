@@ -704,7 +704,7 @@ pub(crate) fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
-fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -5081,7 +5081,7 @@ pub struct ResolvedPickedLocation {
     pub kind: LocationKind,
 }
 
-fn sanitize_export_stem(raw: &str) -> String {
+pub(crate) fn sanitize_export_stem(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
         if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
@@ -5451,6 +5451,22 @@ pub async fn save_export_interactive(
     };
     let filename = export_filename(&game, set_name.as_deref(), raw_zip);
 
+    let app_clone = app.clone();
+    export_interactive(app, filename, move |dest_path| {
+        let _guard = saves::lock_profiles();
+        let roots = build_roots(&data_dir, &drive_c, &game);
+        with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            export_save_set_core(&game, set_id.as_deref(), dest_path, raw_zip, &roots, reg_io)
+        })
+    })
+    .await
+}
+
+pub(crate) async fn export_interactive(
+    app: AppHandle,
+    filename: String,
+    export: impl FnOnce(&Path) -> Reply<u64> + Send + 'static,
+) -> Reply<Option<ExportOutcome>> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
@@ -5463,23 +5479,9 @@ pub async fn save_export_interactive(
         };
         let dest_path = file.into_path().map_err(|e| e.to_string())?;
         let dest_for_reveal = dest_path.clone();
-        let app_clone = app.clone();
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
-            let _guard = saves::lock_profiles();
-            let roots = build_roots(&data_dir, &drive_c, &game);
-            with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-                export_save_set_core(
-                    &game,
-                    set_id.as_deref(),
-                    &dest_path,
-                    raw_zip,
-                    &roots,
-                    reg_io,
-                )
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let bytes = tauri::async_runtime::spawn_blocking(move || export(&dest_path))
+            .await
+            .map_err(|e| e.to_string())??;
         let _ = crate::library::reveal_path(dest_for_reveal.clone());
         let label = dest_for_reveal
             .file_name()
@@ -5504,23 +5506,9 @@ pub async fn save_export_interactive(
         let _ = fs::create_dir_all(&cache_dir);
         let tmp_path = cache_dir.join(&filename);
         let tmp_for_export = tmp_path.clone();
-        let app_clone = app.clone();
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
-            let _guard = saves::lock_profiles();
-            let roots = build_roots(&data_dir, &drive_c, &game);
-            with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-                export_save_set_core(
-                    &game,
-                    set_id.as_deref(),
-                    &tmp_for_export,
-                    raw_zip,
-                    &roots,
-                    reg_io,
-                )
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let bytes = tauri::async_runtime::spawn_blocking(move || export(&tmp_for_export))
+            .await
+            .map_err(|e| e.to_string())??;
 
         #[cfg(target_os = "ios")]
         {
@@ -5545,10 +5533,11 @@ pub async fn save_export_interactive(
     }
 }
 
-struct BatchExport {
-    count: usize,
-    bytes: u64,
-    failed: Vec<String>,
+#[derive(Default)]
+pub(crate) struct BatchExport {
+    pub(crate) count: usize,
+    pub(crate) bytes: u64,
+    pub(crate) failed: Vec<String>,
 }
 
 /// Exports the active save set of each game into `dest_dir`, never
@@ -5615,6 +5604,19 @@ pub async fn save_export_batch(
         return Ok(None);
     }
 
+    let app_clone = app.clone();
+    export_batch_interactive(app, move |dest| {
+        Ok(export_games_into(
+            &app_clone, &data_dir, &drive_c, &games, dest, raw_zip,
+        ))
+    })
+    .await
+}
+
+pub(crate) async fn export_batch_interactive(
+    app: AppHandle,
+    export: impl FnOnce(&Path) -> Reply<BatchExport> + Send + 'static,
+) -> Reply<Option<BatchExportOutcome>> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
@@ -5627,12 +5629,9 @@ pub async fn save_export_batch(
         };
         let dest_dir = folder.into_path().map_err(|e| e.to_string())?;
         let dest_for_reveal = dest_dir.clone();
-        let app_clone = app.clone();
-        let batch = tauri::async_runtime::spawn_blocking(move || {
-            export_games_into(&app_clone, &data_dir, &drive_c, &games, &dest_dir, raw_zip)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let batch = tauri::async_runtime::spawn_blocking(move || export(&dest_dir))
+            .await
+            .map_err(|e| e.to_string())??;
         if batch.count == 0 {
             return Err(batch.failed.join("\n"));
         }
@@ -5663,19 +5662,9 @@ pub async fn save_export_batch(
             .join(&folder_name);
         fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
         let stage_for_work = stage_dir.clone();
-        let app_clone = app.clone();
-        let batch = tauri::async_runtime::spawn_blocking(move || {
-            export_games_into(
-                &app_clone,
-                &data_dir,
-                &drive_c,
-                &games,
-                &stage_for_work,
-                raw_zip,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let batch = tauri::async_runtime::spawn_blocking(move || export(&stage_for_work))
+            .await
+            .map_err(|e| e.to_string())??;
         if batch.count == 0 {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err(batch.failed.join("\n"));
