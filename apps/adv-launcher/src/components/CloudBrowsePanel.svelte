@@ -1,0 +1,219 @@
+<script lang="ts">
+  import { onMount, tick } from "svelte";
+  import { call } from "../lib/bridge";
+  import { t } from "../lib/i18n.svelte";
+  import { library } from "../lib/library.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import { formatPlatform, setGameWorkKey } from "../lib/save-sync.svelte";
+  import { formatSaveTime, type BatchExportOutcome, type ExportOutcome } from "../lib/saves.svelte";
+  import { storageSize } from "../lib/storage";
+  import CloudPanel from "./CloudPanel.svelte";
+
+  type Entry = {
+    workKey: string; syncSetId: string; setName: string; revId: string; contentDigest: string;
+    deviceId: string; deviceName: string; platform: string; updatedAt: number;
+    fileCount: number; totalBytes: number; exeName: string | null; locations: string[];
+    matchedGameId: string | null; matchedGameTitle: string | null;
+  };
+  type View = { repoId: string; encrypted: boolean; entries: Entry[]; failed: string[] };
+  let { target, busy = $bindable(), onclose }: {
+    target: { id: string | null; title: string; needsPassphrase: boolean } | null;
+    busy: boolean;
+    onclose: () => void;
+  } = $props();
+
+  let picker = $state<HTMLButtonElement>();
+  let path = $state("");
+  let passphrase = $state("");
+  let view = $state.raw<View | null>(null);
+  let query = $state("");
+  let binding = $state.raw<Entry | null>(null);
+  let gameId = $state("");
+  let error = $state("");
+  let notice = $state("");
+  let progress = $state("");
+  let search = $state<HTMLInputElement>();
+  let password = $state<HTMLInputElement>();
+  const entries = $derived.by(() => {
+    const needle = query.trim().toLowerCase();
+    return (view?.entries ?? []).filter(e => !needle ||
+      [e.matchedGameTitle, e.workKey, e.setName, e.exeName, e.deviceName, ...e.locations]
+        .some(s => s?.toLowerCase().includes(needle)));
+  });
+
+  function source() {
+    return target
+      ? { kind: "configured", id: target.id, passphrase: passphrase || null }
+      : { kind: "directory", path, passphrase: passphrase || null };
+  }
+
+  async function run(label: string, action: () => Promise<void>) {
+    if (busy) return;
+    busy = true;
+    progress = label;
+    error = notice = "";
+    try {
+      await action();
+    } catch (e) {
+      if (/passphrase/i.test(String(e))) {
+        view = null;
+        passphrase = "";
+        error = t("请输入此仓库的正确加密口令。");
+      } else error = String(e);
+    } finally {
+      busy = false;
+      progress = "";
+      await tick();
+      if (!view) (target || path ? password : picker)?.focus();
+    }
+  }
+
+  async function load() {
+    view = await call<View>("save_sync_cloud_browse", { source: source() },
+      { repoId: "", encrypted: false, entries: [], failed: [] });
+    if (!view.encrypted) passphrase = "";
+    binding = null;
+  }
+
+  async function open() {
+    await run(t("正在读取存档列表…"), load);
+    search?.focus();
+  }
+
+  onMount(() => {
+    if (target && !target.needsPassphrase) void open();
+    return () => { passphrase = ""; };
+  });
+
+  async function pick() {
+    await run(t("正在选择文件夹…"), async () => {
+      const folder = await call<string | null>("library_pick_folder", {}, null);
+      if (folder) {
+        path = folder;
+        passphrase = "";
+      }
+    });
+  }
+
+  function exportSave(entry: Entry, rawZip: boolean) {
+    return run(t("正在导出存档…"), async () => {
+      const { workKey, syncSetId, revId, contentDigest } = entry;
+      const result = await call<ExportOutcome | null>("save_sync_cloud_export_interactive", {
+        source: source(), workKey, syncSetId, revId, contentDigest, rawZip,
+        suggestedName: [entry.matchedGameTitle || workKey, entry.setName].join("_"),
+      }, null);
+      if (result) notice = t("已导出 {0}", result.label);
+    });
+  }
+
+  function exportAll() {
+    return run(t("正在导出存档…"), async () => {
+      const result = await call<BatchExportOutcome | null>("save_sync_cloud_export_all_interactive",
+        { source: source(), rawZip: true }, null);
+      if (result) {
+        notice = t("已导出 {0} 个存档集到 {1}", result.count, result.label);
+        error = result.failed.join("\n");
+      }
+    });
+  }
+
+  function bindGame(entry: Entry) {
+    return run(t("正在读取存档列表…"), async () => {
+      await setGameWorkKey(gameId, entry.workKey);
+      await load();
+      await tick();
+      search?.focus();
+    });
+  }
+</script>
+
+<CloudPanel title={target?.title ?? t("用密钥读取本地仓库…")} focus={target ? "input" : "button"}
+  {busy} error="" notice="" done={false} {onclose}>
+  {#if !view && !progress}
+    <p>{target ? t("口令仅在此面板内使用。") : t("选择包含 repo.json 的仓库文件夹。未加密时请留空。口令仅在此面板内使用。")}</p>
+    {#if !target}
+      <div class="tools">
+        <button class="quiet" bind:this={picker} disabled={busy} onclick={pick}>{t("选择文件夹…")}</button>
+        <bdi>{path}</bdi>
+      </div>
+    {/if}
+    <form class="tools" onsubmit={(event) => { event.preventDefault(); void open(); }}>
+      <input class="field" type="password" autocomplete="off" aria-label={t("加密口令")}
+        placeholder={t("加密口令")} bind:this={password} bind:value={passphrase} disabled={busy} />
+      <button class="primary" disabled={busy || (!target && !path)}>{t("读取存档列表")}</button>
+    </form>
+  {/if}
+  {#if progress || notice}<p role="status">{progress || notice}</p>{/if}
+  {#if error}<p role="alert">{error}</p>{/if}
+  {#if view}
+    <p>{t("ZIP 包含原始存档和可用的注册表文件。全部导出会为每个存档集保留最新版本。")}</p>
+    <div class="tools">
+      <input class="field" type="search" placeholder={t("搜索游戏、设备或路径")} aria-label={t("搜索游戏、设备或路径")}
+        bind:this={search} bind:value={query} />
+      <button class="primary" disabled={busy || !view.entries.length} onclick={exportAll}>{t("全部导出为 ZIP…")}</button>
+    </div>
+    {#if view.failed.length}
+      <details class="warning">
+        <summary>{t("有 {0} 项无法读取", view.failed.length)}</summary>
+        {#each view.failed as failure}<p>{failure}</p>{/each}
+      </details>
+    {/if}
+    <div class="list" aria-busy={busy}>
+      {#each entries as entry (entry)}
+        <article>
+          <strong>{entry.matchedGameTitle || entry.setName} · {entry.matchedGameTitle ? entry.setName : entry.workKey}</strong>
+          <p>{entry.deviceName || entry.deviceId} · {formatPlatform(entry.platform)}
+            {#if entry.exeName} · <bdi>{entry.exeName}</bdi>{/if}
+          </p>
+          <p>{formatSaveTime(entry.updatedAt)} · {t("{0} 个文件", entry.fileCount)} · {storageSize(entry.totalBytes)}</p>
+          <details>
+            <summary>{t("存档位置")}</summary>
+            {#if entry.matchedGameId}<bdi>{entry.workKey}</bdi>{/if}
+            {#each entry.locations as location}<div><bdi>{location}</bdi></div>{/each}
+          </details>
+          <div class="tools">
+            <button class="secondary" disabled={busy} onclick={() => exportSave(entry, true)}>{t("导出 ZIP")}</button>
+            <button class="quiet" disabled={busy} onclick={() => exportSave(entry, false)}>{t("导出 .htsave")}</button>
+            {#if entry.matchedGameId}
+              <button class="quiet" disabled={busy}
+                onclick={() => nav.go({ name: "game-saves", gameId: entry.matchedGameId! }, { focusSync: true })}>{t("管理存档")}</button>
+            {:else if library.games.length}
+              <button class="quiet" disabled={busy} aria-expanded={binding === entry}
+                onclick={() => { binding = binding === entry ? null : entry; gameId = ""; }}>{t("绑定到本机游戏…")}</button>
+            {/if}
+          </div>
+          {#if binding === entry}
+            <p>{t("绑定会更改本机游戏的同步标识。请确认是同一款游戏。")}</p>
+            <div class="tools">
+              <select class="field" aria-label={t("绑定到本机游戏…")} bind:value={gameId} disabled={busy}>
+                <option value="" disabled>{t("选择本机游戏")}</option>
+                {#each library.games as game (game.id)}
+                  <option value={game.id}>{game.title}</option>
+                {/each}
+              </select>
+              <button class="primary" disabled={busy || !gameId} onclick={() => bindGame(entry)}>{t("确认绑定")}</button>
+            </div>
+          {/if}
+        </article>
+      {:else}
+        <p>{t("没有符合条件的存档")}</p>
+      {/each}
+    </div>
+  {/if}
+  {#snippet actions()}
+    {#if view}
+      <button class="quiet" disabled={busy} onclick={open}>{t("刷新")}</button>
+    {/if}
+  {/snippet}
+</CloudPanel>
+
+<style>
+  .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .field { flex: 1 1 13rem; min-width: 0; max-width: 100%; }
+  button { min-height: 40px; white-space: normal; }
+  .list { max-height: 52vh; overflow: auto; overscroll-behavior: contain; }
+  article { display: grid; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); }
+  p, details, bdi { margin: 0; color: var(--fg2); font-size: 13px; }
+  summary { cursor: pointer; padding-block: 4px; }
+  .warning, [role="alert"] { color: var(--danger); white-space: pre-wrap; max-height: 9rem; overflow: auto; }
+</style>

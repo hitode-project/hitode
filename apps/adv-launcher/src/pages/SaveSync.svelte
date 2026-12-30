@@ -8,6 +8,7 @@
   import { onMount, tick } from "svelte";
   import Subpage from "../components/Subpage.svelte";
   import LanPairingPanel from "../components/LanPairingPanel.svelte";
+  import CloudBrowsePanel from "../components/CloudBrowsePanel.svelte";
   import CloudRepositoryEditor from "../components/CloudRepositoryEditor.svelte";
   import CloudTransferPanel from "../components/CloudTransferPanel.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
@@ -45,6 +46,7 @@
 
   type Row = { id: string | null; status: CloudStatusView; error?: string | null };
   type Panel =
+    | { kind: "browse"; target: { id: string | null; title: string; needsPassphrase: boolean } | null }
     | { kind: "edit"; id: string | null }
     | { kind: "add"; hubPeer?: string }
     | { kind: "export"; id: string | null; title: string }
@@ -78,6 +80,14 @@
       case "webDav": return backend.url;
       case "s3": return [backend.endpoint, backend.bucket, backend.prefix].filter(Boolean).join("/");
     }
+  }
+
+  function browse(row: Row, opener: HTMLElement) {
+    const { id, status } = row;
+    openPanel({ kind: "browse", target: {
+      id, title: t("浏览存档…") + " — " + labelFor(status.backend),
+      needsPassphrase: status.encrypt && !status.hasPassphrase,
+    } }, opener);
   }
 
   function setSchedule(launch: boolean, exit: boolean) {
@@ -186,7 +196,15 @@
         startup = prefs.startup;
       }).catch(() => {});
     }
-    void refresh().then(() => {
+    const visit = nav.visit;
+    void refresh().then(async () => {
+      await tick();
+      if (visit.browseCloud && repositoryHeading?.isConnected && !panel) {
+        visit.browseCloud = false;
+        const row = rows.find(r => r.status.enabled && !r.status.paused);
+        if (row) browse(row, repositoryHeading);
+        else openPanel({ kind: "browse", target: null }, repositoryHeading);
+      }
       if (cloudSync.enabled) void cloudSync.probe(false);
       if (lanSync.enabled && lanSync.peerCount > 0) {
         void lanSync.probe(true);
@@ -448,6 +466,8 @@
               {/if}
             </div>
             <div class="row-acts">
+              <button class="quiet" disabled={busy || !status.enabled || status.paused}
+                onclick={(event) => browse(row, event.currentTarget)}>{t("浏览存档…")}</button>
               <button class="quiet" disabled={busy}
                 onclick={() => togglePaused(row)}>
                 {status.paused ? t("仓库|恢复") : t("暂停")}
@@ -472,6 +492,8 @@
         {/each}
 
         <div class="toolbar">
+          <button class="quiet" disabled={busy}
+            onclick={(event) => openPanel({ kind: "browse", target: null }, event.currentTarget)}>{t("用密钥读取本地仓库…")}</button>
           {#if room}
             <button class="primary" disabled={busy}
               onclick={(e) => openPanel({ kind: "add" }, e.currentTarget)}>{t("添加存档仓库")}</button>
@@ -491,6 +513,8 @@
                 hubPeer={target.kind === "add" ? target.hubPeer : undefined}
                 peers={statusView.peers} bind:busy onclose={closePanel} />
             {/if}
+          {:else if panel?.kind === "browse"}
+            <CloudBrowsePanel target={panel.target} bind:busy onclose={closePanel} />
           {:else if panel}
             <CloudTransferPanel target={panel.kind === "export" ? panel : null} bind:busy onclose={closePanel} />
           {/if}
