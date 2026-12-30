@@ -12,7 +12,13 @@ pwsh -NoProfile -File tools/abi/generate.ps1 -Download
 pwsh -NoProfile -File tools/abi/generate.ps1 -Download -Check
 # A previously downloaded, exact WinMD can replace -Download:
 pwsh -NoProfile -File tools/abi/generate.ps1 -Winmd path/to/Windows.Win32.winmd -Check
+# Target amd64 (LLP64: 8-byte pointers/SIZE_T/HANDLE, 4-byte DWORD/LONG/HRESULT):
+pwsh -NoProfile -File tools/abi/generate.ps1 -Winmd path/to/Windows.Win32.winmd -Arch amd64 -OutputDir target/tmp/abi-amd64
 ```
+
+`-Arch` defaults to `x86` and produces byte-identical `data/abi/` output.
+`check_gfx_layout.py`, `system_exports.py`, and `import_ordinals.py` likewise
+default to `x86` and accept `--arch amd64`.
 
 ## Fixed core system exports
 

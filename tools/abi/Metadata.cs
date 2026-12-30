@@ -1,4 +1,4 @@
-// Offline x86 projection of Microsoft's Windows.Win32.winmd. No runtime dependencies.
+// Offline x86 / amd64 (LLP64) projection of Microsoft's Windows.Win32.winmd. No runtime dependencies.
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -11,21 +11,82 @@ using System.Text;
 
 public static class AbiMetadata
 {
+    public enum TargetArch
+    {
+        X86,
+        Amd64,
+    }
+
+    sealed record ArchSpec(
+        TargetArch Arch,
+        string Name,
+        int SupportedArchMask,
+        int PointerSize,
+        int PointerAlign,
+        int StackSlotBytes,
+        string UnsignedPtrRust,
+        string SignedPtrRust,
+        string UnsignedPtrKind,
+        string SignedPtrKind,
+        int DefaultPacking)
+    {
+        // Win32Metadata SupportedArchitectureAttribute flags: X86 = 1, X64 = 2.
+        // MSVC default struct member alignment (/Zp) is 8 on x86 and 16 on amd64.
+        public static readonly ArchSpec X86 = new(
+            TargetArch.X86, "x86", 1, 4, 4, 4, "u32", "i32", "u32", "i32", 8);
+
+        // Windows AMD64 uses the LLP64 model: pointers, SIZE_T, and HANDLE are
+        // 8 bytes (8-byte aligned), while DWORD, LONG, INT, BOOL, and HRESULT stay 4 bytes.
+        public static readonly ArchSpec Amd64 = new(
+            TargetArch.Amd64, "amd64", 2, 8, 8, 8, "u64", "i64", "u64", "i64", 16);
+
+        public static ArchSpec FromName(string arch) => (arch ?? "x86").ToLowerInvariant() switch
+        {
+            "x86" => X86,
+            "amd64" or "x64" or "x86_64" => Amd64,
+            _ => throw new ArgumentException("Unsupported target architecture: " + arch, nameof(arch)),
+        };
+
+        public static ArchSpec FromEnum(TargetArch arch) => arch switch
+        {
+            TargetArch.X86 => X86,
+            TargetArch.Amd64 => Amd64,
+            _ => throw new ArgumentOutOfRangeException(nameof(arch), arch, "Unsupported target architecture"),
+        };
+
+        public int ParameterSlots(Ty type) => Arch == TargetArch.Amd64
+            ? (type.Size == 0 ? 0 : 1)
+            : Round(type.Size, StackSlotBytes) / StackSlotBytes;
+
+        public bool EmitsX86GuestArg => Arch == TargetArch.X86;
+    }
+
+    public static bool PassesAggregateIndirectly(string arch, int size) =>
+        ArchSpec.FromName(arch).Arch == TargetArch.Amd64 && size is not (1 or 2 or 4 or 8);
+
+    public static (int PointerSize, int PointerAlign, int DwordSize, int LongSize, int HresultSize, int SizeTSize, int HandleSize) TargetWidths(string arch = "x86")
+    {
+        var spec = ArchSpec.FromName(arch);
+        return (spec.PointerSize, spec.PointerAlign, 4, 4, 4, spec.PointerSize, spec.PointerSize);
+    }
+
     sealed record Ty(string Name, string Kind, int Size, int Align, string Rust);
 
     sealed class Types : ISignatureTypeProvider<Ty, object>
     {
         public readonly MetadataReader Reader;
+        public readonly ArchSpec Arch;
         readonly Dictionary<string, TypeDefinitionHandle> definitions = new();
         readonly Dictionary<string, Ty> values = new();
         readonly HashSet<string> active = new();
-        public Types(MetadataReader reader)
+        public Types(MetadataReader reader, ArchSpec arch)
         {
             Reader = reader;
+            Arch = arch;
             foreach (var h in reader.TypeDefinitions)
             {
                 var d = reader.GetTypeDefinition(h);
-                if (X86(reader, d.GetCustomAttributes()))
+                if (SupportsArch(reader, d.GetCustomAttributes(), arch))
                     definitions[FullName(reader, h)] = h;
             }
         }
@@ -45,11 +106,11 @@ public static class AbiMetadata
             PrimitiveTypeCode.Int64 => new("i64", "i64", 8, 8, "i64"),
             PrimitiveTypeCode.Single => new("f32", "f32", 4, 4, "f32"),
             PrimitiveTypeCode.Double => new("f64", "f64", 8, 8, "f64"),
-            PrimitiveTypeCode.IntPtr => new("isize", "i32", 4, 4, "i32"),
-            PrimitiveTypeCode.UIntPtr => new("usize", "u32", 4, 4, "u32"),
+            PrimitiveTypeCode.IntPtr => new("isize", Arch.SignedPtrKind, Arch.PointerSize, Arch.PointerAlign, Arch.SignedPtrRust),
+            PrimitiveTypeCode.UIntPtr => new("usize", Arch.UnsignedPtrKind, Arch.PointerSize, Arch.PointerAlign, Arch.UnsignedPtrRust),
             _ => new(code.ToString(), "unsupported", 0, 1, ""),
         };
-        public Ty GetPointerType(Ty element) => new(element.Name + "*", "ptr", 4, 4, "u32");
+        public Ty GetPointerType(Ty element) => new(element.Name + "*", "ptr", Arch.PointerSize, Arch.PointerAlign, Arch.UnsignedPtrRust);
         public Ty GetByReferenceType(Ty element) => GetPointerType(element);
         public Ty GetSZArrayType(Ty element) => new(element.Name + "[]", "unsupported", 0, 1, "");
         public Ty GetArrayType(Ty element, ArrayShape shape)
@@ -57,7 +118,7 @@ public static class AbiMetadata
             if (shape.Rank != 1 || shape.Sizes.Length != 1) return GetSZArrayType(element);
             return new(element.Name + "[" + shape.Sizes[0] + "]", "aggregate", element.Size * shape.Sizes[0], element.Align, "[" + element.Rust + "; " + shape.Sizes[0] + "]");
         }
-        public Ty GetFunctionPointerType(MethodSignature<Ty> signature) => new("fn*", "ptr", 4, 4, "u32");
+        public Ty GetFunctionPointerType(MethodSignature<Ty> signature) => new("fn*", "ptr", Arch.PointerSize, Arch.PointerAlign, Arch.UnsignedPtrRust);
         public Ty GetGenericInstantiation(Ty generic, ImmutableArray<Ty> args) => new(generic.Name, "unsupported", 0, 1, "");
         public Ty GetGenericMethodParameter(object context, int index) => new("!!" + index, "unsupported", 0, 1, "");
         public Ty GetGenericTypeParameter(object context, int index) => new("!" + index, "unsupported", 0, 1, "");
@@ -76,15 +137,16 @@ public static class AbiMetadata
         {
             if (values.TryGetValue(name, out var cached)) return cached;
             // WinMD references this CLR primitive instead of defining GUID.
-            // Four opaque DWORDs preserve its 16 bytes and native alignment;
-            // callers interpret identifier bytes, never CLR object fields.
+            // Four opaque DWORDs preserve its 16 bytes and native 4-byte alignment
+            // on both x86 and amd64 (LLP64); callers interpret identifier bytes,
+            // never CLR object fields.
             if (name == "System.Guid") return new(name, "aggregate", 16, 4, "[u32; 4]");
             if (!definitions.TryGetValue(name, out var h))
                 return new(name, "unsupported", 0, 1, "");
             var d = Reader.GetTypeDefinition(h);
             string shortName = Reader.GetString(d.Name);
             if ((d.Attributes & TypeAttributes.Interface) != 0 || kind == 0x12 && BaseName(d) != "System.ValueType" && BaseName(d) != "System.Enum")
-                return new(name, "ptr", 4, 4, "u32");
+                return new(name, "ptr", Arch.PointerSize, Arch.PointerAlign, Arch.UnsignedPtrRust);
             if (!active.Add(name)) return new(name, "unsupported", 0, 1, "");
             var fields = d.GetFields().Select(f => Reader.GetFieldDefinition(f)).Where(f => (f.Attributes & FieldAttributes.Static) == 0).ToArray();
             Ty result;
@@ -94,14 +156,16 @@ public static class AbiMetadata
                 var abiKind = inner.Kind;
                 if (shortName == "PCSTR" || shortName == "PSTR") abiKind = "str8";
                 if (shortName == "PCWSTR" || shortName == "PWSTR") abiKind = "str16";
-                if (shortName.StartsWith("H") && inner.Kind == "ptr" && shortName != "HRESULT") abiKind = "handle";
+                bool pointerSizedHandle = inner.Kind == "ptr"
+                    || (Arch.Arch == TargetArch.Amd64 && inner.Name is "isize" or "usize");
+                if (shortName.StartsWith("H") && pointerSizedHandle && shortName != "HRESULT") abiKind = "handle";
                 result = inner with { Name = name, Kind = abiKind };
             }
             else
             {
                 int size = 0, align = 1;
                 var layout = d.GetLayout();
-                int pack = layout.PackingSize == 0 ? 8 : layout.PackingSize;
+                int pack = layout.PackingSize == 0 ? Arch.DefaultPacking : layout.PackingSize;
                 foreach (var f in fields)
                 {
                     var t = f.DecodeSignature(this, null);
@@ -155,19 +219,21 @@ public static class AbiMetadata
         return FullName(r, parent).Split('.').Last();
     }
     static bool HasAttribute(MetadataReader r, CustomAttributeHandleCollection attrs, string name) => attrs.Any(a => AttributeName(r, a) == name);
-    static bool X86(MetadataReader r, CustomAttributeHandleCollection attrs)
+    static bool SupportsArch(MetadataReader r, CustomAttributeHandleCollection attrs, ArchSpec arch)
     {
         foreach (var a in attrs)
             if (AttributeName(r, a) == "SupportedArchitectureAttribute")
             {
                 var blob = r.GetBlobReader(r.GetCustomAttribute(a).Value);
                 if (blob.ReadUInt16() != 1) throw new InvalidDataException("attribute prologue");
-                return (blob.ReadInt32() & 1) != 0;
+                return (blob.ReadInt32() & arch.SupportedArchMask) != 0;
             }
         return true;
     }
-    public static string[] SupportedPlatforms(string winmd)
+    public static string[] SupportedPlatforms(string winmd) => SupportedPlatforms(winmd, "x86");
+    public static string[] SupportedPlatforms(string winmd, string arch)
     {
+        var spec = ArchSpec.FromName(arch);
         using var stream = File.OpenRead(winmd);
         using var pe = new PEReader(stream);
         var reader = pe.GetMetadataReader();
@@ -176,7 +242,7 @@ public static class AbiMetadata
         {
             var method = reader.GetMethodDefinition(handle);
             if ((method.Attributes & MethodAttributes.PinvokeImpl) == 0
-                || !X86(reader, method.GetCustomAttributes())) continue;
+                || !SupportsArch(reader, method.GetCustomAttributes(), spec)) continue;
             var import = method.GetImport();
             string module = reader.GetString(reader.GetModuleReference(import.Module).Name).ToLowerInvariant();
             if (!module.EndsWith(".dll") && !module.EndsWith(".drv")) module += ".dll";
@@ -192,10 +258,10 @@ public static class AbiMetadata
         }
         return rows.ToArray();
     }
-    static string Parameters(MetadataReader r, MethodDefinition m, MethodSignature<Ty> sig)
+    static string Parameters(MetadataReader r, MethodDefinition m, MethodSignature<Ty> sig, ArchSpec arch)
     {
         var names = m.GetParameters().Select(p => r.GetParameter(p)).Where(p => p.SequenceNumber > 0).ToDictionary(p => p.SequenceNumber, p => r.GetString(p.Name));
-        return string.Join("|", sig.ParameterTypes.Select((t, i) => names.GetValueOrDefault(i + 1, "arg" + i) + ":" + t.Name + ":" + t.Kind + ":" + Round(t.Size, 4) / 4));
+        return string.Join("|", sig.ParameterTypes.Select((t, i) => names.GetValueOrDefault(i + 1, "arg" + i) + ":" + t.Name + ":" + t.Kind + ":" + arch.ParameterSlots(t)));
     }
 
     // DXGI display objects, D3D10.1 and D3D11.2.
@@ -244,34 +310,45 @@ public static class AbiMetadata
         ? name.Substring("Windows.Win32.Graphics.".Length).Split('.')[0] : "";
 
     public static void Generate(string winmd, string output, string modulesFile, string supplement, string selectedExports)
-        => Generate(winmd, output, modulesFile, supplement, selectedExports, null);
+        => Generate(winmd, output, modulesFile, supplement, selectedExports, null, null, ArchSpec.X86);
 
     public static void Generate(string winmd, string output, string modulesFile, string supplement, string selectedExports, string sdkSupplement)
-        => Generate(winmd, output, modulesFile, supplement, selectedExports, sdkSupplement, null);
+        => Generate(winmd, output, modulesFile, supplement, selectedExports, sdkSupplement, null, ArchSpec.X86);
 
     public static void Generate(string winmd, string output, string modulesFile, string supplement, string selectedExports, string sdkSupplement, string layoutProbe)
+        => Generate(winmd, output, modulesFile, supplement, selectedExports, sdkSupplement, layoutProbe, ArchSpec.X86);
+
+    public static void Generate(string winmd, string output, string modulesFile, string supplement, string selectedExports, string sdkSupplement, string layoutProbe, string arch)
+        => Generate(winmd, output, modulesFile, supplement, selectedExports, sdkSupplement, layoutProbe, ArchSpec.FromName(arch));
+
+    public static void Generate(string winmd, string output, string modulesFile, string supplement, string selectedExports, string sdkSupplement, string layoutProbe, TargetArch arch)
+        => Generate(winmd, output, modulesFile, supplement, selectedExports, sdkSupplement, layoutProbe, ArchSpec.FromEnum(arch));
+
+    static void Generate(string winmd, string output, string modulesFile, string supplement, string selectedExports, string sdkSupplement, string layoutProbe, ArchSpec arch)
     {
         using var stream = File.OpenRead(winmd);
         using var pe = new PEReader(stream);
         var r = pe.GetMetadataReader();
-        var types = new Types(r);
+        var types = new Types(r, arch);
         var modules = File.ReadAllLines(modulesFile).Where(s => s.Length > 0 && !s.StartsWith("#")).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var selected = File.ReadLines(selectedExports).Where(line => line.Length != 0 && !line.StartsWith('#')).Select(line =>
-        {
-            var f = line.Split('\t');
-            if (f.Length != 5 || f.Take(4).Any(s => s.Length == 0) || !int.TryParse(f[4], out int words) || words < 0 || words > 255)
-                throw new InvalidDataException("Invalid selected x86 export: " + line);
-            return (Destination: f[0] + "\t" + f[1], Source: f[2] + "\t" + f[3], Words: words);
-        }).ToArray();
+        var selected = string.IsNullOrEmpty(selectedExports)
+            ? Array.Empty<(string Destination, string Source, int Words)>()
+            : File.ReadLines(selectedExports).Where(line => line.Length != 0 && !line.StartsWith('#')).Select(line =>
+            {
+                var f = line.Split('\t');
+                if (f.Length != 5 || f.Take(4).Any(s => s.Length == 0) || !int.TryParse(f[4], out int words) || words < 0 || words > 255)
+                    throw new InvalidDataException("Invalid selected " + arch.Name + " export: " + line);
+                return (Destination: f[0] + "\t" + f[1], Source: f[2] + "\t" + f[3], Words: words);
+            }).ToArray();
         if (selected.Select(s => s.Destination).Distinct(StringComparer.Ordinal).Count() != selected.Length)
-            throw new InvalidDataException("Duplicate selected x86 export destination");
+            throw new InvalidDataException("Duplicate selected " + arch.Name + " export destination");
         var selectedSources = selected.Select(s => s.Source).ToHashSet(StringComparer.Ordinal);
         var rows = new SortedDictionary<string, string>(StringComparer.Ordinal);
         var referenced = new HashSet<string>();
         foreach (var h in r.MethodDefinitions)
         {
             var m = r.GetMethodDefinition(h);
-            if ((m.Attributes & MethodAttributes.PinvokeImpl) == 0 || !X86(r, m.GetCustomAttributes())) continue;
+            if ((m.Attributes & MethodAttributes.PinvokeImpl) == 0 || !SupportsArch(r, m.GetCustomAttributes(), arch)) continue;
             var import = m.GetImport();
             string module = r.GetString(r.GetModuleReference(import.Module).Name).ToLowerInvariant();
             if (!module.EndsWith(".dll") && !module.EndsWith(".drv")) module += ".dll";
@@ -280,34 +357,52 @@ public static class AbiMetadata
             var sig = m.DecodeSignature(types, null);
             referenced.Add(sig.ReturnType.Name);
             foreach (var parameter in sig.ParameterTypes) referenced.Add(parameter.Name);
-            string conv = (import.Attributes & MethodImportAttributes.CallingConventionMask) switch
+            string conv;
+            if (arch.Arch == TargetArch.Amd64)
             {
-                MethodImportAttributes.CallingConventionCDecl => "cdecl",
-                MethodImportAttributes.CallingConventionStdCall or MethodImportAttributes.CallingConventionWinApi => "stdcall",
-                _ => "unsupported",
-            };
-            if (sig.Header.CallingConvention == SignatureCallingConvention.VarArgs) conv = "variadic";
-            string row = module + "\t" + name + "\t" + conv + "\t" + sig.ReturnType.Kind + "\t" + sig.ReturnType.Name + "\t" + Parameters(r, m, sig);
+                conv = sig.Header.CallingConvention == SignatureCallingConvention.VarArgs
+                    ? "variadic"
+                    : (import.Attributes & MethodImportAttributes.CallingConventionMask) switch
+                    {
+                        MethodImportAttributes.CallingConventionCDecl
+                            or MethodImportAttributes.CallingConventionStdCall
+                            or MethodImportAttributes.CallingConventionWinApi => "win64",
+                        _ => "unsupported",
+                    };
+            }
+            else
+            {
+                conv = (import.Attributes & MethodImportAttributes.CallingConventionMask) switch
+                {
+                    MethodImportAttributes.CallingConventionCDecl => "cdecl",
+                    MethodImportAttributes.CallingConventionStdCall or MethodImportAttributes.CallingConventionWinApi => "stdcall",
+                    _ => "unsupported",
+                };
+                if (sig.Header.CallingConvention == SignatureCallingConvention.VarArgs) conv = "variadic";
+            }
+            string row = module + "\t" + name + "\t" + conv + "\t" + sig.ReturnType.Kind + "\t" + sig.ReturnType.Name + "\t" + Parameters(r, m, sig, arch);
             string key = module + "\t" + name;
-            if (rows.TryGetValue(key, out var prior) && prior != row) throw new InvalidDataException("Conflicting x86 signature: " + key);
+            if (rows.TryGetValue(key, out var prior) && prior != row) throw new InvalidDataException("Conflicting " + arch.Name + " signature: " + key);
             rows[key] = row;
         }
+        string expectedSelectedConv = arch.Arch == TargetArch.Amd64 ? "win64" : "stdcall";
         foreach (var selection in selected)
         {
             if (!rows.TryGetValue(selection.Source, out var source))
-                throw new InvalidDataException("Selected x86 export missing from pinned WinMD: " + selection.Source);
+                throw new InvalidDataException("Selected " + arch.Name + " export missing from pinned WinMD: " + selection.Source);
             var f = source.Split('\t');
             int words = f[5].Split('|', StringSplitOptions.RemoveEmptyEntries).Sum(parameter => int.Parse(parameter.Split(':').Last()));
-            if (f[2] != "stdcall" || words != selection.Words)
-                throw new InvalidDataException("Selected x86 export stack contract changed: " + selection.Source);
+            if (f[2] != expectedSelectedConv || (arch.Arch == TargetArch.X86 && words != selection.Words))
+                throw new InvalidDataException("Selected " + arch.Name + " export stack contract changed: " + selection.Source);
             // Aliases inherit the complete source declaration; no parameter or
             // return-type declaration is copied into the selection input.
             string row = selection.Destination + "\t" + string.Join("\t", f.Skip(2));
             if (rows.TryGetValue(selection.Destination, out var prior) && prior != row)
-                throw new InvalidDataException("Conflicting selected x86 export: " + selection.Destination);
+                throw new InvalidDataException("Conflicting selected " + arch.Name + " export: " + selection.Destination);
             rows[selection.Destination] = row;
         }
         Directory.CreateDirectory(output);
+        if (arch.Arch == TargetArch.X86 && !string.IsNullOrEmpty(supplement))
         foreach (var row in File.ReadLines(supplement).Where(line => line.Length != 0 && !line.StartsWith('#')))
         {
             var f = row.Split('\t');
@@ -485,7 +580,7 @@ public static class AbiMetadata
         }
         // Explicit SDK declarations cover exports omitted by the pinned WinMD.
         // Keep their scope narrow and merge into the same runtime signature table.
-        if (sdkSupplement != null)
+        if (arch.Arch == TargetArch.X86 && !string.IsNullOrEmpty(sdkSupplement))
         foreach (var row in File.ReadLines(sdkSupplement).Where(line => line.Length != 0 && !line.StartsWith('#')))
         {
             var f = row.Split('\t');
@@ -725,9 +820,15 @@ public static class AbiMetadata
             string key = "ntdll.dll\tZw" + f[1].Substring(2);
             if (!rows.ContainsKey(key)) rows[key] = key + "\t" + string.Join("\t", f.Skip(2));
         }
-        WriteTsv(output, "signatures.tsv", new[] { "# Generated by tools/abi/Metadata.cs from pinned Windows.Win32.winmd, selected legacy exports/aliases and SDK supplemental declarations; do not edit.", "# dll\tname\tconvention\treturn kind\treturn type\tparameters (name:type:kind:stack words)" }.Concat(rows.Values));
+        string[] sigHeader = arch.Arch == TargetArch.X86
+            ? new[] { "# Generated by tools/abi/Metadata.cs from pinned Windows.Win32.winmd, selected legacy exports/aliases and SDK supplemental declarations; do not edit.", "# dll\tname\tconvention\treturn kind\treturn type\tparameters (name:type:kind:stack words)" }
+            : new[] { "# Generated by tools/abi/Metadata.cs (" + arch.Name + ") from pinned Windows.Win32.winmd, selected legacy exports/aliases and SDK supplemental declarations; do not edit.", "# dll\tname\tconvention\treturn kind\treturn type\tparameters (name:type:kind:abi slots)" };
+        WriteTsv(output, "signatures.tsv", sigHeader.Concat(rows.Values));
 
-        var structs = new StringBuilder("// Generated from pinned Windows.Win32.winmd, x86 only.\n#![allow(non_snake_case)]\n");
+        string structsHeader = arch.Arch == TargetArch.X86
+            ? "// Generated from pinned Windows.Win32.winmd, x86 only.\n#![allow(non_snake_case)]\n"
+            : "// Generated from pinned Windows.Win32.winmd, " + arch.Name + " (LLP64).\n#![allow(non_snake_case)]\n";
+        var structs = new StringBuilder(structsHeader);
         var structNames = new[] { "FILETIME", "SYSTEMTIME", "POINT", "POINTS", "RECT", "TOUCHINPUT", "GESTUREINFO", "BLENDFUNCTION", "TRIVERTEX", "GRADIENT_RECT", "GRADIENT_TRIANGLE", "SECURITY_ATTRIBUTES", "D3DPRESENT_PARAMETERS", "D3DLOCKED_RECT", "D3DSURFACE_DESC", "D3DVIEWPORT9", "D3DVERTEXBUFFER_DESC", "D3DINDEXBUFFER_DESC", "D3DDISPLAYMODE", "D3DDISPLAYMODEEX", "D3DDISPLAYMODEFILTER", "D3DDEVICE_CREATION_PARAMETERS", "D3DVSHADERCAPS2_0", "D3DPSHADERCAPS2_0", "D3DCAPS9", "D3DADAPTER_IDENTIFIER9", "DDDEVICEIDENTIFIER2", "STATSTG", "SAFEARRAYBOUND", "SAFEARRAY", "TYPEDESC", "ELEMDESC", "FUNCDESC", "VARDESC", "TYPEATTR", "TLIBATTR", "FONTDESC", "PICTDESC", "MULTI_QI", "COSERVERINFO" };
         string input = Path.GetDirectoryName(modulesFile);
         var graphicsStructs = GraphicsRecords.Select(types.Find).ToHashSet();
@@ -759,7 +860,7 @@ public static class AbiMetadata
             string name = r.GetString(r.GetTypeDefinition(h).Name);
             if (GraphicsPayload(name)) IncludeRecord(FullName(r, h));
         }
-        // Walk nested records and unions for by-value dependencies. Pointers keep their x86 width.
+        // Walk nested records and unions for by-value dependencies. Pointers keep their target architecture width.
         var pending = new Queue<TypeDefinitionHandle>(graphicsStructs);
         var known = graphicsStructs.ToHashSet();
         while (pending.TryDequeue(out var h))
@@ -793,6 +894,7 @@ public static class AbiMetadata
             int main(void) {
             """);
         probe.Append('\n');
+        probe.Append("    puts(\"# " + arch.Name + " Windows records from the SDK/MinGW sizeof, alignof and offsetof probe.\");\n");
         void Probe(string label, string expression) =>
             probe.Append("    printf(\"" + label + "\\t%u\\n\", (unsigned)(" + expression + "));\n");
         string NativeField(FieldDefinition f)
@@ -807,10 +909,16 @@ public static class AbiMetadata
         }
         void GuestRecord(string name, int size)
         {
+            // x86 passes aggregates inline as 4-byte stack words via crate::GuestArg.
+            // Microsoft x64 passes aggregates of size 1, 2, 4, or 8 bytes in a single
+            // 64-bit slot and all other aggregates (such as 16-byte RECT) indirectly by
+            // pointer in a single slot, so omit x86 multi-word stack GuestArg impls for amd64.
+            if (!arch.EmitsX86GuestArg) return;
             // Large output records are pointer-only, beyond the by-value ABI's
             // bounded stack word count. GuestPtr<T> still supports their Pod.
-            if (Round(size, 4) / 4 <= byte.MaxValue)
-                structs.Append("impl crate::GuestArg for " + name + " {\n    const KIND: crate::AbiKind = crate::AbiKind::Aggregate;\n    const WORDS: u8 = " + Round(size, 4) / 4 + ";\n    fn decode(args: &mut crate::Arguments<'_>) -> Result<Self, adv_cpu::backend::MemFault> { args.pod() }\n}\n");
+            int words = Round(size, 4) / 4;
+            if (words <= byte.MaxValue)
+                structs.Append("impl crate::GuestArg for " + name + " {\n    const KIND: crate::AbiKind = crate::AbiKind::Aggregate;\n    const WORDS: u8 = " + words + ";\n    fn decode(args: &mut crate::Arguments<'_>) -> Result<Self, adv_cpu::backend::MemFault> { args.pod() }\n}\n");
         }
         bool firstGraphicsRecord = true;
         foreach (string name in structNames)
@@ -861,7 +969,7 @@ public static class AbiMetadata
             {
                 var (field, ft) = Project(f);
                 int at = f.GetOffset();
-                if (at < 0) at = Round(cursor, Math.Min(d.GetLayout().PackingSize == 0 ? 8 : d.GetLayout().PackingSize, ft.Align));
+                if (at < 0) at = Round(cursor, Math.Min(d.GetLayout().PackingSize == 0 ? arch.DefaultPacking : d.GetLayout().PackingSize, ft.Align));
                 if (at < cursor) throw new InvalidDataException("overlapping struct fields: " + name);
                 if (at > cursor) structs.Append("    pub _padding" + padding++ + ": [u8; " + (at - cursor) + "],\n");
                 string rust = ft.Kind == "aggregate" && !ft.Rust.StartsWith("[") && !structNames.Contains(ft.Rust)
@@ -878,7 +986,7 @@ public static class AbiMetadata
             {
                 var (field, fieldType) = Project(f);
                 int explicitOffset = f.GetOffset();
-                offset = explicitOffset < 0 ? Round(offset, Math.Min(d.GetLayout().PackingSize == 0 ? 8 : d.GetLayout().PackingSize, fieldType.Align)) : explicitOffset;
+                offset = explicitOffset < 0 ? Round(offset, Math.Min(d.GetLayout().PackingSize == 0 ? arch.DefaultPacking : d.GetLayout().PackingSize, fieldType.Align)) : explicitOffset;
                 structs.Append("const _: () = assert!(core::mem::offset_of!(" + name + ", " + field + ") == " + offset + ");\n");
                 offset += fieldType.Size;
             }
@@ -911,7 +1019,7 @@ public static class AbiMetadata
             File.WriteAllText(layoutProbe, probe.Append("    return 0;\n}\n").ToString(), new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(output, "structs.rs"), structs.ToString(), new UTF8Encoding(false));
 
-        var com = new List<string> { "# Generated x86 COM vtable signatures: interface\tslot\tmethod\treturn kind\treturn type\tparameters (including this)" };
+        var com = new List<string> { "# Generated " + arch.Name + " COM vtable signatures: interface\tslot\tmethod\treturn kind\treturn type\tparameters (including this)" };
         foreach (string name in new[] { "IDirectDraw", "IDirectDraw7", "IDirectDrawClipper", "IDirectDrawSurface", "IDirectDrawSurface7", "IDirectSound", "IDirectSound8", "IDirectSoundBuffer", "IDirectSoundBuffer8", "IDirectSoundNotify", "IDirectInput8A", "IDirectInput8W", "IDirect3D9", "IDirect3D9Ex", "IDirect3DDevice9", "IDirect3DDevice9Ex", "IDirect3DResource9", "IDirect3DBaseTexture9", "IDirect3DTexture9", "IDirect3DSurface9", "IDirect3DVertexBuffer9", "IDirect3DIndexBuffer9", "IDirect3DSwapChain9", "IDirect3DSwapChain9Ex", "IDirect3DStateBlock9", "IDirect3DVertexDeclaration9", "IDirect3DVertexShader9", "IDirect3DPixelShader9", "IDirect3DQuery9", "IGraphBuilder", "IFilterGraph", "IFilterGraph2", "IMediaControl", "IMediaEvent", "IMediaEventEx", "IMediaEventSink", "IMediaSeeking", "IMediaPosition", "IMediaFilter", "IBasicAudio", "IBasicVideo", "IBasicVideo2", "IVideoWindow", "IBaseFilter", "IEnumFilters", "IEnumPins", "IPin", "IEnumMediaTypes", "IMemInputPin", "IMemAllocator", "IMediaSample", "IAsyncReader", "IReferenceClock", "IFileSourceFilter", "IObjectWithSite", "IGraphConfig", "IGraphVersion", "IVideoFrameStep", "ITfThreadMgr", "ITfDocumentMgr", "ITfContext", "IMalloc", "ISequentialStream", "IStream", "IDMOWrapperFilter", "IWMSyncReader", "IWMSyncReader2", "IWMProfile", "IWMHeaderInfo", "IWMStreamConfig", "IWMMediaProps", "INSSBuffer", "IWMReaderAllocatorEx", "IUnknown", "IDispatch", "IClassFactory", "IMoniker", "IBindCtx", "IRunningObjectTable", "IEnumMoniker", "ITypeLib", "ITypeInfo", "IRecordInfo", "ICreateTypeLib2", "ICreateTypeInfo", "IFont", "IFontDisp", "IPicture", "IPictureDisp", "IErrorInfo", "IShellFolder", "IEnumIDList", "IRunnableObject", "IViewObject", "IClientSecurity" }.Concat(GraphicsInterfaces))
         {
             int slot = 0;
@@ -919,10 +1027,10 @@ public static class AbiMetadata
             {
                 var m = r.GetMethodDefinition(mh);
                 var sig = m.DecodeSignature(types, null);
-                com.Add(name + "\t" + slot++ + "\t" + r.GetString(m.Name) + "\t" + sig.ReturnType.Kind + "\t" + sig.ReturnType.Name + "\tthis:" + name + "*:ptr:1" + (sig.ParameterTypes.Length == 0 ? "" : "|" + Parameters(r, m, sig)));
+                com.Add(name + "\t" + slot++ + "\t" + r.GetString(m.Name) + "\t" + sig.ReturnType.Kind + "\t" + sig.ReturnType.Name + "\tthis:" + name + "*:ptr:1" + (sig.ParameterTypes.Length == 0 ? "" : "|" + Parameters(r, m, sig, arch)));
             }
         }
-        if (sdkSupplement != null)
+        if (arch.Arch == TargetArch.X86 && !string.IsNullOrEmpty(sdkSupplement))
         {
             var seen = new HashSet<string>(com.Skip(1).Select(row => string.Join('\t', row.Split('\t').Take(2))));
             var counts = new Dictionary<string, int> { ["IDxDiagProvider"] = 0, ["IDxDiagContainer"] = 0, ["ID3DXEffect"] = 0, ["ID3DXBuffer"] = 0, ["ID3DXMatrixStack"] = 0, ["ID3DXSprite"] = 0, ["IDirectInputA"] = 0, ["IDirectInputW"] = 0, ["IDirectInputDeviceA"] = 0, ["IDirectInputDeviceW"] = 0, ["IDirectInputDevice2A"] = 0, ["IDirectInputDevice2W"] = 0 };
@@ -1016,7 +1124,7 @@ public static class AbiMetadata
         WriteTsv(output, "gfx-iids.rs", new[] { "// Generated from pinned Win32Metadata and SDK declarations.\n" }.Concat(iids.Select(pair =>
             "pub const IID_" + pair.Key.ToUpperInvariant() + ": crate::com::Iid = [\n    "
             + string.Join(", ", pair.Value.ToByteArray().Select(b => "0x" + b.ToString("x2"))) + ",\n];")));
-        Console.WriteLine("Generated " + rows.Count + " x86 exports and " + (com.Count - 1) + " COM slots.");
+        Console.WriteLine("Generated " + rows.Count + " " + arch.Name + " exports and " + (com.Count - 1) + " COM slots.");
     }
 
     static IEnumerable<MethodDefinitionHandle> ComMethods(MetadataReader r, Types types, TypeDefinitionHandle h)

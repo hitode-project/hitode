@@ -1,6 +1,6 @@
 import unittest
 
-from check_modules import dx_violations, violations
+from check_modules import arch_violations, dx_violations, violations
 
 
 class ModuleDependenciesTest(unittest.TestCase):
@@ -165,4 +165,177 @@ class DirectXModuleDependenciesTest(unittest.TestCase):
             "record.rs:1: record -> d3d9: disallowed",
             "record/damage.rs:1: record -> ddraw: disallowed",
             "shader.rs:1: shader -> d3d11: disallowed",
+        ])
+
+
+class ArchModuleIsolationTest(unittest.TestCase):
+    def test_x86_and_amd64_submodules_cannot_cross_import_each_other(self):
+        sources = {
+            "lib.rs": """
+pub mod x86;
+pub mod amd64;
+use crate::x86::X86Regs;
+use crate::amd64::Amd64Regs;
+""",
+            "x86/mod.rs": """
+use crate::amd64::Amd64Regs;
+use super::amd64::decode;
+use adv_cpu_core::amd64::Step;
+use adv_cpu_amd64::Decoder;
+fn bad() { crate::amd64::run(); }
+""",
+            "amd64/ops.rs": """
+use crate::x86::X86Regs;
+use super::super::x86::flags;
+use adv_abi::x86::StdCall;
+use adv_cpu_x86::Decoder;
+fn bad() { adv_cpu_core::x86::step(); }
+""",
+            "translate/amd64/lower.rs": "use super::super::x86::lower::emit;",
+            "inline.rs": """
+mod x86 {
+    use super::amd64::Helper;
+}
+mod amd64 {
+    pub struct Helper;
+    fn f() { super::x86::run(); }
+}
+""",
+        }
+        self.assertEqual(arch_violations(sources, crate_name="adv-cpu-core"), [
+            "amd64/ops.rs:2: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:3: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:4: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:5: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:6: amd64 -> x86: cross-arch import disallowed",
+            "inline.rs:3: x86 -> amd64: cross-arch import disallowed",
+            "inline.rs:7: amd64 -> x86: cross-arch import disallowed",
+            "translate/amd64/lower.rs:1: amd64 -> x86: cross-arch import disallowed",
+            "x86/mod.rs:2: x86 -> amd64: cross-arch import disallowed",
+            "x86/mod.rs:3: x86 -> amd64: cross-arch import disallowed",
+            "x86/mod.rs:4: x86 -> amd64: cross-arch import disallowed",
+            "x86/mod.rs:5: x86 -> amd64: cross-arch import disallowed",
+            "x86/mod.rs:6: x86 -> amd64: cross-arch import disallowed",
+        ])
+
+    def test_same_arch_shared_stdlib_and_comments_are_allowed(self):
+        sources = {
+            "lib.rs": "use crate::{x86::A, amd64::B};",
+            "x86/decode.rs": """
+use super::regs::X86Regs;
+use crate::shared::Memory;
+use iced_x86::Decoder;
+use std::arch::x86_64::_mm_pause;
+// use crate::amd64::Amd64Regs;
+const DOC: &str = "crate::amd64::Amd64Regs";
+""",
+            "amd64/decode.rs": """
+use super::regs::Amd64Regs;
+use crate::shared::Memory;
+use core::arch::x86::__cpuid;
+use core::arch as host_arch;
+use core::arch::x86 as host_x86;
+use std::arch::x86_64::_mm_pause;
+fn probe() {
+    let _ = core::arch::x86::__cpuid(1);
+    let _ = ::core::arch::x86::__cpuid(1);
+    let _ = std::arch::x86_64::_mm_pause();
+    let _ = host_arch::x86::__cpuid(1);
+    let _ = host_x86::__cpuid(1);
+}
+// use crate::x86::X86Regs;
+const DOC: &str = "crate::x86::X86Regs";
+""",
+        }
+        self.assertEqual(arch_violations(sources, crate_name="adv-cpu-core"), [])
+
+    def test_imported_module_aliases_and_tagged_crates_are_enforced(self):
+        aliased_sources = {
+            "amd64/ops.rs": """
+use crate::architecture as arch;
+use arch::x86::State;
+use crate::legacy;
+use legacy::x86::Flags;
+use adv_cpu_core as core_cpu;
+fn bad() {
+    arch::x86::run();
+    core_cpu::x86::step();
+}
+""",
+        }
+        self.assertEqual(arch_violations(aliased_sources, crate_name="adv-cpu-core"), [
+            "amd64/ops.rs:3: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:5: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:8: amd64 -> x86: cross-arch import disallowed",
+            "amd64/ops.rs:9: amd64 -> x86: cross-arch import disallowed",
+        ])
+
+        tagged_crate_sources = {
+            "decode.rs": """
+use adv_abi::x86::StdCall;
+use adv_cpu_x86::Regs;
+use crate::x86::Legacy;
+fn ok() {
+    let _ = core::arch::x86::__cpuid(1);
+    let _ = std::arch::x86_64::_mm_pause();
+}
+""",
+        }
+        self.assertEqual(arch_violations(tagged_crate_sources, crate_name="adv-cpu-amd64"), [
+            "decode.rs:2: amd64 -> x86: cross-arch import disallowed",
+            "decode.rs:3: amd64 -> x86: cross-arch import disallowed",
+            "decode.rs:4: amd64 -> x86: cross-arch import disallowed",
+        ])
+
+    def test_lexical_block_aliases_stay_isolated_in_both_sibling_orders(self):
+        # Order A: safe core::arch alias in first function, disallowed crate::architecture alias in second.
+        ok_then_bad = {
+            "amd64/ops.rs": """
+fn ok() {
+    use core::arch as host;
+    let _ = host::x86::__cpuid(1);
+}
+fn bad() {
+    use crate::architecture as host;
+    host::x86::run();
+}
+""",
+        }
+        self.assertEqual(arch_violations(ok_then_bad, crate_name="adv-cpu-core"), [
+            "amd64/ops.rs:8: amd64 -> x86: cross-arch import disallowed",
+        ])
+
+        # Order B: disallowed crate::architecture alias in first function, safe core::arch alias in second.
+        bad_then_ok = {
+            "amd64/ops.rs": """
+fn bad() {
+    use crate::architecture as host;
+    host::x86::run();
+}
+fn ok() {
+    use core::arch as host;
+    let _ = host::x86::__cpuid(1);
+}
+""",
+        }
+        self.assertEqual(arch_violations(bad_then_ok, crate_name="adv-cpu-core"), [
+            "amd64/ops.rs:4: amd64 -> x86: cross-arch import disallowed",
+        ])
+
+        # Module-level disallowed alias shadowed inside one function by safe core::arch alias
+        # must still catch unshadowed sibling functions while allowing the shadowed one.
+        shadowed = {
+            "amd64/ops.rs": """
+use crate::architecture as host;
+fn ok() {
+    use core::arch as host;
+    let _ = host::x86::__cpuid(1);
+}
+fn bad() {
+    host::x86::run();
+}
+""",
+        }
+        self.assertEqual(arch_violations(shadowed, crate_name="adv-cpu-core"), [
+            "amd64/ops.rs:8: amd64 -> x86: cross-arch import disallowed",
         ])

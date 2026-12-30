@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Rust module dependencies for adv-cpu-a64 and adv-dx."""
+"""Check Rust module dependencies for adv-cpu-a64, adv-dx, and x86/amd64 arch isolation."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ SRCDIR = Path(__file__).resolve().parents[2] / "crates/adv-cpu-a64/src"
 DX_SRC = SRCDIR.parent.parent / "adv-dx/src"
 DX_SHARED = {"fixed", "shader", "record", "pacing"}
 DX_FRONTS = {"d3d9", "ddraw", "dshow", "dsound", "wmvcore", "xaudio2", "dxgi", "d3d10", "d3d11"}
+ARCH_SUBMODULES = ("x86", "amd64")
 
 EMIT = {"runtime", "asm", "encode"}
 LOWER = EMIT | {"translate::front", "facts"}
@@ -150,27 +151,53 @@ def cfg_without_test(tokens: list[str], ends: dict[int, int],
     return True if True in values else None if None in values else False
 
 
-def use_tree(tokens: list[str], i: int) -> tuple[list[tuple[str, ...]], int]:
-    """Flatten Rust's grouped import tree into its individual paths."""
-    path = []
-    if tokens[i] == "::":
+def _use_tree_entries(
+    tokens: list[str],
+    i: int,
+    prefix: tuple[str, ...],
+    is_absolute: bool,
+) -> tuple[list[tuple[tuple[str, ...], str | None, bool]], int]:
+    """Flatten Rust's grouped import tree into (path, local_binding, is_absolute) tuples."""
+    path = list(prefix)
+    if not prefix and tokens[i] == "::":
+        is_absolute = True
         i += 1
     while tokens[i] != "{":
         path.append(tokens[i])
         i += 1
         if tokens[i] != "::":
+            alias = None
             if tokens[i] == "as":
+                alias = tokens[i + 1]
                 i += 2
-            return [tuple(path)], i
+            full = tuple(path)
+            if full and full[-1] == "self":
+                full = full[:-1]
+                binding = None if alias == "_" else (alias or (full[-1] if full else None))
+            elif full and full[-1] == "*":
+                binding = None
+            else:
+                binding = None if alias == "_" else (alias or (full[-1] if full else None))
+            return [(full, binding, is_absolute)], i
         i += 1
     i += 1
-    paths = []
+    entries = []
     while tokens[i] != "}":
-        children, i = use_tree(tokens, i)
-        paths.extend(tuple(path) + child for child in children)
+        children, i = _use_tree_entries(tokens, i, tuple(path), is_absolute)
+        entries.extend(children)
         if tokens[i] == ",":
             i += 1
-    return paths, i + 1
+    return entries, i + 1
+
+
+def use_tree_aliases(tokens: list[str], i: int) -> tuple[list[tuple[tuple[str, ...], str | None, bool]], int]:
+    return _use_tree_entries(tokens, i, (), False)
+
+
+def use_tree(tokens: list[str], i: int) -> tuple[list[tuple[str, ...]], int]:
+    """Flatten Rust's grouped import tree into its individual paths."""
+    entries, stop = use_tree_aliases(tokens, i)
+    return [path for path, _, _ in entries], stop
 
 
 def external(path: tuple[str, ...]) -> str | None:
@@ -181,13 +208,24 @@ def external(path: tuple[str, ...]) -> str | None:
     return None
 
 
-def inspect(source: str, module: tuple[str, ...], *, dx=False):
+def inspect(source: str, module: tuple[str, ...], *, dx=False, arch=False):
     """Collect imports, qualified external paths and test scopes."""
     tokens, lines = lex(source)
     ends = delimiters(tokens)
     imports, external_paths, test_modules = [], [], set()
+    # Lexical block alias stack/tree for arch isolation: each `{ ... }` block
+    # pushes a child scope inheriting its parent's aliases without mutating it,
+    # and `mod name { ... }` begins an isolated module alias scope.
+    block_aliases: list[dict[str, tuple[tuple[str, ...], bool]]] = [{}]
+    block_parent: list[int | None] = [None]
 
-    def walk(start: int, end: int, scope: tuple[str, ...], in_test: bool) -> None:
+    def new_block(parent: int | None) -> int:
+        block_id = len(block_aliases)
+        block_aliases.append({})
+        block_parent.append(parent)
+        return block_id
+
+    def walk(start: int, end: int, scope: tuple[str, ...], in_test: bool, block_id: int) -> None:
         only_test = False
         i = start
         while i < end:
@@ -204,7 +242,8 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False):
                 name = scope + (tokens[i + 1],)
                 if tokens[i + 2] == "{":
                     stop = ends[i + 2]
-                    walk(i + 3, stop, name, in_test or only_test)
+                    mod_block = new_block(None) if arch else block_id
+                    walk(i + 3, stop, name, in_test or only_test, mod_block)
                     i = stop
                 else:
                     if in_test or only_test:
@@ -212,13 +251,22 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False):
                     i += 2
                 only_test = False
             elif token == "use" and tokens[i + 1] != "<":
-                paths, stop = use_tree(tokens, i + 1)
-                imports.extend((scope, path, lines[i], in_test or only_test) for path in paths)
+                if arch:
+                    entries, stop = use_tree_aliases(tokens, i + 1)
+                    scope_aliases = block_aliases[block_id]
+                    for path, binding, is_absolute in entries:
+                        imports.append((scope, block_id, path, lines[i], in_test or only_test, is_absolute))
+                        if binding and path:
+                            scope_aliases[binding] = (path, is_absolute)
+                else:
+                    paths, stop = use_tree(tokens, i + 1)
+                    imports.extend((scope, path, lines[i], in_test or only_test) for path in paths)
                 i = stop
                 only_test = False
             elif token == "{":
                 stop = ends[i]
-                walk(i + 1, stop, scope, in_test or only_test)
+                child_block = new_block(block_id) if arch else block_id
+                walk(i + 1, stop, scope, in_test or only_test, child_block)
                 i = stop
                 only_test = False
             elif token in {";", ","}:
@@ -231,6 +279,49 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False):
                     j += 2
                 imports.append((scope, tuple(path + [tokens[j]]), lines[i], in_test))
                 i = j
+            elif (
+                arch
+                and token == "::"
+                and i + 2 < end
+                and tokens[i + 1].isidentifier()
+                and tokens[i + 2] == "::"
+                and (i == start or tokens[i - 1] not in {"::", "."})
+            ):
+                path = [tokens[i + 1]]
+                j = i + 3
+                last_consumed = i + 1
+                while j < end and tokens[j] != "<":
+                    if not tokens[j].isidentifier() and tokens[j] != "*":
+                        break
+                    path.append(tokens[j])
+                    last_consumed = j
+                    if j + 1 < end and tokens[j + 1] == "::":
+                        j += 2
+                        continue
+                    break
+                imports.append((scope, block_id, tuple(path), lines[i], in_test, True))
+                i = last_consumed
+            elif (
+                arch
+                and token.isidentifier()
+                and tokens[i + 1:i + 2] == ["::"]
+                and tokens[i + 2:i + 3] != ["<"]
+                and (i == start or tokens[i - 1] not in {"::", "."})
+            ):
+                path = [token]
+                j = i + 2
+                last_consumed = i
+                while j < end and tokens[j] != "<":
+                    if not tokens[j].isidentifier() and tokens[j] != "*":
+                        break
+                    path.append(tokens[j])
+                    last_consumed = j
+                    if j + 1 < end and tokens[j + 1] == "::":
+                        j += 2
+                        continue
+                    break
+                imports.append((scope, block_id, tuple(path), lines[i], in_test, False))
+                i = last_consumed
             elif tokens[i:i + 4] == ["crate", "::", "encode", "::"]:
                 if role(module) == "translate::front":
                     imports.append((scope, ("crate", "encode", tokens[i + 4]), lines[i], in_test))
@@ -239,7 +330,9 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False):
                     external_paths.append((dep, lines[i], in_test or only_test))
             i += 1
 
-    walk(0, len(tokens), module, False)
+    walk(0, len(tokens), module, False, 0)
+    if arch:
+        return imports, block_aliases, block_parent
     return imports, external_paths, test_modules
 
 
@@ -339,6 +432,104 @@ def dx_violations(sources: dict[str, str]) -> list[str]:
     return sorted(errors)
 
 
+def crate_arch(crate_name: str | None) -> str | None:
+    if not crate_name:
+        return None
+    parts = crate_name.replace("-", "_").split("_")
+    for arch in ARCH_SUBMODULES:
+        if arch in parts:
+            return arch
+    return None
+
+
+def arch_of(scope: tuple[str, ...], crate_name: str | None = None) -> str | None:
+    for part in reversed(scope):
+        if part in ARCH_SUBMODULES:
+            return part
+    return crate_arch(crate_name)
+
+
+def lookup_alias(
+    head: str,
+    block_id: int,
+    block_aliases: list[dict[str, tuple[tuple[str, ...], bool]]],
+    block_parent: list[int | None],
+) -> tuple[int, tuple[str, ...], bool] | None:
+    cur: int | None = block_id
+    while cur is not None:
+        if head in block_aliases[cur]:
+            target, target_abs = block_aliases[cur][head]
+            return cur, target, target_abs
+        cur = block_parent[cur]
+    return None
+
+
+def resolve_alias(
+    path: tuple[str, ...],
+    is_absolute: bool,
+    block_id: int,
+    block_aliases: list[dict[str, tuple[tuple[str, ...], bool]]],
+    block_parent: list[int | None],
+) -> tuple[tuple[str, ...], bool]:
+    current = path
+    absolute = is_absolute
+    cur_block = block_id
+    seen: set[tuple[int, str]] = set()
+    for _ in range(16):
+        if absolute or not current:
+            break
+        head = current[0]
+        if head in {"crate", "self", "super"}:
+            break
+        found = lookup_alias(head, cur_block, block_aliases, block_parent)
+        if found is None:
+            break
+        found_block, target, target_abs = found
+        if (found_block, head) in seen or target == current:
+            break
+        seen.add((found_block, head))
+        current = target + current[1:]
+        absolute = target_abs
+        cur_block = found_block
+    return current, absolute
+
+
+def arch_violations(sources: dict[str, str], crate_name: str | None = None) -> list[str]:
+    """Ensure x86 and amd64 arch-specific submodules and crates never cross-import each other."""
+    crate_ident = crate_name.replace("-", "_") if crate_name else None
+    errors = set()
+    for file, source in sources.items():
+        module = module_path(file)
+        imports, block_aliases, block_parent = inspect(source, module, arch=True)
+        for scope, block_id, path, line, _, is_absolute in imports:
+            src_arch = arch_of(scope, crate_name)
+            if src_arch is None or not path:
+                continue
+            other_arch = "amd64" if src_arch == "x86" else "x86"
+            resolved, resolved_abs = resolve_alias(
+                path, is_absolute, block_id, block_aliases, block_parent
+            )
+            if not resolved:
+                continue
+            head = resolved[0]
+            if not resolved_abs and head in {"crate", "self", "super"}:
+                target = import_path(scope, resolved)
+            elif crate_ident and head == crate_ident:
+                target = resolved[1:]
+            elif head.startswith("adv_"):
+                if other_arch in head.split("_"):
+                    errors.add(f"{file}:{line}: {src_arch} -> {other_arch}: cross-arch import disallowed")
+                    continue
+                target = resolved[1:]
+            elif not resolved_abs and head == other_arch:
+                target = resolved
+            else:
+                continue
+            if other_arch in target:
+                errors.add(f"{file}:{line}: {src_arch} -> {other_arch}: cross-arch import disallowed")
+    return sorted(errors)
+
+
 def main() -> int:
     sources = {path.relative_to(SRCDIR).as_posix(): path.read_text(encoding="utf-8")
                for path in SRCDIR.rglob("*.rs")}
@@ -352,7 +543,22 @@ def main() -> int:
     for error in dx_errors:
         print(error)
     print("adv-dx module dependencies:", "FAILED" if dx_errors else "ok")
-    return int(bool(errors or dx_errors))
+    crates_dir = SRCDIR.parent.parent
+    arch_errors = []
+    for crate_dir in sorted(crates_dir.iterdir()):
+        src_dir = crate_dir / "src"
+        if not src_dir.is_dir():
+            continue
+        crate_sources = {
+            path.relative_to(src_dir).as_posix(): path.read_text(encoding="utf-8")
+            for path in src_dir.rglob("*.rs")
+        }
+        for error in arch_violations(crate_sources, crate_name=crate_dir.name):
+            arch_errors.append(f"{crate_dir.name}/src/{error}")
+    for error in arch_errors:
+        print(error)
+    print("arch module isolation:", "FAILED" if arch_errors else "ok")
+    return int(bool(errors or dx_errors or arch_errors))
 
 
 if __name__ == "__main__":
