@@ -698,7 +698,15 @@ fn escape_reg_str(input: &str) -> String {
 fn format_reg_value(kind: u32, data: &[u8]) -> String {
     use std::fmt::Write as _;
     match kind {
-        1 => {
+        // A multiline string must remain one value in the .reg file.
+        // Use the lossless hex(1) form below for line breaks or odd lengths.
+        1 if data.len().is_multiple_of(2)
+            && !data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|u| matches!(u, [10 | 13, 0])) =>
+        {
             // REG_SZ (UTF-16LE with optional trailing NUL)
             let units: Vec<u16> = data
                 .as_chunks::<2>()

@@ -50,6 +50,24 @@ impl CloudBrowseSource {
                 if !cfg.enabled || cfg.paused {
                     return Err("Repository is disabled or paused".into());
                 }
+                // The local host normally loads or creates a writer identity.
+                // Recovery needs only its existing, encrypted directory.
+                #[cfg(windows)]
+                let cfg = if matches!(&cfg.backend, CloudBackendConfig::Hub { peer } if peer.is_empty())
+                {
+                    CloudConfig {
+                        backend: CloudBackendConfig::Directory {
+                            path: hub::local_root(data)
+                                .to_str()
+                                .ok_or("Invalid repository path")?
+                                .into(),
+                        },
+                        encrypt: true,
+                        ..cfg
+                    }
+                } else {
+                    cfg
+                };
                 let secrets = if passphrase.is_some()
                     && matches!(cfg.backend, CloudBackendConfig::Directory { .. })
                 {
@@ -178,6 +196,10 @@ impl Reader {
         let mut unique = BTreeMap::new();
         let mut budget = MAX_LIST_BYTES;
         for id in devices {
+            if id.len() > 200 {
+                failed.push("Invalid repository device ID".into());
+                continue;
+            }
             let mut doc = match self.repo.get_device_heads(&id, None) {
                 Ok(HeadFetchResult::Fetched { doc, .. }) => doc,
                 Err(e) => {
@@ -192,7 +214,7 @@ impl Reader {
                 failed.push(format!("{id}: {e}"));
                 continue;
             }
-            if id.len() > 200 || doc.platform.len() > 128 {
+            if doc.platform.len() > 128 {
                 failed.push("Invalid repository device metadata".into());
                 continue;
             }
@@ -206,6 +228,13 @@ impl Reader {
                 }
                 for (set, h) in sets {
                     if h.deleted_at.is_some() {
+                        continue;
+                    }
+                    if failed.len() >= MAX_HEADS {
+                        return Err("Too many malformed repository heads".into());
+                    }
+                    if set.len() > 200 || h.head_rev.len() > 200 {
+                        failed.push(format!("{id}: Oversized save identifier"));
                         continue;
                     }
                     if let Err(e) = save_sync::validate_set_head(&set, &h) {
@@ -286,14 +315,21 @@ impl Reader {
                 }
             }
         }
+        let mut registry_budget = MAX_LIST_BYTES;
         for reg in &rev.registry_groups {
-            if reg.hint_key.contains(['\r', '\n']) {
+            if reg.hint_key.len() > 4096 || reg.hint_key.contains(['\r', '\n']) {
                 return Err("Invalid registry key".into());
             }
             for (sub, values) in &reg.tree {
-                if sub.contains(['\r', '\n']) {
+                if sub.len() > 4096 || sub.contains(['\r', '\n']) {
                     return Err("Invalid registry subkey".into());
                 }
+                // Each value repeats the full key during target validation.
+                registry_budget = registry_budget
+                    .checked_sub(
+                        (reg.hint_key.len() + sub.len()).saturating_mul(values.len().max(1)),
+                    )
+                    .ok_or("Expanded registry keys exceed limit")?;
                 for v in values {
                     if v.name.contains(['\r', '\n']) {
                         return Err("Invalid registry value name".into());

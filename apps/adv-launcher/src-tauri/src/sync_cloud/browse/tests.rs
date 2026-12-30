@@ -80,11 +80,10 @@ fn fixture() -> (TestCloudDevice, PathBuf, RepositoryTransport) {
             hint_key: r"HKLM\Software\Studio\Example".into(),
             tree: BTreeMap::from([(
                 String::new(),
-                vec![PortableRegValue::from_raw(
-                    "score".into(),
-                    4,
-                    &42u32.to_le_bytes(),
-                )],
+                vec![
+                    PortableRegValue::from_raw("notes".into(), 1, b"a\0\n\0b\0\0\0"),
+                    PortableRegValue::from_raw("score".into(), 4, &42u32.to_le_bytes()),
+                ],
             )]),
         }];
         let rev = RemoteRevision {
@@ -265,6 +264,20 @@ fn decrypts_archives_without_materialization_and_isolates_damage() {
                 .iter()
                 .any(|f| f.path == "registry.reg" && f.data.len() > 100)
         );
+        let reg = &files
+            .iter()
+            .find(|f| f.path == "registry.reg")
+            .unwrap()
+            .data;
+        let units: Vec<_> = reg
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let text = String::from_utf16(&units).unwrap();
+        assert!(text.contains(r#""notes"=hex(1):61,00,0a,00,62,00,00,00"#));
+        assert!(text.contains(r#""score"=dword:0000002a"#));
         if !raw {
             let manifest: PackageManifest = serde_json::from_slice(
                 &files
@@ -314,4 +327,28 @@ fn decrypts_archives_without_materialization_and_isolates_damage() {
     let dest = out.join("bad.zip");
     assert!(reader.export(revision(), &dest, true).is_err());
     assert!(!dest.exists());
+}
+
+// spec: HOST-SAVE-10, HOST-SAVE-22
+#[cfg(windows)]
+#[test]
+fn local_host_recovery_does_not_create_a_device_identity() {
+    let (d, root, repo) = fixture();
+    drop(repo);
+    fs::rename(&root, hub::local_root(&d.data_dir)).unwrap();
+    let mut settings = input(&root);
+    settings.backend = CloudBackendConfig::Hub {
+        peer: String::new(),
+    };
+    configure_cloud(&d.data_dir, settings).unwrap();
+    fs::remove_file(save_sync::device_identity_path(&d.data_dir)).unwrap();
+    let before = snapshot(&d.root);
+    let reader = CloudBrowseSource::Configured {
+        id: None,
+        passphrase: None,
+    }
+    .open(&d.data_dir)
+    .unwrap();
+    assert_eq!(reader.list(&d.data_dir, &[]).unwrap().entries.len(), 3);
+    assert_eq!(snapshot(&d.root), before);
 }

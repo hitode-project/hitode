@@ -219,6 +219,11 @@ pub(crate) fn serve(
 }
 
 #[cfg(windows)]
+pub(super) fn local_root(data: &Path) -> PathBuf {
+    save_sync::sync_dir(data).join("hosted-repository")
+}
+
+#[cfg(windows)]
 fn serve_request(
     data: &Path,
     device: &str,
@@ -227,7 +232,7 @@ fn serve_request(
     local: bool,
 ) -> Result<(Response, Vec<u8>), String> {
     let denied = "invalid repository operation";
-    let root = save_sync::sync_dir(data).join("hosted-repository");
+    let root = local_root(data);
     if let Request::Write { key, tag } = &request {
         directory::validate_key(key)?;
         // Paired devices can only update their own head. The local player
