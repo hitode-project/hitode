@@ -104,6 +104,12 @@ pub const fn cmp(size: Size, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32
     shifted(0x6B00_0000, size, Reg::ZR, rn, rm, shift, amount)
 }
 
+/// `ccmp rn, rm, #nzcv, cond` compares on success and installs NZCV otherwise.
+pub const fn ccmp(size: Size, rn: Reg, rm: Reg, nzcv: u32, cond: Cond) -> u32 {
+    assert!(nzcv < 16);
+    0x7A40_0000 | size.sf() | rm.number() << 16 | (cond as u32) << 12 | rn.number() << 5 | nzcv
+}
+
 /// `adds rd, rn, rm, <shift> #amount`, which sets NZCV in addition sense.
 pub const fn adds(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
     shifted(0x2B00_0000, size, rd, rn, rm, shift, amount)
@@ -161,6 +167,11 @@ pub const fn orr(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u3
 /// `eor rd, rn, rm, <shift> #amount`.
 pub const fn eor(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
     shifted(0x4A00_0000, size, rd, rn, rm, shift, amount)
+}
+
+/// Exclusive OR with the inverted shifted operand.
+pub const fn eon(size: Size, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32) -> u32 {
+    shifted(0x4A20_0000, size, rd, rn, rm, shift, amount)
 }
 
 /// `mvn rd, rm`.
@@ -521,6 +532,13 @@ pub const fn ldr_reg(size: Size, rt: Reg, rn: Reg, rm: Reg, scaled: bool) -> u32
 /// `str rt, [rn, wm, uxtw]`, or scaled by the access size with `scaled`.
 pub const fn str_reg(size: Size, rt: Reg, rn: Reg, rm: Reg, scaled: bool) -> u32 {
     register_offset(0xB820_4800, size, rt, rn, rm, scaled)
+}
+
+/// Select an unscaled 64-bit index (LSL #0) for a register-offset
+/// load/store encoded with the 32-bit UXTW window helpers.
+pub const fn with_x_index(word: u32) -> u32 {
+    assert!(word & 0x0000_fc00 == 0x4800);
+    word | (1 << 13)
 }
 
 /// Narrow window accesses: `[rn, wm, uxtw]` with a byte or halfword.
@@ -1373,6 +1391,11 @@ pub const fn vwiden(rd: VReg, rn: VReg) -> u32 {
     0x0E61_7800 | rn.number() << 5 | rd.number()
 }
 
+/// `fcvtn vd.2s, vn.2d` (narrows two f64 lanes to f32, zeroing upper 64 bits).
+pub const fn vnarrow_f(rd: VReg, rn: VReg) -> u32 {
+    0x0E61_6800 | rn.number() << 5 | rd.number()
+}
+
 /// `ext vd.16b, vn.16b, vm.16b, #bytes`.
 pub const fn vext(rd: VReg, rn: VReg, rm: VReg, bytes: u32) -> u32 {
     0x6E00_0000 | rm.number() << 16 | bytes << 11 | rn.number() << 5 | rd.number()
@@ -1476,6 +1499,11 @@ pub const fn vshift(op: ShiftImm, arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u
         }
     };
     0x0F00_0400 | arr.q() | u << 29 | immhb << 16 | opcode << 11 | rn.number() << 5 | rd.number()
+}
+
+/// Unsigned shift right and accumulate, with the same immediate as USHR.
+pub const fn vusra(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
+    vshift(ShiftImm::Ushr, arr, rd, rn, shift) | (1 << 12)
 }
 
 /// `shrn vd.<arr>, vn.<2×arr>, #shift`, or `shrn2` when `arr` is 128 bits
@@ -1717,6 +1745,15 @@ mod tests {
     /// Every case pairs an encoder call with the assembly clang encoded.
     fn cases() -> Vec<(u32, &'static str)> {
         vec![
+            (ccmp(X, r(8), r(1), 2, Cond::Ls), "ccmp x8, x1, #2, ls"),
+            (ccmp(W, r(7), r(3), 4, Cond::Ne), "ccmp w7, w3, #4, ne"),
+            (eon(X, r(5), r(6), r(7), Lsr, 12), "eon x5, x6, x7, lsr #12"),
+            (
+                with_x_index(ldr_reg(X, r(0), r(27), r(16), false)),
+                "ldr x0, [x27, x16]",
+            ),
+            (vnarrow_f(v(0), v(1)), "fcvtn v0.2s, v1.2d"),
+            (vusra(Arr::H8, v(17), v(17), 7), "usra v17.8h, v17.8h, #7"),
             (movz(W, r(19), 0xffff, 16), "movz w19, #0xffff, lsl #16"),
             (movz(X, r(0), 0x1234, 0), "movz x0, #0x1234"),
             (movz(X, r(27), 1, 48), "movz x27, #0x1, lsl #48"),

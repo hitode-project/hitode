@@ -738,9 +738,9 @@ fn input_checked(tx: &mut Transaction, mut a: u64, width: usize, report_de: bool
 }
 /// [`input_checked`] for arithmetic that commits its flags itself: returns
 /// the operand and the `DE` it raises.
-fn input_flags(tx: &Transaction, mut a: u64, width: usize, report_de: bool) -> (u64, u16) {
+fn input_flags(mxcsr: u32, mut a: u64, width: usize, report_de: bool) -> (u64, u16) {
     if denormal(a, width) {
-        if *tx.state.mxcsr & 0x40 != 0 {
+        if mxcsr & 0x40 != 0 {
             a &= if width == 4 { 1 << 31 } else { 1 << 63 };
         } else if report_de {
             return (a, 2);
@@ -790,6 +790,68 @@ fn comparison(a: u64, b: u64, width: usize) -> u8 {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum SseArithmetic {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Sqrt = 4,
+}
+
+impl SseArithmetic {
+    fn from_mnemonic(m: M) -> Option<Self> {
+        Some(match m {
+            M::Addss | M::Addsd | M::Addps | M::Addpd => Self::Add,
+            M::Subss | M::Subsd | M::Subps | M::Subpd => Self::Sub,
+            M::Mulss | M::Mulsd | M::Mulps | M::Mulpd => Self::Mul,
+            M::Divss | M::Divsd | M::Divps | M::Divpd => Self::Div,
+            M::Sqrtss | M::Sqrtsd | M::Sqrtps | M::Sqrtpd => Self::Sqrt,
+            _ => return None,
+        })
+    }
+}
+
+pub(crate) struct ArithmeticLane {
+    pub(crate) result: u64,
+    pub(crate) pre: u16,
+    pub(crate) post: u16,
+}
+
+/// Evaluate one arithmetic lane without committing destination or MXCSR.
+/// Packed instructions combine the lane flags before deciding whether to trap.
+pub(crate) fn arithmetic_lane(
+    op: SseArithmetic,
+    raw_a: u64,
+    raw_b: u64,
+    width: usize,
+    mxcsr: u32,
+) -> ArithmeticLane {
+    let unary = matches!(op, SseArithmetic::Sqrt);
+    let raw_a = if unary { 0 } else { raw_a };
+    // A NaN suppresses DE on a denormal peer, while DAZ still flushes inputs.
+    let report_de = !(nan(raw_a, width) || nan(raw_b, width));
+    let (a, a_flags) = input_flags(mxcsr, raw_a, width, report_de);
+    let (b, b_flags) = input_flags(mxcsr, raw_b, width, report_de);
+    sf::configure_sse(mxcsr);
+    let mut result = sf::sse_binary(a, b, op as u8, width as u8);
+    let mut flags = sf::flags();
+    if mxcsr & 0x8000 != 0 && denormal(result, width) {
+        flags |= 0x30;
+        result &= if width == 4 { 1 << 31 } else { 1 << 63 };
+    }
+    // An unmasked overflow does not also report PE (measured on Intel:
+    // mulps overflow under MXCSR 0x1b80 commits OE alone).
+    if flags & 0x08 != 0 && mxcsr & (0x08 << 7) == 0 {
+        flags &= !0x20;
+    }
+    ArithmeticLane {
+        result,
+        pre: a_flags | b_flags | (flags & 0x07),
+        post: flags & 0x38,
+    }
+}
+
 fn floating(i: &Instruction, tx: &mut Transaction, memory: Operands<'_>) -> Result<(), Step> {
     let m = i.mnemonic();
     let double = matches!(
@@ -897,25 +959,24 @@ fn floating(i: &Instruction, tx: &mut Transaction, memory: Operands<'_>) -> Resu
     // Pre-computation (IE/DE/ZE) and post-computation (OE/UE/PE) flags of
     // every lane, committed together after the last lane.
     let (mut pre, mut post) = (0u16, 0u16);
+    let arithmetic = SseArithmetic::from_mnemonic(m);
+    let mxcsr = *tx.state.mxcsr;
     for lane in 0..count {
-        sf::configure_sse(*tx.state.mxcsr);
         let offset = lane * width;
-        let unary_sqrt = matches!(m, M::Sqrtss | M::Sqrtsd | M::Sqrtps | M::Sqrtpd);
-        let raw_a = if unary_sqrt {
-            0
-        } else {
-            bits(&destination[offset..offset + width])
-        };
+        let raw_a = bits(&destination[offset..offset + width]);
         let raw_b = bits(&source[offset..offset + width]);
-        // On x86, a NaN operand suppresses DE on a denormal peer when DAZ=0,
-        // while DAZ=1 still flushes the denormal operand to signed zero.
+        if let Some(op) = arithmetic {
+            let outcome = arithmetic_lane(op, raw_a, raw_b, width, mxcsr);
+            pre |= outcome.pre;
+            post |= outcome.post;
+            tx.state.xmm[slot][offset..offset + width]
+                .copy_from_slice(&outcome.result.to_le_bytes()[..width]);
+            continue;
+        }
+        sf::configure_sse(mxcsr);
         let report_de = !(nan(raw_a, width) || nan(raw_b, width));
-        let (a, a_flags) = if unary_sqrt {
-            (0, 0)
-        } else {
-            input_flags(tx, raw_a, width, report_de)
-        };
-        let (b, b_flags) = input_flags(tx, raw_b, width, report_de);
+        let (a, a_flags) = input_flags(mxcsr, raw_a, width, report_de);
+        let (b, b_flags) = input_flags(mxcsr, raw_b, width, report_de);
         pre |= a_flags | b_flags;
         if matches!(m, M::Comiss | M::Comisd | M::Ucomiss | M::Ucomisd) {
             if signaling(a, width)
@@ -954,10 +1015,7 @@ fn floating(i: &Instruction, tx: &mut Transaction, memory: Operands<'_>) -> Resu
                 _ => c != 3,
             };
             if yes { u64::MAX } else { 0 }
-        } else if matches!(
-            m,
-            M::Minss | M::Minsd | M::Minps | M::Minpd | M::Maxss | M::Maxsd | M::Maxps | M::Maxpd
-        ) {
+        } else {
             if nan(a, width) || nan(b, width) {
                 pre |= 1;
             }
@@ -969,39 +1027,7 @@ fn floating(i: &Instruction, tx: &mut Transaction, memory: Operands<'_>) -> Resu
             } else {
                 b
             }
-        } else {
-            let op = if matches!(m, M::Addss | M::Addsd | M::Addps | M::Addpd) {
-                0
-            } else if matches!(m, M::Subss | M::Subsd | M::Subps | M::Subpd) {
-                1
-            } else if matches!(m, M::Mulss | M::Mulsd | M::Mulps | M::Mulpd) {
-                2
-            } else if matches!(m, M::Divss | M::Divsd | M::Divps | M::Divpd) {
-                3
-            } else {
-                4
-            };
-            sf::sse_binary(a, b, op, width as u8)
         };
-        let mut flags = sf::flags();
-        let mut result = result;
-        // MIN*/MAX* select an operand directly and do not apply FTZ or underflow.
-        if !matches!(
-            m,
-            M::Minss | M::Minsd | M::Minps | M::Minpd | M::Maxss | M::Maxsd | M::Maxps | M::Maxpd
-        ) && *tx.state.mxcsr & 0x8000 != 0
-            && denormal(result, width)
-        {
-            flags |= 0x30;
-            result &= if width == 4 { 1 << 31 } else { 1 << 63 };
-        }
-        // An unmasked overflow does not also report PE (measured on Intel:
-        // `mulps` overflow under MXCSR 0x1b80 commits OE alone).
-        if flags & 0x08 != 0 && masks & 0x08 == 0 {
-            flags &= !0x20;
-        }
-        pre |= flags & 0x07;
-        post |= flags & 0x38;
         tx.state.xmm[slot][offset..offset + width].copy_from_slice(&result.to_le_bytes()[..width]);
     }
     // Intel SDM Vol. 1 11.5.3.2: an unmasked pre-computation exception in any

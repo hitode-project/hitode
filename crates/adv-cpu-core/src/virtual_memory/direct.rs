@@ -774,6 +774,19 @@ impl Reservation {
         Self::new_direct_at_host_size(len, host_size, Some(place), alias_place, window.tight())
     }
 
+    /// Place one sparse AMD64 chunk in two private reserved ranges.
+    ///
+    /// # Safety
+    /// Both ranges must be disjoint, host-page aligned, exclusively owned
+    /// for `len` bytes and kept reserved until this reservation drops.
+    pub(crate) unsafe fn new_direct_chunk(
+        len: usize,
+        place: NonNull<u8>,
+        alias: NonNull<u8>,
+    ) -> Result<Self, String> {
+        Self::new_direct_at_host_size(len, super::os::page_size()?, Some(place), Some(alias), true)
+    }
+
     fn new_direct_at_host_size(
         len: usize,
         host_size: usize,

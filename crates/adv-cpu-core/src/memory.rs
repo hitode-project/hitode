@@ -519,8 +519,8 @@ impl Memory {
     }
 
     /// Whether `addr` lies on an unwatched guest-writable ordinary page whose
-    /// window host page denies writes only because a sibling 4 KiB page in the
-    /// same host page is code-watched (A64-MEM-6).
+    /// window host page denies writes due to a watched or read-only sibling
+    /// (A64-MEM-6). The checked alias still enforces guest permissions.
     pub fn mixed_watched_sibling_store(&self, addr: u32) -> bool {
         #[cfg(unix)]
         {
@@ -547,7 +547,8 @@ impl Memory {
             }
             let slack = self.window_slack();
             let offset = slack + page * PAGE_SIZE;
-            if view.host_allows(offset, GuestAccess::Write) {
+            let host = self.reservation.as_ref().unwrap().ptr.as_ptr() as usize + offset;
+            if view.classify(host, GuestAccess::Write) != crate::FaultClassification::MixedPage {
                 return false;
             }
             let span = view.host_page_size() / PAGE_SIZE;
@@ -557,7 +558,12 @@ impl Memory {
             let last = (aligned + span)
                 .saturating_sub(slack_pages)
                 .min(self.watched.len());
-            (first..last).any(|sibling| sibling != page && self.watched[sibling])
+            (first..last).any(|sibling| {
+                sibling != page
+                    && (self.watched[sibling]
+                        || self.mapped[sibling]
+                            && self.perms[sibling] & (READ | WRITE | SHARED) == READ)
+            })
         }
         #[cfg(not(unix))]
         {
@@ -3226,6 +3232,27 @@ mod window_tests {
         let ptr = first.direct_read(0x10000, 4).unwrap();
         // SAFETY: `first` is attached again and owns this mapped readable span.
         assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 4) }, b"firs");
+    }
+
+    // spec: A64-MEM-6
+    #[test]
+    fn read_only_sibling_promotes_only_legal_mixed_granule_stores() {
+        let base = 0x10000;
+        let mut memory = Memory::window_at_host_size(base, 16384, 16384).unwrap();
+        memory.map(base, 16384, READ | WRITE).unwrap();
+        assert!(!memory.mixed_watched_sibling_store(base + 4096));
+        memory.protect(base, 4096, READ).unwrap();
+        assert!(memory.mixed_watched_sibling_store(base + 4096));
+        assert!(!memory.mixed_watched_sibling_store(base));
+        assert!(memory.accessible(base + 4096, 1, WRITE));
+        assert!(!memory.accessible(base, 1, WRITE));
+        let view = memory
+            .reservation
+            .as_ref()
+            .unwrap()
+            .direct_fault_view()
+            .unwrap();
+        assert!(!view.host_allows(4096, crate::GuestAccess::Write));
     }
 
     // spec: A64-MEM-2, A64-MEM-4
