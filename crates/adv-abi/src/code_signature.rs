@@ -7,10 +7,11 @@
 //! code/constant snapshots for the installer to revalidate before each call.
 //!
 //! Text schema v1 (one directive per line, `#` comments): `format 1`, `id NAME`,
-//! `source TEXT`, `license TEXT`, `profile KERNEL`, `candidate cdecl-stack32|frame-ebp32`,
+//! `source TEXT`, `license TEXT`, `profile KERNEL`,
+//! `candidate cdecl-stack32|frame-ebp32|push-ecx-sse32`,
 //! `entry ROLE`, `property NAME U32`, `field NAME VALUE|ROLE OFFSET OPERAND`,
 //! `function ROLE LENGTH SHA256 PROLOGUE_LEN`,
-//! `constant ROLE F32_BITS_HEX ABS32_OPERAND_OFFSET...`, `call ROLE OFFSET ROLE`.
+//! `constant ROLE F32_OR_F64_BITS_HEX ABS32_OPERAND_OFFSET...`, `call ROLE OFFSET ROLE`.
 //! Integers are decimal or `0x` hexadecimal. Helper prologues use length zero.
 //! Duplicate definitions, unknown directives and incomplete closures fail closed.
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
@@ -39,7 +40,8 @@ pub struct Profile {
 #[derive(Clone, Debug)]
 struct Constant {
     offset: usize,
-    bits: u32,
+    /// The pointed-to `f32` or `f64`, in guest byte order.
+    value: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,14 @@ struct Function {
     calls: Vec<Call>,
 }
 
+/// The public prologue idiom that selects scan candidates.
+#[derive(Clone, Copy, Debug)]
+enum Frame {
+    Stack,
+    Ebp,
+    PushEcxSse,
+}
+
 #[derive(Clone, Debug)]
 pub struct Signature {
     pub id: String,
@@ -64,7 +74,7 @@ pub struct Signature {
     pub license: String,
     pub profile: Profile,
     entry: String,
-    frame_ebp: bool,
+    frame: Frame,
     functions: BTreeMap<String, Function>,
     fields: BTreeMap<String, Field>,
 }
@@ -280,16 +290,18 @@ impl Signature {
                 }
                 "constant" if tokens.len() >= 4 => {
                     let role = name(tokens[1])?;
-                    if tokens[2].len() != 8 {
-                        return Err(invalid());
-                    }
-                    let bits = u32::from_str_radix(tokens[2], 16).map_err(|_| invalid())?;
+                    let bits = u64::from_str_radix(tokens[2], 16).map_err(|_| invalid())?;
+                    let value = match tokens[2].len() {
+                        8 => (bits as u32).to_le_bytes().to_vec(),
+                        16 => bits.to_le_bytes().to_vec(),
+                        _ => return Err(invalid()),
+                    };
                     for offset in &tokens[3..] {
                         constants.push((
                             role.clone(),
                             Constant {
                                 offset: number(offset)? as usize,
-                                bits,
+                                value: value.clone(),
                             },
                         ));
                         if constants.len() > MAX_OPERANDS {
@@ -318,14 +330,15 @@ impl Signature {
                 .cloned()
                 .ok_or_else(|| Error::Invalid(format!("missing {key}")))
         };
-        if required("format")? != "1"
-            || !matches!(
-                required("candidate")?.as_str(),
-                "cdecl-stack32" | "frame-ebp32"
-            )
-        {
+        let frame = match required("candidate")?.as_str() {
+            "cdecl-stack32" => Some(Frame::Stack),
+            "frame-ebp32" => Some(Frame::Ebp),
+            "push-ecx-sse32" => Some(Frame::PushEcxSse),
+            _ => None,
+        };
+        let (Some(frame), "1") = (frame, required("format")?.as_str()) else {
             return Err(Error::Invalid("unsupported format/candidate".into()));
-        }
+        };
         let entry = name(&required("entry")?)?;
         let entry_function = functions
             .get(&entry)
@@ -416,7 +429,7 @@ impl Signature {
                 properties,
             },
             entry,
-            frame_ebp: required("candidate")? == "frame-ebp32",
+            frame,
             functions,
             fields: layout,
         })
@@ -517,10 +530,24 @@ fn safe_prologue(bytes: &[u8], len: usize) -> bool {
 }
 
 /// Public x86/32-bit frame idioms, not stored library instruction prefixes.
-/// The descriptor selects a stack-argument or saved-frame-pointer prologue.
+/// The descriptor selects a stack-argument, saved-frame-pointer or SSE leaf-local
+/// prologue.
 /// Immediate/register/displacement values do not select a library version.
-fn candidate(bytes: &[u8], prologue_len: usize, frame_ebp: bool) -> bool {
-    if frame_ebp {
+fn candidate(bytes: &[u8], prologue_len: usize, frame: Frame) -> bool {
+    if matches!(frame, Frame::PushEcxSse) {
+        // One dword local, then a constant load: PUSH ECX; MOVSS xmm, [abs32].
+        if bytes.len() < prologue_len || !bytes.starts_with(&[0x51, 0xf3, 0x0f, 0x10]) {
+            return false;
+        }
+        let mut decoder = Decoder::new(32, &bytes[1..prologue_len], DecoderOptions::NONE);
+        let load = decoder.decode();
+        return load.mnemonic() == Mnemonic::Movss
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_base() == Register::None
+            && load.memory_index() == Register::None
+            && safe_prologue(bytes, prologue_len);
+    }
+    if matches!(frame, Frame::Ebp) {
         // Public frame-pointer prologue: PUSH EBP; MOV EBP,ESP; SUB ESP,imm.
         if bytes.len() < prologue_len || !bytes.starts_with(&[0x55, 0x8b, 0xec]) {
             return false;
@@ -561,7 +588,7 @@ fn candidate(bytes: &[u8], prologue_len: usize, frame_ebp: bool) -> bool {
 }
 
 fn operand_boundaries(function: &Function, address: u32, bytes: &[u8]) -> bool {
-    let mut constants = BTreeSet::new();
+    let mut constants = BTreeMap::new();
     let mut calls = BTreeSet::new();
     let mut starts = BTreeSet::new();
     let mut targets = Vec::new();
@@ -608,20 +635,26 @@ fn operand_boundaries(function: &Function, address: u32, bytes: &[u8]) -> bool {
         if instruction.memory_base() == Register::None
             && instruction.memory_index() == Register::None
             && instruction.segment_prefix() == Register::None
-            && instruction.memory_size().size() == 4
+            && matches!(instruction.memory_size().size(), 4 | 8)
             && offsets.displacement_size() == 4
             && (0..instruction.op_count()).any(|n| instruction.op_kind(n) == OpKind::Memory)
         {
-            constants.insert(start + offsets.displacement_offset());
+            constants.insert(
+                start + offsets.displacement_offset(),
+                instruction.memory_size().size(),
+            );
         }
     }
     targets.iter().all(|target| starts.contains(target))
-        && function.constants.len() == constants.len()
+        // An undeclared f64 operand keeps its address in the digest.
+        && constants.iter().all(|(offset, &size)| {
+            size == 8 || function.constants.iter().any(|c| c.offset == *offset)
+        })
         && function.calls.len() == calls.len()
         && function
             .constants
             .iter()
-            .all(|c| constants.contains(&c.offset))
+            .all(|c| constants.get(&c.offset) == Some(&c.value.len()))
         && function.calls.iter().all(|c| calls.contains(&c.offset))
 }
 
@@ -664,8 +697,8 @@ fn verify(
                     .try_into()
                     .unwrap(),
             );
-            let value = read_exact(read, at, 4)?;
-            if value != constant.bits.to_le_bytes() {
+            let value = read_exact(read, at, constant.value.len())?;
+            if value != constant.value {
                 return Err(fail("absolute constant bits differ"));
             }
             if constants
@@ -749,7 +782,7 @@ pub fn scan(
             continue;
         }
         for offset in 0..=bytes.len() - function.len {
-            if !candidate(&bytes[offset..], function.prologue_len, signature.frame_ebp) {
+            if !candidate(&bytes[offset..], function.prologue_len, signature.frame) {
                 continue;
             }
             candidates += 1;
@@ -896,6 +929,41 @@ mod tests {
         fixture.memory[0x81] = 0xe8;
         fixture.memory[5] ^= 1;
         assert_eq!(fixture.scan(), Err(Error::NotFound));
+    }
+
+    // spec: DEV-AUDIO-4
+    #[test]
+    fn sse_leaf_candidate_verifies_f32_and_f64_constants() {
+        // Authored: PUSH ECX; MOVSS XMM0,[f32]; MOVSD XMM1,[f64]; POP ECX; RET.
+        let mut code = vec![0x51, 0xf3, 0x0f, 0x10, 0x05];
+        code.extend(CONSTANT.to_le_bytes());
+        code.extend([0xf2, 0x0f, 0x10, 0x0d]);
+        code.extend((CONSTANT + 8).to_le_bytes());
+        code.extend([0x59, 0xc3]);
+        let mut normalized = code.clone();
+        normalized[5..9].fill(0);
+        normalized[13..17].fill(0);
+        let text = |f64_line: &str| {
+            format!(
+                "format 1\nid synthetic-sse-test\nsource synthetic ISA fixture\nlicense CC0 fixture\nprofile synthetic-kernel\ncandidate push-ecx-sse32\nentry main\nfunction main {} {} 9\nconstant main 80000000 5\n{f64_line}",
+                code.len(),
+                sha(&normalized, None),
+            )
+        };
+        let mut fixture = Fixture::new();
+        fixture.memory[..code.len()].copy_from_slice(&code);
+        fixture.memory[0x3000..0x3004].copy_from_slice(&(-0.0f32).to_le_bytes());
+        fixture.memory[0x3008..0x3010].copy_from_slice(&0.5f64.to_le_bytes());
+        fixture.text = text("constant main 3fe0000000000000 13\n");
+        let matches = fixture.scan().unwrap();
+        assert_eq!(matches[0].constants[1].bytes, 0.5f64.to_le_bytes());
+        // Every byte of the f64 counts, and its width must be the operand's.
+        fixture.memory[0x300f] ^= 1;
+        assert!(matches!(fixture.scan(), Err(Error::Verification { .. })));
+        fixture.memory[0x300f] ^= 1;
+        fixture.text = text("constant main 00000000 13\n");
+        assert!(matches!(fixture.scan(), Err(Error::Verification { .. })));
+        assert!(Signature::parse(&text("constant main 3fe0 13\n")).is_err());
     }
 
     #[test]

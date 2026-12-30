@@ -14,16 +14,58 @@ pub const BUNDLED_SIGNATURES: &str = concat!(
     include_str!("../../../../data/codec/vorbis-mdct-x86.txt"),
     "\n---\n",
     include_str!("../../../../data/codec/vorbis-mdct-sse-x86.txt"),
+    "\n---\n",
+    include_str!("../../../../data/codec/vorbis-mdct-sse-f64-x86.txt"),
 );
 
 const MAX_BINDINGS: usize = 64;
 const MAX_CODE_BYTES: usize = 16 * 1024;
 const KERNEL: &str = "vorbis-mdct-backward-f32-cdecl32";
 const REGISTER_KERNEL: &str = "vorbis-mdct-backward-f32-register32";
+const EAX_KERNEL: &str = "vorbis-mdct-backward-f32-eax32";
 const BINDING_MODULE: &str = "adv-codec-kernel";
 // Reviewed library-build contract. The descriptor must state this explicitly;
 // SSE rounds each trig argument to f32; x87 retains its extended intermediate.
 const TABLE_PI_BITS: u32 = 0x4049_0fdb;
+
+/// How a reviewed build passes `lookup`, `source` and `output`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Abi {
+    /// All three on the stack.
+    Cdecl,
+    /// ECX, EDX, then `output` on the stack.
+    Register,
+    /// `source` in EAX, then `lookup` and `output` on the stack.
+    Eax,
+}
+impl Abi {
+    fn of(kernel: &str) -> Option<Self> {
+        match kernel {
+            KERNEL => Some(Self::Cdecl),
+            REGISTER_KERNEL => Some(Self::Register),
+            EAX_KERNEL => Some(Self::Eax),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cdecl => "cdecl",
+            Self::Register => "register",
+            Self::Eax => "eax",
+        }
+    }
+    fn stack_arguments(self) -> u8 {
+        match self {
+            Self::Cdecl => 3,
+            Self::Register => 1,
+            Self::Eax => 2,
+        }
+    }
+    /// SSE builds compute without the x87 state and round trig angles to `f32`.
+    fn sse(self) -> bool {
+        self != Self::Cdecl
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -54,6 +96,7 @@ pub struct Stats {
 struct Binding {
     module_base: u32,
     matched: Match,
+    abi: Abi,
     entry: Entry,
     live: bool,
     revoked: bool,
@@ -142,13 +185,13 @@ pub(super) fn host_fn(module: &str, name: &str) -> Option<HostFn> {
         return None;
     }
     let (abi, index) = name.split_once('_')?;
-    let argc = match abi {
-        "cdecl" => 3,
-        "register" => 1,
-        _ => return None,
-    };
+    let abi = [Abi::Cdecl, Abi::Register, Abi::Eax]
+        .into_iter()
+        .find(|known| known.name() == abi)?;
     Some(HostFn {
-        conv: Conv::Cdecl { argc },
+        conv: Conv::Cdecl {
+            argc: abi.stack_arguments(),
+        },
         handler: call,
         data: index.parse().ok()?,
         trace: false,
@@ -185,10 +228,10 @@ fn bind_signatures(
             ("max_n", 8192),
             ("table_pi_bits", TABLE_PI_BITS),
         ];
-        let table = match signature.profile.kernel.as_str() {
-            KERNEL => ("table_pi_bits", TABLE_PI_BITS),
-            REGISTER_KERNEL => ("table_angle_f32", 1),
-            _ => return Err("unsupported codec kernel ABI profile".into()),
+        let table = match Abi::of(&signature.profile.kernel) {
+            Some(abi) if abi.sse() => ("table_angle_f32", 1),
+            Some(_) => ("table_pi_bits", TABLE_PI_BITS),
+            None => return Err("unsupported codec kernel ABI profile".into()),
         };
         if required
             .iter()
@@ -254,11 +297,7 @@ fn bind_one(e: &mut Env<'_>, base: u32, matched: Match) -> Result<(), String> {
         return Err("invalid MDCT lookup fields".into());
     }
     let index = e.ext.get::<Provider>().bindings.len();
-    let abi = if matched.profile.kernel == REGISTER_KERNEL {
-        "register"
-    } else {
-        "cdecl"
-    };
+    let abi = Abi::of(&matched.profile.kernel).ok_or("unsupported codec kernel ABI profile")?;
     let root = matched
         .functions
         .iter()
@@ -268,7 +307,7 @@ fn bind_one(e: &mut Env<'_>, base: u32, matched: Match) -> Result<(), String> {
         e.cpu,
         e.sys,
         BINDING_MODULE,
-        &format!("{abi}_{index}"),
+        &format!("{}_{index}", abi.name()),
         matched.entry,
         matched.prologue_len,
         &root.bytes,
@@ -278,6 +317,7 @@ fn bind_one(e: &mut Env<'_>, base: u32, matched: Match) -> Result<(), String> {
     provider.bindings.push(Binding {
         module_base: base,
         matched,
+        abi,
         entry,
         live: true,
         revoked: false,
@@ -336,24 +376,12 @@ fn ulp_match(actual: f32, expected: f32) -> bool {
 }
 
 fn arguments(e: &Env<'_>, index: usize) -> Result<[u32; 3], &'static str> {
-    if e.ext.get::<Provider>().bindings[index]
-        .matched
-        .profile
-        .kernel
-        == REGISTER_KERNEL
-    {
-        Ok([
-            e.cpu.reg(Reg::Ecx),
-            e.cpu.reg(Reg::Edx),
-            e.cpu.arg(0).map_err(|_| "unreadable arguments")?,
-        ])
-    } else {
-        let [Ok(lookup), Ok(source), Ok(output)] = [e.cpu.arg(0), e.cpu.arg(1), e.cpu.arg(2)]
-        else {
-            return Err("unreadable arguments");
-        };
-        Ok([lookup, source, output])
-    }
+    let stack = |n| e.cpu.arg(n).map_err(|_| "unreadable arguments");
+    Ok(match e.ext.get::<Provider>().bindings[index].abi {
+        Abi::Cdecl => [stack(0)?, stack(1)?, stack(2)?],
+        Abi::Register => [e.cpu.reg(Reg::Ecx), e.cpu.reg(Reg::Edx), stack(0)?],
+        Abi::Eax => [stack(0)?, e.cpu.reg(Reg::Eax), stack(1)?],
+    })
 }
 
 /// Read fresh table contents on every call. A heap pointer is never a content identity.
@@ -439,14 +467,8 @@ fn input(e: &mut Env<'_>, index: usize) -> Result<(u32, Vec<f32>), &'static str>
     {
         return Err("output aliases kernel constants");
     }
-    let mut address = output;
-    while address < output_span.1 {
-        let len = (4096 - (address & 4095)).min(output_span.1 - address);
-        if e.cpu.accessible(address, len, Prot::EXEC) {
-            return Err("executable output buffer");
-        }
-        address += len;
-    }
+    // Without DEP every readable page also executes, so page protection says
+    // nothing here. The write discards code decoded from the buffer (A64-CTL-10).
     let mut trig_bytes = vec![0; trig_len];
     let mut bit_bytes = vec![0; bit_len];
     e.cpu
@@ -456,14 +478,10 @@ fn input(e: &mut Env<'_>, index: usize) -> Result<(u32, Vec<f32>), &'static str>
         .read(bitrev, &mut bit_bytes)
         .map_err(|_| "unreadable lookup tables")?;
     let slot = n.ilog2() as usize - 6;
-    let registers = e.ext.get::<Provider>().bindings[index]
-        .matched
-        .profile
-        .kernel
-        == REGISTER_KERNEL;
+    let sse = e.ext.get::<Provider>().bindings[index].abi.sse();
     let provider = e.ext.get_mut::<Provider>();
-    let tables = provider.tables[usize::from(registers)][slot]
-        .get_or_insert_with(|| StandardTables::new(n, registers));
+    let tables =
+        provider.tables[usize::from(sse)][slot].get_or_insert_with(|| StandardTables::new(n, sse));
     let trig_mismatch = trig_bytes
         .as_chunks::<4>()
         .0
@@ -568,12 +586,7 @@ fn candidate(e: &mut Env<'_>, index: usize) -> Result<(u32, Vec<f32>, u32), &'st
         Ok(state) => state,
         Err(_) => return Err("unsupported architectural capture"),
     };
-    let registers = e.ext.get::<Provider>().bindings[index]
-        .matched
-        .profile
-        .kernel
-        == REGISTER_KERNEL;
-    let floating = if registers {
+    let floating = if e.ext.get::<Provider>().bindings[index].abi.sse() {
         architecture.mxcsr & 0xffc0 == 0x1f80
     } else {
         architecture.x87.tag == 0xffff
@@ -652,14 +665,15 @@ fn call(e: &mut Env<'_>) -> Outcome {
     provider.stats.calls += 1;
     provider.stats.verify_calls += 1;
     let target = provider.bindings[index].entry.original;
-    let registers = provider.bindings[index].matched.profile.kernel == REGISTER_KERNEL;
+    let abi = provider.bindings[index].abi;
     let Ok([lookup, source, _]) = arguments(e, index) else {
         return original(e, index);
     };
-    let args = if registers {
-        vec![output]
-    } else {
-        vec![lookup, source, output]
+    // Register arguments are still in place.
+    let args = match abi {
+        Abi::Cdecl => vec![lookup, source, output],
+        Abi::Register => vec![output],
+        Abi::Eax => vec![lookup, output],
     };
     Outcome::call(target, args, move |e, resume| {
         let mut bytes = vec![0; candidate.len() * 4];

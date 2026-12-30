@@ -1,0 +1,23 @@
+# zlib 1.2.4 contrib/masmx86 inffas32.asm, linked statically.
+# Source: https://github.com/madler/zlib (zlib license); fingerprints only.
+# Its inflate_state has no leading z_stream pointer, which zlib 1.2.9 added.
+# The body jumps between a scalar and an MMX loop on a CPU flag it caches.
+root inflate_fast 9 575655539c83ec40fc
+code inflate_fast 1683 f3fe0996f316fdc380b0771c2953db56feaf5562bc0654dd48e7ac948cf20d03
+data bad_length 28 8c486ebdc0b7092f70e6ec802c5e5e5bdfd6de009b853a4d2c064c2883b3adc3
+data bad_distance 22 7d2651a0fe2c494d754208002e65c4ccb00e9ec53a704803c27dd76a591f6a6c
+data too_far 30 5c47ec40437901c516e8213bd44c9e6293a4d72ee4eda92bedc3830167ac985f
+data masks 132 7806668bb02760571ef9e4918fd3fddfcecd438fb061c6d12bb25fca9f9de672
+slot cpu
+link inflate_fast 216 abs cpu 0
+link inflate_fast 309 abs cpu 0
+link inflate_fast 321 abs cpu 0
+link inflate_fast 1015 abs masks 0
+link inflate_fast 1103 abs masks 0
+link inflate_fast 1240 abs masks 0
+link inflate_fast 1276 abs masks 0
+link inflate_fast 1439 abs bad_distance 0
+link inflate_fast 1467 abs bad_length 0
+link inflate_fast 1483 abs too_far 0
+link inflate_fast 1514 abs cpu 0
+link inflate_fast 1592 abs cpu 0
