@@ -1856,11 +1856,17 @@ impl Session {
             threads.wake_expired(now);
             self.poll_waiting_threads(threads)?;
 
+            let prev_idx = threads.current;
             let next = if threads.current().is_runnable() {
                 Some(threads.current)
             } else {
                 threads.pick_next_runnable()
             };
+            if let Some(active_idx) = next
+                && active_idx != prev_idx
+            {
+                threads.reclaim_slot(&mut self.memory, prev_idx);
+            }
             let Some(active_idx) = next else {
                 if threads.live_count() == 0 {
                     return Ok(RunStop::Exited(threads.current().exit_code.unwrap_or(0)));
@@ -2403,6 +2409,8 @@ impl Session {
             }
             if threads.pick_next_runnable().is_none() {
                 threads.current = active_idx;
+            } else if threads.current != active_idx {
+                threads.reclaim_slot(&mut self.memory, active_idx);
             }
         }
     }
@@ -4115,7 +4123,7 @@ impl Session {
                 }
             }
             ThreadOp::TerminateThread { handle, exit_code } => {
-                match threads.terminate_thread(handle, exit_code)? {
+                match threads.terminate_thread(&mut self.memory, handle, exit_code)? {
                     Ok(Some(code)) => return Ok(DispatchStep::Exit(code)),
                     Ok(None) => {
                         if !threads.current().is_alive() {
@@ -4211,16 +4219,31 @@ impl Session {
                     }
                 }
             }
-            ThreadOp::AlertById { tid } => threads.alert_by_id(tid),
+            ThreadOp::AlertById { tid } => {
+                let (status, woke) = threads.alert_by_id(tid);
+                if woke {
+                    threads.current_mut().state.regs[0] = u64::from(status);
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Yield);
+                }
+                status
+            }
             ThreadOp::AlertMultipleById { tids_ptr, count } => {
                 let mut res = threads::STATUS_SUCCESS;
+                let mut any_woke = false;
                 for i in 0..count.min(64) {
                     if let Ok(tid_val) = read_u64(&self.memory, tids_ptr + u64::from(i) * 8) {
-                        let s = threads.alert_by_id(tid_val as u32);
+                        let (s, woke) = threads.alert_by_id(tid_val as u32);
+                        any_woke |= woke;
                         if s != threads::STATUS_SUCCESS {
                             res = s;
                         }
                     }
+                }
+                if any_woke {
+                    threads.current_mut().state.regs[0] = u64::from(res);
+                    advance_after_syscall(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Yield);
                 }
                 res
             }
@@ -4250,7 +4273,7 @@ impl Session {
                 } else if dst_process == 0 && close_source && dst_handle_ptr == 0 {
                     if threads::is_current_process(src_handle)
                         || threads::is_current_thread(src_handle)
-                        || threads.close_handle(src_handle)
+                        || threads.close_handle(&mut self.memory, src_handle)
                     {
                         threads::STATUS_SUCCESS
                     } else {
@@ -4271,7 +4294,7 @@ impl Session {
                     match threads.duplicate_thread_handle(src_handle) {
                         Some(new_handle) => {
                             if close_source && !threads::is_current_thread(src_handle) {
-                                threads.close_handle(src_handle);
+                                threads.close_handle(&mut self.memory, src_handle);
                             }
                             if dst_handle_ptr != 0 {
                                 write_u64(&mut self.memory, dst_handle_ptr, new_handle)?;
@@ -5333,7 +5356,7 @@ impl Session {
         if let Some(&(name, _)) = super::syscalls64::SYSCALLS.get(rax as usize) {
             if name == "NtClose" {
                 let handle = threads.current().state.regs[RCX];
-                if threads.close_handle(handle) {
+                if threads.close_handle(&mut self.memory, handle) {
                     threads.current_mut().state.regs[0] = u64::from(threads::STATUS_SUCCESS);
                     advance_after_syscall(&self.memory, &mut threads.current_mut().state);
                     return Ok(DispatchStep::Continue);

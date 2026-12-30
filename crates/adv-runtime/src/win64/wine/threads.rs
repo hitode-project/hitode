@@ -9,12 +9,13 @@ use super::{KUSER, PAGE, R8, R9, RCX, RDX, RSP, map_error, read_u64, write_u32, 
 use crate::win64::{seh, wine_server::Client};
 use adv_cpu::amd64::{Access, GuestAddressSpace, Permissions, ScalarState};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_THREADS: usize = 64;
+pub(super) const MAX_THREADS: usize = 256;
+const MAX_THREAD_SLOTS: usize = 1024;
 pub(super) const QUANTUM_INSTRUCTIONS: u64 = 4096;
 
 pub(super) const CURRENT_PROCESS: u64 = u64::MAX;
@@ -50,6 +51,8 @@ const DEFAULT_STACK_SIZE: u64 = 0x10_0000;
 const MIN_STACK_SIZE: u64 = 0x1_0000;
 const MAX_STACK_SIZE: u64 = 0x40_0000;
 const STACK_GUARD_GAP: u64 = 0x1_0000;
+const WORKER_STACK_FLOOR: u64 = 0x2_a000_0000;
+const WORKER_STACK_CEILING: u64 = 0x2_f000_0000;
 const THREAD_HANDLE_BASE: u64 = 0x6000_0000;
 
 const RW: Permissions = Permissions {
@@ -123,6 +126,16 @@ pub(super) enum ThreadStatus {
     Exited(u32),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OwnedThreadRegion {
+    span_base: u64,
+    span_size: u64,
+    teb: u64,
+    teb_size: u64,
+    stack_limit: u64,
+    stack_size: u64,
+}
+
 pub(super) struct ThreadSlot {
     pub tid: u32,
     pub handle: u64,
@@ -141,19 +154,21 @@ pub(super) struct ThreadSlot {
     pub alert_by_id: bool,
     pub apcs: VecDeque<QueuedApc>,
     pub client: Option<Client>,
+    owned_region: Option<OwnedThreadRegion>,
+    reclaimed: bool,
 }
 
 impl ThreadSlot {
     pub(super) fn is_alive(&self) -> bool {
-        !matches!(self.status, ThreadStatus::Exited(_))
+        !self.reclaimed && !matches!(self.status, ThreadStatus::Exited(_))
     }
 
     pub(super) fn is_runnable(&self) -> bool {
-        self.suspend_count == 0 && matches!(self.status, ThreadStatus::Ready)
+        !self.reclaimed && self.suspend_count == 0 && matches!(self.status, ThreadStatus::Ready)
     }
 
     pub(super) fn is_signaled(&self) -> bool {
-        matches!(self.status, ThreadStatus::Exited(_))
+        !self.reclaimed && matches!(self.status, ThreadStatus::Exited(_))
     }
 }
 
@@ -258,8 +273,11 @@ pub(super) struct ThreadTable {
     pub current: usize,
     handle_to_tid: HashMap<u64, u32>,
     next_tid: u32,
+    next_unix_tid: i32,
     next_handle: u64,
     next_stack_top: u64,
+    stack_floor: u64,
+    free_regions: BTreeMap<u64, u64>,
     pub pid: u32,
     pub peb: u64,
     pub ldr_initialize_thunk: u64,
@@ -285,6 +303,11 @@ impl ThreadTable {
         let handle = THREAD_HANDLE_BASE;
         let mut handle_to_tid = HashMap::new();
         handle_to_tid.insert(handle, tid);
+        let stack_floor = if (WORKER_STACK_FLOOR..=WORKER_STACK_CEILING).contains(&next_stack_top) {
+            WORKER_STACK_FLOOR
+        } else {
+            0x1_0000
+        };
         let main = ThreadSlot {
             tid,
             handle,
@@ -301,14 +324,19 @@ impl ThreadTable {
             alert_by_id: false,
             apcs: VecDeque::new(),
             client: main_client,
+            owned_region: None,
+            reclaimed: false,
         };
         Self {
             slots: vec![main],
             current: 0,
             handle_to_tid,
             next_tid: tid.saturating_add(4),
+            next_unix_tid: 2,
             next_handle: THREAD_HANDLE_BASE + 4,
             next_stack_top,
+            stack_floor,
+            free_regions: BTreeMap::new(),
             pid,
             peb,
             ldr_initialize_thunk,
@@ -333,11 +361,16 @@ impl ThreadTable {
             return Some(self.current);
         }
         let &tid = self.handle_to_tid.get(&handle)?;
-        self.slots.iter().position(|slot| slot.tid == tid)
+        self.slot_index_for_tid(tid)
     }
 
     pub(super) fn slot_index_for_tid(&self, tid: u32) -> Option<usize> {
-        self.slots.iter().position(|slot| slot.tid == tid)
+        if tid == 0 {
+            return None;
+        }
+        self.slots
+            .iter()
+            .position(|slot| !slot.reclaimed && slot.tid == tid)
     }
 
     pub(super) fn is_signaled_handle(&self, handle: u64) -> Option<bool> {
@@ -353,8 +386,14 @@ impl ThreadTable {
         self.slots.iter().filter(|s| s.is_runnable()).count()
     }
 
-    pub(super) fn alloc_alias(&mut self, handle: u64) -> Option<u64> {
-        let &tid = self.handle_to_tid.get(&handle)?;
+    fn has_handle_for_tid(&self, tid: u32) -> bool {
+        tid != 0 && self.handle_to_tid.values().any(|&mapped| mapped == tid)
+    }
+
+    fn alloc_handle_for_tid(&mut self, tid: u32) -> Option<u64> {
+        if tid == 0 {
+            return None;
+        }
         let alias = self.next_handle;
         self.next_handle = self.next_handle.checked_add(4)?;
         self.handle_to_tid.insert(alias, tid);
@@ -367,14 +406,127 @@ impl ThreadTable {
         } else {
             *self.handle_to_tid.get(&handle)?
         };
-        let alias = self.next_handle;
-        self.next_handle = self.next_handle.checked_add(4)?;
-        self.handle_to_tid.insert(alias, tid);
-        Some(alias)
+        self.alloc_handle_for_tid(tid)
     }
 
-    pub(super) fn close_handle(&mut self, handle: u64) -> bool {
-        self.handle_to_tid.remove(&handle).is_some()
+    fn alloc_region(&mut self, span_size: u64) -> Option<u64> {
+        let fit = self
+            .free_regions
+            .iter()
+            .filter(|(_, size)| **size >= span_size)
+            .min_by_key(|(_, size)| **size)
+            .map(|(&base, &size)| (base, size));
+        if let Some((base, size)) = fit {
+            self.free_regions.remove(&base);
+            let remainder = size - span_size;
+            if remainder != 0 {
+                self.free_regions.insert(base, remainder);
+            }
+            return Some(base + remainder);
+        }
+        let base = self.next_stack_top.checked_sub(span_size)?;
+        if base < self.stack_floor {
+            return None;
+        }
+        self.next_stack_top = base;
+        Some(base)
+    }
+
+    fn free_region(&mut self, mut base: u64, mut size: u64) {
+        if size == 0 {
+            return;
+        }
+        if let Some((&prev_base, &prev_size)) = self.free_regions.range(..base).next_back()
+            && prev_base.saturating_add(prev_size) == base
+        {
+            self.free_regions.remove(&prev_base);
+            base = prev_base;
+            size = size.saturating_add(prev_size);
+        }
+        if let Some(next_size) = self.free_regions.remove(&base.saturating_add(size)) {
+            size = size.saturating_add(next_size);
+        }
+        if base == self.next_stack_top {
+            self.next_stack_top = base.saturating_add(size);
+        } else {
+            self.free_regions.insert(base, size);
+        }
+    }
+
+    fn close_server_handle(&mut self, idx: usize, srv: u32) {
+        if self.current != idx
+            && let Some(client) = self.slots[self.current].client.as_mut()
+        {
+            let _ = client.close_handle(srv);
+            return;
+        }
+        if let Some(client) = self.slots[idx].client.as_mut() {
+            let _ = client.close_handle(srv);
+            return;
+        }
+        for (slot_idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot_idx != idx
+                && !slot.reclaimed
+                && let Some(client) = slot.client.as_mut()
+            {
+                let _ = client.close_handle(srv);
+                return;
+            }
+        }
+    }
+
+    /// Reclaim a dead worker slot once no guest handle references it and it is
+    /// no longer the active slot, preserving slot indices in `self.slots`.
+    pub(super) fn reclaim_slot(&mut self, memory: &mut GuestAddressSpace, idx: usize) -> bool {
+        if idx == 0 || idx >= self.slots.len() || idx == self.current {
+            return false;
+        }
+        let tid = {
+            let slot = &self.slots[idx];
+            if slot.reclaimed || !matches!(slot.status, ThreadStatus::Exited(_)) {
+                return false;
+            }
+            slot.tid
+        };
+        if self.has_handle_for_tid(tid) {
+            return false;
+        }
+        if let Some(region) = self.slots[idx].owned_region.take() {
+            let _ = memory.unmap(region.stack_limit, region.stack_size);
+            let _ = memory.unmap(region.teb, region.teb_size);
+            self.free_region(region.span_base, region.span_size);
+        }
+        if let Some(srv) = self.slots[idx].server_handle.take() {
+            self.close_server_handle(idx, srv);
+        }
+        let slot = &mut self.slots[idx];
+        slot.client = None;
+        slot.apcs.clear();
+        slot.tid = 0;
+        slot.handle = 0;
+        slot.teb = 0;
+        slot.stack_base = 0;
+        slot.stack_limit = 0;
+        slot.reclaimed = true;
+        true
+    }
+
+    pub(super) fn reclaim_exited(&mut self, memory: &mut GuestAddressSpace) {
+        for idx in 1..self.slots.len() {
+            self.reclaim_slot(memory, idx);
+        }
+    }
+
+    pub(super) fn close_handle(&mut self, memory: &mut GuestAddressSpace, handle: u64) -> bool {
+        let Some(tid) = self.handle_to_tid.remove(&handle) else {
+            return false;
+        };
+        if !self.has_handle_for_tid(tid)
+            && let Some(idx) = self.slot_index_for_tid(tid)
+        {
+            self.reclaim_slot(memory, idx);
+        }
+        true
     }
 
     pub(super) fn pick_next_runnable(&mut self) -> Option<usize> {
@@ -392,7 +544,7 @@ impl ThreadTable {
     pub(super) fn nearest_deadline(&self) -> Option<Instant> {
         let mut best: Option<Instant> = None;
         for slot in &self.slots {
-            if slot.suspend_count != 0 {
+            if slot.reclaimed || slot.suspend_count != 0 {
                 continue;
             }
             let d = match &slot.status {
@@ -414,6 +566,9 @@ impl ThreadTable {
     pub(super) fn wake_expired(&mut self, now: Instant) -> bool {
         let mut woke = false;
         for slot in &mut self.slots {
+            if slot.reclaimed {
+                continue;
+            }
             match &slot.status {
                 ThreadStatus::Sleeping { until, alertable } => {
                     if *alertable && (slot.alerted || !slot.apcs.is_empty()) {
@@ -511,7 +666,17 @@ impl ThreadTable {
         if flags & !supported != 0 {
             return Ok(STATUS_NOT_IMPLEMENTED);
         }
-        if self.slots.len() >= MAX_THREADS {
+        self.reclaim_exited(memory);
+        if self.live_count() >= MAX_THREADS {
+            return Ok(STATUS_NO_MEMORY);
+        }
+        let reuse_idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, slot)| slot.reclaimed.then_some(idx));
+        if reuse_idx.is_none() && self.slots.len() >= MAX_THREAD_SLOTS {
             return Ok(STATUS_NO_MEMORY);
         }
         if handle_out == 0 || memory.check(handle_out, 8, Access::Write).is_err() {
@@ -526,24 +691,29 @@ impl ThreadTable {
                 .clamp(MIN_STACK_SIZE, MAX_STACK_SIZE)
         };
         let teb_size = 4 * PAGE;
-        let total = stack_size + STACK_GUARD_GAP + teb_size;
-        let Some(region_bottom) = self.next_stack_top.checked_sub(total) else {
+        let span_size = STACK_GUARD_GAP + teb_size + STACK_GUARD_GAP + stack_size;
+        let Some(span_base) = self.alloc_region(span_size) else {
             return Ok(STATUS_NO_MEMORY);
         };
-        let teb = region_bottom;
+        let teb = span_base + STACK_GUARD_GAP;
         let stack_limit = teb + teb_size + STACK_GUARD_GAP;
         let stack_base = stack_limit + stack_size;
-        self.next_stack_top = region_bottom.saturating_sub(STACK_GUARD_GAP);
 
-        memory.map_zeroed(teb, teb_size, RW).map_err(map_error)?;
-        memory
-            .map_zeroed(stack_limit, stack_size, RW)
-            .map_err(map_error)?;
+        if let Err(err) = memory.map_zeroed(teb, teb_size, RW) {
+            self.free_region(span_base, span_size);
+            return Err(map_error(err));
+        }
+        if let Err(err) = memory.map_zeroed(stack_limit, stack_size, RW) {
+            let _ = memory.unmap(teb, teb_size);
+            self.free_region(span_base, span_size);
+            return Err(map_error(err));
+        }
 
         let mut child_client = None;
         let mut server_handle = None;
         let mut server_suspended = false;
-        let unix_tid = self.slots.len() as i32 + 1;
+        let unix_tid = self.next_unix_tid;
+        self.next_unix_tid = self.next_unix_tid.wrapping_add(1).max(2);
         let tid = if let Some(parent_client) = self.slots[self.current].client.as_mut() {
             let req_access = if access == 0 { 0x1f_ffff } else { access };
             match parent_client.spawn_thread(
@@ -554,17 +724,24 @@ impl ThreadTable {
                 unix_tid,
                 teb,
                 start,
-            )? {
-                Ok((tid, srv_handle, suspended, client)) => {
+            ) {
+                Ok(Ok((tid, srv_handle, suspended, client))) => {
                     server_handle = Some(srv_handle);
                     server_suspended = suspended;
                     child_client = Some(client);
                     tid
                 }
-                Err(status) => {
+                Ok(Err(status)) => {
                     let _ = memory.unmap(stack_limit, stack_size);
                     let _ = memory.unmap(teb, teb_size);
+                    self.free_region(span_base, span_size);
                     return Ok(status);
+                }
+                Err(err) => {
+                    let _ = memory.unmap(stack_limit, stack_size);
+                    let _ = memory.unmap(teb, teb_size);
+                    self.free_region(span_base, span_size);
+                    return Err(err);
                 }
             }
         } else {
@@ -658,17 +835,35 @@ impl ThreadTable {
             let status = write_ps_attribute_list(memory, attr_list, self.pid, tid, teb)?;
             if status != STATUS_SUCCESS {
                 let _ = memory.unmap(stack_limit, stack_size);
-                let _ = memory.unmap(teb, 2 * PAGE);
+                let _ = memory.unmap(teb, teb_size);
+                self.free_region(span_base, span_size);
+                if let Some(srv) = server_handle
+                    && let Some(parent_client) = self.slots[self.current].client.as_mut()
+                {
+                    let _ = parent_client.terminate_thread(srv, status);
+                    let _ = parent_client.close_handle(srv);
+                }
+                drop(child_client);
                 return Ok(status);
             }
         }
 
-        let handle = self.next_handle;
-        self.next_handle += 4;
-        self.handle_to_tid.insert(handle, tid);
+        let Some(handle) = self.alloc_handle_for_tid(tid) else {
+            let _ = memory.unmap(stack_limit, stack_size);
+            let _ = memory.unmap(teb, teb_size);
+            self.free_region(span_base, span_size);
+            if let Some(srv) = server_handle
+                && let Some(parent_client) = self.slots[self.current].client.as_mut()
+            {
+                let _ = parent_client.terminate_thread(srv, STATUS_NO_MEMORY);
+                let _ = parent_client.close_handle(srv);
+            }
+            drop(child_client);
+            return Ok(STATUS_NO_MEMORY);
+        };
         let suspend_count =
             u32::from(flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED != 0 || server_suspended);
-        self.slots.push(ThreadSlot {
+        let slot = ThreadSlot {
             tid,
             handle,
             server_handle,
@@ -684,7 +879,21 @@ impl ThreadTable {
             alert_by_id: false,
             apcs: VecDeque::new(),
             client: child_client,
-        });
+            owned_region: Some(OwnedThreadRegion {
+                span_base,
+                span_size,
+                teb,
+                teb_size,
+                stack_limit,
+                stack_size,
+            }),
+            reclaimed: false,
+        };
+        if let Some(idx) = reuse_idx {
+            self.slots[idx] = slot;
+        } else {
+            self.slots.push(slot);
+        }
         write_u64(memory, handle_out, handle)?;
         Ok(STATUS_SUCCESS)
     }
@@ -706,8 +915,10 @@ impl ThreadTable {
         let Some(idx) = self.slot_index_for_tid(target_tid) else {
             return Ok(STATUS_INVALID_CID);
         };
-        let handle = self.slots[idx].handle;
-        let alias = self.alloc_alias(handle).unwrap_or(handle);
+        let tid = self.slots[idx].tid;
+        let Some(alias) = self.alloc_handle_for_tid(tid) else {
+            return Ok(STATUS_NO_MEMORY);
+        };
         write_u64(memory, handle_out, alias)?;
         Ok(STATUS_SUCCESS)
     }
@@ -765,6 +976,7 @@ impl ThreadTable {
     /// Terminate target thread. Returns `Ok(Some(exit_code))` if no live threads remain.
     pub(super) fn terminate_thread(
         &mut self,
+        memory: &mut GuestAddressSpace,
         handle: u64,
         exit_code: u32,
     ) -> io::Result<Result<Option<u32>, u32>> {
@@ -781,6 +993,7 @@ impl ThreadTable {
         if self.live_count() == 0 {
             Ok(Ok(Some(exit_code)))
         } else {
+            self.reclaim_slot(memory, idx);
             Ok(Ok(None))
         }
     }
@@ -943,8 +1156,10 @@ impl ThreadTable {
         };
         for idx in start..self.slots.len() {
             if self.slots[idx].is_alive() {
-                let handle = self.slots[idx].handle;
-                let alias = self.alloc_alias(handle).unwrap_or(handle);
+                let tid = self.slots[idx].tid;
+                let Some(alias) = self.alloc_handle_for_tid(tid) else {
+                    return Ok(STATUS_NO_MEMORY);
+                };
                 write_u64(memory, out_handle, alias)?;
                 return Ok(STATUS_SUCCESS);
             }
@@ -1036,13 +1251,13 @@ impl ThreadTable {
         None
     }
 
-    pub(super) fn alert_by_id(&mut self, tid: u32) -> u32 {
+    pub(super) fn alert_by_id(&mut self, tid: u32) -> (u32, bool) {
         let target_idx = if tid == 0 {
             self.current
         } else if let Some(idx) = self.slot_index_for_tid(tid) {
             idx
         } else {
-            return STATUS_INVALID_CID;
+            return (STATUS_INVALID_CID, false);
         };
         if matches!(
             self.slots[target_idx].status,
@@ -1050,10 +1265,12 @@ impl ThreadTable {
         ) {
             self.slots[target_idx].state.regs[0] = u64::from(STATUS_ALERTED);
             self.slots[target_idx].status = ThreadStatus::Ready;
+            let woke = target_idx != self.current && self.slots[target_idx].suspend_count == 0;
+            (STATUS_SUCCESS, woke)
         } else {
             self.slots[target_idx].alert_by_id = true;
+            (STATUS_SUCCESS, false)
         }
-        STATUS_SUCCESS
     }
 }
 
@@ -1430,12 +1647,14 @@ mod tests {
 
         // AlertByThreadId: alert before wait is preserved and consumed immediately.
         let tid0 = table.slots[0].tid;
-        assert_eq!(table.alert_by_id(tid0), STATUS_SUCCESS);
+        assert_eq!(table.alert_by_id(tid0), (STATUS_SUCCESS, false));
         table.current = 0;
         assert_eq!(table.wait_alert_by_id(0x4000, None), Some(STATUS_ALERTED));
         assert!(table.wait_alert_by_id(0x4000, None).is_none());
-        assert_eq!(table.alert_by_id(tid0), STATUS_SUCCESS);
+        table.current = 1;
+        assert_eq!(table.alert_by_id(tid0), (STATUS_SUCCESS, true));
         assert!(matches!(table.slots[0].status, ThreadStatus::Ready));
+        table.current = 0;
 
         // An absolute time in the past must not be treated as a relative
         // delay measured from the FILETIME epoch.
@@ -1473,5 +1692,316 @@ mod tests {
         };
         assert!(table.wake_expired(now + Duration::from_millis(1)));
         assert_eq!(table.slots[0].state.regs[0], u64::from(STATUS_SUCCESS));
+    }
+
+    // spec: EXEC-AMD64-73
+    #[test]
+    fn thread_slots_reclaim_on_exit_and_handle_close_while_preserving_retained_handles() {
+        let mut memory = GuestAddressSpace::new(32_768);
+        let data = 0x1_4000_3000u64;
+        memory.map_zeroed(data, PAGE, RW).unwrap();
+        let mut table = ThreadTable::new(
+            ScalarState::new(0x1000),
+            0x2_ef00_0000,
+            0x2_eff0_0000,
+            0x2_efe0_0000,
+            0x1000,
+            None,
+            1,
+            0x3000,
+            0x2_eb00_0000,
+            0,
+            0,
+        );
+        let make_args = |stack_reserve: u64, attr_list: u64| {
+            [
+                data,
+                0x1f_ffff,
+                0,
+                CURRENT_PROCESS,
+                0x1000,
+                0,
+                u64::from(THREAD_CREATE_FLAGS_CREATE_SUSPENDED),
+                0,
+                0,
+                stack_reserve,
+                attr_list,
+            ]
+        };
+
+        // 1. Exited thread retains exit code, signaled state, and mapped TEB/stack
+        //    until its last open handle (including duplicates) is closed.
+        assert_eq!(
+            table
+                .create_worker(&mut memory, &make_args(MIN_STACK_SIZE, 0))
+                .unwrap(),
+            STATUS_SUCCESS
+        );
+        let h1 = read_u64(&memory, data).unwrap();
+        let h1_dup = table.duplicate_thread_handle(h1).unwrap();
+        let idx = table.slot_index_for_handle(h1).unwrap();
+        let tid = table.slots[idx].tid;
+        let teb = table.slots[idx].teb;
+        let stack_limit = table.slots[idx].stack_limit;
+
+        assert_eq!(
+            table.terminate_thread(&mut memory, h1, 0x77).unwrap(),
+            Ok(None)
+        );
+        assert_eq!(table.is_signaled_handle(h1), Some(true));
+        assert_eq!(table.is_signaled_handle(h1_dup), Some(true));
+        assert!(table.close_handle(&mut memory, h1));
+        assert!(!table.slots[idx].reclaimed);
+        assert!(memory.check(teb, (4 * PAGE) as usize, Access::Read).is_ok());
+        assert!(
+            memory
+                .check(stack_limit, MIN_STACK_SIZE as usize, Access::Read)
+                .is_ok()
+        );
+        assert_eq!(
+            table
+                .query_info(&mut memory, h1_dup, 0, data + 0x40, 48, 0)
+                .unwrap(),
+            STATUS_SUCCESS
+        );
+        let mut exit_word = [0u8; 4];
+        memory.read(data + 0x40, &mut exit_word).unwrap();
+        assert_eq!(u32::from_le_bytes(exit_word), 0x77);
+
+        // Closing the final handle reclaims slot, TEB, stack, and TID lookup.
+        assert!(table.close_handle(&mut memory, h1_dup));
+        assert!(table.slots[idx].reclaimed);
+        assert!(memory.check(teb, PAGE as usize, Access::Read).is_err());
+        assert!(
+            memory
+                .check(stack_limit, PAGE as usize, Access::Read)
+                .is_err()
+        );
+        write_u64(&mut memory, data + 0x80, 1).unwrap();
+        write_u64(&mut memory, data + 0x88, u64::from(tid)).unwrap();
+        assert_eq!(
+            table
+                .open_thread(&mut memory, data + 0x90, data + 0x80)
+                .unwrap(),
+            STATUS_INVALID_CID
+        );
+
+        // 2. Repeated short-lived threads reuse both the reclaimed slot and VA range,
+        //    covering exit-then-close and close-before-exit lifecycles.
+        let top_after_reclaim = table.next_stack_top;
+        for cycle in 0..80u32 {
+            assert_eq!(
+                table
+                    .create_worker(&mut memory, &make_args(MIN_STACK_SIZE, 0))
+                    .unwrap(),
+                STATUS_SUCCESS
+            );
+            let h = read_u64(&memory, data).unwrap();
+            let slot_idx = table.slot_index_for_handle(h).unwrap();
+            assert_eq!(slot_idx, idx);
+            if cycle % 2 == 0 {
+                assert_eq!(
+                    table.terminate_thread(&mut memory, h, cycle).unwrap(),
+                    Ok(None)
+                );
+                assert!(table.close_handle(&mut memory, h));
+            } else {
+                // Close handle while alive, then terminate from the worker itself and switch away.
+                assert!(table.close_handle(&mut memory, h));
+                table.current = slot_idx;
+                assert_eq!(
+                    table
+                        .terminate_thread(&mut memory, CURRENT_THREAD, cycle)
+                        .unwrap(),
+                    Ok(None)
+                );
+                table.current = 0;
+                assert!(table.reclaim_slot(&mut memory, slot_idx));
+            }
+            assert_eq!(table.slots.len(), 2);
+            assert_eq!(table.next_stack_top, top_after_reclaim);
+        }
+
+        // 3. Invalid PS_ATTRIBUTE_LIST rolls back both stack and full 4-page TEB.
+        let bad_attr = data + 0x200;
+        write_u64(&mut memory, bad_attr, 4).unwrap(); // total < 8 -> STATUS_INVALID_PARAMETER
+        assert_eq!(
+            table
+                .create_worker(&mut memory, &make_args(MIN_STACK_SIZE, bad_attr))
+                .unwrap(),
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(table.live_count(), 1);
+        assert_eq!(table.next_stack_top, top_after_reclaim);
+        assert!(memory.check(teb, PAGE as usize, Access::Read).is_err());
+
+        // 4. More than 64 simultaneous live threads succeed up to MAX_THREADS,
+        //    and exceeding MAX_THREADS returns STATUS_NO_MEMORY.
+        let mut live_handles = Vec::new();
+        for _ in 1..MAX_THREADS {
+            assert_eq!(
+                table
+                    .create_worker(&mut memory, &make_args(MIN_STACK_SIZE, 0))
+                    .unwrap(),
+                STATUS_SUCCESS
+            );
+            live_handles.push(read_u64(&memory, data).unwrap());
+        }
+        assert_eq!(table.live_count(), MAX_THREADS);
+        assert!(table.live_count() > 64);
+        assert_eq!(
+            table
+                .create_worker(&mut memory, &make_args(MIN_STACK_SIZE, 0))
+                .unwrap(),
+            STATUS_NO_MEMORY
+        );
+        for h in live_handles {
+            assert_eq!(table.terminate_thread(&mut memory, h, 0).unwrap(), Ok(None));
+            assert!(table.close_handle(&mut memory, h));
+        }
+        assert_eq!(table.live_count(), 1);
+        assert_eq!(table.next_stack_top, top_after_reclaim);
+    }
+
+    // spec: EXEC-AMD64-73
+    #[test]
+    fn alert_by_thread_id_yields_to_woken_waiter_without_starvation() {
+        let data_base = 0x1_4000_3000u64;
+        let lock_addr = data_base;
+        let done_addr = data_base + 8;
+        let h_out = data_base + 0x10;
+        let attr_list = data_base + 0x40;
+        let cid_out = data_base + 0x90;
+        let worker_base = 0x1_4000_2000u64;
+
+        // Worker:
+        // loop:
+        //   NtWaitForAlertByThreadId(lock_addr, NULL)
+        //   if [lock_addr] != 0: jmp loop
+        //   [done_addr] = 1
+        //   NtTerminateThread(-2, 0)
+        let mut worker = Vec::new();
+        let worker_loop = worker.len();
+        worker.extend_from_slice(&[0x48, 0xb9]); // mov rcx, lock_addr
+        worker.extend_from_slice(&lock_addr.to_le_bytes());
+        worker.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        worker.extend_from_slice(&[0xb8]); // mov eax, NtWaitForAlertByThreadId
+        worker.extend_from_slice(&syscall_id("NtWaitForAlertByThreadId").to_le_bytes());
+        worker.extend_from_slice(&[0x0f, 0x05]); // syscall
+        worker.extend_from_slice(&[0x48, 0xb8]); // mov rax, lock_addr
+        worker.extend_from_slice(&lock_addr.to_le_bytes());
+        worker.extend_from_slice(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
+        let jnz_pos = worker.len();
+        worker.extend_from_slice(&[0x75, 0x00]); // jnz worker_loop
+        let rel = (worker_loop as isize) - ((jnz_pos + 2) as isize);
+        worker[jnz_pos + 1] = rel as i8 as u8;
+        worker.extend_from_slice(&[0x48, 0xb8]); // mov rax, done_addr
+        worker.extend_from_slice(&done_addr.to_le_bytes());
+        worker.extend_from_slice(&[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00]); // mov dword [rax], 1
+        worker.extend_from_slice(&[0x48, 0xc7, 0xc1]); // mov rcx, -2
+        worker.extend_from_slice(&(-2i32).to_le_bytes());
+        worker.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        worker.extend_from_slice(&[0xb8]); // mov eax, NtTerminateThread
+        worker.extend_from_slice(&syscall_id("NtTerminateThread").to_le_bytes());
+        worker.extend_from_slice(&[0x0f, 0x05]);
+
+        // Main:
+        // 1. [lock_addr] = 1
+        // 2. NtCreateThreadEx(&h_out, ..., worker_base, ..., attr_list -> cid_out)
+        // 3. NtYieldExecution() so worker parks in NtWaitForAlertByThreadId
+        // 4. Repeat up to 8 times (well within one quantum):
+        //      [lock_addr] = 0
+        //      NtAlertThreadByThreadId(worker_tid)
+        //      [lock_addr] = 1
+        //      if [done_addr] != 0 -> NtTerminateProcess(-1, 0)
+        // 5. NtTerminateProcess(-1, 1) (starved!)
+        let mut main = Vec::new();
+        main.extend_from_slice(&[0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 0x80
+        main.extend_from_slice(&[0x48, 0xb8]); // mov rax, lock_addr
+        main.extend_from_slice(&lock_addr.to_le_bytes());
+        main.extend_from_slice(&[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00]); // mov dword [rax], 1
+        // arg5 = worker_base
+        main.extend_from_slice(&[0x48, 0xb8]);
+        main.extend_from_slice(&worker_base.to_le_bytes());
+        main.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x28]);
+        // arg6..arg10 = 0
+        for off in [0x30u8, 0x38, 0x40, 0x48, 0x50] {
+            main.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, off, 0, 0, 0, 0]);
+        }
+        // arg11 = attr_list
+        main.extend_from_slice(&[0x48, 0xb8]);
+        main.extend_from_slice(&attr_list.to_le_bytes());
+        main.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x58]);
+        // rcx = h_out, rdx = 0x1fffff, r8 = 0, r9 = -1
+        main.extend_from_slice(&[0x48, 0xb9]);
+        main.extend_from_slice(&h_out.to_le_bytes());
+        main.extend_from_slice(&[0xba, 0xff, 0xff, 0x1f, 0x00]);
+        main.extend_from_slice(&[0x45, 0x31, 0xc0]);
+        main.extend_from_slice(&[0x49, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]);
+        main.extend_from_slice(&[0xb8]);
+        main.extend_from_slice(&syscall_id("NtCreateThreadEx").to_le_bytes());
+        main.extend_from_slice(&[0x0f, 0x05]);
+
+        // Yield once so worker runs and blocks in NtWaitForAlertByThreadId.
+        main.extend_from_slice(&[0xb8]);
+        main.extend_from_slice(&syscall_id("NtYieldExecution").to_le_bytes());
+        main.extend_from_slice(&[0x0f, 0x05]);
+
+        // rbx = 8 iterations
+        main.extend_from_slice(&[0xbb, 8, 0, 0, 0]); // mov ebx, 8
+        let main_loop = main.len();
+        // [lock_addr] = 0
+        main.extend_from_slice(&[0x48, 0xb8]);
+        main.extend_from_slice(&lock_addr.to_le_bytes());
+        main.extend_from_slice(&[0xc7, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        // NtAlertThreadByThreadId([cid_out + 8])
+        main.extend_from_slice(&[0x48, 0xb9]);
+        main.extend_from_slice(&(cid_out + 8).to_le_bytes());
+        main.extend_from_slice(&[0x48, 0x8b, 0x09]); // mov rcx, [rcx]
+        main.extend_from_slice(&[0xb8]);
+        main.extend_from_slice(&syscall_id("NtAlertThreadByThreadId").to_le_bytes());
+        main.extend_from_slice(&[0x0f, 0x05]);
+        // Immediately re-acquire [lock_addr] = 1
+        main.extend_from_slice(&[0x48, 0xb8]);
+        main.extend_from_slice(&lock_addr.to_le_bytes());
+        main.extend_from_slice(&[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        // Check [done_addr] != 0
+        main.extend_from_slice(&[0x48, 0xb8]);
+        main.extend_from_slice(&done_addr.to_le_bytes());
+        main.extend_from_slice(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
+        let jnz_done = main.len();
+        main.extend_from_slice(&[0x75, 0x00]); // jnz exit_ok
+        main.extend_from_slice(&[0xff, 0xcb]); // dec ebx
+        let jnz_loop = main.len();
+        main.extend_from_slice(&[0x75, 0x00]); // jnz main_loop
+        let rel_loop = (main_loop as isize) - ((jnz_loop + 2) as isize);
+        main[jnz_loop + 1] = rel_loop as i8 as u8;
+        // Starved -> exit(1)
+        main.extend_from_slice(&[0x48, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]);
+        main.extend_from_slice(&[0xba, 1, 0, 0, 0]);
+        main.extend_from_slice(&[0xb8]);
+        main.extend_from_slice(&syscall_id("NtTerminateProcess").to_le_bytes());
+        main.extend_from_slice(&[0x0f, 0x05]);
+        // exit_ok -> exit(0)
+        let exit_ok = main.len();
+        let rel_done = (exit_ok as isize) - ((jnz_done + 2) as isize);
+        main[jnz_done + 1] = rel_done as i8 as u8;
+        main.extend_from_slice(&[0x48, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]);
+        main.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
+        main.extend_from_slice(&[0xb8]);
+        main.extend_from_slice(&syscall_id("NtTerminateProcess").to_le_bytes());
+        main.extend_from_slice(&[0x0f, 0x05]);
+
+        let (mut session, code_base, _, _) = test_session(&main, &worker);
+        write_u64(&mut session.memory, attr_list, 8 + 32).unwrap();
+        write_u64(&mut session.memory, attr_list + 8, PS_ATTRIBUTE_CLIENT_ID).unwrap();
+        write_u64(&mut session.memory, attr_list + 16, 16).unwrap();
+        write_u64(&mut session.memory, attr_list + 24, cid_out).unwrap();
+
+        let exit = session.run_unit_test(code_base, 0x7fff_0010_0000).unwrap();
+        assert_eq!(exit, 0);
+        let mut done = [0u8; 4];
+        session.memory.read(done_addr, &mut done).unwrap();
+        assert_eq!(u32::from_le_bytes(done), 1);
     }
 }
