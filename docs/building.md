@@ -82,8 +82,9 @@ module history before releasing the game lease. Background writers serialize
 access to the history file and save the latest completed sessions.
 No page fault or ordinary file read runs a decoder. The installation stays
 locked for the process lifetime. At the next process start, a cache over
-80 MiB can reclaim cold files toward 70 MiB, keeping startup files and the
-requested working set.
+80 MiB can reclaim cold files toward 70 MiB, keeping startup files, the
+requested working set and verified files marked read-only by the guest.
+The player replaces damaged read-only cache entries before starting Wine.
 
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
