@@ -1142,6 +1142,7 @@ impl Fronts {
         let alpha_blend = d.render_states.get(&27).copied().unwrap_or(0) != 0;
         let src_blend = d.render_states.get(&19).copied().unwrap_or(5); // D3DBLEND_SRCALPHA
         let dst_blend = d.render_states.get(&20).copied().unwrap_or(6); // D3DBLEND_INVSRCALPHA
+        let sw_sampler = SwSampler::from_states(&d.sampler_states);
         let tex_surface_id = d.textures[0]
             .and_then(|h| self.d3d_textures.get(&h))
             .map(|t| t.surface_id);
@@ -1256,6 +1257,7 @@ impl Fronts {
                         x_max_clip,
                         y_max_clip,
                         tex_meta.as_ref(),
+                        sw_sampler,
                         alpha_blend,
                         src_blend,
                         dst_blend,
@@ -1369,13 +1371,28 @@ impl Fronts {
                             .clamp(0.0, 255.0) as u8,
                     ];
                     if let Some((tw, th, ref tbuf)) = tex_snap {
-                        let u = (v0.u * w0 + v1.u * w1 + v2.u * w2).clamp(0.0, 1.0);
-                        let v = (v0.v * w0 + v1.v * w1 + v2.v * w2).clamp(0.0, 1.0);
-                        let tx = ((u * (tw as f32 - 1.0)).round() as u32).min(tw - 1);
-                        let ty = ((v * (th as f32 - 1.0)).round() as u32).min(th - 1);
-                        let off = ((ty * tw + tx) * 4) as usize;
+                        let u = v0.u * w0 + v1.u * w1 + v2.u * w2;
+                        let v = v0.v * w0 + v1.v * w1 + v2.v * w2;
+                        let texel = if sw_sampler.min_linear || sw_sampler.mag_linear {
+                            sample_bilinear_bgra(
+                                tbuf,
+                                tw,
+                                th,
+                                u,
+                                v,
+                                sw_sampler.addr_u,
+                                sw_sampler.addr_v,
+                            )
+                        } else {
+                            let tx =
+                                wrap_texel((u * tw as f32).floor() as i32, tw, sw_sampler.addr_u);
+                            let ty =
+                                wrap_texel((v * th as f32).floor() as i32, th, sw_sampler.addr_v);
+                            let off = ((ty * tw + tx) * 4) as usize;
+                            [tbuf[off], tbuf[off + 1], tbuf[off + 2], tbuf[off + 3]]
+                        };
                         for c in 0..4 {
-                            src[c] = ((u16::from(src[c]) * u16::from(tbuf[off + c])) / 255) as u8;
+                            src[c] = div255(u16::from(src[c]) * u16::from(texel[c]));
                         }
                     }
                     let idx = ((px - min_x) as usize) * 4;
@@ -1412,7 +1429,7 @@ impl Fronts {
         verts: &[RasterVertex],
     ) -> Result<u64, String> {
         use adv_device::gpu::{
-            Blend, Compare, Cull, DrawState, Filter, Sampler, TextureOp, Topology, Vertex, Viewport,
+            Blend, Compare, Cull, DrawState, Sampler, TextureOp, Topology, Vertex, Viewport,
         };
         let d = &self.d3d_devices[&dev_handle];
         let vp = d.viewport;
@@ -1463,17 +1480,9 @@ impl Fronts {
             | ((border_argb & 0xff) << 16)
             | (border_argb & 0xff00_0000);
         let sampler = Sampler {
-            min: if samp(6, 1) == 2 {
-                Filter::Linear
-            } else {
-                Filter::Nearest
-            },
-            mag: if samp(5, 1) == 2 {
-                Filter::Linear
-            } else {
-                Filter::Nearest
-            },
-            mip: None,
+            min: d3d9_filter(samp(6, 1)),
+            mag: d3d9_filter(samp(5, 1)),
+            mip: d3d9_mip_filter(samp(7, 0)),
             first_level: 0,
             u: d3d9_address(samp(1, 3)),
             v: d3d9_address(samp(2, 3)),
@@ -1866,6 +1875,136 @@ fn d3d9_compare(func: u32) -> adv_device::gpu::Compare {
     }
 }
 
+/// D3DTEXTUREFILTERTYPE values that request smooth (linear/anisotropic/quad)
+/// filtering rather than point sampling.
+fn d3d9_filter_is_linear(mode: u32) -> bool {
+    matches!(mode, 2 | 3 | 6 | 7)
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_filter(mode: u32) -> adv_device::gpu::Filter {
+    use adv_device::gpu::Filter;
+    if d3d9_filter_is_linear(mode) {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_mip_filter(mode: u32) -> Option<adv_device::gpu::Filter> {
+    use adv_device::gpu::Filter;
+    match mode {
+        1 => Some(Filter::Nearest),
+        2 | 3 | 6 | 7 => Some(Filter::Linear),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SwSampler {
+    min_linear: bool,
+    mag_linear: bool,
+    addr_u: u32,
+    addr_v: u32,
+}
+
+impl SwSampler {
+    #[cfg(test)]
+    const fn point() -> Self {
+        Self {
+            min_linear: false,
+            mag_linear: false,
+            addr_u: 3,
+            addr_v: 3,
+        }
+    }
+
+    fn from_states(states: &HashMap<(u32, u32), u32>) -> Self {
+        let samp = |kind: u32, default: u32| states.get(&(0, kind)).copied().unwrap_or(default);
+        Self {
+            min_linear: d3d9_filter_is_linear(samp(6, 1)),
+            mag_linear: d3d9_filter_is_linear(samp(5, 1)),
+            addr_u: samp(1, 3),
+            addr_v: samp(2, 3),
+        }
+    }
+}
+
+#[inline(always)]
+fn wrap_texel(i: i32, size: u32, addr: u32) -> u32 {
+    if size <= 1 {
+        return 0;
+    }
+    let s = size as i32;
+    match addr {
+        1 => i.rem_euclid(s) as u32,
+        2 => {
+            let period = s * 2;
+            let m = i.rem_euclid(period);
+            if m < s {
+                m as u32
+            } else {
+                (period - 1 - m) as u32
+            }
+        }
+        _ => i.clamp(0, s - 1) as u32,
+    }
+}
+
+#[inline(always)]
+fn bilinear_axis(coord: f32, size: u32, addr: u32) -> (u32, u32, u32) {
+    let f = coord * size as f32 - 0.5;
+    let i0 = f.floor() as i32;
+    let frac = ((f - i0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+    (
+        wrap_texel(i0, size, addr),
+        wrap_texel(i0 + 1, size, addr),
+        frac,
+    )
+}
+
+#[inline(always)]
+pub(super) fn bilinear_blend(
+    c00: [u8; 4],
+    c10: [u8; 4],
+    c01: [u8; 4],
+    c11: [u8; 4],
+    wx: u32,
+    wy: u32,
+) -> [u8; 4] {
+    let w00 = (256 - wx) * (256 - wy);
+    let w10 = wx * (256 - wy);
+    let w01 = (256 - wx) * wy;
+    let w11 = wx * wy;
+    std::array::from_fn(|ch| {
+        ((u32::from(c00[ch]) * w00
+            + u32::from(c10[ch]) * w10
+            + u32::from(c01[ch]) * w01
+            + u32::from(c11[ch]) * w11
+            + 32_768)
+            >> 16) as u8
+    })
+}
+
+fn sample_bilinear_bgra(
+    tex: &[u8],
+    tw: u32,
+    th: u32,
+    u: f32,
+    v: f32,
+    addr_u: u32,
+    addr_v: u32,
+) -> [u8; 4] {
+    let (x0, x1, wx) = bilinear_axis(u, tw, addr_u);
+    let (y0, y1, wy) = bilinear_axis(v, th, addr_v);
+    let at = |x: u32, y: u32| -> [u8; 4] {
+        let off = ((y * tw + x) * 4) as usize;
+        [tex[off], tex[off + 1], tex[off + 2], tex[off + 3]]
+    };
+    bilinear_blend(at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1), wx, wy)
+}
+
 #[cfg(feature = "gpu")]
 fn d3d9_address(mode: u32) -> adv_device::gpu::Address {
     use adv_device::gpu::Address;
@@ -2100,6 +2239,7 @@ fn rasterize_axis_aligned_quad(
     x_max_clip: i32,
     y_max_clip: i32,
     tex_meta: Option<&(u32, u32, Vec<u64>)>,
+    sampler: SwSampler,
     alpha_blend: bool,
     src_blend: u32,
     dst_blend: u32,
@@ -2195,6 +2335,137 @@ fn rasterize_axis_aligned_quad(
         }
         return true;
     };
+
+    let tex_span_x = (du * tw as f32).abs();
+    let tex_span_y = (dv * th as f32).abs();
+    let use_linear = if sampler.min_linear || sampler.mag_linear {
+        let mag = w > tex_span_x + 1e-3 || h > tex_span_y + 1e-3;
+        let min = w + 1e-3 < tex_span_x || h + 1e-3 < tex_span_y;
+        let filter_active = (mag && sampler.mag_linear)
+            || (min && sampler.min_linear)
+            || (!mag && !min && (sampler.mag_linear || sampler.min_linear));
+        if filter_active {
+            // Skip bilinear work when every pixel lands squarely on a texel center.
+            let x_aligned = (tex_span_x - w).abs() <= 1e-3
+                && ((q.u0 + du * ((px_start as f32 + 0.5 - q.x0) * inv_w)) * tw as f32 - 0.5)
+                    .fract()
+                    .abs()
+                    .min(
+                        1.0 - ((q.u0 + du * ((px_start as f32 + 0.5 - q.x0) * inv_w)) * tw as f32
+                            - 0.5)
+                            .fract()
+                            .abs(),
+                    )
+                    <= 1e-3;
+            let y_aligned = (tex_span_y - h).abs() <= 1e-3
+                && ((q.v0 + dv * ((py_start as f32 + 0.5 - q.y0) * inv_h)) * th as f32 - 0.5)
+                    .fract()
+                    .abs()
+                    .min(
+                        1.0 - ((q.v0 + dv * ((py_start as f32 + 0.5 - q.y0) * inv_h)) * th as f32
+                            - 0.5)
+                            .fract()
+                            .abs(),
+                    )
+                    <= 1e-3;
+            !(x_aligned && y_aligned)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if use_linear {
+        let mut x_lut = Vec::with_capacity(row_w);
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        for px in px_start..=px_end {
+            let t = (px as f32 + 0.5 - q.x0) * inv_w;
+            let u = q.u0 + du * t;
+            let (x0, x1, wx) = bilinear_axis(u, tw, sampler.addr_u);
+            min_x = min_x.min(x0).min(x1);
+            max_x = max_x.max(x0).max(x1);
+            x_lut.push((x0, x1, wx));
+        }
+        let span_px = (max_x - min_x + 1) as usize;
+        let span_bytes = span_px * 4;
+        let min_x_off = (min_x as u64) * 4;
+        let x_lut: Vec<(usize, usize, u32)> = x_lut
+            .into_iter()
+            .map(|(x0, x1, wx)| ((x0 - min_x) as usize, (x1 - min_x) as usize, wx))
+            .collect();
+        let mut row0 = vec![0u8; span_bytes];
+        let mut row1 = vec![0u8; span_bytes];
+        let mut last_y0 = u32::MAX;
+        let mut last_y1 = u32::MAX;
+        let mut sampled = vec![[0u8; 4]; row_w];
+        let mut row_buf = vec![0u8; row_w * 4];
+        let effective_alpha = alpha_blend && !(src_blend == 2 && dst_blend == 1);
+        let std_alpha = effective_alpha && src_blend == 5 && dst_blend == 6;
+        let c = q.color;
+        if d3d_draw_profile_enabled() {
+            D3D_PROF_QUAD_GENERAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        for py in py_start..=py_end {
+            let t = (py as f32 + 0.5 - q.y0) * inv_h;
+            let v = q.v0 + dv * t;
+            let (y0, y1, wy) = bilinear_axis(v, th, sampler.addr_v);
+            if y0 != last_y0 {
+                if m.read(tex_rows[y0 as usize] + min_x_off, &mut row0)
+                    .is_err()
+                {
+                    continue;
+                }
+                last_y0 = y0;
+            }
+            if y1 != y0 && y1 != last_y1 {
+                if m.read(tex_rows[y1 as usize] + min_x_off, &mut row1)
+                    .is_err()
+                {
+                    continue;
+                }
+                last_y1 = y1;
+            }
+            let r0 = row0.as_chunks::<4>().0;
+            let r1 = if y1 == y0 {
+                r0
+            } else {
+                row1.as_chunks::<4>().0
+            };
+            for (out, &(ix0, ix1, wx)) in sampled.iter_mut().zip(&x_lut) {
+                *out = bilinear_blend(r0[ix0], r0[ix1], r1[ix0], r1[ix1], wx, wy);
+            }
+            let dst_addr = rt_rows[py as usize] + (px_start as u64) * 4;
+            let (output, write_back) = if effective_alpha {
+                if let Some(row) = m.window_bytes_mut(dst_addr, row_buf.len()) {
+                    (row, false)
+                } else {
+                    if m.read(dst_addr, &mut row_buf).is_err() {
+                        continue;
+                    }
+                    (row_buf.as_mut_slice(), true)
+                }
+            } else {
+                (row_buf.as_mut_slice(), true)
+            };
+            let dst = output.as_chunks_mut::<4>().0;
+            if !effective_alpha {
+                shade_row(dst, &sampled, c, false);
+            } else if std_alpha {
+                shade_row(dst, &sampled, c, true);
+            } else {
+                for (d, s) in dst.iter_mut().zip(&sampled) {
+                    let tinted = std::array::from_fn(|i| scale_byte(s[i], c[i]));
+                    *d = blend_pixel(tinted, *d, src_blend, dst_blend);
+                }
+            }
+            if write_back {
+                let _ = m.write(dst_addr, &row_buf);
+            }
+        }
+        return true;
+    }
 
     let tw_max = tw - 1;
     let th_max = th - 1;
@@ -2936,6 +3207,7 @@ mod tests {
                     128,
                     2,
                     Some(&tex),
+                    SwSampler::point(),
                     blend,
                     sf,
                     df,
@@ -3217,5 +3489,94 @@ mod tests {
             assert!(p[1].abs_diff(100) <= 1, "corner {corner} G={}", p[1]);
             assert!(p[2].abs_diff(127) <= 1, "corner {corner} R={}", p[2]);
         }
+    }
+
+    #[test]
+    fn d3d9_sampler_filter_maps_anisotropic_and_quad_filters_to_linear() {
+        assert!(!d3d9_filter_is_linear(0)); // NONE
+        assert!(!d3d9_filter_is_linear(1)); // POINT
+        assert!(d3d9_filter_is_linear(2)); // LINEAR
+        assert!(d3d9_filter_is_linear(3)); // ANISOTROPIC
+        assert!(d3d9_filter_is_linear(6)); // PYRAMIDALQUAD
+        assert!(d3d9_filter_is_linear(7)); // GAUSSIANQUAD
+        #[cfg(feature = "gpu")]
+        {
+            use adv_device::gpu::Filter;
+            assert_eq!(d3d9_filter(1), Filter::Nearest);
+            assert_eq!(d3d9_filter(2), Filter::Linear);
+            assert_eq!(d3d9_filter(3), Filter::Linear);
+            assert_eq!(d3d9_mip_filter(0), None);
+            assert_eq!(d3d9_mip_filter(1), Some(Filter::Nearest));
+            assert_eq!(d3d9_mip_filter(2), Some(Filter::Linear));
+            assert_eq!(d3d9_mip_filter(3), Some(Filter::Linear));
+        }
+    }
+
+    #[test]
+    fn software_quad_and_triangle_rasterizers_interpolate_linear_and_anisotropic_textures() {
+        let mut m = GuestAddressSpace::new(4);
+        let base = 1u64 << 33;
+        m.map_zeroed(
+            base,
+            PAGE_SIZE as u64,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        // 2x2 texture: top-left black, top-right white, bottom-left red, bottom-right blue.
+        let tex_row0: [u8; 8] = [0, 0, 0, 255, 255, 255, 255, 255];
+        let tex_row1: [u8; 8] = [0, 0, 255, 255, 255, 0, 0, 255];
+        m.write(base, &tex_row0).unwrap();
+        m.write(base + 16, &tex_row1).unwrap();
+        let tex = (2, 2, vec![base, base + 16]);
+        let rt_rows: Vec<u64> = (0..4).map(|y| base + 256 + y * 16).collect();
+        let q = AxisAlignedQuad {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 4.0,
+            y1: 4.0,
+            u0: 0.0,
+            u1: 1.0,
+            v0: 0.0,
+            v1: 1.0,
+            color: [255; 4],
+            const_z: None,
+        };
+        let mut states = HashMap::new();
+        states.insert((0, 5), 3); // D3DSAMP_MAGFILTER = D3DTEXF_ANISOTROPIC
+        states.insert((0, 6), 2); // D3DSAMP_MINFILTER = D3DTEXF_LINEAR
+        let linear = SwSampler::from_states(&states);
+        assert!(rasterize_axis_aligned_quad(
+            &mut m,
+            &rt_rows,
+            q,
+            0,
+            0,
+            4,
+            4,
+            Some(&tex),
+            linear,
+            false,
+            2,
+            1,
+            None,
+            8,
+            false,
+        ));
+        let mut row1 = [0u8; 16];
+        m.read(rt_rows[1], &mut row1).unwrap();
+        // Interior pixel (1, 1) at u=0.375, v=0.375 (fx=0.25, fy=0.25) must blend all four texels.
+        let p = &row1[4..8];
+        assert!(p[0] > 0 && p[0] < 255, "expected bilinear B, got {:?}", p);
+        assert!(p[1] > 0 && p[1] < 255, "expected bilinear G, got {:?}", p);
+        assert!(p[2] > 0 && p[2] < 255, "expected bilinear R, got {:?}", p);
+
+        // Compare against direct helper on the same 2x2 image.
+        let flat: Vec<u8> = tex_row0.into_iter().chain(tex_row1).collect();
+        let tri_sample = sample_bilinear_bgra(&flat, 2, 2, 0.375, 0.375, 3, 3);
+        assert_eq!(p, &tri_sample);
     }
 }

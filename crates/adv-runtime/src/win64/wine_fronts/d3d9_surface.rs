@@ -543,17 +543,52 @@ impl Fronts {
                 let sw = self.store[src_id].width;
                 let sh = self.store[src_id].height;
                 let dst_s = self.store[dst_id].clone();
+                let x_max = sr.x.saturating_add(sr.w).saturating_sub(1).min(sw - 1);
+                let y_max = sr.y.saturating_add(sr.h).saturating_sub(1).min(sh - 1);
+                let linear = filter == 2 && scaled;
                 for dy in 0..dr.h {
-                    let sy = sr.y + ((u64::from(dy) * u64::from(sr.h)) / u64::from(dr.h)) as u32;
-                    let sy = sy.min(sh - 1);
                     let mut row_out = vec![0u8; (dr.w as usize) * 4];
-                    for dx in 0..dr.w {
-                        let sx =
-                            sr.x + ((u64::from(dx) * u64::from(sr.w)) / u64::from(dr.w)) as u32;
-                        let sx = sx.min(sw - 1);
-                        let off = ((sy * sw + sx) * 4) as usize;
-                        row_out[dx as usize * 4..dx as usize * 4 + 4]
-                            .copy_from_slice(&bytes[off..off + 4]);
+                    if linear {
+                        let fy =
+                            sr.y as f32 + (dy as f32 + 0.5) * (sr.h as f32) / (dr.h as f32) - 0.5;
+                        let iy0 = fy.floor() as i32;
+                        let wy = ((fy - iy0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                        let y0 = (iy0.clamp(sr.y as i32, y_max as i32)) as u32;
+                        let y1 = ((iy0 + 1).clamp(sr.y as i32, y_max as i32)) as u32;
+                        let at = |x: u32, y: u32| -> [u8; 4] {
+                            let off = ((y * sw + x) * 4) as usize;
+                            [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+                        };
+                        for dx in 0..dr.w {
+                            let fx = sr.x as f32
+                                + (dx as f32 + 0.5) * (sr.w as f32) / (dr.w as f32)
+                                - 0.5;
+                            let ix0 = fx.floor() as i32;
+                            let wx = ((fx - ix0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                            let x0 = (ix0.clamp(sr.x as i32, x_max as i32)) as u32;
+                            let x1 = ((ix0 + 1).clamp(sr.x as i32, x_max as i32)) as u32;
+                            let px = d3d9_pipeline::bilinear_blend(
+                                at(x0, y0),
+                                at(x1, y0),
+                                at(x0, y1),
+                                at(x1, y1),
+                                wx,
+                                wy,
+                            );
+                            row_out[dx as usize * 4..dx as usize * 4 + 4].copy_from_slice(&px);
+                        }
+                    } else {
+                        let sy = (sr.y
+                            + ((u64::from(dy) * u64::from(sr.h)) / u64::from(dr.h)) as u32)
+                            .min(y_max);
+                        for dx in 0..dr.w {
+                            let sx = (sr.x
+                                + ((u64::from(dx) * u64::from(sr.w)) / u64::from(dr.w)) as u32)
+                                .min(x_max);
+                            let off = ((sy * sw + sx) * 4) as usize;
+                            row_out[dx as usize * 4..dx as usize * 4 + 4]
+                                .copy_from_slice(&bytes[off..off + 4]);
+                        }
                     }
                     m.write(dst_s.row(dr.x, dr.y + dy), &row_out)
                         .map_err(|e| format!("{e:?}"))?;
