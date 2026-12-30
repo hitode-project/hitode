@@ -249,13 +249,14 @@ impl Archive {
         }
         merge_rows(
             data,
-            lib,
+            lib.games.clone(),
             state,
             &own,
             self.manifest.portable_library,
             &[],
             Some(&self.manifest.subtitles),
-        )
+        )?
+        .commit(data, lib)
     }
 }
 

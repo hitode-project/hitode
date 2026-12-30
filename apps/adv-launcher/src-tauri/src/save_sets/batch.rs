@@ -1,6 +1,7 @@
-//! Batch recovery applies packages directly to games with no local saves, and
+//! Batch recovery applies approved packages directly to games with no local saves, and
 //! keeps packages for games with existing saves as separate inactive sets
 //! unless the player explicitly opts into overwriting with automatic backup.
+//! On Windows, overwrite consent never approves a new external path or registry key.
 use super::*;
 use crate::{library::unlinked::normalized, save_archive::LoadedImportSource, save_sync};
 
@@ -125,28 +126,38 @@ fn preview(data: &Path, games: &[LibraryGame], paths: Vec<PathBuf>) -> Reply<Bat
     Ok(result)
 }
 
-fn has_existing_saves(
+fn approved_destinations(package: &PackageManifest, profile: &SaveProfile) -> bool {
+    package.groups.iter().all(|group| {
+        group.hint.anchor == Anchor::GameDir
+            || profile.locations.iter().any(|loc| {
+                loc.enabled
+                    && loc.anchor == group.hint.anchor
+                    && loc.path.eq_ignore_ascii_case(&group.hint.path)
+            })
+    }) && package.registry_groups.iter().all(|group| {
+        profile
+            .registry_keys
+            .iter()
+            .any(|key| key.enabled && key.path.eq_ignore_ascii_case(&group.hint_key))
+    })
+}
+
+fn can_apply_live(
     game: &LibraryGame,
     loaded: &LoadedImportSource,
     roots: &HostRoots<'_>,
+    overwrite: bool,
 ) -> bool {
+    let meta = load_existing_active_set_meta(roots.data_dir, &game.id);
+    let has_head = meta.as_ref().is_some_and(|m| m.head_rev.is_some());
+    let profile = meta.map(|m| m.profile).unwrap_or_default();
+    if cfg!(windows) && !approved_destinations(loaded.package.as_ref().unwrap(), &profile) {
+        return false;
+    }
+    if overwrite || has_head {
+        return overwrite;
+    }
     let work_key = crate::metadata::Key::of(game).map(crate::metadata::Key::into_string);
-    let profile = game_sets_path(roots.data_dir, &game.id)
-        .ok()
-        .and_then(|path| fs::read(path).ok())
-        .and_then(|raw| serde_json::from_slice::<GameSaveSets>(&raw).ok())
-        .and_then(|index| load_set_meta(roots.data_dir, &index.active_set_id))
-        .map(|meta| {
-            if meta.head_rev.is_some() {
-                return Err(());
-            }
-            Ok(meta.profile)
-        });
-    let profile = match profile {
-        Some(Err(())) => return true,
-        Some(Ok(profile)) => profile,
-        None => SaveProfile::default(),
-    };
     build_import_plan(
         loaded,
         &PlanContext {
@@ -161,7 +172,7 @@ fn has_existing_saves(
             override_strip_prefix: None,
         },
     )
-    .is_ok_and(|plan| plan.entries.iter().any(|entry| entry.will_overwrite))
+    .is_ok_and(|plan| !plan.entries.iter().any(|entry| entry.will_overwrite))
 }
 
 fn import_one(
@@ -173,8 +184,8 @@ fn import_one(
     already_applied_game: bool,
 ) -> Reply<(ImportResult, bool)> {
     let loaded = package(&item.path, game.codepage)?;
-    let existing = already_applied_game || has_existing_saves(game, &loaded, roots);
-    let apply_live = !already_applied_game && (!existing || overwrite_existing);
+    let apply_live =
+        !already_applied_game && can_apply_live(game, &loaded, roots, overwrite_existing);
     let name = item
         .set_name
         .as_deref()
@@ -282,6 +293,36 @@ pub(crate) async fn save_import_batch_execute(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(test)]
+fn write_package(path: &Path, key: &str, title: &str, anchor: Anchor, location: &str) {
+    let bytes = b"fixture";
+    let manifest = PackageManifest {
+        version: crate::save_archive::PACKAGE_VERSION,
+        set_id: "set".into(),
+        set_name: "Backup".into(),
+        work_key: Some(key.into()),
+        game_title: title.into(),
+        created_at: 1,
+        registry_groups: vec![],
+        groups: vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor,
+                path: location.into(),
+                kind: LocationKind::Directory,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot.sav".into(),
+                size: 7,
+                sha256: sha256_hex(bytes),
+                mtime_ms: 1,
+            }],
+        }],
+    };
+    let files = BTreeMap::from([(("primary".into(), "slot.sav".into()), bytes.to_vec())]);
+    fs::write(path, encode_hitode_package(&manifest, &files).unwrap()).unwrap();
+}
+
 // spec: HOST-SAVE-7 HOST-SAVE-12 HOST-SAVE-13
 #[test]
 fn batch_packages_are_independent_and_stay_inactive() {
@@ -302,32 +343,7 @@ fn batch_packages_are_independent_and_stay_inactive() {
     save_sync::set_work_key_override(&data, &game.id, Some("manual:1")).unwrap();
     let make = |file: &str, key: &str, title: &str| {
         let path = root.join(file);
-        let bytes = b"fixture";
-        let manifest = PackageManifest {
-            version: crate::save_archive::PACKAGE_VERSION,
-            set_id: "set".into(),
-            set_name: "Backup".into(),
-            work_key: Some(key.into()),
-            game_title: title.into(),
-            created_at: 1,
-            registry_groups: vec![],
-            groups: vec![SnapshotGroup {
-                group_id: "primary".into(),
-                hint: crate::save_archive::GroupHint {
-                    anchor: Anchor::GameDir,
-                    path: "savedata".into(),
-                    kind: LocationKind::Directory,
-                },
-                files: vec![SnapshotFile {
-                    rel: "slot.sav".into(),
-                    size: 7,
-                    sha256: sha256_hex(bytes),
-                    mtime_ms: 1,
-                }],
-            }],
-        };
-        let files = BTreeMap::from([(("primary".into(), "slot.sav".into()), bytes.to_vec())]);
-        fs::write(&path, encode_hitode_package(&manifest, &files).unwrap()).unwrap();
+        write_package(&path, key, title, Anchor::GameDir, "savedata");
         path
     };
     let a = make("one.htsave.zip", "manual:1", "Other");
@@ -426,5 +442,73 @@ fn batch_packages_are_independent_and_stay_inactive() {
 
     fs::write(&item.path, b"changed").unwrap();
     assert!(import_one(&item, &game, &roots, &NoopRegistryIo, false, false).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+// spec: HOST-SAVE-7 HOST-SAVE-13
+#[cfg(windows)]
+#[test]
+fn batch_overwrite_does_not_approve_external_destinations() {
+    let root = std::env::temp_dir().join(new_random_id("batch"));
+    let data = root.join("data");
+    let drive = root.join("drive");
+    let location = "AppData/Roaming/Studio/Title";
+    let destination = drive.join("users/player").join(location);
+    let game = LibraryGame {
+        id: "game".into(),
+        folder: root.join("game"),
+        exe: "game.exe".into(),
+        codepage: 932,
+        ..Default::default()
+    };
+    fs::create_dir_all(&destination).unwrap();
+    fs::create_dir_all(&game.folder).unwrap();
+    let roots = build_roots(&data, &drive, &game);
+    let item = BatchImportItem {
+        path: root.join("external.htsave"),
+        game_id: game.id.clone(),
+        set_name: None,
+    };
+    write_package(
+        &item.path,
+        "manual:1",
+        "Title",
+        Anchor::UserProfile,
+        location,
+    );
+    let live = destination.join("slot.sav");
+    for overwrite in [false, true] {
+        let (result, applied) =
+            import_one(&item, &game, &roots, &NoopRegistryIo, overwrite, false).unwrap();
+        assert!(!applied && !result.switched && !live.exists());
+        let active = load_existing_active_set_meta(&data, &game.id).unwrap();
+        assert_ne!(result.set_id, active.set_id);
+        assert!(active.profile.locations.is_empty());
+    }
+
+    let mut manifest = package(&item.path, 932).unwrap().package.unwrap();
+    let (_, mut profile, _) = update_set_profile(&data, &game.id, None, None, None, |p| {
+        ensure_groups_in_profile(p, &manifest.groups, 1);
+        true
+    })
+    .unwrap();
+    let (_, applied) = import_one(&item, &game, &roots, &NoopRegistryIo, false, false).unwrap();
+    assert!(applied);
+    assert_eq!(fs::read(live).unwrap(), b"fixture");
+
+    let key = r"HKCU\Software\Studio\Title";
+    manifest.registry_groups.push(SnapshotRegistryGroup {
+        group_id: "settings".into(),
+        hint_key: key.into(),
+        tree: Default::default(),
+    });
+    assert!(!approved_destinations(&manifest, &profile));
+    ensure_registry_in_profile(&mut profile, std::iter::once(key), 1);
+    assert!(approved_destinations(&manifest, &profile));
+    profile.registry_keys[0].enabled = false;
+    assert!(!approved_destinations(&manifest, &profile));
+    profile.registry_keys[0].enabled = true;
+    profile.locations[0].enabled = false;
+    assert!(!approved_destinations(&manifest, &profile));
     fs::remove_dir_all(root).unwrap();
 }

@@ -44,7 +44,11 @@ pub(super) fn selected(data: &Path, id: Option<&str>) -> Result<PathBuf, String>
 }
 
 pub(super) fn selected_readonly(data: &Path, id: Option<&str>) -> Result<PathBuf, String> {
-    if journal(data).try_exists().map_err(|e| e.to_string())? {
+    if journal(data).try_exists().map_err(|e| e.to_string())?
+        || handoff::journal(data)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
         return Err("Repository settings need recovery".into());
     }
     match id {
@@ -116,6 +120,7 @@ fn journal(data: &Path) -> PathBuf {
 }
 
 pub(super) fn recover(data: &Path) -> Result<(), String> {
+    handoff::recover(data)?;
     let bytes = match fs::read(journal(data)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -189,7 +194,7 @@ pub(super) fn promote(data: &Path) -> Result<Option<CloudStatusView>, String> {
     Ok(Some(cloud_status(read_config(data), &sec, protection)))
 }
 
-fn valid_slot(id: &str) -> bool {
+pub(super) fn valid_slot(id: &str) -> bool {
     id.starts_with("slot_") && id.len() <= 64 && valid_id(id)
 }
 

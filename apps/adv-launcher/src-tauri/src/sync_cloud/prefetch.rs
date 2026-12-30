@@ -32,8 +32,25 @@ impl Budget {
 // lease over a network call. Stop between requests if activity starts.
 pub(super) struct Reader {
     inner: Box<dyn RepositoryStore>,
+    data: PathBuf,
     dir: PathBuf,
+    backend: CloudBackendConfig,
     budget: Arc<Budget>,
+}
+
+// Do not replay repository changes from an idle read. A retired slot may
+// still have files on disk after its membership has been withdrawn.
+fn active_config(data: &Path, dir: &Path) -> Option<CloudConfig> {
+    let id = if dir == data {
+        None
+    } else {
+        Some(dir.file_name()?.to_str()?)
+    };
+    if profiles::selected_readonly(data, id).ok()? != dir {
+        return None;
+    }
+    let cfg = read_config(dir);
+    (cfg.enabled && !cfg.paused).then_some(cfg)
 }
 
 impl Reader {
@@ -43,11 +60,20 @@ impl Reader {
     }
 
     pub(super) fn charge(&self, bytes: usize) {
-        self.budget.remaining.fetch_sub(bytes, Ordering::Relaxed);
+        #[allow(deprecated)] // try_update is unavailable on the launcher's Rust 1.90 minimum.
+        let _ = self
+            .budget
+            .remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(bytes))
+            });
     }
 
     fn check(&self) -> Result<(), String> {
-        if !self.budget.available() || read_config(&self.dir).paused {
+        let _guard = lock_cloud_state();
+        if !self.budget.available()
+            || !active_config(&self.data, &self.dir).is_some_and(|cfg| cfg.backend == self.backend)
+        {
             return Err("idle transfer stopped".into());
         }
         Ok(())
@@ -152,10 +178,9 @@ fn inspect(
 ) -> Result<(), String> {
     let (cfg, sec) = {
         let _guard = lock_cloud_state();
-        let cfg = read_config(dir);
-        if !cfg.enabled || cfg.paused {
+        let Some(cfg) = active_config(data, dir) else {
             return Ok(());
-        }
+        };
         let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(dir)?.0);
         (cfg, sec)
     };
@@ -163,7 +188,9 @@ fn inspect(
     let reader = Reader {
         inner: open_store(data, &cfg, &sec, timeout, timeout)?,
         budget: budget.clone(),
+        data: data.to_owned(),
         dir: dir.to_owned(),
+        backend: cfg.backend.clone(),
     };
     let source = RepositoryTransport::new(
         Box::new(reader),
@@ -216,7 +243,10 @@ pub(super) fn pass(
         deadline: Instant::now() + TIME,
         remaining: AtomicUsize::new(bytes),
     });
-    if !budget.available() || !profiles::has_active(data, &load_cloud_config(data)) {
+    if !budget.available()
+        || profiles::selected_readonly(data, None).is_err()
+        || !profiles::has_active(data, &read_config(data))
+    {
         return Ok(metadata);
     }
     let state = save_sync::load_sync_state(data)?;
@@ -291,7 +321,14 @@ pub(super) const PAGE: &[u8] =
 
 #[cfg(test)]
 pub(super) fn test_listing(store: S3Store, dir: PathBuf) {
+    let cfg = CloudConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    write_json_atomic(&cloud_config_path(&dir), &cfg).unwrap();
     let mut reader = Reader {
+        data: dir.clone(),
+        backend: cfg.backend,
         inner: Box::new(store),
         dir,
         budget: Arc::new(Budget {
@@ -313,4 +350,50 @@ pub(super) fn test_listing(store: S3Store, dir: PathBuf) {
     drop(lease);
     Arc::get_mut(&mut reader.budget).unwrap().deadline = Instant::now();
     assert!(reader.inner.list_idle("devices/", &reader).is_err());
+}
+
+// spec: HOST-SAVE-22
+#[test]
+fn idle_budget_saturates_and_retired_slots_stop_reads() {
+    let data = std::env::temp_dir().join(new_random_id("idle"));
+    let dir = profiles::base(&data).join("slot_test");
+    let path = cloud_config_path(&dir);
+    let mut cfg = CloudConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    write_json_atomic(&path, &cfg).unwrap();
+    write_json_atomic(&profiles::index(&data), &["slot_test"]).unwrap();
+    let reader = Reader {
+        inner: Box::new(directory::DirectoryStore::new(&dir, "test").unwrap()),
+        data: data.clone(),
+        dir,
+        backend: cfg.backend.clone(),
+        budget: Arc::new(Budget {
+            activity: Activity::default(),
+            deadline: Instant::now() + TIME,
+            remaining: AtomicUsize::new(3),
+        }),
+    };
+    reader.check().unwrap();
+    reader.charge(4);
+    reader.charge(1);
+    assert!(reader.check().is_err());
+    assert_eq!(reader.budget.remaining.swap(10, Ordering::Relaxed), 0);
+    cfg.enabled = false;
+    write_json_atomic(&path, &cfg).unwrap();
+    assert!(reader.check().is_err());
+    fs::remove_file(&path).unwrap();
+    assert!(reader.check().is_err());
+    cfg.enabled = true;
+    write_json_atomic(&path, &cfg).unwrap();
+    reader.check().unwrap();
+    let journal = profiles::base(&data).join("promotion.json");
+    fs::write(&journal, b"pending").unwrap();
+    assert!(reader.check().is_err());
+    fs::remove_file(journal).unwrap();
+    fs::remove_file(profiles::index(&data)).unwrap();
+    assert!(reader.check().is_err());
+    drop(reader);
+    fs::remove_dir_all(data).unwrap();
 }

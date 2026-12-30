@@ -102,6 +102,109 @@ pub(crate) fn prepare(data: &Path, mut ids: Vec<Option<String>>) -> Result<Paylo
     Ok((rows, bytes))
 }
 
+// The configuration replacement commits a slot. Until then the previous
+// credentials must remain recoverable, including across a process exit.
+const BACKUP: CredentialStore = CredentialStore("cloud-handoff");
+
+pub(super) fn journal(data: &Path) -> PathBuf {
+    profiles::base(data).join("handoff.json")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Replacement {
+    slot: Option<String>,
+    previous: Option<CloudSecrets>,
+    next: CloudConfig,
+    retire: Option<String>,
+}
+
+impl Replacement {
+    fn directory(&self, data: &Path) -> Result<PathBuf, String> {
+        match &self.slot {
+            None => Ok(data.to_owned()),
+            Some(id) if profiles::valid_slot(id) => Ok(profiles::base(data).join(id)),
+            _ => Err("Invalid repository slot".into()),
+        }
+    }
+
+    fn rollback(&self, data: &Path) -> Result<(), String> {
+        let path = cloud_secrets_path(&self.directory(data)?);
+        if let Some(old) = &self.previous {
+            CLOUD_SECRETS
+                .save_protected(&path, old)
+                .map_err(|_| "Cannot restore repository credentials")?;
+        } else if let Err(e) = fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err("Cannot remove repository credentials".into());
+        }
+        clear_journal(data)
+    }
+
+    fn finish(&self, data: &Path) -> Result<(), String> {
+        if let Some(id) = &self.retire {
+            if !profiles::valid_slot(id) || self.slot.is_some() {
+                return Err("Invalid repository retirement".into());
+            }
+            let mut ids = profiles::members(data)?;
+            if ids.contains(id) {
+                ids.retain(|member| member != id);
+                write_json_atomic(&profiles::index(data), &ids)
+                    .map_err(|_| "Cannot save repositories")?;
+            }
+            profiles::forget(&profiles::base(data).join(id))?;
+        }
+        clear_journal(data)
+    }
+}
+
+fn clear_journal(data: &Path) -> Result<(), String> {
+    fs::remove_file(journal(data)).map_err(|_| "Cannot finish repository update".into())
+}
+
+pub(super) fn recover(data: &Path) -> Result<(), String> {
+    let Some(change) = BACKUP
+        .read_protected::<Replacement>(&journal(data))
+        .map_err(|_| "Cannot recover repository update")?
+    else {
+        return Ok(());
+    };
+    let path = cloud_config_path(&change.directory(data)?);
+    let committed = match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice::<CloudConfig>(&bytes)
+                .map_err(|_| "Cannot read repository settings")?
+                == change.next
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err("Cannot read repository settings".into()),
+    };
+    if committed {
+        change.finish(data)
+    } else {
+        change.rollback(data)
+    }
+}
+
+fn replace_slot(data: &Path, change: &Replacement, secrets: &CloudSecrets) -> Result<(), String> {
+    let dir = change.directory(data)?;
+    BACKUP
+        .save_protected(&journal(data), change)
+        .map_err(|_| "Cannot back up repository")?;
+    if CLOUD_SECRETS
+        .save_protected(&cloud_secrets_path(&dir), secrets)
+        .is_err()
+    {
+        clear_journal(data)?;
+        return Err("Device storage unavailable".into());
+    }
+    if write_json_atomic(&cloud_config_path(&dir), &change.next).is_err() {
+        change.rollback(data)?;
+        return Err("Cannot save repository".into());
+    }
+    change.finish(data)
+}
+
 pub(crate) fn accept(
     data: &Path,
     bytes: &[u8],
@@ -155,7 +258,7 @@ pub(crate) fn accept(
             dir
         };
         let previous = read_config(&dir);
-        load_cloud_secrets_unlocked(&dir)?;
+        let (old, protection) = load_cloud_secrets_unlocked(&dir)?;
         let cfg = CloudConfig {
             version: CLOUD_CONFIG_VERSION,
             enabled: true,
@@ -167,27 +270,44 @@ pub(crate) fn accept(
             auto_sync_on_exit: primary.auto_sync_on_exit,
             last_synced_at: None,
         };
-        CLOUD_SECRETS
-            .save_protected(&cloud_secrets_path(&dir), &secrets)
-            .map_err(|_| "Device storage unavailable")?;
-        write_json_atomic(&cloud_config_path(&dir), &cfg).map_err(|_| "Cannot save repository")?;
         if let Some(id) = new_id {
+            // A new slot stays invisible until membership is published.
             ids.push(id);
-            write_json_atomic(&profiles::index(data), &ids)
-                .map_err(|_| "Cannot save repositories")?;
-            dirs.push(dir);
-        } else if primary_target && existing != Some(0) {
-            if let Some(slot) = existing {
-                // Retire the duplicate only after the protected primary is durable.
-                ids.remove(slot - 1);
+            let publish = || -> Result<(), String> {
+                CLOUD_SECRETS
+                    .save_protected(&cloud_secrets_path(&dir), &secrets)
+                    .map_err(|_| "Device storage unavailable")?;
+                write_json_atomic(&cloud_config_path(&dir), &cfg)
+                    .map_err(|_| "Cannot save repository")?;
                 write_json_atomic(&profiles::index(data), &ids)
-                    .map_err(|_| "Cannot save repositories")?;
-                profiles::forget(&dirs.remove(slot))?;
+                    .map_err(|_| "Cannot save repositories".into())
+            };
+            if let Err(e) = publish() {
+                profiles::forget(&dir)?;
+                return Err(e);
             }
-            prune_pending_for_other_destinations_unlocked(
-                data,
-                backend_identity_tag(&cfg.backend).as_deref(),
-            );
+            dirs.push(dir);
+        } else {
+            let duplicate = existing.filter(|&slot| primary_target && slot != 0);
+            let change = Replacement {
+                slot: target
+                    .filter(|&slot| slot != 0)
+                    .map(|slot| ids[slot - 1].clone()),
+                previous: (protection != Protection::Empty).then_some(old),
+                next: cfg,
+                retire: duplicate.map(|slot| ids[slot - 1].clone()),
+            };
+            replace_slot(data, &change, &secrets)?;
+            if let Some(slot) = duplicate {
+                ids.remove(slot - 1);
+                dirs.remove(slot);
+            }
+            if primary_target && existing != Some(0) {
+                prune_pending_for_other_destinations_unlocked(
+                    data,
+                    backend_identity_tag(&change.next.backend).as_deref(),
+                );
+            }
         }
         if existing.is_some() {
             result.updated_count += 1
@@ -196,4 +316,81 @@ pub(crate) fn accept(
         }
     }
     Ok(result)
+}
+
+// spec: HOST-SAVE-9 HOST-SAVE-10 HOST-SAVE-22
+#[test]
+fn handoff_restores_credentials_and_replays_duplicate_retirement() {
+    let data = std::env::temp_dir().join(new_random_id("handoff"));
+    let config = cloud_config_path(&data);
+    let path = cloud_secrets_path(&data);
+    let secrets = |value: &str| CloudSecrets {
+        backend_id: None,
+        webdav_password: None,
+        s3_secret_access_key: None,
+        passphrase: Some(value.into()),
+    };
+    let previous = secrets("previous");
+    let incoming = secrets("incoming");
+    CLOUD_SECRETS.save_protected(&path, &previous).unwrap();
+    let id = "slot_second";
+    let extra = profiles::base(&data).join(id);
+    let change = Replacement {
+        slot: None,
+        previous: Some(previous),
+        next: CloudConfig {
+            enabled: true,
+            backend: CloudBackendConfig::WebDav {
+                url: "https://example.org/saves".into(),
+                username: "fixture".into(),
+                allow_insecure_http: false,
+            },
+            ..Default::default()
+        },
+        retire: Some(id.into()),
+    };
+    write_json_atomic(&profiles::index(&data), &[id]).unwrap();
+    write_json_atomic(&cloud_config_path(&extra), &change.next).unwrap();
+    CLOUD_SECRETS
+        .save_protected(&cloud_secrets_path(&extra), &incoming)
+        .unwrap();
+    let passphrase = || {
+        load_cloud_secrets_unlocked(&data)
+            .unwrap()
+            .0
+            .passphrase
+            .clone()
+            .unwrap()
+    };
+
+    // A directory at the config file prevents atomic replacement.
+    fs::create_dir(&config).unwrap();
+    assert_eq!(
+        replace_slot(&data, &change, &incoming).unwrap_err(),
+        "Cannot save repository"
+    );
+    assert_eq!(passphrase(), "previous");
+    assert!(!journal(&data).exists());
+    fs::remove_dir(&config).unwrap();
+    write_json_atomic(&config, &CloudConfig::default()).unwrap();
+
+    // Restart on either side of the configuration commit.
+    for committed in [false, true] {
+        BACKUP.save_protected(&journal(&data), &change).unwrap();
+        CLOUD_SECRETS.save_protected(&path, &incoming).unwrap();
+        if committed {
+            write_json_atomic(&config, &change.next).unwrap();
+        }
+        assert!(profiles::selected_readonly(&data, None).is_err());
+        profiles::recover(&data).unwrap();
+        profiles::recover(&data).unwrap();
+        assert_eq!(
+            passphrase(),
+            if committed { "incoming" } else { "previous" }
+        );
+        assert_eq!(profiles::members(&data).unwrap().is_empty(), committed);
+        assert_eq!(cloud_secrets_path(&extra).exists(), !committed);
+        assert!(!journal(&data).exists());
+    }
+    fs::remove_dir_all(data).unwrap();
 }

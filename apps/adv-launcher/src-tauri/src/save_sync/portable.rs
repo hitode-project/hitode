@@ -5,6 +5,7 @@ mod settings;
 use super::*;
 use crate::{
     covers,
+    game_storage::Activity,
     metadata::{Novel, Work},
 };
 use serde_json::Value;
@@ -503,10 +504,26 @@ fn game_keys(games: &[LibraryGame], state: &SyncLocalState, own: &str) -> BTreeM
 
 pub(super) fn apply(
     data: &Path,
-    lib: &mut library::Library,
+    store: &Mutex<library::Library>,
+    activity: &Activity,
     docs: &[DeviceHeadsDoc],
-) -> Result<PortableSyncResult, String> {
-    capture(data, &lib.games, true)?;
+) -> Result<Option<PortableSyncResult>, String> {
+    let Ok(lease) = activity.acquire() else {
+        // The verified rows remain staged until the next idle pass.
+        return Ok(None);
+    };
+    let games = store.lock().unwrap().games.clone();
+    capture(data, &games, true)?;
+    apply_snapshot(data, store, games, docs, &lease)
+}
+
+fn apply_snapshot(
+    data: &Path,
+    store: &Mutex<library::Library>,
+    games: Vec<LibraryGame>,
+    docs: &[DeviceHeadsDoc],
+    _lease: &crate::game_storage::Lease,
+) -> Result<Option<PortableSyncResult>, String> {
     let own = load_or_create_device_identity(data)
         .map_err(|e| e.to_string())?
         .device_id;
@@ -514,36 +531,56 @@ pub(super) fn apply(
     let mut state = load_sync_state_unlocked(data)?;
     if state.portable.disabled {
         // Manual file exports still need local work keys to project game overrides.
-        let work_keys = lib
-            .games
+        let work_keys = games
             .iter()
             .filter_map(|g| Some((g.id.clone(), resolve_work_key(g, &state, &own, None)?)))
             .collect();
-        return Ok(PortableSyncResult {
+        return Ok(Some(PortableSyncResult {
             work_keys,
             ..Default::default()
-        });
+        }));
     }
     let rows = std::mem::take(&mut state.portable.pending);
-    merge_rows(data, lib, state, &own, rows, docs, None)
+    let before = if rows.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_vec(&games).map_err(|e| e.to_string())?)
+    };
+    let merged = merge_rows(data, games, state, &own, rows, docs, None)?;
+    // Other callers lock the library before sync state. Never wait in the
+    // opposite order. Local metadata edits do not require an activity lease.
+    let Ok(mut lib) = store.try_lock() else {
+        return Ok(None);
+    };
+    if let Some(before) = before
+        && serde_json::to_vec(&lib.games).map_err(|e| e.to_string())? != before
+    {
+        return Ok(None);
+    }
+    merged.commit(data, &mut lib).map(Some)
+}
+
+struct Merged {
+    games: Vec<LibraryGame>,
+    state: SyncLocalState,
+    result: PortableSyncResult,
 }
 
 // Caller holds the sync state lock. A manual import must neither drain
 // pending network transfers nor change the user's automatic sync switch.
 fn merge_rows(
     data: &Path,
-    lib: &mut library::Library,
+    mut games: Vec<LibraryGame>,
     mut state: SyncLocalState,
     own: &str,
     rows: PortableLibrary,
     docs: &[DeviceHeadsDoc],
     manual: Option<&SubtitlePreferences>,
-) -> Result<PortableSyncResult, String> {
+) -> Result<Merged, String> {
     let mut result = PortableSyncResult {
         sync_library: !state.portable.disabled,
         ..Default::default()
     };
-    let mut games = lib.games.clone();
     let mut keys = game_keys(&games, &state, own);
     let mut rows: Vec<_> = rows.into_iter().collect();
     rows.sort_by_key(|(_, row)| row.order);
@@ -635,18 +672,82 @@ fn merge_rows(
         }
         result.work_keys.insert(g.id.clone(), key);
     }
-    if result.added_games + result.updated_games > 0 {
-        std::mem::swap(&mut games, &mut lib.games);
-        if let Err(e) = lib.save() {
-            lib.games = games;
-            return Err(e.to_string());
-        }
-        state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
-    }
     state.portable.library = bounded(state.portable.library);
-    save_sync_state_unlocked(data, &state).map_err(|e| e.to_string())?;
-    result.portable_settings = state.portable.settings;
-    Ok(result)
+    Ok(Merged {
+        games,
+        state,
+        result,
+    })
+}
+
+impl Merged {
+    fn commit(self, data: &Path, lib: &mut library::Library) -> Result<PortableSyncResult, String> {
+        let Self {
+            games,
+            mut state,
+            mut result,
+        } = self;
+        if result.added_games + result.updated_games > 0 {
+            state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+            commit_games(data, lib, games, &state, save_sync_state_unlocked)?;
+        } else {
+            save_sync_state_unlocked(data, &state).map_err(|e| e.to_string())?;
+        }
+        result.portable_settings = state.portable.settings;
+        Ok(result)
+    }
+}
+
+// Keep pending intact and publish new identities first. If interrupted after
+// library.json is replaced, retry can still match every unlinked game.
+fn commit_games(
+    data: &Path,
+    lib: &mut library::Library,
+    mut games: Vec<LibraryGame>,
+    state: &SyncLocalState,
+    mut save_state: impl FnMut(&Path, &SyncLocalState) -> io::Result<()>,
+) -> Result<(), String> {
+    let mut previous = None;
+    if games.len() > lib.games.len() {
+        let original = load_sync_state_unlocked(data)?;
+        let mut staged = original.clone();
+        for game in &games[lib.games.len()..] {
+            if let Some(key) = state.work_key_overrides.get(&game.id) {
+                staged
+                    .work_key_overrides
+                    .insert(game.id.clone(), key.clone());
+            }
+            if let Some(hash) = state.portable.fingerprints.get(&game.id) {
+                staged
+                    .portable
+                    .fingerprints
+                    .insert(game.id.clone(), hash.clone());
+            }
+        }
+        save_state(data, &staged).map_err(|e| e.to_string())?;
+        previous = Some(original);
+    }
+    std::mem::swap(&mut games, &mut lib.games);
+    let error = match lib.save() {
+        Err(e) => {
+            lib.games = games;
+            e
+        }
+        Ok(()) => match save_state(data, state) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                lib.games = games;
+                lib.save()
+                    .map_err(|rollback| format!("{e}. Library rollback failed: {rollback}"))?;
+                e
+            }
+        },
+    };
+    if let Some(previous) = previous {
+        save_state(data, &previous)
+            .map_err(|rollback| format!("{error}. Identity rollback failed: {rollback}"))?;
+    }
+    Err(error.to_string())
 }
 
 pub(crate) fn apply_pending(app: &AppHandle) -> Result<(), String> {
@@ -654,7 +755,8 @@ pub(crate) fn apply_pending(app: &AppHandle) -> Result<(), String> {
     if !load_sync_state(&data)?.portable.pending.is_empty() {
         apply(
             &data,
-            &mut app.state::<Mutex<library::Library>>().lock().unwrap(),
+            &app.state::<Mutex<library::Library>>(),
+            &app.state::<Activity>(),
             &[],
         )?;
     }
@@ -762,7 +864,8 @@ fn run(
             }
         }
     }
-    let mut result = apply(&data, &mut store.lock().unwrap(), &docs)?;
+    let mut result = apply(&data, &store, &app.state::<Activity>(), &docs)?
+        .ok_or("Portable library update deferred because the library is busy or changed")?;
     result.errors = errors;
     Ok(result)
 }
@@ -842,4 +945,130 @@ fn independent_edits_and_bounded_projection() {
             .collect(),
     );
     assert!(!rows.is_empty() && rows.len() < 1000 && fits(&rows, LIBRARY_LIMIT));
+}
+
+// spec: HOST-SAVE-8 HOST-SAVE-12
+#[test]
+fn portable_apply_defers_and_rolls_back_before_retry() {
+    let data = std::env::temp_dir().join(new_random_id("portable"));
+    fs::create_dir_all(&data).unwrap();
+    let store = Mutex::new(library::Library::load(data.clone()).unwrap());
+    let activity = Activity::default();
+    let entry = Entry {
+        title: "Title".into(),
+        exe: "test.exe".into(),
+        codepage: 932,
+        exe_fingerprint: Some("a".repeat(64)),
+        ..Default::default()
+    };
+    let key = "manual:1";
+    with_sync_state_mut(&data, |s| {
+        s.portable.pending.insert(key.into(), entry);
+    })
+    .unwrap();
+    let busy = activity.acquire().unwrap();
+    assert!(apply(&data, &store, &activity, &[]).unwrap().is_none());
+    drop(busy);
+    let original = load_sync_state(&data).unwrap();
+    assert!(original.portable.pending.contains_key(key));
+    {
+        let _lease = activity.acquire().unwrap();
+        let mut lib = store.lock().unwrap();
+        assert!(lib.games.is_empty());
+        lib.save().unwrap();
+        let _guard = lock_sync_state();
+        let mut next = original.clone();
+        next.portable.pending.clear();
+        next.work_key_overrides.insert("new".into(), key.into());
+        next.portable
+            .fingerprints
+            .insert("new".into(), "a".repeat(64));
+        let game = LibraryGame {
+            id: "new".into(),
+            ..Default::default()
+        };
+        let error = commit_games(&data, &mut lib, vec![game], &next, |dir, state| {
+            if state.portable.pending.is_empty() {
+                let staged = load_sync_state_unlocked(dir).unwrap();
+                assert_eq!(staged.work_key_overrides["new"], key);
+                assert_eq!(staged.portable.fingerprints["new"], "a".repeat(64));
+                return Err(io::Error::other("state write failed"));
+            }
+            save_sync_state_unlocked(dir, state)
+        })
+        .unwrap_err();
+        assert_eq!(error, "state write failed");
+        assert!(lib.games.is_empty());
+        assert!(
+            library::Library::load(data.clone())
+                .unwrap()
+                .games
+                .is_empty()
+        );
+    }
+    assert_eq!(load_sync_state(&data).unwrap(), original);
+    let tmp = data.join("library.json.tmp");
+    fs::create_dir(&tmp).unwrap();
+    assert!(apply(&data, &store, &activity, &[]).is_err());
+    assert!(store.lock().unwrap().games.is_empty());
+    assert_eq!(load_sync_state(&data).unwrap(), original);
+    fs::remove_dir(tmp).unwrap();
+    assert_eq!(
+        apply(&data, &store, &activity, &[])
+            .unwrap()
+            .unwrap()
+            .added_games,
+        1
+    );
+    assert!(load_sync_state(&data).unwrap().portable.pending.is_empty());
+    assert_eq!(library::Library::load(data.clone()).unwrap().games.len(), 1);
+    fs::remove_dir_all(data).unwrap();
+}
+
+// spec: HOST-SAVE-8
+#[test]
+fn portable_capture_cannot_overwrite_a_concurrent_edit() {
+    let data = std::env::temp_dir().join(new_random_id("edit"));
+    fs::create_dir_all(&data).unwrap();
+    let mut lib = library::Library::load(data.clone()).unwrap();
+    lib.games.push(LibraryGame {
+        id: "local".into(),
+        title: "Before".into(),
+        exe: "game.exe".into(),
+        codepage: 932,
+        ..Default::default()
+    });
+    set_work_key_override(&data, "local", Some("manual:1")).unwrap();
+    let activity = Activity::default();
+    let lease = activity.acquire().unwrap();
+    let games = lib.games.clone();
+    capture(&data, &games, true).unwrap();
+    with_sync_state_mut(&data, |s| {
+        s.portable.pending.insert(
+            "manual:1".into(),
+            Entry {
+                title: "Remote".into(),
+                title_updated_at: 10,
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+    lib.games[0].title = "Local edit".into();
+    lib.save().unwrap();
+    let store = Mutex::new(lib);
+    assert!(
+        apply_snapshot(&data, &store, games, &[], &lease)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.lock().unwrap().games[0].title, "Local edit");
+    assert!(
+        load_sync_state(&data)
+            .unwrap()
+            .portable
+            .pending
+            .contains_key("manual:1")
+    );
+    fs::remove_dir_all(data).unwrap();
 }

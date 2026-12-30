@@ -3896,7 +3896,8 @@ mod tests {
         let mut a = TestDevice::new("source", "a", Some("v101"), b"EXE", 932);
         let b = TestDevice::new("dest", "b", None, b"EXE", 932);
         let data = &b.data_dir;
-        let mut lib = library::Library::load(data.clone()).unwrap();
+        let mut store = Mutex::new(library::Library::load(data.clone()).unwrap());
+        let activity = crate::game_storage::Activity::default();
         a.game.vndb.as_mut().unwrap().cover = Some("local-source.jpg".into());
         a.game.program_files = Some(a.game.folder.clone());
         a.game.favorite = true;
@@ -3919,7 +3920,10 @@ mod tests {
         portable::send(&a.data_dir, &t, games).unwrap();
         assert!(t.inner.lock().unwrap().heads.is_empty());
         portable::stage(data, &t, &doc).unwrap();
-        portable::apply(data, &mut lib, &[]).unwrap();
+        portable::apply(data, &store, &activity, &[])
+            .unwrap()
+            .unwrap();
+        let lib = store.get_mut().unwrap();
         assert!(lib.games.is_empty());
         t.id = "mem:protected".into();
         portable::send(&a.data_dir, &t, games).unwrap();
@@ -3935,7 +3939,10 @@ mod tests {
         t.inner.lock().unwrap().blobs = blobs;
         let mut docs = vec![];
         portable::read(data, &t, &mut docs).unwrap();
-        portable::apply(data, &mut lib, &docs).unwrap();
+        portable::apply(data, &store, &activity, &docs)
+            .unwrap()
+            .unwrap();
+        let lib = store.get_mut().unwrap();
         assert_eq!(lib.games.len(), 1);
         let g = &lib.games[0];
         assert!(g.favorite && g.folder.as_os_str().is_empty());
@@ -3947,7 +3954,10 @@ mod tests {
         lib.games[0].folder = b.game_dir.clone();
         lib.games[0].exe = "alternate.exe".into();
         portable::stage(data, &t, &doc).unwrap();
-        portable::apply(data, &mut lib, &docs).unwrap();
+        portable::apply(data, &store, &activity, &docs)
+            .unwrap()
+            .unwrap();
+        let lib = store.get_mut().unwrap();
         assert_eq!(lib.games[0].id, id);
         assert_eq!(lib.games[0].exe, "alternate.exe");
         assert_eq!(lib.games[0].folder, b.game_dir);
