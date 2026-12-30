@@ -55,8 +55,22 @@ pub(super) fn bodies() -> Vec<super::Body> {
             }),
         }),
     );
+    bodies.push(super::Body {
+        name: STATIC_INFLATE_FAST.into(),
+        conv: Conv::Cdecl { argc: 2 },
+        body: None,
+        handler: super::resume_original,
+        direct: Some(adv_cpu::body::Body {
+            bind: Some(inputs),
+            ..MASM_INFLATE_FAST
+        }),
+    });
     bodies
 }
+
+/// The body of `inflate_fast` from zlib 1.2.4's contrib/masmx86, which games
+/// link statically. The caller of [`super::bind_static`] identifies the copy.
+pub const STATIC_INFLATE_FAST: &str = "zlib-masm!inflate_fast";
 
 // spec: NAT-BODY-10
 pub(super) fn adler32<M: Mem, const SIMD: bool>(
@@ -143,7 +157,8 @@ pub(super) fn adler32<M: Mem, const SIMD: bool>(
 const ARGS: &[Input] = &[Input::Stack(0), Input::Stack(1), Input::Stack(2)];
 adv_cpu::body!(ADLER32 = adler32::<_, true>, inputs: ARGS, outputs: EAX, pop: 0);
 adv_cpu::body!(ZMEMCPY = zmemcpy, inputs: ARGS, outputs: 0, pop: 0);
-adv_cpu::body!(INFLATE_FAST = inflate_fast, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 0);
+adv_cpu::body!(INFLATE_FAST = inflate_fast::<_, false>, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 0);
+adv_cpu::body!(MASM_INFLATE_FAST = masm_inflate_fast, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 0);
 
 // spec: NAT-BODY-1, NAT-BODY-17
 fn zmemcpy<M: Mem>(mem: &mut M, [dst, src, len, ..]: [u32; 7]) -> Result<Ret, Stop> {
@@ -243,8 +258,21 @@ fn overlaps(a: u32, alen: u32, b: u32, blen: u32) -> bool {
         && u64::from(b) < u64::from(a) + u64::from(alen)
 }
 
+/// Games pass lengths that run past the mapping and rely on the stream's own
+/// end, so a span this body cannot check goes back to the guest code, which
+/// faults only where it reads (NAT-BODY-1).
 // spec: NAT-BODY-11
-fn inflate_fast<M: Mem>(
+fn masm_inflate_fast<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    inflate_fast::<_, true>(mem, args).map_err(|stop| match stop {
+        Stop::Fault { .. } => Stop::Guest,
+        stop => stop,
+    })
+}
+
+/// `MASM` selects zlib 1.2.4's assembly version: no `z_stream` pointer at the start
+/// of `inflate_state`, its mode numbers, and no `sane` escape.
+// spec: NAT-BODY-11
+fn inflate_fast<M: Mem, const MASM: bool>(
     mem: &mut M,
     [stream, start, bad_length, bad_distance, too_far, ..]: [u32; 7],
 ) -> Result<Ret, Stop> {
@@ -259,24 +287,51 @@ fn inflate_fast<M: Mem>(
             word(header, 28),
         )
     };
-    let fields = mem.input(state, 96)?;
+    let shift = if MASM { 4 } else { 0 };
+    let (end_of_block, bad_data) = if MASM { (11, 26) } else { (16191, 16209) };
+    let fields = mem.input(state, 96 - shift as u32)?;
     // Wine i386 z_stream and inflate_state layouts match the pinned DWARF.
     // SAFETY: all these fields belong to the checked state prefix.
     let (wsize, whave, wnext, window, mut hold, mut bits, lcode, dcode, lbits, dbits) = unsafe {
         (
-            word(fields, 44),
-            word(fields, 48),
-            word(fields, 52),
-            word(fields, 56),
-            word(fields, 60),
-            word(fields, 64),
-            word(fields, 80),
-            word(fields, 84),
-            word(fields, 88),
-            word(fields, 92),
+            word(fields, 44 - shift),
+            word(fields, 48 - shift),
+            word(fields, 52 - shift),
+            word(fields, 56 - shift),
+            word(fields, 60 - shift),
+            word(fields, 64 - shift),
+            word(fields, 80 - shift),
+            word(fields, 84 - shift),
+            word(fields, 88 - shift),
+            word(fields, 92 - shift),
         )
     };
     let prefix_len = start.wrapping_sub(avail_out);
+    // Dynamic tables lie in the state, whose tables end at 7104. Fixed tables lie
+    // outside and have root entries only.
+    let table = |address: u32, root: u32, dynamic: u32| {
+        if MASM && address.wrapping_sub(state) >= 7104 {
+            4 << (root & 15)
+        } else {
+            dynamic * 4
+        }
+    };
+    let (lcode_len, dcode_len) = (table(lcode, lbits, 852), table(dcode, dbits, 592));
+    let sane_len = if MASM { 0 } else { 4 };
+    let (claimed_in, claimed_out) = (avail_in, avail_out);
+    let (mut avail_in, mut avail_out) = (avail_in, avail_out);
+    if MASM {
+        for (at, len) in [(input, &mut avail_in), (output, &mut avail_out)] {
+            match mem.input(at, *len) {
+                Ok(_) => {}
+                Err(Stop::Fault { address, .. }) => *len = address.wrapping_sub(at),
+                Err(stop) => return Err(stop),
+            }
+        }
+        if avail_in < 6 || avail_out < 258 {
+            return Err(Stop::Guest);
+        }
+    }
     let [
         source,
         literals,
@@ -289,22 +344,22 @@ fn inflate_fast<M: Mem>(
         sane,
     ] = mem.spans([
         (input, avail_in, false),
-        (lcode, 852 * 4, false),
-        (dcode, 592 * 4, false),
+        (lcode, lcode_len, false),
+        (dcode, dcode_len, false),
         (window, wsize, false),
         (output.wrapping_sub(prefix_len), prefix_len, false),
         (output, avail_out, true),
         (stream, 32, true),
-        (state, 68, true),
-        (state.wrapping_add(7108), 4, false),
+        (state, 68 - shift as u32, true),
+        (state.wrapping_add(7108), sane_len, false),
     ])?;
     let (mut read, mut written) = (0u32, 0u32);
     let (mut mode, mut message) = (None, 0);
     let lmask = (1u32 << lbits) - 1;
     let dmask = (1u32 << dbits) - 1;
     let dest_aliases = overlaps(output, avail_out, input, avail_in)
-        || overlaps(output, avail_out, lcode, 852 * 4)
-        || overlaps(output, avail_out, dcode, 592 * 4)
+        || overlaps(output, avail_out, lcode, lcode_len)
+        || overlaps(output, avail_out, dcode, dcode_len)
         || overlaps(output, avail_out, window, wsize)
         || overlaps(
             output,
@@ -313,8 +368,8 @@ fn inflate_fast<M: Mem>(
             prefix_len,
         )
         || overlaps(output, avail_out, stream, 32)
-        || overlaps(output, avail_out, state, 96)
-        || overlaps(output, avail_out, state.wrapping_add(7108), 4);
+        || overlaps(output, avail_out, state, 96 - shift as u32)
+        || overlaps(output, avail_out, state.wrapping_add(7108), sane_len);
     let fast_copy = !dest_aliases && wnext < wsize && avail_in >= 6;
     // Raw pointers deliberately retain live aliasing: output may overwrite
     // later input, table entries or sliding-window bytes, exactly as zlib does.
@@ -408,15 +463,20 @@ fn inflate_fast<M: Mem>(
                         } else if op & 64 == 0 {
                             here = distances.add((dist + (hold & ((1 << op) - 1))) as usize * 4);
                         } else {
-                            mode = Some(16209);
+                            mode = Some(bad_data);
                             message = bad_distance;
                             break 'decode;
                         }
                     }
                     let available = prefix_len + written;
                     let mut back = dist.saturating_sub(available);
-                    if back > whave && word(sane, 0) != 0 {
-                        mode = Some(16209);
+                    // The assembly version checks only the window's size.
+                    if if MASM {
+                        back != 0 && dist > wsize
+                    } else {
+                        back > whave && word(sane, 0) != 0
+                    } {
+                        mode = Some(bad_data);
                         message = too_far;
                         break 'decode;
                     }
@@ -510,9 +570,9 @@ fn inflate_fast<M: Mem>(
                     here = literals.add((len + (hold & ((1 << op) - 1))) as usize * 4);
                 } else {
                     if op & 32 != 0 {
-                        mode = Some(16191);
+                        mode = Some(end_of_block);
                     } else {
-                        mode = Some(16209);
+                        mode = Some(bad_data);
                         message = bad_length;
                     }
                     break 'decode;
@@ -526,17 +586,17 @@ fn inflate_fast<M: Mem>(
         bits &= 7;
         hold &= (1 << bits) - 1;
         set(header, 0, input.wrapping_add(read));
-        set(header, 4, avail_in.wrapping_sub(read));
+        set(header, 4, claimed_in.wrapping_sub(read));
         set(header, 12, output.wrapping_add(written));
-        set(header, 16, avail_out.wrapping_sub(written));
+        set(header, 16, claimed_out.wrapping_sub(written));
         if let Some(mode) = mode {
-            set(fields, 4, mode);
+            set(fields, 4 - shift, mode);
         }
         if message != 0 {
             set(header, 24, message);
         }
-        set(fields, 60, hold);
-        set(fields, 64, bits);
+        set(fields, 60 - shift, hold);
+        set(fields, 64 - shift, bits);
     }
     mem.commit()?;
     Ok(0u32.into())

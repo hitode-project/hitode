@@ -117,6 +117,7 @@ mod png;
 mod profile;
 mod services;
 mod zlib;
+pub use zlib::STATIC_INFLATE_FAST;
 
 /// The module the bodies' thunks are registered under.
 pub const MODULE: &str = "hitode.native";
@@ -960,6 +961,19 @@ fn bind_one(
         sys.required_redirects.insert(entry);
     }
     Ok(())
+}
+
+/// Binds the body `name` to a library function a game image links statically,
+/// after the caller verified its whole code and constants (CODEC-CALL-4).
+pub fn bind_static(
+    cpu: &mut dyn Guest,
+    sys: &mut Sys,
+    ext: &mut Ext,
+    name: &str,
+    entry: u32,
+    size: u32,
+) -> Result<(), String> {
+    bind_one(cpu, sys, ext, &format!("{name}@{entry:x}"), entry, size)
 }
 
 #[derive(Clone, Copy, Default)]

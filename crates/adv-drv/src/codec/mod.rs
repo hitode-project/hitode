@@ -9,6 +9,7 @@ use adv_abi::code_signature::ExecutableRange;
 use adv_cpu::backend::{Guest, Prot, asm::Asm};
 use adv_machine::{Env, Ext, HostFn, Outcome, Sys, layout::PAGE};
 
+mod inflate;
 mod mdct;
 mod ogg;
 mod readahead;
@@ -107,6 +108,10 @@ fn note_image(env: &mut Env<'_>, base: u32, size: u32, ranges: &[ExecutableRange
     if let Err(error) = mdct::bind(env, base, size, ranges)
         .and_then(|()| ogg::bind(env, ranges))
         .and_then(|()| theora::bind(env, ranges))
+        .and_then(|()| match mode(env.ext) {
+            Mode::Native => inflate::bind(env, ranges),
+            Mode::Guest | Mode::Verify => Ok(()),
+        })
     {
         mdct::rejected(env.ext, error);
     }
@@ -114,9 +119,10 @@ fn note_image(env: &mut Env<'_>, base: u32, size: u32, ranges: &[ExecutableRange
 
 fn forget_image(env: &mut Env<'_>, base: u32) {
     if let Some(size) = env.ext.get_mut::<Images>().mapped.remove(&base) {
-        env.sys.redirects.retain(|&entry, _| {
-            entry < base || u64::from(entry) >= u64::from(base) + u64::from(size)
-        });
+        let outside =
+            |entry: u32| entry < base || u64::from(entry) >= u64::from(base) + u64::from(size);
+        env.sys.redirects.retain(|&entry, _| outside(entry));
+        env.sys.direct_bodies.retain(|&entry, _| outside(entry));
         mdct::forget(env.ext, base);
         ogg::forget(env.ext, base, size);
         theora::forget(env.ext, base, size);
