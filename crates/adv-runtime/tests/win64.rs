@@ -702,14 +702,59 @@ mod launch {
         file[exports..exports + 8]
             .copy_from_slice([0x3100u32, 0x80].map(u32::to_le_bytes).as_flattened());
         file[0x510..0x528].copy_from_slice(
-            [1u32, 1, 1, 0x3130, 0x3134, 0x3138]
+            [1u32, 4, 4, 0x3130, 0x3140, 0x3150]
                 .map(u32::to_le_bytes)
                 .as_flattened(),
         );
-        file[0x530..0x538]
-            .copy_from_slice([0x1040u32, 0x3140].map(u32::to_le_bytes).as_flattened());
-        let name = b"KiUserExceptionDispatcher\0";
-        file[0x540..0x540 + name.len()].copy_from_slice(name);
+        let mut pos = 0x560;
+        for (i, (rva, name)) in [
+            (0x1080u32, "KiUserApcDispatcher"),
+            (0x10e0, "KiUserCallbackDispatcher"),
+            (0x1040, "KiUserExceptionDispatcher"),
+            (0x3200, "__wine_unixlib_handle"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            file[0x530 + i * 4..][..4].copy_from_slice(&rva.to_le_bytes());
+            file[0x540 + i * 4..][..4].copy_from_slice(&(0x2c00 + pos as u32).to_le_bytes());
+            file[0x550 + i * 2..][..2].copy_from_slice(&(i as u16).to_le_bytes());
+            file[pos..][..name.len()].copy_from_slice(name.as_bytes());
+            pos += name.len() + 1;
+        }
+        {
+            use iced_x86::code_asm::*;
+            let mut a = CodeAssembler::new(64).unwrap();
+            a.mov(rdi, RESULTS + 64).unwrap();
+            for i in [0, 8, 16, 24] {
+                a.mov(rax, qword_ptr(rsp + i)).unwrap();
+                a.mov(qword_ptr(rdi + i), rax).unwrap();
+            }
+            a.mov(qword_ptr(rdi + 32), rsp).unwrap();
+            a.mov(rax, qword_ptr(rsp + 0x510)).unwrap();
+            a.mov(qword_ptr(rdi + 40), rax).unwrap();
+            a.mov(rax, qword_ptr(rsp + 0x518)).unwrap();
+            a.mov(qword_ptr(rdi + 48), rax).unwrap();
+            a.mov(r10, rsp).unwrap();
+            a.mov(edx, 1).unwrap();
+            a.mov(eax, service("NtContinue")).unwrap();
+            a.syscall().unwrap();
+            let bytes = a.assemble(PREFERRED + 0x1000_1080).unwrap();
+            file[0x280..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        {
+            use iced_x86::code_asm::*;
+            let mut a = CodeAssembler::new(64).unwrap();
+            a.mov(r10, qword_ptr(rsp + 0x20)).unwrap();
+            a.mov(edx, dword_ptr(rsp + 0x28)).unwrap();
+            a.mov(r8d, dword_ptr(rsp + 0x2c)).unwrap();
+            a.mov(qword_ptr(0u64).gs(), r10).unwrap();
+            a.mov(eax, service("NtCallbackReturn")).unwrap();
+            a.syscall().unwrap();
+            a.ud2().unwrap();
+            let bytes = a.assemble(PREFERRED + 0x1000_10e0).unwrap();
+            file[0x2e0..][..bytes.len()].copy_from_slice(&bytes);
+        }
         file[0x24d..0x251].copy_from_slice(&service("NtContinue").to_le_bytes());
         file[0x251..0x264].copy_from_slice(&[
             0xba, 0, 1, 0, 0, // mov edx, 100h (DL is zero, non-alertable)
@@ -919,6 +964,1141 @@ mod launch {
         file
     }
 
+    fn program(mut code: iced_x86::code_asm::CodeAssembler) -> Vec<u8> {
+        let mut file = executable();
+        let text = 0x98 + 240;
+        file[text + 16..text + 20].copy_from_slice(&4096u32.to_le_bytes());
+        file[text + 20..text + 24].copy_from_slice(&0x600u32.to_le_bytes());
+        let bytes = code.assemble(PREFERRED + 0x1000).unwrap();
+        file.resize(0x1600, 0);
+        file[0x600..][..bytes.len()].copy_from_slice(&bytes);
+        file
+    }
+
+    // The fixture uses a full-width immediate or the handle in a guest slot.
+    fn invoke(
+        a: &mut iced_x86::code_asm::CodeAssembler,
+        name: &str,
+        args: &[u64],
+        handles: &[usize],
+    ) {
+        use iced_x86::code_asm::*;
+        for (i, &value) in args.iter().enumerate() {
+            a.mov(rax, value).unwrap();
+            if handles.contains(&i) {
+                a.mov(rax, qword_ptr(rax)).unwrap();
+            }
+            if i < 4 {
+                a.mov([r10, rdx, r8, r9][i], rax).unwrap();
+            } else {
+                a.mov(qword_ptr(rsp + 8 + i as i32 * 8), rax).unwrap();
+            }
+        }
+        a.mov(eax, service(name)).unwrap();
+        a.syscall().unwrap();
+        let mut ok = a.create_label();
+        a.test(eax, eax).unwrap();
+        a.jns(ok).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut ok).unwrap();
+    }
+
+    fn object_name(m: &mut Machine64, at: u64, name: &str) {
+        let bytes: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mem = &mut m.vm.memory;
+        mem.write(at, &48u32.to_le_bytes()).unwrap();
+        mem.write(at + 16, &(at + 48).to_le_bytes()).unwrap();
+        mem.write(at + 24, &0x40u32.to_le_bytes()).unwrap();
+        mem.write(at + 48, &((bytes.len() as u32) * 0x10001).to_le_bytes())
+            .unwrap();
+        mem.write(at + 56, &(at + 64).to_le_bytes()).unwrap();
+        mem.write(at + 64, &bytes).unwrap();
+    }
+
+    // spec: NT-FILE-1, NT-PROC-1, WINE-SYS-3, WINE-SES-1
+    fn storage(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let (file, key, section, io, offset) = (DATA, DATA + 8, DATA + 16, DATA + 24, DATA + 40);
+        let (base, len, output) = (DATA + 48, DATA + 56, DATA + 64);
+        let (path, reg, value) = (DATA + 0x300, DATA + 0x400, DATA + 0x500);
+        invoke(
+            &mut a,
+            "NtCreateFile",
+            &[file, 0xc0100000, path, io, 0, 0, 7, 5, 0x60, 0, 0],
+            &[],
+        );
+        invoke(
+            &mut a,
+            "NtWriteFile",
+            &[file, 0, 0, 0, io, RESULTS, 8, offset, 0],
+            &[0],
+        );
+        invoke(&mut a, "NtFlushBuffersFile", &[file, io], &[0]);
+        invoke(
+            &mut a,
+            "NtReadFile",
+            &[file, 0, 0, 0, io, output, 8, offset, 0],
+            &[0],
+        );
+        invoke(
+            &mut a,
+            "NtCreateSection",
+            &[section, 0xf001f, 0, 0, 4, 0x8000000, file],
+            &[6],
+        );
+        invoke(
+            &mut a,
+            "NtMapViewOfSection",
+            &[section, u64::MAX, base, 0, 0, 0, len, 1, 0, 4],
+            &[0],
+        );
+        let other = DATA + 0x100;
+        invoke(
+            &mut a,
+            "NtQuerySection",
+            &[section, 0, other + 16, 24, other + 40],
+            &[0],
+        );
+        invoke(
+            &mut a,
+            "NtMapViewOfSectionEx",
+            &[section, u64::MAX, other, 0, other + 8, 0, 2, 0, 0],
+            &[0],
+        );
+        let copy = DATA + 0x1b0;
+        invoke(
+            &mut a,
+            "NtMapViewOfSection",
+            &[section, u64::MAX, copy, 0, 0, 0, copy + 8, 1, 0, 8],
+            &[0],
+        );
+        invoke(&mut a, "NtClose", &[section], &[0]);
+        a.mov(rax, base).unwrap();
+        a.mov(rax, qword_ptr(rax)).unwrap();
+        a.mov(rbx, qword_ptr(rax)).unwrap();
+        let direct = DATA + 0x1e0;
+        a.mov(r12, direct).unwrap();
+        a.mov(rcx, rax).unwrap();
+        a.mov(edx, 0x42).unwrap();
+        a.mov(r8d, 1).unwrap();
+        a.call(qword_ptr(r12)).unwrap();
+        // The copy sees the shared store before its own first write.
+        a.mov(rsi, copy).unwrap();
+        a.mov(rdi, qword_ptr(rsi)).unwrap();
+        a.mov(rdx, qword_ptr(rdi)).unwrap();
+        a.mov(qword_ptr(rsi + 16), rdx).unwrap();
+        a.mov(r13, rax).unwrap();
+        a.mov(rcx, rdi).unwrap();
+        a.mov(edx, 0x43).unwrap();
+        a.mov(r8d, 1).unwrap();
+        a.call(qword_ptr(r12)).unwrap();
+        a.mov(rax, r13).unwrap();
+        a.mov(byte_ptr(rax), 0x44).unwrap();
+        a.mov(rdx, qword_ptr(rdi)).unwrap();
+        a.mov(qword_ptr(rsi + 24), rdx).unwrap();
+        a.mov(byte_ptr(rax), 0x42).unwrap();
+        // No intervening syscall before a load from the read-only alias.
+        a.mov(rax, other).unwrap();
+        a.mov(rcx, qword_ptr(rax)).unwrap();
+        a.mov(rdx, qword_ptr(rcx)).unwrap();
+        a.mov(qword_ptr(rax + 56), rdx).unwrap();
+        invoke(
+            &mut a,
+            "NtReadFile",
+            &[file, 0, 0, 0, io, other + 48, 8, offset, 0],
+            &[0],
+        );
+        // The overlapped path runs through the shared file service.
+        let asynchronous = DATA + 0x1f0;
+        invoke(
+            &mut a,
+            "NtOpenFile",
+            &[asynchronous, 0x100002, path, io, 7, 0x40],
+            &[],
+        );
+        for src in [RESULTS, other + 48] {
+            invoke(
+                &mut a,
+                "NtWriteFile",
+                &[asynchronous, 0, 0, 0, io, src, 8, offset, 0],
+                &[0],
+            );
+            if src == RESULTS {
+                for (i, slot) in [base, other, copy].into_iter().enumerate() {
+                    a.mov(rax, slot).unwrap();
+                    a.mov(rax, qword_ptr(rax)).unwrap();
+                    a.mov(rdx, qword_ptr(rax)).unwrap();
+                    a.mov(rax, RESULTS + 8 + i as u64 * 8).unwrap();
+                    a.mov(qword_ptr(rax), rdx).unwrap();
+                }
+            }
+        }
+        invoke(&mut a, "NtClose", &[asynchronous], &[0]);
+        invoke(&mut a, "NtUnmapViewOfSection", &[u64::MAX, copy], &[1]);
+        invoke(&mut a, "NtUnmapViewOfSection", &[u64::MAX, other], &[1]);
+        invoke(&mut a, "NtUnmapViewOfSection", &[u64::MAX, base], &[1]);
+        invoke(&mut a, "NtClose", &[file], &[0]);
+        // FILE_APPEND_DATA ignores an explicit zero offset. The native
+        // IO_STATUS_BLOCK padding belongs to the caller.
+        let append = DATA + 0x190;
+        invoke(
+            &mut a,
+            "NtOpenFile",
+            &[file, 0x100004, path, append, 7, 0x60],
+            &[],
+        );
+        invoke(
+            &mut a,
+            "NtWriteFile",
+            &[file, 0, 0, 0, append, RESULTS, 1, offset, 0],
+            &[0],
+        );
+        invoke(&mut a, "NtClose", &[file], &[0]);
+        // A reserved section shares its committed ranges across views.
+        let reserve = other + 64;
+        invoke(
+            &mut a,
+            "NtCreateSection",
+            &[section, 0xf001f, 0, reserve, 4, 0x4000000, 0],
+            &[],
+        );
+        for slot in [reserve + 8, reserve + 24] {
+            invoke(
+                &mut a,
+                "NtMapViewOfSection",
+                &[section, u64::MAX, slot, 0, 0, 0, slot + 8, 1, 0, 4],
+                &[0],
+            );
+        }
+        invoke(&mut a, "NtClose", &[section], &[0]);
+        invoke(
+            &mut a,
+            "NtAllocateVirtualMemory",
+            &[u64::MAX, reserve + 8, 0, reserve + 40, 0x1000, 4],
+            &[],
+        );
+        a.mov(rsi, reserve).unwrap();
+        a.mov(rax, qword_ptr(rsi + 8)).unwrap();
+        a.mov(dword_ptr(rax), 99).unwrap();
+        a.mov(rax, qword_ptr(rsi + 24)).unwrap();
+        a.mov(eax, dword_ptr(rax)).unwrap();
+        a.mov(dword_ptr(rsi + 48), eax).unwrap();
+        for slot in [reserve + 8, reserve + 24] {
+            invoke(&mut a, "NtUnmapViewOfSection", &[u64::MAX, slot], &[1]);
+        }
+        invoke(&mut a, "NtCreateKey", &[key, 0xf003f, reg, 0, 0, 0, 0], &[]);
+        invoke(
+            &mut a,
+            "NtSetValueKey",
+            &[key, value + 48, 0, 4, RESULTS, 4],
+            &[0],
+        );
+        invoke(
+            &mut a,
+            "NtQueryValueKey",
+            &[key, value + 48, 2, output + 8, 16, output + 24],
+            &[0],
+        );
+        invoke(&mut a, "NtClose", &[key], &[0]);
+        a.mov(eax, 77).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        let entry = session
+            .win64_import("msvcrt.dll", "memset", None)
+            .unwrap()
+            .unwrap();
+        let m = &mut session.machine;
+        m.vm.memory.write(direct, &entry.0.to_le_bytes()).unwrap();
+        object_name(m, path, r"\??\C:\native.sav");
+        object_name(m, reg, r"\Registry\Machine\Software\NativeSession");
+        object_name(m, value, "Slot");
+        m.vm.memory.write(RESULTS, b"Adventur").unwrap();
+        m.vm.memory.write(append, &[0xcc; 16]).unwrap();
+        m.vm.memory.write(reserve, &8192u64.to_le_bytes()).unwrap();
+        m.vm.memory
+            .write(reserve + 40, &4096u64.to_le_bytes())
+            .unwrap();
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(77)), "{stop:?}");
+        let m = &session.machine;
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        assert_eq!(word(m, RESULTS + 8), word(m, RESULTS));
+        assert_eq!(word(m, RESULTS + 16), word(m, RESULTS));
+        assert_eq!(word(m, RESULTS + 24), u64::from_le_bytes(*b"Cdventur"));
+        assert_eq!(word(m, reserve + 48), 99);
+        assert_eq!(word(m, append), 0xcccccccc_00000000);
+        assert_eq!(word(m, append + 8), 1);
+        assert_eq!(word(m, output), u64::from_le_bytes(*b"Adventur"));
+        assert_eq!(word(m, io + 8), 8);
+        assert_eq!(m.state.regs[3], word(m, output));
+        assert_eq!(word(m, len), 4096);
+        assert_eq!(word(m, copy + 16), u64::from_le_bytes(*b"Bdventur"));
+        assert_eq!(word(m, copy + 24), u64::from_le_bytes(*b"Cdventur"));
+        assert_eq!(word(m, other + 32), 8);
+        assert_eq!(word(m, other + 40), 24);
+        assert_eq!(word(m, other + 48), u64::from_le_bytes(*b"Bdventur"));
+        assert_eq!(word(m, other + 56), word(m, other + 48));
+        assert_eq!(word(m, output + 20) as u32, u32::from_le_bytes(*b"Adve"));
+        assert_eq!(word(m, output + 24), 16);
+        assert_eq!(
+            fs::read(config.prefix.join("drive_c/native.sav")).unwrap(),
+            b"BdventurA"
+        );
+        assert!(session.take_save_journal().is_some());
+        assert!(session.take_save_journal().is_none());
+    }
+
+    // spec: NT-FILE-1, NT-SYS-2, WINE-THR-1
+    fn concurrent_writeback(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let (file, section, view, size, io, worker) =
+            (DATA, DATA + 8, DATA + 16, DATA + 24, DATA + 32, DATA + 48);
+        let name = DATA + 0x300;
+        let path = config.prefix.join("drive_c/concurrent.sav");
+        let initial = [0u8, 1].repeat(4096);
+        fs::write(&path, vec![0; initial.len()]).unwrap();
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        invoke(
+            &mut a,
+            "NtOpenFile",
+            &[file, 0xc0100000, name, io, 7, 0x60],
+            &[],
+        );
+        invoke(
+            &mut a,
+            "NtCreateSection",
+            &[section, 0xf001f, 0, 0, 4, 0x8000000, file],
+            &[6],
+        );
+        invoke(
+            &mut a,
+            "NtMapViewOfSection",
+            &[section, u64::MAX, view, 0, 0, 0, size, 1, 0, 4],
+            &[0],
+        );
+        // Separate dirty runs keep the first flush in flight as the second
+        // thread stores a byte outside its snapshot and unmaps the view.
+        invoke(
+            &mut a,
+            "NtWriteVirtualMemory",
+            &[u64::MAX, view, BASE, initial.len() as u64, 0],
+            &[1],
+        );
+        invoke(
+            &mut a,
+            "NtCreateThreadEx",
+            &[
+                worker,
+                0x1fffff,
+                0,
+                u64::MAX,
+                PREFERRED + 0x1800,
+                DATA,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            &[],
+        );
+        invoke(&mut a, "NtFlushBuffersFile", &[file, io], &[0]);
+        invoke(&mut a, "NtWaitForSingleObject", &[worker, 0, 0], &[0]);
+        invoke(&mut a, "NtTerminateProcess", &[u64::MAX, 94], &[]);
+        a.ud2().unwrap();
+        let mut image = program(a);
+        let mut b = CodeAssembler::new(64).unwrap();
+        b.sub(rsp, 104).unwrap();
+        b.mov(rax, qword_ptr(rcx + 16)).unwrap();
+        b.mov(byte_ptr(rax), 0x58).unwrap();
+        invoke(&mut b, "NtUnmapViewOfSection", &[u64::MAX, view], &[1]);
+        b.mov(rax, DATA + 56).unwrap();
+        b.mov(dword_ptr(rax), 1).unwrap();
+        b.add(rsp, 104).unwrap();
+        b.ret().unwrap();
+        let bytes = b.assemble(PREFERRED + 0x1800).unwrap();
+        image[0xe00..][..bytes.len()].copy_from_slice(&bytes);
+        fs::write(config.exe.unwrap(), image).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        let m = &mut session.machine;
+        object_name(m, name, r"\??\C:\concurrent.sav");
+        m.vm.allocate(Placement::Fixed(GuestVa(BASE)), initial.len() as u64)
+            .unwrap();
+        m.vm.memory.write(BASE, &initial).unwrap();
+        m.set_execution_budget(Some(Duration::from_secs(3)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(94)), "{stop:?}");
+        assert_eq!(word(&session.machine, DATA + 56), 1);
+        let data = fs::read(path).unwrap();
+        assert_eq!(data[0], 0x58);
+        assert_eq!(&data[1..], &initial[1..]);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: WINE-THR-1, WINE-THR-2, PROC-MACH-2
+    fn terminate_suspended(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        invoke(
+            &mut a,
+            "NtCreateThreadEx",
+            &[
+                DATA,
+                0x1fffff,
+                0,
+                u64::MAX,
+                PREFERRED + 0x1800,
+                DATA,
+                0x44,
+                0,
+                0,
+                0,
+                0,
+            ],
+            &[],
+        );
+        invoke(&mut a, "NtSuspendThread", &[DATA, 0], &[0]);
+        invoke(&mut a, "NtYieldExecution", &[], &[]);
+        invoke(&mut a, "NtTerminateThread", &[DATA, 0], &[0]);
+        invoke(&mut a, "NtYieldExecution", &[], &[]);
+        a.mov(eax, 93).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        file[0xe00..0xe02].copy_from_slice(&[0xeb, 0xfe]);
+        fs::write(config.exe.unwrap(), file).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(2)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(93)), "{stop:?}");
+        assert_eq!(session.thread_count(), 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: WINE-THR-1, WINE-THR-2, PROC-MACH-2
+    fn short_slices(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let worker = PREFERRED + 0x1800;
+        invoke(
+            &mut a,
+            "NtCreateThreadEx",
+            &[DATA, 0x1fffff, 0, u64::MAX, worker, DATA, 0, 0, 0, 0, 0],
+            &[],
+        );
+        // Only a switch at the next run() can interrupt this busy thread
+        // when every slice is shorter than a scheduler quantum.
+        a.mov(rbx, DATA).unwrap();
+        let mut spin = a.create_label();
+        a.set_label(&mut spin).unwrap();
+        a.cmp(dword_ptr(rbx + 8), 0).unwrap();
+        a.je(spin).unwrap();
+        invoke(&mut a, "NtWaitForSingleObject", &[DATA, 0, 0], &[0]);
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        let mut worker_code = CodeAssembler::new(64).unwrap();
+        worker_code.mov(dword_ptr(rcx + 8), 1).unwrap();
+        worker_code.xor(eax, eax).unwrap();
+        worker_code.ret().unwrap();
+        let body = worker_code.assemble(worker).unwrap();
+        file[0xe00..][..body.len()].copy_from_slice(&body);
+        let callback = PREFERRED + 0x1900;
+        file[0x418..0x420].copy_from_slice(&(PREFERRED + 0x3068).to_le_bytes());
+        file[0x468..0x470].copy_from_slice(&callback.to_le_bytes());
+        let mut tls = CodeAssembler::new(64).unwrap();
+        tls.mov(rax, DATA).unwrap();
+        tls.inc(dword_ptr(rax + rdx * 4 + 16)).unwrap();
+        tls.ret().unwrap();
+        let body = tls.assemble(callback).unwrap();
+        file[0xf00..][..body.len()].copy_from_slice(&body);
+        fs::write(config.exe.unwrap(), file).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(adv_machine::scheduling::DEFAULT_QUANTUM / 2));
+        let start = Instant::now();
+        loop {
+            match session.run() {
+                Stop::Paused if start.elapsed() < Duration::from_secs(2) => continue,
+                Stop::Exited(0) => break,
+                stop => panic!("native slices: {stop:?}"),
+            }
+        }
+        assert_eq!(word(&session.machine, DATA + 16), 1 << 32); // process attach
+        assert_eq!(word(&session.machine, DATA + 24), 1 << 32 | 1); // thread attach and detach
+        assert_eq!(session.thread_count(), 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: WINE-THR-1, WINE-THR-2, WINE-THR-4, NT-PROC-2, SRV-SYNC-2, A64-AMD64-1
+    fn worker_event(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        const WORKER: u64 = PREFERRED + 0x1800;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, DATA).unwrap();
+        a.mov(rax, qword_ptr(0x48u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 72), rax).unwrap();
+        invoke(&mut a, "NtCreateEvent", &[DATA, 0x1f0003, 0, 1, 0], &[]);
+        invoke(
+            &mut a,
+            "NtCreateThreadEx",
+            &[DATA + 8, 0x1fffff, 0, u64::MAX, WORKER, DATA, 1, 0, 0, 0, 0],
+            &[],
+        );
+        a.mov(rdi, DATA + 0x400).unwrap();
+        a.mov(dword_ptr(rdi + 0x30), 0x100002).unwrap();
+        a.mov(qword_ptr(rdi + 0xf8), rbx).unwrap();
+        invoke(
+            &mut a,
+            "NtGetContextThread",
+            &[DATA + 8, DATA + 0x400],
+            &[0],
+        );
+        a.mov(qword_ptr(0x1480u64).gs(), rbx).unwrap();
+        invoke(&mut a, "NtResumeThread", &[DATA + 8, DATA + 80], &[0]);
+        invoke(&mut a, "NtWaitForSingleObject", &[DATA, 0, 0], &[0]);
+        a.mov(rax, qword_ptr(0x30u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 16), rax).unwrap();
+        a.mov(rax, qword_ptr(0x1480u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 104), rax).unwrap();
+        a.mov(rax, qword_ptr(0u64).fs()).unwrap();
+        a.mov(qword_ptr(rbx + 24), rax).unwrap();
+        a.mov(rax, qword_ptr(0x58u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 32), rax).unwrap();
+        // GetMessage blocks until the worker posts the matching WM_APP.
+        a.mov(r10, RESULTS).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.mov(r8d, 0x8000).unwrap();
+        a.mov(r9d, 0x8000).unwrap();
+        a.mov(eax, 0x141b).unwrap();
+        a.syscall().unwrap();
+        invoke(&mut a, "NtWaitForSingleObject", &[DATA + 8, 0, 0], &[0]);
+        a.mov(eax, dword_ptr(rbx + 64)).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, rcx).unwrap();
+        a.mov(rax, qword_ptr(0x30u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 40), rax).unwrap();
+        a.mov(rax, qword_ptr(0u64).fs()).unwrap();
+        a.mov(qword_ptr(rbx + 48), rax).unwrap();
+        a.mov(rax, qword_ptr(0x58u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 56), rax).unwrap();
+        a.mov(qword_ptr(0x1480u64).gs(), rbx).unwrap();
+        invoke(
+            &mut a,
+            "NtSetInformationThread",
+            &[u64::MAX - 1, 10, DATA + 96, 4],
+            &[],
+        );
+        a.mov(rax, qword_ptr(0x1480u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 112), rax).unwrap();
+        invoke(
+            &mut a,
+            "NtQueueApcThread",
+            &[u64::MAX - 1, WORKER, DATA, DATA + 8, DATA + 16],
+            &[],
+        );
+        invoke(&mut a, "NtTestAlert", &[], &[]);
+        a.mov(rax, RESULTS + 64).unwrap();
+        a.mov(rdx, qword_ptr(rax + 8)).unwrap();
+        a.mov(qword_ptr(rax + 56), rdx).unwrap();
+        invoke(
+            &mut a,
+            "NtQueueApcThreadEx2",
+            &[u64::MAX - 1, 0, 0x10000, WORKER, DATA, DATA + 8, DATA + 16],
+            &[],
+        );
+        invoke(&mut a, "NtTestAlert", &[], &[]);
+        invoke(
+            &mut a,
+            "NtQueryVirtualMemory",
+            &[u64::MAX, PREFERRED + 0x1000_0000, 1000, DATA + 120, 8, 0],
+            &[],
+        );
+        a.mov(dword_ptr(rbx + 64), 91).unwrap();
+        invoke(&mut a, "NtSetEvent", &[DATA, 0], &[0]);
+        invoke(&mut a, "NtYieldExecution", &[], &[]);
+        a.mov(r10, qword_ptr(rbx + 72)).unwrap();
+        a.mov(edx, 0x8000).unwrap();
+        a.mov(r8, DATA).unwrap();
+        a.mov(r9, WORKER).unwrap();
+        a.mov(eax, 0x14d2).unwrap(); // NtUserPostThreadMessage
+        a.syscall().unwrap();
+        invoke(&mut a, "NtTerminateThread", &[u64::MAX - 1, 0], &[]);
+        a.ud2().unwrap();
+        let bytes = a.assemble(WORKER).unwrap();
+        file[0xe00..][..bytes.len()].copy_from_slice(&bytes);
+        fs::write(config.exe.unwrap(), file).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(2)));
+        let before = session.thread.teb.0;
+        let main_fs = session.tls.fs.0;
+        assert_eq!(session.thread_count(), 1);
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(91)), "{stop:?}");
+        assert_eq!(session.thread_count(), 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        let m = &session.machine;
+        assert_eq!(word(m, DATA + 80), 1);
+        assert_eq!(word(m, DATA + 0x480), DATA);
+        assert_eq!(word(m, DATA + 0x4f8), DATA);
+        assert_eq!(word(m, DATA + 104), 0);
+        assert_eq!(word(m, DATA + 112), 0);
+        assert_eq!(word(m, DATA + 120), 1);
+        assert_eq!(word(m, PREFERRED + 0x1000_3200), 1);
+        let context = word(m, RESULTS + 96);
+        assert_eq!(word(m, RESULTS + 120), DATA + 8);
+        assert_eq!(word(m, RESULTS + 104), DATA + 8);
+        assert_eq!(word(m, RESULTS + 112), context);
+        for (i, value) in [DATA, context + 0x510, DATA + 16, WORKER]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(word(m, RESULTS + 64 + i as u64 * 8), *value);
+        }
+
+        assert_eq!(word(m, RESULTS + 8), 0x8000);
+        assert_eq!(word(m, RESULTS + 16), DATA);
+        assert_eq!(word(m, RESULTS + 24), WORKER);
+        assert_eq!(word(m, DATA + 16), before);
+        assert_eq!(word(m, DATA + 24), main_fs);
+        for offset in [16, 24, 32] {
+            let first = word(m, DATA + offset);
+            let second = word(m, DATA + offset + 24);
+            assert_ne!(first, second);
+            for ptr in [first, second] {
+                assert_ne!(ptr, 0);
+                assert!(m.vm.memory.page_permissions(ptr).is_none());
+            }
+        }
+    }
+
+    // spec: WINE-UNIX-3
+    fn inspected_messages(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, RESULTS).unwrap();
+        a.xor(r10d, r10d).unwrap();
+        a.mov(eax, 0x13eb).unwrap(); // GetDC(NULL)
+        a.syscall().unwrap();
+        a.mov(rdx, rax).unwrap();
+        a.xor(r10d, r10d).unwrap();
+        a.mov(eax, 0x1509).unwrap(); // ReleaseDC(NULL, dc)
+        a.syscall().unwrap();
+        a.mov(qword_ptr(rbx + 64), rax).unwrap();
+        a.xor(r10d, r10d).unwrap();
+        a.mov(edx, 0x8001).unwrap();
+        a.mov(eax, 0x14d0).unwrap();
+        a.syscall().unwrap();
+        a.mov(r10, rbx).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.xor(r8d, r8d).unwrap();
+        a.xor(r9d, r9d).unwrap();
+        a.mov(qword_ptr(rsp + 40), 0).unwrap(); // PM_NOREMOVE
+        a.mov(eax, 0x14ca).unwrap();
+        a.syscall().unwrap();
+        a.mov(qword_ptr(rbx + 72), rax).unwrap();
+        a.mov(eax, 0x15fb).unwrap(); // WaitMessage
+        a.syscall().unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_millis(50)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Paused), "{stop:?}");
+        assert_eq!(word(&session.machine, RESULTS + 64), 1);
+        assert_eq!(word(&session.machine, RESULTS + 72), 1);
+        assert_eq!(word(&session.machine, RESULTS + 8), 0x8001);
+    }
+
+    // spec: WINE-UNIX-3
+    fn native_win32k(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, DATA).unwrap();
+        a.mov(rdi, rbx).unwrap();
+        a.mov(edx, 1).unwrap();
+        a.lea(rcx, ptr(rbx + 8)).unwrap();
+        a.mov(r8d, 1).unwrap();
+        a.call(qword_ptr(rbx + 16)).unwrap(); // KeAddSystemServiceTable
+        a.mov(qword_ptr(rbx + 32), rax).unwrap();
+        a.mov(qword_ptr(0u64).gs(), rbx).unwrap();
+        a.mov(r10, 83u64).unwrap();
+        a.mov(rdx, rbx).unwrap();
+        a.mov(r8d, 8).unwrap();
+        a.lea(r9, ptr(rbx + 40)).unwrap();
+        a.lea(rax, ptr(rbx + 48)).unwrap();
+        a.mov(qword_ptr(rsp + 40), rax).unwrap();
+        a.mov(eax, 0x1000).unwrap();
+        a.syscall().unwrap();
+        a.mov(rdx, qword_ptr(0u64).gs()).unwrap();
+        a.mov(qword_ptr(rbx + 56), rdx).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        let mut handler = CodeAssembler::new(64).unwrap();
+        handler.sub(rsp, 8).unwrap();
+        handler.call(qword_ptr(rbx + 24)).unwrap(); // KeUserModeCallback
+        handler.mov(rcx, qword_ptr(rbx + 40)).unwrap();
+        handler.mov(rdx, qword_ptr(rcx)).unwrap();
+        handler.mov(qword_ptr(rbx + 64), rdx).unwrap();
+        handler.add(rsp, 8).unwrap();
+        handler.ret().unwrap();
+        let entry = PREFERRED + 0x1800;
+        let bytes = handler.assemble(entry).unwrap();
+        file[0xe00..][..bytes.len()].copy_from_slice(&bytes);
+        fs::write(config.exe.unwrap(), file).unwrap();
+        let mut session = host
+            .start_amd64(config, |m, elf| {
+                let table = [
+                    entry,
+                    40,
+                    elf.export(b"KeAddSystemServiceTable").unwrap().0,
+                    elf.export(b"KeUserModeCallback").unwrap().0,
+                ];
+                m.vm.memory
+                    .write(DATA, table.map(u64::to_le_bytes).as_flattened())
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(83)), "{stop:?}");
+        for (offset, value) in [(32, 1), (48, 8), (56, DATA), (64, entry)] {
+            assert_eq!(word(&session.machine, DATA + offset), value);
+        }
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: WINE-THR-2, WINE-THR-3, PROC-MACH-2
+    fn paused_wait(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        invoke(&mut a, "NtCreateEvent", &[DATA, 0x1f0003, 0, 1, 0], &[]);
+        invoke(&mut a, "NtWaitForSingleObject", &[DATA, 0, DATA + 8], &[0]);
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        session
+            .machine
+            .vm
+            .memory
+            .write(DATA + 8, &(-500000i64).to_le_bytes())
+            .unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_millis(5)));
+        assert!(matches!(session.run(), Stop::Paused));
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(1)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0x102)), "{stop:?}");
+    }
+
+    // spec: WINE-SES-1, A64-AMD64-1
+    fn automatic_fronts(host: &mut Host, config: &Config<'_>) {
+        use adv_runtime::wine::session::SessionOptions;
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, IMPORTS).unwrap();
+        a.mov(rcx, RESULTS).unwrap();
+        a.mov(edx, 0x41).unwrap();
+        a.mov(r8d, 5).unwrap();
+        a.call(qword_ptr(rbx)).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.mov(rdx, RESULTS + 8).unwrap();
+        a.xor(r8d, r8d).unwrap();
+        a.call(qword_ptr(rbx + 16)).unwrap();
+        a.mov(qword_ptr(rbx + 0x110), rax).unwrap();
+        // An unrelated 64-bit address with identical low bits cannot retain the device.
+        a.mov(rcx, qword_ptr(rbx + 0x108)).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.mov(rdx, 1u64 << 32).unwrap();
+        a.xor(rcx, rdx).unwrap();
+        a.call(qword_ptr(rax + 8)).unwrap();
+        a.mov(qword_ptr(rbx + 0x178), rax).unwrap();
+        // Lock a wrapping secondary buffer, write through both returned
+        // addresses, unlock it, then lock again to see the service's bytes.
+        a.mov(rcx, qword_ptr(rbx + 0x108)).unwrap();
+        a.mov(rdx, RESULTS + 128).unwrap();
+        a.mov(r8, RESULTS + 64).unwrap();
+        a.xor(r9d, r9d).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.call(qword_ptr(rax + 24)).unwrap();
+        let mut failed = a.create_label();
+        a.test(eax, eax).unwrap();
+        a.jnz(failed).unwrap();
+        a.mov(rdi, RESULTS).unwrap();
+        for first in [true, false] {
+            a.mov(rcx, qword_ptr(rdi + 64)).unwrap();
+            a.mov(edx, 252).unwrap();
+            a.mov(r8d, 8).unwrap();
+            a.lea(r9, ptr(rdi + 72)).unwrap();
+            for i in 0..3 {
+                a.lea(rax, ptr(rdi + 80 + 8 * i)).unwrap();
+                a.mov(qword_ptr(rsp + 32 + 8 * i), rax).unwrap();
+            }
+            a.mov(qword_ptr(rsp + 56), 0).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + 11 * 8)).unwrap();
+            a.test(eax, eax).unwrap();
+            a.jnz(failed).unwrap();
+            a.mov(rcx, qword_ptr(rdi + 64)).unwrap();
+            a.mov(rdx, qword_ptr(rdi + 72)).unwrap();
+            a.mov(r8d, dword_ptr(rdi + 80)).unwrap();
+            a.mov(r9, qword_ptr(rdi + 88)).unwrap();
+            a.mov(eax, dword_ptr(rdi + 96)).unwrap();
+            a.mov(qword_ptr(rsp + 32), rax).unwrap();
+            if first {
+                a.mov(dword_ptr(rdx), 0x10203040).unwrap();
+                a.mov(dword_ptr(r9), 0x50607080).unwrap();
+            } else {
+                a.mov(eax, dword_ptr(rdx)).unwrap();
+                a.mov(dword_ptr(rdi + 104), eax).unwrap();
+                a.mov(eax, dword_ptr(r9)).unwrap();
+                a.mov(dword_ptr(rdi + 108), eax).unwrap();
+            }
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + 19 * 8)).unwrap();
+            a.test(eax, eax).unwrap();
+            a.jnz(failed).unwrap();
+        }
+        // Release Notify first and Play/Stop the buffer. Query it again,
+        // release the buffer first, then clear notifications and release Notify.
+        let (buffer, notify) = (64, 208);
+        for calls in [
+            [(notify, 2), (buffer, 12), (buffer, 18)],
+            [(buffer, 2), (notify, 3), (notify, 2)],
+        ] {
+            a.mov(rcx, qword_ptr(rdi + buffer)).unwrap();
+            a.lea(rdx, ptr(rdi + 192)).unwrap();
+            a.lea(r8, ptr(rdi + notify)).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax)).unwrap(); // QueryInterface(IID_IDirectSoundNotify)
+            a.test(eax, eax).unwrap();
+            a.jnz(failed).unwrap();
+            for (this, slot) in calls {
+                a.mov(rcx, qword_ptr(rdi + this)).unwrap();
+                a.xor(edx, edx).unwrap();
+                a.xor(r8d, r8d).unwrap();
+                a.xor(r9d, r9d).unwrap();
+                a.mov(rax, qword_ptr(rcx)).unwrap();
+                a.call(qword_ptr(rax + slot * 8)).unwrap();
+                a.test(eax, eax).unwrap();
+                a.jnz(failed).unwrap();
+            }
+        }
+        a.mov(rcx, qword_ptr(rbx + 0x108)).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.call(qword_ptr(rax + 16)).unwrap(); // IUnknown::Release
+        a.mov(qword_ptr(rbx + 0x118), rax).unwrap();
+        a.mov(rcx, DATA).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.mov(r8, RESULTS).unwrap();
+        a.call(qword_ptr(rbx + 32)).unwrap();
+        a.mov(qword_ptr(rbx + 0x120), rax).unwrap();
+        #[cfg(feature = "gpu")]
+        {
+            a.mov(ecx, 32).unwrap();
+            a.call(qword_ptr(rbx + 48)).unwrap();
+            a.mov(rsi, rax).unwrap();
+            a.mov(rcx, rsi).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + 32)).unwrap(); // IDirect3D9::GetAdapterCount
+            a.mov(qword_ptr(rbx + 0x128), rax).unwrap();
+            a.mov(rcx, rsi).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + 16)).unwrap();
+            a.mov(qword_ptr(rbx + 0x130), rax).unwrap();
+        }
+        a.xor(r10d, r10d).unwrap();
+        a.mov(edx, 9).unwrap(); // NtUserCallOneParam_GetSystemMetrics
+        a.mov(eax, 0x133d).unwrap();
+        a.syscall().unwrap();
+        a.set_label(&mut failed).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        file[0xe00..0xe04].copy_from_slice(&[0x48, 0x89, 0xf8, 0xc3]); // SysV return RDI
+        let data = 0x98 + 240 + 40;
+        file[data + 16..data + 20].copy_from_slice(&4096u32.to_le_bytes());
+        file[data + 20..data + 24].copy_from_slice(&0x1600u32.to_le_bytes());
+        file.resize(0x2600, 0);
+        file.copy_within(0x400..0x600, 0x1600);
+        let imports = 0x98 + 112 + dir::IMPORT * 8;
+        file[imports..imports + 8]
+            .copy_from_slice([0x3400u32, 100].map(u32::to_le_bytes).as_flattened());
+        for (i, (module, name)) in [
+            ("msvcrt.dll", "memset"),
+            ("dsound.dll", "DirectSoundCreate8"),
+            ("ntdll.dll", "__wine_unix_call"),
+            #[cfg(feature = "gpu")]
+            ("d3d9.dll", "Direct3DCreate9"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let desc = 0x1a00 + 20 * i;
+            let names = 0x3500 + i as u32 * 64;
+            let entry = 0x3480 + i as u32 * 16;
+            file[desc..desc + 20].copy_from_slice(
+                [entry, 0, 0, names, 0x3200 + i as u32 * 16]
+                    .map(u32::to_le_bytes)
+                    .as_flattened(),
+            );
+            file[entry as usize - 0x1a00..][..4].copy_from_slice(&(names + 16).to_le_bytes());
+            let start = names as usize - 0x1a00;
+            file[start..][..module.len()].copy_from_slice(module.as_bytes());
+            file[start + 18..][..name.len()].copy_from_slice(name.as_bytes());
+        }
+        fs::write(config.exe.unwrap(), file).unwrap();
+        {
+            let session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+            let entry = word(&session.machine, IMPORTS);
+            assert!(
+                session
+                    .machine
+                    .vm
+                    .memory
+                    .page_permissions(entry)
+                    .unwrap()
+                    .execute
+            );
+            assert_eq!(
+                word(&session.machine, IMPORTS + 32),
+                session.unix_call_thunk().0
+            );
+            assert_eq!(word(&session.machine, IMPORTS + 16), 0);
+        }
+        let (frames, _consumer) = adv_runtime::frame_mailbox();
+        let options = SessionOptions::default()
+            .with_frame_producer(frames, adv_sync::WakeEvent::new().unwrap());
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        session
+            .machine
+            .vm
+            .memory
+            .write(DATA, &(PREFERRED + 0x1800).to_le_bytes())
+            .unwrap();
+        let mem = &mut session.machine.vm.memory;
+        mem.write(
+            RESULTS + 128,
+            [24u32, 0x100, 256, 0].map(u32::to_le_bytes).as_flattened(),
+        )
+        .unwrap();
+        mem.write(RESULTS + 144, &(RESULTS + 160).to_le_bytes())
+            .unwrap();
+        mem.write(
+            RESULTS + 192,
+            &adv_abi::com::parse_guid("{b0210783-89cd-11d0-af08-00a0c925cd16}").unwrap(),
+        )
+        .unwrap();
+        mem.write(
+            RESULTS + 160,
+            [0x00010001u32, 22050, 44100, 0x00100002, 0]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        )
+        .unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(2)));
+        let parameters = word(&session.machine, session.process.peb.0 + 0x20);
+        assert_ne!(word(&session.machine, parameters + 0x68), 0);
+        assert_ne!(word(&session.machine, parameters + 0x78), 0);
+        assert_ne!(word(&session.machine, parameters + 0x80), 0);
+        assert_eq!(
+            word(&session.machine, IMPORTS + 32),
+            session.unix_call_thunk().0
+        );
+        #[cfg(feature = "gpu")]
+        for (module, name) in [
+            ("d3d9.dll", "Direct3DCreate9"),
+            ("dxgi.dll", "CreateDXGIFactory1"),
+            ("d3d11.dll", "D3D11CreateDevice"),
+        ] {
+            assert!(session.win64_import(module, name, None).unwrap().is_some());
+        }
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(640)), "{stop:?}");
+        assert_eq!(word(&session.machine, RESULTS), 0x41_4141_4141);
+        let device = word(&session.machine, RESULTS + 8);
+        let buffer = word(&session.machine, RESULTS + 64);
+        assert!(device > u64::from(u32::MAX) && buffer.abs_diff(device) >= 16);
+        assert_eq!(word(&session.machine, RESULTS + 120), 0x80070057);
+        assert_eq!(word(&session.machine, RESULTS + 104), 0x5060708010203040);
+        for offset in [72, 88] {
+            assert!(word(&session.machine, RESULTS + offset) > u64::from(u32::MAX));
+        }
+        assert_eq!(word(&session.machine, RESULTS + 16), 0);
+        assert_eq!(word(&session.machine, RESULTS + 24), 0);
+        assert_eq!(word(&session.machine, RESULTS + 32), RESULTS);
+        #[cfg(feature = "gpu")]
+        {
+            assert_eq!(word(&session.machine, RESULTS + 40), 1);
+            assert_eq!(word(&session.machine, RESULTS + 48), 0);
+        }
+        assert_eq!(session.frames_presented(), 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: WINE-SES-1, A64-CALL-6
+    #[cfg(feature = "gpu")]
+    fn native_device(host: &mut Host, config: &Config<'_>) {
+        use adv_runtime::wine::session::SessionOptions;
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        a.mov(rbx, DATA).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.mov(edx, 1).unwrap(); // D3D_DRIVER_TYPE_HARDWARE
+        a.xor(r8d, r8d).unwrap();
+        a.xor(r9d, r9d).unwrap();
+        for (i, value) in [0, 0, 7, DATA + 8, DATA + 40, DATA + 16]
+            .into_iter()
+            .enumerate()
+        {
+            a.mov(rax, value).unwrap();
+            a.mov(qword_ptr(rsp + 32 + 8 * i as i32), rax).unwrap();
+        }
+        a.call(qword_ptr(rbx)).unwrap();
+        let mut done = a.create_label();
+        a.test(eax, eax).unwrap();
+        a.jnz(done).unwrap();
+        a.mov(rcx, qword_ptr(rbx + 8)).unwrap();
+        a.lea(rdx, ptr(rbx + 24)).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.call(qword_ptr(rax + 40 * 8)).unwrap(); // GetImmediateContext
+        // ID3D11Device::CreateBuffer and CreateTexture2D
+        for (slot, desc, out) in [(3, 64, 32), (5, 128, 48)] {
+            a.mov(rcx, qword_ptr(rbx + 8)).unwrap();
+            a.lea(rdx, ptr(rbx + desc)).unwrap();
+            a.xor(r8d, r8d).unwrap();
+            a.lea(r9, ptr(rbx + out)).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + slot * 8)).unwrap();
+            a.test(eax, eax).unwrap();
+            a.jnz(done).unwrap();
+        }
+        // The surface owns a second COM face of the same texture.
+        a.mov(rcx, qword_ptr(rbx + 48)).unwrap();
+        a.lea(rdx, ptr(rbx + 192)).unwrap();
+        a.lea(r8, ptr(rbx + 56)).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.call(qword_ptr(rax)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jnz(done).unwrap();
+        for (offset, result) in [(56, 216), (48, 224)] {
+            a.mov(rcx, qword_ptr(rbx + offset)).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + 16)).unwrap();
+            a.mov(qword_ptr(rbx + result), rax).unwrap();
+        }
+        a.mov(rcx, qword_ptr(rbx + 8)).unwrap();
+        a.lea(rdx, ptr(rbx + 64)).unwrap();
+        a.xor(r8d, r8d).unwrap();
+        a.lea(r9, ptr(rbx + 208)).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.call(qword_ptr(rax + 3 * 8)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jnz(done).unwrap();
+        for offset in [208, 32, 24, 16, 8] {
+            a.mov(rcx, qword_ptr(rbx + offset)).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + 16)).unwrap();
+        }
+        a.xor(eax, eax).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut options = SessionOptions::default().with_graphics();
+        options.gpu = Some(adv_device::gpu::Gpu::request(false).unwrap());
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        let entry = session
+            .win64_import("d3d11.dll", "D3D11CreateDevice", None)
+            .unwrap()
+            .unwrap();
+        let m = &mut session.machine;
+        m.vm.memory.write(DATA, &entry.0.to_le_bytes()).unwrap();
+        m.vm.memory
+            .write(
+                DATA + 64,
+                [256u32, 0, 1, 0, 0, 0].map(u32::to_le_bytes).as_flattened(),
+            )
+            .unwrap();
+        m.vm.memory
+            .write(
+                DATA + 128,
+                [8u32, 8, 1, 1, 28, 1, 0, 0, 8, 0, 0]
+                    .map(u32::to_le_bytes)
+                    .as_flattened(),
+            )
+            .unwrap();
+        // IID_IDXGISurface
+        m.vm.memory
+            .write(
+                DATA + 192,
+                &[
+                    0x6c, 0xb5, 0xfc, 0xca, 0xc3, 0x6a, 0x89, 0x48, 0xbf, 0x47, 0x9e, 0x23, 0xbb,
+                    0xd2, 0x60, 0xec,
+                ],
+            )
+            .unwrap();
+        m.set_execution_budget(Some(Duration::from_secs(3)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+        let m = &session.machine;
+        assert_eq!(word(m, DATA + 16), word(m, DATA + 24));
+        assert_eq!(word(m, DATA + 216), 1);
+        assert_eq!(word(m, DATA + 224), 0);
+        assert_eq!(word(m, word(m, DATA + 208)), word(m, word(m, DATA + 32)));
+        let mut pointers = [8, 16, 32, 48, 56, 208].map(|at| word(m, DATA + at));
+        pointers.sort_unstable();
+        assert!(pointers[0] > u64::from(u32::MAX));
+        assert!(pointers.windows(2).all(|pair| pair[1] - pair[0] >= 16));
+        for ptr in pointers {
+            let vtable = word(m, ptr);
+            assert!(
+                m.vm.memory
+                    .page_permissions(word(m, vtable + 16))
+                    .unwrap()
+                    .execute
+            );
+        }
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
     fn query_loop() -> Vec<u8> {
         use iced_x86::code_asm::*;
         let mut file = executable();
@@ -1038,6 +2218,10 @@ mod launch {
             0xc6, 0x84, 0x24, 0x00, 0xe0, 0xff, 0xff, 2, 0x31, 0xc0, 0x8b, 0, 0x65, 0x48, 0x8b, 4,
             0x25, 0x60, 0, 0, 0, 0x48, 0x8b, 0x40, 0x10, 0x8b, 0x80, 0x60, 0x30, 0, 0, 0xc3,
         ]);
+        // Keep the exception return PC and new stack limit across stack retirement.
+        file[0x21f..0x22e].copy_from_slice(&[
+            0x48, 0x8b, 0x54, 0x24, 0xb8, 0x65, 0x48, 0x8b, 0x1c, 0x25, 0x10, 0, 0, 0, 0xc3,
+        ]);
         // Windows aggregate callee copies [RDX] to [RCX] and returns RCX.
         file[0x2a0..0x2b2].copy_from_slice(&[
             0x48, 0x8b, 2, 0x48, 0x89, 1, 0x48, 0x8b, 0x42, 8, 0x48, 0x89, 0x41, 8, 0x48, 0x89,
@@ -1154,15 +2338,10 @@ mod launch {
         let frame = (m.state.regs[RSP] - exception::FRAME_SIZE as u64) & !63;
         let stop = session.run();
         assert!(matches!(stop, Stop::Exited(42)), "{stop:?}");
-        assert_eq!(
-            word(&session.machine, frame + exception::MACHINE_FRAME as u64),
-            PREFERRED + 0x100a
-        );
+        assert_eq!(session.machine.state.regs[2], PREFERRED + 0x100a);
         assert_eq!(session.thread.stack.limit.0, stack.top.0 - 3 * 4096);
-        assert_eq!(
-            word(&session.machine, session.thread.teb.0 + 16),
-            session.thread.stack.limit.0
-        );
+        assert!(session.machine.vm.memory.page_permissions(frame).is_none());
+        assert_eq!(session.machine.state.regs[3], session.thread.stack.limit.0);
         assert!(matches!(session.run(), Stop::Exited(42)));
         drop(session);
 
@@ -1177,16 +2356,14 @@ mod launch {
         let stop = session.run();
         assert!(matches!(stop, Stop::Exited(73)), "{stop:?}");
         assert!(session.observed_entries().contains(&(entry, 1)));
-        assert_eq!(session.machine.vm.reservation_count(), count);
+        // The stack, TEB, PE vector and template, and ELF TLS were released.
+        assert_eq!(session.machine.vm.reservation_count() + 5, count);
         let m = &session.machine;
         assert_eq!(m.state.regs[RSP], rsp - 56 - 8);
         assert_ne!(word(m, DATA + 0x78), 0);
         assert_eq!(word(m, RESULTS + 8), u64::from_le_bytes(*b"AAAAA\0\0\0"));
         assert_eq!(word(m, RESULTS + 16), 5);
-        assert_eq!(
-            word(m, RESULTS + 0x18),
-            word(m, session.thread.teb.0 + 0x48)
-        );
+        assert_eq!(word(m, RESULTS + 0x18), u64::from(session.thread.tid));
         assert_eq!(word(m, RESULTS + 0x28), u64::from(u32::MAX));
         assert_eq!(word(m, RESULTS + 0x30), 0);
         assert_eq!(word(m, RESULTS + 0x48), 0);
@@ -1204,7 +2381,7 @@ mod launch {
         assert_eq!(word(m, DATA + 0x44) as u32, memory::PAGE_READONLY);
         assert_eq!(word(m, DATA + 0x60), 0);
         assert_eq!(word(m, DATA + 0x68), 0);
-        assert_eq!(word(m, DATA + 0x70), u64::from(status::NOT_SUPPORTED));
+        assert_eq!(word(m, DATA + 0x70), u64::from(status::ACCESS_VIOLATION));
         drop(session);
 
         fs::write(&exe, query_loop()).unwrap();
@@ -1223,6 +2400,30 @@ mod launch {
             Stop::Exited(status::INVALID_INFO_CLASS)
         ));
         drop(session);
+        let mut bad = executable();
+        bad[0x200..0x202].copy_from_slice(&[0x0f, 0x05]);
+        fs::write(&exe, bad).unwrap();
+        let mut failed = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+        failed.machine.state.regs[0] = 0xfff;
+        let Stop::Failed(reason) = failed.run() else {
+            panic!("unrecognized service should fail")
+        };
+        assert_eq!(failed.thread_count(), 0);
+        assert_eq!(failed.machine.state.gs_base, 0);
+        assert_eq!(failed.machine.state.fs_base, 0);
+        assert!(matches!(failed.run(),Stop::Failed(e) if e==reason));
+        drop(failed);
+        terminate_suspended(&mut host, &config);
+        short_slices(&mut host, &config);
+        storage(&mut host, &config);
+        concurrent_writeback(&mut host, &config);
+        worker_event(&mut host, &config);
+        paused_wait(&mut host, &config);
+        inspected_messages(&mut host, &config);
+        native_win32k(&mut host, &config);
+        automatic_fronts(&mut host, &config);
+        #[cfg(feature = "gpu")]
+        native_device(&mut host, &config);
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

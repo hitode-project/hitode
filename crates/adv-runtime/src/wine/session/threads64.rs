@@ -1,0 +1,855 @@
+//! A single execution owner. Wine's Link holds the per-slot channels, and
+//! each parked slot owns both segment bases and the full architectural state.
+use super::*;
+use adv_machine::{Continuation, Outcome, Resume, Wait, WakeReason, amd64::Context64};
+use adv_nt::{
+    dispatch::amd64::{self, Action, file, thread::Suspension},
+    server,
+    status::{self, Error},
+};
+
+use adv_sync::background::{Priority, Task};
+use std::sync::mpsc;
+
+#[derive(Default)]
+pub(super) struct FileQueue {
+    writeback: Option<(Option<usize>, mpsc::Receiver<amd64::Writeback>)>,
+    active: Option<(
+        Option<usize>,
+        file::Target,
+        mpsc::Receiver<file::Completion>,
+    )>,
+}
+
+impl FileQueue {
+    fn detach(&mut self, id: usize) {
+        if let Some((owner, _, _)) = &mut self.active
+            && *owner == Some(id)
+        {
+            *owner = None;
+        }
+        if let Some((owner, _)) = &mut self.writeback
+            && *owner == Some(id)
+        {
+            *owner = None;
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.writeback.is_some()
+    }
+}
+
+enum State64 {
+    Stopping(bool),
+    File,
+    Boundary(Stop64, bool),
+    Ready,
+    Waiting(Wait, Continuation, u32),
+    Exited,
+}
+
+struct Notification {
+    state: adv_machine::amd64::Amd64State,
+    index: usize,
+    reason: u32,
+}
+pub(super) struct ThreadSlot64 {
+    notification: Option<Notification>,
+    notify: bool,
+    skip_notifications: bool,
+    signal_wait: bool,
+    // The active thread lives in Session64, so switching has one mutable
+    // owner of the TEB, dispatch frames and ELF TLS at all times.
+    parked: Option<(Context64<Thread64>, Elf64Thread)>,
+    state: State64,
+    suspended: Option<Suspension>,
+    pub(super) unix: Vec<(adv_unix::sysv64::Call, Option<u64>)>,
+    pub(super) callbacks: Vec<amd64::win32k::Callback>,
+    pub(super) front: Option<fronts64::Pending>,
+}
+
+impl ThreadSlot64 {
+    pub(super) fn wait(&mut self, wait: Wait, then: Continuation, thunk: u32) {
+        self.state = State64::Waiting(wait, then, thunk);
+    }
+    pub(super) fn main() -> Self {
+        Self {
+            notification: None,
+            notify: false,
+            skip_notifications: true,
+            signal_wait: false,
+            parked: None,
+            unix: Vec::new(),
+            callbacks: Vec::new(),
+            front: None,
+            state: State64::Ready,
+            suspended: None,
+        }
+    }
+}
+
+impl Session64 {
+    pub fn thread_count(&self) -> usize {
+        self.live.get()
+    }
+    pub fn interpreter_fallbacks(&self) -> u64 {
+        self.machine.interpreter_fallbacks()
+    }
+
+    fn switch_to(&mut self, id: usize) -> Result<(), String> {
+        if id == self.current {
+            return Ok(());
+        }
+        let (context, _) = self.threads[id].parked.as_mut().unwrap();
+        self.machine
+            .switch(&mut self.thread, context)
+            .map_err(|e| e.to_string())?;
+        let (context, mut tls) = self.threads[id].parked.take().unwrap();
+        std::mem::swap(&mut self.tls, &mut tls);
+        self.threads[self.current].parked = Some((context, tls));
+        self.current = id;
+        self.services.borrow_mut().sys.current = id as u32;
+        Ok(())
+    }
+
+    fn spawn(&mut self, request: amd64::thread::Spawn) -> Result<(), Error> {
+        let id = self
+            .threads
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, slot)| matches!(slot.state, State64::Exited).then_some(i))
+            .unwrap_or(self.threads.len());
+        if id >= adv_machine::layout::MAX_CONTEXTS as usize {
+            return Err(status::NO_MEMORY.into());
+        }
+        let mut context = request.prepare(&mut self.machine.vm, &self.process, self.exit)?;
+        let tls = match self.elf.init_context(&mut self.machine.vm, &mut context) {
+            Ok(tls) => tls,
+            Err(_) => {
+                context
+                    .thread
+                    .retire(&mut self.machine)
+                    .map_err(|_| status::NO_MEMORY)?;
+                return Err(status::NO_MEMORY.into());
+            }
+        };
+        let mut services = self.services.borrow_mut();
+        let mut env = service_env(&mut services, self.current as u32);
+        let notify = request.notify() && !self.callbacks.is_empty();
+        let suspended = match request.register(
+            &mut self.process,
+            &mut env,
+            &mut self.machine.vm.memory,
+            id as u32,
+            &mut context.thread,
+        ) {
+            Ok(value) => value,
+            Err(e) => {
+                tls.retire(&mut self.machine)
+                    .map_err(|_| status::NO_MEMORY)?;
+                context
+                    .thread
+                    .retire(&mut self.machine)
+                    .map_err(|_| status::NO_MEMORY)?;
+                return Err(e);
+            }
+        };
+        let slot = ThreadSlot64 {
+            notification: None,
+            notify,
+            skip_notifications: !notify,
+            signal_wait: false,
+            suspended: suspended.then(|| Suspension::new(context.thread.tid)),
+            parked: Some((context, tls)),
+            unix: Vec::new(),
+            callbacks: Vec::new(),
+            front: None,
+            state: State64::Ready,
+        };
+        if id == self.threads.len() {
+            self.threads.push(slot);
+        } else {
+            self.threads[id] = slot;
+        }
+        self.live.set(self.live.get() + 1);
+        Ok(())
+    }
+
+    fn retire(&mut self, id: usize) -> Result<(), String> {
+        if matches!(self.threads[id].state, State64::Exited) {
+            return Ok(());
+        }
+        if id == self.current && self.thread_count() > 1 {
+            let next = self
+                .threads
+                .iter()
+                .position(|t| t.parked.is_some())
+                .unwrap();
+            self.switch_to(next)?;
+        }
+        if let Some(call) = self.threads[id].front.take() {
+            self.cancel_front(call);
+        }
+        let slot = &mut self.threads[id];
+        self.workers.files.detach(id);
+        slot.signal_wait = false;
+        slot.state = State64::Exited;
+        slot.suspended = None;
+        slot.unix.clear();
+        slot.callbacks.clear();
+        slot.notification = None;
+        let retired = if let Some((context, tls)) = slot.parked.take() {
+            tls.retire(&mut self.machine)
+                .and(context.thread.retire(&mut self.machine))
+        } else {
+            self.tls
+                .release(&mut self.machine)
+                .and(self.thread.release(&mut self.machine))
+        };
+
+        self.live.set(self.live.get() - 1);
+        let mut services = self.services.borrow_mut();
+        let mut env = service_env(&mut services, id as u32);
+        let _ = amd64::complete_io(
+            &mut self.process,
+            &mut env,
+            &mut self.machine.vm.memory,
+            false,
+            true,
+        );
+        amd64::win32k::retire(&mut env);
+        amd64::thread::take_apc(&mut env);
+        server::disconnect_thread(&mut env, id as u32);
+        let pid = self._lease.0.id.get();
+        self._lease
+            .0
+            .driver
+            .borrow_mut()
+            .signals
+            .retain(|&(p, t, _)| p != pid || t != id as i32 + 1);
+        retired.map_err(|e| format!("retiring AMD64 thread: {e:?}"))
+    }
+
+    pub(super) fn fail_process(&mut self, error: String) -> Stop {
+        self.failed = Some(error.clone());
+        for id in 0..self.threads.len() {
+            if id != self.current {
+                let _ = self.retire(id);
+            }
+        }
+        let _ = self.retire(self.current);
+        Stop::Failed(error)
+    }
+
+    pub(super) fn finish_process(&mut self, code: u32) -> Result<(), String> {
+        for id in 0..self.threads.len() {
+            if id != self.current {
+                self.retire(id)?;
+            }
+        }
+        self.retire(self.current)?;
+        self.finished = Some(code);
+        Ok(())
+    }
+
+    fn action(&mut self, action: Action) -> Result<bool, String> {
+        let current = self.current;
+        match action {
+            Action::Resume => return Ok(false),
+            Action::Win32k { entry, count } => {
+                let pc = self.machine.state.rip;
+                let call = adv_unix::sysv64::Call::enter(
+                    &mut self.machine,
+                    entry,
+                    self.fronts.returned,
+                    &vec![adv_unix::sysv64::Class::Integer; count],
+                    false,
+                );
+                match call {
+                    Ok(call) => self.threads[current].unix.push((call, Some(pc))),
+                    Err(_) => self.machine.state.regs[0] = status::ACCESS_VIOLATION.into(),
+                }
+                return Ok(false);
+            }
+            Action::CallbackReturn { ptr, len, status } => {
+                if let Some(callback) = self.threads[current].callbacks.pop() {
+                    callback.finish(&mut self.process, &mut self.machine, ptr, len, status);
+                } else {
+                    self.machine.state.regs[0] = 0xc0000258;
+                }
+                return Ok(false);
+            }
+            Action::Tls { zero, address, len } => {
+                let threads: Vec<_> = self
+                    .threads
+                    .iter()
+                    .filter(|s| !matches!(s.state, State64::Exited))
+                    .map(|s| {
+                        let t = s.parked.as_ref().map_or(&self.thread, |(c, _)| &c.thread);
+                        (t.teb, t.tid)
+                    })
+                    .collect();
+                self.machine.state.regs[0] =
+                    amd64::thread::tls(&mut self.machine.vm.memory, &threads, zero, address, len)
+                        .err()
+                        .unwrap_or(0)
+                        .into();
+                return Ok(false);
+            }
+            Action::Yield => {}
+            Action::Wait(wait, then) => self.threads[current].wait(wait, then, 0),
+            Action::File(request) => {
+                let (target, run) = request.begin();
+                let recv = self.submit_file(run)?;
+                self.workers.files.active = Some((Some(current), target, recv));
+                self.threads[current].state = State64::File;
+            }
+            Action::SpawnThread(request) => {
+                self.machine.state.regs[0] = match self.spawn(*request) {
+                    Ok(()) => 0,
+                    Err(Error::Status(code)) => code.into(),
+                    Err(Error::Unsupported(e)) => return Err(e),
+                };
+                return Ok(false);
+            }
+            Action::Suspend(id) => {
+                let slot = &mut self.threads[id as usize];
+                let tid = slot
+                    .parked
+                    .as_ref()
+                    .map_or(self.thread.tid, |(ctx, _)| ctx.thread.tid);
+                slot.suspended = Some(Suspension::new(tid));
+                return Ok(id as usize == current);
+            }
+            Action::ResumeThread(id) => {
+                if let Some(suspended) = self.threads[id as usize].suspended.take() {
+                    suspended.resume();
+                }
+            }
+            Action::Context {
+                target,
+                set,
+                address,
+            } => {
+                self.switch_to(target as usize)?;
+                let result =
+                    self.thread
+                        .context(&mut self.process, &mut self.machine, set, address);
+                self.switch_to(current)?;
+                if let Err(code) = result {
+                    self.machine.state.regs[0] = code.into();
+                }
+                return Ok(false);
+            }
+            Action::ExitThread(id, code) => {
+                self.retire(id as usize)?;
+                if self.thread_count() == 0 {
+                    self.finish_process(code)?;
+                }
+            }
+            Action::ExitOthers => {
+                for id in 0..self.threads.len() {
+                    if id != current {
+                        self.retire(id)?;
+                    }
+                }
+            }
+            Action::Raise { record, context } => {
+                if let Err(code) =
+                    self.thread
+                        .raise_exception(&mut self.machine, self.dispatcher, record, context)
+                {
+                    self.machine.state.regs[0] = code.into();
+                }
+                return Ok(false);
+            }
+            Action::Terminate(code) => self.finish_process(code)?,
+        }
+        Ok(true)
+    }
+
+    // Only one transfer runs at a time so aliases observe the preceding
+    // operation's shared file position. No worker can borrow guest memory.
+    fn poll_files(&mut self) -> Result<(), String> {
+        let queue = &mut self.workers.files;
+        if let Some((_, _, recv)) = &queue.active {
+            let result = match recv.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("Win64 file worker disconnected".into());
+                }
+            };
+            if let Some((owner, target, _)) = queue.active.take() {
+                let mut services = self.services.borrow_mut();
+                let mut env = service_env(&mut services, owner.unwrap_or(self.current) as u32);
+                let Some(id) = owner else {
+                    return target
+                        .finish_detached(
+                            &mut env,
+                            &mut self.machine.vm.memory,
+                            &mut self.process,
+                            result,
+                        )
+                        .map_err(|code| format!("detached file write: {code:#x}"));
+                };
+                let code = match target.finish(
+                    &mut env,
+                    &mut self.machine.vm.memory,
+                    &mut self.process,
+                    result,
+                ) {
+                    Ok(code) | Err(Error::Status(code)) => code,
+                    Err(Error::Unsupported(err)) => return Err(err),
+                };
+                let slot = &mut self.threads[id];
+                slot.state = State64::Ready;
+                if let Some((ctx, _)) = &mut slot.parked {
+                    ctx.state.regs[0] = code.into();
+                } else {
+                    self.machine.state.regs[0] = code.into();
+                }
+            }
+        }
+        if let Some((_, recv)) = &queue.writeback {
+            match recv.try_recv() {
+                Ok(done) => {
+                    let (owner, _) = queue.writeback.take().unwrap();
+                    let status = done.status;
+                    self.process.acknowledge(done);
+                    if let Some(id) = owner
+                        && status != 0
+                    {
+                        let slot = &mut self.threads[id];
+                        slot.state = State64::Ready;
+                        if let Some((ctx, _)) = &mut slot.parked {
+                            ctx.state.regs[0] = status.into();
+                        } else {
+                            self.machine.state.regs[0] = status.into();
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("Win64 section worker disconnected".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_file<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<mpsc::Receiver<T>, String> {
+        let (send, recv) = mpsc::channel();
+        let task = Task::new(move || {
+            let _ = send.send(job());
+        })
+        .finish_on_shutdown();
+        self.workers
+            .io
+            .borrow_mut()
+            .try_submit(Priority::Urgent, task)
+            .map_err(|_| "Win64 file worker unavailable")?;
+        Ok(recv)
+    }
+
+    // Only the submitting boundary owns this snapshot. A caller arriving
+    // during another transfer must rescan after the previous acknowledgment.
+    fn pending_writes(&mut self, stop: Option<Stop64>) -> Result<Option<bool>, String> {
+        if self.workers.files.busy() {
+            return Ok(Some(false));
+        }
+        let scope = match stop {
+            Some(Stop64::Syscall(number)) => amd64::FlushScope::for_syscall(
+                &self.machine,
+                &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                number,
+            ),
+            _ => amd64::FlushScope::Ordering,
+        };
+        let Some(job) = self
+            .process
+            .view_writes_for(&self.machine.vm, scope)
+            .map_err(|s| format!("section flush: {s:#x}"))?
+        else {
+            return Ok(None);
+        };
+        self.workers.files.writeback = Some((Some(self.current), self.submit_file(job)?));
+        Ok(Some(true))
+    }
+
+    fn killed(&mut self, id: usize) -> Result<(), String> {
+        if self.thread_count() > 1 {
+            return self.retire(id);
+        }
+        self.workers.files.detach(id);
+        let slot = &mut self.threads[id];
+        slot.signal_wait = false;
+        slot.state = State64::Stopping(false);
+        Ok(())
+    }
+
+    fn signals(&mut self) -> Result<(), String> {
+        let pid = self._lease.0.id.get();
+        let signals: Vec<_> = self
+            ._lease
+            .0
+            .driver
+            .borrow_mut()
+            .signals
+            .extract_if(.., |s| s.0 == pid)
+            .collect();
+        for (_, tid, sig) in signals {
+            for id in 0..self.threads.len() {
+                let slot = &mut self.threads[id];
+                if (tid >= 0 && id as i32 + 1 != tid) || matches!(slot.state, State64::Exited) {
+                    continue;
+                }
+                if sig == libc::SIGQUIT || sig == libc::SIGKILL {
+                    self.killed(id)?;
+                    if matches!(self.threads[id].state, State64::Stopping(_)) {
+                        return Ok(());
+                    }
+                } else if sig == libc::SIGUSR1 && !slot.signal_wait {
+                    let mut services = self.services.borrow_mut();
+                    let mut env = service_env(&mut services, id as u32);
+                    if amd64::thread::suspend_signal(&mut env)
+                        .map_err(|e| format!("native suspend: {e:?}"))?
+                    {
+                        slot.signal_wait = true;
+                        let tid = slot
+                            .parked
+                            .as_ref()
+                            .map_or(self.thread.tid, |(ctx, _)| ctx.thread.tid);
+                        slot.suspended.get_or_insert_with(|| Suspension::new(tid));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Poll Wine's registered waits without reissuing an acquisition. Only the
+    /// waiting slot runs its continuation. Relative timeouts stay absolute.
+    fn select(&mut self, deadline: Option<Instant>) -> Result<bool, String> {
+        'select: loop {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok(false);
+            }
+            self.poll_files()?;
+            if let State64::Stopping(submitted) = self.threads[self.current].state {
+                if !self.workers.files.busy() {
+                    if submitted || self.pending_writes(None)?.is_none() {
+                        self.finish_process(0)?;
+                        return Ok(true);
+                    }
+                    self.threads[self.current].state = State64::Stopping(true);
+                }
+                let timeout = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+                self.wake.wait(timeout).map_err(|e| e.to_string())?;
+                continue;
+            }
+            let mut next = None;
+            let mut services = self.services.borrow_mut();
+            serve(&mut services)?;
+            server::run(&mut service_env(&mut services, self.current as u32));
+            drop(services);
+            self.signals()?;
+            if matches!(self.threads[self.current].state, State64::Stopping(_)) {
+                continue;
+            }
+            let mut services = self.services.borrow_mut();
+            for delta in 1..=self.threads.len() {
+                let id = (self.current + delta) % self.threads.len();
+                let slot = &mut self.threads[id];
+                if matches!(slot.state, State64::Exited) {
+                    continue;
+                }
+                if slot.signal_wait {
+                    let wake = server::poll_wake(&mut service_env(&mut services, id as u32))
+                        .map_err(|e| format!("native resume: {e:?}"))?;
+                    let Some(wake) = wake else {
+                        continue;
+                    };
+                    if wake.cookie == 0 {
+                        drop(services);
+                        self.killed(id)?;
+                        continue 'select;
+                    }
+                    slot.signal_wait = false;
+                    if let Some(wait) = slot.suspended.take() {
+                        wait.resume();
+                    }
+                }
+                if slot.suspended.is_some() {
+                    continue;
+                }
+                let wake = match &slot.state {
+                    State64::Exited | State64::File | State64::Stopping(_) => continue,
+                    State64::Boundary(..) if self.workers.files.busy() => continue,
+                    State64::Ready | State64::Boundary(..) => None,
+                    State64::Waiting(wait, ..) => {
+                        let (reason, until) = match wait {
+                            Wait::Yield => (Some(WakeReason::Timeout), None),
+                            Wait::Until(t) | Wait::ClockPoll(t) => (None, Some(*t)),
+                            Wait::Object { handle, deadline } => (
+                                services
+                                    .sys
+                                    .try_acquire(*handle)
+                                    .then_some(WakeReason::Signaled),
+                                *deadline,
+                            ),
+                            Wait::Objects {
+                                handles,
+                                all,
+                                deadline,
+                                ..
+                            } => (services.sys.try_acquire_objects(handles, *all), *deadline),
+                        };
+                        let expired = until.is_some_and(|t| t <= self.clock.now_us());
+                        if let Some(reason) =
+                            reason.or_else(|| expired.then_some(WakeReason::Timeout))
+                        {
+                            Some(reason)
+                        } else {
+                            next = next.into_iter().chain(until).min();
+                            continue;
+                        }
+                    }
+                };
+                if let Some(reason) = wake {
+                    let State64::Waiting(_, then, thunk) =
+                        std::mem::replace(&mut slot.state, State64::Ready)
+                    else {
+                        unreachable!()
+                    };
+                    let mut env = service_env(&mut services, id as u32);
+                    env.thunk = thunk;
+                    let mut outcome = then(&mut env, Resume::Woke(reason));
+                    if slot.front.is_some() {
+                        outcome = thunks::service_result(&mut env, outcome);
+                    } else {
+                        while let Outcome::Defer { then } = outcome {
+                            outcome = then(&mut env);
+                        }
+                    }
+                    match outcome {
+                        Outcome::Return(code) => {
+                            let code = amd64::complete_io(
+                                &mut self.process,
+                                &mut env,
+                                &mut self.machine.vm.memory,
+                                true,
+                                false,
+                            )
+                            .err()
+                            .unwrap_or(code);
+                            if let Some((ctx, _)) = &mut slot.parked {
+                                ctx.state.regs[0] = code.into();
+                            } else {
+                                self.machine.state.regs[0] = code.into();
+                            }
+                        }
+                        Outcome::Block { wait, then, .. } => {
+                            slot.wait(wait, then, thunk);
+                            next = Some(self.clock.now_us());
+                            continue;
+                        }
+                        Outcome::Fail(error) => return Err(error),
+                        _ => return Err("unsupported AMD64 wait continuation".into()),
+                    }
+                }
+                drop(services);
+                self.switch_to(id)?;
+                return Ok(true);
+            }
+            next = with_notices(&services, next);
+            drop(services);
+            let server = self
+                ._lease
+                .0
+                .driver
+                .borrow()
+                .guest_deadline
+                .map(|ticks| ticks.div_ceil(10));
+            let until = next.into_iter().chain(server).min();
+            let delay = until.map(|t| Duration::from_micros(t.saturating_sub(self.clock.now_us())));
+            let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let timeout = delay.into_iter().chain(remaining).min();
+            self.wake.wait(timeout).map_err(|e| e.to_string())?;
+        }
+    }
+
+    fn notify(&mut self, reason: u32, index: usize) -> Result<(), String> {
+        let m = &mut self.machine;
+        let rsp = (m.state.regs[4] & !15)
+            .checked_sub(40)
+            .ok_or("thread notification stack")?;
+        m.vm.memory
+            .write(rsp, &self.exit.0.to_le_bytes())
+            .map_err(|e| format!("thread notification: {e:?}"))?;
+        self.threads[self.current].notification = Some(Notification {
+            state: m.state.clone(),
+            index,
+            reason,
+        });
+        m.state.regs[4] = rsp;
+        m.state.rip = self.callbacks[index];
+        m.state.regs[1] = self.process.image_base.0;
+        m.state.regs[2] = reason.into();
+        m.state.regs[8] = 0;
+        Ok(())
+    }
+
+    pub(super) fn run_frame(&mut self, deadline: Option<Instant>) -> Result<FrameExit64, String> {
+        let budget = self.machine.execution_budget();
+        let quantum = adv_machine::scheduling::DEFAULT_QUANTUM;
+        let mut turn = Instant::now() + quantum;
+        let mut schedule = std::mem::take(&mut self.reschedule);
+        loop {
+            if let Some(code) = self.finished {
+                return Ok(FrameExit64::Terminated(code));
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                self.reschedule = true;
+                return Ok(FrameExit64::Paused);
+            }
+            if schedule
+                || Instant::now() >= turn
+                || self.threads[self.current].suspended.is_some()
+                || !matches!(self.threads[self.current].state, State64::Ready)
+            {
+                if !self.select(deadline)? {
+                    self.reschedule = true;
+                    return Ok(FrameExit64::Paused);
+                }
+                if self.finished.is_some() {
+                    continue;
+                }
+                turn = Instant::now() + quantum;
+                schedule = false;
+            }
+            if let Some(call) = self.threads[self.current].front.take() {
+                self.finish_front(call);
+            }
+            self.refresh_time()?;
+            if self.threads[self.current].notify
+                && self.threads[self.current].notification.is_none()
+            {
+                self.notify(2, 0)?;
+            }
+            let apc = amd64::thread::take_apc(&mut service_env(
+                &mut self.services.borrow_mut(),
+                self.current as u32,
+            ));
+            if let Some(apc) = apc {
+                if let Some(&entry) = self.fronts.ntdll.get("KiUserApcDispatcher") {
+                    self.thread
+                        .dispatch_apc(&mut self.machine, entry, apc)
+                        .map_err(|s| format!("APC dispatcher: {s:#x}"))?;
+                } else {
+                    self.machine.state.regs[0] = status::NOT_SUPPORTED.into();
+                }
+            }
+            let (stop, flushed) =
+                if let State64::Boundary(stop, flushed) = self.threads[self.current].state {
+                    self.threads[self.current].state = State64::Ready;
+                    (stop, flushed)
+                } else {
+                    let end = deadline.map_or(turn, |limit| turn.min(limit));
+                    self.machine
+                        .set_execution_budget(Some(end.saturating_duration_since(Instant::now())));
+                    let stop = self.process.execute(&mut self.machine);
+                    self.machine.set_execution_budget(budget);
+                    (stop.map_err(|s| format!("shared mapping: {s:#x}"))?, false)
+                };
+            let observes = match stop {
+                Stop64::HostCall(0) => self.machine.state.rip == self.exit.0 + 1,
+                Stop64::Syscall(number) => amd64::observes_views(number),
+                _ => false,
+            };
+            if observes
+                && !flushed
+                && let Some(captured) = self.pending_writes(Some(stop))?
+            {
+                self.threads[self.current].state = State64::Boundary(stop, captured);
+                schedule = true;
+                continue;
+            }
+            match stop {
+                Stop64::HostCall(0) if self.machine.state.rip == self.exit.0 + 1 => {
+                    if let Some(n) = self.threads[self.current].notification.take() {
+                        self.machine.state = n.state;
+                        if n.index + 1 < self.callbacks.len() {
+                            self.notify(n.reason, n.index + 1)?;
+                            continue;
+                        }
+                        if n.reason == 2 {
+                            self.threads[self.current].notify = false;
+                            continue;
+                        }
+                    } else if self.current != 0
+                        && !self.callbacks.is_empty()
+                        && !self.threads[self.current].skip_notifications
+                    {
+                        self.notify(3, 0)?;
+                        continue;
+                    }
+                    if self.current == 0 {
+                        return Ok(FrameExit64::Returned);
+                    }
+                    let code = self.machine.state.regs[0] as u32;
+                    amd64::thread::terminate(
+                        &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                        adv_nt::thread::CURRENT_THREAD,
+                        code,
+                    )
+                    .map_err(|e| format!("thread return: {e:?}"))?;
+                    schedule = self.action(Action::ExitThread(self.current as u32, code))?;
+                }
+                Stop64::HostCall(id) if self.handle_thunk(id)? => {}
+                Stop64::Budget => schedule = true,
+                Stop64::Syscall(number) => {
+                    let action = amd64::syscall(
+                        &mut self.machine,
+                        &mut self.process,
+                        &mut self.thread,
+                        number,
+                        &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                    )
+                    .map_err(|error| {
+                        format!("AMD64 stopped at {:#x}: {error}", self.machine.state.rip)
+                    })?;
+                    if let Err(code) = amd64::complete_io(
+                        &mut self.process,
+                        &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                        &mut self.machine.vm.memory,
+                        false,
+                        false,
+                    ) {
+                        self.machine.state.regs[0] = code.into();
+                    }
+                    schedule = self.action(action)?;
+                }
+                _ => {
+                    if !self
+                        .thread
+                        .deliver(&mut self.machine, self.dispatcher, stop)
+                        .map_err(|f| {
+                            format!("AMD64 exception {:#x}: {:#x}", f.exception, f.status)
+                        })?
+                    {
+                        return Err(format!(
+                            "AMD64 stopped at {:#x}: {stop:?}",
+                            self.machine.state.rip
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}

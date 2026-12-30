@@ -11,6 +11,8 @@
 mod debug;
 mod files;
 mod fonts;
+mod fronts64;
+pub use fronts64::Win64Options;
 mod host;
 mod hotpatch;
 mod installed;
@@ -20,6 +22,7 @@ pub use migration::migrate_prefix_to_win64;
 mod probes;
 mod registry;
 pub mod saves;
+mod threads64;
 mod thunks;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
@@ -45,6 +48,7 @@ pub use saves::{
     SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, is_known_save_dir_name,
     is_rollup_save_dir_name, is_safe_save_directory, normalize_nfc,
 };
+use threads64::ThreadSlot64;
 
 /// Whether the in-process Wine server has been started in this process.
 pub fn server_started() -> bool {
@@ -183,13 +187,33 @@ pub struct Session64 {
     pub thread: Thread64,
     pub elf: Elf64Session,
     pub tls: Elf64Thread,
+    fronts: fronts64::Fronts,
+    workers: fronts64::Workers,
+    saves: Option<fronts64::Saves>,
+    threads: Vec<ThreadSlot64>,
+    current: usize,
+    live: Rc<Cell<usize>>,
+    wake: WakeEvent,
     shared_data: adv_nt::kuser::SharedData64,
     exit: adv_cpu::GuestVa,
     dispatcher: adv_cpu::GuestVa,
     finished: Option<u32>,
-    connection: Connection,
-    lease: host::Lease,
+    failed: Option<String>,
+    callbacks: Vec<u64>,
+    reschedule: bool,
+    services: Rc<RefCell<Machine<Cpu>>>,
+    _lease: host::Lease,
     clock: adv_machine::Clock,
+}
+
+fn service_env(owner: &mut Machine<Cpu>, context: u32) -> adv_machine::Env<'_> {
+    adv_machine::Env {
+        context,
+        cpu: &mut owner.cpu,
+        sys: &mut owner.sys,
+        ext: &mut owner.ext,
+        thunk: 0,
+    }
 }
 
 enum FrameExit64 {
@@ -219,111 +243,43 @@ impl Session64 {
             .and_then(|budget| Instant::now().checked_add(budget))
     }
 
-    /// Entry and TLS callbacks share the same fault, syscall and retry path.
-    fn run_frame(&mut self, deadline: Option<Instant>) -> Result<FrameExit64, String> {
-        use adv_nt::dispatch::amd64::{self, Action};
-        let budget = self.machine.execution_budget();
-        loop {
-            self.refresh_time()?;
-            // Even a guest polling the shared page without a syscall must
-            // observe advancing time (WINE-TIME-1).
-            let quantum = adv_machine::scheduling::DEFAULT_QUANTUM;
-            let remaining =
-                deadline.map_or(quantum, |end| end.saturating_duration_since(Instant::now()));
-            self.machine
-                .set_execution_budget(Some(remaining.min(quantum)));
-            let stop = self.machine.run_until_exit();
-            self.machine.set_execution_budget(budget);
-            match stop {
-                Stop64::HostCall(0) if self.machine.state.rip == self.exit.0 + 1 => {
-                    return Ok(FrameExit64::Returned);
-                }
-                Stop64::HostCall(id) if self.machine.dispatch_host_call(id)? => continue,
-                Stop64::Budget if deadline.is_some_and(|end| Instant::now() >= end) => {
-                    return Ok(FrameExit64::Paused);
-                }
-                Stop64::Budget => continue,
-                Stop64::Syscall(number) => {
-                    self.refresh_time()?;
-                    let client = amd64::Client {
-                        connection: &mut self.connection,
-                        progress: &mut self.lease.0,
-                        time: Time::now(&mut self.clock),
-                    };
-                    match amd64::syscall(
-                        &mut self.machine,
-                        &mut self.process,
-                        &mut self.thread,
-                        number,
-                        client,
-                    )
-                    .map_err(|error| {
-                        format!("AMD64 stopped at {:#x}: {error}", self.machine.state.rip)
-                    })? {
-                        Action::Resume => continue,
-                        Action::Terminate(code) => {
-                            self.finished = Some(code);
-                            return Ok(FrameExit64::Terminated(code));
-                        }
-                    }
-                }
-                _ => {
-                    if self
-                        .thread
-                        .deliver(&mut self.machine, self.dispatcher, stop)
-                        .map_err(|failure| {
-                            format!(
-                                "AMD64 exception {:#x}: {:#x}",
-                                failure.exception, failure.status
-                            )
-                        })?
-                    {
-                        continue;
-                    }
-                }
-            }
-            return Err(format!(
-                "AMD64 stopped at {:#x}: {stop:?}",
-                self.machine.state.rip
-            ));
-        }
-    }
-
     fn terminate(&mut self, code: u32) -> Result<(), String> {
         let mut request = adv_nt::protocol::TerminateProcessRequest {
             handle: u32::MAX,
             exit_code: code as i32,
             ..Default::default()
         };
-        let (reply, _) = self
-            .connection
-            .request(
-                &mut self.lease.0,
-                Time::now(&mut self.clock),
-                &mut request,
-                &[],
-                &mut [],
-            )
-            .map_err(|e| e.to_string())?;
+        let mut services = self.services.borrow_mut();
+        let mut env = service_env(&mut services, self.current as u32);
+        adv_nt::server::set_time(&mut env);
+        let (reply, _) = adv_nt::server::request(&mut env, &mut request, &[], &mut [])
+            .map_err(|e| format!("terminate_process: {e:?}"))?;
         if reply.header.error != 0 {
             return Err(format!("terminate_process: {:#x}", reply.header.error));
         }
-        self.finished = Some(code);
-        Ok(())
+        drop(services);
+        self.finish_process(code)
     }
 
     pub fn run(&mut self) -> Stop {
+        if let Some(error) = &self.failed {
+            return Stop::Failed(error.clone());
+        }
         if let Some(code) = self.finished {
             return Stop::Exited(code);
         }
-        let code = match self.run_frame(self.deadline()) {
+        let result = self.run_frame(self.deadline());
+        self.checkpoint_saves();
+        let code = match result {
             Ok(FrameExit64::Returned) => self.machine.state.regs[0] as u32,
             Ok(FrameExit64::Terminated(code)) => return Stop::Exited(code),
             Ok(FrameExit64::Paused) => return Stop::Paused,
-            Err(error) => return Stop::Failed(error),
+            Err(error) => return self.fail_process(error),
         };
-        self.terminate(code)
-            .map_or_else(Stop::Failed, |()| Stop::Exited(code))
+        match self.terminate(code) {
+            Ok(()) => Stop::Exited(code),
+            Err(error) => self.fail_process(error),
+        }
     }
 }
 

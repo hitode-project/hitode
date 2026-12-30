@@ -65,15 +65,30 @@ impl Host {
         config: &Config<'_>,
         prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
     ) -> Result<Session64, String> {
+        self.start_amd64_with_options(config, SessionOptions::default(), prepare)
+    }
+
+    pub fn start_amd64_with_options(
+        &mut self,
+        config: &Config<'_>,
+        options: impl Into<Win64Options>,
+        prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
+    ) -> Result<Session64, String> {
         use adv_cpu::GuestVa;
         use adv_nt::image64::Images64;
         use adv_pe::{ExportTarget, Pe64Image};
+        let native_options = options.into();
+        let options = native_options.session;
 
         self.check(config)?;
         if dist_arch(config.dist) != PrefixArch::Win64 {
             return Err("AMD64 requires both x86_64-windows and i386-windows Wine modules".into());
         }
-        let exe = config.exe.ok_or("missing AMD64 executable")?;
+        let exe = match options.program.as_ref().map(|program| &program.image) {
+            Some(Image::Host(path)) => path.as_path(),
+            Some(Image::Guest(_)) => return Err("AMD64 startup requires a host image".into()),
+            None => config.exe.ok_or("missing AMD64 executable")?,
+        };
         let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
         let image = Pe64Image::parse(&bytes).map_err(|e| e.to_string())?;
         if image.is_dll() || image.headers().entry_rva == 0 {
@@ -108,15 +123,6 @@ impl Host {
         if !ntdll.is_dll() {
             return Err("expected an AMD64 ntdll DLL".into());
         }
-        let dispatcher = ntdll
-            .exports()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find_map(|export| match (export.name.as_deref(), export.target) {
-                (Some("KiUserExceptionDispatcher"), ExportTarget::Rva(rva)) => Some(rva),
-                _ => None,
-            })
-            .ok_or("AMD64 ntdll has no KiUserExceptionDispatcher")?;
         let native = images
             .map(
                 &mut machine.vm,
@@ -124,7 +130,20 @@ impl Host {
                 Placement::Hint(GuestVa(ntdll.preferred_image_base())),
             )
             .map_err(|e| format!("AMD64 ntdll: {e}"))?;
-        let dispatcher = GuestVa(native.base.0 + u64::from(dispatcher));
+        let native_base = native.base;
+        let mut fronts = fronts64::Fronts::default();
+        fronts.imports = image.imports().map_err(|e| e.to_string())?;
+        for export in ntdll.exports().map_err(|e| e.to_string())? {
+            if let (Some(name), ExportTarget::Rva(rva)) = (export.name, export.target) {
+                fronts
+                    .ntdll
+                    .insert(name, GuestVa(native.base.0 + u64::from(rva)));
+            }
+        }
+        let dispatcher = *fronts
+            .ntdll
+            .get("KiUserExceptionDispatcher")
+            .ok_or("AMD64 ntdll has no KiUserExceptionDispatcher")?;
         if !machine
             .vm
             .memory
@@ -138,13 +157,17 @@ impl Host {
             return Err("AMD64 requires a #arch=win64 prefix".into());
         }
         let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
+        let prepared = files::prepare(config, &options, &prefix)?;
+        lease.0.driver.borrow_mut().mounts = prepared.mounts.clone();
+        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
         let shared_data =
             adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
                 .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))?;
         let (mut connection, first) =
             Connection::connect(&socket, &mut lease.0, Time::now(&mut clock))
                 .map_err(|e| e.to_string())?;
-        let process = Process64::new_in_session(
+        lease.0.id.set(first.unix_pid);
+        let mut process = Process64::new_in_session(
             &mut machine.vm,
             images,
             base,
@@ -154,11 +177,40 @@ impl Host {
         )
         .map_err(|e| format!("PEB64: {e:#x}"))?;
         let mut elf = Elf64Session::default();
-        prepare(&mut machine, &mut elf)?;
         let exit = machine
             .vm
-            .install_thunks(&[0])
+            .install_thunks(&[0, 1, 2, 3, 4])
             .map_err(|e| format!("AMD64 exit: {e:?}"))?;
+        fronts.unix = GuestVa(exit.0 + 2);
+        fronts.returned = GuestVa(exit.0 + 4);
+        fronts.register = GuestVa(exit.0 + 6);
+        fronts.callback = GuestVa(exit.0 + 8);
+        elf.define(b"KeAddSystemServiceTable", fronts.register);
+        elf.define(b"KeUserModeCallback", fronts.callback);
+        prepare(&mut machine, &mut elf)?;
+        let mut handle = GuestVa(u64::from(adv_nt::dispatch::NTDLL_UNIXLIB));
+        for (module, table) in elf.unix_tables() {
+            let name = module.rsplit('/').next().unwrap();
+            process.name_unix_table(name, table);
+            if name.eq_ignore_ascii_case("ntdll.so") {
+                handle = table;
+            }
+        }
+        process.register_unix_table(native_base, handle);
+        if let Some(slot) = fronts.ntdll.get("__wine_unixlib_handle") {
+            machine
+                .vm
+                .memory
+                .write(slot.0, &handle.0.to_le_bytes())
+                .map_err(|e| format!("Unix library handle: {e:?}"))?;
+        }
+        if let Some(slot) = fronts.ntdll.get("__wine_unix_call_dispatcher") {
+            machine
+                .vm
+                .memory
+                .write(slot.0, &fronts.unix.0.to_le_bytes())
+                .map_err(|e| format!("Unix dispatcher: {e:?}"))?;
+        }
         let thread = process
             .start_thread(&mut machine, first.tid, exit)
             .map_err(|e| format!("TEB64: {e:?}"))?;
@@ -176,7 +228,105 @@ impl Host {
         if reply.header.error != 0 {
             return Err(format!("init_process_done: {:#x}", reply.header.error));
         }
+        let wake = WakeEvent::new().map_err(|e| e.to_string())?;
+        let mut services = new_machine(
+            &Config {
+                jit: false,
+                ..*config
+            },
+            &drive,
+            clock.clone(),
+            &wake,
+            &adv_device::AudioControl::new(true),
+            first.pid,
+        )?;
+        services.ext.insert(prepared.mounts);
+        use adv_nt::dispatch::amd64::win32k;
+        services.ext.insert(win32k::Display {
+            size: (config.width, config.height),
+            foreground: adv_drv::user::input::presented_window,
+            window: |ext, hwnd| {
+                adv_drv::user::window(ext, hwnd).map(|window| win32k::Window {
+                    client: window.client,
+                    outer: window.outer,
+                    origin: window.origin,
+                })
+            },
+        });
+        services.ext.insert(adv_nt::file::Files {
+            dosdevices: prefix.join("dosdevices"),
+        });
+        services.ext.insert(adv_nt::server::Link::new(
+            connection,
+            Box::new(lease.0.clone()),
+            Time::now(&mut clock),
+            0,
+            first.tid,
+            &mut services.sys,
+        ));
+        let region = options.profile.region.unwrap_or(config.locale);
+        adv_nt::nls::set_locales(&mut services.ext, config.locale, region);
+        let program = options.program.as_ref();
+        let output = program.and_then(|p| p.output);
+        let startup = Startup {
+            image: &prepared.image,
+            command_line: &prepared.command_line,
+            directory: &prepared.start,
+            environment: ENVIRONMENT,
+            locale: config.locale,
+            profile: &options.profile,
+            debug: config.debug,
+            stdin: program.and_then(|p| p.input),
+            stdout: output.or(config.stdout),
+            stderr: output,
+            graphics_driver: super::super::GRAPHICS_DRIVER,
+            fonts: config.fonts,
+        };
+        process
+            .install_parameters(
+                &mut machine.vm,
+                &mut service_env(&mut services, 0),
+                &startup,
+            )
+            .map_err(|e| format!("process parameters: {e:?}"))?;
+        let notify = wake.clone();
+        lease
+            .0
+            .driver
+            .borrow_mut()
+            .server
+            .set_waker(Box::new(move || notify.signal()));
+        let workers = fronts64::Workers::start(&mut services, &wake)?;
+        #[cfg(feature = "gpu")]
+        let has_gpu = native_options.gpu.is_some();
+        #[cfg(not(feature = "gpu"))]
+        let has_gpu = false;
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = native_options.gpu {
+            Session::attach_gpu(&mut services, gpu, wake.clone())?;
+        }
+        let journal: adv_nt::journal::SharedJournal = Rc::default();
+        services.ext.insert(journal.clone());
+        let mut context = SaveTrackingContext::new(
+            prepared.game_dir,
+            drive,
+            options.install_dir,
+            prepared.replaced_files,
+        );
+        context.arch = PrefixArch::Win64;
+        let saves = Some(fronts64::Saves {
+            journal,
+            context,
+            checkpoint: RefCell::default(),
+        });
         let mut session = Session64 {
+            fronts,
+            workers,
+            saves,
+            threads: vec![ThreadSlot64::main()],
+            current: 0,
+            live: Rc::new(Cell::new(1)),
+            wake,
             machine,
             process,
             thread,
@@ -186,10 +336,18 @@ impl Host {
             exit,
             dispatcher,
             finished: None,
-            connection,
-            lease,
+            failed: None,
+            callbacks: callbacks.clone(),
+            reschedule: false,
+            services: Rc::new(RefCell::new(services)),
+            _lease: lease,
             clock,
         };
+        if native_options.graphics || native_options.frames.is_some() || has_gpu {
+            session.install_win64_fronts(native_options.frames)?;
+        } else {
+            session.install_imports(false)?;
+        }
         let deadline = session.deadline();
         for callback in callbacks {
             let entry = session.machine.state.clone();

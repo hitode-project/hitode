@@ -8,6 +8,38 @@ use adv_machine::amd64::{MemoryError, Placement, RX};
 use adv_machine::{Env, Machine, Outcome};
 use std::{cell::RefCell, rc::Rc};
 
+#[derive(Default)]
+pub(super) struct FrontWait(pub Option<(adv_machine::Wait, adv_machine::Continuation)>);
+
+/// A service-owned COM object can retain another service interface (for
+/// example a D3D11 device's DXGI adapter). Its last Release must follow the
+/// private vtable through the same host registry as the original method.
+pub(super) fn service_result(env: &mut Env<'_>, mut result: Outcome) -> Outcome {
+    use adv_machine::layout::{THUNK_BASE, THUNK_STRIDE};
+    loop {
+        result = match result {
+            Outcome::Defer { then } => then(env),
+            Outcome::Call {
+                target,
+                args,
+                then,
+                stack: None,
+                unwindable: false,
+            } => {
+                let Some(offset) = target.checked_sub(THUNK_BASE) else {
+                    return Outcome::Fail(format!("unknown COM callback {target:#x}"));
+                };
+                let id = offset / THUNK_STRIDE;
+                if !offset.is_multiple_of(THUNK_STRIDE) || id >= env.sys.thunks.len() {
+                    return Outcome::Fail(format!("invalid COM callback {target:#x}"));
+                }
+                env.invoke_host_u32(id, args, then)
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Session64 {
     /// Return a callable import address. The handler finishes the invocation
     /// or transfers the frame to a guest entry.
@@ -27,10 +59,19 @@ impl Session64 {
         body: DirectBody64,
         guest: GuestVa,
     ) -> Result<GuestVa, MemoryError> {
-        self.register_host_thunk(id, move |Invocation { state, space }| {
+        if !self
+            .machine
+            .vm
+            .memory
+            .page_permissions(guest.0)
+            .is_some_and(|p| p.execute)
+        {
+            return Err(MemoryError::Unmapped(guest.0));
+        }
+        let live = self.live.clone();
+        let entry = self.register_host_thunk(id, move |Invocation { state, space }| {
             let mut host = direct::Host::default();
-            // Session64 runs only its initial thread.
-            host.no_waiters = true;
+            host.no_waiters = live.get() == 1;
             match body.run(Invocation { state, space }, host) {
                 Ok(()) => Ok(()),
                 Err(Stop::Guest | Stop::Slow) => {
@@ -39,7 +80,9 @@ impl Session64 {
                 }
                 Err(stop) => Err(format!("AMD64 body {id}: {stop:?}")),
             }
-        })
+        })?;
+        self.fronts.direct.insert(entry.0, guest);
+        Ok(entry)
     }
 
     /// Bind a method or export of the installed DirectX fronts. The same
@@ -62,6 +105,7 @@ impl Session64 {
                 .map_err(|e| e.to_string())?;
             owner.sys.thunks.published_index(module, name).unwrap()
         };
+        let scheduled = Rc::ptr_eq(fronts, &self.services);
         let fronts = Rc::clone(fronts);
         self.register_host_thunk(thunk, move |call| {
             let mut host = DxCall {
@@ -87,8 +131,17 @@ impl Session64 {
             while let Some(outcome) = pending {
                 match outcome {
                     Outcome::Fail(error) => return Err(error),
-                    Outcome::Defer { then } => {
-                        let result = then(&mut host.env());
+                    Outcome::Block { wait, then, .. } if scheduled => {
+                        host.owner.ext.get_or_default::<FrontWait>().0 = Some((wait, then));
+                        return Ok(());
+                    }
+                    result @ (Outcome::Defer { .. }
+                    | Outcome::Call {
+                        stack: None,
+                        unwindable: false,
+                        ..
+                    }) => {
+                        let result = service_result(&mut host.env(), result);
                         pending = win64::settle(&mut host, result);
                     }
                     _ => return Err(format!("unsupported Win64 continuation at thunk {thunk}")),
