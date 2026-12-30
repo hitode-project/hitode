@@ -7,6 +7,9 @@
 //! range reads as a reserved private region. Unconstrained private allocations
 //! prefer the dynamic arena but can use any free user address.
 
+#[path = "arch/amd64/memory.rs"]
+pub mod amd64;
+
 use std::collections::BTreeMap;
 
 use adv_cpu::backend::{Guest, GuestExt, Prot};

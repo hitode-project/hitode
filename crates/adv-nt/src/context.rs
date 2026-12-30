@@ -1,5 +1,9 @@
 //! The i386 CONTEXT record (716 bytes) that NtContinue and exception
 //! delivery exchange with ntdll.dll, independent of host pointer size.
+
+#[path = "arch/amd64/context.rs"]
+pub mod amd64;
+
 use adv_cpu::backend::ArchitecturalState;
 use adv_cpu::{X87Register, X87State};
 
