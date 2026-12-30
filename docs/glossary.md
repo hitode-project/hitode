@@ -12,6 +12,8 @@ These terms have one meaning across the docs, specs, code comments and reports. 
 | HLE | HLE | A Win32 API service that the host implements, covering the personality and the API front ends. |
 | API front end / shell | API 前端／宿主壳 | Respectively: the entry point of an API such as DSound, and the platform window with its input and output. Do not write "front end" alone for any of them. |
 | overlay input region | 覆盖层输入区域 | A rectangle the launcher overlay claims for input. A press inside a region, or any press while the overlay is modal, goes to the webview. |
+| WoW64 | WoW64 | The Windows subsystem that runs a 32-bit process on 64-bit Windows, with its own system directory and registry view. Not a name for Hitode's 32-bit x86 support as a whole. |
+| LLP64 | LLP64 | The Win64 data model: `long` stays 32 bits, while pointers, handles and `SIZE_T` are 64 bits. Win32 uses 32 bits for all of them. |
 | text record | 文本记录 | A line the host font frontend drew, glyph bytes it wrote for the guest, or a host copy that moved drawn text, kept while a host consumer extracts text. It marks where a character becomes pixels or glyph bytes, or its pixels move. |
 | save set | 存档集 | A game's isolated collection of tracked save files, registry keys and snapshot history, materialized onto its host paths only while active. |
 | network game | 网络存储游戏 | A game whose files stay on a server. Its folder holds sparse files, and the blocks the guest reads are cached in them up to a limit. |
@@ -27,6 +29,7 @@ These terms have one meaning across the docs, specs, code comments and reports. 
 | execution form | 执行形式 | The path that executes an instruction: translated unit code, an operation helper, an interpret call, or interpreter execution including first visits. Interpreted REP elements are counted separately; native ones count as translated work. |
 | execution contract | 执行契约 | The state, memory access, exit and recovery rules that Tier 0 and the AArch64 translator share. `CpuState` is the authoritative state. |
 | coherent shared view | 一致共享视图 | A shared file view whose writers all pass through one memory owner; its aliases participate in code invalidation. |
+| aperture | 孔径 | The bounded range of a sparse AMD64 guest address space that host memory backs contiguously, so translated code can access it directly. Mapped pages outside it are reached through the page table. |
 | artifact | 编译产物 | Code produced for a specific consumer, including a Tier-1 unit, resident form, worker job or native body. |
 | site plan | 站点计划 | The arbiter's chosen dispatch state and counters for a guest instruction address. |
 | arbiter | 仲裁器 | The owner of site plans and the publisher of native links and patches. |
@@ -35,6 +38,7 @@ These terms have one meaning across the docs, specs, code comments and reports. 
 | offload service | 卸载服务 | The code that admits, paces and runs detached worker jobs. |
 | worker job | 工作任务 | A detached computation artifact whose effects are proved and admitted before execution. |
 | code cache | 代码缓存 | Translated code retained in one process. |
+| branch domain | 分支域 | A 128 MiB part of a code cache, within reach of a direct a64 branch. Each domain keeps its own stubs, and a link into another domain goes through a veneer; see A64-CTL-1. |
 | soft page | 软页 | A host page protected more strictly than the 4 KiB permission table says, for mixed permissions, translated code, shared audio memory or first file access. Accesses fault and are emulated, and hot access sites are translated again as checked accesses. |
 | biased ESP / EBP | 偏置 ESP／EBP | In a64, x23 and x24 hold the window base plus ESP and EBP. The window is 4 GiB aligned, so the low 32 bits are the guest value. |
 | carry sense | 进位感 | How a64 maps the ARM C flag to x86 CF: add sense means C equals CF, subtract sense means C is the inverse of CF. Block boundaries use subtract sense. |
