@@ -4,6 +4,8 @@
 //! and worker jobs compile on a background pool unless the shell requests
 //! synchronous compilation for diagnostics.
 
+pub(crate) mod amd64;
+
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};

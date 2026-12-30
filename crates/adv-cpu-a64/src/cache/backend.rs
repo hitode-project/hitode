@@ -22,7 +22,7 @@ impl Drop for Mapping {
 }
 
 #[cfg(target_os = "ios")]
-pub(super) use os::{debugged, finish_preparation, pool_mib};
+pub(super) use os::{debugged, finish_preparation, pool_snapshot};
 pub(super) use os::{synchronize, writable};
 
 /// Keeps the calling thread's JIT mapping writable across a batch of code
@@ -432,7 +432,7 @@ mod os {
         text.split('.').next()?.parse().ok()
     }
 
-    pub fn pool_mib(requested: Option<usize>) -> Result<usize, String> {
+    pub fn pool_snapshot() -> super::super::CodePoolSnapshot {
         // TASK_VM_INFO revision 2 ends in min_address and max_address.
         const TASK_VM_INFO: u32 = 22;
         let mut info = [0u64; 21];
@@ -446,8 +446,7 @@ mod os {
         let txm = ios_major().is_none_or(|major| major >= 26);
         // SAFETY: query the current task's remaining physical memory allowance.
         let memory = unsafe { os_proc_available_memory() } as u64;
-        super::super::ios_pool_mib(jumbo, txm, va, memory, requested)
-            .ok_or_else(|| "insufficient headroom for the iOS code pool".into())
+        super::super::CodePoolSnapshot::new(jumbo, txm, va, memory)
     }
 
     /// Check the scriptless grace period once, whether the first operation

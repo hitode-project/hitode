@@ -1,0 +1,154 @@
+//! Long-mode CPU boundary for the machine owner.
+use crate::executor::amd64::Amd64Executor;
+use adv_cpu_core::amd64::{
+    ArchitecturalState64, Backend64, Exit64, Guest64, GuestVa, MemFault64, MemoryError, Prot,
+    Reg64, SparseMemory, StateError64, TrapAction64, TrapHandler64,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+pub struct Amd64Cpu {
+    pub executor: Amd64Executor,
+    budget: Option<Duration>,
+    interrupt: Arc<AtomicU32>,
+    host_interrupts: bool,
+}
+
+impl Amd64Cpu {
+    pub fn new(memory: SparseMemory) -> Self {
+        Self {
+            executor: Amd64Executor::new(memory),
+            budget: Some(Duration::from_secs(5)),
+            interrupt: Arc::default(),
+            host_interrupts: false,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn with_aperture(
+        max_pages: usize,
+        base: GuestVa,
+        width: usize,
+    ) -> Result<Self, MemoryError> {
+        SparseMemory::with_aperture(max_pages, base, width).map(Self::new)
+    }
+}
+
+fn fault(addr: GuestVa, len: u64) -> impl FnOnce(MemoryError) -> MemFault64 {
+    move |error| MemFault64 {
+        addr: error.address().unwrap_or(addr),
+        len,
+    }
+}
+
+impl Guest64 for Amd64Cpu {
+    fn reg(&self, reg: Reg64) -> u64 {
+        self.executor.state.reg(reg)
+    }
+
+    fn set_reg(&mut self, reg: Reg64, value: u64) {
+        self.executor.state.set_reg(reg, value);
+    }
+
+    fn capture_architecture(&self) -> ArchitecturalState64 {
+        self.executor.state.capture_architecture()
+    }
+
+    fn restore_architecture(&mut self, state: &ArchitecturalState64) -> Result<(), StateError64> {
+        self.executor.state.restore_architecture(state)
+    }
+
+    fn read(&self, addr: GuestVa, out: &mut [u8]) -> Result<(), MemFault64> {
+        self.executor
+            .memory
+            .read(addr.0, out)
+            .map_err(fault(addr, out.len() as u64))
+    }
+
+    fn write(&mut self, addr: GuestVa, data: &[u8]) -> Result<(), MemFault64> {
+        self.executor
+            .memory
+            .write(addr.0, data)
+            .map_err(fault(addr, data.len() as u64))
+    }
+
+    fn map(&mut self, addr: GuestVa, len: u64, prot: Prot) -> Result<(), MemFault64> {
+        self.executor
+            .memory
+            .map_zeroed(addr.0, len, prot.into())
+            .map_err(fault(addr, len))
+    }
+
+    fn unmap(&mut self, addr: GuestVa, len: u64) -> Result<(), MemFault64> {
+        self.executor
+            .memory
+            .unmap(addr.0, len)
+            .map_err(fault(addr, len))
+    }
+
+    fn protect(&mut self, addr: GuestVa, len: u64, prot: Prot) -> Result<(), MemFault64> {
+        self.executor
+            .memory
+            .protect(addr.0, len, prot.into())
+            .map_err(fault(addr, len))
+    }
+}
+
+impl Backend64 for Amd64Cpu {
+    fn set_execution_budget(&mut self, budget: Option<Duration>) {
+        self.budget = budget;
+    }
+
+    fn execution_budget(&self) -> Option<Duration> {
+        self.budget
+    }
+
+    fn set_host_interrupt_flag(&mut self, interrupt: Arc<AtomicU32>) {
+        self.interrupt = interrupt;
+    }
+
+    fn set_host_interrupts(&mut self, enabled: bool) {
+        self.host_interrupts = enabled;
+    }
+
+    fn host_interrupt_pending(&self) -> bool {
+        self.host_interrupts
+            && self.interrupt.load(Ordering::Acquire) & adv_sync::pending::INTERRUPT != 0
+    }
+
+    fn fault_address(&self) -> Option<GuestVa> {
+        self.executor.fault_address()
+    }
+
+    fn run(&mut self, mut handler: Option<&mut dyn TrapHandler64>) -> Exit64 {
+        let start = Instant::now();
+        loop {
+            let rip = GuestVa(self.executor.state.rip);
+            if let Some(budget) = self.budget
+                && start.elapsed() >= budget
+            {
+                return Exit64::BudgetExceeded { rip, budget };
+            }
+            if self.host_interrupt_pending() {
+                return Exit64::Interrupted { rip };
+            }
+            let Some(exit) = self.executor.step() else {
+                continue;
+            };
+            if let Exit64::Trap { .. } | Exit64::Syscall { .. } = exit
+                && let Some(handler) = handler.as_deref_mut()
+            {
+                match handler.on_trap(self, exit) {
+                    TrapAction64::Continue => continue,
+                    TrapAction64::Park => return Exit64::Parked,
+                }
+            }
+            return exit;
+        }
+    }
+}

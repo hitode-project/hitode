@@ -6,6 +6,8 @@
 //! follow the x64 executor's interpreter path exactly, so both engines
 //! pass the same semantic tests.
 
+pub(crate) mod amd64;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;

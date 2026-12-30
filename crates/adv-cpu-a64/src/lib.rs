@@ -5,13 +5,27 @@
 //! NDK clang vectors (`tools/cpu/a64_vectors.py`), and translated code runs
 //! under Unicorn arm64 in host tests, so most work needs no device.
 
+/// AMD64 execution and the shared long-mode guest interface.
+pub mod amd64 {
+    pub use crate::cpu::amd64::Amd64Cpu;
+    pub use crate::executor::amd64::{Amd64Executor, CodeStore, ExecutionMode, ShadowReturn};
+    pub use adv_cpu_core::amd64::*;
+
+    #[cfg(all(test, unix))]
+    mod differential;
+}
+pub use amd64::{Amd64Cpu, Amd64Executor};
+
 pub mod asm;
 #[cfg(native)]
 mod cache;
 #[cfg(native)]
 pub use cache::prepare_code_pool;
 #[cfg(target_os = "ios")]
-pub use cache::{code_pool_state, prepare_code_pool_after_attach, prepare_code_pool_if_debugged};
+pub use cache::{
+    CodePoolSnapshot, code_pool_snapshot, code_pool_state, prepare_code_pool_after_attach,
+    prepare_code_pool_if_debugged,
+};
 mod cpu;
 pub mod encode;
 mod executor;

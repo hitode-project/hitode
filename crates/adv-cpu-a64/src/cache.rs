@@ -430,53 +430,93 @@ unsafe impl Sync for PreparedPool {}
 
 static POOL: OnceLock<Result<PreparedPool, String>> = OnceLock::new();
 
-/// Preserve 4 GiB on jumbo maps for later views and allocations. TXM touches
-/// every page immediately, so spend at most a quarter of remaining memory
-/// and leave at least 512 MiB for the player. Lazy mappings pay only for VA.
+/// The inputs and outcome of the process's single iOS pool preparation.
 #[cfg(any(test, target_os = "ios"))]
-fn ios_pool_mib(
-    jumbo: bool,
-    txm: bool,
-    available_va: u64,
-    available_memory: u64,
-    requested: Option<usize>,
-) -> Option<usize> {
-    // Both aliases consume VA. Work in MiB limits so even an oversized
-    // configured request cannot overflow a byte or headroom calculation.
-    let mut limit = if jumbo {
-        available_va.saturating_sub(4 << 30) / (2 << 20)
-    } else {
-        (available_va / (2 << 20)).min(128)
-    };
-    if txm {
-        let budget = (available_memory / 4).min(available_memory.saturating_sub(512 << 20));
-        limit = limit.min(budget >> 20);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodePoolSnapshot {
+    pub prepared_bytes: Option<usize>,
+    pub requested_mib: Option<usize>,
+    pub va_cap_bytes: usize,
+    pub txm_cap_bytes: Option<usize>,
+    pub available_memory_bytes: Option<u64>,
+    pub jumbo_va: bool,
+    pub txm_mode: bool,
+    pub error: Option<String>,
+}
+
+#[cfg(target_os = "ios")]
+static POOL_SNAPSHOT: OnceLock<CodePoolSnapshot> = OnceLock::new();
+
+/// Read the allocator's sample only once the pool outcome is published.
+#[cfg(target_os = "ios")]
+pub fn code_pool_snapshot() -> Option<CodePoolSnapshot> {
+    POOL.get()?;
+    POOL_SNAPSHOT.get().cloned()
+}
+
+#[cfg(any(test, target_os = "ios"))]
+impl CodePoolSnapshot {
+    fn new(jumbo_va: bool, txm_mode: bool, available_va: u64, memory: u64) -> Self {
+        // Both aliases consume VA. Leave 4 GiB on jumbo maps for later views.
+        let va_cap = if jumbo_va {
+            available_va.saturating_sub(4 << 30) / 2
+        } else {
+            (available_va / 2).min(128 << 20)
+        };
+        // TXM touches every page immediately. Spend at most a quarter of
+        // remaining memory and leave at least 512 MiB for the player.
+        let txm_cap = txm_mode.then(|| (memory / 4).min(memory.saturating_sub(512 << 20)));
+        Self {
+            prepared_bytes: None,
+            requested_mib: None,
+            va_cap_bytes: va_cap as usize,
+            txm_cap_bytes: txm_cap.map(|cap| cap as usize),
+            available_memory_bytes: Some(memory),
+            jumbo_va,
+            txm_mode,
+            error: None,
+        }
     }
-    match requested {
-        Some(mib) => (mib != 0 && mib as u64 <= limit).then_some(mib),
-        None => [512, 384, 256, 128]
-            .into_iter()
-            .find(|&mib| mib as u64 <= limit),
+
+    fn prepare<T>(
+        &mut self,
+        requested: Result<Option<usize>, String>,
+        allocate: impl FnOnce(usize) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = requested.and_then(|requested| {
+            self.requested_mib = requested;
+            // Compare in MiB before converting even an oversized override to bytes.
+            let limit = self
+                .va_cap_bytes
+                .min(self.txm_cap_bytes.unwrap_or(usize::MAX))
+                >> 20;
+            let mib = match requested {
+                Some(mib) => (mib != 0 && mib <= limit).then_some(mib),
+                None => [512, 384, 256, 128].into_iter().find(|&mib| mib <= limit),
+            }
+            .ok_or("insufficient headroom for the iOS code pool")?;
+            let len = mib << 20;
+            let pool = allocate(len)?;
+            self.prepared_bytes = Some(len);
+            Ok(pool)
+        });
+        self.error = result.as_ref().err().cloned();
+        result
     }
 }
 
-fn create_pool() -> Result<PreparedPool, String> {
-    let requested = match std::env::var("ADV_A64_CODE_POOL_MIB") {
-        Ok(value) => Some(
-            value
-                .parse::<usize>()
-                .map_err(|_| "invalid ADV_A64_CODE_POOL_MIB")?,
-        ),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(_) => return Err("invalid ADV_A64_CODE_POOL_MIB".into()),
-    };
-    #[cfg(target_os = "ios")]
-    let mib = backend::pool_mib(requested)?;
-    #[cfg(not(target_os = "ios"))]
-    let mib = requested.unwrap_or(512);
-    let len = mib
-        .checked_mul(1 << 20)
-        .ok_or("A64 code pool size overflow")?;
+fn requested_pool_mib() -> Result<Option<usize>, String> {
+    match std::env::var("ADV_A64_CODE_POOL_MIB") {
+        Ok(value) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| "invalid ADV_A64_CODE_POOL_MIB".into()),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err("invalid ADV_A64_CODE_POOL_MIB".into()),
+    }
+}
+
+fn create_pool(len: usize) -> Result<PreparedPool, String> {
     let ranges = CodePool::new(len, page_size()?)?;
     let mapping = backend::Mapping::new(len)?;
     Ok(PreparedPool { ranges, mapping })
@@ -489,11 +529,24 @@ fn prepared_pool() -> Result<&'static PreparedPool, String> {
         return Err("JIT unavailable: no debugger is attached (launch through StikDebug)".into());
     }
     POOL.get_or_init(|| {
-        let pool = create_pool();
-        // Even a rejected override ends the universal script's session.
+        let requested = requested_pool_mib();
         #[cfg(target_os = "ios")]
-        backend::finish_preparation();
-        pool
+        {
+            let mut snapshot = backend::pool_snapshot();
+            let pool = snapshot.prepare(requested, create_pool);
+            // Even a rejected override ends the universal script's session.
+            backend::finish_preparation();
+            POOL_SNAPSHOT.set(snapshot).unwrap();
+            pool
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let len = requested?
+                .unwrap_or(512)
+                .checked_mul(1 << 20)
+                .ok_or("A64 code pool size overflow")?;
+            create_pool(len)
+        }
     })
     .as_ref()
     .map_err(Clone::clone)
@@ -518,6 +571,53 @@ mod tests {
         // SAFETY: the code at `address` is a complete leaf function.
         let function: extern "C" fn() -> u32 = unsafe { std::mem::transmute(address) };
         function()
+    }
+
+    fn ios_pool_mib(
+        jumbo: bool,
+        txm: bool,
+        va: u64,
+        memory: u64,
+        requested: Option<usize>,
+    ) -> Option<usize> {
+        CodePoolSnapshot::new(jumbo, txm, va, memory)
+            .prepare(Ok(requested), Ok)
+            .ok()
+            .map(|len| len >> 20)
+    }
+
+    // spec: IOS-JIT-1, A64-CTL-13
+    #[test]
+    fn ios_pool_snapshot_records_the_allocator_inputs_and_outcome() {
+        let mut snapshot = CodePoolSnapshot::new(true, true, (4096 + 768) << 20, 1024 << 20);
+        let allocated = snapshot.prepare(Ok(None), Ok).unwrap();
+        assert_eq!(allocated, 256 << 20);
+        assert_eq!(
+            snapshot,
+            CodePoolSnapshot {
+                prepared_bytes: Some(allocated),
+                requested_mib: None,
+                va_cap_bytes: 384 << 20,
+                txm_cap_bytes: Some(256 << 20),
+                available_memory_bytes: Some(1024 << 20),
+                jumbo_va: true,
+                txm_mode: true,
+                error: None,
+            }
+        );
+
+        let mut limited = CodePoolSnapshot::new(false, false, 512 << 20, 768 << 20);
+        let error = limited
+            .prepare(Ok(Some(64)), |len| {
+                assert_eq!(len, 64 << 20);
+                Err::<(), _>("mapping failed".into())
+            })
+            .unwrap_err();
+        assert_eq!(limited.va_cap_bytes, 128 << 20);
+        assert_eq!(limited.txm_cap_bytes, None);
+        assert_eq!(limited.requested_mib, Some(64));
+        assert_eq!(limited.prepared_bytes, None);
+        assert_eq!(limited.error, Some(error));
     }
 
     // spec: IOS-JIT-1, A64-CTL-13
