@@ -12,8 +12,8 @@ mod frontend;
 #[cfg(target_os = "android")]
 pub use adv_device::android_asset;
 pub use arch::{
-    GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, check_win64_wine_dist,
-    inspect_pe_bytes, inspect_pe_file, route_target,
+    GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, WIN64_DIST_MANIFEST_PATH,
+    check_win64_wine_dist, inspect_pe_bytes, inspect_pe_file, route_target,
 };
 pub use code_cache::{
     CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,
@@ -640,7 +640,7 @@ impl Options {
 }
 
 const HELP: &str = "adv-run <EXE> [options]\n\
-  --exe PATH              guest executable (also accepted positionally)\n\
+  --exe PATH              guest executable: x86 (PE32) or AMD64 (PE32+) (also accepted positionally)\n\
   --program PATH          start PATH instead, on the EXE's drives: a DOS path on a\n\
                           --cdrom disc, or a host file; the EXE may then be left out\n\
   --arguments TEXT        the program's command line after its path\n\
@@ -660,7 +660,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --hidden                create a hidden host window for frontend tests\n\
   --gpu-software          select a software GPU adapter for diagnostics\n\
   --headless-gpu         opt in to a GPU frontend without a window\n\
-  --wine DIST             the Wine userland installed in DIST (required)\n\
+  --wine DIST             the Wine userland in DIST (required; unified Win64+WoW64 for AMD64)\n\
   --wine-prefix PATH      the Wine prefix games share (default: beside the data dir)\n\
   --d3d9-sm3             opt in to the SM3 capability milestone (default: off)\n\
   --d3d9-shader-cache PATH opt in to a bounded local WGSL disk cache\n\
@@ -671,7 +671,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --no-code-cache         troubleshoot startup: bypass persistent translation-index cache\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
-  --report PATH           write a JSON execution report\n\
+  --report PATH           write a JSON execution report (arch, host_features, code_index, metrics)\n\
   --screenshot PATH       write the final frame as PNG\n\
   --trace PATH            write every completed guest API call to a local trace\n\
   --host-profile PATH     opt-in API service time CSV (also supports N=2)\n\
@@ -1844,6 +1844,28 @@ fn report_failures_are_classified_without_host_text() {
     .unwrap();
     assert_eq!(
         (amd64.kind, amd64.source, amd64.op, amd64.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("wine_dist_missing_win64".into()),
+            Some("0x8664".into()),
+        )
+    );
+    let amd64_unix = report_failure(
+        Some("AMD64 (PE32+) executable (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b) requires lib/wine/x86_64-unix modules in this unified Win64+WoW64 Wine distribution (missing win32u.so required by share/hitode/win64-dist.json)"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            amd64_unix.kind,
+            amd64_unix.source,
+            amd64_unix.op,
+            amd64_unix.code,
+        ),
         (
             FailureKind::HostError,
             Some("loader".into()),

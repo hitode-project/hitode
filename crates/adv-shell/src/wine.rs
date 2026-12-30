@@ -1381,21 +1381,56 @@ fn code_index_status_name(status: crate::CodeIndexLoadStatus) -> &'static str {
     }
 }
 
-fn report_amd64(
-    options: &Options,
-    meta: &crate::PeMetadata,
-    started: Instant,
-    slices: u64,
-    outcome: &Outcome,
+fn host_features_report_fields() -> [String; 2] {
+    [
+        format!(
+            "\"host_features\": {}",
+            json(&adv_runtime::HostFeatures::get().to_string())
+        ),
+        format!(
+            "\"host_features_detected\": {}",
+            json(&adv_runtime::HostFeatures::detected().to_string())
+        ),
+    ]
+}
+
+fn code_index_report_field(
     code_index: &crate::CodeIndexTelemetry,
+    warmed_entries: usize,
 ) -> String {
     let warm_hint_count = code_index.warm_hints.as_ref().map_or(0, |h| h.len());
     let persisted = code_index
         .persisted_entries
         .map_or_else(|| "null".into(), |count| count.to_string());
+    format!(
+        "\"code_index\": {{\"status\": {}, \"warm_hints\": {}, \"warmed_entries\": {}, \"persisted_entries\": {}}}",
+        json(code_index_status_name(code_index.status)),
+        warm_hint_count,
+        warmed_entries,
+        persisted
+    )
+}
+
+struct Amd64ReportMetrics {
+    windowed: bool,
+    started: Instant,
+    slices: u64,
+    warmed_entries: usize,
+}
+
+fn report_amd64(
+    options: &Options,
+    meta: &crate::PeMetadata,
+    metrics: &Amd64ReportMetrics,
+    outcome: &Outcome,
+    code_index: &crate::CodeIndexTelemetry,
+) -> String {
     let mut fields = vec![
         format!("\"exe\": {}", json(&options.started())),
         format!("\"guest_arch\": {}", json(meta.arch.as_str())),
+        format!("\"pe_format\": {}", json(meta.arch.pe_format())),
+        format!("\"pe_subsystem\": {}", json(meta.subsystem.as_str())),
+        format!("\"windowed\": {}", metrics.windowed),
         format!(
             "\"backend\": {}",
             json(if options.jit { "jit" } else { "interpreter" })
@@ -1416,26 +1451,18 @@ fn report_amd64(
         ),
         format!(
             "\"elapsed_seconds\": {:.6}",
-            started.elapsed().as_secs_f64()
+            metrics.started.elapsed().as_secs_f64()
         ),
         "\"frames\": 0".into(),
-        format!("\"slices\": {slices}"),
-        format!(
-            "\"host_features\": {}",
-            json(&adv_runtime::HostFeatures::get().to_string())
-        ),
-        format!(
-            "\"code_index\": {{\"status\": {}, \"warm_hints\": {}, \"persisted_entries\": {}}}",
-            json(code_index_status_name(code_index.status)),
-            warm_hint_count,
-            persisted
-        ),
+        format!("\"slices\": {}", metrics.slices),
     ];
+    fields.extend(host_features_report_fields());
+    fields.push(code_index_report_field(code_index, metrics.warmed_entries));
     if let Some((live, peak)) = crate::heap::usage() {
         fields.push(format!("\"live_heap_bytes\": {live}"));
         fields.push(format!("\"peak_heap_bytes\": {peak}"));
     }
-    format!("{{{}}}", fields.join(", "))
+    format!("{{\n  {}\n}}\n", fields.join(",\n  "))
 }
 
 fn write_amd64_report(path: &Path, report: &str) -> Result<(), String> {
@@ -1556,6 +1583,8 @@ fn run_amd64_session(
     let warm_hints_for_prepare = startup_code_index.telemetry.warm_hints.clone();
     let warm_observer = options.warm_code_index_observer.clone();
     let expected_base = meta.image_base;
+    let warmed_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let warmed_for_prepare = warmed_entries.clone();
 
     let mut session = environment
         .start_amd64(&cfg, move |machine, _elf| {
@@ -1565,7 +1594,8 @@ fn run_amd64_session(
                     .iter()
                     .filter_map(|&rva| expected_base.checked_add(rva))
                     .collect();
-                let _warmed = machine.warm_entries(&warm_addrs);
+                let warmed = machine.warm_entries(&warm_addrs);
+                warmed_for_prepare.store(warmed, Ordering::Relaxed);
                 if let Some(consumer) = warm_observer.as_ref() {
                     consumer(hints);
                 }
@@ -1706,11 +1736,16 @@ fn run_amd64_session(
     };
 
     if let Some(path) = &options.report {
+        let report_metrics = Amd64ReportMetrics {
+            windowed: worker.is_some(),
+            started,
+            slices,
+            warmed_entries: warmed_entries.load(Ordering::Relaxed),
+        };
         let snapshot = report_amd64(
             options,
             meta,
-            started,
-            slices,
+            &report_metrics,
             &outcome,
             &code_index_telemetry,
         );
@@ -2103,13 +2138,29 @@ fn report(
     options: &Options,
     session: &Session,
     metrics: &Metrics,
+    windowed: bool,
     started: Instant,
     outcome: Option<&Outcome>,
 ) -> String {
     let frame = session.frame();
     let sys = &session.machine.sys;
+    let pe_meta = crate::arch::inspect_target_pe(options);
     let mut fields = vec![
         format!("\"exe\": {}", json(&options.started())),
+        format!("\"guest_arch\": {}", json(crate::GuestArch::X86.as_str())),
+        format!(
+            "\"pe_format\": {}",
+            pe_meta
+                .as_ref()
+                .map_or_else(|| "null".into(), |meta| json(meta.arch.pe_format()))
+        ),
+        format!(
+            "\"pe_subsystem\": {}",
+            pe_meta
+                .as_ref()
+                .map_or_else(|| "null".into(), |meta| json(meta.subsystem.as_str()))
+        ),
+        format!("\"windowed\": {windowed}"),
         format!(
             "\"backend\": {}",
             json(if options.jit { "jit" } else { "interpreter" })
@@ -2182,6 +2233,10 @@ fn report(
         format!("\"scene_gate\": {}", metrics.gate.json()),
         format!("\"wine_boundaries\": {}", session.boundaries().json(24)),
     ];
+    fields.extend(host_features_report_fields());
+    if let Some(code_index) = session.machine.ext.try_get::<crate::CodeIndexTelemetry>() {
+        fields.push(code_index_report_field(code_index, 0));
+    }
     if let Some((live, peak)) = crate::heap::usage() {
         fields.push(format!("\"live_heap_bytes\": {live}"));
         fields.push(format!("\"peak_heap_bytes\": {peak}"));
@@ -2451,6 +2506,7 @@ struct DebugSession<'a> {
     session: &'a Session,
     options: &'a Options,
     metrics: &'a Metrics,
+    windowed: bool,
     started: Instant,
 }
 
@@ -2502,7 +2558,14 @@ impl DebugTarget for DebugSession<'_> {
         }
     }
     fn report(&self) -> String {
-        report(self.options, self.session, self.metrics, self.started, None)
+        report(
+            self.options,
+            self.session,
+            self.metrics,
+            self.windowed,
+            self.started,
+            None,
+        )
     }
 }
 
@@ -2642,6 +2705,7 @@ fn drive(
                                 session: &session,
                                 options,
                                 metrics: &metrics,
+                                windowed: worker.is_some(),
                                 started,
                             });
                             continue;
@@ -2862,7 +2926,14 @@ fn drive(
                         }
                         control::Command::Report(path) => {
                             session.capture()?;
-                            let snapshot = report(options, &session, &metrics, started, None);
+                            let snapshot = report(
+                                options,
+                                &session,
+                                &metrics,
+                                worker.is_some(),
+                                started,
+                                None,
+                            );
                             super::write_report(&path, &snapshot, &session.machine.cpu)
                                 .map(|_| format!("report {}", path.display()))
                         }
@@ -2921,6 +2992,7 @@ fn drive(
                     session: &session,
                     options,
                     metrics: &metrics,
+                    windowed: worker.is_some(),
                     started,
                 });
             }
@@ -2986,6 +3058,7 @@ fn drive(
                         session: &session,
                         options,
                         metrics: &metrics,
+                        windowed: worker.is_some(),
                         started,
                     },
                 );
@@ -3084,7 +3157,14 @@ fn drive(
             .and_then(|path| save_frame(path, session.frame()).err());
     }
     if let Some(path) = &options.report {
-        let snapshot = report(options, &session, &metrics, started, Some(&outcome));
+        let snapshot = report(
+            options,
+            &session,
+            &metrics,
+            worker.is_some(),
+            started,
+            Some(&outcome),
+        );
         super::write_report(path, &snapshot, &session.machine.cpu)
             .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     }
@@ -3847,6 +3927,7 @@ mod tests {
                     session: &session,
                     options: &options,
                     metrics: &metrics,
+                    windowed: false,
                     started: Instant::now(),
                 };
                 assert_eq!(debug.api_gaps_report(), gaps.called.join("\n"));
@@ -4002,6 +4083,12 @@ mod tests {
                 report.contains(&format!("\"stop_reason\": \"{reason}\"")),
                 "{report}"
             );
+            assert!(report.contains("\"guest_arch\": \"x86\""), "{report}");
+            assert!(report.contains("\"pe_format\": \"PE32\""), "{report}");
+            assert!(report.contains("\"pe_subsystem\": "), "{report}");
+            assert!(report.contains("\"windowed\": false"), "{report}");
+            assert!(report.contains("\"host_features\": "), "{report}");
+            assert!(report.contains("\"host_features_detected\": "), "{report}");
             assert!(report.contains("\"guest_exit_code\": null"), "{report}");
             assert!(
                 report.contains("\"pcm\": {\"queued_blocks\": ")
@@ -5228,7 +5315,7 @@ mod tests {
         let observer_sink = observed.clone();
 
         let mut options = Options::new(exe.clone(), data_dir.clone());
-        options.headless = true;
+        options.headless = mode != "windowed";
         options.codepage = Some(1252);
         options.wine_prefix = Some(prefix);
         options.report = Some(report_path.clone());
@@ -5270,6 +5357,37 @@ mod tests {
                     .and_then(|r| r.exit_code.as_deref()),
                 Some("0x2a")
             );
+            let report_text = std::fs::read_to_string(&report_path).unwrap();
+            assert!(
+                report_text.contains("\"guest_arch\": \"amd64\""),
+                "{report_text}"
+            );
+            assert!(
+                report_text.contains("\"pe_format\": \"PE32+\""),
+                "{report_text}"
+            );
+            assert!(report_text.contains("\"windowed\": true"), "{report_text}");
+            assert!(
+                report_text.contains("\"stop_reason\": \"guest_exit\""),
+                "{report_text}"
+            );
+            assert!(
+                report_text.contains("\"guest_exit_code\": 42"),
+                "{report_text}"
+            );
+            assert!(report_text.contains("\"host_features\": "), "{report_text}");
+            assert!(
+                report_text.contains("\"host_features_detected\": "),
+                "{report_text}"
+            );
+            assert!(
+                report_text.contains("\"status\": \"warm_hit\""),
+                "{report_text}"
+            );
+            assert!(
+                report_text.contains("\"warmed_entries\": "),
+                "{report_text}"
+            );
             return;
         }
 
@@ -5287,6 +5405,16 @@ mod tests {
         let report_text = std::fs::read_to_string(&report_path).unwrap();
         assert!(
             report_text.contains("\"guest_arch\": \"amd64\""),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("\"pe_format\": \"PE32+\""),
+            "{report_text}"
+        );
+        assert!(report_text.contains("\"windowed\": false"), "{report_text}");
+        assert!(report_text.contains("\"host_features\": "), "{report_text}");
+        assert!(
+            report_text.contains("\"host_features_detected\": "),
             "{report_text}"
         );
         let key_digest = telemetry.key_digest.expect("AMD64 code-index key digest");
@@ -5308,6 +5436,14 @@ mod tests {
                     report_text.contains("\"guest_exit_code\": 42"),
                     "{report_text}"
                 );
+                assert!(
+                    report_text.contains("\"status\": \"cold_miss\""),
+                    "{report_text}"
+                );
+                assert!(
+                    report_text.contains("\"warm_hints\": 0, \"warmed_entries\": 0"),
+                    "{report_text}"
+                );
                 assert_eq!(telemetry.status, crate::CodeIndexLoadStatus::ColdMiss);
                 assert!(observed_hints.is_empty());
                 assert!(
@@ -5317,6 +5453,14 @@ mod tests {
             }
             "warm" => {
                 assert_eq!(code, 42);
+                assert!(
+                    report_text.contains("\"status\": \"warm_hit\""),
+                    "{report_text}"
+                );
+                assert!(
+                    report_text.contains("\"warmed_entries\": "),
+                    "{report_text}"
+                );
                 assert!(
                     matches!(
                         telemetry.status,
@@ -5489,5 +5633,110 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn report_amd64_emits_consistent_schema_for_headless_and_windowed() {
+        let meta = crate::inspect_pe_bytes(&synthetic_pe64_executable(1, 0)).unwrap();
+        let options = Options::new(
+            std::path::PathBuf::from("guest64.exe"),
+            std::path::PathBuf::from("data"),
+        );
+        let outcome = Outcome {
+            reason: "guest_exit",
+            exit_code: Some(7),
+            failure: None,
+            screenshot_error: None,
+        };
+        let key = crate::CodeCacheKey::current(crate::GuestArch::Amd64, [0x42; 32]);
+        let index = crate::TranslationIndex {
+            image_base: meta.image_base,
+            entry_rva: meta.entry_rva,
+            size_of_image: meta.size_of_image,
+            entries: vec![
+                crate::IndexedEntry {
+                    rva: 0x1000,
+                    kind: crate::ENTRY_KIND_NATIVE,
+                    flags: crate::ENTRY_FLAG_WARM_HINT,
+                    sample_count: 5,
+                },
+                crate::IndexedEntry {
+                    rva: 0x1020,
+                    kind: crate::ENTRY_KIND_CALLER_SITE,
+                    flags: crate::ENTRY_FLAG_WARM_HINT,
+                    sample_count: 2,
+                },
+            ],
+        };
+        let warm_hints = index.validate_for_image(&key, &meta).unwrap();
+        let telemetry = crate::CodeIndexTelemetry {
+            status: crate::CodeIndexLoadStatus::WarmHit {
+                entries: warm_hints.len(),
+            },
+            key_digest: Some(key.digest()),
+            warm_hints: Some(warm_hints),
+            persisted_entries: Some(3),
+        };
+
+        let headless = report_amd64(
+            &options,
+            &meta,
+            &Amd64ReportMetrics {
+                windowed: false,
+                started: Instant::now(),
+                slices: 4,
+                warmed_entries: 2,
+            },
+            &outcome,
+            &telemetry,
+        );
+        let windowed = report_amd64(
+            &options,
+            &meta,
+            &Amd64ReportMetrics {
+                windowed: true,
+                started: Instant::now(),
+                slices: 4,
+                warmed_entries: 2,
+            },
+            &outcome,
+            &telemetry,
+        );
+
+        let expected_features = format!(
+            "\"host_features\": {}",
+            json(&adv_runtime::HostFeatures::get().to_string())
+        );
+        let expected_detected = format!(
+            "\"host_features_detected\": {}",
+            json(&adv_runtime::HostFeatures::detected().to_string())
+        );
+        for (report, expected_windowed) in [
+            (&headless, "\"windowed\": false"),
+            (&windowed, "\"windowed\": true"),
+        ] {
+            assert!(
+                report.starts_with("{\n  ") && report.ends_with("\n}\n"),
+                "{report}"
+            );
+            assert!(report.contains("\"guest_arch\": \"amd64\""), "{report}");
+            assert!(report.contains("\"pe_format\": \"PE32+\""), "{report}");
+            assert!(report.contains("\"pe_subsystem\": \"cui\""), "{report}");
+            assert!(report.contains(expected_windowed), "{report}");
+            assert!(
+                report.contains("\"stop_reason\": \"guest_exit\""),
+                "{report}"
+            );
+            assert!(report.contains("\"guest_exit_code\": 7"), "{report}");
+            assert!(report.contains("\"slices\": 4"), "{report}");
+            assert!(report.contains(&expected_features), "{report}");
+            assert!(report.contains(&expected_detected), "{report}");
+            assert!(
+                report.contains(
+                    "\"code_index\": {\"status\": \"warm_hit\", \"warm_hints\": 2, \"warmed_entries\": 2, \"persisted_entries\": 3}"
+                ),
+                "{report}"
+            );
+        }
     }
 }
