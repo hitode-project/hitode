@@ -505,11 +505,28 @@ pub(crate) fn inspect_target_arch(options: &Options) -> Option<GuestArch> {
     inspect_pe_file(path).ok()?.ok().map(|meta| meta.arch)
 }
 
-/// Diagnostic error returned by the Win64 routing branch until `adv-runtime`'s
-/// Win64 Wine session is wired in.
-pub(crate) fn win64_unintegrated_error(meta: &PeMetadata) -> String {
+/// Validates that `dist` provides both `x86_64-windows` and `i386-windows`
+/// Wine modules required to launch a PE32+ executable on a unified Win64+WoW64
+/// installation. Error messages stay path-free for safe diagnostics and reports.
+pub fn check_win64_wine_dist(dist: &Path, meta: &PeMetadata) -> Result<(), String> {
+    let has_win64 = dist.join("lib/wine/x86_64-windows/ntdll.dll").is_file();
+    let has_i386 = dist.join("lib/wine/i386-windows/ntdll.dll").is_file();
+    if has_win64 && has_i386 {
+        return Ok(());
+    }
+    Err(win64_dist_error(meta, has_i386 && !has_win64))
+}
+
+/// Path-free diagnostic error explaining that PE32+ launch requires a unified
+/// Win64+WoW64 Wine distribution.
+pub(crate) fn win64_dist_error(meta: &PeMetadata, i386_only: bool) -> String {
+    let suffix = if i386_only {
+        " (this Wine distribution is i386-only)"
+    } else {
+        ""
+    };
     format!(
-        "AMD64 (PE32+) executable detected ({}): Win64 Wine session is not yet integrated",
+        "AMD64 (PE32+) executable ({}) requires a unified Win64+WoW64 Wine distribution with both lib/wine/x86_64-windows and lib/wine/i386-windows modules{suffix}",
         meta.diagnostic_summary()
     )
 }
@@ -682,11 +699,42 @@ mod tests {
         match route_target(&amd64_opts).unwrap() {
             TargetRoute::Win64(meta) => {
                 assert_eq!(meta.arch, GuestArch::Amd64);
-                let msg = win64_unintegrated_error(&meta);
-                assert!(msg.contains("AMD64 (PE32+)"));
-                assert!(msg.contains("0x8664"));
-                assert!(msg.contains("0x020b"));
-                assert!(!msg.contains(&amd64_path.display().to_string()));
+                let empty_dist = dir.join("empty-wine");
+                std::fs::create_dir_all(&empty_dist).unwrap();
+                let msg = check_win64_wine_dist(&empty_dist, &meta).unwrap_err();
+                assert!(msg.contains("AMD64 (PE32+)"), "{msg}");
+                assert!(msg.contains("0x8664"), "{msg}");
+                assert!(msg.contains("0x020b"), "{msg}");
+                assert!(msg.contains("unified Win64+WoW64"), "{msg}");
+                assert!(!msg.contains("i386-only"), "{msg}");
+                assert!(!msg.contains(&amd64_path.display().to_string()), "{msg}");
+                assert!(!msg.contains(&empty_dist.display().to_string()), "{msg}");
+
+                let i386_dist = dir.join("i386-wine");
+                std::fs::create_dir_all(i386_dist.join("lib/wine/i386-windows")).unwrap();
+                std::fs::write(i386_dist.join("lib/wine/i386-windows/ntdll.dll"), b"mz").unwrap();
+                let i386_msg = check_win64_wine_dist(&i386_dist, &meta).unwrap_err();
+                assert!(i386_msg.contains("unified Win64+WoW64"), "{i386_msg}");
+                assert!(i386_msg.contains("i386-only"), "{i386_msg}");
+                assert!(
+                    !i386_msg.contains(&i386_dist.display().to_string()),
+                    "{i386_msg}"
+                );
+
+                let win64_only = dir.join("win64-only-wine");
+                std::fs::create_dir_all(win64_only.join("lib/wine/x86_64-windows")).unwrap();
+                std::fs::write(win64_only.join("lib/wine/x86_64-windows/ntdll.dll"), b"mz")
+                    .unwrap();
+                let win64_only_msg = check_win64_wine_dist(&win64_only, &meta).unwrap_err();
+                assert!(
+                    win64_only_msg.contains("unified Win64+WoW64"),
+                    "{win64_only_msg}"
+                );
+                assert!(!win64_only_msg.contains("i386-only"), "{win64_only_msg}");
+
+                std::fs::create_dir_all(i386_dist.join("lib/wine/x86_64-windows")).unwrap();
+                std::fs::write(i386_dist.join("lib/wine/x86_64-windows/ntdll.dll"), b"mz").unwrap();
+                assert!(check_win64_wine_dist(&i386_dist, &meta).is_ok());
             }
             other => panic!("expected Win64 route, got {other:?}"),
         }

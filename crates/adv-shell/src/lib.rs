@@ -12,8 +12,8 @@ mod frontend;
 #[cfg(target_os = "android")]
 pub use adv_device::android_asset;
 pub use arch::{
-    GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, inspect_pe_bytes,
-    inspect_pe_file, route_target,
+    GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, check_win64_wine_dist,
+    inspect_pe_bytes, inspect_pe_file, route_target,
 };
 pub use code_cache::{
     CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,
@@ -55,7 +55,7 @@ pub use adv_runtime::{
     prepare_code_pool_if_debugged, reserve_guest_window,
 };
 #[cfg(target_os = "ios")]
-pub use code_pool::code_pool_telemetry;
+pub use code_pool::{code_pool_snapshot, code_pool_telemetry};
 #[cfg(mobile)]
 pub use logging::init_system_log;
 #[cfg(any(host_view, feature = "gpu"))]
@@ -1236,8 +1236,14 @@ fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Opti
             extract_machine_hex(message),
         ));
     }
-    if lower.contains("amd64 (pe32+) executable detected") {
-        return Some(("loader", "pe_amd64_unintegrated", Some("0x8664".into())));
+    if lower.contains("unified win64+wow64") || lower.contains("amd64 requires both x86_64-windows")
+    {
+        return Some(("loader", "wine_dist_missing_win64", Some("0x8664".into())));
+    }
+    if lower.contains("amd64 requires a #arch=win64 prefix")
+        || lower.contains("wine prefix architecture differs")
+    {
+        return Some(("loader", "wine_prefix_arch_mismatch", Some("0x8664".into())));
     }
     if lower.contains("not an x86 pe32") || lower.contains("0x8664") {
         return Some(("loader", "pe_not_x86", None));
@@ -1653,8 +1659,11 @@ fn run(options: Options) -> Result<u8, String> {
     let Some(dist) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
-    if let TargetRoute::Win64(meta) = arch::route_target(&options)? {
-        return Err(arch::win64_unintegrated_error(&meta));
+    match arch::route_target(&options)? {
+        TargetRoute::Win32(_) => {}
+        TargetRoute::Win64(meta) => {
+            arch::check_win64_wine_dist(&dist, &meta)?;
+        }
     }
     #[cfg(any(target_os = "macos", target_os = "android"))]
     if options.headless {
@@ -1826,7 +1835,7 @@ fn report_failures_are_classified_without_host_text() {
     assert_eq!(report_failure(None, Some(0), fault(), None, minute), None);
 
     let amd64 = report_failure(
-        Some("AMD64 (PE32+) executable detected (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b): Win64 Wine session is not yet integrated"),
+        Some("AMD64 (PE32+) executable (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b) requires a unified Win64+WoW64 Wine distribution with both lib/wine/x86_64-windows and lib/wine/i386-windows modules (this Wine distribution is i386-only)"),
         None,
         None,
         None,
@@ -1838,7 +1847,29 @@ fn report_failures_are_classified_without_host_text() {
         (
             FailureKind::HostError,
             Some("loader".into()),
-            Some("pe_amd64_unintegrated".into()),
+            Some("wine_dist_missing_win64".into()),
+            Some("0x8664".into()),
+        )
+    );
+    let prefix_mismatch = report_failure(
+        Some("Wine prefix architecture differs from the installation. Migrate a win32 prefix offline before using a unified installation."),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            prefix_mismatch.kind,
+            prefix_mismatch.source,
+            prefix_mismatch.op,
+            prefix_mismatch.code,
+        ),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("wine_prefix_arch_mismatch".into()),
             Some("0x8664".into()),
         )
     );

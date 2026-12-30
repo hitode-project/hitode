@@ -228,24 +228,20 @@ fn external_only() -> bool {
 #[tauri::command]
 pub async fn jit_status(app: AppHandle) -> JitStatus {
     let external_only = external_only();
-    let mut state = adv_shell::code_pool_state();
-    if external_only && state.is_none() {
+    let mut telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
+    if external_only && telemetry.status == adv_shell::CodePoolStatus::Pending {
         // External tools can attach after the launch-time wait has ended.
         // Preparing may wait for the debugger to detach.
         let _ =
             tauri::async_runtime::spawn_blocking(adv_shell::prepare_code_pool_if_debugged).await;
-        state = adv_shell::code_pool_state();
+        telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
     }
-    let ready = matches!(state, Some(Ok(())));
-    let telemetry = adv_shell::code_pool_telemetry();
+    let ready = telemetry.status == adv_shell::CodePoolStatus::Ready;
     let request = REQUEST.lock().unwrap();
     let error = if ready {
         None
     } else {
-        request
-            .error
-            .clone()
-            .or_else(|| state.and_then(Result::err))
+        request.error.clone().or_else(|| telemetry.error.clone())
     };
     let code_pool = CodePoolDiagnostics::from_telemetry(&telemetry, error.as_deref());
     JitStatus {
@@ -382,7 +378,7 @@ fn extension_unavailable(error: String) -> String {
 
 fn finish(app: &AppHandle, result: Result<(), String>) {
     let error = result.err();
-    let telemetry = adv_shell::code_pool_telemetry();
+    let telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
     match &error {
         Some(error) => {
             let kind = adv_shell::CodePoolFailure::classify(error).as_str();

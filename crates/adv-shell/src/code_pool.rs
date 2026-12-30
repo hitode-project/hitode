@@ -31,8 +31,7 @@ pub struct CodePoolSnapshot {
 
 impl CodePoolSnapshot {
     /// Builds a snapshot directly from the allocator's captured fields in the
-    /// exact layout of `adv_cpu::CodePoolSnapshot`, ready for `From` conversion
-    /// once `adv_runtime::CodePoolSnapshot` is re-exported.
+    /// exact layout of `adv_runtime::CodePoolSnapshot`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         prepared_bytes: Option<usize>,
@@ -92,6 +91,22 @@ impl CodePoolSnapshot {
             Some(bytes) => Some(bytes >> 20),
             None => None,
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl From<adv_runtime::CodePoolSnapshot> for CodePoolSnapshot {
+    fn from(raw: adv_runtime::CodePoolSnapshot) -> Self {
+        Self::from_parts(
+            raw.prepared_bytes,
+            raw.requested_mib,
+            raw.va_cap_bytes,
+            raw.txm_cap_bytes,
+            raw.available_memory_bytes,
+            raw.jumbo_va,
+            raw.txm_mode,
+            raw.error,
+        )
     }
 }
 
@@ -275,6 +290,16 @@ impl CodePoolTelemetry {
         Self::from_observed(state, snapshot.map(Into::into))
     }
 
+    /// iOS: builds telemetry directly from the live `adv_runtime::code_pool_state()`
+    /// and `adv_runtime::code_pool_snapshot()` allocator observation.
+    #[cfg(target_os = "ios")]
+    pub fn from_runtime_snapshot() -> Self {
+        Self::from_observed_into(
+            adv_runtime::code_pool_state(),
+            adv_runtime::code_pool_snapshot(),
+        )
+    }
+
     /// Virtual-address-derived size ceiling in MiB, when a snapshot is present.
     pub fn va_cap_mib(&self) -> Option<usize> {
         self.snapshot.as_ref().map(|s| s.va_cap_bytes >> 20)
@@ -371,14 +396,17 @@ impl fmt::Display for CodePoolTelemetry {
     }
 }
 
-/// iOS: observed code-pool telemetry from `adv-runtime`.
-///
-/// Sizing fields remain `None` until `adv_runtime::code_pool_snapshot()` is
-/// re-exported and connected through [`CodePoolTelemetry::from_observed_into`];
-/// pre-attach estimates are never fabricated here.
+/// iOS: observed allocator code-pool snapshot from `adv-runtime`, when prepared.
+#[cfg(target_os = "ios")]
+pub fn code_pool_snapshot() -> Option<CodePoolSnapshot> {
+    adv_runtime::code_pool_snapshot().map(CodePoolSnapshot::from)
+}
+
+/// iOS: observed code-pool telemetry from `adv-runtime`, backed directly by
+/// `adv_runtime::code_pool_state()` and `adv_runtime::code_pool_snapshot()`.
 #[cfg(target_os = "ios")]
 pub fn code_pool_telemetry() -> CodePoolTelemetry {
-    CodePoolTelemetry::from_observed_into::<CodePoolSnapshot>(adv_runtime::code_pool_state(), None)
+    CodePoolTelemetry::from_runtime_snapshot()
 }
 
 #[cfg(test)]
@@ -635,5 +663,34 @@ mod tests {
         let pending_incomplete = CodePoolTelemetry::from(incomplete_snap);
         assert_eq!(pending_incomplete.status, CodePoolStatus::Pending);
         assert_eq!(pending_incomplete.snapshot, None);
+    }
+
+    // spec: IOS-JIT-1, IOS-JIT-2
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn converts_live_runtime_code_pool_snapshot_directly() {
+        let runtime_snap = adv_runtime::CodePoolSnapshot {
+            prepared_bytes: Some(256 << 20),
+            requested_mib: Some(256),
+            va_cap_bytes: 512 << 20,
+            txm_cap_bytes: Some(384 << 20),
+            available_memory_bytes: Some(1536 << 20),
+            jumbo_va: true,
+            txm_mode: true,
+            error: None,
+        };
+        let converted = CodePoolSnapshot::from(runtime_snap);
+        assert_eq!(converted.prepared_mib(), Some(256));
+        assert_eq!(converted.requested_mib, Some(256));
+        assert_eq!(converted.va_cap_mib(), 512);
+        assert_eq!(converted.txm_cap_mib(), Some(384));
+        assert_eq!(converted.adaptive_cap_mib(), 384);
+        assert_eq!(converted.available_memory_mib(), Some(1536));
+        assert!(converted.jumbo_va);
+        assert!(converted.txm_mode);
+        assert_eq!(converted.error, None);
+
+        let telemetry = CodePoolTelemetry::from_runtime_snapshot();
+        assert_eq!(telemetry, code_pool_telemetry());
     }
 }

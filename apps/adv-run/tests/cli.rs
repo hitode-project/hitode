@@ -88,6 +88,26 @@ fn classifies_amd64_and_arm64_executables_with_clean_diagnostics() {
     assert!(stderr.contains("AMD64 (PE32+)"), "stderr={stderr}");
     assert!(stderr.contains("machine=0x8664"), "stderr={stderr}");
     assert!(stderr.contains("magic=0x020b"), "stderr={stderr}");
+    assert!(stderr.contains("unified Win64+WoW64"), "stderr={stderr}");
+
+    let i386_wine = dir.join("wine-i386");
+    std::fs::create_dir_all(i386_wine.join("lib/wine/i386-windows")).unwrap();
+    std::fs::write(i386_wine.join("lib/wine/i386-windows/ntdll.dll"), b"mz").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_adv-run"))
+        .args([
+            "--exe",
+            amd64.to_str().unwrap(),
+            "--wine",
+            i386_wine.to_str().unwrap(),
+            "--headless",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AMD64 (PE32+)"), "stderr={stderr}");
+    assert!(stderr.contains("unified Win64+WoW64"), "stderr={stderr}");
+    assert!(stderr.contains("i386-only"), "stderr={stderr}");
 
     let arm64 = dir.join("guest_arm64.exe");
     std::fs::write(&arm64, synthetic_pe64(0xaa64)).unwrap();

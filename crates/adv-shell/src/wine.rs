@@ -11,7 +11,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use adv_runtime::wine::session::{Config, Host as WineHost, Session, SessionOptions, Stop};
+use adv_runtime::wine::session::{
+    Config, Host as WineHost, Session, Session64, SessionOptions, Stop,
+};
 use adv_runtime::{DebugTarget, DialogEvent, DialogSet, Engine};
 use adv_sync::WakeEvent;
 use adv_sync::background::LocalSender;
@@ -507,11 +509,28 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
-/// Win64 Wine session routing branch, ready to dispatch to `adv-runtime`'s
-/// Win64 session once integrated.
+/// Headless Win64 Wine session via `adv-runtime`'s `Host::start_amd64` + `Session64::run`.
 #[cfg(any(target_os = "macos", target_os = "android"))]
-fn run_amd64(_options: &Options, _dist: &Path, meta: &crate::PeMetadata) -> Result<u8, String> {
-    Err(crate::arch::win64_unintegrated_error(meta))
+fn run_amd64(options: &Options, dist: &Path, meta: &crate::PeMetadata) -> Result<u8, String> {
+    crate::arch::check_win64_wine_dist(dist, meta)?;
+    crate::execution::raise_open_file_limit();
+    super::panic_report::watch(options, false);
+    let started = Instant::now();
+    let (code, _, _) = run_amd64_session(
+        &mut WineHost::default(),
+        options,
+        dist,
+        meta,
+        None,
+        None,
+        started,
+    )
+    .map_err(|e| e.message)?;
+    eprintln!(
+        "wine(amd64): exit {code} after {:.2}s",
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(code)
 }
 
 struct ActiveCodeIndex {
@@ -1254,18 +1273,497 @@ fn finalize_session_code_index(
     session.machine.ext.insert(telemetry);
 }
 
-/// Windowed Win64 Wine session routing branch, ready to dispatch to
-/// `adv-runtime`'s Win64 session once integrated.
-fn run_execution_amd64(
-    _options: &Options,
-    _dist: &Path,
+fn observe_session64_code_index(
+    session: &Session64,
+    tracker: &Arc<Mutex<SessionCodeIndex>>,
+    executed_start_rip: Option<u64>,
+) {
+    let mut guard = tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(active) = &mut guard.active else {
+        return;
+    };
+    if active.retired_finalized {
+        return;
+    }
+    let image_limit = u64::from(active.meta.size_of_image);
+    if image_limit == 0 {
+        return;
+    }
+    let runtime_base = session.process.image_base.0;
+    let runtime_end = runtime_base.saturating_add(image_limit);
+    let is_exec_in_target = |addr: u64| -> bool {
+        addr >= runtime_base
+            && addr < runtime_end
+            && session
+                .machine
+                .vm
+                .memory
+                .page_permissions(addr)
+                .is_some_and(|p| p.execute)
+    };
+
+    if let Some(rip) = executed_start_rip
+        && is_exec_in_target(rip)
+    {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            rip,
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+
+    let current_rip = session.machine.state.rip;
+    if is_exec_in_target(current_rip) {
+        active.record_addr(
+            runtime_base,
+            runtime_end,
+            current_rip,
+            crate::ENTRY_KIND_INTERPRETED,
+            crate::ENTRY_FLAG_WARM_HINT,
+            1,
+        );
+    }
+
+    // Sample verified executable return addresses currently on the 64-bit guest stack.
+    let rsp = session.machine.state.regs[adv_machine::amd64::RSP];
+    let stack_top = session.thread.stack.top.0;
+    if rsp >= session.thread.stack.limit.0 && rsp < stack_top {
+        let mut cursor = rsp;
+        let mut slots = 0usize;
+        let mut word = [0u8; 8];
+        while slots < 32 && cursor.saturating_add(8) <= stack_top {
+            if session.machine.vm.memory.read(cursor, &mut word).is_err() {
+                break;
+            }
+            let addr = u64::from_le_bytes(word);
+            if is_exec_in_target(addr) {
+                active.record_addr(
+                    runtime_base,
+                    runtime_end,
+                    addr,
+                    crate::ENTRY_KIND_CALLER_SITE,
+                    crate::ENTRY_FLAG_WARM_HINT,
+                    1,
+                );
+            }
+            cursor = cursor.saturating_add(8);
+            slots += 1;
+        }
+    }
+}
+
+fn code_index_status_name(status: crate::CodeIndexLoadStatus) -> &'static str {
+    match status {
+        crate::CodeIndexLoadStatus::Disabled => "disabled",
+        crate::CodeIndexLoadStatus::Unavailable => "unavailable",
+        crate::CodeIndexLoadStatus::ColdMiss => "cold_miss",
+        crate::CodeIndexLoadStatus::RecoveredCorrupt(_) => "recovered_corrupt",
+        crate::CodeIndexLoadStatus::WarmHit { .. } => "warm_hit",
+    }
+}
+
+fn report_amd64(
+    options: &Options,
     meta: &crate::PeMetadata,
     started: Instant,
-) -> Result<Finished, RunError> {
-    Err(RunError::from_message(
-        crate::arch::win64_unintegrated_error(meta),
+    slices: u64,
+    outcome: &Outcome,
+    code_index: &crate::CodeIndexTelemetry,
+) -> String {
+    let warm_hint_count = code_index.warm_hints.as_ref().map_or(0, |h| h.len());
+    let persisted = code_index
+        .persisted_entries
+        .map_or_else(|| "null".into(), |count| count.to_string());
+    let mut fields = vec![
+        format!("\"exe\": {}", json(&options.started())),
+        format!("\"guest_arch\": {}", json(meta.arch.as_str())),
+        format!(
+            "\"backend\": {}",
+            json(if options.jit { "jit" } else { "interpreter" })
+        ),
+        format!("\"stop_reason\": {}", json(outcome.reason)),
+        format!(
+            "\"guest_exit_code\": {}",
+            outcome
+                .exit_code
+                .map_or_else(|| "null".into(), |code| code.to_string())
+        ),
+        format!(
+            "\"failure\": {}",
+            outcome
+                .failure
+                .as_deref()
+                .map_or_else(|| "null".into(), json)
+        ),
+        format!(
+            "\"elapsed_seconds\": {:.6}",
+            started.elapsed().as_secs_f64()
+        ),
+        "\"frames\": 0".into(),
+        format!("\"slices\": {slices}"),
+        format!(
+            "\"host_features\": {}",
+            json(&adv_runtime::HostFeatures::get().to_string())
+        ),
+        format!(
+            "\"code_index\": {{\"status\": {}, \"warm_hints\": {}, \"persisted_entries\": {}}}",
+            json(code_index_status_name(code_index.status)),
+            warm_hint_count,
+            persisted
+        ),
+    ];
+    if let Some((live, peak)) = crate::heap::usage() {
+        fields.push(format!("\"live_heap_bytes\": {live}"));
+        fields.push(format!("\"peak_heap_bytes\": {peak}"));
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+fn write_amd64_report(path: &Path, report: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, report).map_err(|e| e.to_string())
+}
+
+fn build_amd64_run_summary(
+    options: &Options,
+    outcome: Option<&Outcome>,
+    user_closed: bool,
+    user_force_closed: bool,
+    is_live_snapshot: bool,
+    elapsed: Duration,
+    headless: bool,
+) -> adv_report::RunSummary {
+    let failure = outcome.and_then(|outcome| {
+        if let Some((panic, stack)) = crate::panic_report::take_last_panic() {
+            let mut report = super::empty_failure(adv_report::FailureKind::HostPanic, elapsed);
+            report.panic = Some(panic);
+            report.stack = stack;
+            Some(report)
+        } else {
+            super::report_failure(
+                outcome.failure.as_deref(),
+                outcome.exit_code,
+                None,
+                None,
+                elapsed,
+            )
+        }
+    });
+    let stop = if is_live_snapshot {
+        adv_report::StopReason::LiveSnapshot
+    } else if user_force_closed {
+        adv_report::StopReason::UserForceClose
+    } else if failure
+        .as_ref()
+        .is_some_and(|f| f.kind == adv_report::FailureKind::HostPanic)
+    {
+        adv_report::StopReason::Panic
+    } else if outcome.is_some_and(|o| o.failure.is_some()) {
+        if failure
+            .as_ref()
+            .is_some_and(|f| f.kind == adv_report::FailureKind::HostError)
+        {
+            adv_report::StopReason::HostError
+        } else {
+            adv_report::StopReason::GuestFailure
+        }
+    } else if user_closed || outcome.is_some_and(|o| o.reason == "host_window_closed") {
+        adv_report::StopReason::UserClose
+    } else {
+        adv_report::StopReason::GuestExit
+    };
+    let ended = elapsed.as_millis() as u64;
+    adv_report::RunSummary {
+        run: Some(adv_report::RunInfo {
+            jit: options.jit,
+            stop,
+            exit_code: outcome.and_then(|o| o.exit_code).map(|c| format!("{c:#x}")),
+            processes: 1,
+            failed_is_child: false,
+            crash: None,
+            dialogs_shown: 0,
+            present_size: None,
+        }),
+        failure,
+        hang: None,
+        diagnostics: None,
+        graphics: None,
+        settings: headless.then(|| super::report_settings(options, None, None)),
+        api_gaps: None,
+        perf: None,
+        timeline: Some(adv_report::Timeline {
+            window: None,
+            frame: None,
+            audio: None,
+            video: None,
+            input: None,
+            frames: 0,
+            last_frame: None,
+            end: ended,
+        }),
+    }
+}
+
+/// Boots and drives a live Win64 `Session64` with persistent `CodeIndexCache`
+/// startup warming and post-execution observation.
+fn run_amd64_session(
+    environment: &mut WineHost,
+    options: &Options,
+    dist: &Path,
+    meta: &crate::PeMetadata,
+    mut worker: Option<frontend::Worker>,
+    wake: Option<&WakeEvent>,
+    started: Instant,
+) -> Result<(u8, adv_report::RunSummary, crate::CodeIndexTelemetry), RunError> {
+    crate::arch::check_win64_wine_dist(dist, meta)
+        .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    let (prefix, debug, codepage) =
+        facts(options).map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    let mut cfg = config(
+        options,
+        dist,
+        &prefix,
+        &debug,
+        codepage,
+        "",
+        worker.is_none().then_some(libc::STDOUT_FILENO),
+    );
+    // Support both `--exe` and `--program <host-pe64.exe>` launch paths.
+    cfg.exe = crate::arch::host_target_path(options);
+
+    let startup_code_index = prepare_session_code_index(options);
+    let warm_hints_for_prepare = startup_code_index.telemetry.warm_hints.clone();
+    let warm_observer = options.warm_code_index_observer.clone();
+    let expected_base = meta.image_base;
+
+    let mut session = environment
+        .start_amd64(&cfg, move |machine, _elf| {
+            if let Some(hints) = &warm_hints_for_prepare {
+                // Validate cached RVAs against live executable page permissions in `machine.vm`.
+                // `Machine64::cpu` is private in `adv-machine`; when `Machine64` exposes a
+                // `warm_entries` forwarding hook, pass these validated `GuestVa`s directly.
+                let _executable_warm_count = hints
+                    .rvas()
+                    .iter()
+                    .filter(|&&rva| {
+                        expected_base.checked_add(rva).is_some_and(|addr| {
+                            machine
+                                .vm
+                                .memory
+                                .page_permissions(addr)
+                                .is_some_and(|p| p.execute)
+                        })
+                    })
+                    .count();
+                if let Some(consumer) = warm_observer.as_ref() {
+                    consumer(hints);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+
+    let mut startup_code_index = startup_code_index;
+    if let Some(active) = &mut startup_code_index.active {
+        active.target_pid = Some(session.process.pid);
+    }
+    let tracker = Arc::new(Mutex::new(SessionCodeIndex {
+        telemetry: startup_code_index.telemetry,
+        active: startup_code_index.active,
+    }));
+
+    let exec_started = Instant::now();
+    let wall_deadline = options
+        .seconds
+        .and_then(|seconds| exec_started.checked_add(Duration::from_secs_f64(seconds)));
+    let mut performance = super::performance::Performance::default();
+    let mut outcome = Outcome::default();
+    let mut user_closed = false;
+    let mut user_force_closed = false;
+    let mut paused = false;
+    let mut slices: u64 = 0;
+
+    'run: loop {
+        if let Some(worker) = worker.as_mut() {
+            if worker.stopped() {
+                if worker.force_closed() {
+                    user_force_closed = true;
+                    outcome.reason = "host_window_closed";
+                    break 'run;
+                }
+                return Err(RunError::from_message(
+                    "UI stopped while the guest was running",
+                    started.elapsed(),
+                ));
+            }
+            while let Some(event) = worker.next_input(&mut performance) {
+                match event {
+                    window::Event::Close => {
+                        user_closed = true;
+                        outcome.reason = "host_window_closed";
+                        break 'run;
+                    }
+                    window::Event::ForceClose => {
+                        user_force_closed = true;
+                        outcome.reason = "host_window_closed";
+                        break 'run;
+                    }
+                    window::Event::Paused(value) => paused = value,
+                    window::Event::ReportSnapshot(reply) => {
+                        let _ = reply.send(build_amd64_run_summary(
+                            options,
+                            None,
+                            false,
+                            false,
+                            true,
+                            started.elapsed(),
+                            false,
+                        ));
+                    }
+                    window::Event::SaveSnapshot(reply) => {
+                        let _ = reply.send(None);
+                    }
+                    window::Event::Screenshot(_, reply) => {
+                        let _ = reply.send(Err("guest has not presented a frame".into()));
+                    }
+                    window::Event::Text(_, reply) => {
+                        let _ = reply.send(0);
+                    }
+                    window::Event::Disc(_, _, reply) => {
+                        let _ = reply.send(Err(
+                            "disc switching is not supported in Win64 sessions".into(),
+                        ));
+                    }
+                    window::Event::TextHook(_, reply) => {
+                        let _ = reply
+                            .send(Err("text hooks are not supported in Win64 sessions".into()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if paused {
+            if let Some(wake) = wake {
+                let _ = wake.wait(Some(SLICE));
+            } else {
+                std::thread::sleep(SLICE);
+            }
+            continue;
+        }
+
+        let slice = match wall_deadline {
+            Some(limit) => {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    outcome.reason = "time_limit";
+                    break 'run;
+                }
+                SLICE.min(remaining)
+            }
+            None => SLICE,
+        };
+
+        session.machine.set_execution_budget(Some(slice));
+        let rip_before = session.machine.state.rip;
+        let stop = session.run();
+        slices = slices.saturating_add(1);
+        let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
+        observe_session64_code_index(&session, &tracker, executed_start);
+
+        match stop {
+            Stop::Paused => continue,
+            Stop::Exited(code) => {
+                outcome.reason = "guest_exit";
+                outcome.exit_code = Some(code);
+                break 'run;
+            }
+            Stop::Failed(error) => {
+                outcome.reason = "guest_failure";
+                outcome.failure = Some(error);
+                break 'run;
+            }
+        }
+    }
+
+    let code_index_telemetry = {
+        let mut guard = tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finalize_retired();
+        guard.telemetry.clone()
+    };
+
+    if let Some(path) = &options.report {
+        let snapshot = report_amd64(
+            options,
+            meta,
+            started,
+            slices,
+            &outcome,
+            &code_index_telemetry,
+        );
+        write_amd64_report(path, &snapshot)
+            .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    }
+
+    if let Some(error) = &outcome.failure {
+        eprintln!("wine(amd64): {error}");
+    }
+
+    let exit_code = if outcome.failure.is_some() {
+        1
+    } else {
+        outcome.exit_code.unwrap_or(0) as u8
+    };
+    let summary = build_amd64_run_summary(
+        options,
+        Some(&outcome),
+        user_closed,
+        user_force_closed,
+        false,
         started.elapsed(),
-    ))
+        worker.is_none(),
+    );
+    Ok((exit_code, summary, code_index_telemetry))
+}
+
+/// Windowed Win64 Wine session via `adv-runtime`'s `Host::start_amd64` + `Session64::run`.
+fn run_execution_amd64(
+    environment: &mut WineHost,
+    options: &Options,
+    dist: &Path,
+    meta: &crate::PeMetadata,
+    worker: frontend::Worker,
+    wake: WakeEvent,
+    started: Instant,
+) -> Result<Finished, RunError> {
+    crate::arch::check_win64_wine_dist(dist, meta)
+        .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    super::panic_report::watch(options, true);
+    let (exit_code, summary, _) = run_amd64_session(
+        environment,
+        options,
+        dist,
+        meta,
+        Some(worker),
+        Some(&wake),
+        started,
+    )?;
+    Ok(Finished {
+        exit_code,
+        summary,
+        registry: None,
+        saves: None,
+        missing_fonts: Vec::new(),
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "android"))]
@@ -1358,7 +1856,7 @@ pub(super) fn run_execution(
     {
         crate::TargetRoute::Win32(_) => {}
         crate::TargetRoute::Win64(meta) => {
-            return run_execution_amd64(options, dist, &meta, started);
+            return run_execution_amd64(environment, options, dist, &meta, worker, wake, started);
         }
     }
     super::panic_report::watch(options, true);
@@ -4582,6 +5080,409 @@ mod tests {
         let patched_key = run_child("patched");
         assert_ne!(patched_key, cold_key);
         assert_eq!(cache.stats().unwrap().entries, 2);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    const SYNTHETIC_PE64_BASE: u64 = 0x1_4000_0000;
+
+    fn synthetic_pe64_executable(loop_iters: u32, exit_code: u32) -> Vec<u8> {
+        let mut file = vec![0u8; 0x600];
+        let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"MZ");
+        put(0x3c, &0x80u32.to_le_bytes());
+        put(0x80, b"PE\0\0");
+        put(0x84, &0x8664u16.to_le_bytes());
+        put(0x86, &2u16.to_le_bytes());
+        put(0x94, &240u16.to_le_bytes());
+        put(0x96, &0x0022u16.to_le_bytes());
+        let oh = 0x98;
+        put(oh, &0x020bu16.to_le_bytes());
+        put(oh + 24, &SYNTHETIC_PE64_BASE.to_le_bytes());
+        for (offset, value) in [
+            (16, 0x1000u32), // AddressOfEntryPoint
+            (32, 4096),      // SectionAlignment
+            (36, 512),       // FileAlignment
+            (56, 0x4000),    // SizeOfImage
+            (60, 512),       // SizeOfHeaders
+            (68, 3),         // Subsystem = CUI
+            (72, 0x10000),   // SizeOfStackReserve
+            (80, 4096),      // SizeOfStackCommit
+            (108, 16),       // NumberOfRvaAndSizes
+        ] {
+            put(oh + offset, &value.to_le_bytes());
+        }
+        for (i, name, rva, offset, flags) in [
+            (0, b".text", 0x1000u32, 0x200u32, 0x6000_0020u32),
+            (1, b".data", 0x3000, 0x400, 0xc000_0040),
+        ] {
+            let section = oh + 240 + i * 40;
+            put(section, name);
+            for (at, value) in [(8, 4096), (12, rva), (16, 512), (20, offset), (36, flags)] {
+                put(section + at, &value.to_le_bytes());
+            }
+        }
+        // Entry at RVA 0x1000: call helper at RVA 0x1020, then return EAX to Session64 exit thunk.
+        put(0x200, &[0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3]);
+        // Helper at RVA 0x1020: verify PEB64.ImageBaseAddress via GS:[0x60], loop `loop_iters`,
+        // and return `exit_code` (or 1 if PEB64 image base were unexpectedly 0).
+        let mut helper = Vec::new();
+        helper.extend_from_slice(&[
+            0x65, 0x48, 0x8b, 0x14, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rdx, gs:[0x60]
+            0x48, 0x8b, 0x4a, 0x10, // mov rcx, [rdx+0x10]
+            0xb8,
+        ]);
+        helper.extend_from_slice(&exit_code.to_le_bytes()); // mov eax, exit_code
+        helper.extend_from_slice(&[
+            0x48, 0x85, 0xc9, // test rcx, rcx
+            0x75, 0x05, // jnz +5
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xb9,
+        ]);
+        helper.extend_from_slice(&loop_iters.to_le_bytes()); // mov ecx, loop_iters
+        helper.extend_from_slice(&[
+            0xff, 0xc9, // dec ecx
+            0x75, 0xfc, // jnz -4
+            0xc3, // ret
+        ]);
+        put(0x220, &helper);
+        file
+    }
+
+    fn synthetic_x86_64_ntdll() -> Vec<u8> {
+        let mut file = synthetic_pe64_executable(1, 0);
+        // Mark as DLL with a distinct preferred base.
+        file[0x96..0x98].copy_from_slice(&0x2002u16.to_le_bytes());
+        file[0xb0..0xb8].copy_from_slice(&(SYNTHETIC_PE64_BASE + 0x1000_0000).to_le_bytes());
+        // Export table at RVA 0x3100 (file offset 0x500) exporting KiUserExceptionDispatcher -> RVA 0x1060.
+        let export_dir = 0x98 + 112;
+        file[export_dir..export_dir + 8]
+            .copy_from_slice([0x3100u32, 0x80].map(u32::to_le_bytes).as_flattened());
+        file[0x510..0x528].copy_from_slice(
+            [1u32, 1, 1, 0x3130, 0x3134, 0x3138]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        file[0x530..0x538]
+            .copy_from_slice([0x1060u32, 0x3140].map(u32::to_le_bytes).as_flattened());
+        let name = b"KiUserExceptionDispatcher\0";
+        file[0x540..0x540 + name.len()].copy_from_slice(name);
+        file[0x260..0x262].copy_from_slice(&[0x0f, 0x0b]); // ud2
+        file
+    }
+
+    fn prepare_unified_wine_dist(root: &Path) -> std::path::PathBuf {
+        let real = wine::dist();
+        if real.join("lib/wine/x86_64-windows/ntdll.dll").is_file() {
+            return real;
+        }
+        let dist = root.join("unified-dist");
+        let native = dist.join("lib/wine/x86_64-windows");
+        let template = dist.join("share/hitode/prefix");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(native.join("ntdll.dll"), synthetic_x86_64_ntdll()).unwrap();
+        std::fs::create_dir_all(&template).unwrap();
+        for path in [
+            "lib/wine/i386-windows",
+            "lib/wine/i386-unix",
+            "share/wine",
+            "share/hitode/identity",
+            "share/hitode/prefix/drive_c",
+        ] {
+            let target = dist.join(path);
+            if !target.exists() {
+                std::os::unix::fs::symlink(real.join(path), &target).unwrap();
+            }
+        }
+        let actual = real.join("share/hitode/prefix");
+        for file in ["system.reg", "user.reg", "userdef.reg", "links.tsv"] {
+            std::fs::copy(actual.join(file), template.join(file)).unwrap();
+        }
+        dist
+    }
+
+    #[test]
+    #[ignore = "subprocess entry for live Win64 Session64 integration test"]
+    fn win64_session_child() {
+        let root = std::env::current_dir().unwrap();
+        let mode = std::fs::read_to_string(root.join("mode.txt")).unwrap();
+        let mode = mode.trim();
+        let dist = std::path::PathBuf::from(
+            std::fs::read_to_string(root.join("dist.txt"))
+                .unwrap()
+                .trim(),
+        );
+        let exe = root.join("guest64.exe");
+        let meta = crate::inspect_pe_file(&exe).unwrap().unwrap();
+        assert_eq!(meta.arch, crate::GuestArch::Amd64);
+        let data_dir = root.join("data");
+        let prefix = root.join("prefix");
+        let report_path = root.join(format!("report-{mode}.json"));
+
+        let observed: Arc<std::sync::Mutex<Vec<crate::WarmIndexHints>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observer_sink = observed.clone();
+
+        let mut options = Options::new(exe.clone(), data_dir.clone());
+        options.headless = true;
+        options.codepage = Some(1252);
+        options.wine_prefix = Some(prefix);
+        options.report = Some(report_path.clone());
+        options.seconds = Some(if mode == "timeout" { 0.05 } else { 20.0 });
+        options.warm_code_index_observer = Some(Arc::new(move |hints| {
+            observer_sink.lock().unwrap().push(hints.clone());
+        }));
+
+        if mode == "windowed" {
+            let wake = WakeEvent::new().unwrap();
+            let keys = Arc::new(KeyState::default());
+            let (worker, _ui) = frontend::channel(wake.clone(), keys.clone()).unwrap();
+            let mut background = adv_sync::background::Builder::new(wake.clone()).unwrap();
+            let sender = background
+                .sender_with_capacity_wake(4, 4, wake.clone())
+                .unwrap();
+            let mut service = background.start().unwrap();
+            let finished = run_execution(
+                &mut WineHost::default(),
+                &options,
+                &dist,
+                worker,
+                wake,
+                keys,
+                sender,
+            )
+            .expect("windowed Win64 run_execution should succeed");
+            service.shutdown();
+            assert_eq!(finished.exit_code, 42);
+            assert_eq!(
+                finished.summary.run.as_ref().map(|r| r.stop),
+                Some(adv_report::StopReason::GuestExit)
+            );
+            assert_eq!(
+                finished
+                    .summary
+                    .run
+                    .as_ref()
+                    .and_then(|r| r.exit_code.as_deref()),
+                Some("0x2a")
+            );
+            return;
+        }
+
+        let (code, summary, telemetry) = run_amd64_session(
+            &mut WineHost::default(),
+            &options,
+            &dist,
+            &meta,
+            None,
+            None,
+            Instant::now(),
+        )
+        .expect("live Win64 Session64 execution should succeed");
+
+        let report_text = std::fs::read_to_string(&report_path).unwrap();
+        assert!(
+            report_text.contains("\"guest_arch\": \"amd64\""),
+            "{report_text}"
+        );
+        let key_digest = telemetry.key_digest.expect("AMD64 code-index key digest");
+        std::fs::write(root.join("last-key.txt"), crate::hex_digest(&key_digest)).unwrap();
+        let observed_hints = observed.lock().unwrap().clone();
+
+        match mode {
+            "cold" => {
+                assert_eq!(code, 42);
+                assert_eq!(
+                    summary.run.as_ref().map(|r| r.stop),
+                    Some(adv_report::StopReason::GuestExit)
+                );
+                assert!(
+                    report_text.contains("\"stop_reason\": \"guest_exit\""),
+                    "{report_text}"
+                );
+                assert!(
+                    report_text.contains("\"guest_exit_code\": 42"),
+                    "{report_text}"
+                );
+                assert_eq!(telemetry.status, crate::CodeIndexLoadStatus::ColdMiss);
+                assert!(observed_hints.is_empty());
+                assert!(
+                    telemetry.persisted_entries.unwrap_or(0) >= 1,
+                    "cold AMD64 launch must persist observed target RVAs"
+                );
+            }
+            "warm" => {
+                assert_eq!(code, 42);
+                assert!(
+                    matches!(
+                        telemetry.status,
+                        crate::CodeIndexLoadStatus::WarmHit { entries } if entries >= 1
+                    ),
+                    "expected WarmHit, got {:?}",
+                    telemetry.status
+                );
+                let hints = telemetry
+                    .warm_hints
+                    .clone()
+                    .expect("warm hints must be populated");
+                assert!(!hints.is_empty());
+                assert!(
+                    hints
+                        .rvas()
+                        .iter()
+                        .all(|&rva| rva < u64::from(meta.size_of_image)),
+                    "warm hint RVAs must stay inside image bounds: {:?}",
+                    hints.rvas()
+                );
+                assert_eq!(observed_hints, vec![hints.clone()]);
+                let formatted = hints
+                    .rvas()
+                    .iter()
+                    .map(|rva| format!("{rva:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                std::fs::write(root.join("warm-rvas.txt"), formatted).unwrap();
+            }
+            "patched" => {
+                assert_eq!(code, 42);
+                assert_eq!(telemetry.status, crate::CodeIndexLoadStatus::ColdMiss);
+                assert!(observed_hints.is_empty());
+                assert!(telemetry.persisted_entries.unwrap_or(0) >= 1);
+            }
+            "timeout" => {
+                assert_eq!(code, 0);
+                assert!(
+                    report_text.contains("\"stop_reason\": \"time_limit\""),
+                    "{report_text}"
+                );
+                // Slicing through the helper loop must observe live RIP + stack caller return RVA.
+                assert!(telemetry.persisted_entries.unwrap_or(0) >= 2);
+            }
+            other => panic!("unexpected mode {other:?}"),
+        }
+    }
+
+    // spec: WINE-SES-1, WINE-SES-3
+    #[test]
+    fn win64_session_executes_pe32_plus_and_persists_code_index() {
+        let root = std::env::temp_dir().join(format!("adv-shell-win64-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let exe = root.join("guest64.exe");
+        std::fs::write(&exe, synthetic_pe64_executable(128, 42)).unwrap();
+        let meta = crate::inspect_pe_file(&exe).unwrap().unwrap();
+        assert_eq!(meta.arch, crate::GuestArch::Amd64);
+
+        // When the installed Wine dist is i386-only, verify crisp unified-dist error.
+        let real = wine::dist();
+        if !real.join("lib/wine/x86_64-windows/ntdll.dll").is_file() {
+            let mut opts = Options::new(exe.clone(), root.join("reject-data"));
+            opts.headless = true;
+            opts.codepage = Some(1252);
+            let err = run(&opts, &real).unwrap_err();
+            assert!(err.contains("AMD64 (PE32+)"), "{err}");
+            assert!(err.contains("unified Win64+WoW64"), "{err}");
+            assert!(err.contains("i386-only"), "{err}");
+        }
+
+        let unified = prepare_unified_wine_dist(&root);
+        std::fs::write(root.join("dist.txt"), unified.to_str().unwrap()).unwrap();
+
+        let run_child = |mode: &str| -> String {
+            std::fs::write(root.join("mode.txt"), mode).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "wine::tests::win64_session_child",
+                    "--nocapture",
+                ])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read_to_string(root.join("last-key.txt")).unwrap_or_default()
+        };
+
+        // 1. Cold PE32+ launch: boots Session64, executes real AMD64 code, returns 42, persists index.
+        let cold_key = run_child("cold");
+        let cache = crate::CodeIndexCache::open(
+            root.join("data/artifacts/code-index"),
+            crate::DEFAULT_MAX_CACHE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(cache.stats().unwrap().entries, 1);
+        let key1 = crate::CodeCacheKey::current(
+            crate::GuestArch::Amd64,
+            crate::hash_image_file(&exe).unwrap(),
+        );
+        assert_eq!(key1.hex_digest(), cold_key);
+        let saved = cache
+            .load_index(&key1)
+            .expect("persisted AMD64 TranslationIndex readable");
+        assert!(!saved.entries.is_empty());
+        assert!(
+            saved.entries.iter().all(|e| {
+                e.rva < u64::from(meta.size_of_image)
+                    && e.sample_count > 0
+                    && e.kind != crate::ENTRY_KIND_IMAGE_ENTRY
+                    && (e.flags & crate::ENTRY_FLAG_COMPILED) == 0
+            }),
+            "unexpected persisted AMD64 entries: {:?}",
+            saved.entries
+        );
+        let expected_hints = saved
+            .validate_for_image(&key1, &meta)
+            .expect("persisted AMD64 index must validate");
+        let expected_rvas = expected_hints
+            .rvas()
+            .iter()
+            .map(|rva| format!("{rva:#x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        // 2. Warm PE32+ launch: loads persisted index and delivers exact validated hints.
+        let warm_key = run_child("warm");
+        assert_eq!(warm_key, cold_key);
+        assert_eq!(
+            std::fs::read_to_string(root.join("warm-rvas.txt")).unwrap(),
+            expected_rvas
+        );
+
+        // 3. Windowed `run_execution` route also executes PE32+ cleanly and returns Finished.
+        run_child("windowed");
+
+        // 4. Patching 1 byte inside `.data` invalidates full SHA-256 key -> ColdMiss.
+        let mut patched = std::fs::read(&exe).unwrap();
+        patched[0x480] ^= 0x01;
+        std::fs::write(&exe, patched).unwrap();
+        let patched_key = run_child("patched");
+        assert_ne!(patched_key, cold_key);
+        assert_eq!(cache.stats().unwrap().entries, 2);
+
+        // 5. Long-running loop honors `--seconds` and captures multi-site RIP + stack caller RVAs.
+        std::fs::write(&exe, synthetic_pe64_executable(u32::MAX, 0)).unwrap();
+        let timeout_key = run_child("timeout");
+        let key3 = crate::CodeCacheKey::current(
+            crate::GuestArch::Amd64,
+            crate::hash_image_file(&exe).unwrap(),
+        );
+        assert_eq!(key3.hex_digest(), timeout_key);
+        let loop_index = cache.load_index(&key3).unwrap();
+        assert!(
+            loop_index
+                .entries
+                .iter()
+                .any(|e| e.kind == crate::ENTRY_KIND_CALLER_SITE && e.rva == 0x1005),
+            "expected helper call return RVA 0x1005 in {:?}",
+            loop_index.entries
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }

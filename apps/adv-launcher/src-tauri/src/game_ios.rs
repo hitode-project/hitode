@@ -135,7 +135,7 @@ impl Host {
 /// later is served from a background thread.
 pub fn prepare_jit() {
     fn report(result: Result<(), String>, started: Instant) {
-        let telemetry = adv_shell::code_pool_telemetry();
+        let telemetry = adv_shell::CodePoolTelemetry::from_runtime_snapshot();
         match result {
             Ok(()) => log::info!(
                 "JIT code pool ready in {:?}: {telemetry}",
