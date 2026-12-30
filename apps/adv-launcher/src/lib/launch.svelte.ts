@@ -409,7 +409,7 @@ export class LaunchFlow {
     }
     if (game?.offline) {
       if (game.offline === "disk") this.#blocked(t("所在磁盘未连接"), "access");
-      else this.#blocked(t("找不到文件夹"), "missing");
+      else this.#blocked(game.offline === "unlinked" ? t("尚未关联本机游戏文件夹") : t("找不到文件夹"), "missing");
       return;
     }
     if (!device.canLaunch) {

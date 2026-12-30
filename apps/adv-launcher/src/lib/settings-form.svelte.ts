@@ -175,7 +175,7 @@ export class GameForm {
       if (all.length === 0) return "";
       return all.length === 1 ? all[0]! : t("{0} 等 {1} 项", all[0]!, all.length);
     });
-    $effect(() => saveGameSetup(this.game.id, $state.snapshot(this.setup)));
+    $effect(() => saveGameSetup(game.id, $state.snapshot(this.setup)));
     $effect(() => {
       const incoming = gameOverrides(game.id);
       if (JSON.stringify(incoming) !== JSON.stringify(this.setup.overrides)) {

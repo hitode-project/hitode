@@ -785,8 +785,8 @@
               ><span class="paper">
                 <Cover {game} measure={ratio} lazy={i >= 24} windowed {scroller} />
                 {#if !(game.coverUrl ?? game.immersiveUrl)}<span class="fallback">{game.title}</span>{/if}
-                {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge"
-                    >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
+                {#if game.offline === "unlinked" || (prefs.dimOfflineCards && (game.offline || blocked))}<span class="badge"
+                    >{game.offline === "unlinked" ? t("未在本机") : blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
                   >{/if}
                 {#if captions}
                   <span class="caption" class:left={prefs.cardText === "left"} lang={textLang(game.title)}>{game.title}</span>
@@ -839,7 +839,9 @@
           <span class="info"
             ><b lang={textLang(game.title)} data-title={game.id}>{game.title}</b>
             <small>
-              {#if small.current}
+              {#if game.offline === "unlinked"}
+                {t("尚未关联本机游戏文件夹")}
+              {:else if small.current}
                 {lastPlayedLabel(game.lastPlayed, library.now)}
               {:else}
                 {[bylineLabel(game.brand, game.year), lastPlayedLabel(game.lastPlayed, library.now), playTimeLabel(game.playMinutes)]

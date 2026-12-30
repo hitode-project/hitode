@@ -6,7 +6,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { runs } from "../lib/launch.svelte";
-  import { cloudSync } from "../lib/save-sync.svelte";
+  import { cloudSync, lanSync } from "../lib/save-sync.svelte";
   import { popStar } from "../lib/star";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
@@ -25,7 +25,7 @@
   }
 </script>
 
-{#if unlinked || (variant !== "collage" && (game.offline || blocked))}
+{#if variant !== "collage" && (game.offline || blocked)}
   <div class="notice" class:phone role="status" style="margin-top: 22px">
     <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
     <div style="min-width: 0">
@@ -69,7 +69,11 @@
     </button>
   {:else if unlinked && !device.windowsNative && device.saveSync}
     <button class="ghost saves" aria-label={t("从已配对电脑获取…")} title={t("从已配对电脑获取…")}
-      onclick={() => nav.go({ name: "network" })}>
+      onclick={() => {
+        const peer = lanSync.computers[0];
+        if (peer) nav.go({ name: "network" }, { receivePeer: peer.deviceId });
+        else nav.go({ name: "save-sync" }, { onboarding: true });
+      }}>
       <Icon name="folder" /><span>{t("从已配对电脑获取…")}</span>
     </button>
   {:else if !unlinked && variant === "immersive" && device.saveSets}

@@ -179,6 +179,12 @@
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
             </button>
           {/if}
+          {#if game.offline === "unlinked"}
+            <button class="si" role="menuitem" disabled={!!library.relocating} onclick={() => { onclose(); void library.relocate(game.id); }}>
+              <span class="ic"><Icon name="folder" size={20} /></span>
+              <span>{t("关联本机文件夹…")}</span>
+            </button>
+          {/if}
           <button class="si" role="menuitem" onclick={() => cover = true}>
             <span class="ic"><Icon name="image" size={20} stroke={1.3} /></span>
             <span>{t("更换封面")}</span>

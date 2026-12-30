@@ -32,7 +32,7 @@
     overflow-y: auto;
     justify-content: safe center;
     text-align: center;
-    padding: 16px 24px clamp(16px, 8vh, 96px);
+    padding: 16px 24px calc(var(--safe-bottom) + clamp(16px, 8vh, 96px));
   }
   .actions .quiet { min-height: 40px; white-space: normal; color: var(--accent); }
   h2 {

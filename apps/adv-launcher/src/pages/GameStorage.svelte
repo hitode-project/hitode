@@ -40,6 +40,7 @@
   let problem = $state("");
   let exportedPath = $state<string | null>(null);
   const locationLabel = $derived(blocked ? "需要文件访问权限"
+    : game?.offline === "unlinked" ? "尚未关联本机游戏文件夹"
     : game?.offline === "disk" ? "所在磁盘未连接"
     : game?.offline ? location?.kind === "copy" ? "文件已移除" : "找不到文件夹"
     : location?.kind === "copy" ? "Hitode 内部副本" : location?.kind === "documents" ? "Hitode 文件夹" : "外部文件夹");
@@ -220,7 +221,7 @@
         </div>
       {:else if game.offline}
         {@const relocating = library.relocating === game.id}
-        <button class="primary" disabled={busy || relocating} onclick={() => void run(async () => { if (preview) game.path = "~/Games/" + game.title; await library.relocate(game.id); })}>{t("重新定位…")}</button>
+        <button class="primary" disabled={busy || relocating} onclick={() => void run(async () => { if (preview) game.path = "~/Games/" + game.title; await library.relocate(game.id); })}>{game.offline === "unlinked" ? t("关联本机文件夹…") : t("重新定位…")}</button>
       {:else if location}
         {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}

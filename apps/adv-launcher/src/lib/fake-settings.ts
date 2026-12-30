@@ -153,6 +153,18 @@ export function loadGameSetup(gameId: string, codepage: number): GameSetup {
   return { nativeCodepage: codepage, exes: list, exe: list[0] ?? "Game.exe", discs: [], fontFiles: [], overrides: {} };
 }
 
+/** Apply an entire import with a single storage write, preserving local-only setup fields. */
+export function saveGameOverrides(changes: Map<string, { codepage: number; overrides: Partial<GameValues> }>) {
+  if (!changes.size) return;
+  const next = new Map(setups);
+  for (const [id, { codepage, overrides }] of changes) {
+    next.set(id, { ...loadGameSetup(id, codepage), overrides });
+  }
+  localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(next)));
+  setups = next;
+  notifyOverrides();
+}
+
 export function saveGameSetup(gameId: string, setup: GameSetup): void {
   const value = structuredClone(setup);
   const saved = Object.fromEntries(setups);

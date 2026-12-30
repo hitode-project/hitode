@@ -96,7 +96,8 @@ consent and Windows save permissions. Keep it private. Import merges by
 work key and keeps installed folders and executables.
 
 A game received before its files appears as unlinked. Select its local
-folder or use the folder button in the library toolbar to review scan matches. Confirming a batch keeps
+folder or use **Scan a folder to link games** in the library to review
+matches. Confirming a batch keeps
 each game’s ID and history. Matching uses the executable fingerprint first,
 then linked titles and executable names. Ambiguous matches are omitted.
 
@@ -206,8 +207,8 @@ leaves the installed tool intact.
 The Anki controls here use the same deck and connection as **Dictionaries & glossary**,
 where **Paste and look up** searches from the start of the clipboard text.
 
-Use **Create desktop shortcut** in the game menu or game settings to add a link with the main
-program’s icon. A number distinguishes duplicate names. Use **Copy launch command**
+Use **Create desktop shortcut** in the game menu or game settings to add a link
+with the main program’s icon. A number distinguishes duplicate names. Use **Copy launch command**
 for another launcher. The command uses
 `--launch` with the registered game ID and follows the ordinary save preflight.
 It always uses the current main program. A path or extra arguments on this

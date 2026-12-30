@@ -10,7 +10,7 @@
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
-  import EmptyStack from "../components/EmptyStack.svelte";
+  import EmptyLibrary from "../components/EmptyLibrary.svelte";
   import LibraryFilters from "../components/LibraryFilters.svelte";
   import LibraryGrid from "../components/LibraryGrid.svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
@@ -233,13 +233,7 @@
   <UnsentNotice />
   <AndroidStorageBanner />
   {@render categories()}
-  <main class="empty">
-    <EmptyStack />
-    <h2>{t("添加游戏文件夹")}</h2>
-    <div class="empty-actions">
-      <AddGameButton />
-    </div>
-  </main>
+  <EmptyLibrary />
 {:else}
   <header class="top" class:floating class:searching class:over-art={overArt} bind:this={toolbar} inert={!!current}>
     <h1 class:sr={floating}>{t("游戏库")}</h1>
@@ -301,6 +295,11 @@
     class:occluded={!!current && !floating} inert={!!current} bind:this={grid}
     onscroll={(event) => scrollTop = Math.max(0, event.currentTarget.scrollTop)}
     use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
+    {#if library.games.some(g => g.offline === "unlinked")}
+      <button class="quiet match" onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}>
+        <Icon name="folder" size={16} /> {t("扫描文件夹并关联游戏…")}
+      </button>
+    {/if}
     <LibraryGrid phone {size} {items} {filter} query={search} bind:preview
       onhold={(id) => (manageId = id)} onpick={(game) => openDetail(game.id)} />
   </main>
@@ -586,33 +585,10 @@
     overflow: hidden auto;
     padding: 0 20px calc(var(--safe-bottom) + 24px);
   }
+  .grid-wrap .match { display: flex; gap: 8px; align-items: center; min-height: 44px; color: var(--accent); }
   .grid-wrap.occluded {
     visibility: hidden;
   }
-  .empty {
-    flex: 1 1 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-    padding: 0 24px calc(var(--safe-bottom) + 96px);
-  }
-  .empty h2 {
-    margin: 0;
-    font-size: 24px;
-    line-height: 1.3;
-    font-weight: 600;
-  }
-  .empty-actions {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    margin-top: 28px;
-  }
-
   .page {
     position: absolute;
     inset: 0;
