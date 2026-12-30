@@ -1,0 +1,564 @@
+//! Committed file extents, keyed by (device, inode, file offset). SparseMemory
+//! does not expose host mappings. Only stores to live shared aliases trap.
+use super::*;
+use crate::memory::{self, amd64::permissions};
+use adv_machine::amd64::{Fault, MemoryError, PAGE, RW, Stop64, Vm64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::FileExt,
+    },
+    sync::Arc,
+};
+
+type Identity = (u64, u64);
+pub(crate) const RESERVE: u32 = 0x0400_0000;
+
+pub(crate) struct View {
+    pub protection: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub source: Option<Arc<File>>,
+    pub files: Vec<Backing>,
+    pub pages: BTreeMap<u64, u32>,
+    pub private: BTreeSet<u64>,
+}
+
+impl View {
+    pub fn new(protection: u32, flags: u32, offset: u64, length: u64) -> Self {
+        Self {
+            protection,
+            flags,
+            offset,
+            length,
+            source: None,
+            files: Vec::new(),
+            pages: BTreeMap::new(),
+            private: BTreeSet::new(),
+        }
+    }
+    pub fn validate(&self, prot: u32) -> Result<(), Status> {
+        if self.flags & 0x100_0000 == 0
+            && memory::protection_caps(prot)? & !memory::protection_caps(self.protection)? != 0
+        {
+            return Err(memory::SECTION_PROTECTION);
+        }
+        Ok(())
+    }
+    pub fn set(&mut self, range: std::ops::Range<u64>, prot: u32) {
+        for page in range.step_by(PAGE as usize) {
+            self.pages.insert(page, prot);
+        }
+    }
+    fn copy_on_write(&self, page: u64) -> bool {
+        let initial = if self.flags & 0x100_0000 != 0 {
+            0
+        } else {
+            self.protection
+        };
+        let protection = self.pages.get(&page).copied().unwrap_or(initial);
+        protection & (memory::PAGE_WRITECOPY | memory::PAGE_EXECUTE_WRITECOPY) != 0
+    }
+    pub fn commit(
+        &mut self,
+        vm: &mut Vm64,
+        base: u64,
+        start: u64,
+        size: u64,
+        prot: u32,
+    ) -> Result<(), Status> {
+        self.validate(prot)?;
+        let perm = permissions(prot)?;
+        let file = self.source.as_ref().unwrap();
+        let mut cursor = start;
+        while cursor < start + size {
+            let page = GuestVa(base + cursor);
+            let end = (vm.run_end(page).0 - base).min(start + size);
+            if vm.memory.page_permissions(page.0).is_none() {
+                let offset = self.offset + cursor;
+                let len = end - cursor;
+                let bytes = crate::section::read_fd_range(file.as_raw_fd(), offset, len as usize)
+                    .map_err(|_| status::INVALID_VIEW_SIZE)?;
+                vm.commit(page, len, RW).map_err(|_| status::NO_MEMORY)?;
+                write(&mut vm.memory, page.0, &bytes)?;
+                self.files.push(Backing::new(
+                    page.0,
+                    file.clone(),
+                    offset,
+                    bytes,
+                    self.flags & RESERVE != 0,
+                    perm.write,
+                ));
+            }
+            cursor = end;
+        }
+        vm.protect_guarded(
+            GuestVa(base + start),
+            size,
+            perm,
+            prot & memory::PAGE_GUARD != 0,
+        )
+        .map_err(|_| status::NOT_COMMITTED)?;
+        self.set(base + start..base + start + size, prot);
+        Ok(())
+    }
+}
+
+pub(crate) struct Backing {
+    pub at: u64,
+    pub file: Arc<File>,
+    identity: Option<Identity>,
+    pub offset: u64,
+    pub original: Vec<u8>,
+    server: Option<Arc<adv_cpu::shared_memory::SharedAllocation>>,
+}
+impl Backing {
+    pub fn new(
+        at: u64,
+        file: Arc<File>,
+        offset: u64,
+        original: Vec<u8>,
+        server: bool,
+        writable: bool,
+    ) -> Self {
+        let identity = crate::journal::fd_file_id(file.as_raw_fd());
+        let server = if server && !original.is_empty() {
+            adv_cpu::shared_memory::SharedAllocation::map_file(
+                file.as_fd(),
+                offset,
+                original.len(),
+                writable,
+            )
+            .ok()
+        } else {
+            None
+        };
+        Self {
+            at,
+            file,
+            identity,
+            offset,
+            original,
+            server,
+        }
+    }
+}
+
+struct Change {
+    file: Arc<File>,
+    offset: u64,
+    at: u64,
+    bytes: Vec<u8>,
+}
+/// A flush requested for one view or file reports that object's error.
+/// Ordering boundaries merely make prior writes visible when possible.
+#[derive(Clone, Copy)]
+pub enum FlushScope {
+    Ordering,
+    View(GuestVa),
+    File(Identity),
+}
+
+impl FlushScope {
+    pub(crate) fn reported_status(self, status: Status) -> Status {
+        match self {
+            Self::Ordering => 0,
+            _ => status,
+        }
+    }
+
+    pub fn for_syscall(m: &Machine64, env: &mut Env<'_>, number: u32) -> Self {
+        let r = &m.state.regs;
+        match SYSCALLS[number as usize].0 {
+            "NtFlushBuffersFile" => server::handle_fd(env, r[10] as u32)
+                .ok()
+                .and_then(|fd| crate::journal::fd_file_id(fd.fd))
+                .map_or(Self::Ordering, Self::File),
+            name @ ("NtFlushVirtualMemory" | "NtUnmapViewOfSection" | "NtProtectVirtualMemory") => {
+                let addr = if name == "NtUnmapViewOfSection" {
+                    r[2]
+                } else {
+                    wide(&m.vm.memory, r[2]).unwrap_or(0)
+                };
+                m.vm.region(GuestVa(addr))
+                    .0
+                    .map_or(Self::Ordering, Self::View)
+            }
+            _ => Self::Ordering,
+        }
+    }
+}
+
+pub struct Writeback {
+    done: Vec<Change>,
+    pub status: Status,
+}
+
+impl Process64 {
+    pub fn view_writes(
+        &self,
+        vm: &Vm64,
+    ) -> Result<Option<impl FnOnce() -> Writeback + Send + use<>>, Status> {
+        self.view_writes_for(vm, FlushScope::Ordering)
+    }
+
+    pub fn view_writes_for(
+        &self,
+        vm: &Vm64,
+        scope: FlushScope,
+    ) -> Result<Option<impl FnOnce() -> Writeback + Send + use<>>, Status> {
+        let mut changes = Vec::new();
+        let mut page = [0; PAGE as usize];
+        for (&base, view) in &self.views {
+            if matches!(scope,FlushScope::View(target) if base!=target) {
+                continue;
+            }
+            for b in &view.files {
+                if matches!(scope,FlushScope::File(id) if b.identity!=Some(id)) {
+                    continue;
+                }
+                for (i, old) in b.original.chunks(PAGE as usize).enumerate() {
+                    let offset = i as u64 * PAGE;
+                    let at = b.at + offset;
+                    if view.private.contains(&at)
+                        || view.copy_on_write(at)
+                        || !vm.memory.page_permissions(at).is_some_and(|p| p.write)
+                    {
+                        continue;
+                    }
+                    let bytes = &mut page[..old.len()];
+                    vm.memory.read(at, bytes).map_err(|_| ACCESS_VIOLATION)?;
+                    if bytes == old {
+                        continue;
+                    }
+                    let mut start = 0;
+                    while start < bytes.len() {
+                        if bytes[start] == old[start] {
+                            start += 1;
+                            continue;
+                        }
+                        let mut end = start + 1;
+                        while end < bytes.len() && bytes[end] != old[end] {
+                            end += 1;
+                        }
+                        changes.push(Change {
+                            file: b.file.clone(),
+                            offset: b.offset + offset + start as u64,
+                            at: at + start as u64,
+                            bytes: bytes[start..end].to_vec(),
+                        });
+                        start = end;
+                    }
+                }
+            }
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(move || {
+            let mut result = Writeback {
+                done: Vec::new(),
+                status: 0,
+            };
+            for mut change in changes {
+                let mut n = 0;
+                while n < change.bytes.len() {
+                    match change
+                        .file
+                        .write_at(&change.bytes[n..], change.offset + n as u64)
+                    {
+                        Ok(0) => {
+                            result.status = 0xc000_007f;
+                            break;
+                        }
+                        Ok(count) => n += count,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            result.status = crate::file::write_error();
+                            break;
+                        }
+                    }
+                }
+                if n != 0 {
+                    change.bytes.truncate(n);
+                    result.done.push(change);
+                }
+            }
+            result.status = scope.reported_status(result.status);
+            result
+        }))
+    }
+
+    pub fn acknowledge(&mut self, done: Writeback) {
+        for change in done.done {
+            if let Some((_, view)) = self.views.range_mut(..=GuestVa(change.at)).next_back()
+                && let Some(b) = view.files.iter_mut().find(|b| {
+                    Arc::ptr_eq(&b.file, &change.file)
+                        && change.at >= b.at
+                        && change.at < b.at + b.original.len() as u64
+                })
+            {
+                let pos = (change.at - b.at) as usize;
+                b.original[pos..pos + change.bytes.len()].copy_from_slice(&change.bytes);
+            }
+        }
+    }
+
+    pub(super) fn update_views(
+        &mut self,
+        mem: &mut SparseMemory,
+        id: Identity,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), Status> {
+        self.propagate(mem, id, offset, bytes, true)
+    }
+
+    fn propagate(
+        &mut self,
+        mem: &mut SparseMemory,
+        id: Identity,
+        offset: u64,
+        bytes: &[u8],
+        ack: bool,
+    ) -> Result<(), Status> {
+        for v in self.views.values_mut() {
+            for b in v.files.iter_mut().filter(|b| b.identity == Some(id)) {
+                let mut first = b.offset.max(offset);
+                let end = (b.offset + b.original.len() as u64).min(offset + bytes.len() as u64);
+                while first < end {
+                    let at = b.at + first - b.offset;
+                    let page = at & !(PAGE - 1);
+                    let n = (end - first).min(page + PAGE - at) as usize;
+                    let pos = (first - b.offset) as usize;
+                    let input = &bytes[(first - offset) as usize..][..n];
+                    first += n as u64;
+                    if v.private.contains(&page) {
+                        continue;
+                    }
+                    let Some(perm) = mem.page_permissions(at) else {
+                        continue;
+                    };
+                    if !perm.write {
+                        mem.protect(page, PAGE, RW).map_err(|_| ACCESS_VIOLATION)?;
+                    }
+                    let result = write(mem, at, input);
+                    if !perm.write {
+                        mem.protect(page, PAGE, perm)
+                            .map_err(|_| ACCESS_VIOLATION)?;
+                    }
+                    result?;
+                    if ack || !perm.write {
+                        b.original[pos..pos + n].copy_from_slice(input);
+                    }
+                    if !ack
+                        && let Some(server) = &b.server
+                        && server.writable()
+                    {
+                        server.store_bytes(pos, input);
+                        b.original[pos..pos + n].copy_from_slice(input);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tracks_store(&self, addr: u64, size: u64) -> bool {
+        let end = addr.saturating_add(size);
+        self.views
+            .values()
+            .flat_map(|v| &v.files)
+            .any(|b| b.at < end && addr < b.at + b.original.len() as u64)
+    }
+
+    /// Publish a service write before exposing its completion to a guest.
+    pub fn write_guest(
+        &mut self,
+        mem: &mut SparseMemory,
+        addr: u64,
+        bytes: &[u8],
+    ) -> Result<(), Status> {
+        write(mem, addr, bytes)?;
+        self.store(mem, addr, bytes)
+    }
+
+    // Both CPU stores and writes through a native memory service detach
+    // exactly the written copy-on-write pages.
+    pub(super) fn store(
+        &mut self,
+        mem: &mut SparseMemory,
+        mut addr: u64,
+        mut bytes: &[u8],
+    ) -> Result<(), Status> {
+        while !bytes.is_empty() {
+            let page = addr & !(PAGE - 1);
+            let n = bytes.len().min((page + PAGE - addr) as usize);
+            if let Some((base, view)) = self.views.range_mut(..=GuestVa(addr)).next_back()
+                && addr - base.0 < view.length
+                && !view.private.contains(&page)
+            {
+                if view.copy_on_write(page) {
+                    view.private.insert(page);
+                } else if let Some(b) = view
+                    .files
+                    .iter()
+                    .find(|b| addr >= b.at && addr - b.at < b.original.len() as u64)
+                    && let Some(id) = b.identity
+                {
+                    let offset = b.offset + (addr - b.at);
+                    self.propagate(mem, id, offset, &bytes[..n], false)?;
+                }
+            }
+            bytes = &bytes[n..];
+            addr += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Retry a store to an aliased page for one instruction with its guest
+    /// permissions restored. Publish it before the next instruction can read.
+    pub fn execute(&mut self, m: &mut Machine64) -> Result<Stop64, Status> {
+        use adv_cpu::backend::SharedReadView;
+        let mut watched = BTreeMap::new();
+        let mut external = Vec::new();
+        for view in self.views.values() {
+            for b in &view.files {
+                let Some(id) = b.identity else { continue };
+                let shared = b.server.is_some()
+                    || self.views.values().flat_map(|v| &v.files).any(|peer| {
+                        peer.at != b.at
+                            && peer.identity == Some(id)
+                            && peer.offset < b.offset + b.original.len() as u64
+                            && b.offset < peer.offset + peer.original.len() as u64
+                    });
+                for offset in (0..b.original.len()).step_by(PAGE as usize) {
+                    let at = b.at + offset as u64;
+                    if view.private.contains(&at) || (!shared && !view.copy_on_write(at)) {
+                        continue;
+                    }
+                    if let Some(server) = &b.server {
+                        let n = (b.original.len() - offset).min(PAGE as usize);
+                        let mut bytes = [0u8; PAGE as usize];
+                        server.copy_into(offset, &mut bytes[..n]);
+                        if bytes[..n] != b.original[offset..offset + n] {
+                            external.push((id, b.offset + offset as u64, bytes[..n].to_vec()));
+                        }
+                    }
+                    if let Some(perm) = m.vm.memory.page_permissions(at)
+                        && perm.write
+                    {
+                        watched.insert(at, perm);
+                    }
+                }
+            }
+        }
+        for (id, offset, bytes) in external {
+            self.update_views(&mut m.vm.memory, id, offset, &bytes)?;
+        }
+        if watched.is_empty() {
+            return Ok(m.run_until_exit());
+        }
+        for (&at, &permissions) in &watched {
+            let mut perm = permissions;
+            perm.write = false;
+            m.vm.memory
+                .protect(at, PAGE, perm)
+                .map_err(|_| ACCESS_VIOLATION)?;
+        }
+        let stop = m.run_until_exit();
+        for (&at, &perm) in &watched {
+            m.vm.memory
+                .protect(at, PAGE, perm)
+                .map_err(|_| ACCESS_VIOLATION)?;
+        }
+        let Stop64::Fault(Fault::Write(MemoryError::PermissionDenied { address, .. })) = stop
+        else {
+            return Ok(stop);
+        };
+        let page = address & !(PAGE - 1);
+        if !watched.contains_key(&page) {
+            return Ok(stop);
+        }
+        let before = watched
+            .range(page.saturating_sub(PAGE)..=page + PAGE)
+            .map(|(&at, _)| Ok((at, read::<4096>(&m.vm.memory, at)?)))
+            .collect::<Result<Vec<_>, Status>>()?;
+        let stop = m.run(1);
+        for (at, old) in before {
+            let bytes = read::<4096>(&m.vm.memory, at)?;
+            if let Some(first) = bytes.iter().zip(&old).position(|(a, b)| a != b) {
+                let last = bytes.iter().zip(&old).rposition(|(a, b)| a != b).unwrap();
+                self.store(&mut m.vm.memory, at + first as u64, &bytes[first..=last])?;
+            } else if page == at
+                && matches!(stop, Stop64::Budget)
+                && let Some((_, view)) = self.views.range_mut(..=GuestVa(at)).next_back()
+                && view.copy_on_write(at)
+            {
+                view.private.insert(at);
+            }
+        }
+        Ok(stop)
+    }
+}
+
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    // spec: NT-FILE-1, NT-SYS-2
+    #[test]
+    fn writeback_acknowledges_only_completed_ranges() {
+        let (mut machine, mut process, _) = crate::process::amd64::tests::syscall_fixture(1);
+        let base = GuestVa(machine.state.regs[4]);
+        let path = std::env::temp_dir().join(format!("adv-view-test-{}", std::process::id()));
+        let file = Arc::new(
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+        );
+        let read_only = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        let mut view = View::new(memory::PAGE_READWRITE, 0, 0, 2 * PAGE);
+        for (offset, fd) in [(0, file.clone()), (PAGE, read_only)] {
+            view.files.push(Backing::new(
+                base.0 + offset,
+                fd,
+                offset,
+                vec![0; 8],
+                false,
+                true,
+            ));
+            machine
+                .vm
+                .memory
+                .write(base.0 + offset, b"modified")
+                .unwrap();
+        }
+        process.views.insert(base, view);
+        let run = process
+            .view_writes_for(&machine.vm, FlushScope::View(base))
+            .unwrap()
+            .unwrap();
+        let result = run();
+        assert_ne!(result.status, 0);
+        assert_eq!(result.done.len(), 1);
+        process.acknowledge(result);
+        process.views.get_mut(&base).unwrap().files[1].file = file.clone();
+        let retry = process.view_writes(&machine.vm).unwrap().unwrap()();
+        assert_eq!(retry.status, 0);
+        assert_eq!(retry.done.len(), 1);
+        assert_eq!(retry.done[0].offset, PAGE);
+        process.acknowledge(retry);
+        assert!(process.view_writes(&machine.vm).unwrap().is_none());
+        let mut bytes = [0; 8];
+        file.read_exact_at(&mut bytes, PAGE).unwrap();
+        assert_eq!(&bytes, b"modified");
+    }
+}

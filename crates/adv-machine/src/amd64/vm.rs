@@ -91,13 +91,25 @@ impl Vm64 {
         upper: u64,
         alignment: u64,
     ) -> Result<GuestVa, MemoryError> {
-        if alignment < GRANULE || !alignment.is_power_of_two() {
+        self.reserve_in(placement, size, GRANULE..upper, alignment)
+    }
+
+    pub fn reserve_in(
+        &mut self,
+        placement: Placement,
+        size: u64,
+        range: Range<u64>,
+        alignment: u64,
+    ) -> Result<GuestVa, MemoryError> {
+        let upper = range.end;
+        let lower = range.start.max(GRANULE);
+        if lower >= END || alignment < GRANULE || !alignment.is_power_of_two() {
             return Err(MemoryError::InvalidPageRange);
         }
         let upper = upper.min(END);
         let size = pages(GuestVa(0), size)?.end;
         let fits = |start: u64| {
-            start >= GRANULE
+            start >= lower
                 && start.is_multiple_of(alignment)
                 && start <= upper
                 && size <= upper - start
@@ -130,7 +142,7 @@ impl Vm64 {
                 high.saturating_sub(size) & !(alignment - 1)
             }
             _ => {
-                let mut low = alignment;
+                let mut low = lower.next_multiple_of(alignment);
                 for (&base, r) in self.reservations.range(..upper) {
                     if size <= base.saturating_sub(low) {
                         break;

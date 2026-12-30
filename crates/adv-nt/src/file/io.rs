@@ -252,7 +252,7 @@ pub(super) fn add_completion(
 
 /// Signal an I/O event as NtSetEvent and NtResetEvent would; like the
 /// server's own reply, an event that rejects the operation is no I/O failure.
-pub(super) fn event_op(env: &mut Env<'_>, handle: u32, op: i32) -> Result<(), Error> {
+pub(crate) fn event_op(env: &mut Env<'_>, handle: u32, op: i32) -> Result<(), Error> {
     match crate::sync::signal(env, handle, op) {
         Ok(_) | Err(Error::Status(_)) => Ok(()),
         Err(error) => Err(error),
@@ -329,13 +329,13 @@ pub(super) fn server_write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         request.r#async[24..32].copy_from_slice(&u64::from(apc).to_le_bytes());
         request.r#async[32..40].copy_from_slice(&u64::from(context).to_le_bytes());
         let mut bytes = vec![0; length as usize];
-        env.cpu
-            .read(buffer, &mut bytes)
-            .map_err(|_| status::ACCESS_VIOLATION)?;
+        if env.cpu.read(buffer, &mut bytes).is_err() {
+            return Err(super::invalid_write_buffer(env, event));
+        }
         let (reply, _) = server::request(env, &mut request, &[&bytes], &mut [])?;
         if reply.header.error == PENDING {
             nsi::serve(env)?;
-        } else if reply.wait != 0 {
+        } else if reply.wait != 0 && reply.header.error == 0 {
             write_u32(env, io, reply.header.error)?;
             write_u32(env, io + 4, reply.size)?;
         }
@@ -474,6 +474,12 @@ pub(super) fn server_ioctl(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 #[derive(Default)]
 struct AsyncReads(std::collections::HashMap<u32, (u32, u32)>);
+
+pub(crate) fn forget_read(env: &mut Env<'_>, io: u32) {
+    if let Some(reads) = env.ext.try_get_mut::<AsyncReads>() {
+        reads.0.remove(&io);
+    }
+}
 
 /// The system APC completing server-side I/O or a directory notification.
 pub fn complete_async(env: &mut Env<'_>, call: &[u8; 64]) -> Result<[u8; 40], Error> {
@@ -625,6 +631,31 @@ fn fd_access(env: &mut Env<'_>, handle: u32, wanted: u32) -> Result<server::Hand
     Ok(fd)
 }
 
+pub(crate) fn flush_fd(fd: std::os::fd::RawFd, kind: i32) -> u32 {
+    #[cfg(not(target_os = "macos"))]
+    let _ = kind;
+    // HOST-SAVE-3: on macOS, explicit NtFlushBuffersFile on regular files
+    // requests F_FULLFSYNC (falling back to fsync only if unsupported).
+    #[cfg(target_os = "macos")]
+    let ok = if kind == 1 {
+        // SAFETY: `fd` is a live regular file descriptor; F_FULLFSYNC takes no arg.
+        if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } != -1 {
+            true
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            matches!(err, Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY))
+                && unsafe { libc::fsync(fd) } == 0
+        }
+    } else {
+        // SAFETY: the server descriptor is live for this call.
+        unsafe { libc::fsync(fd) == 0 }
+    };
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the server descriptor is live for this call.
+    let ok = unsafe { libc::fsync(fd) == 0 };
+    if ok { 0 } else { write_error() }
+}
+
 /// NtFlushBuffersFile(handle, *io).
 pub fn flush(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     flush_ex(env, &[args[0], 0, 0, 0, args[1]])
@@ -644,26 +675,7 @@ pub fn flush_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     match fd {
         Ok(fd) if matches!(fd.kind, 1 | 2 | 5) => {
-            // HOST-SAVE-3: on macOS, explicit NtFlushBuffersFile on regular files
-            // requests F_FULLFSYNC (falling back to fsync only if unsupported).
-            #[cfg(target_os = "macos")]
-            let ok = if fd.kind == 1 {
-                // SAFETY: `fd.fd` is a live regular file descriptor; F_FULLFSYNC takes no arg.
-                if unsafe { libc::fcntl(fd.fd, libc::F_FULLFSYNC) } != -1 {
-                    true
-                } else {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    matches!(err, Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY))
-                        && unsafe { libc::fsync(fd.fd) } == 0
-                }
-            } else {
-                // SAFETY: the server descriptor is live for this call.
-                unsafe { libc::fsync(fd.fd) == 0 }
-            };
-            #[cfg(not(target_os = "macos"))]
-            // SAFETY: the server descriptor is live for this call.
-            let ok = unsafe { libc::fsync(fd.fd) == 0 };
-            let code = if ok { 0 } else { write_error() };
+            let code = flush_fd(fd.fd, fd.kind);
             drop(fd);
             match set_iosb(env, io, code, 0) {
                 Ok(()) => Outcome::Return(code),

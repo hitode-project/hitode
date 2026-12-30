@@ -23,7 +23,7 @@ pub fn set_locales(ext: &mut adv_machine::Ext, system: u32, region: u32) {
     ext.insert(UiLanguage(region as u16));
 }
 
-const SYSTEM_DIRECTORY: &str = r"\??\C:\windows\system32\";
+pub(crate) const SYSTEM_DIRECTORY: &str = r"\??\C:\windows\system32\";
 const SORTING_DIRECTORY: &str = r"\??\C:\windows\globalization\sorting\";
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -55,13 +55,16 @@ pub fn initialize(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let view = section::map_read_only(env, mapping);
         server::close(env, mapping)?;
         write_u32(env, base, view?.0)?;
-        let locale = env
-            .ext
-            .try_get::<DefaultLocales>()
-            .map_or(env.ext.get::<Locale>().0, |locales| locales.0[0]);
+        let locale = system_locale(env);
         write_u32(env, lcid, locale)?;
         Ok(())
     })())
+}
+
+pub(crate) fn system_locale(env: &Env<'_>) -> u32 {
+    env.ext
+        .try_get::<DefaultLocales>()
+        .map_or(env.ext.get::<Locale>().0, |locales| locales.0[0])
 }
 
 /// NtQueryDefaultLocale(user, *lcid)
@@ -81,29 +84,7 @@ pub fn section(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         unreachable!()
     };
     status::finish((|| {
-        let mut attributes = Attributes {
-            security: Vec::new(),
-            root: 0,
-            attributes: 0,
-            name: Some(section_name(kind, id)?.encode_utf16().collect()),
-        };
-        let mapping = match section::open_mapping(env, SECTION_MAP_READ, &attributes) {
-            Ok(mapping) => mapping,
-            Err(Error::Status(_)) => {
-                let name = file_name(kind, id).ok_or(status::OBJECT_NAME_NOT_FOUND)?;
-                let directory = if kind == NLS_SECTION_SORTKEYS {
-                    SORTING_DIRECTORY
-                } else {
-                    SYSTEM_DIRECTORY
-                };
-                let file = open_data_file(env, &format!("{directory}{name}.nls"))?;
-                attributes.attributes = OBJ_OPENIF | OBJ_PERMANENT;
-                let mapping = create_section(env, Some(&attributes), file);
-                server::close(env, file)?;
-                mapping?.0
-            }
-            Err(error) => return Err(error),
-        };
+        let mapping = open_nls(env, kind, id)?;
         let view = section::map_read_only(env, mapping);
         server::close(env, mapping)?;
         let (view_base, view_size) = view?;
@@ -113,7 +94,34 @@ pub fn section(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })())
 }
 
-fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error> {
+pub(crate) fn open_nls(env: &mut Env<'_>, kind: u32, id: u32) -> Result<u32, Error> {
+    let mut attributes = Attributes {
+        security: Vec::new(),
+        root: 0,
+        attributes: 0,
+        name: Some(section_name(kind, id)?.encode_utf16().collect()),
+    };
+    let mapping = match section::open_mapping(env, SECTION_MAP_READ, &attributes) {
+        Ok(mapping) => mapping,
+        Err(Error::Status(_)) => {
+            let name = file_name(kind, id).ok_or(status::OBJECT_NAME_NOT_FOUND)?;
+            let directory = if kind == NLS_SECTION_SORTKEYS {
+                SORTING_DIRECTORY
+            } else {
+                SYSTEM_DIRECTORY
+            };
+            let file = open_data_file(env, &format!("{directory}{name}.nls"))?;
+            attributes.attributes = OBJ_OPENIF | OBJ_PERMANENT;
+            let mapping = create_section(env, Some(&attributes), file);
+            server::close(env, file)?;
+            mapping?.0
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(mapping)
+}
+
+pub(crate) fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error> {
     file::open_path(
         env,
         name.encode_utf16().collect(),
@@ -123,7 +131,7 @@ fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error> {
     )
 }
 
-fn create_section(
+pub(crate) fn create_section(
     env: &mut Env<'_>,
     attributes: Option<&Attributes>,
     file: u32,

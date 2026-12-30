@@ -197,6 +197,15 @@ impl Call {
     /// Transfer the result to the caller while restoring the
     /// original ABI's nonvolatiles and performing the caller-facing RET.
     pub fn finish<C>(self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+        self.resume(machine, None)
+    }
+
+    /// A SYSCALL returns at the following instruction without a caller-facing RET.
+    pub fn resume<C>(
+        self,
+        machine: &mut Machine64<C>,
+        syscall_pc: Option<u64>,
+    ) -> Result<(), MemoryError> {
         let mut next = machine.state.clone();
         let mem = &mut machine.vm.memory;
         if let Some((result, buffer)) = self.result {
@@ -212,10 +221,15 @@ impl Call {
             mem.read(at, &mut data[..size])?;
             write(&mut next, mem, loc, &data[..size])?;
         }
-        let mut ret = [0; 8];
-        mem.read(self.rsp, &mut ret)?;
-        next.rip = u64::from_le_bytes(ret);
-        next.regs[RSP] = self.rsp + 8;
+        if let Some(pc) = syscall_pc {
+            next.rip = pc;
+            next.regs[RSP] = self.rsp;
+        } else {
+            let mut ret = [0; 8];
+            mem.read(self.rsp, &mut ret)?;
+            next.rip = u64::from_le_bytes(ret);
+            next.regs[RSP] = self.rsp + 8;
+        }
         next.abi = self.abi;
         machine.state = next;
         Ok(())

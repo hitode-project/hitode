@@ -20,10 +20,23 @@ pub fn read_u32(env: &Env<'_>, address: u32) -> Result<u32, Status> {
         .map_err(|_| status::ACCESS_VIOLATION)
 }
 
+/// Native I/O status fields written by shared service bodies, keyed by
+/// the address of each aligned scratch word.
+#[derive(Default)]
+pub(crate) struct IoWrites(pub std::collections::BTreeMap<u32, bool>);
+
 pub fn write_u32(env: &mut Env<'_>, address: u32, value: u32) -> Result<(), Status> {
     env.cpu
         .write_u32(address, value)
-        .map_err(|_| status::ACCESS_VIOLATION)
+        .map_err(|_| status::ACCESS_VIOLATION)?;
+    if let Some(mark) = env
+        .ext
+        .try_get_mut::<IoWrites>()
+        .and_then(|io| io.0.get_mut(&address))
+    {
+        *mark = true;
+    }
+    Ok(())
 }
 
 pub fn read_bytes(env: &Env<'_>, address: u32, length: u32) -> Result<Vec<u8>, Status> {
@@ -158,7 +171,7 @@ pub fn open_directory(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
 
 /// Serializes one `object_type_info` server entry into a guest
 /// `OBJECT_TYPE_INFORMATION` (96 bytes) followed by its NUL-terminated UTF-16 name.
-fn write_object_type_entry(src: &[u8], guest_addr: u32, dst: &mut [u8]) -> u32 {
+pub(crate) fn write_object_type_entry(src: &[u8], guest_addr: u32, dst: &mut [u8]) -> u32 {
     let field = |offset| u32::from_le_bytes(src[offset..offset + 4].try_into().unwrap());
     let name_length = field(0);
     for (offset, value) in [

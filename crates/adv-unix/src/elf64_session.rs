@@ -36,7 +36,11 @@ pub struct Elf64Thread {
 }
 
 impl Elf64Thread {
-    pub fn retire<C>(self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+    pub fn retire<C>(mut self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+        self.release(machine)
+    }
+
+    pub fn release<C>(&mut self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
         if machine.vm.memory.id() != self.space
             || machine.vm.reservation_id(self.allocation) != Some(self.reservation)
         {
@@ -46,6 +50,7 @@ impl Elf64Thread {
         if machine.state.fs_base == self.fs.0 {
             machine.state.fs_base = 0;
         }
+        self.fs = GuestVa(0);
         Ok(())
     }
 }
@@ -58,12 +63,26 @@ struct Template {
 #[derive(Default)]
 pub struct Elf64Session {
     modules: BTreeMap<String, GuestVa>,
+    unix_tables: BTreeMap<String, GuestVa>,
     exports: BTreeMap<Vec<u8>, Definition>,
     templates: Vec<Template>,
     alignment: u64,
 }
 
 impl Elf64Session {
+    /// Each Wine Unix library exports the same symbol. Retain the defining
+    /// object as well as its process-wide ELF symbol resolution order.
+    pub fn unix_tables(&self) -> impl Iterator<Item = (&str, GuestVa)> {
+        self.unix_tables
+            .iter()
+            .map(|(name, &table)| (name.as_str(), table))
+    }
+    /// Supply a process-owned entry for imports of subsequently loaded objects.
+    pub fn define(&mut self, name: &[u8], entry: GuestVa) {
+        self.exports
+            .insert(name.to_vec(), Definition::Address(entry.0));
+    }
+
     pub fn export(&self, name: &[u8]) -> Option<GuestVa> {
         match self.exports.get(name)? {
             Definition::Address(address) => Some(GuestVa(*address)),
@@ -197,6 +216,12 @@ impl Elf64Session {
             }
             machine.vm.unmap(bias)?;
             return Err(error);
+        }
+        if let Some((_, Definition::Address(address))) = exports
+            .iter()
+            .find(|(name, _)| name == b"__wine_unix_call_funcs")
+        {
+            self.unix_tables.insert(name.to_owned(), GuestVa(*address));
         }
         for (name, definition) in exports {
             self.exports.entry(name).or_insert(definition);

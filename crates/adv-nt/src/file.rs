@@ -17,7 +17,10 @@ pub use io::{
     cancel, cancel_ex, cancel_sync, complete_async, create_mailslot, create_named_pipe,
     device_control, flush, flush_ex, lock, notify_change, read, read_scatter, unlock, write_gather,
 };
-pub(crate) use probes::{invalidate_request, invalidate_syscall, revision as probe_revision};
+pub(crate) use io::{event_op, flush_fd, forget_read};
+pub(crate) use probes::{
+    invalidate_all, invalidate_request, invalidate_syscall, revision as probe_revision,
+};
 pub use recent::{ReadSource, RecentReads};
 
 use std::os::unix::ffi::OsStrExt;
@@ -51,6 +54,13 @@ const FILE_SYNCHRONOUS_IO: u32 = 0x30;
 const FD_TYPE_FILE: i32 = 1;
 const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
 const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+
+pub(crate) fn invalid_write_buffer(env: &mut Env<'_>, event: u32) -> Error {
+    if event != 0 {
+        let _ = io::event_op(env, event, 2);
+    }
+    0xc000_00e8u32.into() // STATUS_INVALID_USER_BUFFER
+}
 
 /// NtWriteFile(handle, event, apc, apc_context, *io, *buffer, length,
 /// *offset, *key), synchronous writes only.
@@ -99,14 +109,18 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             return Err(status::INVALID_PARAMETER.into());
         }
+        if fd.kind == FD_TYPE_FILE && fd.access & 6 == 4 {
+            position = Some(FILE_WRITE_TO_END_OF_FILE);
+        }
+        let start = position.or_else(|| fd.file.as_ref().map(|f| f.position.get()));
         let mut fallback = None;
         let bytes = match env.cpu.shared_bytes(buffer, length as usize) {
             Some(bytes) => bytes,
             None => {
                 let scratch = fallback.insert(vec![0; length as usize]);
-                env.cpu
-                    .read(buffer, scratch)
-                    .map_err(|_| status::ACCESS_VIOLATION)?;
+                if env.cpu.read(buffer, scratch).is_err() {
+                    return Err(invalid_write_buffer(env, event));
+                }
                 scratch.as_slice()
             }
         };
@@ -161,19 +175,35 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             let id = file_id.or_else(|| crate::journal::fd_file_id(fd.fd));
             if let Some((dev, ino)) = id {
                 probes::invalidate_file(dev, ino);
+                if let Ok(count) = result
+                    && count > 0
+                    && let Some(offset) = position.or(start)
+                    && env.ext.try_get::<crate::sync::NativeStack>().is_some()
+                {
+                    env.ext
+                        .insert(Some(crate::dispatch::amd64::file::FileWrite {
+                            id: (dev, ino),
+                            offset: offset as u64,
+                            bytes: bytes[..count as usize].to_vec(),
+                        }));
+                }
             } else {
                 probes::invalidate_all();
             }
         }
         drop(fd);
-        write_u32(
-            env,
-            io,
-            result.as_ref().err().copied().unwrap_or(status::SUCCESS),
-        )?;
-        write_u32(env, io + 4, result.as_ref().copied().unwrap_or(0))?;
-        let status = result.as_ref().err().copied().unwrap_or(status::SUCCESS);
-        let count = result?;
+        let count = match result {
+            Ok(n) => n,
+            Err(code) => {
+                if event != 0 {
+                    io::event_op(env, event, 2)?;
+                }
+                return Err(code.into());
+            }
+        };
+        let status = status::SUCCESS;
+        write_u32(env, io, status)?;
+        write_u32(env, io + 4, count)?;
         if regular_file && count > 0 {
             crate::journal::on_write(env, handle);
         }
@@ -200,7 +230,7 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// Wine's errno_to_status for host file operations.
-fn write_error() -> status::Status {
+pub(crate) fn write_error() -> status::Status {
     match std::io::Error::last_os_error().raw_os_error() {
         Some(libc::EAGAIN) => 0xc000_0043, // STATUS_SHARING_VIOLATION
         Some(libc::EBADF) => status::INVALID_HANDLE,

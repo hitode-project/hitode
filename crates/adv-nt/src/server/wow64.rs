@@ -83,7 +83,7 @@ fn native_and_wow64_clients() {
 #[test]
 #[ignore = "subprocess fixture: one Wine server per process"]
 fn native_services() {
-    use crate::dispatch::amd64::{Action, Client, syscall};
+    use crate::dispatch::amd64::{Action, syscall};
     use crate::{memory, status};
     use adv_machine::amd64::{Machine64, PAGE, RSP};
 
@@ -104,6 +104,30 @@ fn native_services() {
     );
     assert_eq!(opened.header.error, 0);
     let (mut m, mut process, mut thread) = crate::process::amd64::tests::syscall_fixture(first.pid);
+    let cpu = adv_cpu::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
+    let mut owner =
+        adv_machine::Machine::new(cpu, crate::dispatch::Platform, adv_machine::Clock::real())
+            .unwrap();
+    owner.sys.set_process_identity(first.pid).unwrap();
+    owner.ext.insert(Link::new(
+        conn,
+        Box::new(rt),
+        Time::default(),
+        0,
+        first.tid,
+        &mut owner.sys,
+    ));
+    native_io(
+        &root,
+        &mut Env {
+            context: 0,
+            cpu: &mut owner.cpu,
+            sys: &mut owner.sys,
+            ext: &mut owner.ext,
+            thunk: 0,
+        },
+        first.pid,
+    );
     let mut invoke = |m: &mut Machine64, name: &str| {
         let number = crate::syscalls::SYSCALLS
             .iter()
@@ -114,25 +138,92 @@ fn native_services() {
             &mut process,
             &mut thread,
             number as u32,
-            Client {
-                connection: &mut conn,
-                progress: &mut rt,
-                time: Time::default(),
+            &mut Env {
+                context: 0,
+                cpu: &mut owner.cpu,
+                sys: &mut owner.sys,
+                ext: &mut owner.ext,
+                thunk: 0,
             },
         )
     };
-    assert!(
-        invoke(&mut m, "NtDelayExecution")
-            .unwrap_err()
-            .contains("NtDelayExecution")
-    );
+    // The output and its nested pointers all live above the 32-bit boundary.
+    let buffer = m.state.regs[RSP] + 0x800;
+    m.state.regs[10] = u64::MAX;
+    m.state.regs[8] = buffer;
+    m.state.regs[9] = 48;
+    m.vm.memory
+        .write(m.state.regs[RSP] + 40, &(buffer + 48).to_le_bytes())
+        .unwrap();
+    assert!(matches!(
+        invoke(&mut m, "NtQueryInformationProcess"),
+        Ok(Action::Resume)
+    ));
+    assert_eq!(m.state.regs[0], 0);
+    let mut fields = [0; 20];
+    m.vm.memory.read(buffer + 32, &mut fields).unwrap();
+    assert_eq!(&fields[..8], &u64::from(first.pid).to_le_bytes());
+    assert_eq!(&fields[16..], &48u32.to_le_bytes());
     m.state.regs[2] = 1;
-    assert_eq!(invoke(&mut m, "NtContinue"), Ok(Action::Resume));
-    assert_eq!(m.state.regs[0], u64::from(status::NOT_SUPPORTED));
-    assert_eq!(invoke(&mut m, "NtCreateUserProcess"), Ok(Action::Resume));
+    assert!(matches!(invoke(&mut m, "NtContinue"), Ok(Action::Resume)));
+    assert_eq!(m.state.regs[0], u64::from(status::ACCESS_VIOLATION));
+    assert!(matches!(
+        invoke(&mut m, "NtCreateUserProcess"),
+        Ok(Action::Resume)
+    ));
     assert_eq!(m.state.regs[0] as u32, status::NOT_SUPPORTED);
 
     let stack = m.state.regs[RSP];
+    m.state.regs[10] = u64::MAX - 1;
+    for (class, len, status) in [
+        (38, 15, status::BUFFER_TOO_SMALL),
+        (38, 16, 0),
+        (9, 3, 0),
+        (30, 3, 0),
+        (35, 5, status::INFO_LENGTH_MISMATCH),
+        (35, 4, 0),
+    ] {
+        m.vm.memory.write(buffer, &[0xcc; 52]).unwrap();
+        m.state.regs[2] = class;
+        m.state.regs[9] = len;
+        assert!(matches!(
+            invoke(&mut m, "NtQueryInformationThread"),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0] as u32, status, "query {class} / {len}");
+        let mut bytes = [0; 52];
+        m.vm.memory.read(buffer, &mut bytes).unwrap();
+        if class == 38 && status == 0 {
+            assert_eq!(&bytes[8..16], &(buffer + 16).to_le_bytes());
+        }
+        if matches!(class, 9 | 30) {
+            assert_eq!(bytes[3], 0xcc);
+            assert_eq!(&bytes[48..], &3u32.to_le_bytes());
+        }
+    }
+    for class in [4, 5, 9] {
+        m.state.regs[2] = class;
+        m.state.regs[9] = 4;
+        assert!(matches!(
+            invoke(&mut m, "NtSetInformationThread"),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0] as u32, status::INVALID_PARAMETER);
+    }
+    m.state.regs[10] = buffer;
+    m.state.regs[2] = 0;
+    m.state.regs[8] = 0;
+    m.state.regs[9] = u64::MAX;
+    m.vm.memory.write(stack + 40, &[0; 56]).unwrap();
+    for bits in [22u64, 31] {
+        m.vm.memory.write(stack + 64, &bits.to_le_bytes()).unwrap();
+        assert!(matches!(
+            invoke(&mut m, "NtCreateThreadEx"),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0], 0xc000_00f1);
+    }
+
     let old = stack + 80;
     m.vm.memory.write(stack + 40, &old.to_le_bytes()).unwrap();
     m.vm.memory.write(stack + 56, &PAGE.to_le_bytes()).unwrap();
@@ -144,7 +235,10 @@ fn native_services() {
     m.state.regs[2] = stack + 56;
     m.state.regs[8] = stack + 64;
     m.state.regs[9] = memory::PAGE_READONLY.into();
-    assert_eq!(invoke(&mut m, "NtProtectVirtualMemory"), Ok(Action::Resume));
+    assert!(matches!(
+        invoke(&mut m, "NtProtectVirtualMemory"),
+        Ok(Action::Resume)
+    ));
     assert_eq!(m.state.regs[0] as u32, status::INVALID_PARAMETER);
     let mut bytes = [0; 4];
     m.vm.memory.read(old, &mut bytes).unwrap();
@@ -168,7 +262,10 @@ fn native_services() {
         m.state.regs[2] = base_ptr;
         m.state.regs[8] = size_ptr;
         m.state.regs[9] = protection.into();
-        assert_eq!(invoke(&mut m, "NtProtectVirtualMemory"), Ok(Action::Resume));
+        assert!(matches!(
+            invoke(&mut m, "NtProtectVirtualMemory"),
+            Ok(Action::Resume)
+        ));
         assert_eq!(m.state.regs[0] as u32, status::ACCESS_VIOLATION);
         m.vm.memory.write(page, &[42]).unwrap();
     }
@@ -184,7 +281,10 @@ fn native_services() {
     m.state.regs[2] = stack + 56;
     m.state.regs[8] = stack + 64;
     m.state.regs[9] = memory::PAGE_READONLY.into();
-    assert_eq!(invoke(&mut m, "NtProtectVirtualMemory"), Ok(Action::Resume));
+    assert!(matches!(
+        invoke(&mut m, "NtProtectVirtualMemory"),
+        Ok(Action::Resume)
+    ));
     assert_eq!(m.state.regs[0], 0);
     let mut outputs = [0; 16];
     m.vm.memory.read(stack + 56, &mut outputs).unwrap();
@@ -192,20 +292,255 @@ fn native_services() {
     assert_eq!(outputs[8..12], (PAGE as u32).to_le_bytes());
     assert_eq!(outputs[12..], memory::PAGE_READWRITE.to_le_bytes());
 
+    // A native HANDLE array has an eight-byte stride. The second auto-reset
+    // event is initially signaled and must be acquired exactly once.
+    for index in 0..2u64 {
+        m.state.regs[10] = buffer + index * 8;
+        m.state.regs[2] = 0x1f0003;
+        m.state.regs[8] = 0;
+        m.state.regs[9] = 1;
+        m.vm.memory.write(stack + 40, &index.to_le_bytes()).unwrap();
+        assert!(matches!(
+            invoke(&mut m, "NtCreateEvent"),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0], 0);
+    }
+    m.vm.memory.write(buffer + 16, &0u64.to_le_bytes()).unwrap();
+    m.vm.memory
+        .write(stack + 40, &(buffer + 16).to_le_bytes())
+        .unwrap();
+    m.state.regs[10] = 2;
+    m.state.regs[2] = buffer;
+    m.state.regs[8] = 1;
+    m.state.regs[9] = 0;
+    for expected in [1, 0x102] {
+        assert!(matches!(
+            invoke(&mut m, "NtWaitForMultipleObjects"),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0], expected);
+    }
+    for index in 0..2u64 {
+        let mut slot = [0; 8];
+        m.vm.memory.read(buffer + index * 8, &mut slot).unwrap();
+        m.state.regs[10] = u64::from_le_bytes(slot);
+        assert!(matches!(invoke(&mut m, "NtClose"), Ok(Action::Resume)));
+        assert_eq!(m.state.regs[0], 0);
+    }
+
     m.state.regs[2] = 73;
     m.state.regs[10] = 0;
-    assert_eq!(invoke(&mut m, "NtTerminateProcess"), Ok(Action::Resume));
+    assert!(matches!(
+        invoke(&mut m, "NtTerminateProcess"),
+        Ok(Action::ExitOthers)
+    ));
     assert_eq!(m.state.regs[0], 0);
     for handle in [u64::from(opened.handle), u64::MAX] {
         m.state.regs[10] = handle;
-        assert_eq!(
+        assert!(matches!(
             invoke(&mut m, "NtTerminateProcess"),
             Ok(Action::Terminate(73))
+        ));
+    }
+    drop(owner);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// spec: NT-FILE-1, NT-FILE-6, NT-SYS-2
+fn native_io(root: &std::path::Path, env: &mut Env<'_>, pid: u32) {
+    use crate::dispatch::amd64::{
+        Action, FlushScope, syscall,
+        views::{Backing, View},
+    };
+    use crate::journal::{self, JournalEvent, SharedJournal};
+    use adv_cpu::GuestVa;
+    use adv_machine::amd64::{PAGE, RSP};
+    use std::{io::Write, os::fd::AsRawFd, sync::Arc};
+
+    let (mut m, mut process, mut thread) = crate::process::amd64::tests::syscall_fixture(pid);
+    let stack = m.state.regs[RSP];
+    let (io, data, offset) = (stack + 256, stack + 288, stack + 320);
+    let path = root.join("transfer");
+    let file = Arc::new(std::fs::File::create_new(&path).unwrap());
+    let (first, alias) = (stack, stack + 0x10000);
+    for at in [first, alias] {
+        let mut v = View::new(crate::memory::PAGE_READWRITE, 0, 0, PAGE);
+        v.files
+            .push(Backing::new(at, file.clone(), 0, vec![0; 8], false, true));
+        process.views.insert(GuestVa(at), v);
+    }
+    let number = |name: &str| {
+        crate::syscalls::SYSCALLS
+            .iter()
+            .position(|&(n, _)| n == name)
+            .unwrap() as u32
+    };
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"pipe").unwrap();
+    let pipe = fd_to_handle(env, reader.as_raw_fd(), 0x100001).unwrap();
+    m.state.regs[10] = pipe.into();
+    m.vm.memory
+        .write(
+            stack + 40,
+            [io, first, 8, 0, 0].map(u64::to_le_bytes).as_flattened(),
+        )
+        .unwrap();
+    assert!(matches!(
+        syscall(&mut m, &mut process, &mut thread, number("NtReadFile"), env),
+        Ok(Action::Resume)
+    ));
+    assert!(matches!(m.state.regs[0], 0 | 0x103));
+    let mut bytes = [0; 8];
+    m.vm.memory.read(alias, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"pipe\0\0\0\0");
+    close(env, pipe).unwrap();
+    // One worker has captured "pipe". A second boundary must still see
+    // stores made before the first worker's completion is acknowledged.
+    let w1 = process.view_writes(&m.vm).unwrap().unwrap();
+    process
+        .write_guest(&mut m.vm.memory, first, b"next")
+        .unwrap();
+    process.acknowledge(w1());
+    m.state.regs[2] = first;
+    let scope = FlushScope::for_syscall(&m, env, number("NtUnmapViewOfSection"));
+    assert!(matches!(scope,FlushScope::View(GuestVa(n)) if n==first));
+    assert_eq!(scope.reported_status(0xc000007f), 0xc000007f);
+    let w2 = process.view_writes_for(&m.vm, scope).unwrap().unwrap();
+    process.acknowledge(w2());
+    assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    for name in ["NtReadFile", "NtTerminateProcess"] {
+        assert_eq!(
+            FlushScope::for_syscall(&m, env, number(name)).reported_status(0xc000007f),
+            0
         );
     }
-    drop(conn);
-    drop(rt);
-    std::fs::remove_dir_all(root).unwrap();
+    let (event, _) = request(
+        env,
+        &mut CreateEventRequest {
+            access: 0x1f0003,
+            manual_reset: 1,
+            initial_state: 1,
+            ..Default::default()
+        },
+        &[],
+        &mut [],
+    )
+    .unwrap();
+    assert_eq!(event.header.error, 0);
+    let event = event.handle;
+    m.state.regs[2] = event.into();
+    m.vm.memory.write(io, &[0xcc; 16]).unwrap();
+    m.vm.memory.write(data, b"save").unwrap();
+    m.vm.memory.write(offset, &(-2i64).to_le_bytes()).unwrap();
+    let h = fd_to_handle(env, file.as_raw_fd(), 0x100004).unwrap();
+    handle_fd(env, h).unwrap();
+    let set_options = |env: &mut Env<'_>, h, value| {
+        env.ext.get_mut::<Link>().fds.get_mut(&h).unwrap().options = value
+    };
+    set_options(env, h, 0);
+    m.state.regs[10] = h.into();
+    for off in [0, offset] {
+        m.vm.memory
+            .write(
+                stack + 40,
+                [io, data, 4, off, 0].map(u64::to_le_bytes).as_flattened(),
+            )
+            .unwrap();
+        assert!(matches!(
+            syscall(
+                &mut m,
+                &mut process,
+                &mut thread,
+                number("NtWriteFile"),
+                env
+            ),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0] as u32, crate::status::INVALID_PARAMETER);
+        assert_eq!(crate::sync::signal(env, event, 1).unwrap(), 0);
+    }
+    close(env, h).unwrap();
+    let h = fd_to_handle(env, file.as_raw_fd(), 0x100002).unwrap();
+    handle_fd(env, h).unwrap();
+    m.state.regs[10] = h.into();
+    m.vm.memory.write(offset, &0u64.to_le_bytes()).unwrap();
+    m.vm.memory
+        .write(
+            stack + 40,
+            [io, 1, 4, offset, 0].map(u64::to_le_bytes).as_flattened(),
+        )
+        .unwrap();
+    for options in [0, 0x20] {
+        set_options(env, h, options);
+        assert!(matches!(
+            syscall(
+                &mut m,
+                &mut process,
+                &mut thread,
+                number("NtWriteFile"),
+                env
+            ),
+            Ok(Action::Resume)
+        ));
+        assert_eq!(m.state.regs[0], 0xc00000e8);
+        assert_eq!(crate::sync::signal(env, event, 1).unwrap(), 0);
+    }
+    let journal = SharedJournal::default();
+    env.ext.insert(journal.clone());
+    journal::on_open(env, h, &path, 1, 2, 0);
+    m.vm.memory
+        .write(
+            stack + 40,
+            [io, data, 4, offset, 0]
+                .map(u64::to_le_bytes)
+                .as_flattened(),
+        )
+        .unwrap();
+    let Action::File(req) = syscall(
+        &mut m,
+        &mut process,
+        &mut thread,
+        number("NtWriteFile"),
+        env,
+    )
+    .unwrap() else {
+        panic!("expected queued write")
+    };
+    let (target, _) = req.begin();
+    let failure = crate::dispatch::amd64::file::Completion::failed(0xc000007f);
+    assert_eq!(
+        target
+            .finish(env, &mut m.vm.memory, &mut process, failure)
+            .unwrap(),
+        0xc000007f
+    );
+    assert_eq!(crate::sync::signal(env, event, 1).unwrap(), 0);
+    assert!(journal.borrow().events.is_empty());
+    let Action::File(req) = syscall(
+        &mut m,
+        &mut process,
+        &mut thread,
+        number("NtWriteFile"),
+        env,
+    )
+    .unwrap() else {
+        panic!("expected queued write")
+    };
+    let (target, job) = req.begin();
+    let _ = crate::object::close(env, &[h]);
+    target
+        .finish_detached(env, &mut m.vm.memory, &mut process, job())
+        .unwrap();
+    assert!(
+        matches!(journal.borrow().events.last(),Some(JournalEvent::Written{path:p}) if *p==path)
+    );
+    m.vm.memory.read(alias, &mut bytes).unwrap();
+    assert_eq!(&bytes[..4], b"save");
+    let mut iosb = [0; 16];
+    m.vm.memory.read(io, &mut iosb).unwrap();
+    assert_eq!(iosb, [0xcc; 16]);
+    close(env, event).unwrap();
 }
 
 fn fixture() -> (std::path::PathBuf, Config) {

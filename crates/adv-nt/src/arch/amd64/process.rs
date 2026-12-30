@@ -33,10 +33,14 @@ pub struct Process64 {
     pub images: Images64,
     pub image_base: GuestVa,
     pub pid: u32,
+    pub(crate) views: BTreeMap<GuestVa, crate::dispatch::amd64::section::View>,
+    pub(crate) unix_tables: BTreeMap<GuestVa, GuestVa>,
+    pub(crate) unix_names: BTreeMap<String, GuestVa>,
     pub(crate) private: BTreeMap<GuestVa, u32>,
     space: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Continuation {
     pub context: u64,
     pub abi: GuestAbi,
@@ -44,6 +48,7 @@ pub(crate) struct Continuation {
 }
 
 pub struct Thread64 {
+    pub tid: u32,
     pub teb: GuestVa,
     pub teb32: Option<GuestVa>,
     space: u64,
@@ -56,6 +61,12 @@ pub struct Thread64 {
 }
 
 impl Process64 {
+    pub fn register_unix_table(&mut self, base: GuestVa, table: GuestVa) {
+        self.unix_tables.insert(base, table);
+    }
+    pub fn name_unix_table(&mut self, name: &str, table: GuestVa) {
+        self.unix_names.insert(name.to_ascii_lowercase(), table);
+    }
     pub(crate) fn check_space(&self, vm: &Vm64) -> Result<(), Status> {
         if self.space == vm.memory.id() {
             Ok(())
@@ -136,6 +147,9 @@ impl Process64 {
             images,
             image_base,
             pid,
+            views: BTreeMap::new(),
+            unix_tables: BTreeMap::new(),
+            unix_names: BTreeMap::new(),
             private: BTreeMap::new(),
             space: vm.memory.id(),
         })
@@ -148,7 +162,14 @@ impl Process64 {
         tid: u32,
         return_to: GuestVa,
     ) -> Result<Thread64, MemoryError> {
-        let (state, thread) = self.prepare_thread(&mut machine.vm, tid, return_to)?;
+        let (state, thread) = self.prepare_thread(
+            &mut machine.vm,
+            tid,
+            return_to,
+            0,
+            0,
+            adv_machine::amd64::USER_END,
+        )?;
         machine.state = state;
         Ok(thread)
     }
@@ -160,15 +181,19 @@ impl Process64 {
         tid: u32,
         return_to: GuestVa,
     ) -> Result<Context64<Thread64>, MemoryError> {
-        let (state, thread) = self.prepare_thread(vm, tid, return_to)?;
+        let (state, thread) =
+            self.prepare_thread(vm, tid, return_to, 0, 0, adv_machine::amd64::USER_END)?;
         Ok(Context64::new(vm, state.capture_architecture(), thread))
     }
 
-    fn prepare_thread(
+    pub(crate) fn prepare_thread(
         &self,
         vm: &mut Vm64,
         tid: u32,
         return_to: GuestVa,
+        commit: u64,
+        reserve: u64,
+        ceiling: u64,
     ) -> Result<(Amd64State, Thread64), MemoryError> {
         if self.space != vm.memory.id() {
             return Err(MemoryError::InvalidPageRange);
@@ -177,16 +202,25 @@ impl Process64 {
             .images
             .view(self.image_base)
             .ok_or(MemoryError::Unmapped(self.image_base.0))?;
-        let commit = image.stack_commit.max(PAGE);
-        let reserve = image.stack_reserve.max(
+        let commit = if commit == 0 {
+            image.stack_commit.max(PAGE)
+        } else {
+            commit
+        };
+        let reserve = if reserve == 0 {
+            image.stack_reserve
+        } else {
+            reserve
+        }
+        .max(
             commit
                 .checked_add(PAGE)
                 .ok_or(MemoryError::AddressOverflow)?,
         );
         let stack = if self.peb32.is_some() {
-            Stack64::new_below(vm, reserve, commit, 0xffff_0000)?
+            Stack64::new_below(vm, reserve, commit, ceiling.min(0xffff_0000))?
         } else {
-            Stack64::new(vm, reserve, commit)?
+            Stack64::new_below(vm, reserve, commit, ceiling)?
         };
         let mut allocations = vec![GuestVa(stack.bottom.0 - PAGE)];
         let init = (|| {
@@ -252,6 +286,7 @@ impl Process64 {
             Ok((
                 state,
                 Thread64 {
+                    tid,
                     teb,
                     teb32,
                     space: self.space,
@@ -275,17 +310,22 @@ impl Process64 {
 
 impl Thread64 {
     /// Drop the stack, TEB, static TLS vector and all its per-image blocks.
-    pub fn retire<C>(self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+    pub fn retire<C>(mut self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+        self.release(machine)
+    }
+
+    pub fn release<C>(&mut self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
         if machine.vm.memory.id() != self.space {
             return Err(MemoryError::InvalidPageRange);
         }
         if machine.state.gs_base == self.teb.0 {
             machine.state.gs_base = 0;
         }
-        for base in self.allocations {
-            machine.vm.unmap(base)?;
+        let mut result = Ok(());
+        for base in self.allocations.drain(..) {
+            result = result.and(machine.vm.unmap(base));
         }
-        Ok(())
+        result
     }
 
     pub(crate) fn grow(&mut self, vm: &mut Vm64, limit: GuestVa) -> Result<(), Status> {
@@ -328,6 +368,9 @@ pub(crate) mod tests {
             images: Images64::default(),
             image_base: GuestVa(0),
             pid: 1,
+            views: BTreeMap::new(),
+            unix_tables: BTreeMap::new(),
+            unix_names: BTreeMap::new(),
             private: BTreeMap::new(),
             space: vm.memory.id(),
         };
@@ -353,6 +396,7 @@ pub(crate) mod tests {
         machine.vm = vm;
         machine.state.regs[RSP] = base;
         let thread = Thread64 {
+            tid: 1,
             space: process.space,
             teb: GuestVa(0),
             teb32: None,

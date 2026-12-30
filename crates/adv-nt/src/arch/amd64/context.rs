@@ -192,7 +192,7 @@ pub(crate) fn validate_xstate(xs: &[u8]) -> Result<(), Status> {
     Ok(())
 }
 
-fn extension(address: u64, bytes: &[u8]) -> Result<&[u8], Status> {
+pub(crate) fn extension(address: u64, bytes: &[u8]) -> Result<&[u8], Status> {
     let ex = bytes.get(SIZE..SIZE + 32).ok_or(INVALID_PARAMETER)?;
     let offset = usize::try_from(get(ex, 16) as i32).map_err(|_| INVALID_PARAMETER)?;
     let at = SIZE + offset;

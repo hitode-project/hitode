@@ -628,7 +628,7 @@ fn matches_name(name: &str, entry: &TimeZone) -> bool {
     match ZONES.iter().find(|zone| zone.0 == key) {
         Some(&(_, short, past, past_bias)) => {
             short == name
-                && (past == 0 || (mktime(&mut gmtime(past)) - past) / 60 == past_bias.into())
+                && (past == 0 || (mktime(&mut gmtime(past)) - past) / 60 == i64::from(past_bias))
         }
         None => true,
     }

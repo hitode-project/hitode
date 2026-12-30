@@ -525,7 +525,7 @@ pub fn map_view(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// The section access a view with `protection` needs.
-fn view_access(protection: u32) -> Result<u32, Error> {
+pub(crate) fn view_access(protection: u32) -> Result<u32, Error> {
     use crate::memory::*;
     Ok(match protection {
         PAGE_NOACCESS => SECTION_MAP_READ,
@@ -537,6 +537,20 @@ fn view_access(protection: u32) -> Result<u32, Error> {
         PAGE_EXECUTE_READWRITE => SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
         _ => return Err(status::INVALID_PAGE_PROTECTION.into()),
     })
+}
+
+pub(crate) fn check_protection(env: &Env<'_>, mapping: u32, protection: u32) -> Result<(), Error> {
+    use crate::memory::*;
+    let view_caps = protection_caps(protection)?;
+    if let Some(sec_caps) = env
+        .ext
+        .try_get::<SectionProtections>()
+        .and_then(|sections| sections.0.get(&mapping).map(|s| s.caps))
+        && view_caps & !sec_caps != 0
+    {
+        return Err(SECTION_PROTECTION.into());
+    }
+    Ok(())
 }
 
 /// Maps a view of `requested` bytes, or the rest of the section, from
@@ -553,15 +567,7 @@ fn map_data(
     (address, kind, low, high): (u32, u32, u32, u32),
 ) -> Result<(u32, u32), Error> {
     use crate::memory::*;
-    let view_caps = protection_caps(protection)?;
-    if let Some(sec_caps) = env
-        .ext
-        .try_get::<SectionProtections>()
-        .and_then(|sections| sections.0.get(&mapping).map(|s| s.caps))
-        && view_caps & !sec_caps != 0
-    {
-        return Err(SECTION_PROTECTION.into());
-    }
+    check_protection(env, mapping, protection)?;
     let alignment = if kind & 0x4000 != 0 || kind & 0x800_0000 != 0 {
         PAGE
     } else {
@@ -683,7 +689,11 @@ fn map_data(
 
 /// Reads only the requested `[offset, offset + size)` range from a host file
 /// descriptor without reading the rest of the file or moving its file offset.
-fn read_fd_range(fd: std::os::fd::RawFd, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_fd_range(
+    fd: std::os::fd::RawFd,
+    offset: u64,
+    size: usize,
+) -> std::io::Result<Vec<u8>> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
     if size == 0 {

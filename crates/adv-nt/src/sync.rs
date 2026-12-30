@@ -283,8 +283,8 @@ pub fn wait_then_alertable(
                 wait,
                 Box::new(move |env, ended| match ended {
                     Ended::Status(code) => then(env, code),
-                    Ended::Apc { func, args } => match then(env, USER_APC) {
-                        Outcome::Return(_) => run_apc(env, None, func, args, USER_APC),
+                    Ended::Apc(apc) => match then(env, USER_APC) {
+                        Outcome::Return(_) => run_apc(env, None, apc, USER_APC),
                         outcome => outcome,
                     },
                 }),
@@ -308,8 +308,8 @@ pub fn wait_then_alertable(
         select,
         Box::new(move |env, ended| match ended {
             Ended::Status(status) => then(env, status),
-            Ended::Apc { func, args } => match then(env, USER_APC) {
-                Outcome::Return(_) => run_apc(env, None, func, args, USER_APC),
+            Ended::Apc(apc) => match then(env, USER_APC) {
+                Outcome::Return(_) => run_apc(env, None, apc, USER_APC),
                 outcome => outcome,
             },
         }),
@@ -337,7 +337,7 @@ pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             Box::new(|env, ended| match ended {
                 Ended::Status(0x102) => Outcome::Return(status::SUCCESS),
                 Ended::Status(code) => Outcome::Return(code),
-                Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+                Ended::Apc(apc) => run_apc(env, None, apc, USER_APC),
             }),
         );
     };
@@ -353,6 +353,17 @@ pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 /// A `select` the thread repeats until the server ends it, as Wine's
 /// `server_select`.
+pub(crate) struct NativeStack(pub u64);
+
+#[derive(Default)]
+pub(crate) struct NativeApcs(pub std::collections::HashMap<u32, UserApc>);
+
+pub struct UserApc {
+    pub(crate) func: u64,
+    pub(crate) args: [u64; 3],
+    pub(crate) flags: u32,
+}
+
 struct Select {
     op: Vec<u8>,
     flags: i32,
@@ -370,10 +381,7 @@ struct Select {
 enum Ended {
     Status(Status),
     /// A user APC to run, as `func(args)`.
-    Apc {
-        func: u32,
-        args: [u32; 3],
-    },
+    Apc(UserApc),
 }
 
 type Then = Box<dyn FnOnce(&mut Env<'_>, Ended) -> Outcome>;
@@ -391,7 +399,7 @@ fn begin_select(env: &mut Env<'_>, op: Vec<u8>, flags: i32, timeout: u32) -> Out
         select,
         Box::new(|env, ended| match ended {
             Ended::Status(status) => Outcome::Return(status),
-            Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+            Ended::Apc(apc) => run_apc(env, None, apc, USER_APC),
         }),
     )
 }
@@ -410,7 +418,10 @@ fn new_select(env: &mut Env<'_>, op: Vec<u8>, flags: i32, timeout: Option<i64>) 
         flags,
         timeout: absolute,
         deadline: timeout.map(|timeout| deadline_us(env, timeout)),
-        cookie: u64::from(env.cpu.reg(Reg::Esp)),
+        cookie: env
+            .ext
+            .try_get::<NativeStack>()
+            .map_or_else(|| u64::from(env.cpu.reg(Reg::Esp)), |stack| stack.0),
     }
 }
 
@@ -463,10 +474,12 @@ fn run_select_result(
         return Outcome::Fail("a user APC without its call".into());
     }
     // struct user_apc: type, flags, then the 64-bit function and arguments.
-    let apc = Ended::Apc {
-        func: word(8),
-        args: [word(16), word(24), word(32)],
-    };
+    let wide = |at: usize| u64::from_le_bytes(call[at..at + 8].try_into().unwrap());
+    let apc = Ended::Apc(UserApc {
+        flags: word(4),
+        func: wide(8),
+        args: [wide(16), wide(24), wide(32)],
+    });
     then(env, apc)
 }
 
@@ -546,7 +559,7 @@ pub fn continue_alertable(env: &mut Env<'_>, context: Box<ArchitecturalState>) -
         select,
         Box::new(move |env, ended| match ended {
             Ended::Status(_) => exception::resume_with(env, context),
-            Ended::Apc { func, args } => run_apc(env, Some(context), func, args, USER_APC),
+            Ended::Apc(apc) => run_apc(env, Some(context), apc, USER_APC),
         }),
     )
 }
@@ -558,10 +571,18 @@ pub fn continue_alertable(env: &mut Env<'_>, context: Box<ArchitecturalState>) -
 fn run_apc(
     env: &mut Env<'_>,
     context: Option<Box<ArchitecturalState>>,
-    func: u32,
-    args: [u32; 3],
+    apc: UserApc,
     return_status: Status,
 ) -> Outcome {
+    if env.ext.try_get::<NativeStack>().is_some() {
+        env.ext
+            .get_or_default::<NativeApcs>()
+            .0
+            .insert(env.context, apc);
+        return Outcome::Return(return_status);
+    }
+    let func = apc.func as u32;
+    let args = apc.args.map(|a| a as u32);
     let Some(&Dispatchers {
         apc: dispatcher, ..
     }) = env.ext.try_get::<Dispatchers>()
@@ -674,6 +695,17 @@ struct Timers {
 #[derive(Clone, Copy)]
 struct TimerEntry {
     deadline_us: u64,
+}
+
+pub(crate) fn cancel_wait(env: &mut Env<'_>, context: adv_machine::CtxId) {
+    if let Some(timers) = env.ext.try_get_mut::<Timers>()
+        && let Some(wake) = timers.waits.remove(&context)
+        && let Some(waits) = env.ext.try_get_mut::<InprocWaits>()
+        && let Some(index) = waits.0.iter().position(|(handle, _, _)| *handle == wake)
+    {
+        waits.0.swap_remove(index);
+        env.sys.objects.close(wake);
+    }
 }
 
 pub(crate) fn forget_timer(env: &mut Env<'_>, handle: u32) {
@@ -1044,7 +1076,7 @@ pub fn test_alert(env: &mut Env<'_>, _: &[u32]) -> Outcome {
         select,
         Box::new(|env, ended| match ended {
             Ended::Status(_) => Outcome::Return(status::SUCCESS),
-            Ended::Apc { func, args } => run_apc(env, None, func, args, status::SUCCESS),
+            Ended::Apc(apc) => run_apc(env, None, apc, status::SUCCESS),
         }),
     )
 }
@@ -1401,6 +1433,10 @@ pub fn release_keyed_event(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 fn keyed_event(env: &mut Env<'_>, args: &[u32], op: u32) -> Outcome {
+    keyed_event64(env, args, op, u64::from(args[1]))
+}
+
+pub(crate) fn keyed_event64(env: &mut Env<'_>, args: &[u32], op: u32, key: u64) -> Outcome {
     if args[1] & 1 != 0 {
         return Outcome::Return(INVALID_PARAMETER_1);
     }
@@ -1424,7 +1460,7 @@ fn keyed_event(env: &mut Env<'_>, args: &[u32], op: u32) -> Outcome {
         }
     };
     let mut data = Vec::new();
-    for value in [op, handle, args[1], 0] {
+    for value in [op, handle, key as u32, (key >> 32) as u32] {
         data.extend_from_slice(&value.to_le_bytes());
     }
     begin_select(
@@ -1581,7 +1617,7 @@ pub fn remove_completion(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 }
             }
             Ended::Status(status) => Outcome::Return(status),
-            Ended::Apc { .. } => unreachable!(),
+            Ended::Apc(_) => unreachable!(),
         }),
     )
 }
@@ -1692,14 +1728,11 @@ pub fn remove_completion_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 }
             }
             Ended::Status(code) => completion_ex_end(env, args[3], 0, code),
-            Ended::Apc {
-                func,
-                args: apc_args,
-            } => {
+            Ended::Apc(apc) => {
                 if let Err(error) = write_u32(env, args[3], 1) {
                     return Outcome::Return(error);
                 }
-                run_apc(env, None, func, apc_args, USER_APC)
+                run_apc(env, None, apc, USER_APC)
             }
         }),
     )
@@ -2127,7 +2160,7 @@ fn debug_event(env: &mut Env<'_>, args: [u32; 4], wait: bool) -> Outcome {
             let then: Then = Box::new(move |env, ended| match ended {
                 Ended::Status(0) => debug_event(env, args, false),
                 Ended::Status(code) => Outcome::Return(code),
-                Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+                Ended::Apc(apc) => run_apc(env, None, apc, USER_APC),
             });
             // As NtWaitForSingleObject: a debug object's sync is in-process
             // when the device exists, and the server cannot queue on it.
@@ -2295,7 +2328,7 @@ fn inproc_wait(
             wait,
             Box::new(|env, ended| match ended {
                 Ended::Status(code) => Outcome::Return(code),
-                Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
+                Ended::Apc(apc) => run_apc(env, None, apc, USER_APC),
             }),
         )),
     }

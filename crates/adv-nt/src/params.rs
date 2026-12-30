@@ -288,6 +288,100 @@ pub(crate) fn child_block(
     Ok(block)
 }
 
+impl crate::process::amd64::Process64 {
+    /// Native, normalized RTL_USER_PROCESS_PARAMETERS with its environment
+    /// and counted strings in one private allocation owned by the loader.
+    pub fn install_parameters(
+        &mut self,
+        vm: &mut adv_machine::amd64::Vm64,
+        env: &mut adv_machine::Env<'_>,
+        startup: &Startup<'_>,
+    ) -> Result<(), crate::status::Error> {
+        use crate::{environment::Environment, memory, server, status};
+        let mut environment = Environment::new(startup.environment);
+        environment.add_dynamic();
+        environment.add_registry(env)?;
+        environment.add_overrides(&[("PROCESSOR_ARCHITECTURE".into(), "AMD64".into())]);
+        environment.add_overrides(&startup.profile.variables);
+        let environment = environment.block();
+        let mut block = vec![0; 0x448];
+        put(&mut block, FLAGS, FLAG_NORMALIZED);
+        put(&mut block, 0xa8, SW_SHOWNORMAL);
+        put(&mut block, 0x408, self.pid);
+        let mut offsets = Vec::new();
+        for (field, text) in [
+            (0x38, startup.directory),
+            (0x60, startup.image),
+            (0x70, startup.command_line),
+            (0xb0, startup.image),
+        ] {
+            let text = utf16(text);
+            let len = text.len() * 2;
+            let cap = if field == 0x38 {
+                520.max(len + 2)
+            } else {
+                len + 2
+            };
+            if cap > u16::MAX as usize {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            put(&mut block, field, len as u32 | ((cap as u32) << 16));
+            let start = block.len();
+            offsets.push((field + 8, start));
+            block.resize(start + cap, 0);
+            put_text(&mut block, start, &text);
+        }
+        let start = block.len();
+
+        put(&mut block, 0x3f0, 2 * environment.len() as u32);
+        offsets.push((0x80, start));
+        block.resize(start + 2 * environment.len(), 0);
+        put_text(&mut block, start, &environment);
+        let len = block.len() as u32;
+        put(&mut block, ALLOCATION_SIZE, len);
+        put(&mut block, LENGTH, len);
+        let range = self.nt_allocate_virtual_memory(
+            vm,
+            0,
+            block.len() as u64,
+            0,
+            memory::MEM_COMMIT | memory::MEM_RESERVE,
+            memory::PAGE_READWRITE,
+        )?;
+        for (field, offset) in offsets {
+            block[field..field + 8].copy_from_slice(&(range.start + offset as u64).to_le_bytes());
+        }
+        let mut handles = Vec::new();
+        let result = (|| {
+            for (offset, fd, access) in [
+                (0x20, startup.stdin, 0x8000_0000),
+                (0x28, startup.stdout, 0x4000_0000),
+                (0x30, startup.stderr, 0x4000_0000),
+            ] {
+                if let Some(fd) = fd {
+                    let handle = server::fd_to_handle(env, fd, access | 0x10_0000)?;
+                    handles.push(handle);
+                    put(&mut block, offset, handle);
+                }
+            }
+            vm.memory
+                .write(range.start, &block)
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            vm.memory
+                .write(self.peb.0 + 0x20, &range.start.to_le_bytes())
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for handle in handles {
+                let _ = server::close(env, handle);
+            }
+            let _ = self.release_private(vm, adv_cpu::GuestVa(range.start));
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

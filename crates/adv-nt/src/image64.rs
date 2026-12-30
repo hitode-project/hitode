@@ -52,7 +52,8 @@ pub struct Images64 {
 
 impl Images64 {
     pub fn lookup(&self, pc: GuestVa) -> Option<(GuestVa, &Pe64RuntimeFunction)> {
-        let (&base, view) = self.views.range(..=pc).next_back()?;
+        let (_, view) = self.views.range(..=pc).next_back()?;
+        let base = view.base;
         let rva = u32::try_from(pc.0 - base.0).ok()?;
         let end = view.functions.partition_point(|f| f.begin_rva <= rva);
         let f = view.functions[..end].last()?;
@@ -87,7 +88,29 @@ impl Images64 {
         placement: Placement,
         shared: Option<&mut SharedMapper<'_>>,
     ) -> Result<&View, Error> {
-        let base = vm.reserve(placement, u64::from(image.mapped_size()))?;
+        self.map_bounded(
+            vm,
+            image,
+            placement,
+            adv_machine::amd64::GRANULE..adv_machine::amd64::USER_END,
+            shared,
+        )
+    }
+
+    pub(crate) fn map_bounded(
+        &mut self,
+        vm: &mut Vm64,
+        image: &Pe64Image<'_>,
+        placement: Placement,
+        limits: std::ops::Range<u64>,
+        shared: Option<&mut SharedMapper<'_>>,
+    ) -> Result<&View, Error> {
+        let base = vm.reserve_in(
+            placement,
+            u64::from(image.mapped_size()),
+            limits,
+            adv_machine::amd64::GRANULE,
+        )?;
         let slot = self
             .templates
             .iter()
@@ -108,6 +131,23 @@ impl Images64 {
             }
         }
         Ok(self.views.entry(base).insert_entry(view).into_mut())
+    }
+
+    pub(crate) fn trim_prefix(
+        &mut self,
+        vm: &mut Vm64,
+        base: GuestVa,
+        offset: u64,
+    ) -> Result<GuestVa, MemoryError> {
+        if offset == 0 {
+            return Ok(base);
+        }
+        vm.release(base, offset)?;
+        let at = GuestVa(base.0 + offset);
+        let mut view = self.views.remove(&base).unwrap();
+        view.protections.retain(|&page, _| page >= at.0);
+        self.views.insert(at, view);
+        Ok(at)
     }
 
     /// NtUnmapViewOfSection accepts any address inside the allocation.

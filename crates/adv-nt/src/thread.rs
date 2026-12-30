@@ -183,7 +183,7 @@ fn update_attribute_list(env: &mut Env<'_>, list: u32, tid: u32, teb: u32) -> Re
 }
 
 /// The context of the thread `handle` names, if it is one of ours.
-fn context_of(env: &mut Env<'_>, handle: u32) -> Result<Option<CtxId>, Error> {
+pub(crate) fn context_of(env: &mut Env<'_>, handle: u32) -> Result<Option<CtxId>, Error> {
     let mut request = GetThreadInfoRequest {
         handle,
         ..Default::default()
@@ -297,7 +297,7 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     Outcome::ExitThread(exit_code)
 }
 
-fn context_target(env: &mut Env<'_>, thread: u32, access: u32) -> Result<CtxId, Error> {
+pub(crate) fn context_target(env: &mut Env<'_>, thread: u32, access: u32) -> Result<CtxId, Error> {
     let target = if thread == CURRENT_THREAD {
         Some(env.context)
     } else {

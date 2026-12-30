@@ -610,8 +610,8 @@ pub fn init_thread(
     new: NewThread,
     context: CtxId,
     tid: u32,
-    teb: u32,
-    entry: u32,
+    teb: impl Into<u64>,
+    entry: impl Into<u64>,
 ) -> Result<bool, crate::status::Error> {
     let NewThread {
         channel,
@@ -630,8 +630,8 @@ pub fn init_thread(
         unix_tid: context as i32 + 1,
         reply_fd,
         wait_fd,
-        teb: u64::from(teb),
-        entry: u64::from(entry),
+        teb: teb.into(),
+        entry: entry.into(),
         ..Default::default()
     };
     let (answer, _) = link
@@ -658,6 +658,12 @@ fn send_thread_pipe(
 pub fn end_thread(env: &mut Env<'_>, context: CtxId) {
     crate::process::signals::forget(env, context);
     crate::process::forget_stack(env, context);
+    disconnect_thread(env, context);
+}
+
+/// Drop a server channel after the architecture owner has retired the stack.
+pub fn disconnect_thread(env: &mut Env<'_>, context: CtxId) {
+    crate::sync::cancel_wait(env, context);
     set_time(env);
     let Some(link) = env.ext.try_get_mut::<Link>() else {
         return;

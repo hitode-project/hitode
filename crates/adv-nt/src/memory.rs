@@ -49,7 +49,7 @@ pub const PAGE_EXECUTE: u32 = 0x10;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-const PAGE_GUARD: u32 = 0x100;
+pub(crate) const PAGE_GUARD: u32 = 0x100;
 /// A stack guard page.
 pub const PAGE_GUARD_READWRITE: u32 = PAGE_GUARD | PAGE_READWRITE;
 const PAGE_NOCACHE: u32 = 0x200;

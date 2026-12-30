@@ -1,0 +1,649 @@
+//! Wine owns section handles and view identities. Vm64 owns the native
+//! addresses, protections and PE unwind registrations.
+use super::*;
+use crate::{
+    file::volume,
+    memory::{self, amd64::permissions},
+    protocol::*,
+    section::{self, PE_IMAGE_INFO_SIZE, view_access},
+};
+use adv_machine::amd64::{GRANULE, MemoryError, PAGE, Placement, RW, USER_END, Vm64};
+use std::{
+    fs::File,
+    ops::Range,
+    os::fd::{AsRawFd, BorrowedFd},
+    sync::Arc,
+};
+
+const SEC_IMAGE: u32 = 0x100_0000;
+const IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
+
+pub(crate) use super::views::View;
+use super::views::{Backing, RESERVE};
+fn file(env: &mut Env<'_>, handle: u32) -> Result<File, Error> {
+    let fd = server::handle_fd(env, handle)?;
+    // SAFETY: fd owns the descriptor through the duplication.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd.fd) };
+    Ok(borrowed
+        .try_clone_to_owned()
+        .map_err(|_| status::TOO_MANY_OPENED_FILES)?
+        .into())
+}
+
+struct Map {
+    handle: u32,
+    base: u64,
+    offset: u64,
+    size: u64,
+    kind: u32,
+    protection: u32,
+    limits: (Range<u64>, u64),
+    commit: u64,
+    machine: u16,
+}
+
+fn mapping(
+    env: &mut Env<'_>,
+    handle: u32,
+    access: u32,
+) -> Result<(GetMappingInfoReply, [u8; PE_IMAGE_INFO_SIZE]), Error> {
+    let mut info = [0; PE_IMAGE_INFO_SIZE];
+    let (reply, _) = server::request(
+        env,
+        &mut GetMappingInfoRequest {
+            handle,
+            access,
+            ..Default::default()
+        },
+        &[],
+        &mut info,
+    )?;
+    status::check(reply.header.error)?;
+    Ok((reply, info))
+}
+
+fn map(
+    env: &mut Env<'_>,
+    vm: &mut Vm64,
+    process: &mut Process64,
+    m: Map,
+) -> Result<(GuestVa, u64, u32), Error> {
+    if !m.base.is_multiple_of(GRANULE) || !m.offset.is_multiple_of(GRANULE) {
+        return Err(0xc000_0220.into());
+    }
+    let access = view_access(m.protection)?;
+    let (info, pe) = mapping(env, m.handle, access)?;
+    let result = if info.flags & SEC_IMAGE != 0 {
+        map_image(env, vm, process, &m, info.shared_file, &pe)
+    } else {
+        map_data(env, vm, process, m, info.size, info.flags)
+    };
+    if info.shared_file != 0 {
+        server::close(env, info.shared_file)?;
+    }
+    result
+}
+
+fn map_data(
+    env: &mut Env<'_>,
+    vm: &mut Vm64,
+    process: &mut Process64,
+    m: Map,
+    section_size: u64,
+    flags: u32,
+) -> Result<(GuestVa, u64, u32), Error> {
+    section::check_protection(env, m.handle, m.protection)?;
+    let access = view_access(m.protection)?;
+    let perms = permissions(m.protection)?;
+    let available = section_size
+        .checked_sub(m.offset)
+        .filter(|n| *n > 0)
+        .ok_or(status::INVALID_PARAMETER)?;
+    let size = if m.size == 0 { available } else { m.size };
+    if size > available || size > USER_END {
+        return Err(status::INVALID_VIEW_SIZE.into());
+    }
+    let rounded = size.next_multiple_of(PAGE);
+    if m.commit > rounded {
+        return Err(status::INVALID_PARAMETER.into());
+    }
+    let reserved = flags & RESERVE != 0;
+    let placement = if m.base != 0 {
+        Placement::Fixed(GuestVa(m.base))
+    } else if m.kind & memory::MEM_TOP_DOWN != 0 {
+        Placement::TopDown
+    } else {
+        Placement::BottomUp
+    };
+    let fd = server::handle_fd(env, m.handle)?;
+    let source = volume::mounts(env)
+        .reader(fd.fd)
+        .transpose()
+        .map_err(|_| status::NO_MEMORY)?;
+    let base = vm
+        .reserve_in(placement, rounded, m.limits.0, m.limits.1)
+        .map_err(|e| {
+            if matches!(e, MemoryError::AlreadyMapped(_)) {
+                status::CONFLICTING_ADDRESSES
+            } else {
+                status::NO_MEMORY
+            }
+        })?;
+    let result = (|| {
+        let mut view = View::new(m.protection, flags, m.offset, rounded);
+        if !reserved {
+            vm.commit(base, rounded, RW)
+                .map_err(|_| status::NO_MEMORY)?;
+        }
+        if reserved {
+            view.source = Some(Arc::new(file(env, m.handle)?));
+        } else if let Some(source) = source {
+            let mut buf = [0; 4096];
+            let mut n = 0;
+            while n < rounded {
+                let limit = (rounded - n).min(PAGE) as usize;
+                let read = source
+                    .read_at(m.offset + n, &mut buf[..limit])
+                    .map_err(|_| status::NO_MEMORY)?;
+                if read == 0 {
+                    break;
+                }
+                write(&mut vm.memory, base.0 + n, &buf[..read])?;
+                n += read as u64;
+            }
+        } else {
+            let bytes = section::read_fd_range(fd.fd, m.offset, rounded as usize)
+                .map_err(|_| status::INVALID_VIEW_SIZE)?;
+            write(&mut vm.memory, base.0, &bytes)?;
+            let copy =
+                m.protection & (memory::PAGE_WRITECOPY | memory::PAGE_EXECUTE_WRITECOPY) != 0;
+            view.files.push(Backing::new(
+                base.0,
+                Arc::new(file(env, m.handle)?),
+                m.offset,
+                bytes,
+                flags & 0x0800_0000 != 0,
+                perms.write && !copy,
+            ));
+        }
+        if !reserved {
+            vm.protect(base, rounded, perms)
+                .map_err(|_| status::INVALID_PAGE_PROTECTION)?;
+        }
+        let reply = env.request(&mut MapViewRequest {
+            mapping: m.handle,
+            access,
+            base: base.0,
+            size: rounded,
+            start: m.offset,
+            ..Default::default()
+        })?;
+        status::check(reply.header.error)?;
+        if reserved && let Err(error) = load_ranges(env, vm, &mut view, base, m.commit) {
+            let _ = env.request(&mut UnmapViewRequest {
+                base: base.0,
+                ..Default::default()
+            });
+            return Err(error);
+        }
+        if perms.write
+            && m.protection & (memory::PAGE_WRITECOPY | memory::PAGE_EXECUTE_WRITECOPY) == 0
+            && !view.files.is_empty()
+        {
+            crate::journal::on_map_writable_section(env, None, crate::journal::fd_file_id(fd.fd));
+        }
+        process.views.insert(base, view);
+        Ok((base, rounded, 0))
+    })();
+    if result.is_err() {
+        vm.unmap(base).map_err(|_| status::NOT_MAPPED_VIEW)?;
+    }
+    result
+}
+
+fn map_image(
+    env: &mut Env<'_>,
+    vm: &mut Vm64,
+    process: &mut Process64,
+    m: &Map,
+    shared: u32,
+    pe: &[u8],
+) -> Result<(GuestVa, u64, u32), Error> {
+    let fd = server::handle_fd(env, m.handle)?;
+    let bytes =
+        volume::read_all(&volume::mounts(env), fd.fd).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let image = adv_pe::Pe64Image::parse(&bytes).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let size = u64::from(image.mapped_size());
+    if m.offset >= size {
+        return Err(status::INVALID_PARAMETER.into());
+    }
+    if m.machine != 0 && m.machine != section::MACHINE_AMD64 {
+        return Err(status::INVALID_IMAGE_FORMAT.into());
+    }
+    let mut preferred = u64::from_le_bytes(pe[8..16].try_into().unwrap());
+    if preferred == 0 && image.is_dll() && pe[67] & 4 != 0 {
+        let r = env.request(&mut GetImageMapAddressRequest {
+            handle: m.handle,
+            ..Default::default()
+        })?;
+        if r.header.error == 0 {
+            preferred = r.addr;
+        }
+    }
+    if preferred == 0 {
+        preferred = image.preferred_image_base();
+    }
+    let placement = if m.base != 0 {
+        Placement::Fixed(GuestVa(m.base))
+    } else {
+        if m.kind & memory::MEM_TOP_DOWN != 0 {
+            Placement::TopDown
+        } else {
+            Placement::Hint(GuestVa(preferred))
+        }
+    };
+    let mut section_view = View::new(
+        memory::PAGE_EXECUTE_WRITECOPY,
+        SEC_IMAGE,
+        m.offset,
+        size - m.offset,
+    );
+    let shared = if shared != 0 {
+        Some(file(env, shared)?)
+    } else {
+        None
+    };
+    let view = process
+        .images
+        .map_bounded(
+            vm,
+            &image,
+            placement,
+            m.limits.0.clone(),
+            Some(&mut |mem, at, part| {
+                let fd = shared.as_ref().ok_or(MemoryError::HostMapping)?;
+                let data = section::read_fd_range(fd.as_raw_fd(), part.offset, part.size as usize)
+                    .map_err(|_| MemoryError::HostMapping)?;
+                mem.map_zeroed(
+                    at.0,
+                    u64::from(part.size),
+                    permissions(part.protection).map_err(|_| MemoryError::HostMapping)?,
+                )?;
+                mem.write(at.0, &data)?;
+                section_view.files.push(Backing::new(
+                    at.0,
+                    Arc::new(fd.try_clone().map_err(|_| MemoryError::HostMapping)?),
+                    part.offset,
+                    data,
+                    true,
+                    true,
+                ));
+                Ok(())
+            }),
+        )
+        .map_err(|e| match e {
+            crate::image64::Error::Memory(MemoryError::AlreadyMapped(_)) => {
+                status::CONFLICTING_ADDRESSES
+            }
+            crate::image64::Error::Memory(MemoryError::PageLimit) => status::NO_MEMORY,
+            _ => status::INVALID_IMAGE_FORMAT,
+        })?;
+    let original = view.base;
+    let base = process
+        .images
+        .trim_prefix(vm, original, m.offset)
+        .map_err(|_| status::INVALID_VIEW_SIZE)?;
+    section_view.files.retain(|b| b.at >= base.0);
+    let size = size - m.offset;
+    let result = env
+        .request(&mut MapImageViewRequest {
+            mapping: m.handle,
+            base: base.0,
+            size,
+            offset: m.offset,
+            entry: image.headers().entry_rva,
+            machine: section::MACHINE_AMD64,
+            ..Default::default()
+        })
+        .and_then(|r| {
+            if r.header.error != IMAGE_NOT_AT_BASE {
+                status::check(r.header.error)?;
+            }
+            Ok(r.header.error)
+        });
+    if result.is_err() {
+        process
+            .images
+            .unmap(vm, base)
+            .map_err(|_| status::NOT_MAPPED_VIEW)?;
+    }
+    let code = result?;
+    if let Some(path) = section::file_path(fd.fd)
+        && let Some(name) = path
+            .with_extension("so")
+            .file_name()
+            .and_then(|s| s.to_str())
+        && let Some(&table) = process.unix_names.get(&name.to_ascii_lowercase())
+    {
+        process.register_unix_table(base, table);
+    }
+    process.views.insert(base, section_view);
+    Ok((base, size, code))
+}
+
+fn query(
+    p: &mut Process64,
+    env: &mut Env<'_>,
+    mem: &mut SparseMemory,
+    a: &Args,
+) -> Result<(), Error> {
+    let len = match a[1] as u32 {
+        0 => 24,
+        1 => 64,
+        _ => return Err(status::INVALID_INFO_CLASS.into()),
+    };
+    if a[3] < len {
+        return Err(status::INFO_LENGTH_MISMATCH.into());
+    }
+    let (info, pe) = mapping(env, a[0] as u32, 1)?;
+    if info.shared_file != 0 {
+        server::close(env, info.shared_file)?;
+    }
+    let mut out = [0; 64];
+    if len == 24 {
+        out[8..12].copy_from_slice(&info.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&info.size.to_le_bytes());
+    } else {
+        if info.flags & SEC_IMAGE == 0 {
+            return Err(0xc000_0049.into());
+        }
+        let base = u64::from_le_bytes(pe[..8].try_into().unwrap());
+        let entry = u32::from_le_bytes(pe[32..36].try_into().unwrap());
+        out[..8].copy_from_slice(&base.wrapping_add(u64::from(entry)).to_le_bytes());
+        out[8..12].copy_from_slice(&pe[44..48]);
+        out[16..32].copy_from_slice(&pe[16..32]);
+        out[32..].copy_from_slice(&section::image_information(&pe)[16..]);
+    }
+    p.write_guest(mem, a[2], &out[..len as usize])?;
+    if a[4] != 0 {
+        p.write_guest(mem, a[4], &len.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+pub(super) fn service(
+    env: &mut Env<'_>,
+    vm: &mut Vm64,
+    p: &mut Process64,
+    name: &str,
+    a: &Args,
+) -> Result<(), Error> {
+    match name {
+        "NtQuerySection" => return query(p, env, &mut vm.memory, a),
+        "NtAreMappedFilesTheSame" => {
+            let base = |address| -> Result<u64, Status> {
+                let (base, _) = vm.region(GuestVa(address));
+                let base = base.ok_or(status::INVALID_ADDRESS)?;
+                if !p.views.contains_key(&base) && p.images.view(base).is_none() {
+                    return Err(status::CONFLICTING_ADDRESSES);
+                }
+                Ok(base.0)
+            };
+            let (base1, base2) = (base(a[0])?, base(a[1])?);
+            if base1 == base2 {
+                return Ok(());
+            }
+            return status::check(
+                env.request(&mut IsSameMappingRequest {
+                    base1,
+                    base2,
+                    ..Default::default()
+                })?
+                .header
+                .error,
+            );
+        }
+        "NtUnmapViewOfSection" => {
+            resolve_process(env, p.pid, a[0] as u32)?;
+            let base = vm.region(GuestVa(a[1])).0.ok_or(status::NOT_MAPPED_VIEW)?;
+            if p.views.contains_key(&base) {
+                status::check(
+                    env.request(&mut UnmapViewRequest {
+                        base: base.0,
+                        ..Default::default()
+                    })?
+                    .header
+                    .error,
+                )?;
+            }
+            return Ok(p.nt_unmap_view_of_section(vm, base)?);
+        }
+        "NtInitializeNlsFiles" | "NtGetNlsSectionPtr" => {
+            use crate::nls;
+            let init = name == "NtInitializeNlsFiles";
+            let (base, size) = if init { (a[0], 0) } else { (a[3], a[4]) };
+            output(&vm.memory, base, 8)?;
+            if size != 0 {
+                output(&vm.memory, size, 8)?;
+            }
+            let handle = if init {
+                output(&vm.memory, a[1], 4)?;
+                let file =
+                    nls::open_data_file(env, &format!("{}locale.nls", nls::SYSTEM_DIRECTORY))?;
+                let result = nls::create_section(env, None, file);
+                server::close(env, file)?;
+                result?.0
+            } else {
+                nls::open_nls(env, a[0] as u32, a[1] as u32)?
+            };
+            let result = map(
+                env,
+                vm,
+                p,
+                Map {
+                    handle,
+                    base: 0,
+                    size: 0,
+                    offset: 0,
+                    kind: 0,
+                    protection: memory::PAGE_READONLY,
+                    limits: (GRANULE..USER_END, GRANULE),
+                    commit: 0,
+                    machine: 0,
+                },
+            );
+            server::close(env, handle)?;
+            let (at, len, _) = result?;
+            p.write_guest(&mut vm.memory, base, &at.0.to_le_bytes())?;
+            if size != 0 {
+                p.write_guest(&mut vm.memory, size, &len.to_le_bytes())?;
+            }
+            if init {
+                p.write_guest(&mut vm.memory, a[1], &nls::system_locale(env).to_le_bytes())?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    resolve_process(env, p.pid, a[1] as u32)?;
+    let base = wide(&vm.memory, a[2])?;
+    let (off, size, kind, prot, limits, commit, machine) = if name == "NtMapViewOfSectionEx" {
+        let ext = virtual_memory::limits(&vm.memory, a[7], a[8] as u32)?;
+        if ext.aligned || base != 0 && ext.bounded || a[5] & 0x40000000 != 0 {
+            return Err(status::INVALID_PARAMETER.into());
+        }
+        (a[3], a[4], a[5], a[6], ext.bounds, 0, ext.machine)
+    } else {
+        let limit = memory::amd64::limit(a[3]).map_err(|_| status::INVALID_PARAMETER_4)?;
+        if (a[3] >= 32 && base & !a[3] != 0) || (a[3] != 0 && base >= limit) {
+            return Err(status::INVALID_PARAMETER_4.into());
+        }
+        if a[8] & 0x40000000 != 0 {
+            return Err(0xc000_00f7.into());
+        }
+        (a[5], a[6], a[8], a[9], (GRANULE..limit, GRANULE), a[4], 0)
+    };
+    output(&vm.memory, a[2], 8)?;
+    output(&vm.memory, size, 8)?;
+    let req = Map {
+        handle: a[0] as u32,
+        base,
+        commit,
+        machine,
+        size: wide(&vm.memory, size)?,
+        offset: if off == 0 { 0 } else { wide(&vm.memory, off)? },
+        kind: kind as u32,
+        protection: prot as u32,
+        limits,
+    };
+    let (at, len, code) = map(env, vm, p, req)?;
+    p.write_guest(&mut vm.memory, a[2], &at.0.to_le_bytes())?;
+    p.write_guest(&mut vm.memory, size, &len.to_le_bytes())?;
+    status::check(code)
+}
+
+// Wine protocol 930, get_mapping_committed_range / add_mapping_committed_range.
+// These two requests are absent from the common generated subset.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct GetRange {
+    header: RequestHeader,
+    pad: u32,
+    base: u64,
+    offset: u64,
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RangeReply {
+    header: ReplyHeader,
+    size: u64,
+    committed: i32,
+    pad: u32,
+}
+impl Request for GetRange {
+    const NUMBER: i32 = 72;
+    type Reply = RangeReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct AddRange {
+    header: RequestHeader,
+    pad: u32,
+    base: u64,
+    offset: u64,
+    size: u64,
+}
+impl Request for AddRange {
+    const NUMBER: i32 = 73;
+    type Reply = MapViewReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+fn load_ranges(
+    env: &mut Env<'_>,
+    vm: &mut Vm64,
+    view: &mut View,
+    base: GuestVa,
+    commit: u64,
+) -> Result<(), Error> {
+    if commit != 0 {
+        status::check(
+            env.request(&mut AddRange {
+                base: base.0,
+                size: commit.next_multiple_of(PAGE),
+                ..Default::default()
+            })?
+            .header
+            .error,
+        )?;
+    }
+    let mut offset = 0;
+    while offset < view.length {
+        let r = env.request(&mut GetRange {
+            base: base.0,
+            offset,
+            ..Default::default()
+        })?;
+        status::check(r.header.error)?;
+        if r.size == 0 || r.size > view.length - offset {
+            return Err(status::INVALID_VIEW_SIZE.into());
+        }
+        if r.committed != 0 {
+            let mut cursor = offset;
+            while cursor < offset + r.size {
+                let page = GuestVa(base.0 + cursor);
+                let end = (vm.run_end(page).0 - base.0).min(offset + r.size);
+                if vm.memory.page_permissions(page.0).is_none() {
+                    view.commit(vm, base.0, cursor, end - cursor, view.protection)?;
+                }
+                cursor = end;
+            }
+        }
+        offset += r.size;
+    }
+    Ok(())
+}
+
+pub(super) fn commit_if_reserved(
+    env: &mut Env<'_>,
+    vm: &mut Vm64,
+    p: &mut Process64,
+    name: &str,
+    a: &Args,
+) -> Result<bool, Error> {
+    let (size, kind, prot) = match name {
+        "NtAllocateVirtualMemory" => (a[3], a[4], a[5]),
+        "NtAllocateVirtualMemoryEx" => (a[2], a[3], a[4]),
+        _ => return Ok(false),
+    };
+    if kind != u64::from(memory::MEM_COMMIT) {
+        return Ok(false);
+    }
+    let at = wide(&vm.memory, a[1])?;
+    let Some(base) = vm.region(GuestVa(at)).0 else {
+        return Ok(false);
+    };
+    let Some(view) = p.views.get_mut(&base).filter(|v| v.flags & RESERVE != 0) else {
+        return Ok(false);
+    };
+    let n = wide(&vm.memory, size)?;
+    let start = at & !(PAGE - 1);
+    let end = at
+        .checked_add(n)
+        .and_then(|v| v.checked_next_multiple_of(PAGE))
+        .filter(|&v| n != 0 && v <= base.0 + view.length)
+        .ok_or(status::INVALID_PARAMETER)?;
+    let prot = prot as u32;
+    let perm = permissions(prot)?;
+    for ptr in [a[1], size] {
+        output(&vm.memory, ptr, 8)?;
+        if (!perm.write || prot & memory::PAGE_GUARD != 0) && ptr < end && ptr + 8 > start {
+            return Err(ACCESS_VIOLATION.into());
+        }
+    }
+    view.validate(prot)?;
+    let offset = start - base.0;
+    status::check(
+        env.request(&mut AddRange {
+            base: base.0,
+            offset,
+            size: end - start,
+            ..Default::default()
+        })?
+        .header
+        .error,
+    )?;
+    view.commit(vm, base.0, offset, end - start, prot)?;
+    for (&peer, view) in &mut p.views {
+        if peer != base && view.flags & RESERVE != 0 {
+            load_ranges(env, vm, view, peer, 0)?;
+        }
+    }
+    p.write_guest(&mut vm.memory, a[1], &start.to_le_bytes())?;
+    p.write_guest(&mut vm.memory, size, &(end - start).to_le_bytes())?;
+    Ok(true)
+}

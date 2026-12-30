@@ -294,6 +294,10 @@ impl Machine64 {
         result
     }
 
+    pub fn interpreter_fallbacks(&self) -> u64 {
+        self.cpu.interpreter_fallbacks()
+    }
+
     /// Current executable guest addresses and their hit counts, hottest first.
     pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
         self.with_memory(|executor| executor.observed_entries())

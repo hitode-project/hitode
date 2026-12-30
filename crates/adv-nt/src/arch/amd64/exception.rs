@@ -168,7 +168,7 @@ impl UnwindBuiltinDll {
 }
 
 impl Thread64 {
-    fn capture(&self, cpu: &Amd64State) -> State {
+    pub(crate) fn capture(&self, cpu: &Amd64State) -> State {
         let mut x87 = self.x87.clone();
         x87.regs = cpu.x87_regs;
         x87.control = cpu.x87_control;
@@ -257,17 +257,28 @@ impl Thread64 {
             _ => return Ok(false),
         };
         let state = self.capture(&machine.state);
-        let stack = Stack {
-            bottom: self.stack.bottom.0,
-            limit: self.stack.limit.0,
-            top: self.stack.top.0,
-        };
         let record = Record {
             code,
             flags: 0,
             nested: 0,
             address: state.rip,
             information: &info[..count],
+        };
+        self.raise(machine, dispatcher, record)
+    }
+
+    pub(crate) fn raise<C>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        dispatcher: GuestVa,
+        record: Record<'_>,
+    ) -> Result<bool, Failure> {
+        let code = record.code;
+        let state = self.capture(&machine.state);
+        let stack = Stack {
+            bottom: self.stack.bottom.0,
+            limit: self.stack.limit.0,
+            top: self.stack.top.0,
         };
         let xstate = self.xstate.clone();
         let mut frame = dispatch(
