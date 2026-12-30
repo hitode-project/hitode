@@ -116,6 +116,48 @@ fn shortcut_stem(title: &str) -> String {
     }
 }
 
+fn shell_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path.to_owned();
+    };
+    let mut base = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => {
+            std::path::PathBuf::from(format!("{}:\\", char::from(letter)))
+        }
+        Prefix::VerbatimUNC(host, share) => Path::new(r"\\").join(host).join(share),
+        _ => return path.to_owned(),
+    };
+    for part in parts {
+        if let Component::Normal(name) = part {
+            base.push(name);
+        }
+    }
+    base
+}
+
+fn shortcut_icon(game: &Path, launcher: &Path) -> windows::core::HSTRING {
+    use windows::core::HSTRING;
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    let game = HSTRING::from(shell_path(game).as_path());
+    // SAFETY: The HSTRING stays alive for the count-only query, which writes no handles.
+    let count = unsafe {
+        ExtractIconExW(
+            game.as_ptr(),
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if count == 0 || count == u32::MAX {
+        HSTRING::from(shell_path(launcher).as_path())
+    } else {
+        game
+    }
+}
+
 fn write_link(path: &Path, exe: &Path, id: &str, icon: &Path) -> windows::core::Result<()> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -133,7 +175,7 @@ fn write_link(path: &Path, exe: &Path, id: &str, icon: &Path) -> windows::core::
             link.SetPath(&HSTRING::from(exe))?;
             link.SetArguments(&HSTRING::from(format!("{LAUNCH} {id}")))?;
             link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap()))?;
-            link.SetIconLocation(&HSTRING::from(icon), 0)?;
+            link.SetIconLocation(&shortcut_icon(icon, exe), 0)?;
             link.cast::<IPersistFile>()?
                 .Save(&HSTRING::from(path), true)
         })();
@@ -191,6 +233,25 @@ pub(crate) async fn windows_create_shortcut(app: AppHandle, id: String) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn shell_icon_paths_and_missing_resources() {
+        for (verbatim, ordinary) in [
+            (r"\\?\C:\Games\game.exe", r"C:\Games\game.exe"),
+            (r"\\?\UNC\host\share\game.exe", r"\\host\share\game.exe"),
+        ] {
+            assert_eq!(shell_path(Path::new(verbatim)), Path::new(ordinary));
+        }
+        assert_eq!(
+            shortcut_icon(
+                Path::new("absent-game.exe"),
+                Path::new(r"\\?\C:\Hitode.exe")
+            )
+            .to_string_lossy(),
+            r"C:\Hitode.exe"
+        );
+    }
 
     // spec: HOST-LIB-14
     #[test]
