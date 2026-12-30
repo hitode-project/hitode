@@ -218,7 +218,8 @@ pub(super) fn pass(
         if works.len() == count || !budget.available() {
             break;
         }
-        if game.folder.join(&game.exe).is_file()
+        if !game.folder.as_os_str().is_empty()
+            && game.folder.join(&game.exe).is_file()
             && let Some(key) = save_sync::resolve_work_key(game, &state, &own, None)
             && !works.contains(&key)
         {

@@ -1,5 +1,6 @@
 //! Shared launcher game library and executable discovery.
 pub(crate) mod play_history;
+pub(crate) mod unlinked;
 
 use crate::metadata::Work;
 use chrono::{Duration, Local, TimeZone};
@@ -154,6 +155,9 @@ pub struct Library {
     path: PathBuf,
 }
 pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
+    if game.folder.as_os_str().is_empty() {
+        game.offline = Some("unlinked");
+    }
     game.custom_cover = game.custom_cover.as_deref().map(crate::covers::url_for);
     game.immersive_cover = game.immersive_cover.as_deref().map(crate::covers::url_for);
     if let Some(vndb) = &mut game.vndb
@@ -769,6 +773,9 @@ impl Library {
     pub fn launch(&self, id: &str) -> io::Result<(PathBuf, PathBuf, u32)> {
         let game = &self.games[self.game(id)?];
         let data = self.path.parent().unwrap().join("games").join(id);
+        if game.folder.as_os_str().is_empty() {
+            return Err(io::Error::other("game is unlinked"));
+        }
         Ok((game.folder.join(&game.exe), data, game.codepage))
     }
     /// The setup a pending install runs, and the folder behind its
@@ -1225,6 +1232,9 @@ pub(crate) fn android_external_volume(path: &Path) -> Option<(&Path, bool)> {
 }
 
 fn offline(folder: &Path) -> Option<Offline> {
+    if folder.as_os_str().is_empty() {
+        return Some("unlinked");
+    }
     if folder.exists() {
         return None;
     }
@@ -1455,6 +1465,15 @@ pub fn library_update(
     let folder = reply(patch.folder.map(fs::canonicalize).transpose())?;
     let i = library.game(&id).map_err(|e| e.to_string())?;
     let old_folder = library.games[i].folder.clone();
+    if old_folder.as_os_str().is_empty()
+        && let Some(dir) = &folder
+    {
+        unlinked::validate(
+            &library,
+            dir,
+            patch.exe.as_deref().unwrap_or(&library.games[i].exe),
+        )?;
+    }
     let game = &mut library.games[i];
     game.title = patch.title.unwrap_or_else(|| game.title.clone());
     game.codepage = patch.codepage.unwrap_or(game.codepage);
@@ -2272,6 +2291,41 @@ mod tests {
         fs::remove_file(dir.join("game_chs.EXE")).unwrap();
         assert!(inspect(&lib.known(), &dir).unwrap().suggested.is_none());
         assert!(scan(&lib.known(), dir.clone(), 1).unwrap()[0].setup);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    // spec: HOST-LIB-1 HOST-LIB-2
+    #[test]
+    fn unlinked_preview_and_atomic_link() {
+        let (dir, mut lib) = fixture("unlinked");
+        let folder = dir.join("Test Game");
+        fs::create_dir_all(&folder).unwrap();
+        pe(&folder, "play.exe", 0x14c, 100);
+        lib.games.push(LibraryGame {
+            id: "abc".into(),
+            title: "Test-Game".into(),
+            exe: "PLAY.EXE".into(),
+            favorite: true,
+            play_seconds: 42,
+            ..Default::default()
+        });
+        lib.save().unwrap();
+        let mut lib = Library::load(dir.join("app")).unwrap();
+        assert_eq!(present_game(lib.games[0].clone()).offline, Some("unlinked"));
+        assert!(lib.launch("abc").is_err());
+        let matches = unlinked::preview(
+            &lib.games,
+            &Default::default(),
+            scan(&lib.known(), dir.clone(), 2).unwrap(),
+        );
+        assert_eq!(matches[0].confidence, "metadata");
+        let m = matches[0].input.clone();
+        assert!(unlinked::apply(&mut lib, vec![m.clone(), m.clone()]).is_err());
+        assert!(lib.games[0].folder.as_os_str().is_empty());
+        unlinked::apply(&mut lib, vec![m]).unwrap();
+        let lib = Library::load(dir.join("app")).unwrap();
+        assert_eq!(lib.games[0].play_seconds, 42);
+        assert!(lib.games[0].favorite);
+        assert!(lib.launch("abc").unwrap().0.is_file());
         fs::remove_dir_all(dir).unwrap();
     }
     // spec: HOST-LIB-2

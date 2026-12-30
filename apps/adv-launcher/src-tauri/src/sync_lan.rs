@@ -5414,7 +5414,9 @@ fn app_games_provider(app: &tauri::AppHandle) -> GamesProvider {
             return lib
                 .games
                 .iter()
-                .filter(|g| g.folder.starts_with(&game.folder))
+                .filter(|g| {
+                    !game.folder.as_os_str().is_empty() && g.folder.starts_with(&game.folder)
+                })
                 .map(|g| LibraryGame {
                     id: g.id.clone(),
                     folder: g.folder.clone(),
@@ -6071,7 +6073,7 @@ pub async fn save_sync_game_info(
 ) -> Result<GameSyncInfoView, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let game = crate::save_sets::lookup_entry(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = save_sync::load_sync_state(&data_dir)?;
         let device = save_sync::load_or_create_device_identity(&data_dir)
@@ -6106,7 +6108,7 @@ pub async fn save_sync_set_work_key(
 ) -> Result<GameSyncInfoView, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let game = crate::save_sets::lookup_entry(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         save_sync::set_work_key_override(&data_dir, &game.id, work_key.as_deref())?;
         let state = save_sync::load_sync_state(&data_dir)?;

@@ -602,7 +602,7 @@ pub fn resolve_work_key(
         return named;
     }
     let folder = game_folder.unwrap_or_else(|| Path::new(&game.folder));
-    if !game.exe.is_empty() {
+    if !folder.as_os_str().is_empty() && !game.exe.is_empty() {
         let exe_path = folder.join(&game.exe);
         if let Ok(fp) = compute_launch_fingerprint(&exe_path, game.codepage) {
             let key = format!("exe:{}", fp.exe_sha256);

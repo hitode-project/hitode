@@ -1,4 +1,4 @@
-import { inTauri, onHostEvent } from "./bridge";
+import { call, inTauri, onHostEvent } from "./bridge";
 import { forgetReplacedCover } from "./cover-upscale.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
@@ -32,6 +32,28 @@ export const LIBRARY_FILTERS = [
   { filter: "favorite", label: "收藏", short: "收藏", icon: "star" },
   { filter: "unstarted", label: "未开始", short: "未开始", icon: "unstarted" },
 ] as const;
+
+export interface UnlinkedMatchInput {
+  gameId: string;
+  folder: string;
+  exe: string;
+  codepage: Codepage;
+}
+
+export interface UnlinkedMatch extends UnlinkedMatchInput {
+  gameTitle: string;
+  confidence: "fingerprint" | "metadata" | "title";
+}
+
+export function matchUnlinked(root: string, maxDepth = 3): Promise<UnlinkedMatch[]> {
+  return call("library_match_unlinked", { root, maxDepth }, []);
+}
+
+export async function applyUnlinkedMatches(matches: UnlinkedMatchInput[]): Promise<number> {
+  const count = await call("library_apply_unlinked_matches", { matches }, 0);
+  if (count) await library.refresh();
+  return count;
+}
 
 const COVERS = 12;
 

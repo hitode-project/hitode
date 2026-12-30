@@ -1,7 +1,7 @@
 import type { RunSummary, Novel, Work } from "./host";
 
 /** Why a library entry cannot be launched right now. */
-export type Offline = "disk" | "missing";
+export type Offline = "disk" | "missing" | "unlinked";
 
 export interface Game {
   id: string;

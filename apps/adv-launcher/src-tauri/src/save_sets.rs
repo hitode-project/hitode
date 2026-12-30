@@ -4424,6 +4424,14 @@ pub fn total_save_store_bytes(data_dir: &Path) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
+    let game = lookup_entry(app, game_id)?;
+    if game.folder.as_os_str().is_empty() {
+        return Err("game is unlinked".into());
+    }
+    Ok(game)
+}
+
+pub(crate) fn lookup_entry(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
     let state = app.state::<Mutex<Library>>();
     let lib = state.lock().unwrap();
     lib.games

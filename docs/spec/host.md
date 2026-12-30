@@ -325,6 +325,8 @@ Android MUST issue that one-time 60 Hz request through runtime-resolved `ASurfac
 
 Removing a game with play history or saves archives it under `records`, keeping its `daily` totals and cached cover.
 
+An empty folder means unlinked. Linking MUST validate the executable and preserve the game ID and history. Batch linking MUST apply the confirmed selection atomically.
+
 ### HOST-LIB-10 Library order
 
 **Rule**: The order of `games` in `library.json` MUST be the launcher's custom order. `library_reorder` MUST accept only a list naming every game exactly once and MUST otherwise leave the order unchanged. Games added later MUST be appended.
