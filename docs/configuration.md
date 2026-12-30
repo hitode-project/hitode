@@ -68,6 +68,8 @@ Local and repository exports use `.htsave.zip` for Hitode packages. Imports
 also accept `.htsave`. Local packages carry the effective sync key, including
 a manual override. Batch import previews each package separately. An exact
 work key or a unique normalized title suggests a game for confirmation.
+Choose ZIP or Hitode format in the save set header or batch toolbar.
+In a batch preview, choose a local game or skip each file.
 Each confirmed package creates an inactive save set. Switch sets to use it.
 
 Sync uses a linked VNDB, Bangumi or NextMoe ID, an executable fingerprint

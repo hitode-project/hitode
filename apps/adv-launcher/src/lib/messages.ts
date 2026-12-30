@@ -1,5 +1,15 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "批量导出 ZIP": ["Export selected as ZIP", "ZIP で一括書き出し"],
+  "批量导出 .htsave": ["Export selected as .htsave", ".htsave で一括書き出し"],
+  "批量导入 .htsave…": ["Import .htsave packages…", ".htsave を一括読み込み…"],
+  "已导入 {0} 个存档集": ["Imported {0} save sets", "セーブセットを {0} 件読み込みました"],
+  "每个选中的存档包会新建一个存档集，不切换当前存档。": ["Each selected package creates a new save set. Your active sets stay unchanged.", "選択したパッケージごとに新しいセーブセットを作成します。使用中のセットは切り替えません。"],
+  "作品标识匹配": ["Work ID match", "作品 ID が一致"],
+  "标题匹配": ["Title match", "タイトルが一致"],
+  "无匹配": ["No match", "一致なし"],
+  "跳过此文件": ["Skip this file", "このファイルをスキップ"],
+  "导入所选项（{0}）": ["Import selected ({0})", "選択した {0} 件を読み込む"],
   "存档仓库配置二维码": ["Save repository configuration QR code", "セーブリポジトリ設定の QR コード"],
   "请先启用局域网同步。": ["Enable LAN sync to connect to a paired PC.", "ペアリング済みの PC に接続するには LAN 同期を有効にしてください。"],
   "从已配对电脑获取…": ["Get from a paired PC…", "ペアリング済みの PC から取得…"],

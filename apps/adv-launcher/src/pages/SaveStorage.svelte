@@ -1,7 +1,9 @@
 <script lang="ts">
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
-  import { onMount } from "svelte";
+  import CloudPanel from "../components/CloudPanel.svelte";
+  import { revealControl } from "../lib/reduced-motion";
+  import { onMount, tick } from "svelte";
   import Cover from "../components/Cover.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -10,6 +12,7 @@
   import { storageSize } from "../lib/storage";
   import {
     createBackup,
+    pickBatchImports, previewBatchImports, executeBatchImports, type BatchImportPreview,
     exportSavesBatch,
     getPendingTransactions,
     recoverPendingTransaction,
@@ -95,6 +98,44 @@
       }
       status = t("已为 {0} 个游戏创建备份", ids.length);
     });
+  }
+
+  let preview = $state.raw<BatchImportPreview>();
+  let targets = $state<string[]>([]);
+  let importButton = $state<HTMLButtonElement>();
+  const localGames = $derived(library.games.filter(g => !g.setup && !g.offline));
+  const imports = $derived((preview?.items ?? []).flatMap(({ path }, index) => {
+    const gameId = targets[index];
+    return gameId && localGames.some(g => g.id === gameId) ? [{ path, gameId }] : [];
+  }));
+
+  async function pickPackages() {
+    await run(async () => {
+      const paths = await pickBatchImports();
+      if (!paths.length) return;
+      preview = await previewBatchImports(paths);
+      targets = preview.items.map(item => localGames.find(g => g.id === item.matchedGameId)?.id ?? "");
+    });
+  }
+
+  async function closePreview() {
+    preview = undefined;
+    targets = [];
+    await tick();
+    revealControl(importButton);
+  }
+
+  async function importPackages() {
+    if (!imports.length) return;
+    let failed: string[] = [];
+    await run(async () => {
+      const result = await executeBatchImports(imports);
+      status = t("已导入 {0} 个存档集", result.imported);
+      failed = result.failed;
+      preview = undefined;
+    });
+    if (failed.length) error = failed.join("\n");
+    if (!preview) await closePreview();
   }
 
   async function batchExport(rawZip: boolean) {
@@ -192,14 +233,44 @@
         <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchBackup()}>
           {t("批量备份")}
         </button>
+        <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchExport(true)}>
+          {t("批量导出 ZIP")}
+        </button>
         <button class="primary sm" disabled={busy || !selectedIds.length} onclick={() => void batchExport(false)}>
-          {t("批量导出…")}
+          {t("批量导出 .htsave")}
+        </button>
+        <button class="quiet sm" disabled={busy || !!preview} bind:this={importButton} onclick={pickPackages}>
+          {t("批量导入 .htsave…")}
         </button>
         <button class="quiet sm" disabled={busy} onclick={() => pruneAll()}>
           {t("清理旧备份")}
         </button>
       </div>
     </div>
+
+    {#if preview}
+      <CloudPanel title={t("批量导入 .htsave…")} focus="select, button" {busy} done={false}
+        error="" notice="" onclose={closePreview}>
+        <span>{t("每个选中的存档包会新建一个存档集，不切换当前存档。")}</span>
+        {#each preview.items as item, i}
+          <label class="package">
+            <bdi>{item.path.split(/[\\/]/).pop()} · {item.packageGameTitle} · {item.setName}</bdi>
+            <span>{t("{0} 个文件", item.fileCount)} · {storageSize(item.totalBytes)} ·
+              {item.confidence === "high" ? t("作品标识匹配") : item.confidence === "medium" ? t("标题匹配") : t("无匹配")}</span>
+            <select class="field" disabled={busy} bind:value={targets[i]}>
+              <option value="">{t("跳过此文件")}</option>
+              {#each localGames as game (game.id)}
+                <option value={game.id}>{game.title} — {game.path}</option>
+              {/each}
+            </select>
+          </label>
+        {/each}
+        {#each preview.failed as failure}<span class="alert" role="alert">{failure}</span>{/each}
+        {#snippet actions()}
+          <button class="primary" disabled={busy || !imports.length} onclick={importPackages}>{t("导入所选项（{0}）", imports.length)}</button>
+        {/snippet}
+      </CloudPanel>
+    {/if}
 
     <section class="sec full-width">
       <div class="rows item-grid">
@@ -358,6 +429,8 @@
     gap: 8px;
     cursor: pointer;
   }
+  .package { display: grid; gap: 6px; font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .package select { min-width: 0; width: 100%; min-height: 40px; }
   .batch-acts {
     display: flex;
     flex-wrap: wrap;

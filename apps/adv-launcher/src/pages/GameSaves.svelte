@@ -574,6 +574,12 @@
                   <button class="quiet sm accent-text" disabled={busy} onclick={() => (importing = true)}>
                     {t("导入…")}
                   </button>
+                  {#if activeSet}
+                    {@const id = activeSet.setId}
+                    {@const locked = busy || syncing || !!setsView.pendingTx}
+                    <button class="quiet sm" disabled={locked} onclick={() => doExport(id, true)}>{t("导出 ZIP")}</button>
+                    <button class="quiet sm" disabled={locked} onclick={() => doExport(id, false)}>{t("导出 .htsave")}</button>
+                  {/if}
                 </div>
               </div>
 
@@ -678,10 +684,10 @@
                         >
                           {t("重命名")}
                         </button>
-                        <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, false)}>
+                        <button class="chip" disabled={busy || syncing || !!setsView.pendingTx} onclick={() => void doExport(set.setId, false)}>
                           {t("导出 .htsave")}
                         </button>
-                        <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, true)}>
+                        <button class="chip" disabled={busy || syncing || !!setsView.pendingTx} onclick={() => void doExport(set.setId, true)}>
                           {t("导出 ZIP")}
                         </button>
                         {#if !set.active && setsView.sets.length > 1}
@@ -1226,7 +1232,8 @@
     min-width: 0;
   }
   .head-acts {
-    flex: none;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     margin-left: auto;
   }
   @media (max-width: 340px) {
