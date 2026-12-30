@@ -7,6 +7,27 @@ use adv_cpu_core::{
 };
 use std::ops::Range;
 
+#[cfg(native)]
+mod abi;
+#[cfg(native)]
+mod fault;
+#[cfg(native)]
+mod fp;
+#[cfg(native)]
+mod integer;
+#[cfg(native)]
+mod lower;
+#[cfg(native)]
+mod shadow;
+#[cfg(native)]
+mod store;
+#[cfg(all(native, test))]
+mod tests;
+#[cfg(native)]
+mod tier1;
+#[cfg(native)]
+mod tier2;
+
 /// A selected native entry must expose the same stop boundaries as Tier 0.
 #[derive(Clone, Copy, Debug)]
 pub enum ExecutionMode {
@@ -16,6 +37,7 @@ pub enum ExecutionMode {
 }
 
 /// A native return is valid only for the matching guest return slot.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadowReturn {
     pub host_continuation: usize,
@@ -26,6 +48,8 @@ pub struct ShadowReturn {
 #[derive(Default)]
 pub struct CodeStore {
     domains: Vec<CodeLease>,
+    #[cfg(native)]
+    native: store::Store,
 }
 
 impl CodeStore {
@@ -55,19 +79,94 @@ impl Amd64Executor {
         }
     }
 
-    /// Native tiers are reserved until the store can publish AMD64 entries.
+    /// Select the host-only return stack retained for this guest fiber.
+    /// Bounds are the half-open range of guest addresses in its stack.
+    #[cfg(native)]
+    pub fn set_stack_bounds(&mut self, bounds: Range<u64>) {
+        self.code.native.select(bounds);
+    }
+
+    /// Current executable entries, hottest first. Warming an address does
+    /// not count as execution, and stale page versions contribute no hits.
+    pub fn observed_entries(&self) -> Vec<(GuestVa, u32)> {
+        let counts: rustc_hash::FxHashMap<u64, u32> =
+            self.tier0.observations(&self.memory).collect();
+        #[cfg(native)]
+        let counts = self.code.native.observe(&self.memory, counts);
+        let mut entries: Vec<_> = counts
+            .into_iter()
+            .map(|(rip, hits)| (GuestVa(rip), hits))
+            .collect();
+        entries.sort_unstable_by_key(|&(rip, hits)| (std::cmp::Reverse(hits), rip.0));
+        entries
+    }
+
+    /// Predecode only executable bytes in the current address space. The
+    /// first actual dispatch can translate the validated entry immediately.
+    pub fn warm_entries(&mut self, entries: &[GuestVa]) -> usize {
+        entries
+            .iter()
+            .filter(|rip| self.tier0.warm(rip.0, &mut self.memory))
+            .count()
+    }
+
     pub fn execution_mode(&self) -> ExecutionMode {
+        #[cfg(native)]
+        if self.state.rflags & 0x10100 == 0 && self.code.native.ready(&self.memory, self.state.rip)
+        {
+            if self.code.native.optimized(self.state.rip) {
+                return ExecutionMode::Tier2(Self::step_native);
+            }
+            return ExecutionMode::Tier1(Self::step_native);
+        }
         ExecutionMode::Tier0
     }
 
-    pub fn step(&mut self) -> Option<Exit64> {
-        match self.execution_mode() {
-            ExecutionMode::Tier0 => self.tier0.step(&mut self.state, &mut self.memory),
-            ExecutionMode::Tier1(entry) | ExecutionMode::Tier2(entry) => entry(self),
+    #[cfg(native)]
+    fn step_native(&mut self) -> Option<Exit64> {
+        self.dispatch(1)
+    }
+
+    #[cfg(native)]
+    fn dispatch(&mut self, fuel: u64) -> Option<Exit64> {
+        use store::Run;
+        let result = if self.state.rflags & 0x10100 == 0 {
+            self.code
+                .native
+                .run(&mut self.memory, &mut self.state, fuel)
+        } else {
+            Run::Interpret
+        };
+        self.code.native.completed = matches!(result, Run::Complete);
+        match result {
+            Run::Complete => None,
+            Run::Replay => self.tier0.replay(&mut self.state, &mut self.memory),
+            Run::Interpret => self.tier0.step(&mut self.state, &mut self.memory),
         }
     }
 
+    pub fn step(&mut self) -> Option<Exit64> {
+        self.run_chunk(1)
+    }
+
+    pub(crate) fn run_chunk(&mut self, _fuel: u64) -> Option<Exit64> {
+        #[cfg(native)]
+        {
+            if self.code.native.ready(&self.memory, self.state.rip)
+                || self.tier0.visited(self.state.rip, &self.memory)
+            {
+                return self.dispatch(_fuel);
+            }
+            self.code.native.completed = false;
+        }
+        self.tier0.step(&mut self.state, &mut self.memory)
+    }
+
     pub fn fault_address(&self) -> Option<GuestVa> {
+        #[cfg(native)]
+        if self.code.native.completed {
+            return None;
+        }
         self.tier0.fault_address()
     }
 }

@@ -63,6 +63,32 @@ pub struct ScalarState {
     pub x87_fdp: u64,
 }
 
+/// Predecoded legacy SIMD operation for translated value exits. The exact
+/// path shares operand checks and sticky exception ordering with scalar steps.
+pub struct SimdValue {
+    insn: Instruction,
+    op: simd::Op,
+}
+
+impl SimdValue {
+    pub fn decode(insn: &Instruction) -> Option<Self> {
+        Some(Self {
+            insn: *insn,
+            op: simd::Op::decode(insn.code())?,
+        })
+    }
+
+    pub fn execute(
+        &self,
+        state: &mut Amd64State,
+        space: &mut SparseMemory,
+    ) -> Result<(), ScalarStepError> {
+        self.op.execute(state, &self.insn, Some(space))?;
+        state.rip = self.insn.next_ip();
+        Ok(())
+    }
+}
+
 /// A reported return has already committed RIP and popped its stack slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarStep {

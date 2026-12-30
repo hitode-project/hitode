@@ -1,6 +1,9 @@
 //! Sparse AMD64 guest pages with an optional bounded native aperture.
 //! The guest page table owns permissions even on hosts with larger pages.
+use crate::shared_memory::SharedAllocation;
+use adv_sync::shared::SharedReadView;
 use rustc_hash::FxHashSet;
+use std::sync::Arc;
 use std::{
     collections::BTreeMap,
     iter::from_fn,
@@ -250,28 +253,37 @@ impl Drop for NativeAperture {
 
 enum Bytes {
     Private(Box<[u8; PAGE_SIZE]>),
+    Shared(Arc<SharedAllocation>, usize),
     #[cfg(unix)]
     Alias(NonNull<u8>),
 }
 
 impl Bytes {
-    fn read(&self) -> &[u8; PAGE_SIZE] {
-        match self {
-            Self::Private(page) => page,
+    fn read(&self, offset: usize, out: &mut [u8]) {
+        let bytes = match self {
+            Self::Shared(storage, base) => return storage.copy_into(base + offset, out),
+            Self::Private(page) => page.as_ref(),
             #[cfg(unix)]
-            // SAFETY: a page holds its committed alias until unmap. The
-            // address space cannot be mutated while this borrow exists.
+            // SAFETY: a committed private page owns this alias until unmap.
             Self::Alias(ptr) => unsafe { ptr.cast().as_ref() },
-        }
+        };
+        out.copy_from_slice(&bytes[offset..offset + out.len()]);
     }
 
-    fn write(&mut self) -> &mut [u8; PAGE_SIZE] {
-        match self {
-            Self::Private(page) => page,
+    fn write(&mut self, offset: usize, data: &[u8]) {
+        let bytes = match self {
+            Self::Shared(storage, base) => return storage.store_bytes(*base + offset, data),
+            Self::Private(page) => page.as_mut(),
             #[cfg(unix)]
-            // SAFETY: the owner has exclusive access to this committed page.
+            // SAFETY: only the exclusive guest owner accesses this private page.
             Self::Alias(ptr) => unsafe { ptr.cast().as_mut() },
-        }
+        };
+        bytes[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    #[cfg(unix)]
+    fn direct(&self) -> bool {
+        matches!(self, Self::Alias(_))
     }
 }
 
@@ -348,6 +360,30 @@ impl GuestAddressSpace {
         self.aperture.as_ref()
     }
 
+    /// Enter translated code with the protected view. The checked write
+    /// alias and its lifetime never leave the page store.
+    ///
+    /// # Safety
+    /// The entry must obey the native AMD64 execution ABI, stay within the
+    /// guarded view, and retain neither mapping nor argument pointers.
+    #[cfg(unix)]
+    pub unsafe fn enter_native(
+        &mut self,
+        entry: unsafe extern "C" fn(
+            *mut super::Amd64State,
+            *mut std::ffi::c_void,
+            usize,
+            u64,
+        ) -> u64,
+        state: &mut super::Amd64State,
+        runtime: *mut std::ffi::c_void,
+        fuel: u64,
+    ) -> u64 {
+        let base = self.aperture.as_ref().map_or(0, NativeAperture::host_base);
+        // SAFETY: the owner holds exclusive access for this invocation.
+        unsafe { entry(state, runtime, base, fuel) }
+    }
+
     fn page(&self, address: u64) -> Option<&Page> {
         self.leaves.get(&(address & !CHUNK_MASK))?[slot(address)].as_ref()
     }
@@ -394,6 +430,7 @@ impl GuestAddressSpace {
             };
             #[cfg(unix)]
             if page.code_lines == 0
+                && page.bytes.direct()
                 && let Some(window) = &self.aperture
             {
                 window
@@ -415,7 +452,9 @@ impl GuestAddressSpace {
                     && page.code_lines != 0
                 {
                     #[cfg(unix)]
-                    if let Some(window) = &self.aperture {
+                    if page.bytes.direct()
+                        && let Some(window) = &self.aperture
+                    {
                         window
                             .protect(start + (i * PAGE_SIZE) as u64, page.permissions, false)
                             .expect("restore unwatched permissions");
@@ -443,12 +482,13 @@ impl GuestAddressSpace {
         self.record_dirty_code(base);
     }
 
-    fn fetch_contiguous(&self, address: u64, max_bytes: usize) -> Result<&[u8], MemoryError> {
+    fn fetch_contiguous(&self, address: u64, out: &mut [u8]) -> Result<usize, MemoryError> {
         canonical(address)?;
         let bytes = self.page_bytes_checked(address, Access::Execute)?;
         let offset = (address & PAGE_MASK) as usize;
-        let avail = (PAGE_SIZE - offset).min(max_bytes);
-        Ok(&bytes[offset..offset + avail])
+        let avail = (PAGE_SIZE - offset).min(out.len());
+        bytes.read(offset, &mut out[..avail]);
+        Ok(avail)
     }
 
     fn record_dirty_code(&mut self, base: u64) {
@@ -464,6 +504,27 @@ impl GuestAddressSpace {
         len: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
+        self.map_pages(address, len, permissions, false).map(drop)
+    }
+
+    /// Shared guest pages use the checked owner path even inside the aperture.
+    /// The independent read view retains its backing after guest unmap.
+    pub fn map_shared(
+        &mut self,
+        address: u64,
+        len: u64,
+        permissions: Permissions,
+    ) -> Result<Arc<dyn SharedReadView>, MemoryError> {
+        Ok(self.map_pages(address, len, permissions, true)?.unwrap())
+    }
+
+    fn map_pages(
+        &mut self,
+        address: u64,
+        len: u64,
+        permissions: Permissions,
+        shared: bool,
+    ) -> Result<Option<Arc<SharedAllocation>>, MemoryError> {
         let pages = page_range(address, len)?;
         let count = usize::try_from(len / PAGE_SIZE as u64).map_err(|_| MemoryError::PageLimit)?;
 
@@ -473,10 +534,19 @@ impl GuestAddressSpace {
         if let Some(hit) = pages.clone().find(|&base| self.page(base).is_some()) {
             return Err(MemoryError::AlreadyMapped(hit));
         }
+        let storage = if shared {
+            Some(
+                SharedAllocation::new(usize::try_from(len).map_err(|_| MemoryError::PageLimit)?)
+                    .map_err(|_| MemoryError::HostMapping)?,
+            )
+        } else {
+            None
+        };
         self.version += 1;
         for base in pages {
             #[cfg(unix)]
-            let alias = if let Some(window) = &mut self.aperture
+            let alias = if !shared
+                && let Some(window) = &mut self.aperture
                 && let Some(offset) = window.offset(GuestVa(base), PAGE_SIZE)
             {
                 match window.commit(offset, permissions) {
@@ -493,7 +563,11 @@ impl GuestAddressSpace {
             };
             #[cfg(not(unix))]
             let alias: Option<Bytes> = None;
-            let bytes = alias.unwrap_or_else(|| Bytes::Private(Box::new([0; PAGE_SIZE])));
+            let bytes = if let Some(storage) = &storage {
+                Bytes::Shared(storage.clone(), (base - address) as usize)
+            } else {
+                alias.unwrap_or_else(|| Bytes::Private(Box::new([0; PAGE_SIZE])))
+            };
             let leaf = self
                 .leaves
                 .entry(base & !CHUNK_MASK)
@@ -507,7 +581,7 @@ impl GuestAddressSpace {
             self.mapped += 1;
         }
         self.mapping_generation += 1;
-        Ok(())
+        Ok(storage)
     }
 
     fn mapped_range(
@@ -531,7 +605,9 @@ impl GuestAddressSpace {
         for base in self.mapped_range(address, len)? {
             let watched = self.page(base).unwrap().code_lines != 0;
             #[cfg(unix)]
-            if let Some(window) = &self.aperture {
+            if self.page(base).unwrap().bytes.direct()
+                && let Some(window) = &self.aperture
+            {
                 window.protect(base, permissions, watched)?;
             }
             if watched {
@@ -546,7 +622,9 @@ impl GuestAddressSpace {
     pub fn unmap(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
         for base in self.mapped_range(address, len)? {
             #[cfg(unix)]
-            if let Some(window) = &mut self.aperture {
+            if self.page(base).unwrap().bytes.direct()
+                && let Some(window) = &mut self.aperture
+            {
                 window.decommit(base)?;
             }
             let key = base & !CHUNK_MASK;
@@ -568,9 +646,7 @@ impl GuestAddressSpace {
         self.check(address, out.len(), Access::Read)?;
         for (at, part) in spans(address, out.len()) {
             let offset = (at & PAGE_MASK) as usize;
-            let bytes = self.page(at).unwrap().bytes.read();
-            let len = part.len();
-            out[part].copy_from_slice(&bytes[offset..offset + len]);
+            self.page(at).unwrap().bytes.read(offset, &mut out[part]);
         }
         Ok(())
     }
@@ -581,7 +657,7 @@ impl GuestAddressSpace {
             let offset = (at & PAGE_MASK) as usize;
             let page = self.page_mut(at);
             let len = part.len();
-            page.bytes.write()[offset..offset + len].copy_from_slice(&bytes[part]);
+            page.bytes.write(offset, &bytes[part]);
             if page.code_lines != 0 {
                 self.invalidate_code_range(at, len);
             }
@@ -597,16 +673,12 @@ impl GuestAddressSpace {
         }
     }
 
-    fn page_bytes_checked(
-        &self,
-        address: u64,
-        access: Access,
-    ) -> Result<&[u8; PAGE_SIZE], MemoryError> {
+    fn page_bytes_checked(&self, address: u64, access: Access) -> Result<&Bytes, MemoryError> {
         let page = self.page(address).ok_or(MemoryError::Unmapped(address))?;
         if !page.permissions.allows(access) {
             return Err(MemoryError::PermissionDenied { address, access });
         }
-        Ok(page.bytes.read())
+        Ok(&page.bytes)
     }
 
     pub fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
@@ -645,9 +717,7 @@ impl GuestAddressSpace {
                 let at = address
                     .checked_add(len as u64)
                     .ok_or(MemoryError::AddressOverflow)?;
-                let bytes = self.fetch_contiguous(at, FETCH_LEN - len)?;
-                buf[len..len + bytes.len()].copy_from_slice(bytes);
-                len += bytes.len();
+                len += self.fetch_contiguous(at, &mut buf[len..])?;
             }
             Ok(())
         };
@@ -727,6 +797,37 @@ mod tests {
         write: false,
         execute: false,
     };
+
+    // spec: A64-MEM-11, A64-CTL-10
+    #[cfg(unix)]
+    #[test]
+    fn shared_reads_survive_protection_and_unmap() {
+        let mut memory = GuestAddressSpace::with_aperture(2, GuestVa(0), CHUNK).unwrap();
+        let view = memory
+            .map_shared(
+                PAGE,
+                PAGE * 2,
+                Permissions {
+                    execute: true,
+                    ..RW
+                },
+            )
+            .unwrap();
+        memory.watch_code(PAGE * 2, 1);
+        let generation = memory.code_generation();
+        memory.write(PAGE * 2 - 1, &[7, 8]).unwrap();
+        assert_ne!(memory.code_generation(), generation);
+        assert_eq!(view.load_u8(PAGE_SIZE - 1), 7);
+        memory
+            .with_executable_bytes(PAGE * 2, |bytes| assert_eq!(bytes[0], 8))
+            .unwrap();
+        memory.protect(PAGE * 2, PAGE, RO).unwrap();
+        assert!(memory.write(PAGE * 2, &[9]).is_err());
+        memory.unmap(PAGE, PAGE * 2).unwrap();
+        memory.map_zeroed(PAGE * 2, PAGE, RW).unwrap();
+        memory.write(PAGE * 2, &[10]).unwrap();
+        assert_eq!(view.load_u8(PAGE_SIZE), 8);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -947,7 +1048,7 @@ mod tests {
         m1.protect(BASE, PAGE, RO).unwrap();
         assert_eq!(m1.page_version(BASE), Some(3));
         assert_eq!(m1.take_dirty_code_pages(), vec![BASE]);
-        assert!(m1.fetch_contiguous(BASE, 64).is_err());
+        assert!(m1.fetch_contiguous(BASE, &mut [0; 64]).is_err());
 
         m1.unmap(BASE, PAGE).unwrap();
         assert_eq!(m1.take_dirty_code_pages(), vec![BASE]);

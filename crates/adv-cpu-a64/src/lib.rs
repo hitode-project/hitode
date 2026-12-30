@@ -16,6 +16,19 @@ pub mod amd64 {
 }
 pub use amd64::{Amd64Cpu, Amd64Executor};
 
+/// The inputs and outcome of the process's single iOS pool preparation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodePoolSnapshot {
+    pub prepared_bytes: Option<usize>,
+    pub requested_mib: Option<usize>,
+    pub va_cap_bytes: usize,
+    pub txm_cap_bytes: Option<usize>,
+    pub available_memory_bytes: Option<u64>,
+    pub jumbo_va: bool,
+    pub txm_mode: bool,
+    pub error: Option<String>,
+}
+
 pub mod asm;
 #[cfg(native)]
 mod cache;
@@ -23,7 +36,7 @@ mod cache;
 pub use cache::prepare_code_pool;
 #[cfg(target_os = "ios")]
 pub use cache::{
-    CodePoolSnapshot, code_pool_snapshot, code_pool_state, prepare_code_pool_after_attach,
+    code_pool_snapshot, code_pool_state, prepare_code_pool_after_attach,
     prepare_code_pool_if_debugged,
 };
 mod cpu;

@@ -57,6 +57,7 @@ impl Operation {
 struct Entry {
     decoded: Decoded,
     generation: u64,
+    executions: u32,
     pages: Vec<(u64, u64)>,
 }
 
@@ -65,23 +66,18 @@ impl Entry {
         let decoded = fetch_decode(rip, space)?;
         Ok(Self {
             generation: space.code_generation(),
+            executions: 0,
             pages: space.watch_code(rip, decoded.insn.len()),
             decoded,
         })
     }
 
-    fn valid(&mut self, space: &SparseMemory) -> bool {
-        if self.generation != space.code_generation() {
-            if self
+    fn valid(&self, space: &SparseMemory) -> bool {
+        self.generation == space.code_generation()
+            || self
                 .pages
                 .iter()
-                .any(|&(page, version)| space.page_version(page) != Some(version))
-            {
-                return false;
-            }
-            self.generation = space.code_generation();
-        }
-        true
+                .all(|&(page, version)| space.page_version(page) == Some(version))
     }
 }
 
@@ -95,7 +91,11 @@ pub struct Tier0 {
 }
 
 impl Tier0 {
-    fn lookup(&mut self, rip: u64, space: &mut SparseMemory) -> Result<&Entry, ScalarStepError> {
+    fn lookup(
+        &mut self,
+        rip: u64,
+        space: &mut SparseMemory,
+    ) -> Result<&mut Entry, ScalarStepError> {
         use std::collections::hash_map::Entry as Slot;
         // Entries retain their own page versions, so even entries checked
         // after this dispatch can detect every write without the pending set.
@@ -109,6 +109,7 @@ impl Tier0 {
             Slot::Occupied(slot) => {
                 let entry = slot.into_mut();
                 if entry.valid(space) {
+                    entry.generation = space.code_generation();
                     #[cfg(test)]
                     {
                         self.hits += 1;
@@ -123,6 +124,30 @@ impl Tier0 {
         Ok(entry)
     }
 
+    /// The native owner translates only after a matching executable visit.
+    pub fn visited(&self, rip: u64, space: &SparseMemory) -> bool {
+        self.owner == space.id()
+            && self
+                .entries
+                .get(&rip)
+                .is_some_and(|entry| entry.valid(space))
+    }
+
+    /// Prepare an executable entry without simulating a call or a retirement.
+    pub fn warm(&mut self, rip: u64, space: &mut SparseMemory) -> bool {
+        !self.visited(rip, space) && self.lookup(rip, space).is_ok()
+    }
+
+    pub fn observations<'a>(
+        &'a self,
+        space: &'a SparseMemory,
+    ) -> impl Iterator<Item = (u64, u32)> + 'a {
+        self.entries.iter().filter_map(move |(&rip, entry)| {
+            (self.owner == space.id() && entry.executions != 0 && entry.valid(space))
+                .then_some((rip, entry.executions))
+        })
+    }
+
     pub fn fault_address(&self) -> Option<GuestVa> {
         self.fault_address
     }
@@ -130,10 +155,29 @@ impl Tier0 {
     /// Execute one instruction or REP element. All checks, including code
     /// validity, run again before the next instruction can start.
     pub fn step(&mut self, state: &mut Amd64State, space: &mut SparseMemory) -> Option<Exit64> {
+        self.execute(state, space, true)
+    }
+
+    /// Retry an instruction whose entry hit was already recorded by native code.
+    pub fn replay(&mut self, state: &mut Amd64State, space: &mut SparseMemory) -> Option<Exit64> {
+        self.execute(state, space, false)
+    }
+
+    fn execute(
+        &mut self,
+        state: &mut Amd64State,
+        space: &mut SparseMemory,
+        count_entry: bool,
+    ) -> Option<Exit64> {
         self.fault_address = None;
         let rip = GuestVa(state.rip);
         let entry = match self.lookup(state.rip, space) {
-            Ok(entry) => &entry.decoded,
+            Ok(entry) => {
+                if count_entry {
+                    entry.executions = entry.executions.saturating_add(1);
+                }
+                &entry.decoded
+            }
             Err(error) => return Some(self.fault(rip, error, None)),
         };
         let next_rip = GuestVa(entry.insn.next_ip());

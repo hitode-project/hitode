@@ -137,7 +137,9 @@ impl Backend64 for Amd64Cpu {
             if self.host_interrupt_pending() {
                 return Exit64::Interrupted { rip };
             }
-            let Some(exit) = self.executor.step() else {
+            // A cold instruction or REP element remains a distinct boundary.
+            // A linked native run yields after at most 256 instructions.
+            let Some(exit) = self.executor.run_chunk(256) else {
                 continue;
             };
             if let Exit64::Trap { .. } | Exit64::Syscall { .. } = exit

@@ -12,7 +12,7 @@ The rules are in [execution.md](../../docs/spec/execution.md) and [a64.md](../..
 
 ## AMD64
 
-[`amd64::Amd64Cpu`](../adv-cpu-a64/src/cpu/amd64.rs) implements the separate [`Guest64` and `Backend64` interfaces](../adv-cpu-core/src/architecture/amd64/backend.rs). Its Tier 0 executor caches decoded instructions by RIP and watches both pages of a split instruction. Sparse memory checks guest permissions inside and outside the guarded native aperture. Snapshots include the ABI and segment bases. Host time limits and interrupt checks apply between instructions and REP elements, including after trap handlers return.
+[`amd64::Amd64Cpu`](../adv-cpu-a64/src/cpu/amd64.rs) implements the separate [`Guest64` and `Backend64` interfaces](../adv-cpu-core/src/architecture/amd64/backend.rs). Its Tier 0 executor caches decoded instructions by RIP and watches both pages of a split instruction. Sparse memory checks guest permissions inside and outside the guarded native aperture. Snapshots include the ABI and segment bases. On AArch64, repeated entries translate into linked superblocks. Hot loops with balanced stack offsets can execute as Tier-2 regions. Time and interrupt checks run between native slices of at most 256 instructions, interpreter steps and REP elements, including after trap handlers return. Single steps retain one-instruction precision. `observed_entries` reports current entry hits across the three tiers. `warm_entries` validates executable bytes and predecodes them without running guest code. See [AMD64 execution](../../docs/spec/a64.md#amd64-execution).
 
 ## x86-32 state and execution
 

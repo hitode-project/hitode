@@ -193,6 +193,18 @@ impl CodeCache {
         self.grow(bytes - free)
     }
 
+    /// Ensure a unit and its local veneers fit in one branch domain.
+    pub fn ensure_in_domain(&mut self, bytes: usize, domain: usize) -> bool {
+        let tail = domain - self.used % domain;
+        let skip = if tail < bytes { tail } else { 0 };
+        if !self.ensure(skip + bytes) {
+            return false;
+        }
+        // Skipping unused space must not cap growth at the current lease.
+        self.used += skip;
+        true
+    }
+
     pub fn base(&self) -> usize {
         self.exec.as_ptr() as usize
     }
@@ -430,19 +442,8 @@ unsafe impl Sync for PreparedPool {}
 
 static POOL: OnceLock<Result<PreparedPool, String>> = OnceLock::new();
 
-/// The inputs and outcome of the process's single iOS pool preparation.
 #[cfg(any(test, target_os = "ios"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodePoolSnapshot {
-    pub prepared_bytes: Option<usize>,
-    pub requested_mib: Option<usize>,
-    pub va_cap_bytes: usize,
-    pub txm_cap_bytes: Option<usize>,
-    pub available_memory_bytes: Option<u64>,
-    pub jumbo_va: bool,
-    pub txm_mode: bool,
-    pub error: Option<String>,
-}
+use crate::CodePoolSnapshot;
 
 #[cfg(target_os = "ios")]
 static POOL_SNAPSHOT: OnceLock<CodePoolSnapshot> = OnceLock::new();
@@ -795,6 +796,28 @@ mod tests {
         assert!(cache.len() >= 2 * page);
         cache.sync();
         assert_eq!(call(entry), 19);
+    }
+
+    // spec: A64-CTL-1, A64-CTL-13
+    #[test]
+    fn skipping_a_domain_tail_preserves_lease_growth() {
+        // Sublease a private range so parallel tests cannot occupy the next
+        // page. The backing cache retains its storage for this test.
+        let page = page_size().unwrap();
+        let backing = CodeCache::new(4 * page).unwrap();
+        let pool = CodePool::new(backing.len(), page).unwrap();
+        let mut cache = CodeCache {
+            storage: Storage::Lease(pool.lease(2 * page).unwrap()),
+            len: 2 * page,
+            used: page - 4,
+            ..backing
+        };
+        assert!(cache.ensure_in_domain(8, page));
+        assert_eq!(cache.append(&[NOP; 2]), Some(cache.base() + page));
+        assert!(cache.ensure_in_domain(page, page));
+        assert_eq!(cache.used(), 2 * page);
+        assert!(cache.len() >= 3 * page);
+        assert!(cache.append(&[NOP]).is_some());
     }
 
     // spec: A64-CTL-2
