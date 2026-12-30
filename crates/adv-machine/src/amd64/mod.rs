@@ -173,7 +173,13 @@ impl<C: Cpu64> Machine64<C> {
             if let Err(e) = self.cpu.step(&mut self.state, &mut self.vm.memory) {
                 if matches!(e, Fault::Unsupported(_)) {
                     let rip = self.state.rip;
-                    let byte = |at| self.vm.memory.fetch_contiguous(at, 1).ok().map(|b| b[0]);
+                    let byte = |at| {
+                        self.vm
+                            .memory
+                            .with_executable_bytes(at, |b| b.first().copied())
+                            .ok()
+                            .flatten()
+                    };
                     match byte(rip) {
                         Some(0xcc) => {
                             if let Some(&id) = self.vm.thunks.0.get(&rip) {
