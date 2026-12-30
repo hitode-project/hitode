@@ -170,7 +170,8 @@ impl WineAudio {
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
             }
             29 => {
-                write_u32(memory, args + 16, 0x8000_4001)?;
+                // get_prop_value_params: device@0, flow@8, guid@16, prop@24, result@32
+                write_u32(memory, args + 32, 0x8000_4001)?;
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
             }
             31 => {
@@ -245,7 +246,8 @@ impl WineAudio {
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        let needed = 8 + name.len() as u32 + 8;
+        let dev_id = b"advaudio\0";
+        let needed = 8 + name.len() as u32 + dev_id.len() as u32;
         let size = read_u32(memory, args + 16)?;
         let hr = if render && size < needed {
             write_u32(memory, args + 16, needed)?;
@@ -257,7 +259,7 @@ impl WineAudio {
                 write_u32(memory, out + 4, 8 + name.len() as u32)?;
                 memory.write(out + 8, &name).map_err(|e| format!("{e:?}"))?;
                 memory
-                    .write(out + 8 + name.len() as u64, b"advaudio\0")
+                    .write(out + 8 + name.len() as u64, dev_id)
                     .map_err(|e| format!("{e:?}"))?;
             }
             0
@@ -451,14 +453,14 @@ impl WineAudio {
         memory: &mut GuestAddressSpace,
         args: u64,
     ) -> Result<(), String> {
-        // device@0 flow@8 result@16 def_period@24 min_period@32
-        for (offset, period) in [(24u64, PERIODS[0]), (32, PERIODS[1])] {
+        // device@0 flow@8 result@12 def_period@16 min_period@24
+        for (offset, period) in [(16u64, PERIODS[0]), (24, PERIODS[1])] {
             let out = read_u64(memory, args + offset)?;
             if out != 0 {
                 write_u64(memory, out, period)?;
             }
         }
-        write_u32(memory, args + 16, 0)
+        write_u32(memory, args + 12, 0)
     }
 
     fn stream_call(
@@ -918,18 +920,52 @@ mod tests {
         );
         assert_eq!(read_u32(&m, connect + 8).unwrap(), PRIORITY_PREFERRED);
 
-        // Enumerate render endpoints.
+        // Enumerate render endpoints: verify size probe covers full nul-terminated ID.
         let ids = base + 0x40;
         let buf = base + 0x100;
         write_u32(&mut m, ids, 0).unwrap(); // eRender
         write_u64(&mut m, ids + 8, buf).unwrap();
-        write_u32(&mut m, ids + 16, 256).unwrap();
+        write_u32(&mut m, ids + 16, 42).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 3, ids, 0).unwrap(),
+            AudioCall::Ready(0)
+        );
+        assert_eq!(read_u32(&m, ids + 20).unwrap(), 0x8007_007a);
+        let exact_needed = read_u32(&m, ids + 16).unwrap();
+        assert!(exact_needed >= 43);
+        write_u32(&mut m, ids + 16, exact_needed).unwrap();
         assert_eq!(
             wa.dispatch(&mut m, &mut audio, 3, ids, 0).unwrap(),
             AudioCall::Ready(0)
         );
         assert_eq!(read_u32(&m, ids + 20).unwrap(), 0);
         assert_eq!(read_u32(&m, ids + 24).unwrap(), 1);
+
+        // Device periods use 64-bit layout: result@12, def_period@16, min_period@24.
+        let period = base + 0x1c0;
+        let def_out = base + 0x1e8;
+        let min_out = base + 0x1f0;
+        write_u32(&mut m, period + 12, 0xffff_ffff).unwrap();
+        write_u64(&mut m, period + 16, def_out).unwrap();
+        write_u64(&mut m, period + 24, min_out).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 17, period, 0).unwrap(),
+            AudioCall::Ready(0)
+        );
+        assert_eq!(read_u32(&m, period + 12).unwrap(), 0);
+        assert_eq!(read_u64(&m, def_out).unwrap(), PERIODS[0]);
+        assert_eq!(read_u64(&m, min_out).unwrap(), PERIODS[1]);
+
+        // get_prop_value writes E_NOTIMPL at offset 32 without clobbering guid@16.
+        let prop = base + 0x600;
+        write_u64(&mut m, prop + 16, 0x1122_3344_5566_7788).unwrap();
+        write_u32(&mut m, prop + 32, 0).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 29, prop, 0).unwrap(),
+            AudioCall::Ready(0)
+        );
+        assert_eq!(read_u64(&m, prop + 16).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(read_u32(&m, prop + 32).unwrap(), 0x8000_4001);
 
         // Mix format.
         let mix = base + 0x200;

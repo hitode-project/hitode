@@ -3113,11 +3113,17 @@ fn win_protect(p: Permissions) -> u32 {
 }
 
 fn dll_stem(name: &str) -> String {
-    let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    file.trim_end_matches(".dll")
-        .trim_end_matches(".DLL")
-        .trim_end_matches(".so")
-        .to_ascii_lowercase()
+    let file = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    for ext in [".dll", ".drv", ".so"] {
+        if let Some(stem) = file.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    file
 }
 
 fn object_attributes(
@@ -3594,6 +3600,10 @@ mod tests {
             nt.module_unix_call(0x7f00_2000, 1, 0),
             STATUS_NOT_IMPLEMENTED
         );
+        // Audio driver PE modules use `.drv` extensions and must map to their Unix stem.
+        assert_eq!(dll_stem(r"C:\windows\system32\winepulse.drv"), "winepulse");
+        assert_eq!(dll_stem("WINEALSA.DRV"), "winealsa");
+        assert_eq!(dll_stem("winecoreaudio.so"), "winecoreaudio");
         assert_eq!(nt.module_unix_call(0x7f00_3000, 0, 0), STATUS_SUCCESS);
         // Documented process_attach / process_detach stubs stay successful.
         assert_eq!(nt.module_unix_call(0x7f00_4000, 0, 0), STATUS_SUCCESS);

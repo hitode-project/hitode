@@ -6489,15 +6489,16 @@ fn seed_prefix_registry(prefix: &Path) -> io::Result<()> {
     }
     // Existing prefixes may already have the byte-stream handlers.
     let registry = sys_out.to_ascii_lowercase();
-    for clsid in [
-        "{e474e05a-ab65-4f6a-827c-218b1baaf31f}", // MFVideoMixer9
-        "{98455561-5136-4d28-ab08-4cee40ea2781}", // MFVideoPresenter9
-        "{fa10746c-9b63-4b6c-bc49-fc300ea5f256}", // EnhancedVideoRenderer
+    for (clsid, dll) in [
+        ("{e474e05a-ab65-4f6a-827c-218b1baaf31f}", "evr.dll"), // MFVideoMixer9
+        ("{98455561-5136-4d28-ab08-4cee40ea2781}", "evr.dll"), // MFVideoPresenter9
+        ("{fa10746c-9b63-4b6c-bc49-fc300ea5f256}", "evr.dll"), // EnhancedVideoRenderer
+        ("{bcde0395-e52f-467c-8e3d-c4579291692e}", "mmdevapi.dll"), // MMDeviceEnumerator
     ] {
         let key = format!("Software\\\\Classes\\\\CLSID\\\\{clsid}\\\\InprocServer32");
         if !registry.contains(&key.to_ascii_lowercase()) {
             sys_out.push_str(&format!(
-                "\n[{key}] 1700000000\n@=\"C:\\\\windows\\\\system32\\\\evr.dll\"\n\"ThreadingModel\"=\"Both\"\n"
+                "\n[{key}] 1700000000\n@=\"C:\\\\windows\\\\system32\\\\{dll}\"\n\"ThreadingModel\"=\"Both\"\n"
             ));
             sys_changed = true;
         }
