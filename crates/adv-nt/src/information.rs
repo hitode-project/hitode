@@ -37,10 +37,15 @@ fn process_pebs(
         return (0, 0);
     }
     if wow64 && native_peb != 0 {
-        let peb = (native_peb + 0x1000) as u32;
+        let Some(peb) = native_peb
+            .checked_add(0x1000)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return (0, 0);
+        };
         (peb, peb)
     } else {
-        (native_peb as u32, 0)
+        (u32::try_from(native_peb).unwrap_or_default(), 0)
     }
 }
 
@@ -850,6 +855,32 @@ pub fn open_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 /// Resolve a real handle for this machine's process, preserving invalid-handle failures.
 pub fn current_process(env: &mut Env<'_>, handle: u32) -> Result<(), Error> {
+    let pid = env.sys.pid;
+    resolve_process(env, pid, handle)
+}
+
+/// The Win32 thread link and a native session's standalone connection use
+/// the same handle lookup, including the limited-query duplicate.
+pub(crate) trait ProcessRequests {
+    fn request<R: crate::protocol::Request>(&mut self, request: &mut R) -> Result<R::Reply, Error>;
+    fn close(&mut self, handle: u32) -> Result<(), Error>;
+}
+
+impl ProcessRequests for Env<'_> {
+    fn request<R: crate::protocol::Request>(&mut self, request: &mut R) -> Result<R::Reply, Error> {
+        server::request(self, request, &[], &mut []).map(|(reply, _)| reply)
+    }
+
+    fn close(&mut self, handle: u32) -> Result<(), Error> {
+        server::close(self, handle)
+    }
+}
+
+pub(crate) fn resolve_process(
+    client: &mut impl ProcessRequests,
+    pid: u32,
+    handle: u32,
+) -> Result<(), Error> {
     if handle == CURRENT_PROCESS {
         return Ok(());
     }
@@ -857,7 +888,7 @@ pub fn current_process(env: &mut Env<'_>, handle: u32) -> Result<(), Error> {
         handle,
         ..Default::default()
     };
-    let (mut reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    let mut reply = client.request(&mut request)?;
     if reply.header.error == 0xc000_0022 {
         // Operation rights need not include query rights.
         let mut duplicate = crate::protocol::DupHandleRequest {
@@ -867,15 +898,15 @@ pub fn current_process(env: &mut Env<'_>, handle: u32) -> Result<(), Error> {
             access: 0x1000,
             ..Default::default()
         };
-        let (duplicate, _) = server::request(env, &mut duplicate, &[], &mut [])?;
+        let duplicate = client.request(&mut duplicate)?;
         status::check(duplicate.header.error)?;
         request.handle = duplicate.handle;
-        let result = server::request(env, &mut request, &[], &mut []);
-        server::close(env, duplicate.handle)?;
-        reply = result?.0;
+        let result = client.request(&mut request);
+        client.close(duplicate.handle)?;
+        reply = result?;
     }
     status::check(reply.header.error)?;
-    if reply.pid != env.sys.pid {
+    if reply.pid != pid {
         return Err(status::NOT_SUPPORTED.into());
     }
     Ok(())

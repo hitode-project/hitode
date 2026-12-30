@@ -6,7 +6,7 @@ use crate::{
 };
 use adv_cpu::{GuestAbi, GuestVa};
 use adv_machine::amd64::{
-    Cpu64, Machine64, MemoryError, PAGE, Permissions, Placement, RSP, RW, Stop64,
+    Context64, Cpu64, Machine64, MemoryError, PAGE, Permissions, Placement, RSP, RW, Stop64, Vm64,
 };
 use std::collections::BTreeMap;
 
@@ -31,10 +31,17 @@ impl From<MemoryError> for LoadError {
 pub struct Elf64Thread {
     pub fs: GuestVa,
     allocation: GuestVa,
+    reservation: u64,
+    space: u64,
 }
 
 impl Elf64Thread {
     pub fn retire<C>(self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+        if machine.vm.memory.id() != self.space
+            || machine.vm.reservation_id(self.allocation) != Some(self.reservation)
+        {
+            return Err(MemoryError::InvalidPageRange);
+        }
         machine.vm.unmap(self.allocation)?;
         if machine.state.fs_base == self.fs.0 {
             machine.state.fs_base = 0;
@@ -210,7 +217,6 @@ impl Elf64Session {
             return Ok(());
         }
         let state = machine.state.clone();
-        let abi = machine.abi;
         let thread = self.init_thread(machine)?;
         let mut allocations = Vec::new();
         let result = (|| {
@@ -253,41 +259,155 @@ impl Elf64Session {
         }
         thread.retire(machine)?;
         machine.state = state;
-        machine.abi = abi;
         result
     }
 
     /// Install a private variant-II TLS area and DTV after loading the
     /// thread's modules. FS:0 and FS:16 both reference the TCB.
     pub fn init_thread<C>(&self, machine: &mut Machine64<C>) -> Result<Elf64Thread, MemoryError> {
+        let thread = self.allocate_tls(&mut machine.vm)?;
+        machine.state.fs_base = thread.fs.0;
+        Ok(thread)
+    }
+
+    /// Prepare a parked thread without touching the active thread's FS.
+    pub fn init_context<T>(
+        &self,
+        vm: &mut Vm64,
+        context: &mut Context64<T>,
+    ) -> Result<Elf64Thread, MemoryError> {
+        if !context.belongs_to(vm) || context.state.fs_base.0 != 0 {
+            return Err(MemoryError::InvalidPageRange);
+        }
+        let thread = self.allocate_tls(vm)?;
+        context.bind_fs(vm, thread.fs);
+        Ok(thread)
+    }
+
+    fn allocate_tls(&self, vm: &mut Vm64) -> Result<Elf64Thread, MemoryError> {
         let size = self.templates.last().map_or(0, |t| t.distance);
         let align = self.alignment.max(16);
         let total = size
             .checked_add(align)
             .and_then(|n| n.checked_add(64 + 16 * self.templates.len() as u64))
             .ok_or(MemoryError::AddressOverflow)?;
-        let base = machine.vm.allocate(Placement::TopDown, total)?;
+        let base = vm.allocate(Placement::TopDown, total)?;
         let fs = (base.0 + size).next_multiple_of(align);
         let dtv = fs + 48;
-        let memory = &mut machine.vm.memory;
-        for (at, value) in [
-            (fs, fs),
-            (fs + 8, dtv),
-            (fs + 16, fs),
-            (dtv - 16, self.templates.len() as u64),
-            (dtv, 1),
-        ] {
-            memory.write(at, &value.to_le_bytes())?;
+        let init = (|| {
+            let memory = &mut vm.memory;
+            for (at, value) in [
+                (fs, fs),
+                (fs + 8, dtv),
+                (fs + 16, fs),
+                (dtv - 16, self.templates.len() as u64),
+                (dtv, 1),
+            ] {
+                memory.write(at, &value.to_le_bytes())?;
+            }
+            for (index, template) in self.templates.iter().enumerate() {
+                let address = fs - template.distance;
+                memory.write(address, &template.data)?;
+                memory.write(dtv + (index as u64 + 1) * 16, &address.to_le_bytes())?;
+            }
+            Ok::<_, MemoryError>(())
+        })();
+        if let Err(error) = init {
+            vm.unmap(base)?;
+            return Err(error);
         }
-        for (index, template) in self.templates.iter().enumerate() {
-            let address = fs - template.distance;
-            memory.write(address, &template.data)?;
-            memory.write(dtv + (index as u64 + 1) * 16, &address.to_le_bytes())?;
-        }
-        machine.state.fs_base = fs;
         Ok(Elf64Thread {
             fs: GuestVa(fs),
             allocation: base,
+            reservation: vm.reservation_id(base).unwrap(),
+            space: vm.memory.id(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-UNIX-1, NT-PROC-2
+    #[test]
+    fn retired_parked_thread_cannot_resume_on_a_reused_tls_address() {
+        let session = Elf64Session::default();
+        let mut m = Machine64::new(2);
+        let mut active = "A";
+        let mut b = m.capture("B");
+        let mut c = m.capture("C");
+        let a_tls = session.init_thread(&mut m).unwrap();
+        let b_tls = session.init_context(&mut m.vm, &mut b).unwrap();
+        let address = b_tls.fs;
+        m.switch(&mut active, &mut b).unwrap();
+        m.switch(&mut active, &mut b).unwrap();
+        b_tls.retire(&mut m).unwrap();
+        let c_tls = session.init_context(&mut m.vm, &mut c).unwrap();
+        assert_eq!(address, c_tls.fs);
+        assert_eq!(
+            m.switch(&mut active, &mut b),
+            Err(adv_machine::amd64::SwitchError::RetiredTls)
+        );
+        assert_eq!((active, m.state.fs_base), ("A", a_tls.fs.0));
+        m.switch(&mut active, &mut c).unwrap();
+        assert_eq!((active, m.state.fs_base), ("C", c_tls.fs.0));
+        // A was parked by the switch, even though its TLS was installed live.
+        a_tls.retire(&mut m).unwrap();
+        assert_eq!(
+            m.switch(&mut active, &mut c),
+            Err(adv_machine::amd64::SwitchError::RetiredTls)
+        );
+        c_tls.retire(&mut m).unwrap();
+        assert_eq!(m.vm.reservation_count(), 0);
+    }
+
+    // spec: WINE-UNIX-1, NT-PROC-2
+    #[test]
+    fn parallel_owners_allocate_private_variant_two_blocks_from_one_layout() {
+        let session = Elf64Session {
+            templates: vec![
+                Template {
+                    distance: 64,
+                    data: vec![23],
+                },
+                Template {
+                    distance: 96,
+                    data: vec![42],
+                },
+            ],
+            alignment: 64,
+            ..Default::default()
+        };
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for owner in 1..=4u8 {
+                let session = &session;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut m = Machine64::new(1);
+                    barrier.wait();
+                    for _ in 0..32 {
+                        let thread = session.init_thread(&mut m).unwrap();
+                        let fs = thread.fs.0;
+                        assert_eq!(fs % 64, 0);
+                        let mut bytes = [0; 2];
+                        m.vm.memory.read(fs - 64, &mut bytes).unwrap();
+                        assert_eq!(bytes, [23, 0]);
+                        m.vm.memory.write(fs - 95, &[owner]).unwrap();
+                        m.vm.memory.read(fs - 96, &mut bytes).unwrap();
+                        assert_eq!(bytes, [42, owner]);
+                        assert!(matches!(
+                            session.init_thread(&mut m),
+                            Err(MemoryError::PageLimit)
+                        ));
+                        assert_eq!(m.state.fs_base, fs);
+                        thread.retire(&mut m).unwrap();
+                        assert_eq!(m.state.fs_base, 0);
+                        assert_eq!(m.vm.reservation_count(), 0);
+                    }
+                });
+            }
+        });
     }
 }

@@ -762,6 +762,14 @@ pub fn start_connected<B: Backend>(
     )?;
     machine.ext.insert(start);
 
+    if wow64 {
+        // Wine's server addresses PEB64 even when i386 initialized the image.
+        for (native, guest) in amd64::PEB_FIELDS {
+            let value = machine.cpu.read_u32(peb + guest)?;
+            machine.cpu.write_u32(block + native, value)?;
+        }
+    }
+
     let mut done = InitProcessDoneRequest {
         teb: u64::from(teb),
         peb: u64::from(block),

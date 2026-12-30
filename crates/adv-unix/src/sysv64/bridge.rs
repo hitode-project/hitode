@@ -99,7 +99,7 @@ impl Call {
         let cpu = &machine.state;
         let mem = &mut machine.vm.memory;
         let rsp = cpu.regs[RSP];
-        let (direction, abi) = match machine.abi {
+        let (direction, abi) = match cpu.abi {
             GuestAbi::MsX64 => (Direction::ToUnix, GuestAbi::SysV64),
             GuestAbi::SysV64 => (Direction::ToWindows, GuestAbi::MsX64),
         };
@@ -183,14 +183,14 @@ impl Call {
             next.regs[0] = (next.regs[0] & !255) | u64::from(al);
         }
         next.rip = target.0;
-        machine.state = next;
+        next.abi = abi;
         let caller = Self {
             rsp,
-            abi: machine.abi,
+            abi: cpu.abi,
             saves: frame.saves,
             result,
         };
-        machine.abi = abi;
+        machine.state = next;
         Ok(caller)
     }
 
@@ -216,8 +216,8 @@ impl Call {
         mem.read(self.rsp, &mut ret)?;
         next.rip = u64::from_le_bytes(ret);
         next.regs[RSP] = self.rsp + 8;
+        next.abi = self.abi;
         machine.state = next;
-        machine.abi = self.abi;
         Ok(())
     }
 }

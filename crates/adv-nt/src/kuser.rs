@@ -10,6 +10,7 @@
 
 use adv_cpu::backend::{Guest, MemFault, Prot};
 use adv_machine::Env;
+use adv_machine::amd64::{MemoryError, Permissions, Placement, RW, Vm64};
 use adv_machine::layout::PAGE;
 
 use crate::profile::Windows;
@@ -35,6 +36,7 @@ const PROCESSOR_FEATURES: u32 = 0x274;
 const SUITE_MASK: u32 = 0x2d0;
 const NX_SUPPORT_POLICY: u32 = 0x2d5;
 const NUMBER_OF_PHYSICAL_PAGES: u32 = 0x2e8;
+const QPC_FREQUENCY: u32 = 0x300;
 const SYSTEM_CALL: u32 = 0x308;
 const TICK_COUNT: u32 = 0x320;
 const ACTIVE_PROCESSOR_COUNT: u32 = 0x3c0;
@@ -45,8 +47,10 @@ pub const BUILD_NUMBER: u32 = 19045;
 const VER_NT_WORKSTATION: u32 = 1;
 const VER_SUITE_SINGLEUSERTS: u32 = 0x100;
 const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
+const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 const NX_SUPPORT_POLICY_OPTIN: u8 = 2;
 const MACHINE_I386: u16 = 0x014c;
+const MACHINE_AMD64: u16 = 0x8664;
 
 /// PF_* indices and the CPUID leaf 1 EDX bits that grant them, as Wine's
 /// `init_shared_data_cpuinfo` reads them. `PF_NX_ENABLED` reflects the
@@ -69,18 +73,32 @@ pub fn map(
     physical_pages: u32,
     windows: Windows,
 ) -> Result<(), MemFault> {
-    let (major, minor, build) = windows.version();
     cpu.map(ADDRESS, PAGE, Prot::READ)?;
+    cpu.write(
+        ADDRESS,
+        &fixed_fields(
+            features,
+            physical_pages,
+            windows,
+            PROCESSOR_ARCHITECTURE_INTEL,
+        ),
+    )
+}
+
+fn fixed_fields(features: u32, physical_pages: u32, windows: Windows, arch: u16) -> Vec<u8> {
+    let (major, minor, build) = windows.version();
     let mut page = vec![0u8; PAGE as usize];
     let mut put = |offset: u32, bytes: &[u8]| {
         let offset = offset as usize;
         page[offset..offset + bytes.len()].copy_from_slice(bytes);
     };
     put(TICK_COUNT_MULTIPLIER, &(1u32 << 24).to_le_bytes());
-    put(
-        IMAGE_NUMBER_LOW,
-        &[MACHINE_I386.to_le_bytes(), MACHINE_I386.to_le_bytes()].concat(),
-    );
+    let machine = if arch == PROCESSOR_ARCHITECTURE_AMD64 {
+        MACHINE_AMD64
+    } else {
+        MACHINE_I386
+    };
+    put(IMAGE_NUMBER_LOW, [machine.to_le_bytes(); 2].as_flattened());
     let root: Vec<u8> = r"C:\windows"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -93,16 +111,18 @@ pub fn map(
     }
     put(NT_PRODUCT_TYPE, &VER_NT_WORKSTATION.to_le_bytes());
     put(PRODUCT_TYPE_IS_VALID, &[1]);
-    put(
-        NATIVE_PROCESSOR_ARCHITECTURE,
-        &PROCESSOR_ARCHITECTURE_INTEL.to_le_bytes(),
-    );
+    put(NATIVE_PROCESSOR_ARCHITECTURE, &arch.to_le_bytes());
     put(NT_MAJOR_VERSION, &major.to_le_bytes());
     put(NT_MINOR_VERSION, &minor.to_le_bytes());
     put(SUITE_MASK, &VER_SUITE_SINGLEUSERTS.to_le_bytes());
     put(NX_SUPPORT_POLICY, &[NX_SUPPORT_POLICY_OPTIN]);
     put(NUMBER_OF_PHYSICAL_PAGES, &physical_pages.to_le_bytes());
-    put(SYSTEM_CALL, &1u32.to_le_bytes());
+    if arch == PROCESSOR_ARCHITECTURE_AMD64 {
+        // Wine's native thunk selects SYSCALL when SystemCall is zero.
+        put(QPC_FREQUENCY, &adv_machine::clock::QPC_FREQ.to_le_bytes());
+    } else {
+        put(SYSTEM_CALL, &1u32.to_le_bytes());
+    }
     put(ACTIVE_PROCESSOR_COUNT, &adv_cpu::PROCESSORS.to_le_bytes());
     put(ACTIVE_GROUP_COUNT, &[1]);
 
@@ -119,7 +139,7 @@ pub fn map(
     ] {
         put(PROCESSOR_FEATURES + feature, &[value]);
     }
-    cpu.write(ADDRESS, &page)
+    page
 }
 
 /// When the time zone bias was last read, and its value.
@@ -127,6 +147,80 @@ pub fn map(
 struct Bias {
     read_at_us: Option<u64>,
     seconds: libc::time_t,
+}
+
+pub struct SharedData64 {
+    locale: u32,
+    bias: Bias,
+}
+
+impl SharedData64 {
+    pub fn map(vm: &mut Vm64, locale: u32, time: crate::server::Time) -> Result<Self, MemoryError> {
+        let page = fixed_fields(
+            adv_cpu::cpu_profile::cpuid_amd64(1, 0)[3],
+            crate::system::physical_pages(),
+            Windows::default(),
+            PROCESSOR_ARCHITECTURE_AMD64,
+        );
+        let base = vm.allocate(
+            Placement::Fixed(adv_cpu::GuestVa(ADDRESS.into())),
+            PAGE.into(),
+        )?;
+        let mut data = Self {
+            locale,
+            bias: Bias::default(),
+        };
+        if let Err(error) = vm
+            .memory
+            .write(base.0, &page)
+            .and_then(|()| data.refresh(vm, time))
+        {
+            vm.unmap(base)?;
+            return Err(error);
+        }
+        Ok(data)
+    }
+
+    /// The guest is stopped for the update. Restore read-only access before
+    /// resuming even when a host write fails.
+    pub fn refresh(&mut self, vm: &mut Vm64, time: crate::server::Time) -> Result<(), MemoryError> {
+        let now_us = time.monotonic / 10;
+        if self
+            .bias
+            .read_at_us
+            .is_none_or(|at| now_us - at > 1_000_000)
+        {
+            self.bias.seconds = timezone::default_bias(
+                Some(self.locale),
+                (time.unix / crate::system::TICKS_PER_SECOND) as libc::time_t,
+            );
+            self.bias.read_at_us = Some(now_us);
+        }
+        let tick = now_us / 1000;
+        let memory = &mut vm.memory;
+        let at = u64::from(ADDRESS);
+        memory.protect(at, PAGE.into(), RW)?;
+        let result = (|| {
+            memory.write(at, &(tick as u32).to_le_bytes())?;
+            for (offset, value) in [
+                (
+                    SYSTEM_TIME,
+                    time.unix + adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME,
+                ),
+                (INTERRUPT_TIME, time.monotonic),
+                (TIME_ZONE_BIAS, (self.bias.seconds * 10_000_000) as u64),
+                (TICK_COUNT, tick),
+            ] {
+                let dst = at + u64::from(offset);
+                let bytes = value.to_le_bytes();
+                memory.write(dst, &bytes)?;
+                memory.write(dst + 8, &bytes[4..])?;
+            }
+            Ok(())
+        })();
+        memory.protect(at, PAGE.into(), Permissions { write: false, ..RW })?;
+        result
+    }
 }
 
 /// Refreshes the clocks, as the server's `set_user_shared_data_time`: the

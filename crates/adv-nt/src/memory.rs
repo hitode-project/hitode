@@ -24,11 +24,11 @@ use crate::unixlib;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
-const MEM_DECOMMIT: u32 = 0x4000;
-const MEM_RELEASE: u32 = 0x8000;
+pub const MEM_DECOMMIT: u32 = 0x4000;
+pub const MEM_RELEASE: u32 = 0x8000;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_RESET: u32 = 0x8_0000;
-const MEM_TOP_DOWN: u32 = 0x10_0000;
+pub const MEM_TOP_DOWN: u32 = 0x10_0000;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
@@ -1666,56 +1666,67 @@ pub fn flush_write_buffers(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
 /// NtWow64AllocateVirtualMemory64(process, *base64, zero_bits64, *size64, type, protect)
 pub fn allocate64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     status::finish((|| {
-        let size = u64::from(read(env, args[4])?) | u64::from(read(env, args[4] + 4)?) << 32;
+        let read64 = |at| {
+            let mut bytes = [0; 8];
+            env.cpu
+                .read(at, &mut bytes)
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            Ok::<_, Status>(u64::from_le_bytes(bytes))
+        };
+        let size = read64(args[4])?;
         let zero_bits = u64::from(args[2]) | u64::from(args[3]) << 32;
         if size == 0 {
-            return Err(0xc000_00f2u32.into());
+            return Err(status::INVALID_PARAMETER_4.into());
         }
-        if zero_bits > 21 && zero_bits < 32 {
-            return Err(0xc000_00f1u32.into());
-        }
-        let base = u64::from(read(env, args[1])?) | u64::from(read(env, args[1] + 4)?) << 32;
+        let upper = amd64::limit(zero_bits)?;
+        let base = read64(args[1])?;
         crate::information::current_process(env, args[0])?;
         let base = u32::try_from(base).map_err(|_| status::CONFLICTING_ADDRESSES)?;
-        let size = u32::try_from(size).map_err(|_| 0xc000_00a1u32)?;
-        let scratch = env.cpu.reg(adv_cpu::backend::Reg::Esp) - 8;
-        write(env, scratch, base)?;
-        write(env, scratch + 4, size)?;
-        match allocate(
-            env,
-            &[
-                CURRENT_PROCESS,
-                scratch,
-                zero_bits as u32,
-                scratch + 4,
-                args[5],
-                args[6],
-            ],
-        ) {
-            Outcome::Return(0) => {
-                let base = u64::from(read(env, scratch)?);
-                let size = u64::from(read(env, scratch + 4)?);
-                crate::object::write_bytes(env, args[1], &base.to_le_bytes())?;
-                crate::object::write_bytes(env, args[4], &size.to_le_bytes())?;
-                Ok(())
-            }
-            Outcome::Return(code) => Err(code.into()),
-            _ => unreachable!(),
+        if size > u64::from(USER_END) {
+            return Err(amd64::WORKING_SET_LIMIT_RANGE.into());
         }
+        if args[5] & !(MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_WRITE_WATCH) != 0 {
+            return Err(status::INVALID_PARAMETER.into());
+        }
+        if !env.cpu.accessible(args[1], 8, Prot::WRITE)
+            || !env.cpu.accessible(args[4], 8, Prot::WRITE)
+        {
+            return Err(status::ACCESS_VIOLATION.into());
+        }
+        // Both high halves are known zero and remain zero for this i386 target.
+        // Pass the low words directly, without borrowing the caller's stack.
+        let high = if base != 0 || zero_bits == 0 {
+            0
+        } else {
+            (upper.min(u64::from(USER_END)) - 1) as u32
+        };
+        allocate_in(
+            env,
+            &[CURRENT_PROCESS, args[1], 0, args[4], args[5], args[6]],
+            0,
+            high,
+            GRANULE,
+        )?;
+        Ok(())
     })())
 }
 
 /// NtWow64ReadVirtualMemory64 always uses Wine's read_process_memory request.
 pub fn read_virtual64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let size = (u64::from(args[4]) | u64::from(args[5]) << 32).min(i32::MAX as u64) as u32;
+    let addr = u64::from(args[1]) | u64::from(args[2]) << 32;
+    let mut transferred = 0;
     let result = (|| {
+        if addr.checked_add(u64::from(size)).is_none() {
+            return Err(status::ACCESS_VIOLATION.into());
+        }
         if size != 0 && !env.cpu.accessible(args[3], size, Prot::WRITE) {
             return Err(status::ACCESS_VIOLATION.into());
         }
         let mut data = vec![0; size as usize];
         let mut request = crate::protocol::ReadProcessMemoryRequest {
             handle: args[0],
-            addr: u64::from(args[1]) | u64::from(args[2]) << 32,
+            addr,
             ..Default::default()
         };
         let (reply, count) = crate::server::request(env, &mut request, &[], &mut data)?;
@@ -1723,13 +1734,13 @@ pub fn read_virtual64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if count != 0 {
             crate::object::write_bytes(env, args[3], &data[..count])?;
         }
+        transferred = count as u64;
         Ok(())
     })();
-    if args[6] != 0 {
-        let count = if result.is_ok() { u64::from(size) } else { 0 };
-        if let Err(error) = crate::object::write_bytes(env, args[6], &count.to_le_bytes()) {
-            return Outcome::Return(error);
-        }
+    if args[6] != 0
+        && let Err(error) = crate::object::write_bytes(env, args[6], &transferred.to_le_bytes())
+    {
+        return Outcome::Return(error);
     }
     status::finish(result)
 }
@@ -1737,7 +1748,11 @@ pub fn read_virtual64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 /// NtWow64WriteVirtualMemory64 always uses Wine's write_process_memory request.
 pub fn write_virtual64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let size = (u64::from(args[4]) | u64::from(args[5]) << 32).min(i32::MAX as u64) as u32;
+    let addr = u64::from(args[1]) | u64::from(args[2]) << 32;
     let result = (|| {
+        if addr.checked_add(u64::from(size)).is_none() {
+            return Err(status::ACCESS_VIOLATION.into());
+        }
         if size != 0 && !env.cpu.accessible(args[3], size, Prot::READ) {
             return Err(0x8000_000du32.into());
         }
@@ -1749,7 +1764,7 @@ pub fn write_virtual64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         let mut request = crate::protocol::WriteProcessMemoryRequest {
             handle: args[0],
-            addr: u64::from(args[1]) | u64::from(args[2]) << 32,
+            addr,
             ..Default::default()
         };
         let (reply, _) = crate::server::request(env, &mut request, &[&data], &mut [])?;
@@ -1872,6 +1887,84 @@ mod volume_tests {
         fn unmap(&mut self, at: u32, len: u32) -> Result<(), adv_cpu::backend::MemFault> {
             self.cpu.unmap(at, len)
         }
+    }
+
+    // spec: NT-SYS-2
+    #[test]
+    fn wow64_allocation_uses_the_full_mask_and_64_bit_out_parameters() {
+        use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            crate::dispatch::Platform,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let args = 0x30_0000;
+        machine.cpu.map(args, PAGE, Prot::RW).unwrap();
+        assert!(machine.sys.vm.reserve_at(args, PAGE));
+        let mut env = Env {
+            context: 0,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        };
+        let allocate = |env: &mut Env<'_>, mask: u64| {
+            env.cpu.write(args, &0u64.to_le_bytes()).unwrap();
+            env.cpu.write(args + 8, &1u64.to_le_bytes()).unwrap();
+            let result = allocate64(
+                env,
+                &[
+                    CURRENT_PROCESS,
+                    args,
+                    mask as u32,
+                    (mask >> 32) as u32,
+                    args + 8,
+                    MEM_RESERVE | MEM_TOP_DOWN,
+                    PAGE_READWRITE,
+                ],
+            );
+            assert!(matches!(result, Outcome::Return(0)));
+            assert_eq!(env.cpu.read_u32(args + 4).unwrap(), 0);
+            assert_eq!(env.cpu.read_u32(args + 8).unwrap(), PAGE);
+            assert_eq!(env.cpu.read_u32(args + 12).unwrap(), 0);
+            env.cpu.read_u32(args).unwrap()
+        };
+        assert_eq!(allocate(&mut env, 0x1ffff), GRANULE);
+        assert!(allocate(&mut env, 0x1_0001_ffff) > args);
+        env.cpu
+            .write(args + 8, &(1u64 << 32).to_le_bytes())
+            .unwrap();
+        assert!(matches!(
+            allocate64(
+                &mut env,
+                &[
+                    CURRENT_PROCESS,
+                    args,
+                    0,
+                    0,
+                    args + 8,
+                    MEM_RESERVE,
+                    PAGE_READWRITE
+                ]
+            ),
+            Outcome::Return(0x4000_0002)
+        ));
+        assert!(matches!(
+            allocate64(
+                &mut env,
+                &[
+                    CURRENT_PROCESS,
+                    args,
+                    0,
+                    0,
+                    u32::MAX - 3,
+                    MEM_RESERVE,
+                    PAGE_READWRITE
+                ]
+            ),
+            Outcome::Return(status::ACCESS_VIOLATION)
+        ));
     }
 
     // spec: NT-SYS-2

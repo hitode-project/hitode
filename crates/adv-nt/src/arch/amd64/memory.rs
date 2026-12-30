@@ -5,10 +5,15 @@ use crate::status::{CONFLICTING_ADDRESSES, INVALID_PARAMETER, NO_MEMORY, NOT_MAP
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-const PAGE: u64 = 0x1000;
-const GRANULE: u64 = 0x10000;
-const USER_END: u64 = 0x7fff_ffff_0000;
-const WORKING_SET_LIMIT_RANGE: Status = 0x4000_0002;
+use super::{
+    Kind, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READWRITE,
+};
+pub use super::{MEM_DECOMMIT, MEM_RELEASE, MEM_TOP_DOWN};
+use crate::{process::amd64::Process64, status};
+use adv_cpu::GuestVa;
+use adv_machine::amd64::{GRANULE, MemoryError, PAGE, Permissions, Placement, USER_END, Vm64};
+pub(super) const WORKING_SET_LIMIT_RANGE: Status = 0x4000_0002;
 const INVALID_PARAMETER_3: Status = 0xc000_00f1;
 
 #[derive(Clone, Copy, Default)]
@@ -35,7 +40,7 @@ pub struct Memory {
 
 // Wine's get_zero_bits_limit uses a 32-bit width for counts and the highest
 // set bit for masks. Convert its inclusive ceiling to a half-open bound.
-fn limit(zero_bits: u64) -> Result<u64, Status> {
+pub(super) fn limit(zero_bits: u64) -> Result<u64, Status> {
     match zero_bits {
         0 => Ok(USER_END),
         1..=21 => Ok(1 << (32 - zero_bits)),
@@ -164,6 +169,343 @@ impl Memory {
             .remove(&reservation_base)
             .map(|_| ())
             .ok_or(crate::status::MEMORY_NOT_ALLOCATED)
+    }
+}
+
+/// Native MEMORY_BASIC_INFORMATION, including the allocation protection
+/// that survives subsequent per-page protection changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasicInformation64 {
+    pub base: GuestVa,
+    pub allocation_base: GuestVa,
+    pub allocation_protection: u32,
+    pub size: u64,
+    pub state: u32,
+    pub protection: u32,
+    pub kind: u32,
+}
+
+impl BasicInformation64 {
+    pub fn encode(self) -> [u8; 48] {
+        let mut bytes = [0; 48];
+        bytes[..8].copy_from_slice(&self.base.0.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.allocation_base.0.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.allocation_protection.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.size.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.state.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.protection.to_le_bytes());
+        bytes[40..44].copy_from_slice(&self.kind.to_le_bytes());
+        bytes
+    }
+}
+
+fn permissions(protection: u32) -> Result<Permissions, Status> {
+    if protection & PAGE_GUARD != 0
+        && protection & (PAGE_NOACCESS | super::PAGE_NOCACHE | super::PAGE_WRITECOMBINE) != 0
+    {
+        return Err(status::INVALID_PAGE_PROTECTION);
+    }
+    super::Memory::default()
+        .prot(protection & !PAGE_GUARD)
+        .map(Into::into)
+}
+
+fn protection_at(vm: &Vm64, at: GuestVa) -> Option<u32> {
+    let guard = vm.guard_permissions(at);
+    let perm = guard.or_else(|| vm.memory.page_permissions(at.0))?;
+    let protection = match (perm.execute, perm.write, perm.read) {
+        (true, true, _) => PAGE_EXECUTE_READWRITE,
+        (true, _, true) => super::PAGE_EXECUTE_READ,
+        (true, _, _) => super::PAGE_EXECUTE,
+        (false, true, _) => PAGE_READWRITE,
+        (false, _, true) => super::PAGE_READONLY,
+        _ => PAGE_NOACCESS,
+    };
+    Some(if guard.is_some() {
+        protection | PAGE_GUARD
+    } else {
+        protection
+    })
+}
+
+fn set_guard(vm: &mut Vm64, range: &Range<u64>, protection: u32) -> Result<(), MemoryError> {
+    if protection & PAGE_GUARD != 0 {
+        for page in range.clone().step_by(PAGE as usize) {
+            vm.guard(GuestVa(page))?;
+        }
+    }
+    Ok(())
+}
+
+impl Process64 {
+    /// NtAllocateVirtualMemory for a resolved target process. VM placement
+    /// includes the target's images, stacks, thread data and other mappings.
+    pub fn nt_allocate_virtual_memory(
+        &mut self,
+        vm: &mut Vm64,
+        base: u64,
+        size: u64,
+        zero_bits: u64,
+        kind: u32,
+        protection: u32,
+    ) -> Result<Range<u64>, Status> {
+        self.check_space(vm)?;
+        if kind & !(MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN) != 0
+            || kind & (MEM_RESERVE | MEM_COMMIT) == 0
+        {
+            return Err(INVALID_PARAMETER);
+        }
+        let protection =
+            super::without_targets(protection, super::PAGE_TARGETS, INVALID_PARAMETER)?;
+        if protection & (super::PAGE_WRITECOPY | super::PAGE_EXECUTE_WRITECOPY) != 0 {
+            return Err(status::INVALID_PAGE_PROTECTION);
+        }
+        let perm = permissions(protection)?;
+        let upper = limit(zero_bits)?;
+        let end = page_end(base, size)?;
+        let reserve = base == 0 || kind & MEM_RESERVE != 0;
+        let range = if reserve {
+            let start = base & !(GRANULE - 1);
+            let placement = if base != 0 {
+                Placement::Fixed(GuestVa(start))
+            } else if kind & MEM_TOP_DOWN != 0 {
+                Placement::TopDown
+            } else {
+                Placement::BottomUp
+            };
+            let size = end - start;
+            let ceiling = if base == 0 { upper } else { USER_END };
+            let at = vm
+                .reserve_below(placement, size, ceiling, GRANULE)
+                .map_err(|error| match error {
+                    MemoryError::AlreadyMapped(_) => CONFLICTING_ADDRESSES,
+                    MemoryError::InvalidPageRange => INVALID_PARAMETER,
+                    _ => NO_MEMORY,
+                })?;
+            at.0..at.0 + size
+        } else {
+            let start = GuestVa(base & !(PAGE - 1));
+            let (allocation, limit) = vm.region(start);
+            if end > limit.0 || !allocation.is_some_and(|at| self.private.contains_key(&at)) {
+                return Err(CONFLICTING_ADDRESSES);
+            }
+            start.0..end
+        };
+        let at = GuestVa(range.start);
+        if kind & MEM_COMMIT != 0
+            && vm
+                .commit(at, range.end - range.start, perm)
+                .and_then(|()| set_guard(vm, &range, protection))
+                .is_err()
+        {
+            if reserve {
+                vm.unmap(at).map_err(|_| NO_MEMORY)?;
+            }
+            return Err(NO_MEMORY);
+        }
+        if reserve {
+            self.private.insert(at, protection);
+        }
+        Ok(range)
+    }
+
+    pub fn nt_protect_virtual_memory(
+        &self,
+        vm: &mut Vm64,
+        base: u64,
+        size: u64,
+        protection: u32,
+    ) -> Result<(Range<u64>, u32), Status> {
+        self.protect_with_outputs(vm, base, size, protection, &[])
+    }
+
+    pub(crate) fn protect_with_outputs(
+        &self,
+        vm: &mut Vm64,
+        base: u64,
+        size: u64,
+        protection: u32,
+        outputs: &[(u64, u64)],
+    ) -> Result<(Range<u64>, u32), Status> {
+        self.check_space(vm)?;
+        let protection = super::without_targets(
+            protection,
+            super::PAGE_TARGETS | super::PAGE_ENCLAVE_UNVALIDATED,
+            status::INVALID_PARAMETER_4,
+        )?;
+        let range = (base & !(PAGE - 1))..page_end(base, size).map_err(|_| INVALID_PARAMETER)?;
+        let start = GuestVa(range.start);
+        let (allocation, end) = vm.region(start);
+        let allocation = allocation
+            .filter(|_| range.end <= end.0)
+            .ok_or(INVALID_PARAMETER)?;
+        if vm.run_end(start).0 < range.end {
+            return Err(status::NOT_COMMITTED);
+        }
+        let old = protection_at(vm, start).ok_or(status::NOT_COMMITTED)?;
+        let perm = permissions(protection)?;
+        if allocation.0 == u64::from(crate::kuser::ADDRESS) && protection != super::PAGE_READONLY {
+            return Err(status::INVALID_PAGE_PROTECTION);
+        }
+        if self.images.view(allocation).is_none()
+            && protection & (super::PAGE_WRITECOPY | super::PAGE_EXECUTE_WRITECOPY) != 0
+        {
+            return Err(status::INVALID_PAGE_PROTECTION);
+        }
+        // The syscall already checked current write access. Its outputs
+        // must remain writable after the whole rounded view changes.
+        let guard = protection & PAGE_GUARD != 0;
+        if (guard || !perm.write)
+            && outputs
+                .iter()
+                .any(|&(at, len)| at < range.end && at.saturating_add(len) > range.start)
+        {
+            return Err(status::ACCESS_VIOLATION);
+        }
+        vm.protect_guarded(start, range.end - range.start, perm, guard)
+            .map_err(|_| status::NOT_COMMITTED)?;
+        Ok((range, old))
+    }
+
+    pub fn nt_query_virtual_memory(
+        &self,
+        vm: &Vm64,
+        address: u64,
+    ) -> Result<BasicInformation64, Status> {
+        self.check_space(vm)?;
+        if address >= USER_END {
+            return Err(INVALID_PARAMETER);
+        }
+        let base = GuestVa(address & !(PAGE - 1));
+        let (allocation, end) = vm.region(base);
+        let Some(allocation_base) = allocation else {
+            return Ok(BasicInformation64 {
+                base,
+                allocation_base: GuestVa(0),
+                allocation_protection: 0,
+                size: end.0 - base.0,
+                state: super::MEM_FREE,
+                protection: PAGE_NOACCESS,
+                kind: 0,
+            });
+        };
+        let image = self.images.view(allocation_base).is_some();
+        let allocation_protection = if image {
+            super::PAGE_EXECUTE_WRITECOPY
+        } else if allocation_base.0 == u64::from(crate::kuser::ADDRESS) {
+            super::PAGE_READONLY
+        } else {
+            self.private
+                .get(&allocation_base)
+                .copied()
+                .unwrap_or(PAGE_READWRITE)
+        };
+        let mut end = vm.run_end(base).0;
+        let protection = protection_at(vm, base);
+        if protection.is_some() {
+            let mut cursor = base.0 + PAGE;
+            while cursor < end && protection_at(vm, GuestVa(cursor)) == protection {
+                cursor += PAGE;
+            }
+            end = cursor;
+        }
+        Ok(BasicInformation64 {
+            base,
+            allocation_base,
+            allocation_protection,
+            size: end - base.0,
+            state: if protection.is_some() {
+                MEM_COMMIT
+            } else {
+                MEM_RESERVE
+            },
+            protection: protection.unwrap_or(0),
+            kind: if image { Kind::Image } else { Kind::Private } as u32,
+        })
+    }
+
+    /// The returned extent is the pair written back by NtFreeVirtualMemory.
+    /// A zero-sized decommit covers the full view but returns size zero.
+    pub fn nt_free_virtual_memory(
+        &mut self,
+        vm: &mut Vm64,
+        base: u64,
+        size: u64,
+        kind: u32,
+    ) -> Result<Range<u64>, Status> {
+        self.check_space(vm)?;
+        let start = GuestVa(base & !(PAGE - 1));
+        if start.0 == 0 {
+            return Err(INVALID_PARAMETER);
+        }
+        let (allocation, end) = vm.region(start);
+        let allocation = allocation.ok_or(status::MEMORY_NOT_ALLOCATED)?;
+        let protection = *self.private.get(&allocation).ok_or(INVALID_PARAMETER)?;
+        if size == 0 && start != allocation {
+            return Err(status::FREE_VM_NOT_AT_BASE);
+        }
+        const COALESCE: u32 = 1;
+        let until = if size == 0 {
+            end.0
+        } else {
+            base.checked_add(size)
+                .and_then(|n| n.checked_next_multiple_of(PAGE))
+                .filter(|&n| n <= end.0 || kind & COALESCE != 0)
+                .ok_or(status::UNABLE_TO_FREE_VM)?
+        };
+        match kind {
+            MEM_DECOMMIT => {
+                vm.decommit(start, until - start.0).map_err(|_| NO_MEMORY)?;
+                if size == 0 {
+                    return Ok(start.0..start.0);
+                }
+            }
+            MEM_RELEASE => {
+                // Wine can shrink either end or split a private view in two.
+                // Only a newly created view base requires host alignment.
+                if until < end.0
+                    && !until.is_multiple_of(
+                        adv_cpu::virtual_memory::host_page_size().map_err(|_| NO_MEMORY)? as u64,
+                    )
+                {
+                    return Err(CONFLICTING_ADDRESSES);
+                }
+                vm.release(start, until - start.0).map_err(|_| NO_MEMORY)?;
+                if start == allocation {
+                    self.private.remove(&allocation);
+                }
+                if until < end.0 {
+                    self.private.insert(GuestVa(until), protection);
+                }
+            }
+            COALESCE => return Err(status::INVALID_PARAMETER_4),
+            flags
+                if flags == MEM_RELEASE | COALESCE
+                    || flags == MEM_RELEASE | super::MEM_PRESERVE_PLACEHOLDER =>
+            {
+                return Err(if size == 0 {
+                    INVALID_PARAMETER_3
+                } else {
+                    CONFLICTING_ADDRESSES
+                });
+            }
+            _ => return Err(INVALID_PARAMETER),
+        }
+        Ok(start.0..until)
+    }
+
+    pub fn release_private(&mut self, vm: &mut Vm64, base: GuestVa) -> Result<(), Status> {
+        self.nt_free_virtual_memory(vm, base.0, 0, MEM_RELEASE)
+            .map(|_| ())
+    }
+
+    pub fn nt_unmap_view_of_section(
+        &mut self,
+        vm: &mut Vm64,
+        address: GuestVa,
+    ) -> Result<(), Status> {
+        self.check_space(vm)?;
+        self.images.unmap(vm, address).map_err(|_| NOT_MAPPED_VIEW)
     }
 }
 

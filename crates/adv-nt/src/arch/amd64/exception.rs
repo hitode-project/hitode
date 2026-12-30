@@ -174,6 +174,7 @@ impl Thread64 {
         x87.control = cpu.x87_control;
         x87.status = cpu.x87_status;
         x87.tag = cpu.x87_tag;
+        x87.opcode = cpu.x87_fop;
         State {
             regs: cpu.regs,
             rip: cpu.rip,
@@ -200,6 +201,11 @@ impl Thread64 {
         let mut count = 0;
         let code = match stop {
             Stop64::Breakpoint => 0x8000_0003,
+            Stop64::Backend(adv_cpu::amd64::Exit64::Fault(adv_cpu::amd64::Fault64 {
+                kind: adv_cpu::amd64::FaultKind64::SingleStep,
+                ..
+            })) => EXCEPTION_SINGLE_STEP,
+            Stop64::Fault(Fault::IntegerOverflow) => 0xc000_0095,
             Stop64::Fault(Fault::DivideError) => 0xc000_0094,
             Stop64::Fault(Fault::InvalidEncoding) => 0xc000_001d,
             Stop64::Fault(Fault::SimdException) => 0xc000_02b4,
@@ -264,7 +270,7 @@ impl Thread64 {
             information: &info[..count],
         };
         let xstate = self.xstate.clone();
-        let frame = dispatch(
+        let mut frame = dispatch(
             &state,
             machine.abi,
             dispatcher.0,
@@ -273,6 +279,9 @@ impl Thread64 {
             stack,
             |range| self.grow(&mut machine.vm, GuestVa(range.start)),
         )?;
+        // FXSAVE64 uses the complete 64-bit instruction and data pointers.
+        frame.bytes[0x108..0x110].copy_from_slice(&machine.state.x87_fip.to_le_bytes());
+        frame.bytes[0x110..0x118].copy_from_slice(&machine.state.x87_fdp.to_le_bytes());
         machine
             .vm
             .memory
@@ -366,6 +375,11 @@ impl Thread64 {
         cpu.x87_tag = next.x87.tag;
         cpu.x87_control = next.x87.control;
         cpu.x87_status = next.x87.status;
+        if flags & context::CONTEXT_FLOATING_POINT == context::CONTEXT_FLOATING_POINT {
+            cpu.x87_fop = next.x87.opcode;
+            cpu.x87_fip = u64::from_le_bytes(bytes[0x108..0x110].try_into().unwrap());
+            cpu.x87_fdp = u64::from_le_bytes(bytes[0x110..0x118].try_into().unwrap());
+        }
         self.x87 = next.x87;
         self.debug = next.debug;
         Ok(())

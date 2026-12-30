@@ -395,7 +395,11 @@ pub fn bias_now(env: &Env<'_>) -> libc::time_t {
     if let Some(Selection::Zone(zone)) = env.ext.try_get::<Selection>() {
         return libc::time_t::from(zone.bias_at(now)) * 60;
     }
-    if let Some(regional) = followed(env).and_then(regional_zone) {
+    default_bias(followed(env), now)
+}
+
+pub(crate) fn default_bias(locale: Option<u32>, now: libc::time_t) -> libc::time_t {
+    if let Some(regional) = locale.and_then(regional_zone) {
         return libc::time_t::from(regional.bias_minutes) * 60;
     }
     let mut bias = mktime(&mut gmtime(now)) - now;

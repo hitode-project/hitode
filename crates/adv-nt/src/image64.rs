@@ -1,13 +1,17 @@
-//! Private PE32+ views. Fixups and TLS indices are written before sealing
+//! PE32+ views. Fixups and TLS indices are written before sealing
 //! pages. Gaps between sections remain reserved without backing.
-use crate::memory;
+use crate::{image::SharedSection, memory};
 use adv_cpu::GuestVa;
-use adv_machine::amd64::{MemoryError, PAGE, Permissions, Placement, RW, TlsTemplate, Vm64};
+use adv_machine::amd64::{
+    MemoryError, PAGE, Permissions, Placement, RW, SparseMemory, TlsTemplate, Vm64,
+};
 use adv_pe::{Pe64Image, Pe64RuntimeFunction, Pe64Tls, PeError, scn};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("unsupported writable shared PE32+ section without shared backing")]
+    MissingSharedBacking,
     #[error(transparent)]
     Image(#[from] PeError),
     #[error("PE32+ mapping failed: {0:?}")]
@@ -24,6 +28,9 @@ pub struct View {
     pub base: GuestVa,
     pub entry: GuestVa,
     pub tls: Option<Pe64Tls>,
+    pub subsystem: u16,
+    pub(crate) space: u64,
+    slot: Option<usize>,
     pub stack_reserve: u64,
     pub stack_commit: u64,
     functions: Vec<Pe64RuntimeFunction>,
@@ -40,7 +47,7 @@ impl View {
 #[derive(Default)]
 pub struct Images64 {
     views: BTreeMap<GuestVa, View>,
-    pub(crate) templates: Vec<TlsTemplate>,
+    pub(crate) templates: Vec<Option<TlsTemplate>>,
 }
 
 impl Images64 {
@@ -58,18 +65,67 @@ impl Images64 {
         image: &Pe64Image<'_>,
         placement: Placement,
     ) -> Result<&View, Error> {
+        self.map_inner(vm, image, placement, None)
+    }
+
+    /// Map writable shared sections from Wine's packed section backing.
+    /// The provider installs initialized pages without overwriting live data.
+    pub fn map_with_shared(
+        &mut self,
+        vm: &mut Vm64,
+        image: &Pe64Image<'_>,
+        placement: Placement,
+        mut map: impl FnMut(&mut SparseMemory, GuestVa, &SharedSection) -> Result<(), MemoryError>,
+    ) -> Result<&View, Error> {
+        self.map_inner(vm, image, placement, Some(&mut map))
+    }
+
+    fn map_inner(
+        &mut self,
+        vm: &mut Vm64,
+        image: &Pe64Image<'_>,
+        placement: Placement,
+        shared: Option<&mut SharedMapper<'_>>,
+    ) -> Result<&View, Error> {
         let base = vm.reserve(placement, u64::from(image.mapped_size()))?;
-        let (view, template) = match map_view(vm, image, base, self.templates.len() as u32) {
+        let slot = self
+            .templates
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.templates.len());
+        let (view, template) = match map_view(vm, image, base, slot as u32, shared) {
             Ok(mapped) => mapped,
             Err(error) => {
                 vm.unmap(base)?;
                 return Err(error);
             }
         };
-        if let Some(template) = template {
-            self.templates.push(template);
+        if template.is_some() {
+            if slot == self.templates.len() {
+                self.templates.push(template);
+            } else {
+                self.templates[slot] = template;
+            }
         }
         Ok(self.views.entry(base).insert_entry(view).into_mut())
+    }
+
+    /// NtUnmapViewOfSection accepts any address inside the allocation.
+    pub fn unmap(&mut self, vm: &mut Vm64, at: GuestVa) -> Result<(), MemoryError> {
+        let base = vm.region(at).0.ok_or(MemoryError::Unmapped(at.0))?;
+        let view = self.views.get(&base).ok_or(MemoryError::Unmapped(at.0))?;
+        if view.space != vm.memory.id() {
+            return Err(MemoryError::InvalidPageRange);
+        }
+        vm.unmap(base)?;
+        if let Some(slot) = view.slot {
+            self.templates[slot] = None;
+            while self.templates.last().is_some_and(Option::is_none) {
+                self.templates.pop();
+            }
+        }
+        self.views.remove(&base);
+        Ok(())
     }
 
     pub fn view(&self, base: GuestVa) -> Option<&View> {
@@ -77,11 +133,15 @@ impl Images64 {
     }
 }
 
+type SharedMapper<'a> =
+    dyn FnMut(&mut SparseMemory, GuestVa, &SharedSection) -> Result<(), MemoryError> + 'a;
+
 fn map_view(
     vm: &mut Vm64,
     image: &Pe64Image<'_>,
     base: GuestVa,
     slot: u32,
+    mut shared: Option<&mut SharedMapper<'_>>,
 ) -> Result<(View, Option<TlsTemplate>), Error> {
     let headers = image.headers();
     let fixups = image.relocations_for(base.0)?;
@@ -96,11 +156,64 @@ fn map_view(
         return Err(PeError::Malformed("overlapping PE32+ runtime functions".into()).into());
     }
     let mut protections = BTreeMap::<u64, u32>::new();
+    let mut offset = 0;
+    let alignment = u64::from(headers.section_alignment)
+        .max(PAGE)
+        .next_power_of_two();
+    // Wine packs the backing file in header order. The PE loader walks RVAs.
+    const SHARED_WRITE: u32 = 0x1000_0000 | scn::MEM_WRITE;
+    let mut offsets = BTreeMap::new();
+    for section in &headers.sections {
+        if section.characteristics & SHARED_WRITE == SHARED_WRITE && section.mem_size() != 0 {
+            offsets.insert(section.virtual_address, offset);
+            offset += u64::from(section.mem_size()).next_multiple_of(alignment);
+        }
+    }
+    let mut shared_end = 0;
     for region in image.regions() {
         let at = base.0 + u64::from(region.rva);
         let len = u64::from(region.virtual_size);
-        vm.commit(GuestVa(at), len, RW)?;
-        vm.memory.write(at, region.data)?;
+        if at < shared_end {
+            return Err(PeError::Malformed("overlapping shared PE32+ page".into()).into());
+        }
+        if let Some(&offset) = offsets.get(&region.rva) {
+            let map = shared.as_mut().ok_or(Error::MissingSharedBacking)?;
+            let size = len.next_multiple_of(PAGE);
+            shared_end = at + size;
+            // Relocations and the static TLS slot are private to this view.
+            let overlaps = |address: u64, width: u64| address < shared_end && at < address + width;
+            if !at.is_multiple_of(PAGE)
+                || fixups
+                    .iter()
+                    .any(|fix| overlaps(base.0 + u64::from(fix.rva), 8))
+                || tls.is_some_and(|tls| overlaps(tls.index_va, 4))
+            {
+                return Err(PeError::Malformed(
+                    "private fixup or unaligned shared PE32+ section".into(),
+                )
+                .into());
+            }
+            let perm = Permissions {
+                execute: region.characteristics & scn::MEM_EXECUTE != 0,
+                ..RW
+            };
+            let section = SharedSection {
+                rva: region.rva,
+                size: size as u32,
+                offset,
+                protection: if perm.execute {
+                    memory::PAGE_EXECUTE_READWRITE
+                } else {
+                    memory::PAGE_READWRITE
+                },
+            };
+            vm.map_pages_with(GuestVa(at), size, perm, |memory| {
+                map(memory, GuestVa(at), &section)
+            })?;
+        } else {
+            vm.commit(GuestVa(at), len, RW)?;
+            vm.memory.write(at, region.data)?;
+        }
         // Low-alignment images can share a page between neighboring sections.
         for page in (at & !(PAGE - 1)..at + len).step_by(PAGE as usize) {
             *protections.entry(page).or_default() |= region.characteristics;
@@ -136,7 +249,9 @@ fn map_view(
                 execute,
             },
         )?;
-        *flags = if write && !execute {
+        *flags = if write && execute && *flags & 0x1000_0000 != 0 {
+            memory::PAGE_EXECUTE_READWRITE
+        } else if write && !execute {
             memory::PAGE_READWRITE
         } else {
             memory::section_protection(*flags)
@@ -147,6 +262,9 @@ fn map_view(
             base,
             entry: GuestVa(base.0 + u64::from(headers.entry_rva)),
             tls,
+            space: vm.memory.id(),
+            subsystem: headers.subsystem,
+            slot: tls.map(|_| slot as usize),
             stack_reserve: headers.stack_reserve,
             stack_commit: headers.stack_commit,
             functions,

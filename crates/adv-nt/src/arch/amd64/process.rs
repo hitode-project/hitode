@@ -1,11 +1,31 @@
 //! Win64 process and thread bootstrap. A WoW64 process owns both PEBs in
 //! one low reservation, as expected by Wine's server.
+use super::peb;
 use crate::{
     image64::Images64,
     status::{self, Status},
 };
-use adv_cpu::{GuestAbi, GuestVa, X87State};
-use adv_machine::amd64::{Amd64State, Machine64, MemoryError, PAGE, Placement, RSP, Stack64, Vm64};
+use adv_cpu::{GuestAbi, GuestVa, PROCESSOR_MASK, PROCESSORS, X87State, amd64::Access};
+use adv_machine::amd64::{
+    Amd64State, Context64, Machine64, MemoryError, PAGE, Placement, RSP, Stack64, Vm64,
+};
+use std::collections::BTreeMap;
+
+// Wine winternl.h PEB64 and PEB32. Native pointer slots start zeroed.
+pub(super) const PEB_FIELDS: [(u32, u32); 12] = [
+    (0x10, peb::IMAGE_BASE_ADDRESS),
+    (0x68, peb::API_SET_MAP),
+    (0xb8, peb::NUMBER_OF_PROCESSORS),
+    (0x118, peb::OS_MAJOR_VERSION),
+    (0x11c, peb::OS_MINOR_VERSION),
+    (0x120, peb::OS_BUILD_NUMBER),
+    (0x124, peb::OS_PLATFORM_ID),
+    (0x128, peb::IMAGE_SUBSYSTEM),
+    (0x12c, peb::IMAGE_SUBSYSTEM_MAJOR),
+    (0x130, peb::IMAGE_SUBSYSTEM_MINOR),
+    (0x138, peb::ACTIVE_PROCESS_AFFINITY_MASK),
+    (0x2c0, peb::SESSION_ID),
+];
 
 pub struct Process64 {
     pub peb: GuestVa,
@@ -13,6 +33,8 @@ pub struct Process64 {
     pub images: Images64,
     pub image_base: GuestVa,
     pub pid: u32,
+    pub(crate) private: BTreeMap<GuestVa, u32>,
+    space: u64,
 }
 
 pub(crate) struct Continuation {
@@ -23,6 +45,8 @@ pub(crate) struct Continuation {
 
 pub struct Thread64 {
     pub teb: GuestVa,
+    pub teb32: Option<GuestVa>,
+    space: u64,
     pub stack: Stack64,
     pub debug: [u64; 6],
     pub xstate: Vec<u8>,
@@ -32,6 +56,14 @@ pub struct Thread64 {
 }
 
 impl Process64 {
+    pub(crate) fn check_space(&self, vm: &Vm64) -> Result<(), Status> {
+        if self.space == vm.memory.id() {
+            Ok(())
+        } else {
+            Err(status::INVALID_HANDLE)
+        }
+    }
+
     pub fn new(
         vm: &mut Vm64,
         images: Images64,
@@ -39,8 +71,20 @@ impl Process64 {
         pid: u32,
         wow64: bool,
     ) -> Result<Self, Status> {
-        images
+        Self::new_in_session(vm, images, image_base, pid, wow64, 0)
+    }
+
+    pub fn new_in_session(
+        vm: &mut Vm64,
+        images: Images64,
+        image_base: GuestVa,
+        pid: u32,
+        wow64: bool,
+        session: u32,
+    ) -> Result<Self, Status> {
+        let image = images
             .view(image_base)
+            .filter(|view| view.space == vm.memory.id())
             .ok_or(status::INVALID_IMAGE_FORMAT)?;
         let (placement, size) = if wow64 {
             (Placement::BottomUp, PAGE * 2)
@@ -55,15 +99,45 @@ impl Process64 {
             return Err(status::NO_MEMORY);
         }
         let peb32 = wow64.then_some(GuestVa(peb.0 + PAGE));
-        vm.memory
-            .write(peb.0 + 0x10, &image_base.0.to_le_bytes())
-            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let (major, minor, build) = crate::profile::Windows::default().version();
+        for (native, guest) in PEB_FIELDS {
+            let value = match guest {
+                peb::IMAGE_BASE_ADDRESS => image_base.0,
+                peb::NUMBER_OF_PROCESSORS => u64::from(PROCESSORS),
+                peb::OS_MAJOR_VERSION => u64::from(major),
+                peb::OS_MINOR_VERSION => u64::from(minor),
+                peb::OS_BUILD_NUMBER => u64::from(build),
+                peb::OS_PLATFORM_ID => u64::from(super::VER_PLATFORM_WIN32_NT),
+                peb::IMAGE_SUBSYSTEM => u64::from(image.subsystem),
+                peb::ACTIVE_PROCESS_AFFINITY_MASK => u64::from(PROCESSOR_MASK),
+                peb::SESSION_ID => u64::from(session),
+                _ => continue,
+            };
+            let bytes = value.to_le_bytes();
+            let width = if guest == peb::IMAGE_BASE_ADDRESS {
+                8
+            } else {
+                4
+            };
+            vm.memory
+                .write(peb.0 + u64::from(native), &bytes[..width])
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            if let Some(peb32) = peb32
+                && let Ok(value) = u32::try_from(value)
+            {
+                vm.memory
+                    .write(peb32.0 + u64::from(guest), &value.to_le_bytes())
+                    .map_err(|_| status::ACCESS_VIOLATION)?;
+            }
+        }
         Ok(Self {
             peb,
             peb32,
             images,
             image_base,
             pid,
+            private: BTreeMap::new(),
+            space: vm.memory.id(),
         })
     }
 
@@ -74,19 +148,74 @@ impl Process64 {
         tid: u32,
         return_to: GuestVa,
     ) -> Result<Thread64, MemoryError> {
-        let image = self.images.view(self.image_base).unwrap();
-        let vm = &mut machine.vm;
+        let (state, thread) = self.prepare_thread(&mut machine.vm, tid, return_to)?;
+        machine.state = state;
+        Ok(thread)
+    }
+
+    /// Build a runnable thread without displacing the active one.
+    pub fn create_thread(
+        &self,
+        vm: &mut Vm64,
+        tid: u32,
+        return_to: GuestVa,
+    ) -> Result<Context64<Thread64>, MemoryError> {
+        let (state, thread) = self.prepare_thread(vm, tid, return_to)?;
+        Ok(Context64::new(vm, state.capture_architecture(), thread))
+    }
+
+    fn prepare_thread(
+        &self,
+        vm: &mut Vm64,
+        tid: u32,
+        return_to: GuestVa,
+    ) -> Result<(Amd64State, Thread64), MemoryError> {
+        if self.space != vm.memory.id() {
+            return Err(MemoryError::InvalidPageRange);
+        }
+        let image = self
+            .images
+            .view(self.image_base)
+            .ok_or(MemoryError::Unmapped(self.image_base.0))?;
         let commit = image.stack_commit.max(PAGE);
         let reserve = image.stack_reserve.max(
             commit
                 .checked_add(PAGE)
                 .ok_or(MemoryError::AddressOverflow)?,
         );
-        let stack = Stack64::new(vm, reserve, commit)?;
+        let stack = if self.peb32.is_some() {
+            Stack64::new_below(vm, reserve, commit, 0xffff_0000)?
+        } else {
+            Stack64::new(vm, reserve, commit)?
+        };
         let mut allocations = vec![GuestVa(stack.bottom.0 - PAGE)];
         let init = (|| {
-            let teb = vm.allocate(Placement::TopDown, 2 * PAGE)?;
+            let teb = if self.peb32.is_some() {
+                vm.allocate(Placement::BottomUp, 3 * PAGE)?
+            } else {
+                vm.allocate(Placement::TopDown, 2 * PAGE)?
+            };
             allocations.push(teb);
+            let teb32 = self.peb32.map(|_| GuestVa(teb.0 + 2 * PAGE));
+            if let (Some(teb32), Some(peb32)) = (teb32, self.peb32) {
+                if teb32.0 + PAGE > 1 << 32 {
+                    return Err(MemoryError::PageLimit);
+                }
+                vm.memory.write(teb.0 + 0x180c, &0x2000u32.to_le_bytes())?;
+                for (offset, value) in [
+                    (0, u32::MAX),
+                    (4, stack.top.0 as u32),
+                    (8, stack.limit.0 as u32),
+                    (0x18, teb32.0 as u32),
+                    (0x20, self.pid),
+                    (0x24, tid),
+                    (0x30, peb32.0 as u32),
+                    (0xe0c, (stack.bottom.0 - PAGE) as u32),
+                    (0xfdc, (-0x2000i32) as u32),
+                ] {
+                    vm.memory.write(teb32.0 + offset, &value.to_le_bytes())?;
+                }
+            }
             let tls = &self.images.templates;
             let mut vector = 0;
             if !tls.is_empty() {
@@ -94,6 +223,7 @@ impl Process64 {
                 allocations.push(slots);
                 vector = slots.0;
                 for (i, template) in tls.iter().enumerate() {
+                    let Some(template) = template else { continue };
                     let block = template.instantiate(vm)?;
                     allocations.push(block);
                     vm.memory
@@ -101,7 +231,7 @@ impl Process64 {
                 }
             }
             for (offset, value) in [
-                (0, u64::MAX),
+                (0, teb32.map_or(u64::MAX, |t| t.0)),
                 (8, stack.top.0),
                 (0x10, stack.limit.0),
                 (0x30, teb.0),
@@ -119,17 +249,20 @@ impl Process64 {
             state.regs[RSP] = stack.top.0 - 40;
             vm.memory
                 .write(state.regs[RSP], &return_to.0.to_le_bytes())?;
-            machine.state = state;
-            machine.abi = GuestAbi::MsX64;
-            Ok(Thread64 {
-                teb,
-                stack,
-                debug: [0; 6],
-                xstate: Vec::new(),
-                x87: X87State::default(),
-                frames: Vec::new(),
-                allocations: std::mem::take(&mut allocations),
-            })
+            Ok((
+                state,
+                Thread64 {
+                    teb,
+                    teb32,
+                    space: self.space,
+                    stack,
+                    debug: [0; 6],
+                    xstate: Vec::new(),
+                    x87: X87State::default(),
+                    frames: Vec::new(),
+                    allocations: std::mem::take(&mut allocations),
+                },
+            ))
         })();
         if init.is_err() {
             for base in allocations {
@@ -143,6 +276,9 @@ impl Process64 {
 impl Thread64 {
     /// Drop the stack, TEB, static TLS vector and all its per-image blocks.
     pub fn retire<C>(self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+        if machine.vm.memory.id() != self.space {
+            return Err(MemoryError::InvalidPageRange);
+        }
         if machine.state.gs_base == self.teb.0 {
             machine.state.gs_base = 0;
         }
@@ -153,11 +289,175 @@ impl Thread64 {
     }
 
     pub(crate) fn grow(&mut self, vm: &mut Vm64, limit: GuestVa) -> Result<(), Status> {
+        vm.memory
+            .check(self.teb.0 + 0x10, 8, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        if let Some(teb32) = self.teb32 {
+            vm.memory
+                .check(teb32.0 + 8, 4, Access::Write)
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+        }
         self.stack
             .grow(vm, limit)
             .map_err(|_| status::STACK_OVERFLOW)?;
+        if let Some(teb32) = self.teb32 {
+            vm.memory
+                .write(teb32.0 + 8, &(limit.0 as u32).to_le_bytes())
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+        }
         vm.memory
             .write(self.teb.0 + 0x10, &limit.0.to_le_bytes())
             .map_err(|_| status::ACCESS_VIOLATION)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE,
+        PAGE_WRITECOPY,
+    };
+    use adv_machine::amd64::{GRANULE, SparseMemory};
+
+    fn private() -> (Vm64, Process64, u64) {
+        let mut vm = Vm64::new(SparseMemory::new(48));
+        let mut process = Process64 {
+            peb: GuestVa(0),
+            peb32: None,
+            images: Images64::default(),
+            image_base: GuestVa(0),
+            pid: 1,
+            private: BTreeMap::new(),
+            space: vm.memory.id(),
+        };
+        let base = 1 << 32;
+        process
+            .nt_allocate_virtual_memory(
+                &mut vm,
+                base,
+                3 * GRANULE,
+                0,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .unwrap();
+        (vm, process, base)
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    pub(crate) fn syscall_fixture(pid: u32) -> (Machine64, Process64, Thread64) {
+        let (vm, mut process, base) = private();
+        process.pid = pid;
+        let mut machine = Machine64::new(0);
+        machine.vm = vm;
+        machine.state.regs[RSP] = base;
+        let thread = Thread64 {
+            space: process.space,
+            teb: GuestVa(0),
+            teb32: None,
+            stack: Stack64 {
+                bottom: GuestVa(base),
+                limit: GuestVa(base),
+                top: GuestVa(base + GRANULE),
+            },
+            debug: [0; 6],
+            xstate: Vec::new(),
+            x87: X87State::default(),
+            frames: Vec::new(),
+            allocations: Vec::new(),
+        };
+        (machine, process, thread)
+    }
+
+    // spec: NT-SYS-2
+    #[test]
+    fn decommit_rounds_only_touched_pages_and_release_can_split_a_view() {
+        let (mut vm, mut p, base) = private();
+        let mid = base + GRANULE;
+        for addr in [base, mid, mid + GRANULE] {
+            vm.memory.write(addr, &[17]).unwrap();
+        }
+        assert_eq!(
+            p.nt_free_virtual_memory(&mut vm, mid + 1, 1, MEM_DECOMMIT),
+            Ok(mid..mid + PAGE)
+        );
+        assert_eq!(
+            p.nt_query_virtual_memory(&vm, mid).unwrap().state,
+            MEM_RESERVE
+        );
+        assert!(vm.memory.page_permissions(mid - 1).is_some());
+        assert!(vm.memory.page_permissions(mid + PAGE).is_some());
+        p.nt_allocate_virtual_memory(&mut vm, mid, PAGE, 0, MEM_COMMIT, PAGE_READWRITE)
+            .unwrap();
+        let mut byte = [1];
+        vm.memory.read(mid, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        p.nt_free_virtual_memory(&mut vm, mid, GRANULE, MEM_RELEASE)
+            .unwrap();
+        assert_eq!(vm.reservation_count(), 2);
+        assert_eq!(vm.region(GuestVa(mid)), (None, GuestVa(mid + GRANULE)));
+        for at in [base, mid + GRANULE] {
+            vm.memory.read(at, &mut byte).unwrap();
+            assert_eq!(byte, [17]);
+            assert_eq!(
+                p.nt_query_virtual_memory(&vm, at)
+                    .unwrap()
+                    .allocation_base
+                    .0,
+                at
+            );
+        }
+        assert_eq!(
+            p.nt_free_virtual_memory(&mut vm, base, 0, MEM_DECOMMIT),
+            Ok(base..base)
+        );
+        assert_eq!(
+            p.nt_query_virtual_memory(&vm, base).unwrap().state,
+            MEM_RESERVE
+        );
+        assert_eq!(
+            p.nt_free_virtual_memory(&mut vm, base, GRANULE, MEM_RELEASE),
+            Ok(base..mid)
+        );
+        assert_eq!(
+            p.nt_free_virtual_memory(&mut vm, mid + GRANULE, 0, MEM_RELEASE),
+            Ok(mid + GRANULE..mid + 2 * GRANULE)
+        );
+        assert_eq!(vm.reservation_count(), 0);
+        assert!(p.private.is_empty());
+    }
+
+    // spec: NT-SYS-2
+    #[test]
+    fn invalid_free_ranges_and_private_writecopy_preserve_the_view() {
+        let (mut vm, mut p, base) = private();
+        let end = base + 3 * GRANULE;
+        let before = p.nt_query_virtual_memory(&vm, base).unwrap();
+        for kind in [MEM_DECOMMIT, MEM_RELEASE] {
+            for (at, size, status) in [
+                (0, 0, status::INVALID_PARAMETER),
+                (end, PAGE, status::MEMORY_NOT_ALLOCATED),
+                (base + PAGE, 0, status::FREE_VM_NOT_AT_BASE),
+                (base, u64::MAX, status::UNABLE_TO_FREE_VM),
+                (end - 1, 2, status::UNABLE_TO_FREE_VM),
+            ] {
+                assert_eq!(
+                    p.nt_free_virtual_memory(&mut vm, at, size, kind),
+                    Err(status)
+                );
+            }
+        }
+        assert_eq!(
+            p.nt_free_virtual_memory(&mut vm, base, PAGE, MEM_RELEASE | MEM_DECOMMIT),
+            Err(status::INVALID_PARAMETER)
+        );
+        for protection in [PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY] {
+            assert_eq!(
+                p.nt_protect_virtual_memory(&mut vm, base, PAGE, protection),
+                Err(status::INVALID_PAGE_PROTECTION)
+            );
+        }
+        assert_eq!(p.nt_query_virtual_memory(&vm, base).unwrap(), before);
     }
 }

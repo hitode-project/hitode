@@ -670,7 +670,7 @@ pub fn end_thread(env: &mut Env<'_>, context: CtxId) {
     deliver(env);
 }
 
-fn broken(error: Error) -> crate::status::Error {
+pub(crate) fn broken(error: Error) -> crate::status::Error {
     crate::status::Error::Unsupported(format!("server: {error}"))
 }
 

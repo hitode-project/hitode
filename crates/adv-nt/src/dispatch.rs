@@ -5,6 +5,9 @@
 //! one for Unix library calls. Here both are Hitode thunks, so a system call
 //! is a single host call with no Unix side in between.
 
+#[path = "arch/amd64/dispatch.rs"]
+pub mod amd64;
+
 use std::sync::LazyLock;
 use std::time::Instant;
 

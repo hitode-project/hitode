@@ -70,13 +70,142 @@ fn open(runtime: &mut Runtime, conn: &mut Connection, path: &str, view: u32) -> 
 // spec: WINE-SRV-1, NT-PROC-1, NT-SYS-4
 #[test]
 fn native_and_wow64_clients() {
-    for test in ["new_prefix", "unified_prefix"] {
+    for test in ["new_prefix", "unified_prefix", "native_services"] {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("server::wow64::{test}"), "--ignored"])
             .status()
             .unwrap();
         assert!(status.success());
     }
+}
+
+// spec: WINE-SYS-4, NT-SYS-2
+#[test]
+#[ignore = "subprocess fixture: one Wine server per process"]
+fn native_services() {
+    use crate::dispatch::amd64::{Action, Client, syscall};
+    use crate::{memory, status};
+    use adv_machine::amd64::{Machine64, PAGE, RSP};
+
+    let (root, config) = fixture();
+    let server = Server::start_with_arch(&config, &Frozen, PrefixArch::Win64).unwrap();
+    let socket = server.socket_dir().unwrap();
+    let mut rt = Runtime(server, Writes::default());
+    let (mut conn, first) = Connection::connect(&socket, &mut rt, Time::default()).unwrap();
+    let opened = call(
+        &mut rt,
+        &mut conn,
+        OpenProcessRequest {
+            pid: first.pid,
+            access: 1, // PROCESS_TERMINATE without query rights
+            ..Default::default()
+        },
+        &[],
+    );
+    assert_eq!(opened.header.error, 0);
+    let (mut m, mut process, mut thread) = crate::process::amd64::tests::syscall_fixture(first.pid);
+    let mut invoke = |m: &mut Machine64, name: &str| {
+        let number = crate::syscalls::SYSCALLS
+            .iter()
+            .position(|&(n, _)| n == name)
+            .unwrap();
+        syscall(
+            m,
+            &mut process,
+            &mut thread,
+            number as u32,
+            Client {
+                connection: &mut conn,
+                progress: &mut rt,
+                time: Time::default(),
+            },
+        )
+    };
+    assert!(
+        invoke(&mut m, "NtDelayExecution")
+            .unwrap_err()
+            .contains("NtDelayExecution")
+    );
+    m.state.regs[2] = 1;
+    assert_eq!(invoke(&mut m, "NtContinue"), Ok(Action::Resume));
+    assert_eq!(m.state.regs[0], u64::from(status::NOT_SUPPORTED));
+    assert_eq!(invoke(&mut m, "NtCreateUserProcess"), Ok(Action::Resume));
+    assert_eq!(m.state.regs[0] as u32, status::NOT_SUPPORTED);
+
+    let stack = m.state.regs[RSP];
+    let old = stack + 80;
+    m.vm.memory.write(stack + 40, &old.to_le_bytes()).unwrap();
+    m.vm.memory.write(stack + 56, &PAGE.to_le_bytes()).unwrap();
+    m.vm.memory.write(stack + 64, &PAGE.to_le_bytes()).unwrap();
+    m.vm.memory
+        .write(old, &0xaaaa_aaaau32.to_le_bytes())
+        .unwrap();
+    m.state.regs[10] = u64::MAX;
+    m.state.regs[2] = stack + 56;
+    m.state.regs[8] = stack + 64;
+    m.state.regs[9] = memory::PAGE_READONLY.into();
+    assert_eq!(invoke(&mut m, "NtProtectVirtualMemory"), Ok(Action::Resume));
+    assert_eq!(m.state.regs[0] as u32, status::INVALID_PARAMETER);
+    let mut bytes = [0; 4];
+    m.vm.memory.read(old, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), memory::PAGE_NOACCESS);
+
+    // The rounded view would disable a write to one of the three outputs.
+    // Include a BaseAddress slot that straddles its first page boundary.
+    let page = stack + PAGE;
+    for (base_ptr, size_ptr, old_ptr, protection) in [
+        (stack + 56, stack + 64, page, memory::PAGE_READONLY),
+        (page - 4, stack + 64, old, memory::PAGE_NOACCESS),
+        (stack + 56, page, old, memory::PAGE_GUARD_READWRITE),
+    ] {
+        m.vm.memory
+            .write(base_ptr, &(page + 1).to_le_bytes())
+            .unwrap();
+        m.vm.memory.write(size_ptr, &1u64.to_le_bytes()).unwrap();
+        m.vm.memory
+            .write(stack + 40, &old_ptr.to_le_bytes())
+            .unwrap();
+        m.state.regs[2] = base_ptr;
+        m.state.regs[8] = size_ptr;
+        m.state.regs[9] = protection.into();
+        assert_eq!(invoke(&mut m, "NtProtectVirtualMemory"), Ok(Action::Resume));
+        assert_eq!(m.state.regs[0] as u32, status::ACCESS_VIOLATION);
+        m.vm.memory.write(page, &[42]).unwrap();
+    }
+
+    // OldProtect aliases the upper half of RegionSize and must be written last.
+    m.vm.memory
+        .write(stack + 40, &(stack + 68).to_le_bytes())
+        .unwrap();
+    m.vm.memory
+        .write(stack + 56, &(page + 1).to_le_bytes())
+        .unwrap();
+    m.vm.memory.write(stack + 64, &1u64.to_le_bytes()).unwrap();
+    m.state.regs[2] = stack + 56;
+    m.state.regs[8] = stack + 64;
+    m.state.regs[9] = memory::PAGE_READONLY.into();
+    assert_eq!(invoke(&mut m, "NtProtectVirtualMemory"), Ok(Action::Resume));
+    assert_eq!(m.state.regs[0], 0);
+    let mut outputs = [0; 16];
+    m.vm.memory.read(stack + 56, &mut outputs).unwrap();
+    assert_eq!(outputs[..8], page.to_le_bytes());
+    assert_eq!(outputs[8..12], (PAGE as u32).to_le_bytes());
+    assert_eq!(outputs[12..], memory::PAGE_READWRITE.to_le_bytes());
+
+    m.state.regs[2] = 73;
+    m.state.regs[10] = 0;
+    assert_eq!(invoke(&mut m, "NtTerminateProcess"), Ok(Action::Resume));
+    assert_eq!(m.state.regs[0], 0);
+    for handle in [u64::from(opened.handle), u64::MAX] {
+        m.state.regs[10] = handle;
+        assert_eq!(
+            invoke(&mut m, "NtTerminateProcess"),
+            Ok(Action::Terminate(73))
+        );
+    }
+    drop(conn);
+    drop(rt);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn fixture() -> (std::path::PathBuf, Config) {
