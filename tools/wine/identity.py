@@ -26,10 +26,15 @@ import sys
 from pathlib import Path
 
 MODULES = "lib/wine/i386-windows"
+MODULES64 = "lib/wine/x86_64-windows"
 UNIX_MODULES = "lib/wine/i386-unix"
 OUTPUT = "share/hitode/identity"
+OUTPUT64 = "share/hitode/identity/x86_64-windows"
+IMAGE_FILE_MACHINE_I386 = 0x014C
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_SCN_CNT_CODE = 0x20
 IMAGE_REL_BASED_HIGHLOW = 3
+IMAGE_REL_BASED_DIR64 = 10
 DT_FUNCTION = 0x20
 
 
@@ -43,46 +48,115 @@ def fnv1a64(data: bytes) -> int:
 class Image:
     def __init__(self, data: bytes):
         self.data = data
-        pe = struct.unpack_from("<I", data, 0x3C)[0]
-        if data[pe : pe + 4] != b"PE\0\0":
+        if len(data) < 0x40 or data[:2] != b"MZ":
             raise ValueError("not a PE image")
-        count, self.symbols, self.symbol_count = struct.unpack_from("<HxxxxII", data, pe + 6)
-        optional = struct.unpack_from("<H", data, pe + 20)[0]
-        self.headers = struct.unpack_from("<I", data, pe + 24 + 60)[0]
-        reloc_rva, reloc_size = struct.unpack_from("<II", data, pe + 24 + 96 + 5 * 8)
-        table = pe + 24 + optional
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe + 24 > len(data) or data[pe : pe + 4] != b"PE\0\0":
+            raise ValueError("not a PE image")
+        self.machine, count, self.symbols, self.symbol_count, optional = struct.unpack_from(
+            "<HHxxxxIIH", data, pe + 4
+        )
+        opt_start = pe + 24
+        opt_end = opt_start + optional
+        if opt_end > len(data) or optional < 2:
+            raise ValueError("truncated PE optional header")
+        magic = struct.unpack_from("<H", data, opt_start)[0]
+        if self.machine == IMAGE_FILE_MACHINE_I386 and magic == 0x10B:
+            fixed_optional = 96
+            self.reloc_width = 4
+            reloc_kind = IMAGE_REL_BASED_HIGHLOW
+        elif self.machine == IMAGE_FILE_MACHINE_AMD64 and magic == 0x20B:
+            fixed_optional = 112
+            self.reloc_width = 8
+            reloc_kind = IMAGE_REL_BASED_DIR64
+        else:
+            raise ValueError(
+                f"unsupported or mismatched PE machine/magic ({self.machine:#x}/{magic:#x})"
+            )
+        if optional < fixed_optional:
+            raise ValueError("truncated PE optional header")
+        self.headers = struct.unpack_from("<I", data, opt_start + 60)[0]
+        num_dirs = struct.unpack_from("<I", data, opt_start + fixed_optional - 4)[0]
+        data_dirs = opt_start + fixed_optional
+        if num_dirs > 5 and data_dirs + 6 * 8 <= opt_end:
+            reloc_rva, reloc_size = struct.unpack_from("<II", data, data_dirs + 5 * 8)
+        else:
+            reloc_rva, reloc_size = 0, 0
+        table = opt_end
+        if table + count * 40 > len(data):
+            raise ValueError("truncated PE section table")
         self.sections = []
         for i in range(count):
             _, vsize, va, raw_size, raw = struct.unpack_from("<8sIIII", data, table + 40 * i)
             flags = struct.unpack_from("<I", data, table + 40 * i + 36)[0]
             self.sections.append((va, vsize, raw, raw_size, flags))
         self.relocated = set()
-        offset = self.offset(reloc_rva) if reloc_size else None
-        end = offset + reloc_size if offset is not None else 0
-        while offset is not None and offset + 8 <= end:
-            page, size = struct.unpack_from("<II", data, offset)
-            if size < 8:
-                break
-            for (entry,) in struct.iter_unpack("<H", data[offset + 8 : offset + size]):
-                if entry >> 12 == IMAGE_REL_BASED_HIGHLOW:
-                    self.relocated.add(page + (entry & 0xFFF))
-            offset += size
+        if reloc_size:
+            span = self._raw_span(reloc_rva)
+            if span is not None:
+                offset, section_raw_end = span
+                end = min(offset + reloc_size, section_raw_end)
+                while offset + 8 <= end:
+                    page, size = struct.unpack_from("<II", data, offset)
+                    if size < 8 or size % 2 != 0 or offset + size > end:
+                        break
+                    for (entry,) in struct.iter_unpack("<H", data[offset + 8 : offset + size]):
+                        if entry >> 12 == reloc_kind:
+                            self.relocated.add(page + (entry & 0xFFF))
+                    offset += size
 
-    def offset(self, rva: int):
+    def _raw_span(self, rva: int):
         for va, vsize, raw, raw_size, _ in self.sections:
-            if va <= rva < va + min(vsize, raw_size):
-                return raw + rva - va
+            mem_size = vsize or raw_size
+            limit = min(mem_size, raw_size)
+            if va <= rva < va + limit:
+                return raw + rva - va, min(raw + limit, len(self.data))
         return None
 
+    def offset(self, rva: int):
+        span = self._raw_span(rva)
+        return span[0] if span is not None else None
+
+    def read_mapped(self, rva: int, size: int) -> bytes:
+        """Mapped bytes for `[rva, rva + size)` inside its containing section.
+
+        Bytes past `SizeOfRawData` within `VirtualSize` are zero-filled per PE
+        section mapping semantics instead of reading trailing file data.
+        """
+        if size <= 0:
+            return b""
+        for va, vsize, raw, raw_size, _ in self.sections:
+            mem_size = vsize or raw_size
+            sec_end = va + mem_size
+            if va <= rva < sec_end:
+                clamped = min(size, sec_end - rva)
+                rel = rva - va
+                raw_avail = max(0, min(raw_size, mem_size) - rel)
+                file_copy = min(clamped, raw_avail)
+                out = bytearray(clamped)
+                if file_copy > 0:
+                    start = raw + rel
+                    chunk = self.data[start : start + file_copy]
+                    out[: len(chunk)] = chunk
+                return bytes(out)
+        return b""
+
     def masked(self, rva: int, size: int) -> bytes:
-        """The bytes at `rva`, with every relocated dword zeroed."""
-        offset = self.offset(rva)
-        code = bytearray(self.data[offset : offset + size])
-        for at in range(rva - 3, rva + size):
+        """The bytes at `rva`, with every relocated slot zeroed."""
+        code = bytearray(self.read_mapped(rva, size))
+        actual = len(code)
+        if not actual:
+            return b""
+        width = getattr(self, "reloc_width", 4)
+        for at in range(rva - (width - 1), rva + actual):
             if at in self.relocated:
-                for i in range(max(at, rva), min(at + 4, rva + size)):
+                for i in range(max(at, rva), min(at + width, rva + actual)):
                     code[i - rva] = 0
         return bytes(code)
+
+    def symbol_name(self, name: str) -> str:
+        """Undecorate i386 symbols only; preserve exact symbol names on AMD64."""
+        return undecorate(name) if self.machine == IMAGE_FILE_MACHINE_I386 else name
 
     def functions(self):
         """(rva, name) of every function symbol, by address."""
@@ -123,13 +197,14 @@ class Image:
             name = name.rstrip(b"\0").decode()
             va, _, _, _, flags = self.sections[section - 1]
             if not flags & IMAGE_SCN_CNT_CODE and not name.startswith((".", "__imp_", "_imp__")):
-                found.append((va + value, undecorate(name)))
+                found.append((va + value, self.symbol_name(name)))
         return found
 
     def code_end(self, rva: int) -> int:
-        for va, vsize, _, _, _ in self.sections:
-            if va <= rva < va + vsize:
-                return va + vsize
+        for va, vsize, _, raw_size, _ in self.sections:
+            mem_size = vsize or raw_size
+            if va <= rva < va + mem_size:
+                return va + mem_size
         return rva
 
 
@@ -151,7 +226,7 @@ def module_rows(debug: Image, stripped: Image) -> list[str]:
         if not code or code[:2] == b"\xff\x25" and end - rva <= 8:
             continue
         digest = fnv1a64(code) & 0xFFFFFFFF
-        rows.append(f"{rva:x}\t{end - rva:x}\t{digest:08x}\t{undecorate(symbol)}")
+        rows.append(f"{rva:x}\t{end - rva:x}\t{digest:08x}\t{debug.symbol_name(symbol)}")
     return rows + variable_rows(debug.variables())
 
 
@@ -197,6 +272,23 @@ class Elf:
                 return offset + rva - va
         return None
 
+    def read_mapped(self, rva: int, size: int) -> bytes:
+        if size <= 0:
+            return b""
+        for kind, offset, va, _, filesz, memsz, _, _ in self.segments:
+            if kind == 1 and va <= rva < va + memsz:
+                clamped = min(size, va + memsz - rva)
+                rel = rva - va
+                raw_avail = max(0, filesz - rel)
+                file_copy = min(clamped, raw_avail)
+                out = bytearray(clamped)
+                if file_copy > 0:
+                    start = offset + rel
+                    chunk = self.data[start : start + file_copy]
+                    out[: len(chunk)] = chunk
+                return bytes(out)
+        return b""
+
     masked = Image.masked
 
     def symbols(self, kind: int, local: bool = False):
@@ -231,16 +323,10 @@ def elf_rows(debug: Elf, stripped: Elf) -> list[str]:
     return rows + variable_rows(debug.variables())
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) < 2:
-        print(__doc__.strip().splitlines()[2], file=sys.stderr)
-        return 2
-    dist, stripped = Path(argv[0]), Path(argv[1])
-    names = argv[2:]
-    debug_root = next(p for p in (dist / "usr/local" / MODULES, dist / MODULES) if p.is_dir())
-    output = stripped / OUTPUT
+def write_pe_tables(windows: Path, debug_root: Path, output: Path, names: list[str]) -> None:
+    if not windows.is_dir() or not debug_root.is_dir():
+        return
     output.mkdir(parents=True, exist_ok=True)
-    windows = stripped / MODULES
     paths = [windows / name for name in names] if names else sorted(windows.iterdir())
     for path in paths:
         try:
@@ -250,14 +336,29 @@ def main(argv: list[str]) -> int:
             continue
         rows = module_rows(debug, image)
         (output / f"{path.name.lower()}.tsv").write_text("\n".join(rows) + "\n")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+        return 2
+    dist, stripped = Path(argv[0]), Path(argv[1])
+    names = argv[2:]
+    debug_root = next(p for p in (dist / "usr/local" / MODULES, dist / MODULES) if p.is_dir())
+    output = stripped / OUTPUT
+    write_pe_tables(stripped / MODULES, debug_root, output, names)
+    debug_root64 = debug_root.parent / "x86_64-windows"
+    if (stripped / MODULES64).is_dir() and debug_root64.is_dir():
+        write_pe_tables(stripped / MODULES64, debug_root64, stripped / OUTPUT64, names)
     if names:
         return 0
     unix_debug = debug_root.parent / "i386-unix"
-    for path in sorted((stripped / UNIX_MODULES).glob("*.so")):
-        image = Elf(path.read_bytes())
-        debug = Elf((unix_debug / path.name).read_bytes())
-        rows = elf_rows(debug, image)
-        (output / f"{path.name.lower()}.tsv").write_text("\n".join(rows) + "\n")
+    if (stripped / UNIX_MODULES).is_dir() and unix_debug.is_dir():
+        for path in sorted((stripped / UNIX_MODULES).glob("*.so")):
+            image = Elf(path.read_bytes())
+            debug = Elf((unix_debug / path.name).read_bytes())
+            rows = elf_rows(debug, image)
+            (output / f"{path.name.lower()}.tsv").write_text("\n".join(rows) + "\n")
     return 0
 
 

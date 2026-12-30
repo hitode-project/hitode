@@ -1,8 +1,8 @@
 """Stage the pinned Wine installation for the player, keeping the input intact.
 
 Usage: python3 tools/wine/compact.py DIST CACHE
-Prints the staged directory. Only linked PE32 files with the pinned MinGW
-symbol layout are eligible. Keep the original distribution for build tools.
+Prints the staged directory. Only linked PE32 and PE32+ files with the pinned
+MinGW symbol layout are eligible. Keep the original distribution for build tools.
 """
 import hashlib
 from pathlib import Path
@@ -28,13 +28,22 @@ def compact(data: bytes) -> bytes:
     if len(data) < 64 or data[:2] != b"MZ":
         return data
     pe = struct.unpack_from("<I", data, 60)[0]
-    if pe < 64 or pe + 248 > len(data) or data[pe:pe + 6] != b"PE\0\0L\x01":
+    if pe < 64 or pe + 24 > len(data):
+        return data
+    signature = data[pe:pe + 6]
+    if signature == b"PE\0\0L\x01":
+        expected_optional, expected_magic, dir_offset = 224, b"\x0b\x01", 96
+    elif signature == b"PE\0\0d\x86":
+        expected_optional, expected_magic, dir_offset = 240, b"\x0b\x02", 112
+    else:
+        return data
+    if pe + 24 + expected_optional > len(data):
         return data
     count, start, number, optional = struct.unpack_from("<HxxxxIIH", data, pe + 6)
-    if not start or not number or optional != 224 or data[pe + 24:pe + 26] != b"\x0b\x01":
+    if not start or not number or optional != expected_optional or data[pe + 24:pe + 26] != expected_magic:
         return data
     # Don't touch signed images, external debug records or overlays.
-    directories = pe + 24 + 96
+    directories = pe + 24 + dir_offset
     if any(data[directories + 8*i:directories + 8*i + 8] != bytes(8) for i in (4, 6)):
         return data
     strings = start + 18 * number
@@ -80,26 +89,33 @@ def stage(source: Path, cache: Path) -> Path:
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         root = Path(tmp) / "player"
         shutil.copytree(source, root)
-        for path in (root / identity.MODULES).iterdir():
-            table = root / identity.OUTPUT / (path.name.lower() + ".tsv")
-            if not table.is_file():
+        for modules_dir, output_dir in (
+            (identity.MODULES, identity.OUTPUT),
+            (identity.MODULES64, identity.OUTPUT64),
+        ):
+            modules_root = root / modules_dir
+            if not modules_root.is_dir():
                 continue
-            original = path.read_bytes()
-            packed = compact(original)
-            if packed is original:
-                continue
-            before, after = identity.Image(original), identity.Image(packed)
-            # Hitode's identity rows came from the full build. Never regenerate
-            # them from a player image. Check all mapped payloads, not just code.
-            if (after.symbols or after.symbol_count or before.sections != after.sections
-                    or before.headers != after.headers or len(packed) != before.symbols
-                    or original[before.headers:before.symbols] != packed[after.headers:]):
-                raise ValueError(f"{path.name}: changed Wine image contents")
-            header, rows = table.read_bytes().split(b"\n", 1)
-            if int(header, 16) != identity.fnv1a64(original[:before.headers]):
-                raise ValueError(f"{path.name}: mismatched Wine identity")
-            path.write_bytes(packed)
-            table.write_bytes(b"%016x\n" % identity.fnv1a64(packed[:after.headers]) + rows)
+            for path in modules_root.iterdir():
+                table = root / output_dir / (path.name.lower() + ".tsv")
+                if not table.is_file():
+                    continue
+                original = path.read_bytes()
+                packed = compact(original)
+                if packed is original:
+                    continue
+                before, after = identity.Image(original), identity.Image(packed)
+                # Hitode's identity rows came from the full build. Never regenerate
+                # them from a player image. Check all mapped payloads, not just code.
+                if (after.symbols or after.symbol_count or before.sections != after.sections
+                        or before.headers != after.headers or len(packed) != before.symbols
+                        or original[before.headers:before.symbols] != packed[after.headers:]):
+                    raise ValueError(f"{path.name}: changed Wine image contents")
+                header, rows = table.read_bytes().split(b"\n", 1)
+                if int(header, 16) != identity.fnv1a64(original[:before.headers]):
+                    raise ValueError(f"{path.name}: mismatched Wine identity")
+                path.write_bytes(packed)
+                table.write_bytes(b"%016x\n" % identity.fnv1a64(packed[:after.headers]) + rows)
         try:
             root.rename(target)
         except OSError:
