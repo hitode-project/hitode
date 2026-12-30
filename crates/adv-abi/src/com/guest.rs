@@ -1,11 +1,66 @@
 //! Guest counters retain one Objects owner until both public and internal
 //! references vanish. The storage is worker-confined and survives guest unmap.
 use super::*;
-use adv_cpu::backend::{GuestExt, Prot};
+use adv_cpu::backend::{Guest, MemFault, Prot};
 use std::cell::Cell;
 use std::rc::Rc;
 
 pub use adv_machine::GuestWord as GuestReferences;
+
+/// How an object lays out its guest interfaces and their vtables. Each interface
+/// starts with its vtable pointer, followed by the address of its shared
+/// reference counter; both fields and every vtable slot are one pointer wide.
+///
+/// Interface pointers are `u32` keys in either layout, so 64-bit headers must
+/// lie below 4 GiB for now, although their vtables may lie anywhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InterfaceLayout {
+    #[default]
+    Win32,
+    Win64,
+}
+
+impl InterfaceLayout {
+    pub const fn pointer_size(self) -> u32 {
+        match self {
+            Self::Win32 => 4,
+            Self::Win64 => 8,
+        }
+    }
+    /// Where an interface keeps its counter address: right after the vtable pointer.
+    pub const fn counter_offset(self) -> u32 {
+        self.pointer_size()
+    }
+    /// Bytes an interface reserves, zeroed past the vtable pointer.
+    pub const fn header_size(self) -> u32 {
+        2 * self.pointer_size()
+    }
+    /// Offset of method `slot` in a vtable.
+    pub const fn slot_offset(self, slot: u16) -> u32 {
+        slot as u32 * self.pointer_size()
+    }
+    /// Whether an interface may live at `pointer`: non-null, pointer-aligned,
+    /// and with its whole header below 4 GiB. Field addresses of an admitted
+    /// interface therefore never wrap.
+    pub(super) const fn admits(self, pointer: u32) -> bool {
+        pointer != 0
+            && pointer & (self.pointer_size() - 1) == 0
+            && pointer.checked_add(self.header_size() - 1).is_some()
+    }
+    /// Counters live below 4 GiB, so a 64-bit field holds a zero-extended address.
+    fn write_counter(
+        self,
+        cpu: &mut dyn Guest,
+        interface: u32,
+        counter: u32,
+    ) -> Result<(), MemFault> {
+        let field = interface + self.counter_offset();
+        match self {
+            Self::Win32 => cpu.write(field, &counter.to_le_bytes()),
+            Self::Win64 => cpu.write(field, &u64::from(counter).to_le_bytes()),
+        }
+    }
+}
 
 pub(super) enum GuestCounter {
     Public(GuestReferences),
@@ -109,19 +164,16 @@ impl Com {
         else {
             return;
         };
-        let pointers: Vec<_> = self
-            .object(&env.sys.objects, id)
-            .unwrap()
-            .aliases
-            .iter()
-            .copied()
-            .collect();
+        let object = self.object(&env.sys.objects, id).unwrap();
+        let layout = object.layout;
+        let pointers: Vec<_> = object.aliases.iter().copied().collect();
         for pointer in pointers {
-            let _ = env.cpu.write_u32(pointer + 4, address);
+            let _ = layout.write_counter(env.cpu, pointer, address);
         }
     }
-    /// Interfaces reserve a zeroed second word for their shared counter address.
-    /// Unsupported CPU backends keep ordinary vtable handlers via that zero word.
+    /// Interfaces reserve a zeroed second field for their shared counter address
+    /// ([`InterfaceLayout`]). Unsupported CPU backends keep ordinary vtable
+    /// handlers via that zero field.
     pub fn enable_guest<T: Any>(&self, env: &mut Env<'_>, id: ComIdentity<T>) -> bool {
         let Some(object) = self.object(&env.sys.objects, id) else {
             return false;
@@ -135,10 +187,14 @@ impl Com {
             return false;
         }
         let pointers: Vec<_> = object.aliases.iter().copied().collect();
-        if pointers
-            .iter()
-            .any(|p| !env.cpu.accessible(p + 4, 4, Prot::WRITE))
-        {
+        let layout = object.layout;
+        if pointers.iter().any(|p| {
+            !env.cpu.accessible(
+                p + layout.counter_offset(),
+                layout.pointer_size(),
+                Prot::WRITE,
+            )
+        }) {
             return false;
         }
         let limit = u32::MAX - pointers.len() as u32 - object.internal;
@@ -159,8 +215,8 @@ impl Com {
                 .position(|&p| p == pointer)
                 .map_or(shared.address, |at| counters[at].address);
             // All complete ranges were checked before any publication.
-            env.cpu
-                .write_u32(pointer + 4, address)
+            layout
+                .write_counter(env.cpu, pointer, address)
                 .expect("validated COM header");
         }
         let object = env.sys.objects.owned_mut(id).unwrap();

@@ -6,6 +6,10 @@ use adv_machine::Outcome;
 
 use crate::AbiKind;
 
+mod llp64;
+pub mod ms_x64;
+pub use llp64::{GuestPtr32, GuestPtr64, Handle64, Usize64};
+
 #[repr(transparent)]
 pub struct GuestPtr<T> {
     address: u32,

@@ -17,7 +17,7 @@ use adv_machine::{Env, Identity, Namespace, Objects};
 
 mod guest;
 use guest::GuestCounter;
-pub use guest::{BindingReferences, GuestReferences};
+pub use guest::{BindingReferences, GuestReferences, InterfaceLayout};
 
 /// Bytes in the guest GUID's little-endian in-memory layout.
 pub type Iid = [u8; 16];
@@ -56,6 +56,7 @@ pub struct ComObject<T: Any> {
     internal: u32,
     /// Once queried, the observable interface set must remain static.
     sealed: bool,
+    layout: InterfaceLayout,
     guest: Option<GuestCounter>,
     /// Separately counted interface pointers. Every other alias shares the
     /// object's count.
@@ -146,7 +147,20 @@ impl Com {
         iid: Iid,
         value: T,
     ) -> Option<ComIdentity<T>> {
-        if pointer == 0 || pointer & 3 != 0 {
+        self.create_with_layout(objects, InterfaceLayout::Win32, pointer, iid, value)
+    }
+
+    /// [`Self::create`] an object whose interfaces, `pointer` and those
+    /// registered later, all have `layout`.
+    pub fn create_with_layout<T: Any>(
+        &self,
+        objects: &mut Objects,
+        layout: InterfaceLayout,
+        pointer: u32,
+        iid: Iid,
+        value: T,
+    ) -> Option<ComIdentity<T>> {
+        if !layout.admits(pointer) {
             return None;
         }
         let id = objects.insert_owned(ComObject {
@@ -156,6 +170,7 @@ impl Com {
             aliases: BTreeSet::from([pointer]),
             internal: 0,
             sealed: false,
+            layout,
             guest: None,
             separate: BTreeMap::new(),
         })?;
@@ -232,12 +247,12 @@ impl Com {
         iid: Iid,
         pointer: u32,
     ) -> bool {
-        if pointer == 0 || pointer & 3 != 0 {
-            return false;
-        }
         let Some(object) = self.object(objects, id) else {
             return false;
         };
+        if !object.layout.admits(pointer) {
+            return false;
+        }
         if let Some(existing) = object.interfaces.get(&iid) {
             return *existing == pointer;
         }
