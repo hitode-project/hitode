@@ -2,24 +2,69 @@
 //! wire formats and turns stops into exception dispatch or continuation.
 mod vm;
 pub use adv_cpu::amd64::{
-    GuestAddressSpace as SparseMemory, MemoryError, Permissions, ScalarState as Amd64State,
-    ScalarStepError as Fault,
+    Amd64Cpu, Amd64State, ArchitecturalState64, Backend64, Exit64, FaultKind64, MemoryError,
+    Permissions, ScalarStepError as Fault, SparseMemory, StateError64,
 };
-use adv_cpu::{GuestAbi, GuestVa};
+use adv_cpu::{GuestVa, amd64::Access};
 use std::collections::BTreeMap;
-pub use vm::{PAGE, Placement, RW, RX, Vm64};
+use std::time::Duration;
+pub use vm::{END as USER_END, GRANULE, PAGE, Placement, RW, RX, SharedRegion64, Vm64};
 
 pub const RSP: usize = 4;
 
-/// The machine owns architectural state across exits and backend changes.
-pub trait Cpu64 {
-    fn step(&mut self, state: &mut Amd64State, memory: &mut SparseMemory) -> Result<(), Fault>;
+/// The backend keeps its code cache and run controls across guest switches.
+/// Lend it the machine's single address space for the whole execution slice.
+pub trait Cpu64: Backend64 {
+    fn execute(
+        &mut self,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+        steps: Option<u64>,
+    ) -> Exit64;
 }
 
-pub struct Tier0;
-impl Cpu64 for Tier0 {
-    fn step(&mut self, state: &mut Amd64State, memory: &mut SparseMemory) -> Result<(), Fault> {
-        state.step(memory).map(|_| ())
+impl Cpu64 for Amd64Cpu {
+    fn execute(
+        &mut self,
+        state: &mut Amd64State,
+        memory: &mut SparseMemory,
+        steps: Option<u64>,
+    ) -> Exit64 {
+        std::mem::swap(&mut self.executor.state, state);
+        std::mem::swap(&mut self.executor.memory, memory);
+        let exit = match steps {
+            None => self.run(None),
+            Some(budget) => {
+                let start = std::time::Instant::now();
+                let deadline = self.execution_budget();
+                let mut exit = Exit64::Reschedule;
+                for _ in 0..budget {
+                    if let Some(budget) = deadline
+                        && start.elapsed() >= budget
+                    {
+                        exit = Exit64::BudgetExceeded {
+                            rip: GuestVa(self.executor.state.rip),
+                            budget,
+                        };
+                        break;
+                    }
+                    if self.host_interrupt_pending() {
+                        exit = Exit64::Interrupted {
+                            rip: GuestVa(self.executor.state.rip),
+                        };
+                        break;
+                    }
+                    if let Some(stop) = self.executor.step() {
+                        exit = stop;
+                        break;
+                    }
+                }
+                exit
+            }
+        };
+        std::mem::swap(&mut self.executor.memory, memory);
+        std::mem::swap(&mut self.executor.state, state);
+        exit
     }
 }
 
@@ -30,6 +75,7 @@ pub enum Stop64 {
     Breakpoint,
     Fault(Fault),
     Budget,
+    Backend(Exit64),
 }
 
 /// INT3 followed by RET. The guest performs the return after host dispatch.
@@ -41,12 +87,16 @@ impl Vm64 {
     pub fn install_thunks(&mut self, ids: &[u32]) -> Result<GuestVa, MemoryError> {
         let size = ids.len() as u64 * 2;
         let base = self.allocate(Placement::TopDown, size)?;
-        for (i, &id) in ids.iter().enumerate() {
-            let at = base.0 + i as u64 * 2;
-            self.memory.write(at, &[0xcc, 0xc3])?;
-            self.thunks.0.insert(at, id);
+        for i in 0..ids.len() {
+            self.memory.write(base.0 + i as u64 * 2, &[0xcc, 0xc3])?;
         }
-        self.protect(base, size, RX)?;
+        if let Err(error) = self.protect(base, size, RX) {
+            self.unmap(base)?;
+            return Err(error);
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            self.thunks.0.insert(base.0 + i as u64 * 2, id);
+        }
         Ok(base)
     }
 }
@@ -60,6 +110,15 @@ pub struct Stack64 {
 
 impl Stack64 {
     pub fn new(vm: &mut Vm64, reserve: u64, commit: u64) -> Result<Self, MemoryError> {
+        Self::new_below(vm, reserve, commit, USER_END)
+    }
+
+    pub fn new_below(
+        vm: &mut Vm64,
+        reserve: u64,
+        commit: u64,
+        upper: u64,
+    ) -> Result<Self, MemoryError> {
         let round = |n: u64| {
             n.checked_next_multiple_of(PAGE)
                 .ok_or(MemoryError::AddressOverflow)
@@ -69,7 +128,7 @@ impl Stack64 {
         if commit == 0 || commit >= reserve {
             return Err(MemoryError::InvalidPageRange);
         }
-        let base = vm.reserve(Placement::TopDown, reserve)?;
+        let base = vm.reserve_below(Placement::TopDown, reserve, upper, GRANULE)?;
         let top = GuestVa(base.0 + reserve);
         let mut stack = Self {
             bottom: GuestVa(base.0 + PAGE),
@@ -106,8 +165,11 @@ impl Stack64 {
                 return Err(error);
             }
         }
-        if growing {
-            vm.protect(old, PAGE, RW)?;
+        if growing && let Err(error) = vm.protect(old, PAGE, RW) {
+            if start.0 < end {
+                vm.decommit(start, end - start.0)?;
+            }
+            return Err(error);
         }
         self.limit = limit;
         Ok(())
@@ -130,27 +192,116 @@ impl TlsTemplate {
     }
 }
 
-pub struct Machine64<C = Tier0> {
-    pub cpu: C,
+/// The owner supplies the per-thread resources, including the NT exception
+/// stack. No host code pointers or memory mappings move between contexts.
+pub struct Context64<T> {
+    pub state: ArchitecturalState64,
+    pub thread: T,
+    space: u64,
+    fs_reservation: Option<u64>,
+}
+
+impl<T> Context64<T> {
+    pub fn new(vm: &Vm64, state: ArchitecturalState64, thread: T) -> Self {
+        Self {
+            fs_reservation: vm.reservation_id(state.fs_base),
+            state,
+            thread,
+            space: vm.memory.id(),
+        }
+    }
+
+    /// Pair FS with this allocation's lifetime, including while parked.
+    pub fn bind_fs(&mut self, vm: &Vm64, fs: GuestVa) {
+        self.state.fs_base = fs;
+        self.fs_reservation = vm.reservation_id(fs);
+    }
+
+    pub fn belongs_to(&self, vm: &Vm64) -> bool {
+        self.space == vm.memory.id()
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SwitchError {
+    #[error("context belongs to a different AMD64 process")]
+    AddressSpace,
+    #[error("the parked thread's TLS reservation has been retired")]
+    RetiredTls,
+    #[error(transparent)]
+    State(#[from] StateError64),
+}
+
+pub struct Machine64<C = Amd64Cpu> {
+    cpu: C,
     pub vm: Vm64,
     pub state: Amd64State,
-    pub abi: GuestAbi,
+}
+
+// Keep the ABI and segment bases in the same architectural state.
+impl<C> std::ops::Deref for Machine64<C> {
+    type Target = Amd64State;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl<C> std::ops::DerefMut for Machine64<C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 impl Machine64 {
     pub fn new(max_pages: usize) -> Self {
-        Self::with_cpu(Tier0, SparseMemory::new(max_pages))
+        Self::from_cpu(Amd64Cpu::new(SparseMemory::new(max_pages)))
     }
-}
 
-impl<C: Cpu64> Machine64<C> {
-    pub fn with_cpu(cpu: C, memory: SparseMemory) -> Self {
+    #[cfg(unix)]
+    pub fn with_aperture(
+        max_pages: usize,
+        base: GuestVa,
+        width: usize,
+    ) -> Result<Self, MemoryError> {
+        Amd64Cpu::with_aperture(max_pages, base, width).map(Self::from_cpu)
+    }
+
+    pub fn from_cpu(mut cpu: Amd64Cpu) -> Self {
+        let memory = std::mem::replace(&mut cpu.executor.memory, SparseMemory::new(0));
+        let state = std::mem::replace(&mut cpu.executor.state, Amd64State::new(0));
         Self {
             cpu,
             vm: Vm64::new(memory),
-            state: Amd64State::new(0),
-            abi: GuestAbi::MsX64,
+            state,
         }
+    }
+}
+
+impl<C> Machine64<C> {
+    pub fn capture<T>(&self, thread: T) -> Context64<T> {
+        Context64::new(&self.vm, self.state.capture_architecture(), thread)
+    }
+
+    /// Validate the entire incoming state before publishing either half.
+    pub fn switch<T>(
+        &mut self,
+        active: &mut T,
+        next: &mut Context64<T>,
+    ) -> Result<(), SwitchError> {
+        if !next.belongs_to(&self.vm) {
+            return Err(SwitchError::AddressSpace);
+        }
+        if next.fs_reservation.is_some()
+            && next.fs_reservation != self.vm.reservation_id(next.state.fs_base)
+        {
+            return Err(SwitchError::RetiredTls);
+        }
+        let current = self.state.capture_architecture();
+        self.state.restore_architecture(&next.state)?;
+        next.fs_reservation = self.vm.reservation_id(current.fs_base);
+        next.state = current;
+        std::mem::swap(active, &mut next.thread);
+        Ok(())
     }
 
     /// MS x64 integer argument, skipping the return slot and four home slots.
@@ -167,40 +318,68 @@ impl<C: Cpu64> Machine64<C> {
         self.vm.memory.read(at, &mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
     }
+}
 
+impl<C: Cpu64> Machine64<C> {
+    pub fn execution_budget(&self) -> Option<Duration> {
+        self.cpu.execution_budget()
+    }
+
+    pub fn set_execution_budget(&mut self, budget: Option<Duration>) {
+        self.cpu.set_execution_budget(budget);
+    }
+
+    /// Bounded instruction slices are also used for bootstrap constructors.
     pub fn run(&mut self, budget: u64) -> Stop64 {
-        for _ in 0..budget {
-            if let Err(e) = self.cpu.step(&mut self.state, &mut self.vm.memory) {
-                if matches!(e, Fault::Unsupported(_)) {
-                    let rip = self.state.rip;
-                    let byte = |at| {
-                        self.vm
-                            .memory
-                            .with_executable_bytes(at, |b| b.first().copied())
-                            .ok()
-                            .flatten()
-                    };
-                    match byte(rip) {
-                        Some(0xcc) => {
-                            if let Some(&id) = self.vm.thunks.0.get(&rip) {
-                                self.state.rip += 1;
-                                return Stop64::HostCall(id);
-                            }
-                            return Stop64::Breakpoint;
+        self.execute(Some(budget))
+    }
+
+    /// Let Backend64 enforce the host time budget and interrupts.
+    pub fn run_until_exit(&mut self) -> Stop64 {
+        self.execute(None)
+    }
+
+    fn execute(&mut self, steps: Option<u64>) -> Stop64 {
+        let exit = self
+            .cpu
+            .execute(&mut self.state, &mut self.vm.memory, steps);
+        match exit {
+            Exit64::Syscall { .. } => Stop64::Syscall(self.state.regs[0] as u32),
+            Exit64::BudgetExceeded { .. } | Exit64::Reschedule => Stop64::Budget,
+            Exit64::Fault(fault) => {
+                use FaultKind64 as Kind;
+                let access = |address: GuestVa, access| {
+                    if self.vm.memory.page_permissions(address.0).is_some() {
+                        MemoryError::PermissionDenied {
+                            address: address.0,
+                            access,
                         }
-                        Some(0x0f) if byte(rip.wrapping_add(1)) == Some(5) => {
-                            self.state.rip = rip.wrapping_add(2);
-                            self.state.regs[1] = self.state.rip;
-                            self.state.regs[11] = self.state.rflags;
-                            return Stop64::Syscall(self.state.regs[0] as u32);
-                        }
-                        _ => {}
+                    } else {
+                        MemoryError::Unmapped(address.0)
                     }
-                }
-                return Stop64::Fault(e);
+                };
+                Stop64::Fault(match fault.kind {
+                    Kind::Breakpoint => {
+                        if let Some(&id) = self.vm.thunks.0.get(&fault.rip.0) {
+                            self.state.rip = fault.rip.0 + 1;
+                            return Stop64::HostCall(id);
+                        }
+                        return Stop64::Breakpoint;
+                    }
+                    Kind::Read(at) => Fault::Read(access(at, Access::Read)),
+                    Kind::Write(at) => Fault::Write(access(at, Access::Write)),
+                    Kind::Fetch(at) => Fault::Fetch(access(at, Access::Execute)),
+                    Kind::InvalidInstruction => Fault::InvalidEncoding,
+                    Kind::IntegerDivideByZero => Fault::DivideError,
+                    Kind::IntegerOverflow => Fault::IntegerOverflow,
+                    Kind::GeneralProtection => Fault::GeneralProtection,
+                    Kind::SimdFloatingPoint => Fault::SimdException,
+                    Kind::X87FloatingPoint => Fault::X87Exception,
+                    _ => return Stop64::Backend(exit),
+                })
             }
+            _ => Stop64::Backend(exit),
         }
-        Stop64::Budget
     }
 }
 

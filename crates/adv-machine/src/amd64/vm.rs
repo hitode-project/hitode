@@ -1,11 +1,12 @@
 //! Sparse user address space. Only committed intervals have backing pages.
 use super::{MemoryError, Permissions, SparseMemory};
 use adv_cpu::GuestVa;
-use std::{collections::BTreeMap, ops::Range};
+use adv_sync::shared::SharedReadView;
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 pub const PAGE: u64 = adv_cpu::amd64::PAGE_SIZE as u64;
-const GRANULE: u64 = 0x10000;
-const END: u64 = 0x7fff_ffff_0000;
+pub const GRANULE: u64 = 0x10000;
+pub const END: u64 = 0x7fff_ffff_0000;
 pub const RW: Permissions = Permissions {
     read: true,
     write: true,
@@ -25,7 +26,16 @@ pub enum Placement {
     TopDown,
 }
 
+/// The device alias owns the backing independently of the CPU mapping.
+#[derive(Clone)]
+pub struct SharedRegion64 {
+    pub guest_base: GuestVa,
+    pub len: u64,
+    pub read_alias: Arc<dyn SharedReadView>,
+}
+
 struct Reservation {
+    id: u64,
     end: u64,
     runs: Vec<Range<u64>>,
 }
@@ -33,6 +43,7 @@ struct Reservation {
 pub struct Vm64 {
     pub memory: SparseMemory,
     reservations: BTreeMap<u64, Reservation>,
+    next_id: u64,
     guards: BTreeMap<u64, Permissions>,
     pub(super) thunks: super::ThunkTable64,
 }
@@ -48,11 +59,20 @@ fn pages(at: GuestVa, size: u64) -> Result<Range<u64>, MemoryError> {
     Ok(at.0 & !(PAGE - 1)..end)
 }
 
+fn merge(runs: &mut Vec<Range<u64>>, first: usize, last: usize, mut range: Range<u64>) {
+    if first != last {
+        range.start = range.start.min(runs[first].start);
+        range.end = range.end.max(runs[last - 1].end);
+    }
+    runs.splice(first..last, [range]);
+}
+
 impl Vm64 {
     pub fn new(memory: SparseMemory) -> Self {
         Self {
             memory,
             reservations: BTreeMap::new(),
+            next_id: 0,
             guards: BTreeMap::new(),
             thunks: super::ThunkTable64::default(),
         }
@@ -60,12 +80,27 @@ impl Vm64 {
 
     /// Allocation granularity is 64 KiB. A hint permits relocation on conflict.
     pub fn reserve(&mut self, placement: Placement, size: u64) -> Result<GuestVa, MemoryError> {
+        self.reserve_below(placement, size, END, GRANULE)
+    }
+
+    /// The entire allocation must fit below the exclusive ceiling.
+    pub fn reserve_below(
+        &mut self,
+        placement: Placement,
+        size: u64,
+        upper: u64,
+        alignment: u64,
+    ) -> Result<GuestVa, MemoryError> {
+        if alignment < GRANULE || !alignment.is_power_of_two() {
+            return Err(MemoryError::InvalidPageRange);
+        }
+        let upper = upper.min(END);
         let size = pages(GuestVa(0), size)?.end;
         let fits = |start: u64| {
             start >= GRANULE
-                && start.is_multiple_of(GRANULE)
-                && start <= END
-                && size <= END - start
+                && start.is_multiple_of(alignment)
+                && start <= upper
+                && size <= upper - start
                 && self
                     .reservations
                     .range(..start + size)
@@ -76,31 +111,31 @@ impl Vm64 {
             Placement::Fixed(at) | Placement::Hint(at) if fits(at.0) => at.0,
             Placement::Fixed(at) => {
                 if at.0 < GRANULE
-                    || !at.0.is_multiple_of(GRANULE)
-                    || at.0 > END
-                    || size > END - at.0
+                    || !at.0.is_multiple_of(alignment)
+                    || at.0 > upper
+                    || size > upper - at.0
                 {
                     return Err(MemoryError::InvalidPageRange);
                 }
                 return Err(MemoryError::AlreadyMapped(at.0));
             }
             Placement::TopDown => {
-                let mut high = END;
-                for (&base, r) in self.reservations.iter().rev() {
-                    if high.saturating_sub(size) & !(GRANULE - 1) >= r.end {
+                let mut high = upper;
+                for (&base, r) in self.reservations.range(..upper).rev() {
+                    if high.saturating_sub(size) & !(alignment - 1) >= r.end {
                         break;
                     }
                     high = base;
                 }
-                high.saturating_sub(size) & !(GRANULE - 1)
+                high.saturating_sub(size) & !(alignment - 1)
             }
             _ => {
-                let mut low = GRANULE;
-                for (&base, r) in &self.reservations {
-                    if size <= base - low {
+                let mut low = alignment;
+                for (&base, r) in self.reservations.range(..upper) {
+                    if size <= base.saturating_sub(low) {
                         break;
                     }
-                    low = r.end.next_multiple_of(GRANULE);
+                    low = low.max(r.end.next_multiple_of(alignment));
                 }
                 low
             }
@@ -108,14 +143,116 @@ impl Vm64 {
         if !fits(start) {
             return Err(MemoryError::PageLimit);
         }
+        self.next_id += 1;
         self.reservations.insert(
             start,
             Reservation {
+                id: self.next_id,
                 end: start + size,
                 runs: Vec::new(),
             },
         );
         Ok(GuestVa(start))
+    }
+
+    /// Unmapping invalidates this identity even if the same address is reused.
+    pub fn reservation_id(&self, at: GuestVa) -> Option<u64> {
+        let (_, r) = self.reservations.range(..=at.0).next_back()?;
+        (at.0 < r.end).then_some(r.id)
+    }
+
+    pub fn reservation_count(&self) -> usize {
+        self.reservations.len()
+    }
+
+    /// The provider installs the CPU view in this aperture and returns its
+    /// independently owned atomic alias. A failed provider may leave a subset
+    /// of the pages installed, but must not touch any other reservation.
+    #[cfg(unix)]
+    pub fn map_shared_with(
+        &mut self,
+        at: GuestVa,
+        len: u64,
+        perm: Permissions,
+        map: impl FnOnce(
+            &mut SparseMemory,
+            u64,
+            u64,
+            Permissions,
+        ) -> Result<Arc<dyn SharedReadView>, MemoryError>,
+    ) -> Result<SharedRegion64, MemoryError> {
+        let bytes = usize::try_from(len).map_err(|_| MemoryError::AddressOverflow)?;
+        if !len.is_multiple_of(PAGE)
+            || self
+                .memory
+                .aperture()
+                .and_then(|window| window.offset(at, bytes))
+                .is_none()
+        {
+            return Err(MemoryError::InvalidPageRange);
+        }
+        self.reserve(Placement::Fixed(at), len)?;
+        let result = self.map_pages_with(at, len, perm, |memory| {
+            let read_alias = map(memory, at.0, len, perm)?;
+            if read_alias.len() != bytes {
+                return Err(MemoryError::HostMapping);
+            }
+            Ok(SharedRegion64 {
+                guest_base: at,
+                len,
+                read_alias,
+            })
+        });
+        if result.is_err() {
+            self.reservations.remove(&at.0);
+        }
+        result
+    }
+
+    /// Install provider-backed pages in an uncommitted part of an existing
+    /// reservation. Publish the run only after all pages have been installed.
+    pub fn map_pages_with<T>(
+        &mut self,
+        at: GuestVa,
+        len: u64,
+        perm: Permissions,
+        map: impl FnOnce(&mut SparseMemory) -> Result<T, MemoryError>,
+    ) -> Result<T, MemoryError> {
+        if !at.0.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+            return Err(MemoryError::InvalidPageRange);
+        }
+        let range = pages(at, len)?;
+        let base = self.reservation(&range)?;
+        let pages = range.clone().step_by(PAGE as usize);
+        if let Some(page) = pages
+            .clone()
+            .find(|&p| self.memory.page_permissions(p).is_some())
+        {
+            return Err(MemoryError::AlreadyMapped(page));
+        }
+        let result = map(&mut self.memory).and_then(|view| {
+            if pages
+                .clone()
+                .all(|p| self.memory.page_permissions(p) == Some(perm))
+            {
+                Ok(view)
+            } else {
+                Err(MemoryError::HostMapping)
+            }
+        });
+        if result.is_err() {
+            for page in pages {
+                if self.memory.page_permissions(page).is_some() {
+                    self.memory.unmap(page, PAGE)?;
+                }
+            }
+            return result;
+        }
+        let runs = &mut self.reservations.get_mut(&base).unwrap().runs;
+        let first = runs.partition_point(|r| r.end < range.start);
+        let last = runs.partition_point(|r| r.start <= range.end);
+        merge(runs, first, last, range);
+        result
     }
 
     pub fn allocate(&mut self, placement: Placement, size: u64) -> Result<GuestVa, MemoryError> {
@@ -134,6 +271,42 @@ impl Vm64 {
             .filter(|(_, r)| range.end <= r.end)
             .map(|(&base, _)| base)
             .ok_or(MemoryError::Unmapped(range.start))
+    }
+
+    /// Start and exclusive end of the containing reservation, or the
+    /// exclusive end of the free span starting at the queried address.
+    pub fn region(&self, at: GuestVa) -> (Option<GuestVa>, GuestVa) {
+        if let Some((&base, r)) = self.reservations.range(..=at.0).next_back()
+            && at.0 < r.end
+        {
+            return (Some(GuestVa(base)), GuestVa(r.end));
+        }
+        (
+            None,
+            GuestVa(
+                self.reservations
+                    .range(at.0..)
+                    .next()
+                    .map_or(END, |(&base, _)| base),
+            ),
+        )
+    }
+
+    /// Exclusive end of this committed run or hole, without walking a sparse hole.
+    pub fn run_end(&self, at: GuestVa) -> GuestVa {
+        let (base, end) = self.region(at);
+        let Some(base) = base else { return end };
+        let runs = &self.reservations[&base.0].runs;
+        let index = runs.partition_point(|r| r.end <= at.0);
+        match runs.get(index) {
+            None => end,
+            Some(r) if at.0 < r.start => GuestVa(r.start),
+            Some(r) => GuestVa(r.end),
+        }
+    }
+
+    pub fn guard_permissions(&self, at: GuestVa) -> Option<Permissions> {
+        self.guards.get(&(at.0 & !(PAGE - 1))).copied()
     }
 
     /// Recommit preserves data. Allocate gaps first so a page limit failure
@@ -159,12 +332,7 @@ impl Vm64 {
             }
             cursor = cursor.max(run.end);
         }
-        let mut merged = range.clone();
-        if first != last {
-            merged.start = merged.start.min(runs[first].start);
-            merged.end = merged.end.max(runs[last - 1].end);
-        }
-        runs.splice(first..last, [merged]);
+        merge(runs, first, last, range);
         if first != last {
             self.protect(at, size, perm)?;
         }
@@ -177,10 +345,58 @@ impl Vm64 {
         size: u64,
         perm: Permissions,
     ) -> Result<(), MemoryError> {
+        self.protect_guarded(at, size, perm, false)
+    }
+
+    /// A guard is a logical permission plus an inaccessible CPU page. Change
+    /// the CPU view first, keeping guards and thunk registrations intact
+    /// until every page in the range succeeds.
+    pub fn protect_guarded(
+        &mut self,
+        at: GuestVa,
+        size: u64,
+        perm: Permissions,
+        guard: bool,
+    ) -> Result<(), MemoryError> {
+        self.protect_with(at, size, perm, guard, SparseMemory::protect)
+    }
+
+    fn protect_with(
+        &mut self,
+        at: GuestVa,
+        size: u64,
+        perm: Permissions,
+        guard: bool,
+        apply: impl FnOnce(&mut SparseMemory, u64, u64, Permissions) -> Result<(), MemoryError>,
+    ) -> Result<(), MemoryError> {
         let r = pages(at, size)?;
         self.reservation(&r)?;
-        self.memory.protect(r.start, r.end - r.start, perm)?;
-        self.guards.retain(|page, _| !r.contains(page));
+        let actual = if guard { Permissions::default() } else { perm };
+        let mut old = Vec::new();
+        for page in r.clone().step_by(PAGE as usize) {
+            old.push(
+                self.memory
+                    .page_permissions(page)
+                    .ok_or(MemoryError::Unmapped(page))?,
+            );
+        }
+        if let Err(error) = apply(&mut self.memory, r.start, r.end - r.start, actual) {
+            for (page, previous) in r.step_by(PAGE as usize).zip(old) {
+                if self.memory.page_permissions(page) != Some(previous) {
+                    self.memory.protect(page, PAGE, previous)?;
+                }
+            }
+            return Err(error);
+        }
+        if perm.write {
+            self.thunks.0.retain(|addr, _| !r.contains(addr));
+        }
+        if guard {
+            self.guards
+                .extend(r.step_by(PAGE as usize).map(|page| (page, perm)));
+        } else {
+            self.guards.retain(|page, _| !r.contains(page));
+        }
         Ok(())
     }
 
@@ -234,14 +450,73 @@ impl Vm64 {
         Ok(())
     }
 
+    /// Release part of a reservation, retaining committed runs and backing
+    /// on both sides. The NT owner validates the host alignment of a new base.
+    pub fn release(&mut self, at: GuestVa, size: u64) -> Result<(), MemoryError> {
+        let range = pages(at, size)?;
+        let base = self.reservation(&range)?;
+        self.decommit(at, size)?;
+        let mut old = self.reservations.remove(&base).unwrap();
+        if range.end < old.end {
+            let split = old.runs.partition_point(|run| run.end <= range.start);
+            let tail = old.runs.split_off(split);
+            self.reservations.insert(
+                range.end,
+                Reservation {
+                    id: old.id,
+                    end: old.end,
+                    runs: tail,
+                },
+            );
+        }
+        if base < range.start {
+            old.end = range.start;
+            self.reservations.insert(base, old);
+        }
+        Ok(())
+    }
+
     pub fn unmap(&mut self, base: GuestVa) -> Result<(), MemoryError> {
         let end = self
             .reservations
             .get(&base.0)
             .ok_or(MemoryError::Unmapped(base.0))?
             .end;
-        self.decommit(base, end - base.0)?;
-        self.reservations.remove(&base.0);
-        Ok(())
+        self.release(base, end - base.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amd64::{Machine64, Stop64};
+
+    // spec: NT-SYS-2
+    #[test]
+    fn failed_protection_does_not_publish_guards_or_revoke_thunks() {
+        let mut m = Machine64::new(3);
+        let base = m.vm.install_thunks(&vec![7; PAGE as usize + 1]).unwrap();
+        let middle = GuestVa(base.0 + PAGE);
+        m.vm.guard(middle).unwrap();
+        for guard in [false, true] {
+            let error =
+                m.vm.protect_with(base, 3 * PAGE, RW, guard, |memory, at, _, perm| {
+                    memory.protect(at, 2 * PAGE, perm)?;
+                    Err(MemoryError::HostMapping)
+                });
+            assert_eq!(error, Err(MemoryError::HostMapping));
+            assert_eq!(m.vm.guard_permissions(middle), Some(RX));
+            assert_eq!(
+                m.vm.memory.page_permissions(middle.0),
+                Some(Permissions::default())
+            );
+            assert_eq!(m.vm.memory.page_permissions(base.0), Some(RX));
+            assert!(!m.vm.is_guard(base));
+            m.state.rip = base.0;
+            assert_eq!(m.run(1), Stop64::HostCall(7));
+        }
+        m.vm.take_guard(middle).unwrap();
+        m.state.rip = middle.0;
+        assert_eq!(m.run(1), Stop64::HostCall(7));
     }
 }
