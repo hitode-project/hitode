@@ -5,17 +5,17 @@ use tauri::Manager;
 
 const MAX_EXTRA: usize = 7;
 
-fn base(data: &Path) -> PathBuf {
+pub(super) fn base(data: &Path) -> PathBuf {
     save_sync::sync_dir(data).join("repositories")
 }
 
-fn index(data: &Path) -> PathBuf {
+pub(super) fn index(data: &Path) -> PathBuf {
     base(data).join("members.json")
 }
 
 // Only locally allocated slots are addressable. Neither a network response nor
 // a configuration bundle can select a filesystem location for credentials.
-fn members(data: &Path) -> Result<Vec<String>, String> {
+pub(super) fn members(data: &Path) -> Result<Vec<String>, String> {
     let bytes = match fs::read(index(data)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),

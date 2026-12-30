@@ -81,6 +81,7 @@ export type CloudRetrySummary = {
 export type LanPeerPresenceView = {
   hubAvailable?: boolean;
   offered?: boolean;
+  cloudOffer?: boolean;
   deviceId: string;
   online: boolean;
   lastSeenAt: number | null;

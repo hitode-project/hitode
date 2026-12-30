@@ -793,6 +793,8 @@ An older LAN sequence or a different save under the same sequence MUST NOT recei
 
 A partial transfer advances only the sets received. A direct push carries only the selected work. The inbox retains pending handoffs until the outbox accepts them, including across a restart without the sender.
 
+Repository offers MUST stay in memory, expire within 180 seconds and allow one retrieval by the selected authenticated peer. Previews MUST omit credentials. Import MUST validate destinations and use device-protected storage.
+
 ### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
 
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.

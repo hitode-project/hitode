@@ -615,3 +615,49 @@ fn idle_prefetch_only_warms_verified_content_for_recent_active_games() {
     check(&games, 1 << 20);
     assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
 }
+
+// spec: HOST-SAVE-9 HOST-SAVE-10 HOST-SAVE-21 HOST-SAVE-22
+#[test]
+fn smb_bundle_and_secondary_handoff() {
+    let a = TestCloudDevice::new("smb_bundle", "A", "v133");
+    let b = TestCloudDevice::new("smb_receive", "B", "v133");
+    let mut cfg = input(&a.root);
+    cfg.backend = CloudBackendConfig::Smb {
+        server: "example.org".into(),
+        share: "saves".into(),
+        folder: "folder".into(),
+        username: String::new(),
+    };
+    cfg.webdav_password = Some("fixture-password".into());
+    configure_cloud(&a.data_dir, cfg).unwrap();
+    let uri = export_cloud_bundle(&a.data_dir, None, Some("123456")).unwrap();
+    import_cloud_bundle(&b.data_dir, &uri, false, Some("123456")).unwrap();
+    assert_eq!(
+        export_cloud_bundle(&a.data_dir, None, None).unwrap(),
+        export_cloud_bundle(&b.data_dir, None, None).unwrap()
+    );
+    assert_eq!(
+        load_cloud_secrets_unlocked(&b.data_dir)
+            .unwrap()
+            .0
+            .webdav_password
+            .as_deref(),
+        Some("fixture-password")
+    );
+    let mut second = input(&a.root);
+    second.backend = CloudBackendConfig::WebDav {
+        url: "https://example.org/path".into(),
+        username: "test".into(),
+        allow_insecure_http: false,
+    };
+    profiles::configure(&a.data_dir, None, second).unwrap();
+    let (rows, bytes) = handoff::prepare(&a.data_dir, vec![]).unwrap();
+    let outcome = handoff::accept(&b.data_dir, &bytes, &rows, false).unwrap();
+    assert_eq!((outcome.imported_count, outcome.updated_count), (1, 1));
+    assert_eq!(
+        handoff::accept(&b.data_dir, &bytes, &rows, false)
+            .unwrap()
+            .updated_count,
+        2
+    );
+}

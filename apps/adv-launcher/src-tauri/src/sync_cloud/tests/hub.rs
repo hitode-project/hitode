@@ -152,12 +152,12 @@ fn a_hub_grant_is_separate_revocable_and_scoped_on_every_request() {
         Duration::from_secs(2),
     )
     .unwrap();
-    assert_eq!(direct.companion_access(), (false, false));
+    assert_eq!(direct.companion_access(), (false, false, false));
     assert_eq!(direct.list_devices().unwrap(), [desktop]);
     sync_lan::set_hub_access(&host, &id, true).unwrap();
-    assert_eq!(direct.companion_access(), (true, false));
+    assert_eq!(direct.companion_access(), (true, false, false));
     sync_lan::remove_trusted_peer(&host, &id).unwrap();
-    assert_eq!(direct.companion_access(), (false, false));
+    assert_eq!(direct.companion_access(), (false, false, false));
     assert!(store.probe_auth_readonly().is_err());
     let (desktop, _) = pair(&host, &server, &phone);
     assert!(open(&phone, &desktop).store.probe_auth_readonly().is_err());

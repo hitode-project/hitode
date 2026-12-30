@@ -106,9 +106,14 @@ checks every five minutes with the manager closed. Each pass budgets eight secon
 and 32 MiB of repository objects. It caches verified content without publishing,
 changing live saves or resolving conflicts.
 
-Each repository has its own passphrase. WebDAV, S3 and R2 settings can be
+Each repository has its own passphrase. WebDAV, S3, R2 and SMB settings can be
 exported directly from the corresponding row. Treat the link as a credential.
 Import it as the primary or add it alongside the existing repositories.
+A paired device can also receive selected repository credentials and passphrases
+over an authenticated LAN session. Preview the sender and destinations first.
+The offer expires after three minutes or one retrieval. Declining, cancelling
+or unpairing clears it. Directory paths and paired host grants stay local.
+On Windows, SMB uses the signed-in account.
 
 On a game's Saves page, **Sync now** checks paired LAN devices and then all
 active repositories, even when automatic launch checks are off. Review

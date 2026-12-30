@@ -1856,3 +1856,58 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
     if (lanInterval !== null) clearInterval(lanInterval);
   };
 }
+
+export interface CloudOfferSummary {
+  kind: "webDav" | "s3" | "smb";
+  label: string;
+  endpoint: string;
+  encrypted: boolean;
+  alreadyConfigured: boolean;
+}
+
+export interface OutgoingCloudOffer {
+  peerId: string;
+  expiresAt: number;
+  repositories: CloudOfferSummary[];
+}
+
+export interface IncomingCloudOfferView extends Omit<OutgoingCloudOffer, "peerId"> {
+  senderDeviceId: string;
+  senderDeviceName: string;
+  senderFingerprint: string;
+}
+
+export interface CloudOfferImportOutcome {
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
+export function offerCloudKeys(peerId: string, repoIds: (string | null)[] = []) {
+  return call<OutgoingCloudOffer>("save_sync_lan_offer_cloud_keys", { peerId, repoIds },
+    { peerId, expiresAt: 0, repositories: [] });
+}
+
+export function cloudOfferStatus() {
+  return call<OutgoingCloudOffer[]>("save_sync_lan_cloud_offer_status", {}, []);
+}
+
+export function cancelCloudOffer(peerId: string | null = null) {
+  return call("save_sync_lan_cancel_cloud_offer", { peerId }, null);
+}
+
+export function previewCloudOffer(peerId: string) {
+  return call<IncomingCloudOfferView | null>("save_sync_lan_preview_cloud_offer", { peerId }, null);
+}
+
+/** Accept only the offer returned by the most recent preview for this peer. */
+export async function acceptCloudOffer(peerId: string, replacePrimary = false) {
+  const result = await call<CloudOfferImportOutcome>("save_sync_lan_accept_cloud_offer",
+    { peerId, replacePrimary }, { importedCount: 0, updatedCount: 0, skippedCount: 0 });
+  await cloudSync.refresh();
+  return result;
+}
+
+export function declineCloudOffer(peerId: string) {
+  return call("save_sync_lan_decline_cloud_offer", { peerId }, null);
+}

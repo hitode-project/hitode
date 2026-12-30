@@ -31,6 +31,7 @@
 pub(crate) mod browse;
 pub(crate) mod directory;
 mod group;
+pub(crate) mod handoff;
 pub(crate) mod hub;
 pub(crate) mod prefetch;
 pub(crate) mod profiles;
@@ -976,36 +977,9 @@ pub fn export_cloud_bundle(
     id: Option<&str>,
     protect_code: Option<&str>,
 ) -> Result<String, String> {
-    let (cfg, sec) = {
+    let bundle = {
         let _guard = lock_cloud_state();
-        let dir = profiles::selected(data_dir, id)?;
-        let mut cfg = read_config(&dir);
-        let group = read_config(data_dir);
-        cfg.auto_sync_on_launch = group.auto_sync_on_launch;
-        cfg.auto_sync_on_exit = group.auto_sync_on_exit;
-        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(&dir)?.0);
-        (cfg, sec)
-    };
-    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
-        return Err("cloud sync is not configured".into());
-    }
-    if !portable_backend(&cfg.backend) {
-        return Err("Choose this device or folder on the receiving device".into());
-    }
-    let bundle = CloudConfigBundle {
-        v: CLOUD_BUNDLE_VERSION,
-        backend: cfg.backend,
-        encrypt: cfg.encrypt,
-        auto_sync_on_launch: cfg.auto_sync_on_launch,
-        auto_sync_on_exit: cfg.auto_sync_on_exit,
-        webdav_password: sec.webdav_password.clone().filter(|s| !s.is_empty()),
-        s3_secret_access_key: sec.s3_secret_access_key.clone().filter(|s| !s.is_empty()),
-        passphrase: if cfg.encrypt {
-            sec.passphrase.clone().filter(|s| !s.is_empty())
-        } else {
-            None
-        },
-        known_repo_id: cfg.known_repo_id,
+        selected_bundle(data_dir, id)?
     };
     let json = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| e.to_string())?);
     let code = protect_code.map(str::trim).filter(|s| !s.is_empty());
@@ -1052,42 +1026,7 @@ pub fn import_cloud_bundle(
     let bundle_res = serde_json::from_slice::<CloudConfigBundle>(&json);
     json.zeroize();
     let bundle = bundle_res.map_err(|e| format!("invalid cloud config bundle: {e}"))?;
-    if bundle.v != CLOUD_BUNDLE_VERSION {
-        return Err(format!(
-            "unsupported cloud config bundle version {}",
-            bundle.v
-        ));
-    }
-    let normalized_backend = validate_and_normalize_backend(bundle.backend.clone())?;
-    if !portable_backend(&normalized_backend) {
-        return Err("cloud config bundle has no backend configured".into());
-    }
-    let secrets = CloudSecrets {
-        backend_id: backend_identity_tag(&normalized_backend),
-        webdav_password: bundle.webdav_password.clone().filter(|s| !s.is_empty()),
-        s3_secret_access_key: bundle
-            .s3_secret_access_key
-            .clone()
-            .filter(|s| !s.is_empty()),
-        passphrase: if bundle.encrypt {
-            bundle.passphrase.clone().filter(|s| !s.is_empty())
-        } else {
-            None
-        },
-    };
-    if bundle.encrypt && secrets.passphrase.as_deref().is_none_or(str::is_empty) {
-        return Err("encrypted cloud config bundle is missing its passphrase".into());
-    }
-    if matches!(normalized_backend, CloudBackendConfig::S3 { .. })
-        && secrets
-            .s3_secret_access_key
-            .as_deref()
-            .is_none_or(str::is_empty)
-    {
-        return Err("S3 config bundle is missing its secret access key".into());
-    }
-    let known_repo_id = bundle.known_repo_id.clone().filter(|id| valid_id(id));
-
+    let (normalized_backend, secrets, known_repo_id) = validate_bundle(&bundle)?;
     let _guard = lock_cloud_state();
     profiles::unique(data_dir, &normalized_backend)?;
     let prev_cfg = read_config(data_dir);
@@ -1134,10 +1073,88 @@ pub fn import_cloud_bundle(
     Ok(cloud_status(cfg, &secrets, protection))
 }
 
+fn selected_bundle(data_dir: &Path, id: Option<&str>) -> Result<CloudConfigBundle, String> {
+    let (cfg, sec) = {
+        let dir = profiles::selected(data_dir, id)?;
+        let mut cfg = read_config(&dir);
+        let group = read_config(data_dir);
+        cfg.auto_sync_on_launch = group.auto_sync_on_launch;
+        cfg.auto_sync_on_exit = group.auto_sync_on_exit;
+        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(&dir)?.0);
+        (cfg, sec)
+    };
+    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
+        return Err("cloud sync is not configured".into());
+    }
+    if !portable_backend(&cfg.backend) {
+        return Err("Choose this device or folder on the receiving device".into());
+    }
+    let bundle = CloudConfigBundle {
+        v: CLOUD_BUNDLE_VERSION,
+        backend: cfg.backend,
+        encrypt: cfg.encrypt,
+        auto_sync_on_launch: cfg.auto_sync_on_launch,
+        auto_sync_on_exit: cfg.auto_sync_on_exit,
+        webdav_password: sec.webdav_password.clone().filter(|s| !s.is_empty()),
+        s3_secret_access_key: sec.s3_secret_access_key.clone().filter(|s| !s.is_empty()),
+        passphrase: if cfg.encrypt {
+            sec.passphrase.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        },
+        known_repo_id: cfg.known_repo_id,
+    };
+    Ok(bundle)
+}
+
+fn validate_bundle(
+    bundle: &CloudConfigBundle,
+) -> Result<(CloudBackendConfig, CloudSecrets, Option<String>), String> {
+    if bundle.v != CLOUD_BUNDLE_VERSION {
+        return Err(format!(
+            "unsupported cloud config bundle version {}",
+            bundle.v
+        ));
+    }
+    let normalized_backend = validate_and_normalize_backend(bundle.backend.clone())?;
+    if !portable_backend(&normalized_backend) {
+        return Err("cloud config bundle has no backend configured".into());
+    }
+    let secrets = CloudSecrets {
+        backend_id: backend_identity_tag(&normalized_backend),
+        webdav_password: bundle.webdav_password.clone().filter(|s| !s.is_empty()),
+        s3_secret_access_key: bundle
+            .s3_secret_access_key
+            .clone()
+            .filter(|s| !s.is_empty()),
+        passphrase: if bundle.encrypt {
+            bundle.passphrase.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        },
+    };
+    if bundle.encrypt && secrets.passphrase.as_deref().is_none_or(str::is_empty) {
+        return Err("encrypted cloud config bundle is missing its passphrase".into());
+    }
+    if matches!(normalized_backend, CloudBackendConfig::S3 { .. })
+        && secrets
+            .s3_secret_access_key
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return Err("S3 config bundle is missing its secret access key".into());
+    }
+    let known_repo_id = bundle.known_repo_id.clone().filter(|id| valid_id(id));
+
+    Ok((normalized_backend, secrets, known_repo_id))
+}
+
 fn portable_backend(backend: &CloudBackendConfig) -> bool {
     matches!(
         backend,
-        CloudBackendConfig::WebDav { .. } | CloudBackendConfig::S3 { .. }
+        CloudBackendConfig::WebDav { .. }
+            | CloudBackendConfig::S3 { .. }
+            | CloudBackendConfig::Smb { .. }
     )
 }
 

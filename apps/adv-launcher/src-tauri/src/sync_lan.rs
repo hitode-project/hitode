@@ -33,6 +33,7 @@
 //!    including the holder's own device head. It never extends peer sync or
 //!    library grants to any other device.
 
+pub(crate) mod cloud_offer;
 mod inbox;
 mod observation;
 mod prefetch;
@@ -643,6 +644,7 @@ pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, Str
     }
     #[cfg(windows)]
     crate::sharing::host::forget(data_dir, device_id)?;
+    cloud_offer::cancel(data_dir, Some(device_id));
     clear_pending_lan_for_removed_peer(data_dir, device_id);
     Ok(removed)
 }
@@ -892,7 +894,7 @@ impl EncryptedChannel {
                 "LAN message exceeds frame limit ({total_plain} bytes)"
             ));
         }
-        let mut plain = Vec::with_capacity(total_plain);
+        let mut plain = Zeroizing::new(Vec::with_capacity(total_plain));
         plain.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
         plain.extend_from_slice(&meta_bytes);
         plain.extend_from_slice(tail);
@@ -932,6 +934,7 @@ impl EncryptedChannel {
                 },
             )
             .map_err(|_| "LAN decryption failed (tampered or mismatched session)".to_owned())?;
+        let plain = Zeroizing::new(plain);
         self.recv_seq += 1;
         if plain.len() < 4 {
             return Err("truncated LAN message header".into());
@@ -1479,6 +1482,11 @@ enum LanRequest {
     Library {
         request: crate::sharing::protocol::Request,
     },
+    PreviewCloudOffer,
+    TakeCloudOffer {
+        id: String,
+    },
+    DeclineCloudOffer,
     ListDevices,
     GetHeads {
         device_id: String,
@@ -1514,7 +1522,18 @@ enum LanResponse {
     Library {
         response: crate::sharing::protocol::Response,
     },
+    CloudPreview {
+        offer: Option<cloud_offer::Preview>,
+    },
+    CloudTaken,
+    CloudDeclined,
     Devices {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "cloudOffer"
+        )]
+        cloud_offer: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         library: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2050,27 +2069,32 @@ impl LanPeerTransport {
 
     /// Read only grant hints on an authenticated session. Older companions
     /// advertise hub support without a grant bit, so probe them read-only.
-    pub(crate) fn companion_access(&self) -> (bool, bool) {
+    pub(crate) fn companion_access(&self) -> (bool, bool, bool) {
         let Ok((
             LanResponse::Devices {
                 library,
                 hub,
                 hub_available,
+                cloud_offer,
                 offered,
                 ..
             },
             tail,
         )) = self.rpc(&LanRequest::ListDevices, &[])
         else {
-            return (false, false);
+            return (false, false, false);
         };
         if !tail.is_empty() {
-            return (false, false);
+            return (false, false, false);
         }
         let available = hub == Some(1) && hub_available.unwrap_or_else(|| {
             matches!(self.repository(hub::Request::Probe, &[]), Ok((hub::Response::Ready, body)) if body.is_empty())
         });
-        (available, library == Some(1) && offered == Some(true))
+        (
+            available,
+            library == Some(1) && offered == Some(true),
+            cloud_offer == Some(true),
+        )
     }
 
     pub(crate) fn repository(
@@ -3433,6 +3457,7 @@ fn handle_incoming_sync(
             req,
             &tail,
         );
+        let resp_tail = Zeroizing::new(resp_tail);
         if channel.send_message(&resp, &resp_tail).is_err() {
             break;
         }
@@ -3552,9 +3577,23 @@ fn handle_rpc_request(
             },
             Vec::new(),
         ),
+        LanRequest::PreviewCloudOffer => (
+            LanResponse::CloudPreview {
+                offer: cloud_offer::get(data_dir, authenticated_peer_id),
+            },
+            vec![],
+        ),
+        LanRequest::TakeCloudOffer { id } => {
+            cloud_offer::take(data_dir, authenticated_peer_id, &id)
+        }
+        LanRequest::DeclineCloudOffer => {
+            cloud_offer::cancel(data_dir, Some(authenticated_peer_id));
+            (LanResponse::CloudDeclined, vec![])
+        }
         // Serve only this device's own heads.
         LanRequest::ListDevices => (
             LanResponse::Devices {
+                cloud_offer: cloud_offer::get(data_dir, authenticated_peer_id).map(|_| true),
                 library: cfg!(windows).then_some(1),
                 hub: cfg!(windows).then_some(1),
                 hub_available: cfg!(windows).then_some(hub_available),
@@ -5192,6 +5231,7 @@ struct PeerPresenceState {
     checked_access: Option<Instant>,
     hub_available: bool,
     offered: bool,
+    cloud_offer: bool,
     online: bool,
     last_seen_at: Option<u64>,
     addr: Option<String>,
@@ -5204,6 +5244,7 @@ struct PeerPresenceState {
 pub struct LanPeerPresenceView {
     pub hub_available: bool,
     pub offered: bool,
+    pub cloud_offer: bool,
     pub device_id: String,
     pub online: bool,
     pub last_seen_at: Option<u64>,
@@ -5653,13 +5694,11 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             {
                 candidate_addrs.push(last.clone());
             }
-            let refresh_access = !cfg!(windows)
-                && peer.platform == "windows"
-                && (full
-                    || became_online
-                    || prev
-                        .checked_access
-                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(60)));
+            let refresh_access = full
+                || became_online
+                || prev
+                    .checked_access
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(60));
             if !candidate_addrs.is_empty()
                 && (became_online
                     || (online_now && refresh_access)
@@ -5678,6 +5717,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             views.push(LanPeerPresenceView {
                 hub_available: online_now && prev.hub_available,
                 offered: online_now && prev.offered,
+                cloud_offer: online_now && prev.cloud_offer,
                 device_id: peer.device_id.clone(),
                 online: prev.online,
                 last_seen_at: prev.last_seen_at.or(peer.last_seen_at),
@@ -5735,10 +5775,11 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                 entry.online = true;
                 entry.last_seen_at = Some(now);
                 entry.addr = Some(connected_addr.clone());
-                if let Some((hub, offered)) = access {
+                if let Some((hub, offered, cloud_offer)) = access {
                     entry.checked_access = Some(Instant::now());
                     entry.hub_available = hub;
                     entry.offered = offered;
+                    entry.cloud_offer = cloud_offer;
                 }
                 if let Some(v) = views.iter_mut().find(|v| v.device_id == peer.device_id) {
                     v.online = true;
@@ -5746,6 +5787,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                     v.addr = Some(connected_addr);
                     v.hub_available = entry.hub_available;
                     v.offered = entry.offered;
+                    v.cloud_offer = entry.cloud_offer;
                 }
             }
 
@@ -6464,6 +6506,85 @@ mod tests {
         );
         assert!(client.catalog(0).unwrap().0.is_empty());
         assert_eq!(host.read_save("one.sav"), b"private");
+    }
+
+    // spec: HOST-SAVE-9 HOST-SAVE-10 HOST-SAVE-22
+    #[test]
+    fn cloud_offer_is_peer_scoped_and_single_use() {
+        use crate::sync_cloud::{self, handoff};
+        let host = TestPeerEnv::new("offer", "Sender", "v123");
+        let client = TestPeerEnv::new("take", "Receiver", "v123");
+        let data = &host.data_dir;
+        let server = LanServerHandle::start(
+            data.clone(),
+            host.games_provider(),
+            Ipv4Addr::LOCALHOST.into(),
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let session = server.start_pairing(data, Duration::from_secs(60)).unwrap();
+        let paired = pair_with_peer(
+            &client.data_dir,
+            &addr,
+            &session.code,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let id = save_sync::load_or_create_device_identity(&client.data_dir)
+            .unwrap()
+            .device_id;
+        let t = LanPeerTransport::connect(
+            &client.data_dir,
+            &addr,
+            Some(&paired.device_id),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        sync_cloud::configure_cloud(data,serde_json::from_value(serde_json::json!({
+            "enabled":true,"backend":{"kind":"webDav","url":"https://example.org/storage","username":"private-user"},
+            "webdavPassword":"private-password","passphrase":"private-phrase"
+        })).unwrap()).unwrap();
+        assert!(cloud_offer::offer(data, "unknown".into(), vec![]).is_err());
+        let offer = || cloud_offer::offer(data, id.clone(), vec![]).unwrap();
+        assert!(
+            !serde_json::to_string(&offer())
+                .unwrap()
+                .contains("private-")
+        );
+        assert!(t.companion_access().2);
+        let (msg, body) = t.rpc(&LanRequest::PreviewCloudOffer, &[]).unwrap();
+        assert!(body.is_empty() && !serde_json::to_string(&msg).unwrap().contains("private-"));
+        let LanResponse::CloudPreview {
+            offer: Some(preview),
+        } = msg
+        else {
+            panic!()
+        };
+        assert!(cloud_offer::get(data, "other").is_none());
+        assert!(cloud_offer::take(data, "other", &preview.id).1.is_empty());
+        let request = LanRequest::TakeCloudOffer { id: preview.id };
+        let (LanResponse::CloudTaken, body) = t.rpc(&request, &[]).unwrap() else {
+            panic!()
+        };
+        assert!(t.rpc(&request, &[]).unwrap().1.is_empty());
+        assert!(!t.companion_access().2);
+        let accept =
+            || handoff::accept(&client.data_dir, &body, &preview.repositories, false).unwrap();
+        assert_eq!(accept().imported_count, 1);
+        assert_eq!(accept().updated_count, 1);
+        assert_eq!(
+            sync_cloud::export_cloud_passphrase(&client.data_dir, None)
+                .unwrap()
+                .as_deref(),
+            Some("private-phrase")
+        );
+        offer();
+        cloud_offer::expire(data, &id);
+        assert!(!t.companion_access().2);
+        offer();
+        t.rpc(&LanRequest::DeclineCloudOffer, &[]).unwrap();
+        assert!(!t.companion_access().2);
     }
 
     struct TestPeerEnv {
