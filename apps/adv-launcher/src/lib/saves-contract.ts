@@ -209,7 +209,7 @@ export const saveContract = {
       "updatedAt",
     ]),
     SaveSetsOverview: fields<SaveSetsOverview>()(["games", "orphans", "pendingTxCount", "totalBytes"]),
-    TrackedCandidate: fields<TrackedCandidate>()(["anchor", "kind", "lastSeenAt", "path", "reason"]),
+    TrackedCandidate: fields<TrackedCandidate>()(["anchor", "kind", "lastSeenAt", "path", "reason", "resolvedPath"]),
     TrackedRegistryKey: fields<TrackedRegistryKey>()([
       "enabled",
       "lastSeenAt",

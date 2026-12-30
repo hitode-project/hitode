@@ -1911,6 +1911,29 @@ pub(crate) fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root
     }
 }
 
+/// A local projection only. Portable profiles and Windows permissions keep
+/// the original candidate and never deserialize a path supplied by the UI.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateView {
+    #[serde(flatten)]
+    pub(crate) candidate: TrackedCandidate,
+    pub(crate) resolved_path: Option<PathBuf>,
+}
+
+impl CandidateView {
+    fn new(candidate: TrackedCandidate, _game: &Path) -> Self {
+        #[cfg(windows)]
+        let resolved_path = windows::resolve(candidate.anchor, &candidate.path, _game);
+        #[cfg(not(windows))]
+        let resolved_path = None;
+        Self {
+            candidate,
+            resolved_path,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProfileView {
@@ -1919,7 +1942,7 @@ pub struct SaveProfileView {
     pub game_id: String,
     pub locations: Vec<ResolvedLocationView>,
     pub registry_keys: Vec<TrackedRegistryKey>,
-    pub candidates: Vec<TrackedCandidate>,
+    pub candidates: Vec<CandidateView>,
     pub ignored: Vec<IgnoredRule>,
     pub updated_at: u64,
 }
@@ -2162,7 +2185,10 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
             game_id,
             locations,
             registry_keys: profile.registry_keys,
-            candidates,
+            candidates: candidates
+                .into_iter()
+                .map(|item| CandidateView::new(item, &game.folder))
+                .collect(),
             ignored: profile.ignored,
             updated_at: profile.updated_at,
         })
@@ -2539,6 +2565,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    // spec: HOST-SAVE-13
+    #[cfg(windows)]
+    #[test]
+    fn preview_resolves_only_local_targets_without_creating_or_persisting_them() {
+        let root = unique_dir("preview");
+        let candidate = TrackedCandidate {
+            anchor: Anchor::GameDir,
+            path: "slots".into(),
+            kind: LocationKind::Directory,
+            reason: CandidateReason::StaticProbe,
+            last_seen_at: 0,
+        };
+        let view = CandidateView::new(candidate.clone(), &root);
+        assert_eq!(view.resolved_path, Some(root.join("slots")));
+        assert!(!root.join("slots").exists());
+        assert!(
+            serde_json::to_value(&candidate)
+                .unwrap()
+                .get("resolvedPath")
+                .is_none()
+        );
+        let unsupported = CandidateView::new(
+            TrackedCandidate {
+                anchor: Anchor::DriveCRoot,
+                ..candidate
+            },
+            &root,
+        );
+        assert!(serde_json::to_value(unsupported).unwrap()["resolvedPath"].is_null());
+        fs::remove_dir(root).unwrap();
     }
 
     fn game(id: &str, folder: PathBuf, vndb_id: Option<&str>) -> LibraryGame {

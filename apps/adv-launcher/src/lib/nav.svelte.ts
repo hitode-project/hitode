@@ -159,8 +159,8 @@ class Navigator {
   }
 
   /** Replaces the current screen without adding a back entry (e.g. launch → game). */
-  replace(route: Route): void {
-    if (route.name !== this.#target.name) this.#visit = {};
+  replace(route: Route, visit?: Visit): void {
+    if (visit || route.name !== this.#target.name) this.#visit = visit ?? {};
     this.#show(route, "fade");
   }
 

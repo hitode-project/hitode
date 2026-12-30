@@ -880,7 +880,7 @@ Unlocking a backup locally keeps it unlocked. After the local original is remove
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-When synchronization requires local approval before launch, the launcher MUST display proposed locations and retry after explicit approval. Only player-selected items MAY be approved. The launcher MUST flag new suggestions after play when no location is tracked.
+When synchronization requires local approval before launch, the launcher MUST display proposed locations and retry after explicit approval. Resolved paths MUST stay in the local preview and never enter portable profiles. Only player-selected items MAY be approved. The launcher MUST flag new suggestions after play when no location is tracked.
 
 ### HOST-SAVE-17 Windows observer consent
 

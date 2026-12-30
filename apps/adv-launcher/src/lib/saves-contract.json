@@ -277,7 +277,8 @@
       "kind",
       "lastSeenAt",
       "path",
-      "reason"
+      "reason",
+      "resolvedPath"
     ],
     "TrackedRegistryKey": [
       "enabled",

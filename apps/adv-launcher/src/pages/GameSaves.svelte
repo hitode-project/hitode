@@ -831,6 +831,10 @@
                         {syncing ? t("正在同步…") : t("立即同步")}
                       </button>
                     {/if}
+                    {#if hasCloud}
+                      <button class="quiet sm" disabled={busy || syncing}
+                        onclick={() => nav.go({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档…")}</button>
+                    {/if}
                     {#if !hasLan && !hasCloud}
                       <button class="quiet sm" onclick={() => nav.go({ name: "save-sync" })}>
                         {t("去配置同步…")}

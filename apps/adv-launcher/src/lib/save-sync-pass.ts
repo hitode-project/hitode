@@ -35,7 +35,7 @@ type SyncPass = {
 };
 
 function needsSetup(reason: unknown) {
-  return /save_location_confirmation_required|save_variant_mismatch/.test(String(reason));
+  return /save_location_confirmation_required|save_location_unavailable|save_variant_mismatch/.test(String(reason));
 }
 
 function setupError(report: GameSyncReport): string | undefined {

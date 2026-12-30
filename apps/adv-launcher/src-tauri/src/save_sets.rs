@@ -2235,9 +2235,16 @@ where
                 return Err("This save would replace an ignored Windows location".into());
             }
         }
-        windows::authorize_revision(roots, game_id, target_rev)?;
-        windows::authorize_removals(roots, game_id, opts.removed)?;
-        native::preflight(roots, target_rev)?;
+        windows::authorize_revision(roots, game_id, target_rev)
+            .and_then(|()| windows::authorize_removals(roots, game_id, opts.removed))
+            .and_then(|()| native::preflight(roots, target_rev))
+            .map_err(|error| {
+                if error == windows::NEEDS_CONFIRMATION {
+                    error
+                } else {
+                    format!("save_location_unavailable: {error}")
+                }
+            })?;
     }
 
     // Pre-check disk space on app_data_dir and target volumes.
@@ -8308,7 +8315,7 @@ mod tests {
                 "PruneReport": keys(&PruneReport { removed_revisions: 0, removed_blobs: 0, freed_bytes: 0 }),
                 "ResolvedLocationView": keys(&resolved),
                 "TrackedRegistryKey": keys(&registry_key),
-                "TrackedCandidate": keys(&candidate),
+                "TrackedCandidate": keys(&crate::saves::CandidateView { candidate, resolved_path: None }),
                 "IgnoredRule": keys(&ignored),
                 "SaveProfileView": keys(&profile),
                 "PlannedImportEntry": keys(&entry),

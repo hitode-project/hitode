@@ -50,6 +50,14 @@ test("setup, cancellation and incompatible LAN saves stop the next transfer", as
 });
 
 // spec: HOST-SAVE-13
+test("unavailable Windows destinations lead to recovery even for skipped remote sets", async () => {
+  const reason = "save_location_unavailable: Invalid native save path";
+  const cloud = async () => ({ ...clean, outcomes: [{ action: "skipped", reason }] });
+  const pass = await collectSaveSources(info, true, active, async () => ({ report: clean }), cloud);
+  assert.equal(pass.setup, reason);
+});
+
+// spec: HOST-SAVE-13
 test("review lists candidates and unapproved keys without granting access", () => {
   const profile = { locations: [{ enabled: false }], candidates: [{ path: "slots" }],
     registryKeys: [{ enabled: false, path: "pending" }] };

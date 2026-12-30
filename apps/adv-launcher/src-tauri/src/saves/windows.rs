@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 pub(crate) use registry::{NativeRegistry, logical_key};
-const NEEDS_CONFIRMATION: &str = "save_location_confirmation_required";
+pub(crate) const NEEDS_CONFIRMATION: &str = "save_location_confirmation_required";
 
 /// An empty prefix identifies a native host. Explicit Wine roots remain
 /// usable by import tools and the portable save-set tests on Windows.

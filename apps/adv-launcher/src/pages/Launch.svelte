@@ -10,6 +10,7 @@
   import { dissolve } from "../lib/cover-flight";
   import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
   import { resolvedCoverUrl } from "../lib/cover-upscale.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { textLang } from "../lib/text-lang";
@@ -70,6 +71,10 @@
             onResolveCompat={(res) => flow.resolveSyncCompat(res)}
             onCancel={() => nav.back()}
           />
+          {#if cloudSync.enabled}
+            <button class="btn quiet" disabled={flow.recovering}
+              onclick={() => nav.replace({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档（解密导出 ZIP）…")}</button>
+          {/if}
         </div>
       {:else}
         <div class="state fade">

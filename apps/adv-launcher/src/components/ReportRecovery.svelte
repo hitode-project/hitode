@@ -9,6 +9,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { openIssueTemplate, type ReportForm } from "../lib/report-form.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { recoverPendingTransaction } from "../lib/saves.svelte";
   import Icon from "./Icon.svelte";
 
@@ -117,6 +118,10 @@
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "save-sync" })}>{t("存档与同步设置…")}</button>
     {:else if registryFile}
       <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-run", gameId })}>{t("脚本与注册表…")}</button>
+    {/if}
+    {#if problem.situation === "save" && (cloudSync.enabled || recovery === "sync-error")}
+      <button class="quiet" disabled={busy}
+        onclick={() => nav.replace({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档（解密导出 ZIP）…")}</button>
     {/if}
     {#if !form && !retryOnly && recovery !== "save-tx"}{@render retryButton()}{/if}
     {#if problem.situation === "no_start"}

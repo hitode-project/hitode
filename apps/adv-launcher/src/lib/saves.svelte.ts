@@ -44,6 +44,7 @@ export interface TrackedRegistryKey {
 }
 
 export interface TrackedCandidate {
+  resolvedPath?: string | null;
   anchor: Anchor;
   path: string;
   kind: LocationKind;

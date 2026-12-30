@@ -547,6 +547,9 @@ export function saveSetupProblem(error: unknown): string | null {
   if (code.includes("save_location_confirmation_required")) {
     return t("其他设备提供的位置需要本机确认。只追踪本作专用的目录和注册表项，确认后请重试同步。");
   }
+  if (code.includes("save_location_unavailable")) {
+    return t("此电脑无法写入同步存档。请检查存档位置或导出 ZIP。");
+  }
   if (code.includes("save_variant_mismatch")) {
     return t("程序版本已更改。请新建并切换存档集，或确认兼容后绑定当前启动项。");
   }
