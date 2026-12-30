@@ -81,6 +81,13 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 | Portable library and preferences (`syncLibrary`) | On for paired LAN and end-to-end encrypted repositories. Shares titles, favorites, adult flags, linked metadata, display and reading preferences, per-work overrides and verified custom covers up to 2 MiB each. Consent, credentials, game files, local paths, tools and launch options stay local. Turning it off stops sending and applying these fields without deleting existing copies. |
 | Sync and combine playtime | On for matching keys over paired LAN or encrypted save repositories. Per-game exclusions persist. Disabling tracking pauses sharing. Turning off sync hides remote totals and leaves existing copies on peers. |
 
+Manual library transfer works even when automatic library sync is off.
+The unencrypted `hitode-library.zip` contains `hitode-portable.json` (version
+1), portable preferences, shared subtitle settings and verified custom covers.
+It excludes game files, save sets, credentials, local paths, metadata lookup
+consent and Windows save permissions. Keep it private. Import merges by
+work key and keeps installed folders and executables.
+
 A game received before its files appears as unlinked. Select its local
 folder or review the matches from a folder scan. Confirming a batch keeps
 each game’s ID and history. Matching uses the executable fingerprint first,

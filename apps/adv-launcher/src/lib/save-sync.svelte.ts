@@ -10,7 +10,7 @@ import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig } fr
 import { mergeSubtitleSync, prepareSubtitleSync } from "./fake-settings";
 import type { SharedSubtitles } from "./subtitle-sync";
 import { t } from "./i18n.svelte";
-import type { LaunchFingerprint } from "./saves.svelte";
+import type { ExportOutcome, LaunchFingerprint } from "./saves.svelte";
 import {
   aggregateHealth,
   cloudPrefetchDelay,
@@ -1961,6 +1961,40 @@ async function portable(command: string, args: Record<string, unknown>): Promise
   }
   for (const [id, entries] of Object.entries(result.subtitles)) mergeSubtitleSync(id, entries);
   return result;
+}
+
+export interface PortableFilePreview {
+  gameCount: number;
+  newGameCount: number;
+  existingGameCount: number;
+  coverCount: number;
+  hasSettings: boolean;
+  hasSubtitles: boolean;
+  exportedAt: number;
+}
+
+export function pickRepositoryFolder() {
+  return call<string | null>("save_sync_pick_repository_folder", {}, null);
+}
+
+export async function exportPortableFile(settings: PortableSettingsInput) {
+  await prepareSubtitleSync();
+  return call<ExportOutcome | null>("save_sync_export_portable_file", { settings }, null);
+}
+
+export function pickPortableFile() {
+  return call<string | null>("save_sync_pick_portable_file", {}, null);
+}
+
+export function previewPortableFile(path: string) {
+  return call<PortableFilePreview>("save_sync_preview_portable_file", { path }, {
+    gameCount: 0, newGameCount: 0, existingGameCount: 0, coverCount: 0,
+    hasSettings: false, hasSubtitles: false, exportedAt: 0,
+  });
+}
+
+export function importPortableFile(path: string) {
+  return portable("save_sync_import_portable_file", { path });
 }
 
 export function portableState() {

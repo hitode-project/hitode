@@ -4,7 +4,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { formatPlatform, setGameWorkKey } from "../lib/save-sync.svelte";
+  import { formatPlatform, pickRepositoryFolder, setGameWorkKey } from "../lib/save-sync.svelte";
   import { formatSaveTime, type BatchExportOutcome, type ExportOutcome } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import CloudPanel from "./CloudPanel.svelte";
@@ -87,7 +87,7 @@
 
   async function pick() {
     await run(t("正在选择文件夹…"), async () => {
-      const folder = await call<string | null>("save_sync_pick_repository_folder", {}, null);
+      const folder = await pickRepositoryFolder();
       if (folder) {
         path = folder;
         passphrase = "";

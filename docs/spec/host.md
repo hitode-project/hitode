@@ -785,6 +785,8 @@ Subtitle settings travel in protected device heads under the portable work key, 
 Portable library metadata (512 KiB) and preferences (128 KiB) MUST default on only over paired LAN or encrypted repositories. Newer edits win per title, favorite, adult flag, global field and per-work settings record.
 Transfers MUST omit local paths, launch options, credentials and consent. Custom covers MUST pass digest, image signature and 2 MiB checks. Imported games start unlinked and MUST preserve any existing local installation.
 
+Offline transfers MUST use the same portable fields and privacy limits. Imports MUST validate the version and every referenced cover before merging and leave automatic sync choices unchanged.
+
 ### HOST-SAVE-9 Authenticated LAN peer synchronization
 
 **Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.

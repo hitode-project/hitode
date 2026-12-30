@@ -148,7 +148,7 @@ impl PortableSettings {
         *self = next;
         Ok(())
     }
-    pub(super) fn merge(&mut self, other: &Self) {
+    pub(super) fn merge(&mut self, other: &Self) -> bool {
         let mut next = self.clone();
         for (key, row) in &other.global {
             if allowed(key, &row.value, false) {
@@ -162,9 +162,11 @@ impl PortableSettings {
                 merge(&mut next.games, key.clone(), row)
             }
         }
-        if fits(&next, SETTINGS_LIMIT) {
-            *self = next
+        if !fits(&next, SETTINGS_LIMIT) {
+            return false;
         }
+        *self = next;
+        true
     }
     pub(super) fn codepage(&self, key: &str) -> Option<u32> {
         self.games.get(key)?.value.codepage

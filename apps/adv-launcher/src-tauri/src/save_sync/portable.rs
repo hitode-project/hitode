@@ -1,5 +1,6 @@
 //! Portable library metadata has no local roots, executable paths or launch options.
 //! Background reads stage verified rows. Only the library owner applies them.
+pub(crate) mod file;
 mod settings;
 use super::*;
 use crate::{
@@ -196,6 +197,34 @@ pub(super) fn capture(data: &Path, games: &[LibraryGame], full: bool) -> Result<
     if state.portable.disabled {
         return Ok(());
     }
+    let (mut rows, fingerprints) = snapshot(data, games, full, &state, &own);
+    let _guard = lock_sync_state();
+    let mut current = load_sync_state_unlocked(data)?;
+    if current.portable.disabled || current.portable.library != state.portable.library {
+        return Ok(());
+    }
+    if !full {
+        for (key, row) in state.portable.library {
+            rows.entry(key).or_insert(row);
+        }
+    }
+    let rows = bounded(rows);
+    if rows != current.portable.library || fingerprints != current.portable.fingerprints {
+        current.portable.fingerprints = fingerprints;
+        current.portable.library = rows;
+        current.local_head_seq = current.local_head_seq.max(1).saturating_add(1);
+        save_sync_state_unlocked(data, &current).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn snapshot(
+    data: &Path,
+    games: &[LibraryGame],
+    full: bool,
+    state: &SyncLocalState,
+    own: &str,
+) -> (PortableLibrary, BTreeMap<String, String>) {
     let mut rows = PortableLibrary::new();
     let mut fingerprints = if full {
         BTreeMap::new()
@@ -206,7 +235,7 @@ pub(super) fn capture(data: &Path, games: &[LibraryGame], full: bool) -> Result<
         if g.setup.is_some() || !filename(&g.exe) || !portable_title(&g.title) {
             continue;
         }
-        let Some(key) = resolve_work_key(g, &state, &own, None) else {
+        let Some(key) = resolve_work_key(g, state, own, None) else {
             continue;
         };
         let old = state.portable.library.get(&key);
@@ -257,24 +286,7 @@ pub(super) fn capture(data: &Path, games: &[LibraryGame], full: bool) -> Result<
         }
         rows.entry(key).or_insert(row);
     }
-    let _guard = lock_sync_state();
-    let mut current = load_sync_state_unlocked(data)?;
-    if current.portable.disabled || current.portable.library != state.portable.library {
-        return Ok(());
-    }
-    if !full {
-        for (key, row) in state.portable.library {
-            rows.entry(key).or_insert(row);
-        }
-    }
-    let rows = bounded(rows);
-    if rows != current.portable.library || fingerprints != current.portable.fingerprints {
-        current.portable.fingerprints = fingerprints;
-        current.portable.library = rows;
-        current.local_head_seq = current.local_head_seq.max(1).saturating_add(1);
-        save_sync_state_unlocked(data, &current).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    (rows, fingerprints)
 }
 
 fn bounded(rows: PortableLibrary) -> PortableLibrary {
@@ -470,6 +482,21 @@ fn attach(g: &mut LibraryGame, row: &Entry, new: bool) {
     }
 }
 
+fn game_keys(games: &[LibraryGame], state: &SyncLocalState, own: &str) -> BTreeMap<String, usize> {
+    let mut keys = BTreeMap::new();
+    for (i, g) in games.iter().enumerate() {
+        if let Some(k) = resolve_work_key(g, state, own, None) {
+            keys.entry(k).or_insert(i);
+            if !state.work_key_overrides.contains_key(&g.id) {
+                for alias in crate::metadata::work_keys(g) {
+                    keys.entry(alias).or_insert(i);
+                }
+            }
+        }
+    }
+    keys
+}
+
 pub(super) fn apply(
     data: &Path,
     lib: &mut library::Library,
@@ -481,28 +508,31 @@ pub(super) fn apply(
         .device_id;
     let _guard = lock_sync_state();
     let mut state = load_sync_state_unlocked(data)?;
+    if state.portable.disabled {
+        return Ok(PortableSyncResult::default());
+    }
+    let rows = std::mem::take(&mut state.portable.pending);
+    merge_rows(data, lib, state, &own, rows, docs, None)
+}
+
+// Caller holds the sync state lock. A manual import must neither drain
+// pending network transfers nor change the user's automatic sync switch.
+fn merge_rows(
+    data: &Path,
+    lib: &mut library::Library,
+    mut state: SyncLocalState,
+    own: &str,
+    rows: PortableLibrary,
+    docs: &[DeviceHeadsDoc],
+    manual: Option<&SubtitlePreferences>,
+) -> Result<PortableSyncResult, String> {
     let mut result = PortableSyncResult {
         sync_library: !state.portable.disabled,
         ..Default::default()
     };
-    if state.portable.disabled {
-        return Ok(result);
-    }
     let mut games = lib.games.clone();
-    let mut keys = BTreeMap::new();
-    for (i, g) in games.iter().enumerate() {
-        if let Some(k) = resolve_work_key(g, &state, &own, None) {
-            keys.entry(k).or_insert(i);
-            if !state.work_key_overrides.contains_key(&g.id) {
-                for alias in crate::metadata::work_keys(g) {
-                    keys.entry(alias).or_insert(i);
-                }
-            }
-        }
-    }
-    let mut rows: Vec<_> = std::mem::take(&mut state.portable.pending)
-        .into_iter()
-        .collect();
+    let mut keys = game_keys(&games, &state, own);
+    let mut rows: Vec<_> = rows.into_iter().collect();
     rows.sort_by_key(|(_, row)| row.order);
     for (key, remote) in rows {
         let existing = keys.get(&key).copied();
@@ -572,19 +602,21 @@ pub(super) fn apply(
         state.portable.library.insert(key, row);
     }
     for g in &games {
-        let Some(key) = resolve_work_key(g, &state, &own, None) else {
+        let Some(key) = resolve_work_key(g, &state, own, None) else {
             continue;
         };
-        history::receive(&mut state, g, &key, docs, &own);
-        for doc in docs {
-            if let Some(game) = doc.subtitles.games.get(&key) {
+        if manual.is_none() {
+            history::receive(&mut state, g, &key, docs, own);
+        }
+        for subtitles in docs.iter().map(|d| &d.subtitles).chain(manual) {
+            if let Some(game) = subtitles.games.get(&key) {
                 result
                     .subtitles
                     .entry(g.id.clone())
                     .or_default()
                     .push(SharedSubtitles {
                         game: game.clone(),
-                        global: doc.subtitles.global.clone(),
+                        global: subtitles.global.clone(),
                     });
             }
         }
