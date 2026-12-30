@@ -33,7 +33,7 @@
 		<string>HitodeJitRequestHandler</string>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to this device through LocalDevVPN to enable JIT.</string>
+	<string>Connect to this device through a local loopback VPN to enable JIT.</string>
 	<key>XPCService</key>
 	<dict>
 		<key>ServiceType</key>

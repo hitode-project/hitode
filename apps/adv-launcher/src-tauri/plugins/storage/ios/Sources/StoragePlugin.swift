@@ -17,6 +17,11 @@ struct PrepareArgs: Decodable {
   let path: String
 }
 
+private struct ShareArgs: Decodable {
+  let path: String
+  let deleteAfterShare: Bool?
+}
+
 struct RestoredFolder {
   let original: String
   let path: String
@@ -119,11 +124,26 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   @objc public func shareFile(_ invoke: Invoke) {
     DispatchQueue.main.async {
       do {
-        let url = URL(fileURLWithPath: try invoke.parseArgs(PrepareArgs.self).path)
-        guard let presenter = self.manager.viewController else {
-          throw StorageError("No view controller to share the report")
+        let args = try invoke.parseArgs(ShareArgs.self)
+        let url = URL(fileURLWithPath: args.path)
+        let temporary = args.deleteAfterShare ?? false
+        guard let presenter = self.manager.viewController,
+              !temporary || (presenter.viewIfLoaded?.window != nil && presenter.presentedViewController == nil) else {
+          if temporary { try FileManager.default.removeItem(at: url) }
+          throw StorageError("Cannot present the share sheet")
         }
         let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if temporary {
+          share.completionWithItemsHandler = { _, _, _, activityError in
+            do {
+              try FileManager.default.removeItem(at: url)
+              if let activityError { throw activityError }
+              invoke.resolve()
+            } catch {
+              invoke.reject(error.localizedDescription)
+            }
+          }
+        }
         if let popover = share.popoverPresentationController {
           let view = presenter.view!
           popover.sourceView = view
@@ -132,7 +152,7 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
           popover.permittedArrowDirections = []
         }
         presenter.present(share, animated: true)
-        invoke.resolve()
+        if !temporary { invoke.resolve() }
       } catch {
         invoke.reject(error.localizedDescription)
       }

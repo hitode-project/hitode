@@ -149,7 +149,7 @@ pub(crate) fn write_private_json(path: &Path, value: &impl Serialize) -> io::Res
     replace(path, &json)
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

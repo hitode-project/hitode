@@ -226,6 +226,19 @@ Play account tokens under `<app_data_dir>/play-accounts/` require device
 protection. Otherwise connections last only for the session. Save sync
 excludes credentials.
 
+On iOS, the first JIT enable request or WireGuard export saves both private
+keys and the local UDP port in `<app_data_dir>/wireguard-loopback.json`
+using the same device protection and private-file fallback. The file is
+excluded from backup.
+The port defaults to `51821`. The file also records a failed port until JIT
+succeeds or the next export changes ports. Export keeps both keys and
+changes the port only for a recorded conflict or a busy port. Delete the
+old Hitode tunnel in WireGuard before importing the replacement.
+
+The temporary `Hitode.conf` contains the private key for the WireGuard app
+and the public key for the helper. The launcher deletes its temporary copy
+when the share sheet closes or presentation fails. Import it only on this device.
+
 ## Android display probe
 
 `debug.adv.probe.rotation` selects 0 (default), 90, 180 or 270 degrees at
