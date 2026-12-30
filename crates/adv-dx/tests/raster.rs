@@ -334,6 +334,77 @@ fn flip_chains_rotate_memory_and_mipmap_levels_halve() {
     assert_eq!(f.objects.object_count(), 1);
 }
 
+// spec: GFX-DDRAW-8, GFX-DDRAW-16
+#[test]
+fn releasing_an_odd_flipped_chain_returns_the_whole_gdi_backing() {
+    for hold_back in [true, false] {
+        let mut f = Fixture::new();
+        assert_eq!(f.dd(dd::COOPERATIVE, &[f.device, 7, 0x11]), 0);
+        let front = f.create(&[(4, 0x21), (20, 1), (104, 0x218)]);
+        let back = f.attached(front, 4);
+        let address = f.locked(back).2;
+        let primary = f.surfaces.primary_id().unwrap();
+        let second = (0..32)
+            .find(|&id| f.surfaces.get(id).is_some_and(|s| s.pixels == address))
+            .unwrap();
+        let gdi = f.surfaces[primary].pixels;
+        assert_eq!(f.dd(dd::FLIP, &[front, 0, 1]), 0);
+        assert_eq!(f.surfaces[primary].pixels, address);
+        assert_eq!(f.surfaces[second].pixels, gdi);
+
+        // Distinct contents, with the flipped-in ones current only on the GPU.
+        let len = (f.surfaces[primary].pitch * f.surfaces[primary].height) as usize;
+        f.memory.write(gdi, &vec![0x11; len]).unwrap();
+        f.memory.write(address, &vec![0x22; len]).unwrap();
+        #[cfg(feature = "gpu")]
+        {
+            use adv_device::surface::Access;
+            let whole = f.surfaces[primary].rect();
+            f.surfaces
+                .gpu_access(primary, whole, Access::Write, &f.memory)
+                .unwrap();
+            f.memory.write(address, &vec![0xee; len]).unwrap();
+        }
+        let backing = |f: &Fixture, id| {
+            (
+                f.surfaces[id].pixels,
+                f.surfaces.cpu_stamp(id),
+                f.surfaces.write_stamp(id),
+            )
+        };
+        let flipped = [primary, second].map(|id| backing(&f, id));
+        assert_ne!(flipped[0].1, flipped[1].1);
+
+        if !hold_back {
+            assert_eq!(f.dd(dd::RELEASE, &[back]), 1);
+        }
+        assert_eq!(f.dd(dd::RELEASE, &[front]), 0);
+        assert_eq!(backing(&f, primary), flipped[1]);
+        assert_eq!(f.surfaces.get(second).is_some(), hold_back);
+        if hold_back {
+            assert_eq!(backing(&f, second), flipped[0]);
+        }
+        // Each address still reads its own contents, wherever they are current.
+        #[cfg(feature = "gpu")]
+        for (id, value) in [(primary, 0x11), (second, 0x22)] {
+            use adv_device::surface::Access;
+            let Some(whole) = f.surfaces.get(id).map(|s| s.rect()) else {
+                continue;
+            };
+            let pixels = f
+                .surfaces
+                .cpu_access(id, whole, Access::Read, &mut f.memory)
+                .unwrap()
+                .pixels;
+            assert_eq!(*f.memory.read(pixels, len).unwrap(), vec![value; len]);
+        }
+        if hold_back {
+            assert_eq!(f.dd(dd::RELEASE, &[back]), 0);
+        }
+        assert_eq!(f.objects.object_count(), 1);
+    }
+}
+
 // spec: GFX-DDRAW-16
 #[test]
 fn attachments_and_client_memory_follow_windows_rules() {

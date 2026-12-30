@@ -1479,3 +1479,38 @@ fn direct_unavailable_options_are_reported_once_by_the_full_handler() {
     assert_eq!(diagnostics.warnings.len(), 3);
     assert_eq!(diagnostics.warnings.values().sum::<u64>(), 3);
 }
+
+// spec: A64-CALL-2
+#[test]
+fn transform_bodies_judge_arguments_before_they_need_the_device() {
+    use adv_cpu::backend::Prot;
+    use adv_cpu::body::{Body, GuestMem, Scratch, Services, Stop};
+    const MATRIX: u32 = 0x410000;
+    const UNMAPPED: u32 = 0x420000;
+    const WORLD: u32 = 256;
+    let mut cpu = adv_cpu::JitCpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
+    cpu.map(MATRIX, 4096, Prot::RW).unwrap();
+    // Without D3D9 services, only calls that reach the device ask for the handler.
+    let mut invoke = |body: Body, kind, at| {
+        let mut scratch = Scratch::default();
+        let mut mem = GuestMem::for_body(&mut cpu, &mut scratch, Services::default());
+        (body.full)(&mut mem, [0x1000, kind, at, 0, 0, 0, 0]).map(|ret| ret.value as u32)
+    };
+    for body in [direct::SET_TRANSFORM, direct::MULTIPLY_TRANSFORM] {
+        assert_eq!(invoke(body, WORLD, UNMAPPED), Err(Stop::Slow));
+        assert_eq!(invoke(body, WORLD, MATRIX), Err(Stop::Guest));
+        assert_eq!(invoke(body, 1, UNMAPPED), Err(Stop::Guest));
+    }
+    assert_eq!(invoke(direct::GET_TRANSFORM, 1, UNMAPPED), Ok(INVALID));
+    assert_eq!(
+        invoke(direct::GET_TRANSFORM, WORLD, MATRIX),
+        Err(Stop::Guest)
+    );
+    cpu.write_u32(MATRIX + 12, f32::NAN.to_bits()).unwrap();
+    for body in [direct::SET_TRANSFORM, direct::MULTIPLY_TRANSFORM] {
+        let mut scratch = Scratch::default();
+        let mut mem = GuestMem::for_body(&mut cpu, &mut scratch, Services::default());
+        let result = (body.full)(&mut mem, [0x1000, WORLD, MATRIX, 0, 0, 0, 0]);
+        assert_eq!(result.map(|ret| ret.value as u32), Ok(INVALID));
+    }
+}

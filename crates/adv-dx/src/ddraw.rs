@@ -1213,14 +1213,14 @@ impl DirectDraw {
                     self.surface_owners.remove(&sid);
                     self.page_locks.remove(&sid);
                     self.surface_dcs.retain(|_, &mut owner| owner != sid);
-                    // A primary chain hands GDI's memory back to the primary.
+                    // A primary chain hands GDI's storage back to the primary,
+                    // with any GPU copy of it.
                     if let Some(at) = self.gdi.remove(&sid)
                         && at != sid
-                        && surfaces.get_mut(at).is_some()
+                        && surfaces.get(sid).is_some()
+                        && surfaces.get(at).is_some()
                     {
-                        let front = surfaces[sid].pixels;
-                        surfaces.get_mut(sid).unwrap().pixels = surfaces[at].pixels;
-                        surfaces.get_mut(at).unwrap().pixels = front;
+                        surfaces.rotate(&[sid, at]);
                     }
                     // The root ends its chain; explicit attachments are released.
                     self.complex.remove(&sid);
