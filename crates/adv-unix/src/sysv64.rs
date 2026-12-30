@@ -2,6 +2,9 @@
 //! state before writing destinations (register moves can form cycles). Both
 //! ABIs return integer scalars in RAX and floating scalars in XMM0.
 
+mod bridge;
+pub use bridge::Call;
+
 /// An asynchronous dispatcher interrupting Unix code must leave these bytes
 /// immediately below the interrupted RSP intact. A synchronous call may use them.
 pub const RED_ZONE: u64 = 128;
@@ -38,6 +41,7 @@ pub enum Class<'a> {
 pub enum Location {
     /// A NO_CLASS eightbyte keeps its position but needs no transfer.
     Padding,
+    Rax,
     Rdi,
     Rsi,
     Rcx,
@@ -88,6 +92,7 @@ pub struct Plan {
     pub al: Option<u8>,
     /// Both bases remain installed through the call and its callbacks.
     pub bases: ThreadBases,
+    result: Option<AggregateReturn>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -149,6 +154,75 @@ impl SysV {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnPlace {
+    Registers([Location; 2]),
+    Hidden(Location),
+}
+
+#[derive(Debug)]
+struct AggregateReturn {
+    size: usize,
+    caller: ReturnPlace,
+    callee: ReturnPlace,
+    scratch: Option<u64>,
+}
+
+fn aggregate_return(
+    direction: Direction,
+    size: u32,
+    alignment: u8,
+    parts: &[Eightbyte],
+    top: &mut u64,
+) -> Option<AggregateReturn> {
+    use Location::*;
+    use ReturnPlace::*;
+    if size == 0
+        || !alignment.is_power_of_two()
+        || alignment > 16
+        || (!parts.is_empty() && parts.len() != size.div_ceil(8) as usize)
+    {
+        return None;
+    }
+    let windows = if matches!(size, 1 | 2 | 4 | 8) {
+        Registers([Rax, Padding])
+    } else {
+        Hidden(Rcx)
+    };
+    let unix = if size > 16 || parts.is_empty() {
+        Hidden(Rdi)
+    } else {
+        let mut regs = [Padding; 2];
+        let mut integers = [Rax, Rdx].into_iter();
+        let mut vectors = [Xmm(0), Xmm(1)].into_iter();
+        for (reg, class) in regs.iter_mut().zip(parts) {
+            *reg = match class {
+                Eightbyte::Integer => integers.next()?,
+                Eightbyte::Sse => vectors.next()?,
+                Eightbyte::NoClass => Padding,
+            };
+        }
+        Registers(regs)
+    };
+    let (caller, callee) = match direction {
+        Direction::ToUnix => (windows, unix),
+        Direction::ToWindows => (unix, windows),
+    };
+    // When both ABIs use memory, pass the caller's destination through.
+    let scratch = if matches!((caller, callee), (Registers(_), Hidden(_))) {
+        *top = top.checked_sub(u64::from(size))? & !15;
+        Some(*top)
+    } else {
+        None
+    };
+    Some(AggregateReturn {
+        size: size as usize,
+        caller,
+        callee,
+        scratch,
+    })
+}
+
 /// Plan a call at a bridge entry, with its caller's return address at `rsp`.
 /// Returns None for an invalid aggregate layout or insufficient stack space.
 pub fn plan(
@@ -158,10 +232,40 @@ pub fn plan(
     rsp: u64,
     bases: ThreadBases,
 ) -> Option<Plan> {
+    plan_with_result(direction, signature, variadic, rsp, bases, Class::Integer)
+}
+
+fn plan_with_result(
+    direction: Direction,
+    signature: &[Class<'_>],
+    variadic: bool,
+    rsp: u64,
+    bases: ThreadBases,
+    result: Class<'_>,
+) -> Option<Plan> {
     use Location::*;
     const MS: [Location; 4] = [Rcx, Rdx, R8, R9];
     let mut sysv = SysV::default();
     let mut top = rsp & !15;
+    let mut first_ms = 0;
+    let result = if let Class::Aggregate {
+        size,
+        alignment,
+        eightbytes,
+    } = result
+    {
+        let result = aggregate_return(direction, size, alignment, eightbytes, &mut top)?;
+        for place in [result.caller, result.callee] {
+            match place {
+                ReturnPlace::Hidden(Rdi) => sysv.integer = 1,
+                ReturnPlace::Hidden(Rcx) => first_ms = 1,
+                _ => {}
+            }
+        }
+        Some(result)
+    } else {
+        None
+    };
     let mut arguments = Vec::with_capacity(signature.len());
     for (index, &class) in signature.iter().enumerate() {
         let (size, alignment, parts) = match class {
@@ -174,6 +278,7 @@ pub fn plan(
             } => (size, alignment, eightbytes),
         };
         let unix = sysv.assign(parts, size, alignment)?;
+        let index = index + first_ms;
         let slot = MS
             .get(index)
             .copied()
@@ -222,11 +327,12 @@ pub fn plan(
             (sysv.stack, RED_ZONE, variadic.then_some(sysv.vector))
         }
         // Windows requires four home slots even for a call with no arguments.
-        Direction::ToWindows => (signature.len().max(4) as u64 * 8, 0, None),
+        Direction::ToWindows => ((signature.len() + first_ms).max(4) as u64 * 8, 0, None),
     };
     let callee_rsp = (top.checked_sub(outgoing)? & !15).checked_sub(8)?;
     Some(Plan {
         arguments,
+        result,
         callee_rsp,
         stack_limit: callee_rsp.checked_sub(red_zone)?,
         saves,
@@ -244,6 +350,35 @@ mod tests {
         fs_tls: 0x5_0000_4000,
     };
     const RSP: u64 = 0x2_0000_1008;
+
+    // spec: WINE-SYS-9
+    #[test]
+    fn hidden_return_pointers_shift_only_their_own_abi() {
+        let pair = Aggregate {
+            size: 16,
+            alignment: 8,
+            eightbytes: &[Eightbyte::Sse, Eightbyte::Integer],
+        };
+        let sig = [Integer; 4];
+        let out = plan_with_result(ToUnix, &sig, false, RSP, BASES, pair).unwrap();
+        assert_eq!(out.arguments[0].from, Direct(Rdx));
+        assert_eq!(out.arguments[0].to, Direct(Rdi));
+        assert_eq!(out.arguments[3].from, Direct(Stack(40)));
+        assert_eq!(
+            out.result.unwrap().callee,
+            ReturnPlace::Registers([Xmm(0), Rax])
+        );
+        let large = Aggregate {
+            size: 24,
+            alignment: 8,
+            eightbytes: &[],
+        };
+        let back = plan_with_result(ToWindows, &sig, false, RSP, BASES, large).unwrap();
+        assert_eq!(back.arguments[0].from, Direct(Rsi));
+        assert_eq!(back.arguments[0].to, Direct(Rdx));
+        assert_eq!(back.arguments[3].to, Direct(Stack(40)));
+        assert!(back.callee_rsp + 48 <= RSP);
+    }
 
     // spec: WINE-SYS-9
     #[test]

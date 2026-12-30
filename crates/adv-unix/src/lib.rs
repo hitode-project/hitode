@@ -14,6 +14,8 @@ pub mod builtin;
 pub mod elf;
 pub mod elf64;
 pub mod elf64_image;
+pub mod elf64_session;
+pub use elf64_session::Elf64Session;
 mod file;
 mod libc;
 pub mod loader;

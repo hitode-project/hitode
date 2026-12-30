@@ -1,0 +1,293 @@
+//! Live AMD64 ELF objects share the process VM. Static TLS grows down from
+//! the thread pointer so loading another module preserves prior TPOFF values.
+use crate::{
+    elf64::Error,
+    elf64_image::{self, Definition, Symbol, TlsLayout},
+};
+use adv_cpu::{GuestAbi, GuestVa};
+use adv_machine::amd64::{
+    Cpu64, Machine64, MemoryError, PAGE, Permissions, Placement, RSP, RW, Stop64,
+};
+use std::collections::BTreeMap;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error(transparent)]
+    Elf(#[from] Error),
+    #[error("ELF64 mapping failed: {0:?}")]
+    Memory(MemoryError),
+    #[error("ELF64 constructor stopped at {0:#x}: {1:?}")]
+    Constructor(u64, Stop64),
+}
+
+impl From<MemoryError> for LoadError {
+    fn from(error: MemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+/// An ELF thread owns the entire TLS area, including the alignment padding.
+#[must_use]
+pub struct Elf64Thread {
+    pub fs: GuestVa,
+    allocation: GuestVa,
+}
+
+impl Elf64Thread {
+    pub fn retire<C>(self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
+        machine.vm.unmap(self.allocation)?;
+        if machine.state.fs_base == self.fs.0 {
+            machine.state.fs_base = 0;
+        }
+        Ok(())
+    }
+}
+
+struct Template {
+    distance: u64,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Elf64Session {
+    modules: BTreeMap<String, GuestVa>,
+    exports: BTreeMap<Vec<u8>, Definition>,
+    templates: Vec<Template>,
+    alignment: u64,
+}
+
+impl Elf64Session {
+    pub fn export(&self, name: &[u8]) -> Option<GuestVa> {
+        match self.exports.get(name)? {
+            Definition::Address(address) => Some(GuestVa(*address)),
+            _ => None,
+        }
+    }
+
+    /// The caller supplies the builtin's Unix library name, including for
+    /// objects without DT_SONAME. Placement applies only to the first load.
+    pub fn load<C: Cpu64>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        name: &str,
+        file: &[u8],
+        placement: Placement,
+        mut lookup: impl FnMut(Symbol<'_>) -> Option<Definition>,
+    ) -> Result<GuestVa, LoadError> {
+        if let Some(&bias) = self.modules.get(name) {
+            return Ok(bias);
+        }
+        let vm = &mut machine.vm;
+        let image = elf64_image::load(file)?;
+        if image.symbols.iter().any(|s| s.kind == 10) {
+            return Err(Error::Invalid("unsupported GNU IFUNC").into());
+        }
+        let segments = &image.object.segments;
+        let end = segments.last().unwrap();
+        let size = end.virtual_address + end.memory_size;
+        let mut alignment = self.alignment.max(16);
+        let mut distance = self.templates.last().map_or(0, |t| t.distance);
+        let mut layout = None;
+        if let Some(tls) = image.object.tls {
+            let align = tls.alignment.max(1);
+            alignment = alignment.max(align);
+            let residue = tls.virtual_address % align;
+            distance = distance
+                .checked_add(tls.memory_size)
+                .and_then(|n| n.checked_add(residue))
+                .and_then(|n| n.checked_next_multiple_of(align))
+                .and_then(|n| n.checked_sub(residue))
+                .filter(|&n| n <= i64::MAX as u64)
+                .ok_or(Error::Invalid("TLS span"))?;
+            layout = Some(TlsLayout {
+                module_id: self.templates.len() as u64 + 1,
+                tp_offset: Some(-(distance as i64)),
+            });
+        }
+        let bias = vm.reserve(placement, size)?;
+        let mapped = (|| -> Result<_, LoadError> {
+            let mut flags = BTreeMap::<u64, u32>::new();
+            for segment in segments {
+                let at = bias.0 + segment.virtual_address;
+                if !bias.0.is_multiple_of(segment.alignment.max(1)) {
+                    return Err(Error::Invalid("load bias alignment").into());
+                }
+                vm.commit(GuestVa(at), segment.memory_size, RW)?;
+                vm.memory.write(at, segment.data)?;
+                for page in (at & !(PAGE - 1)..at + segment.memory_size).step_by(PAGE as usize) {
+                    *flags.entry(page).or_default() |= segment.flags;
+                }
+            }
+            image.relocate(
+                bias.0,
+                layout,
+                |s| self.exports.get(s.name).copied().or_else(|| lookup(s)),
+                |at, bytes| {
+                    vm.memory
+                        .write(at, bytes)
+                        .map_err(|_| Error::Invalid("relocation target"))
+                },
+            )?;
+            let template = if let Some(tls) = image.object.tls {
+                let mut data = tls.data.to_vec();
+                if !data.is_empty()
+                    && image
+                        .object
+                        .mapped(tls.virtual_address, data.len() as u64)
+                        .is_ok()
+                {
+                    vm.memory.read(bias.0 + tls.virtual_address, &mut data)?;
+                }
+                Some(Template { distance, data })
+            } else {
+                None
+            };
+            for (page, flags) in flags {
+                vm.protect(
+                    GuestVa(page),
+                    PAGE,
+                    Permissions {
+                        read: flags & 4 != 0,
+                        write: flags & 2 != 0,
+                        execute: flags & 1 != 0,
+                    },
+                )?;
+            }
+            let mut exports = Vec::new();
+            for symbol in image.exports() {
+                let definition = match (symbol.kind, symbol.section) {
+                    (6, _) => Definition::Tls {
+                        layout: layout.ok_or(Error::Invalid("TLS symbol without PT_TLS"))?,
+                        offset: symbol.value,
+                    },
+                    (_, 0xfff1) => Definition::Address(symbol.value),
+                    _ => Definition::Address(
+                        bias.0
+                            .checked_add(symbol.value)
+                            .ok_or(Error::Invalid("symbol address"))?,
+                    ),
+                };
+                exports.push((symbol.name.to_vec(), definition));
+            }
+            Ok((template, exports))
+        })();
+        let (template, exports) = match mapped {
+            Ok(result) => result,
+            Err(e) => {
+                vm.unmap(bias)?;
+                return Err(e);
+            }
+        };
+        let old_alignment = self.alignment;
+        if let Some(template) = template {
+            self.templates.push(template);
+            self.alignment = alignment;
+        }
+        if let Err(error) = self.initialize(machine, &image, bias) {
+            if layout.is_some() {
+                self.templates.pop();
+                self.alignment = old_alignment;
+            }
+            machine.vm.unmap(bias)?;
+            return Err(error);
+        }
+        for (name, definition) in exports {
+            self.exports.entry(name).or_insert(definition);
+        }
+        self.modules.insert(name.to_owned(), bias);
+        Ok(bias)
+    }
+
+    /// Run the relocated initializer list on a private bootstrap stack.
+    /// A fault must leave neither a published module nor an active guest frame.
+    fn initialize<C: Cpu64>(
+        &self,
+        machine: &mut Machine64<C>,
+        image: &elf64_image::Image<'_>,
+        bias: GuestVa,
+    ) -> Result<(), LoadError> {
+        if image.init.is_none() && image.init_array.is_none_or(|(_, size)| size == 0) {
+            return Ok(());
+        }
+        let state = machine.state.clone();
+        let abi = machine.abi;
+        let thread = self.init_thread(machine)?;
+        let mut allocations = Vec::new();
+        let result = (|| {
+            let stack = machine.vm.allocate(Placement::TopDown, 4 * PAGE)?;
+            allocations.push(stack);
+            let gate = machine.vm.install_thunks(&[0])?;
+            allocations.push(gate);
+            let call = |m: &mut Machine64<C>, address| -> Result<(), LoadError> {
+                let rsp = stack.0 + 4 * PAGE - 8;
+                m.vm.memory.write(rsp, &gate.0.to_le_bytes())?;
+                m.state.regs[RSP] = rsp;
+                m.state.rip = address;
+                m.abi = GuestAbi::SysV64;
+                let stop = m.run(1_000_000);
+                if stop != Stop64::HostCall(0) || m.state.rip != gate.0 + 1 {
+                    return Err(LoadError::Constructor(m.state.rip, stop));
+                }
+                Ok(())
+            };
+            if let Some(init) = image.init {
+                call(machine, bias.0 + init)?;
+            }
+            if let Some((array, size)) = image.init_array {
+                for offset in (0..size).step_by(8) {
+                    let mut pointer = [0; 8];
+                    machine
+                        .vm
+                        .memory
+                        .read(bias.0 + array + offset, &mut pointer)?;
+                    let address = u64::from_le_bytes(pointer);
+                    if !matches!(address, 0 | u64::MAX) {
+                        call(machine, address)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        for at in allocations {
+            machine.vm.unmap(at)?;
+        }
+        thread.retire(machine)?;
+        machine.state = state;
+        machine.abi = abi;
+        result
+    }
+
+    /// Install a private variant-II TLS area and DTV after loading the
+    /// thread's modules. FS:0 and FS:16 both reference the TCB.
+    pub fn init_thread<C>(&self, machine: &mut Machine64<C>) -> Result<Elf64Thread, MemoryError> {
+        let size = self.templates.last().map_or(0, |t| t.distance);
+        let align = self.alignment.max(16);
+        let total = size
+            .checked_add(align)
+            .and_then(|n| n.checked_add(64 + 16 * self.templates.len() as u64))
+            .ok_or(MemoryError::AddressOverflow)?;
+        let base = machine.vm.allocate(Placement::TopDown, total)?;
+        let fs = (base.0 + size).next_multiple_of(align);
+        let dtv = fs + 48;
+        let memory = &mut machine.vm.memory;
+        for (at, value) in [
+            (fs, fs),
+            (fs + 8, dtv),
+            (fs + 16, fs),
+            (dtv - 16, self.templates.len() as u64),
+            (dtv, 1),
+        ] {
+            memory.write(at, &value.to_le_bytes())?;
+        }
+        for (index, template) in self.templates.iter().enumerate() {
+            let address = fs - template.distance;
+            memory.write(address, &template.data)?;
+            memory.write(dtv + (index as u64 + 1) * 16, &address.to_le_bytes())?;
+        }
+        machine.state.fs_base = fs;
+        Ok(Elf64Thread {
+            fs: GuestVa(fs),
+            allocation: base,
+        })
+    }
+}

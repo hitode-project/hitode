@@ -504,3 +504,245 @@ fn empty_gnu_hash_rejects_dynsym_in_reserved_section_zero() {
     field(&mut file, 60, 1u16.to_le_bytes());
     assert!(load(&file).is_err());
 }
+
+// spec: WINE-UNIX-1, WINE-UNIX-2, WINE-SYS-9
+#[test]
+fn live_export_receives_ms_arguments_and_private_elf_tls() {
+    use adv_cpu::{GuestAbi, GuestVa};
+    use adv_machine::amd64::{Machine64, Placement, RSP, RX, Stack64, Stop64};
+    use adv_unix::{
+        Elf64Session,
+        sysv64::{Call, Class, Eightbyte},
+    };
+
+    let mut file = image_fixture();
+    field(&mut file, LOAD + 40, 4096u64.to_le_bytes());
+    field(&mut file, DYNAMIC + 56 + 4, 6u32.to_le_bytes());
+    field(&mut file, STRINGS + 1, *b"sum\0");
+    field(&mut file, SYMBOLS + 30, 1u16.to_le_bytes());
+    field(&mut file, SYMBOLS + 32, (BASE + 0x5a0).to_le_bytes());
+    field(&mut file, 0x580, 23u64.to_le_bytes());
+    relocation(&mut file, 0, R_X86_64_TPOFF64, 2, -12);
+    relocation(&mut file, 1, R_X86_64_JUMP_SLOT, 1, 0);
+    tag(&mut file, 9, 8, 48);
+    // Return AL + RDI + RSI + FS:[-64], spilling to the red zone.
+    field(
+        &mut file,
+        0x5a0,
+        [
+            0x0f, 0xb6, 0xc0, 0x48, 0x01, 0xf8, 0x48, 0x01, 0xf0, 0x64, 0x48, 0x03, 0x04, 0x25,
+            0xc0, 0xff, 0xff, 0xff, 0x48, 0x89, 0x44, 0x24, 0x80, 0xc3,
+        ],
+    );
+    let mut m = Machine64::new(16);
+    let mut session = Elf64Session::default();
+    session
+        .load(
+            &mut m,
+            "sum.so",
+            &file,
+            Placement::Fixed(GuestVa(BIAS)),
+            |_| None,
+        )
+        .unwrap();
+    let target = session.export(b"sum").unwrap();
+    assert_eq!(m.vm.memory.page_permissions(target.0), Some(RX));
+    assert!(m.vm.memory.page_permissions(target.0 + 4096).is_none());
+    let mut relocated = [0; 16];
+    m.vm.memory.read(BIAS + TARGET, &mut relocated).unwrap();
+    assert_eq!(
+        relocated,
+        [(-64i64 as u64), target.0]
+            .map(u64::to_le_bytes)
+            .as_flattened()
+    );
+    let first = session.init_thread(&mut m).unwrap();
+    m.vm.memory.write(first.fs.0 - 64, &[99]).unwrap();
+    let second = session.init_thread(&mut m).unwrap();
+    assert_ne!(first.fs, second.fs);
+    let original = first.fs;
+    first.retire(&mut m).unwrap();
+    assert_eq!(m.state.fs_base, second.fs.0);
+    assert!(m.vm.memory.page_permissions(original.0).is_none());
+    let gate = m.vm.install_thunks(&[1, 2]).unwrap();
+    let stack = Stack64::new(&mut m.vm, 0x10000, 4096).unwrap();
+    let rsp = stack.top.0 - 88;
+    m.state.regs[RSP] = rsp;
+    m.vm.memory.write(rsp, &(gate.0 + 2).to_le_bytes()).unwrap();
+    m.state.regs[1] = rsp + 40;
+    m.vm.memory.write(rsp + 48, &12u64.to_le_bytes()).unwrap();
+    m.state.regs[2] = 6;
+    m.state.regs[7] = 77;
+    m.state.xmm[2][0] = 42;
+    let sig = [
+        Class::Aggregate {
+            size: 16,
+            alignment: 8,
+            eightbytes: &[Eightbyte::NoClass, Eightbyte::Integer],
+        },
+        Class::Integer,
+        Class::Sse,
+    ];
+    let call = Call::enter(&mut m, target, gate, &sig, true).unwrap();
+    assert_eq!(m.abi, GuestAbi::SysV64);
+    assert_eq!(m.state.regs[RSP] % 16, 8);
+    assert_eq!(m.state.xmm[0][0], 42);
+    assert_eq!(m.run(10), Stop64::HostCall(1));
+    call.finish(&mut m).unwrap();
+    assert_eq!(m.abi, GuestAbi::MsX64);
+    assert_eq!(
+        (m.state.regs[0], m.state.regs[7], m.state.regs[RSP]),
+        (42, 77, rsp + 8)
+    );
+    assert_eq!(m.run(1), Stop64::HostCall(2));
+    let reuse = second.fs;
+    second.retire(&mut m).unwrap();
+    assert_eq!(m.state.fs_base, 0);
+    for _ in 0..20 {
+        let thread = session.init_thread(&mut m).unwrap();
+        assert_eq!(thread.fs, reuse);
+        thread.retire(&mut m).unwrap();
+    }
+}
+
+// spec: WINE-UNIX-1
+#[test]
+fn failed_init_is_retryable_and_bottom_up_loads_run_constructors_once() {
+    const FIRST_BIAS: u64 = 0x10000;
+    use adv_machine::amd64::{Machine64, Placement, RSP, Stop64};
+    use adv_unix::Elf64Session;
+    let mut file = image_fixture();
+    field(&mut file, LOAD + 40, 4096u64.to_le_bytes());
+    field(&mut file, DYNAMIC + 56 + 4, 6u32.to_le_bytes());
+    field(&mut file, STRINGS + 1, *b"read\0");
+    field(&mut file, SYMBOLS + 30, 1u16.to_le_bytes());
+    field(&mut file, SYMBOLS + 32, (BASE + 0x5e0).to_le_bytes());
+    tag(&mut file, 0, 12, BASE + 0x580);
+    tag(&mut file, 1, 25, TARGET);
+    tag(&mut file, 2, 27, 16);
+    tag(&mut file, 9, 8, 48);
+    relocation(&mut file, 0, R_X86_64_RELATIVE, 0, (BASE + 0x5a0) as i64);
+    relocation(&mut file, 1, R_X86_64_RELATIVE, 0, (BASE + 0x5c0) as i64);
+    // DT_INIT counts calls in the next word and assigns 20. Array entries increment, then double the global.
+    for (at, op) in [
+        (0x580, &[0xff, 0x40, 4, 0xc7, 0, 20, 0, 0, 0, 0xc3][..]),
+        (0x5a0, &[0xff, 0, 0xc3]),
+        (0x5c0, &[0xd1, 0x20, 0xc3]),
+        (0x5e0, &[0x8b, 0, 0xc3]),
+    ] {
+        field(&mut file, at, [0x48, 0xb8]);
+        field(&mut file, at + 2, (FIRST_BIAS + TARGET + 16).to_le_bytes());
+        file[at + 10..at + 10 + op.len()].copy_from_slice(op);
+    }
+    let mut m = Machine64::new(8);
+    let mut session = Elf64Session::default();
+    let placement = Placement::BottomUp;
+    let saved = m.state.clone();
+    let mut broken = file.clone();
+    broken[0x5a0] = 0xcc;
+    assert!(
+        session
+            .load(&mut m, "read.so", &broken, placement, |_| None)
+            .is_err()
+    );
+    assert!(session.export(b"read").is_none());
+    assert_eq!(m.state, saved);
+    for _ in 0..2 {
+        let bias = session
+            .load(&mut m, "read.so", &file, placement, |_| None)
+            .unwrap();
+        assert_eq!(bias.0, FIRST_BIAS);
+    }
+    let mut calls = [0; 4];
+    m.vm.memory
+        .read(FIRST_BIAS + TARGET + 20, &mut calls)
+        .unwrap();
+    assert_eq!(u32::from_le_bytes(calls), 1);
+    assert_eq!(m.state, saved);
+    let gate = m.vm.install_thunks(&[3]).unwrap();
+    m.state.regs[RSP] = FIRST_BIAS + TARGET + 0x808;
+    m.vm.memory
+        .write(m.state.regs[RSP], &gate.0.to_le_bytes())
+        .unwrap();
+    m.state.rip = session.export(b"read").unwrap().0;
+    assert_eq!(m.run(8), Stop64::HostCall(3));
+    assert_eq!(m.state.regs[0], 42);
+}
+
+// spec: WINE-SYS-9
+#[test]
+fn guest_aggregate_returns_cross_both_abis() {
+    use adv_cpu::GuestAbi::{MsX64, SysV64};
+    use adv_machine::amd64::{Machine64, Placement, RSP, RX, Stop64};
+    use adv_unix::sysv64::{
+        Call, Class,
+        Eightbyte::{Integer, Sse},
+    };
+
+    let pairs: &[&[_]] = &[&[Integer, Integer], &[Sse, Integer], &[Sse, Sse], &[]];
+    for &parts in pairs {
+        for abi in [MsX64, SysV64] {
+            let large = parts.is_empty();
+            let size = if large { 24 } else { 16 };
+            let mut m = Machine64::new(3);
+            let stack = m.vm.allocate(Placement::TopDown, 4096).unwrap();
+            let out = stack.0 + 32;
+            let rsp = stack.0 + 0x808;
+            m.abi = abi;
+            m.state.regs[RSP] = rsp;
+            m.state.regs[1] = out;
+            m.state.regs[7] = out;
+            let code = m.vm.allocate(Placement::TopDown, 4096).unwrap();
+            let gate = m.vm.install_thunks(&[8]).unwrap();
+            let mut bytes = vec![];
+            if abi == SysV64 || large {
+                // A Windows callee writes through RCX, a SysV callee through RDI.
+                let base = if abi == SysV64 { 0x41 } else { 0x47 };
+                for n in 0..size / 8 {
+                    bytes.extend([0x48, 0xc7, base, (n * 8) as u8, 11 + n as u8, 0, 0, 0]);
+                }
+                bytes.extend([0x48, 0x89, if abi == SysV64 { 0xc8 } else { 0xf8 }]);
+            } else {
+                // MOV EAX,11; MOV EDX,12, with MOVQ to SSE return slots.
+                bytes.extend([0xb8, 11, 0, 0, 0, 0xba, 12, 0, 0, 0]);
+                if parts[0] == Sse {
+                    bytes.extend([0x66, 0x48, 0x0f, 0x6e, 0xc0]);
+                    if parts[1] == Sse {
+                        bytes.extend([0x66, 0x48, 0x0f, 0x6e, 0xca]);
+                    } else {
+                        bytes.extend([0x48, 0x89, 0xd0]);
+                    }
+                }
+            }
+            bytes.push(0xc3);
+            m.vm.memory.write(code.0, &bytes).unwrap();
+            m.vm.protect(code, 4096, RX).unwrap();
+            let result = Class::Aggregate {
+                size,
+                alignment: 8,
+                eightbytes: parts,
+            };
+            let call = Call::enter_with_result(&mut m, code, gate, &[], false, result).unwrap();
+            assert_eq!(m.run(10), Stop64::HostCall(8));
+            call.finish(&mut m).unwrap();
+            if abi == MsX64 || large {
+                assert_eq!(m.state.regs[0], out);
+                let mut actual = vec![0; size as usize];
+                m.vm.memory.read(out, &mut actual).unwrap();
+                assert_eq!(
+                    actual,
+                    &[11u64, 12, 13].map(u64::to_le_bytes).as_flattened()[..size as usize]
+                );
+            } else {
+                let xmm = |i: usize| u64::from_le_bytes(m.state.xmm[i][..8].try_into().unwrap());
+                let pair = match parts {
+                    [Integer, Integer] => [m.state.regs[0], m.state.regs[2]],
+                    [Sse, Integer] => [xmm(0), m.state.regs[0]],
+                    [Sse, Sse] => [xmm(0), xmm(1)],
+                    _ => unreachable!(),
+                };
+                assert_eq!(pair, [11, 12]);
+            }
+        }
+    }
+}
