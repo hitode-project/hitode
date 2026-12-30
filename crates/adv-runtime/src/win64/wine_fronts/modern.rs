@@ -121,6 +121,8 @@ pub(super) struct Runtime {
     copy_buf: Vec<u8>,
     /// Guest module that issued the current call, when the dispatcher knows it.
     caller: Option<String>,
+    wait_deadline: Option<std::time::Instant>,
+    host_closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -317,6 +319,8 @@ impl Runtime {
             next_window_va: MAP_WINDOW_START,
             copy_buf: Vec::new(),
             caller: None,
+            wait_deadline: None,
+            host_closed: None,
         })
     }
 
@@ -399,10 +403,16 @@ impl Runtime {
             })
         })?;
         let mut continuations: Vec<adv_machine::Continuation> = Vec::new();
-        for _ in 0..256 {
+        let mut non_blocking_steps = 0u32;
+        let mut block_waits = 0u32;
+        loop {
             match outcome {
                 Outcome::Return(n) => {
                     if let Some(then) = continuations.pop() {
+                        non_blocking_steps += 1;
+                        if non_blocking_steps >= 256 {
+                            return Err(format!("graphics call {name} exceeded wait limit"));
+                        }
                         outcome = self
                             .machine
                             .visit_context(None, |env| then(env, Resume::Returned(n)))?;
@@ -415,6 +425,10 @@ impl Runtime {
                 Outcome::Call {
                     target, args, then, ..
                 } => {
+                    non_blocking_steps += 1;
+                    if non_blocking_steps >= 256 {
+                        return Err(format!("graphics call {name} exceeded wait limit"));
+                    }
                     let binding = target
                         .checked_sub(THUNK_BASE)
                         .filter(|off| off.is_multiple_of(THUNK_STRIDE))
@@ -430,9 +444,32 @@ impl Runtime {
                     })?;
                 }
                 Outcome::Defer { then } => {
+                    non_blocking_steps += 1;
+                    if non_blocking_steps >= 256 {
+                        return Err(format!("graphics call {name} exceeded wait limit"));
+                    }
                     outcome = self.machine.visit_context(None, then)?;
                 }
                 Outcome::Block { wait, then, .. } => {
+                    if self
+                        .host_closed
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return Ok(0);
+                    }
+                    if self
+                        .wait_deadline
+                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        return Err(format!("graphics call {name} exceeded wait limit"));
+                    }
+                    if self.host_closed.is_none() && self.wait_deadline.is_none() {
+                        block_waits += 1;
+                        if block_waits >= 256 {
+                            return Err(format!("graphics call {name} exceeded wait limit"));
+                        }
+                    }
                     let reason = match wait {
                         adv_machine::Wait::Until(deadline) => {
                             let now = self.machine.sys.clock.now_us();
@@ -462,7 +499,6 @@ impl Runtime {
                 _ => return Err(format!("unexpected asynchronous result from {name}")),
             }
         }
-        Err(format!("graphics call {name} exceeded wait limit"))
     }
 
     fn resource_desc(&mut self, id: u32) -> Option<Resource> {
@@ -2641,6 +2677,15 @@ impl Fronts {
         }
     }
 
+    pub(in crate::win64) fn set_modern_wait_bounds(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+        closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        self.modern_wait_deadline = deadline;
+        self.modern_host_closed = closed;
+    }
+
     pub(in crate::win64) fn modern_call(
         &mut self,
         m: &mut GuestAddressSpace,
@@ -2655,6 +2700,8 @@ impl Fronts {
             Err(hr) => return Ok(hr),
         };
         runtime.caller = caller.map(str::to_string);
+        runtime.wait_deadline = self.modern_wait_deadline;
+        runtime.host_closed = self.modern_host_closed.clone();
         let result = runtime.call(self, m, face, method, a, xmm);
         self.modern = Some(runtime);
         result

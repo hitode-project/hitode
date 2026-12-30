@@ -295,6 +295,7 @@ fn wine64_minimal_host(options: &Options) -> Option<WineHostBridge> {
             wake: Box::new(|| {}),
             codepage,
             arguments,
+            closed: None,
             display_gpu: None,
         });
     }
@@ -309,6 +310,7 @@ fn wine64_minimal_host(options: &Options) -> Option<WineHostBridge> {
         wake: Box::new(|| {}),
         codepage,
         arguments,
+        closed: None,
         display_gpu: None,
     })
 }
@@ -427,12 +429,17 @@ fn show_message_box(
             ""
         }));
     }
+    // Retain the NSAlert until the sheet completes; NSButton keeps a weak
+    // target pointer to the alert, so dropping it early makes buttons inert.
+    let keep = std::cell::RefCell::new(Some(alert.clone()));
     let reply = block2::RcBlock::new(move |response: isize| {
+        let _ = keep.borrow_mut().take();
         let id = buttons
             .get(response.saturating_sub(1000) as usize)
             .map_or(0, |b| b.1);
         let _ = events.send(WineHostEvent::MessageBoxResult(id));
     });
+    parent.makeKeyAndOrderFront(None);
     alert.beginSheetModalForWindow_completionHandler(parent, Some(&reply));
 }
 
@@ -480,6 +487,7 @@ fn run_wine_windowed(
         Ok(())
     }));
     let done = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
     struct Completion(Arc<AtomicBool>, WakeEvent);
     impl Drop for Completion {
         fn drop(&mut self) {
@@ -497,6 +505,7 @@ fn run_wine_windowed(
     let codepage = options.codepage;
     let arguments = wine64_host_arguments(options);
     let session = wine64_session_options(options);
+    let worker_closed = closed.clone();
 
     let worker = std::thread::Builder::new()
         .name("win64-wine".into())
@@ -516,6 +525,7 @@ fn run_wine_windowed(
                 wake: Box::new(move || wake_cb.signal()),
                 codepage,
                 arguments,
+                closed: Some(worker_closed),
                 display_gpu: Some(display_gpu),
             };
             run_wine_with_options(
@@ -555,6 +565,7 @@ fn run_wine_windowed(
         for ev in window.pump() {
             match ev {
                 Event::Close | Event::ForceClose => {
+                    closed.store(true, Ordering::Release);
                     let _ = event_tx.send(WineHostEvent::Close);
                 }
                 Event::Input {
@@ -681,6 +692,7 @@ fn run_wine_windowed(
     });
     window.view.stop_frame_clock();
     if display.is_err() {
+        closed.store(true, Ordering::Release);
         let _ = event_tx.send(WineHostEvent::Close);
     }
     let outcome = worker.join();

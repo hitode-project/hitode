@@ -290,6 +290,8 @@ pub struct WineHostBridge {
     pub codepage: Option<u32>,
     /// Command line after the image path (`GetCommandLineW`); empty uses the path alone.
     pub arguments: Option<String>,
+    /// Optional host close signal observed by blocking graphics waits (e.g. Present).
+    pub closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "gpu")]
     pub display_gpu: Option<adv_device::gpu::Gpu>,
 }
@@ -1824,6 +1826,10 @@ impl Session {
             }
             if let Some(fronts) = &mut self.fronts {
                 fronts.sync_audio(&mut self.memory, elapsed);
+                let now_us = elapsed.as_micros() as u64;
+                for event in self.audio.pump_periods(&mut fronts.audio_out, now_us) {
+                    fronts.pending_event_signals.push(event);
+                }
                 fronts.pump_media(&mut self.memory, &mut self.nt, elapsed);
             }
             let signals = self
@@ -3942,6 +3948,13 @@ impl Session {
                     .as_mut()
                     .ok_or_else(|| unsupported("Win64 fronts are not installed"))?;
                 fronts.set_current_tid(tid);
+                let presented_before = fronts.presented();
+                #[cfg(feature = "gpu")]
+                {
+                    let wait_deadline = self.limit.map(|l| self.nt.started + l);
+                    let closed = self.host.as_ref().and_then(|h| h.closed.clone());
+                    fronts.set_modern_wait_bounds(wait_deadline, closed);
+                }
                 let dispatch_res = match call {
                     FrontCall::Graph(method @ ("GetEvent" | "WaitForCompletion")) => {
                         let timeout = args[if method == "GetEvent" { 4 } else { 1 }] as u32;
@@ -4076,6 +4089,16 @@ impl Session {
                     }
                 }
                 threads.current_mut().state.regs[0] = value;
+                let presented_now = fronts.presented();
+                let should_yield = presented_now != presented_before
+                    || matches!(call, FrontCall::DevPresent | FrontCall::ChainPresent);
+                #[cfg(feature = "gpu")]
+                let should_yield =
+                    should_yield || matches!(call, FrontCall::Modern(_, "Present" | "Present1"));
+                if should_yield {
+                    ret_from_thunk(&self.memory, &mut threads.current_mut().state);
+                    return Ok(DispatchStep::Yield);
+                }
             }
             Thunk::ReturnZero => threads.current_mut().state.regs[0] = 0,
             Thunk::CallbackReturn => return Ok(DispatchStep::Continue),
@@ -9238,6 +9261,7 @@ mod tests {
             wake: Box::new(|| {}),
             codepage: None,
             arguments: None,
+            closed: None,
             #[cfg(feature = "gpu")]
             display_gpu: None,
         });
@@ -9286,6 +9310,7 @@ mod tests {
             wake: Box::new(|| {}),
             codepage: None,
             arguments: None,
+            closed: None,
             display_gpu: Some(gpu),
         });
         let fronts = session.fronts.as_mut().unwrap();
@@ -9498,6 +9523,7 @@ mod tests {
             wake: Box::new(|| {}),
             codepage: None,
             arguments: None,
+            closed: None,
             #[cfg(feature = "gpu")]
             display_gpu: None,
         });
@@ -10367,5 +10393,42 @@ mod tests {
                 .iter()
                 .any(|(n, v)| n == "USERNAME" && v == env::USER_NAME)
         );
+    }
+
+    // spec: EXEC-AMD64-73
+    #[test]
+    fn present_front_call_yields_cooperative_turn() {
+        let mut memory = GuestAddressSpace::new(4096);
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        let stack = 0x7fff_0010_0000u64;
+        memory.map_zeroed(stack - 0x2_0000, 0x2_0000, rw).unwrap();
+        let nt = Nt::new(PathBuf::from("."), PathBuf::from("."));
+        let mut session = Session::for_unit_test(memory, nt, 0x10_0000, 0x2000, 0x1000);
+        session.fronts =
+            Some(Fronts::new(&mut session.memory, 0x20_0000, 0x10_0000, HashMap::new()).unwrap());
+        let mut state = ScalarState::new(0x1000);
+        state.regs[RSP] = stack - 0x28;
+        write_u64(&mut session.memory, state.regs[RSP], 0x2000).unwrap();
+        let mut threads = threads::ThreadTable::new(
+            state,
+            session.teb,
+            stack,
+            stack - 0x2_0000,
+            0x1000,
+            None,
+            1,
+            session.peb,
+            session.teb.saturating_sub(0x10_0000),
+            0,
+            0,
+        );
+        let step = session
+            .dispatch(Thunk::Front(FrontCall::DevPresent), &mut threads)
+            .unwrap();
+        assert!(matches!(step, DispatchStep::Yield));
     }
 }

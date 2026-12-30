@@ -753,6 +753,10 @@ pub struct Fronts {
     #[cfg(feature = "gpu")]
     modern: Option<Box<modern::Runtime>>,
     #[cfg(feature = "gpu")]
+    modern_wait_deadline: Option<std::time::Instant>,
+    #[cfg(feature = "gpu")]
+    modern_host_closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(feature = "gpu")]
     d3d9_gpu: Option<std::cell::RefCell<adv_device::gpu::Gpu>>,
     #[cfg(feature = "gpu")]
     native_present: bool,
@@ -1077,6 +1081,10 @@ impl Fronts {
             dxgi: HashMap::new(),
             #[cfg(feature = "gpu")]
             modern: None,
+            #[cfg(feature = "gpu")]
+            modern_wait_deadline: None,
+            #[cfg(feature = "gpu")]
+            modern_host_closed: None,
             #[cfg(feature = "gpu")]
             d3d9_gpu: None,
             #[cfg(feature = "gpu")]

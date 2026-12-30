@@ -511,7 +511,7 @@ Keyed and alert-by-ID waits MUST interpret positive deadlines against the system
 
 The process and thread IDs in each TEB MUST match the server IDs used for wakeups.
 
-Exited worker threads MUST keep waitable state and exit information while any guest handle remains open. Once all handles close, the scheduler MUST reclaim their slot, TEB, stack, and server handle. Alerting a parked thread by ID MUST yield cooperatively so a woken waiter avoids lock starvation.
+Exited worker threads MUST keep waitable state and exit information while any guest handle remains open. Once all handles close, the scheduler MUST reclaim their slot, TEB, stack, and server handle. Alerting a parked thread by ID MUST yield cooperatively so a woken waiter avoids lock starvation. Presenting a frame MUST yield cooperatively so host input, audio, and waiting worker threads run every frame.
 **Verification**: Test — `adv-runtime --lib -- win64::wine::threads::tests`
 
 ### EXEC-AMD64-74 Wine64 events, handle duplication, and Win32k calls
