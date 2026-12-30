@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   aggregateHealth,
   browseDefault,
+  RequestSequence,
   cloudPrefetchDelay,
   choiceDelivered,
   classifyCloudErrorText,
@@ -195,4 +196,25 @@ test("a broken primary does not hide healthy recovery destinations", () => {
   assert.equal(browseDefault([primary, paused, other], []), other);
   assert.equal(browseDefault([{ ...primary, error: null }, other], probes), other);
   assert.equal(browseDefault([paused], probes), undefined);
+});
+
+// spec: HOST-SAVE-9 HOST-SAVE-22
+test("late polling and browse responses cannot overwrite a newer read or a stop action", async () => {
+  const requests = new RequestSequence();
+  let status = "idle";
+  async function refresh(reply: Promise<string>) {
+    const current = requests.begin();
+    const result = await reply;
+    if (current()) status = result;
+  }
+  const first = Promise.withResolvers<string>();
+  const pending = refresh(first.promise);
+  await refresh(Promise.resolve("paired"));
+  first.resolve("pairing");
+  await pending;
+  assert.equal(status, "paired");
+  const stale = refresh(Promise.resolve("pairing"));
+  requests.invalidate();
+  await stale;
+  assert.equal(status, "paired");
 });

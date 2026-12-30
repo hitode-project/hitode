@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { RequestSequence } from "../lib/save-sync-health";
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -25,7 +26,8 @@
   } = $props();
 
   let target = $state.raw(untrack(() => initial));
-  let request = 0;
+  const requests = new RequestSequence();
+  let loading = $state<HTMLElement>();
   let reading = $state(false);
   let picker = $state<HTMLButtonElement>();
   let path = $state("");
@@ -52,36 +54,42 @@
       : { kind: "directory", path, passphrase: passphrase || null };
   }
 
-  async function run(label: string, action: (seq: number) => Promise<void>, browsing = false) {
+  async function run(label: string, action: (current: () => boolean) => Promise<void>, browsing = false) {
     if (busy) return;
-    const seq = ++request;
+    const current = requests.begin();
     reading = browsing;
     busy = true;
     progress = label;
     error = notice = "";
     try {
-      await action(seq);
+      if (browsing) {
+        await tick();
+        if (!current()) return;
+        loading?.focus({ preventScroll: true });
+      }
+      await action(current);
     } catch (e) {
-      if (seq !== request) return;
+      if (!current()) return;
       if (/passphrase/i.test(String(e))) {
         view = null;
         passphrase = "";
         error = t("请输入此仓库的正确加密口令。");
       } else error = String(e);
     } finally {
-      if (seq === request) {
+      if (current()) {
         busy = reading = false;
         progress = "";
         await tick();
-        if (seq === request && !view) (target || path ? password : picker)?.focus();
+        if (current() && !view) (target || path ? password : picker)?.focus();
+        else if (current() && browsing) search?.focus();
       }
     }
   }
 
-  async function load(seq: number) {
+  async function load(current: () => boolean) {
     const result = await call<View>("save_sync_cloud_browse", { source: source() },
       { repoId: "", encrypted: false, entries: [], failed: [] });
-    if (seq !== request) return;
+    if (!current()) return;
     view = result;
     if (!view.encrypted) passphrase = "";
     binding = null;
@@ -89,11 +97,10 @@
 
   async function open() {
     await run(t("正在读取存档列表…"), load, true);
-    if (!busy) search?.focus();
   }
 
   function reset() {
-    request++;
+    requests.invalidate();
     busy = reading = false;
     view = binding = null;
     progress = error = notice = passphrase = query = gameId = "";
@@ -111,7 +118,7 @@
 
   onMount(() => {
     if (target && !target.needsPassphrase) void open();
-    return () => { request++; passphrase = ""; };
+    return () => { requests.invalidate(); passphrase = ""; };
   });
 
   async function pick() {
@@ -147,9 +154,9 @@
   }
 
   function bindGame(entry: Entry) {
-    return run(t("正在读取存档列表…"), async seq => {
+    return run(t("正在读取存档列表…"), async current => {
       await setGameWorkKey(gameId, entry.workKey);
-      await load(seq);
+      await load(current);
       await tick();
       search?.focus();
     });
@@ -159,7 +166,7 @@
 <CloudPanel title={target?.title ?? t("用密钥读取本地仓库…")} focus={target ? "input" : "button"}
   busy={busy && !reading} error="" notice="" done={false} onclose={() => { reset(); onclose(); }}>
   {#if target && targets.length > 1}
-    <select class="field" aria-label={t("存档仓库")} disabled={busy && !reading}
+    <select class="field repository" aria-label={t("存档仓库")} disabled={busy && !reading}
       onchange={e => switchTarget(targets[e.currentTarget.selectedIndex]!)}>
       {#each targets as option (option.id)}
         <option selected={target.id === option.id}>{option.title}</option>
@@ -180,7 +187,7 @@
       <button class="primary" disabled={busy || (!target && !path)}>{t("读取存档列表")}</button>
     </form>
   {/if}
-  {#if progress || notice}<p role="status">{progress || notice}</p>{/if}
+  {#if progress || notice}<p role="status" tabindex="-1" bind:this={loading}>{progress || notice}</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if view}
     <p>{t("ZIP 包含原始存档和可用的注册表文件。全部导出会为每个存档集保留最新版本。")}</p>
@@ -245,6 +252,7 @@
 </CloudPanel>
 
 <style>
+  .field.repository { flex: none; width: 100%; min-height: 42px; }
   .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .field { flex: 1 1 13rem; min-width: 0; max-width: 100%; }
   button { min-height: 40px; white-space: normal; }

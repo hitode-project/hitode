@@ -8,6 +8,20 @@ export function cloudPrefetchDelay(
   return Math.max(15_000, 5 * 60_000 - elapsedMs);
 }
 
+/** A new read or an explicit user action supersedes any outstanding response. */
+export class RequestSequence {
+  #sequence = 0;
+
+  invalidate() {
+    this.#sequence++;
+  }
+
+  begin() {
+    const request = ++this.#sequence;
+    return () => request === this.#sequence;
+  }
+}
+
 export const LAN_HEARTBEAT_INTERVAL_MS = 50 * 1000;
 export const UPLOAD_TOAST_DELAY_MS = 400;
 export const UPLOAD_SUCCESS_TOAST_MS = 1800;

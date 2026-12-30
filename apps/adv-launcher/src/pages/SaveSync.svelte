@@ -311,7 +311,9 @@
     const trimmed = nameDraft.trim();
     if (!trimmed) return;
     await run(async () => {
-      lanSync.status = await renameSyncDevice(trimmed);
+      const renamed = await renameSyncDevice(trimmed);
+      lanSync.invalidateStatus();
+      lanSync.status = renamed;
       editingName = false;
     }, t("已更新设备名称"));
   }

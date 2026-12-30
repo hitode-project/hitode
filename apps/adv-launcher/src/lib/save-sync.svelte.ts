@@ -13,6 +13,7 @@ import { t } from "./i18n.svelte";
 import type { ExportOutcome, LaunchFingerprint } from "./saves.svelte";
 import {
   aggregateHealth,
+  RequestSequence,
   cloudPrefetchDelay,
   type RepositoryProbe,
   classifyCloudErrorText,
@@ -1171,16 +1172,16 @@ class LanSyncStore {
   #inFlightFull = false;
   #queuedFull = false;
 
-  #statusRequest = 0;
+  #statusRequest = new RequestSequence();
 
   invalidateStatus() {
-    this.#statusRequest++;
+    this.#statusRequest.invalidate();
   }
 
   async refresh(): Promise<LanStatusView> {
-    const request = ++this.#statusRequest;
+    const current = this.#statusRequest.begin();
     const view = await getLanStatus();
-    if (request !== this.#statusRequest) return this.status ?? view;
+    if (!current()) return this.status ?? view;
     this.status = view;
     this.loaded = true;
     if (!view.enabled || view.peers.length === 0) {
