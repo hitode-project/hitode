@@ -41,9 +41,10 @@ mod wine_nt;
 mod wine_server;
 #[cfg(unix)]
 pub use wine::{
-    WINE64_COMMAND_LINE_WCHAR_LIMIT, Wine64Options, WineHostBridge, WineHostEvent, WineMessageBox,
-    WineOutcome, build_environment_block, dist_ready, parse_environment_block, resolve_wine_dist,
-    run_wine, run_wine_with_capture, run_wine_with_host, run_wine_with_options, win32_dist_ready,
+    CrossArchLaunch, GuestArch, WINE64_COMMAND_LINE_WCHAR_LIMIT, Wine64Options, WineHostBridge,
+    WineHostEvent, WineMessageBox, WineOutcome, build_environment_block, command_line_arguments,
+    dist_ready, parse_environment_block, resolve_wine_dist, run_wine, run_wine_with_capture,
+    run_wine_with_host, run_wine_with_options, win32_dist_ready,
 };
 
 use adv_cpu::amd64::{

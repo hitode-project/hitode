@@ -89,6 +89,15 @@ pub struct Finished {
     /// Font families the game asked for that nothing installed provides,
     /// for the player to supply; never part of a report.
     pub missing_fonts: Vec<String>,
+    /// Cross-architecture child process spawned by the session for shell handoff.
+    #[cfg(unix)]
+    pub(crate) cross_arch_handoff: Option<adv_runtime::win64::CrossArchLaunch>,
+}
+
+#[cfg(unix)]
+pub(crate) enum CliOutcome {
+    Exit(u8),
+    Handoff(adv_runtime::win64::CrossArchLaunch),
 }
 
 /// A run failure that still carries whatever anonymous summary was collected
@@ -454,6 +463,265 @@ impl Options {
         self.debug = tuning.debug;
         self.tuning = (tuning != adv_report::Tuning::default()).then_some(tuning);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn to_cli_args(&self) -> Vec<std::ffi::OsString> {
+        use std::ffi::OsString;
+        let mut args = Vec::new();
+        let push_flag = |args: &mut Vec<OsString>, flag: &str| args.push(OsString::from(flag));
+        let push_kv = |args: &mut Vec<OsString>, flag: &str, value: OsString| {
+            args.push(OsString::from(flag));
+            args.push(value);
+        };
+        if let Some(exe) = &self.exe {
+            push_kv(&mut args, "--exe", exe.as_os_str().to_os_string());
+        }
+        if let Some(program) = &self.program {
+            match &program.image {
+                ProgramImage::Host(path) => {
+                    push_kv(&mut args, "--program", path.as_os_str().to_os_string());
+                }
+                ProgramImage::Guest(path) => {
+                    push_kv(&mut args, "--program", OsString::from(path));
+                }
+            }
+            if !program.arguments.is_empty() {
+                push_kv(&mut args, "--arguments", OsString::from(&program.arguments));
+            }
+        } else if !self.main_arguments.is_empty() {
+            push_kv(
+                &mut args,
+                "--arguments",
+                OsString::from(&self.main_arguments),
+            );
+        }
+        push_kv(
+            &mut args,
+            "--backend",
+            OsString::from(if self.jit { "jit" } else { "interpreter" }),
+        );
+        if let Some(workers) = self.row_workers {
+            push_kv(
+                &mut args,
+                "--row-workers",
+                OsString::from(workers.to_string()),
+            );
+        }
+        if !self.row_batching {
+            push_flag(&mut args, "--no-row-batching");
+        }
+        if !self.time_skip {
+            push_flag(&mut args, "--no-time-skip");
+        }
+        match self.compile_strategy {
+            CompileStrategy::Fast => push_kv(&mut args, "--compile", OsString::from("fast")),
+            CompileStrategy::Speed => push_kv(&mut args, "--compile", OsString::from("speed")),
+        }
+        if !self.tiered_compilation {
+            push_flag(&mut args, "--no-tiering");
+        }
+        if !self.region_linking {
+            push_flag(&mut args, "--no-region-linking");
+        }
+        if !self.async_compilation {
+            push_flag(&mut args, "--sync-compilation");
+        }
+        if let Some(cp) = self.codepage {
+            push_kv(&mut args, "--codepage", OsString::from(cp.to_string()));
+        }
+        if self.headless {
+            push_flag(&mut args, "--headless");
+        }
+        if self.audio {
+            push_flag(&mut args, "--audio");
+        }
+        if self.hidden {
+            push_flag(&mut args, "--hidden");
+        }
+        if self.gpu_software {
+            push_flag(&mut args, "--gpu-software");
+        }
+        if self.headless_gpu {
+            push_flag(&mut args, "--headless-gpu");
+        }
+        if let Some(wine) = &self.wine {
+            push_kv(&mut args, "--wine", wine.as_os_str().to_os_string());
+        }
+        if let Some(prefix) = &self.wine_prefix {
+            push_kv(
+                &mut args,
+                "--wine-prefix",
+                prefix.as_os_str().to_os_string(),
+            );
+        }
+        if self.d3d9_sm3 {
+            push_flag(&mut args, "--d3d9-sm3");
+        }
+        if let Some(cache) = &self.d3d9_shader_cache {
+            push_kv(
+                &mut args,
+                "--d3d9-shader-cache",
+                cache.as_os_str().to_os_string(),
+            );
+        }
+        push_kv(&mut args, "--width", OsString::from(self.width.to_string()));
+        push_kv(
+            &mut args,
+            "--height",
+            OsString::from(self.height.to_string()),
+        );
+        if let Some(frames) = self.frames {
+            push_kv(&mut args, "--frames", OsString::from(frames.to_string()));
+        }
+        if let Some(seconds) = self.seconds {
+            push_kv(&mut args, "--seconds", OsString::from(seconds.to_string()));
+        }
+        push_kv(
+            &mut args,
+            "--data-dir",
+            self.data_dir.as_os_str().to_os_string(),
+        );
+        if self.no_code_cache {
+            push_flag(&mut args, "--no-code-cache");
+        }
+        for (letter, path) in &self.cdroms {
+            let mut val = OsString::from(format!("{letter}="));
+            val.push(path.as_os_str());
+            push_kv(&mut args, "--cdrom", val);
+        }
+        if let Some(install_dir) = &self.install_dir {
+            push_kv(
+                &mut args,
+                "--install-dir",
+                install_dir.as_os_str().to_os_string(),
+            );
+        }
+        for (name, value) in &self.guest_env {
+            push_kv(
+                &mut args,
+                "--env",
+                OsString::from(format!("{name}={value}")),
+            );
+        }
+        if let Some(report) = &self.report {
+            push_kv(&mut args, "--report", report.as_os_str().to_os_string());
+        }
+        if let Some(screenshot) = &self.screenshot {
+            push_kv(
+                &mut args,
+                "--screenshot",
+                screenshot.as_os_str().to_os_string(),
+            );
+        }
+        if let Some(trace) = &self.trace {
+            push_kv(&mut args, "--trace", trace.as_os_str().to_os_string());
+        }
+        if let Some(profile) = &self.host_profile {
+            push_kv(
+                &mut args,
+                "--host-profile",
+                profile.as_os_str().to_os_string(),
+            );
+        }
+        if let Some(profile) = &self.schedule_profile {
+            push_kv(
+                &mut args,
+                "--schedule-profile",
+                profile.as_os_str().to_os_string(),
+            );
+        }
+        if let Some(ms) = self.auto_dialog_ms {
+            push_kv(
+                &mut args,
+                "--auto-dialog-ms",
+                OsString::from(ms.to_string()),
+            );
+        }
+        if self.profile {
+            push_flag(&mut args, "--profile");
+        }
+        if self.frame_budget {
+            push_flag(&mut args, "--frame-budget");
+        }
+        if self.control_stdin {
+            push_flag(&mut args, "--control-stdin");
+        }
+        if let Some(path) = &self.record_input {
+            push_kv(&mut args, "--record-input", path.as_os_str().to_os_string());
+        }
+        if let Some(path) = &self.text_log {
+            push_kv(&mut args, "--text-log", path.as_os_str().to_os_string());
+        }
+        if self.debug {
+            push_flag(&mut args, "--debug");
+        }
+        args
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_for_cli(&self, wine: Option<PathBuf>) -> Self {
+        Self {
+            font_families: self.font_families.clone(),
+            font_files: self.font_files.clone(),
+            font_smoothing: self.font_smoothing,
+            system: self.system.clone(),
+            row_workers: self.row_workers,
+            row_batching: self.row_batching,
+            exe: self.exe.clone(),
+            main_arguments: self.main_arguments.clone(),
+            program: self.program.clone(),
+            console: None,
+            data_dir: self.data_dir.clone(),
+            no_code_cache: self.no_code_cache,
+            cdroms: self.cdroms.clone(),
+            network: self.network.clone(),
+            install_dir: self.install_dir.clone(),
+            tuning: self.tuning,
+            guest_env: self.guest_env.clone(),
+            jit: self.jit,
+            wine,
+            wine_prefix: self.wine_prefix.clone(),
+            wine_drive: self.wine_drive.clone(),
+            compile_strategy: self.compile_strategy,
+            region_linking: self.region_linking,
+            async_compilation: self.async_compilation,
+            tiered_compilation: self.tiered_compilation,
+            codepage: self.codepage,
+            headless: self.headless,
+            hidden: self.hidden,
+            gpu_software: self.gpu_software,
+            headless_gpu: self.headless_gpu,
+            d3d9_sm3: self.d3d9_sm3,
+            d3d9_shader_cache: self.d3d9_shader_cache.clone(),
+            gpu_health_dir: self.gpu_health_dir.clone(),
+            width: self.width,
+            height: self.height,
+            frames: self.frames,
+            seconds: self.seconds,
+            instruction_limit: self.instruction_limit,
+            report: self.report.clone(),
+            screenshot: self.screenshot.clone(),
+            trace: self.trace.clone(),
+            host_profile: self.host_profile.clone(),
+            schedule_profile: self.schedule_profile.clone(),
+            auto_dialog_ms: self.auto_dialog_ms,
+            profile: self.profile,
+            control_stdin: self.control_stdin,
+            record_input: self.record_input.clone(),
+            text_log: self.text_log.clone(),
+            text_probes: self.text_probes.clone(),
+            debug: self.debug,
+            frame_budget: self.frame_budget,
+            audio: self.audio,
+            #[cfg(host_view)]
+            codec_kernels: self.codec_kernels,
+            #[cfg(unix)]
+            win64_unsupported_option: self.win64_unsupported_option.clone(),
+            #[cfg(unix)]
+            win64_jit_requested: self.win64_jit_requested,
+            time_skip: self.time_skip,
+        }
     }
 
     #[cfg(any(host_view, feature = "gpu"))]
@@ -1748,10 +2016,67 @@ fn write_report(path: &std::path::Path, report: &str, cpu: &impl Engine) -> Resu
     cpu.write_report_extras(path)
 }
 
-fn run(options: Options) -> Result<u8, String> {
+#[cfg(unix)]
+fn apply_cross_arch_handoff(
+    options: &mut Options,
+    launch: adv_runtime::win64::CrossArchLaunch,
+) -> Result<(), String> {
+    if let Some(host_path) = launch.host_path {
+        if options.exe.is_none() {
+            options.exe = Some(host_path.clone());
+        }
+        options.program = Some(Program {
+            image: ProgramImage::Host(host_path),
+            arguments: launch.arguments,
+        });
+        Ok(())
+    } else if launch.arch == adv_runtime::win64::GuestArch::I386 {
+        options.program = Some(Program {
+            image: ProgramImage::Guest(launch.image_path),
+            arguments: launch.arguments,
+        });
+        Ok(())
+    } else {
+        Err(format!(
+            "cross-architecture handoff could not resolve host executable for {}",
+            launch.image_path
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn exec_cross_arch_handoff(options: &Options) -> Result<u8, String> {
+    use std::os::unix::process::CommandExt;
+    const HOP_ENV: &str = "ADV_CROSS_ARCH_HOP";
+    const MAX_ARCH_HOPS: usize = 8;
+    let hop = std::env::var(HOP_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if hop >= MAX_ARCH_HOPS {
+        return Err("cross-architecture process handoff exceeded hop limit".into());
+    }
+    let current = std::env::current_exe()
+        .map_err(|error| format!("cross-architecture handoff could not locate runner: {error}"))?;
+    // Replace this process in place so the opposite architecture starts with a
+    // fresh in-process wineserver and clean guest address space under the same PID.
+    let err = std::process::Command::new(current)
+        .args(options.to_cli_args())
+        .env(HOP_ENV, (hop + 1).to_string())
+        .exec();
+    Err(format!("cross-architecture handoff exec failed: {err}"))
+}
+
+fn run(mut options: Options) -> Result<u8, String> {
     #[cfg(unix)]
-    if let Some(code) = win64::run(&options)? {
-        return Ok(code);
+    if let Some(outcome) = win64::run_with_handoff(&options)? {
+        return match outcome {
+            CliOutcome::Exit(code) => Ok(code),
+            CliOutcome::Handoff(launch) => {
+                apply_cross_arch_handoff(&mut options, launch)?;
+                exec_cross_arch_handoff(&options)
+            }
+        };
     }
     if options.frame_budget && !options.headless {
         return Err("--frame-budget requires headless execution".into());
@@ -1760,18 +2085,36 @@ fn run(options: Options) -> Result<u8, String> {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
     #[cfg(unix)]
-    let dist = adv_runtime::win64::resolve_wine_dist(&root, false).unwrap_or(root);
+    let dist = {
+        use adv_runtime::win64::resolve_wine_dist;
+        resolve_wine_dist(&root, false).ok_or_else(|| {
+            "Win32 Wine start needs an i386 distribution with lib/wine/i386-windows \
+             (DIST, DIST/win32, or DIST/i386); for AMD64 use a Wine64 tree under \
+             DIST or DIST/win64"
+                .to_string()
+        })?
+    };
     #[cfg(not(unix))]
     let dist = root;
     #[cfg(any(target_os = "macos", target_os = "android"))]
     if options.headless {
-        return wine::run(&options, &dist);
+        return match wine::run_with_handoff(&options, &dist)? {
+            CliOutcome::Exit(code) => Ok(code),
+            CliOutcome::Handoff(launch) => {
+                apply_cross_arch_handoff(&mut options, launch)?;
+                exec_cross_arch_handoff(&options)
+            }
+        };
     }
     #[cfg(target_os = "macos")]
     {
-        let mut options = options;
-        options.wine = Some(dist);
-        session::run_cli(options)
+        match session::run_cli_with_handoff(options.clone_for_cli(Some(dist)))? {
+            CliOutcome::Exit(code) => Ok(code),
+            CliOutcome::Handoff(launch) => {
+                apply_cross_arch_handoff(&mut options, launch)?;
+                exec_cross_arch_handoff(&options)
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -2094,6 +2437,73 @@ mod console_tests {
             .read_to_end(&mut read)
             .unwrap();
         assert_eq!(read, b"\xb2\xe2\xca\xd4\r\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_arch_handoff_updates_program_and_preserves_arguments() {
+        use adv_runtime::win64::{CrossArchLaunch, GuestArch, command_line_arguments};
+        use std::path::PathBuf;
+
+        assert_eq!(
+            command_line_arguments(r#""C:\Program Files\Game\app.exe" --flag "a b""#),
+            r#"--flag "a b""#
+        );
+        assert_eq!(command_line_arguments(r"C:\app.exe   --go"), "--go");
+        assert_eq!(command_line_arguments(r"C:\app.exe"), "");
+
+        let mut opts = super::Options::new(PathBuf::from("launcher.exe"), PathBuf::from("data"));
+        super::apply_cross_arch_handoff(
+            &mut opts,
+            CrossArchLaunch {
+                arch: GuestArch::Amd64,
+                host_path: Some(PathBuf::from("game64.exe")),
+                image_path: r"C:\game64.exe".into(),
+                arguments: "--start".into(),
+                current_dir: r"C:\".into(),
+            },
+        )
+        .unwrap();
+        let program = opts.program.as_ref().unwrap();
+        assert!(matches!(
+            &program.image,
+            super::ProgramImage::Host(p) if p == &PathBuf::from("game64.exe")
+        ));
+        assert_eq!(program.arguments, "--start");
+
+        // Optical / guest-only PE32 handoff falls back to ProgramImage::Guest.
+        super::apply_cross_arch_handoff(
+            &mut opts,
+            CrossArchLaunch {
+                arch: GuestArch::I386,
+                host_path: None,
+                image_path: r"C:\setup32.exe".into(),
+                arguments: "/silent".into(),
+                current_dir: r"C:\".into(),
+            },
+        )
+        .unwrap();
+        let program = opts.program.as_ref().unwrap();
+        assert!(matches!(
+            &program.image,
+            super::ProgramImage::Guest(p) if p == r"C:\setup32.exe"
+        ));
+        assert_eq!(program.arguments, "/silent");
+
+        // Win32 -> Win64 without a backing host path fails cleanly.
+        assert!(
+            super::apply_cross_arch_handoff(
+                &mut opts,
+                CrossArchLaunch {
+                    arch: GuestArch::Amd64,
+                    host_path: None,
+                    image_path: r"C:\game64.exe".into(),
+                    arguments: String::new(),
+                    current_dir: r"C:\".into(),
+                },
+            )
+            .is_err()
+        );
     }
 }
 

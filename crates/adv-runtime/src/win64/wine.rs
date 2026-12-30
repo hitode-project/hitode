@@ -40,6 +40,44 @@ const RSP: usize = 4;
 const R8: usize = 8;
 const R9: usize = 9;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestArch {
+    I386,
+    Amd64,
+}
+
+/// A cross-architecture child process spawned by a guest session that the
+/// host shell should hand off to the opposite architecture runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossArchLaunch {
+    pub arch: GuestArch,
+    pub host_path: Option<PathBuf>,
+    pub image_path: String,
+    pub arguments: String,
+    pub current_dir: String,
+}
+
+/// Extract the argument tail after the leading executable token of a Windows
+/// command line (handling quoted and unquoted `argv[0]`).
+pub fn command_line_arguments(command_line: &str) -> String {
+    let trimmed = command_line.trim_start();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let rest = if let Some(after_open) = trimmed.strip_prefix('"') {
+        match after_open.find('"') {
+            Some(end) => &after_open[end + 1..],
+            None => "",
+        }
+    } else {
+        match trimmed.find(|c: char| c.is_ascii_whitespace()) {
+            Some(end) => &trimmed[end..],
+            None => "",
+        }
+    };
+    rest.trim_start().to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct WineOutcome {
     pub exit: u32,
@@ -50,6 +88,8 @@ pub struct WineOutcome {
     pub backend: &'static str,
     /// Why execution stopped when a frame or wall-clock limit applies.
     pub stop_reason: Option<&'static str>,
+    /// Cross-architecture child process (Win64 -> Win32) to hand off to the shell.
+    pub handoff: Option<CrossArchLaunch>,
 }
 
 /// Session options shared by the Wine64 CLI and runtime entry points.
@@ -379,6 +419,8 @@ fn run_wine_inner(
     };
     let environment = Some(build_environment_block(&options.guest_env)?);
     let mut launch = super::wine_nt::SpawnedProcess {
+        arch: GuestArch::Amd64,
+        host_path: Some(exe.to_path_buf()),
         exe_bytes: fs::read(exe)?,
         exe_name: initial_name,
         image_path: initial_image,
@@ -625,9 +667,28 @@ fn run_wine_inner(
                 missing: all_missing,
                 backend: final_backend,
                 stop_reason: hop_stop,
+                handoff: None,
             });
         }
         if !host_closed && let Some(child) = next_child {
+            if child.arch == GuestArch::I386 {
+                return Ok(WineOutcome {
+                    exit: final_exit,
+                    instructions: total_retired,
+                    dist: dist.to_path_buf(),
+                    presented: total_presented,
+                    missing: all_missing,
+                    backend: final_backend,
+                    stop_reason: None,
+                    handoff: Some(CrossArchLaunch {
+                        arch: GuestArch::I386,
+                        host_path: child.host_path,
+                        image_path: child.image_path,
+                        arguments: command_line_arguments(&child.command_line),
+                        current_dir: child.current_dir,
+                    }),
+                });
+            }
             launch = child;
             if launch.environment.is_none() {
                 launch.environment = Some(build_environment_block(&options.guest_env)?);
@@ -644,6 +705,7 @@ fn run_wine_inner(
         missing: all_missing,
         backend: final_backend,
         stop_reason: None,
+        handoff: None,
     })
 }
 
@@ -1177,6 +1239,8 @@ impl Session {
     fn install_process(&mut self, exe_base: u64, pid: u32, tid: u32) -> io::Result<()> {
         let image_path = format!("C:\\{}", self.exe_name);
         let launch = super::wine_nt::SpawnedProcess {
+            arch: GuestArch::Amd64,
+            host_path: None,
             exe_bytes: Vec::new(),
             exe_name: self.exe_name.clone(),
             image_path: image_path.clone(),
@@ -7760,6 +7824,8 @@ mod tests {
         let (mut session, code_base, _, _) = m2_fixture();
         let over = "x".repeat(WINE64_COMMAND_LINE_WCHAR_LIMIT); // image path + space + this exceeds
         let launch = super::super::wine_nt::SpawnedProcess {
+            arch: GuestArch::Amd64,
+            host_path: None,
             exe_bytes: Vec::new(),
             exe_name: "probe.exe".into(),
             image_path: r"C:\probe.exe".into(),
@@ -10222,6 +10288,8 @@ mod tests {
         nt.next_alloc = 0x0000_0001_0000_0000;
         let mut session = Session::for_unit_test(memory, nt, 0x10_0000, 0, 0);
         let launch = super::super::wine_nt::SpawnedProcess {
+            arch: GuestArch::Amd64,
+            host_path: None,
             exe_bytes: Vec::new(),
             exe_name: "app.exe".into(),
             image_path: r"C:\app.exe".into(),

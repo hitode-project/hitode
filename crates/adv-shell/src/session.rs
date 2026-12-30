@@ -349,6 +349,8 @@ impl Session {
                             registry: None,
                             saves: None,
                             missing_fonts: Vec::new(),
+                            #[cfg(unix)]
+                            cross_arch_handoff: None,
                         });
                     }
                     let (startup, mut display_ui, built_window) = prepare_android_display(
@@ -376,6 +378,8 @@ impl Session {
                             registry: None,
                             saves: None,
                             missing_fonts: Vec::new(),
+                            #[cfg(unix)]
+                            cross_arch_handoff: None,
                         });
                     }
                 }
@@ -1024,7 +1028,7 @@ impl Drop for Driver {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
+pub(crate) fn run_cli_with_handoff(options: Options) -> Result<super::CliOutcome, String> {
     crate::execution::raise_open_file_limit();
     let window = Rc::new(RefCell::new(Window::new(
         &format!(
@@ -1069,6 +1073,9 @@ pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
                 "application run loop stopped before the game finished".to_owned(),
             ))
         })
-        .map(|finished| finished.exit_code)
+        .map(|finished| match finished.cross_arch_handoff {
+            Some(launch) => super::CliOutcome::Handoff(launch),
+            None => super::CliOutcome::Exit(finished.exit_code),
+        })
         .map_err(|error| error.message)
 }

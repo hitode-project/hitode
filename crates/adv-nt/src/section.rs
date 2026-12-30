@@ -39,7 +39,7 @@ const MAPPED_ALIGNMENT: Status = 0xc000_0220;
 /// Views of data sections start at multiples of this.
 const ALLOCATION_GRANULARITY: u32 = 0x1_0000;
 const MACHINE_I386: u16 = 0x014c;
-const MACHINE_AMD64: u16 = 0x8664;
+pub(crate) const MACHINE_AMD64: u16 = 0x8664;
 const MACHINE_ARM64: u16 = 0xaa64;
 const IMAGE_DYNAMICALLY_RELOCATED: u8 = 0x04;
 
@@ -80,6 +80,11 @@ impl ImageInfo {
     }
 }
 
+/// Machine architecture recorded in `struct pe_image_info`.
+pub(crate) fn image_machine(pe_info: &[u8]) -> u16 {
+    ImageInfo::parse(pe_info).machine
+}
+
 /// SECTION_IMAGE_INFORMATION for `struct pe_image_info`, as Wine's
 /// `virtual_fill_image_information`.
 pub fn image_information(pe_info: &[u8]) -> [u8; IMAGE_INFORMATION_SIZE] {
@@ -114,6 +119,52 @@ pub fn image_information(pe_info: &[u8]) -> [u8; IMAGE_INFORMATION_SIZE] {
     out[0x14..0x22].copy_from_slice(&pe_info[52..66]);
     out[0x22] = pe_info[66] & 1;
     out[0x23] = info.image_flags;
+    out
+}
+
+/// 32-bit `SECTION_IMAGE_INFORMATION` synthesized from a PE32+ image when a
+/// Win32 process launches an AMD64 child on a 32-bit wineserver.
+pub(crate) fn image_information_pe64(
+    bytes: &[u8],
+    pe: &adv_pe::Pe64Image<'_>,
+) -> [u8; IMAGE_INFORMATION_SIZE] {
+    let headers = pe.headers();
+    let mut out = [0u8; IMAGE_INFORMATION_SIZE];
+    // Match Wine's 32-bit view of a 64-bit image (see `image_information`).
+    let words = [
+        (0x00, 0x8123_1234u32),
+        (0x08, 0x0010_0000u32),
+        (0x0c, 0x0001_0000u32),
+        (0x10, u32::from(headers.subsystem)),
+        (0x28, bytes.len() as u32),
+    ];
+    for (offset, value) in words {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let opt = headers.nt_headers as usize + 24;
+    let u16_at = |offset: usize| {
+        bytes
+            .get(offset..offset + 2)
+            .and_then(|s| s.try_into().ok())
+            .map(u16::from_le_bytes)
+            .unwrap_or(0)
+    };
+    let u32_at = |offset: usize| {
+        bytes
+            .get(offset..offset + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
+    };
+    out[0x14..0x16].copy_from_slice(&u16_at(opt + 50).to_le_bytes());
+    out[0x16..0x18].copy_from_slice(&u16_at(opt + 48).to_le_bytes());
+    out[0x18..0x1a].copy_from_slice(&u16_at(opt + 40).to_le_bytes());
+    out[0x1a..0x1c].copy_from_slice(&u16_at(opt + 42).to_le_bytes());
+    out[0x1c..0x1e].copy_from_slice(&headers.characteristics.to_le_bytes());
+    out[0x1e..0x20].copy_from_slice(&headers.dll_characteristics.to_le_bytes());
+    out[0x20..0x22].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+    out[0x22] = 1;
+    out[0x2c..0x30].copy_from_slice(&u32_at(opt + 64).to_le_bytes());
     out
 }
 

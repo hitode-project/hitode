@@ -431,6 +431,80 @@ pub(super) fn open_with_roots(
     }
 }
 
+/// Resolve a read-only guest path to its backing host file for cross-architecture
+/// process handoff. Host paths stay inside the runtime and are never exposed to guests.
+pub(super) fn resolve_host_path(
+    prefix: &Path,
+    dist: &Path,
+    game: Option<&Path>,
+    install_dir: Option<&Path>,
+    guest: &str,
+) -> Option<std::path::PathBuf> {
+    let normalized = guest.replace('/', "\\");
+    let (drive, parts, trailing) = parse(&normalized).ok()?;
+    if trailing || drive.is_some_and(|letter| letter != 'C') {
+        return None;
+    }
+    let spec = OpenSpec::read_only();
+    let join = |root: &Path, components: &[String]| -> std::path::PathBuf {
+        let mut path = root.to_path_buf();
+        for component in components {
+            path.push(component);
+        }
+        path
+    };
+    if drive == Some('C') {
+        if parts.len() > 2 && parts[0].eq_ignore_ascii_case("windows") {
+            if parts[1].eq_ignore_ascii_case("system32") {
+                if let Ok(resolved) = open_under(dist, &parts[2..], false, spec) {
+                    return Some(join(dist, &resolved.components));
+                }
+            } else if parts[1].eq_ignore_ascii_case("syswow64") {
+                return open_under(dist, &parts[2..], false, spec)
+                    .ok()
+                    .map(|resolved| join(dist, &resolved.components));
+            }
+        }
+        if let Some(install) = install_dir
+            && parts
+                .first()
+                .is_some_and(|part| part.eq_ignore_ascii_case("Program Files"))
+        {
+            return open_under(install, &parts[1..], false, spec)
+                .ok()
+                .map(|resolved| join(install, &resolved.components));
+        }
+        let mut scoped = vec!["drive_c"];
+        scoped.extend(parts.iter().copied());
+        if let Ok(resolved) = open_under(prefix, &scoped, false, spec) {
+            return Some(join(prefix, &resolved.components));
+        }
+        if !parts
+            .first()
+            .is_some_and(|part| part.eq_ignore_ascii_case("windows"))
+            && let Some(game) = game
+            && let Ok(resolved) = open_under(game, &parts, false, spec)
+        {
+            return Some(join(game, &resolved.components));
+        }
+        None
+    } else {
+        if parts.len() == 1
+            && let Ok(resolved) = open_under(dist, &parts, false, spec)
+        {
+            return Some(join(dist, &resolved.components));
+        }
+        if let Ok(resolved) = open_under(prefix, &parts, false, spec) {
+            return Some(join(prefix, &resolved.components));
+        }
+        game.and_then(|game| {
+            open_under(game, &parts, false, spec)
+                .ok()
+                .map(|resolved| join(game, &resolved.components))
+        })
+    }
+}
+
 fn open_install_dir(
     install: &Path,
     parts: &[&str],

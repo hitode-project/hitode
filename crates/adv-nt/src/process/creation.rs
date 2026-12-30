@@ -7,7 +7,7 @@ use crate::{
     status::{self, Error},
 };
 use adv_machine::{Env, Outcome};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
@@ -16,8 +16,20 @@ pub struct Child {
     pub socket: UnixStream,
     pub image: String,
 }
+
+/// A child executable whose PE machine differs from the Win32 session
+/// (for example an AMD64 PE32+ image launched by a 32-bit launcher).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossArchChild {
+    pub image: String,
+    pub command_line: String,
+    pub current_dir: String,
+    pub machine: u16,
+}
+
 pub struct Children {
     pub pending: Vec<Child>,
+    handoff: Rc<RefCell<Option<CrossArchChild>>>,
     live: Rc<Cell<usize>>,
     total: Rc<Cell<usize>>,
 }
@@ -25,6 +37,7 @@ impl Default for Children {
     fn default() -> Self {
         Self {
             pending: vec![],
+            handoff: Rc::new(RefCell::new(None)),
             live: Rc::new(Cell::new(1)),
             total: Rc::new(Cell::new(1)),
         }
@@ -34,12 +47,22 @@ impl Children {
     pub fn fork(&self) -> Self {
         Self {
             pending: vec![],
+            handoff: self.handoff.clone(),
             live: self.live.clone(),
             total: self.total.clone(),
         }
     }
     pub fn exited(&self) {
         self.live.set(self.live.get() - 1);
+    }
+    pub fn record_handoff(&self, child: CrossArchChild) {
+        let mut slot = self.handoff.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(child);
+        }
+    }
+    pub fn take_handoff(&self) -> Option<CrossArchChild> {
+        self.handoff.borrow_mut().take()
     }
 }
 
@@ -51,10 +74,26 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     if children.live.get() >= 8 || children.total.get() >= 128 {
         return Outcome::Return(status::NO_MEMORY);
     }
-    let result = prepare(env, args);
-    let (info, process, thread, pid, tid, image_info) = match result {
+    let prepared = match prepare(env, args) {
         Ok(value) => value,
         Err(error) => return status::finish(Err(error)),
+    };
+    let (info, process, thread, pid, tid, image_info) = match prepared {
+        Prepared::Native(value) => value,
+        Prepared::CrossArch {
+            process,
+            thread,
+            pid,
+            tid,
+            image_info,
+        } => {
+            let result = write_creation_outputs(env, args, process, thread, pid, tid, &image_info);
+            if result.is_err() {
+                let _ = server::close(env, process);
+                let _ = server::close(env, thread);
+            }
+            return status::finish(result);
+        }
     };
     let args = args.to_vec();
     Outcome::host_request(move |env| {
@@ -70,25 +109,7 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 if reply.success == 0 {
                     return Err((reply.exit_code as u32).max(1).into());
                 }
-                let list = args[10];
-                let count = read_u32(env, list)?.saturating_sub(4) / 16;
-                for index in 0..count {
-                    let at = list + 4 + index * 16;
-                    let output = match read_u32(env, at)? {
-                        0x10003 => [pid.to_le_bytes(), tid.to_le_bytes()].concat(),
-                        6 => image_info.to_vec(),
-                        _ => continue,
-                    };
-                    let len = (read_u32(env, at + 4)? as usize).min(output.len());
-                    write_bytes(env, read_u32(env, at + 8)?, &output[..len])?;
-                    let returned = read_u32(env, at + 12)?;
-                    if returned != 0 {
-                        write_u32(env, returned, len as u32)?;
-                    }
-                }
-                write_u32(env, args[0], process)?;
-                write_u32(env, args[1], thread)?;
-                Ok(())
+                write_creation_outputs(env, &args, process, thread, pid, tid, &image_info)
             })();
             let _ = server::close(env, info);
             if result.is_err() {
@@ -100,11 +121,52 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })
 }
 
+fn write_creation_outputs(
+    env: &mut Env<'_>,
+    args: &[u32],
+    process: u32,
+    thread: u32,
+    pid: u32,
+    tid: u32,
+    image_info: &[u8; 48],
+) -> Result<(), Error> {
+    let list = args[10];
+    let count = read_u32(env, list)?.saturating_sub(4) / 16;
+    for index in 0..count {
+        let at = list + 4 + index * 16;
+        let output = match read_u32(env, at)? {
+            0x10003 => [pid.to_le_bytes(), tid.to_le_bytes()].concat(),
+            6 => image_info.to_vec(),
+            _ => continue,
+        };
+        let len = (read_u32(env, at + 4)? as usize).min(output.len());
+        write_bytes(env, read_u32(env, at + 8)?, &output[..len])?;
+        let returned = read_u32(env, at + 12)?;
+        if returned != 0 {
+            write_u32(env, returned, len as u32)?;
+        }
+    }
+    write_u32(env, args[0], process)?;
+    write_u32(env, args[1], thread)?;
+    Ok(())
+}
+
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 4;
 
 type Created = (u32, u32, u32, u32, u32, [u8; 48]);
 
-fn prepare(env: &mut Env<'_>, args: &[u32]) -> Result<Created, Error> {
+enum Prepared {
+    Native(Created),
+    CrossArch {
+        process: u32,
+        thread: u32,
+        pid: u32,
+        tid: u32,
+        image_info: [u8; 48],
+    },
+}
+
+fn prepare(env: &mut Env<'_>, args: &[u32]) -> Result<Prepared, Error> {
     let [
         process_out,
         thread_out,
@@ -194,11 +256,124 @@ pub(crate) fn respawn(env: &mut Env<'_>) -> Result<(), Error> {
         thread_access: 0x001f_ffff,
         ..Request::default()
     };
-    let (info, process, thread, ..) = launch(env, image, params, &request)?;
-    for handle in [info, process, thread] {
-        server::close(env, handle)?;
+    match launch(env, image, params, &request)? {
+        Prepared::Native((info, process, thread, ..)) => {
+            for handle in [info, process, thread] {
+                server::close(env, handle)?;
+            }
+        }
+        Prepared::CrossArch {
+            process, thread, ..
+        } => {
+            for handle in [process, thread] {
+                server::close(env, handle)?;
+            }
+        }
     }
     Ok(())
+}
+
+fn read_param_string(env: &Env<'_>, params: u32, field: u32) -> String {
+    let Ok(flags) = read_u32(env, params + 8) else {
+        return String::new();
+    };
+    let normalized = flags & 1 != 0;
+    let Ok(header) = read_u32(env, params + field) else {
+        return String::new();
+    };
+    let len = (header & 0xffff) as usize;
+    let Ok(mut ptr) = read_u32(env, params + field + 4) else {
+        return String::new();
+    };
+    if len == 0 || ptr == 0 || len > 65536 {
+        return String::new();
+    }
+    if !normalized {
+        ptr = ptr.wrapping_add(params);
+    }
+    let mut bytes = vec![0u8; len];
+    if env.cpu.read(ptr, &mut bytes).is_err() {
+        return String::new();
+    }
+    String::from_utf16_lossy(
+        &bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .take_while(|&u| u != 0)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn create_signaled_placeholder_handle(env: &mut Env<'_>) -> Result<u32, Error> {
+    let mut request = protocol::CreateEventRequest {
+        access: 0x001f_0003,
+        manual_reset: 1,
+        initial_state: 1,
+        ..Default::default()
+    };
+    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
+    Ok(reply.handle)
+}
+
+const STATUS_INVALID_IMAGE_WIN_64: u32 = 0xc000_035a;
+
+fn prepare_amd64_handoff(
+    env: &mut Env<'_>,
+    image: &str,
+    params: u32,
+    image_info: [u8; 48],
+) -> Result<Prepared, Error> {
+    let current_dir = read_param_string(env, params, 0x24);
+    let command_line = read_param_string(env, params, 0x40);
+    let process = create_signaled_placeholder_handle(env)?;
+    let thread = match create_signaled_placeholder_handle(env) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = server::close(env, process);
+            return Err(error);
+        }
+    };
+    let children = env.ext.get_mut::<Children>();
+    let next = children.total.get() + 1;
+    children.total.set(next);
+    children.record_handoff(CrossArchChild {
+        image: image.trim_start_matches(r"\??\").to_owned(),
+        command_line,
+        current_dir,
+        machine: section::MACHINE_AMD64,
+    });
+    let pid = 0x4000_0000u32.wrapping_add((next as u32) * 8);
+    let tid = pid.wrapping_add(4);
+    Ok(Prepared::CrossArch {
+        process,
+        thread,
+        pid,
+        tid,
+        image_info,
+    })
+}
+
+fn try_pe64_image_info(env: &Env<'_>, image: &str) -> Option<[u8; 48]> {
+    let devices = env.ext.try_get::<file::Files>()?.dosdevices.clone();
+    let mounts = env
+        .ext
+        .try_get::<file::volume::Mounts>()
+        .cloned()
+        .unwrap_or_default();
+    let nt_name: Vec<u16> = image.encode_utf16().collect();
+    let lookup = mounts
+        .lookup(&devices, &nt_name)
+        .unwrap_or_else(|| crate::path::lookup(&devices, &nt_name));
+    let Ok(crate::path::Lookup::Found(host)) = lookup else {
+        return None;
+    };
+    let opened = std::fs::File::open(host).ok()?;
+    let bytes = file::volume::read_all(&mounts, opened.as_raw_fd()).ok()?;
+    let pe = adv_pe::Pe64Image::parse(&bytes).ok()?;
+    Some(section::image_information_pe64(&bytes, &pe))
 }
 
 fn launch(
@@ -206,7 +381,7 @@ fn launch(
     mut image: String,
     params: u32,
     request: &Request,
-) -> Result<Created, Error> {
+) -> Result<Prepared, Error> {
     let &Request {
         process_access,
         thread_access,
@@ -223,7 +398,16 @@ fn launch(
     let file = file::open_path(env, image.encode_utf16().collect(), 0x80100000, 5, 0x60)?;
     let mapping = section::create_mapping(env, 0xf001f, None, 0, 0x20, 0x1000000, file);
     server::close(env, file)?;
-    let (mapping, _) = mapping?;
+    let (mapping, _) = match mapping {
+        Ok(value) => value,
+        Err(Error::Status(STATUS_INVALID_IMAGE_WIN_64)) => {
+            if let Some(image_info) = try_pe64_image_info(env, &image) {
+                return prepare_amd64_handoff(env, &image, params, image_info);
+            }
+            return Err(STATUS_INVALID_IMAGE_WIN_64.into());
+        }
+        Err(error) => return Err(error),
+    };
     let mut request = protocol::GetMappingInfoRequest {
         handle: mapping,
         access: 1,
@@ -234,6 +418,10 @@ fn launch(
     server::close(env, mapping)?;
     status::check(answer?.0.header.error)?;
     let image_info = section::image_information(&pe_info);
+    let machine = section::image_machine(&pe_info);
+    if machine == section::MACHINE_AMD64 {
+        return prepare_amd64_handoff(env, &image, params, image_info);
+    }
     let (startup, environment) = crate::params::serialize_startup(env, params, &image)?;
     let (socket, other) = UnixStream::pair().map_err(|_| status::NO_MEMORY)?;
     server::pass_fd(env, other.as_raw_fd())?;
@@ -293,12 +481,12 @@ fn launch(
         socket,
         image: image.trim_start_matches(r"\??\").to_owned(),
     });
-    Ok((
+    Ok(Prepared::Native((
         process.info,
         process.handle,
         thread.handle,
         process.pid,
         thread.tid,
         image_info,
-    ))
+    )))
 }

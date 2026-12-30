@@ -256,6 +256,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_CODESIGN_IDENTITY` | Feature | Unset: `tools/macos/package.py` signs ad hoc |
 | `ADV_CONTROLLED_FAULT_CASE` | Fixture | Unset; set by the parent test |
 | `ADV_CPU_DIRECT_PROBE` | Fixture | Unset; set by the parent test |
+| `ADV_CROSS_ARCH_HOP` | Fixture | `0`; internal hop counter set across `adv-run` Win32/Win64 handoff re-execs (bounded at 8) |
 | `ADV_DDRAW_LEGACY` | Diagnostic | Off. Set to `1` to force the DirectDraw-only path by refusing native Direct3D interfaces. Use for the DirectDraw 3D exposure comparison. |
 | `ADV_DEBUG` | Diagnostic | Off; `1` serves the interactive debugger, as `adv-run --debug`; `damage on` / `damage off` toggles the GPU damage overlay |
 | `ADV_DLL_DRIVER_RUNNER` | Fixture | Unset: skip the runner check |

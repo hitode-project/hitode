@@ -105,6 +105,8 @@ pub struct Nt {
 
 #[derive(Clone, Debug)]
 pub(super) struct SpawnedProcess {
+    pub arch: super::wine::GuestArch,
+    pub host_path: Option<PathBuf>,
     pub exe_bytes: Vec<u8>,
     pub exe_name: String,
     pub image_path: String,
@@ -2115,13 +2117,29 @@ impl Nt {
         if opened.file.read_to_end(&mut exe_bytes).is_err() {
             return Ok(STATUS_INVALID_IMAGE_FORMAT);
         }
-        let Ok(pe) = Pe64Image::parse(&exe_bytes) else {
+        let (arch, info_bytes) = if let Ok(pe) = Pe64Image::parse(&exe_bytes) {
+            (
+                super::wine::GuestArch::Amd64,
+                section_image_info(&exe_bytes, &pe),
+            )
+        } else if let Ok(pe32) = adv_pe::Pe::parse(&exe_bytes) {
+            (
+                super::wine::GuestArch::I386,
+                section_image_info_pe32(&exe_bytes, &pe32),
+            )
+        } else {
             return Ok(STATUS_INVALID_IMAGE_FORMAT);
         };
         if let Some((out, _)) = image_info_out {
-            let info = section_image_info(&exe_bytes, &pe);
-            let _ = memory.write(out, &info);
+            let _ = memory.write(out, &info_bytes);
         }
+        let host_path = scoped_paths::resolve_host_path(
+            &self.prefix,
+            &self.dist_windows,
+            self.game_root.as_deref(),
+            self.install_dir.as_deref(),
+            &target_path,
+        );
         let dos_image = if !param_image.is_empty() {
             param_image
         } else {
@@ -2161,6 +2179,8 @@ impl Nt {
             );
         }
         self.spawned_processes.push_back(SpawnedProcess {
+            arch,
+            host_path,
             exe_bytes,
             exe_name,
             image_path: dos_image,
@@ -2859,6 +2879,32 @@ fn section_image_info(bytes: &[u8], pe: &Pe64Image<'_>) -> [u8; 64] {
     info[0x2c..0x2e].copy_from_slice(&headers.characteristics.to_le_bytes());
     info[0x2e..0x30].copy_from_slice(&headers.dll_characteristics.to_le_bytes());
     info[0x30..0x32].copy_from_slice(&0x8664u16.to_le_bytes());
+    info[0x32] = 1;
+    info[0x38..0x3c].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    info[0x3c..0x40].copy_from_slice(&checksum.to_le_bytes());
+    info
+}
+
+fn section_image_info_pe32(bytes: &[u8], pe: &adv_pe::Pe) -> [u8; 64] {
+    let mut info = [0u8; 64];
+    let transfer = u64::from(pe.image_base.wrapping_add(pe.entry_rva));
+    info[0..8].copy_from_slice(&transfer.to_le_bytes());
+    info[0x10..0x18].copy_from_slice(&u64::from(pe.stack_reserve).to_le_bytes());
+    info[0x18..0x20].copy_from_slice(&u64::from(pe.stack_commit).to_le_bytes());
+    info[0x20..0x24].copy_from_slice(&u32::from(pe.subsystem).to_le_bytes());
+    let opt = pe.nt_headers as usize + 24;
+    let major_os = read_opt_u16(bytes, opt + 40);
+    let minor_os = read_opt_u16(bytes, opt + 42);
+    let major_sub = read_opt_u16(bytes, opt + 48);
+    let minor_sub = read_opt_u16(bytes, opt + 50);
+    let checksum = read_opt_u32(bytes, opt + 64);
+    info[0x24..0x26].copy_from_slice(&minor_sub.to_le_bytes());
+    info[0x26..0x28].copy_from_slice(&major_sub.to_le_bytes());
+    info[0x28..0x2a].copy_from_slice(&major_os.to_le_bytes());
+    info[0x2a..0x2c].copy_from_slice(&minor_os.to_le_bytes());
+    info[0x2c..0x2e].copy_from_slice(&pe.characteristics.to_le_bytes());
+    info[0x2e..0x30].copy_from_slice(&pe.dll_characteristics.to_le_bytes());
+    info[0x30..0x32].copy_from_slice(&0x014cu16.to_le_bytes());
     info[0x32] = 1;
     info[0x38..0x3c].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
     info[0x3c..0x40].copy_from_slice(&checksum.to_le_bytes());
@@ -3564,5 +3610,124 @@ mod tests {
                 .any(|m| m == "unixlib winecoreaudio call 3")
         );
         assert!(nt.missing.iter().any(|m| m == "unixlib winevulkan call 2"));
+    }
+
+    #[test]
+    fn create_user_process_records_pe32_child_with_host_path_for_cross_arch_handoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "hitode-win64-cross-arch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prefix = dir.join("prefix");
+        let game = dir.join("game");
+        std::fs::create_dir_all(prefix.join("drive_c/windows/system32")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let child_exe = game.join("child32.exe");
+        let pe32 = adv_pe::write::DllWriter::new("child32.exe", 0x0040_0000)
+            .finish()
+            .unwrap();
+        std::fs::write(&child_exe, &pe32).unwrap();
+
+        let mut nt = Nt::new(prefix.clone(), prefix.join("drive_c/windows/system32"));
+        nt.set_game_root(game.clone());
+        let mut memory = GuestAddressSpace::new(4 * 1024 * 1024);
+        let base = 0x2000_0000u64;
+        memory
+            .map_zeroed(
+                base,
+                PAGE * 4,
+                Permissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )
+            .unwrap();
+
+        let write_utf16 = |mem: &mut GuestAddressSpace, addr: u64, s: &str| -> u16 {
+            let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            mem.write(addr, &bytes).unwrap();
+            mem.write(addr + bytes.len() as u64, &[0, 0]).unwrap();
+            bytes.len() as u16
+        };
+
+        let proc_out = base + 0x10;
+        let thread_out = base + 0x20;
+        let img_str = base + 0x100;
+        let img_len = write_utf16(&mut memory, img_str, r"\??\C:\child32.exe");
+        let cmd_str = base + 0x200;
+        let cmd_len = write_utf16(&mut memory, cmd_str, "\"C:\\child32.exe\" --from-win64");
+        let params_ptr = base + 0x1000;
+        memory.write(params_ptr + 8, &1u32.to_le_bytes()).unwrap(); // normalized
+        // CommandLine UNICODE_STRING at params + 0x70
+        memory
+            .write(params_ptr + 0x70, &cmd_len.to_le_bytes())
+            .unwrap();
+        memory
+            .write(params_ptr + 0x72, &(cmd_len + 2).to_le_bytes())
+            .unwrap();
+        memory
+            .write(params_ptr + 0x78, &cmd_str.to_le_bytes())
+            .unwrap();
+
+        let info_out = base + 0x2000;
+        let attr_list = base + 0x2100;
+        // TotalLength = 8 + 2 * 32 = 72
+        memory.write(attr_list, &72u64.to_le_bytes()).unwrap();
+        // PS_ATTRIBUTE_IMAGE_NAME
+        memory
+            .write(attr_list + 8, &0x20005u64.to_le_bytes())
+            .unwrap();
+        memory
+            .write(attr_list + 16, &u64::from(img_len).to_le_bytes())
+            .unwrap();
+        memory
+            .write(attr_list + 24, &img_str.to_le_bytes())
+            .unwrap();
+        // PS_ATTRIBUTE_IMAGE_INFO
+        memory
+            .write(attr_list + 40, &0x00006u64.to_le_bytes())
+            .unwrap();
+        memory.write(attr_list + 48, &64u64.to_le_bytes()).unwrap();
+        memory
+            .write(attr_list + 56, &info_out.to_le_bytes())
+            .unwrap();
+
+        let mut state = ScalarState::new(0);
+        let rsp = base + 0x3000;
+        state.regs[RSP] = rsp;
+        memory.write(rsp + 0x48, &params_ptr.to_le_bytes()).unwrap();
+        memory.write(rsp + 0x58, &attr_list.to_le_bytes()).unwrap();
+
+        let status = nt
+            .create_user_process(
+                &mut memory,
+                &state,
+                &[proc_out, thread_out, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        assert_eq!(status, STATUS_SUCCESS);
+        let mut info = [0u8; 64];
+        memory.read(info_out, &mut info).unwrap();
+        assert_eq!(u16::from_le_bytes([info[0x30], info[0x31]]), 0x014c);
+
+        let spawned = nt.take_spawned_process().expect("spawned PE32 child");
+        assert_eq!(spawned.arch, crate::win64::GuestArch::I386);
+        assert_eq!(
+            spawned
+                .host_path
+                .as_deref()
+                .and_then(|p| p.canonicalize().ok()),
+            child_exe.canonicalize().ok()
+        );
+        assert_eq!(
+            crate::win64::command_line_arguments(&spawned.command_line),
+            "--from-win64"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

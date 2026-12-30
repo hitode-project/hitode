@@ -1666,6 +1666,30 @@ impl Session {
         &self.metrics
     }
 
+    /// Takes any recorded cross-architecture child launch (Win32 -> Win64)
+    /// and resolves its guest DOS image path to the backing host executable.
+    #[cfg(unix)]
+    pub fn take_cross_arch_handoff(&mut self) -> Option<crate::win64::CrossArchLaunch> {
+        let child = self.machine.ext.get::<process::Children>().take_handoff()?;
+        let devices = self.settings.prefix.join("dosdevices");
+        let nt_name: Vec<u16> = format!(r"\??\{}", child.image).encode_utf16().collect();
+        let mounts = self.shared.driver.borrow().mounts.clone();
+        let lookup = mounts
+            .lookup(&devices, &nt_name)
+            .unwrap_or_else(|| adv_nt::path::lookup(&devices, &nt_name));
+        let host_path = match lookup {
+            Ok(adv_nt::path::Lookup::Found(path)) => Some(path),
+            _ => None,
+        };
+        Some(crate::win64::CrossArchLaunch {
+            arch: crate::win64::GuestArch::Amd64,
+            host_path,
+            image_path: child.image,
+            arguments: crate::win64::command_line_arguments(&child.command_line),
+            current_dir: child.current_dir,
+        })
+    }
+
     /// Takes the raw write journal and anchor context before session teardown
     /// so `Session::drop`'s font restoration cannot pollute it, and settlement
     /// can run against the flushed server afterwards (WINE-SES-16).

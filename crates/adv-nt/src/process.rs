@@ -12,7 +12,7 @@ mod desktop_tls;
 pub use desktop_tls::init_desktop_tls;
 pub mod signals;
 pub(crate) use creation::respawn;
-pub use creation::{Child, Children};
+pub use creation::{Child, Children, CrossArchChild};
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -82,7 +82,15 @@ fn wine64_backend_jit(options: &Options) -> bool {
     options.jit
 }
 
+#[cfg(test)]
 pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
+    Ok(run_with_handoff(options)?.map(|outcome| match outcome {
+        super::CliOutcome::Exit(code) => code,
+        super::CliOutcome::Handoff(_) => 0,
+    }))
+}
+
+pub(super) fn run_with_handoff(options: &Options) -> Result<Option<super::CliOutcome>, String> {
     let Some(path) = amd64_image_path(options) else {
         return Ok(None);
     };
@@ -127,7 +135,13 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
             .map_err(|e| e.to_string())?;
         }
         return match result.map_err(|error| error.to_string()) {
-            Ok(outcome) => Ok(Some(outcome.exit as u8)),
+            Ok(outcome) => {
+                if let Some(handoff) = outcome.handoff {
+                    Ok(Some(super::CliOutcome::Handoff(handoff)))
+                } else {
+                    Ok(Some(super::CliOutcome::Exit(outcome.exit as u8)))
+                }
+            }
             Err(error) => Err(error),
         };
     }
@@ -144,7 +158,7 @@ pub(super) fn run(options: &Options) -> Result<Option<u8>, String> {
     }
     // Keep the full guest status in the report; the CLI status is eight bits.
     match result.map_err(|error| error.to_string())?.0.stop {
-        ConsoleStop::GuestExit(code) => Ok(Some(code as u8)),
+        ConsoleStop::GuestExit(code) => Ok(Some(super::CliOutcome::Exit(code as u8))),
         ConsoleStop::TimeLimit => Err("AMD64 guest reached the time limit".into()),
         ConsoleStop::InstructionLimit => Err("AMD64 guest reached the instruction limit".into()),
     }
@@ -1172,6 +1186,7 @@ mod tests {
                 missing: Vec::new(),
                 backend: "interpreter",
                 stop_reason: None,
+                handoff: None,
             },
             None,
         );
@@ -1190,6 +1205,7 @@ mod tests {
                 ],
                 backend: "jit",
                 stop_reason: Some("frame_limit"),
+                handoff: None,
             },
             Some(r#""device_requested":true"#),
         );
