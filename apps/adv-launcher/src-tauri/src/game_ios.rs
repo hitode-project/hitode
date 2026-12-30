@@ -135,9 +135,13 @@ impl Host {
 /// later is served from a background thread.
 pub fn prepare_jit() {
     fn report(result: Result<(), String>, started: Instant) {
+        let telemetry = adv_shell::code_pool_telemetry();
         match result {
-            Ok(()) => log::info!("JIT code pool ready in {:?}", started.elapsed()),
-            Err(error) => log::warn!("JIT unavailable, guests run Tier 0: {error}"),
+            Ok(()) => log::info!(
+                "JIT code pool ready in {:?}: {telemetry}",
+                started.elapsed()
+            ),
+            Err(error) => log::warn!("JIT unavailable ({telemetry}), guests run Tier 0: {error}"),
         }
     }
     let started = Instant::now();

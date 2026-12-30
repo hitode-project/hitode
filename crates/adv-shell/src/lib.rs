@@ -1,5 +1,7 @@
 //! Native presentation and deadline-driven input for a guest PE process.
+mod arch;
 mod audio;
+mod code_pool;
 mod control;
 mod debug;
 #[cfg(host_view)]
@@ -8,6 +10,14 @@ mod frame_pacer;
 mod frontend;
 #[cfg(target_os = "android")]
 pub use adv_device::android_asset;
+pub use arch::{
+    GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, inspect_pe_bytes,
+    inspect_pe_file, route_target,
+};
+pub use code_pool::{
+    CodePoolFailure, CodePoolSnapshot, CodePoolStatus, CodePoolTelemetry,
+    merge_helper_and_pool_errors,
+};
 pub mod gamepad;
 mod heap;
 mod host_error;
@@ -34,6 +44,8 @@ pub use adv_runtime::{
     code_pool_state, guest_address_space, prepare_code_pool_after_attach,
     prepare_code_pool_if_debugged, reserve_guest_window,
 };
+#[cfg(target_os = "ios")]
+pub use code_pool::code_pool_telemetry;
 #[cfg(mobile)]
 pub use logging::init_system_log;
 #[cfg(any(host_view, feature = "gpu"))]
@@ -943,8 +955,9 @@ fn debug_hotkey(keys: &adv_sync::input::KeyState, message: u32, key: u32) -> boo
 
 /// What `info` reports about this session; fixed for its lifetime.
 fn debug_info(options: &Options, windowed: bool) -> String {
+    let guest_arch = arch::inspect_target_arch(options).map_or("unknown", GuestArch::as_str);
     format!(
-        "pid={}\nstack={}\nbuild={}\nplatform={}-{}\nmedia={}\ngpu={}\nwindow={}\nexe={}\ndata_dir={}\nstarted_unix_us={}",
+        "pid={}\nstack={}\nbuild={}\nplatform={}-{}\nguest_arch={}\nmedia={}\ngpu={}\nwindow={}\nexe={}\ndata_dir={}\nstarted_unix_us={}",
         std::process::id(),
         if options.wine.is_some() {
             "wine"
@@ -954,6 +967,7 @@ fn debug_info(options: &Options, windowed: bool) -> String {
         env!("ADV_SHELL_BUILD"),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        guest_arch,
         cfg!(feature = "media"),
         cfg!(any(host_view, feature = "gpu")),
         windowed,
@@ -1157,6 +1171,16 @@ fn classify_host_error(message: &str) -> Option<(&'static str, String, Option<St
         })
 }
 
+fn extract_machine_hex(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let (_, tail) = lower
+        .split_once("machine ")
+        .or_else(|| lower.split_once("machine="))?;
+    let hex = tail.strip_prefix("0x")?;
+    let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    (!digits.is_empty() && digits.len() <= 8).then(|| format!("0x{digits}"))
+}
+
 /// Host errors recognized by subsystem phrases, ahead of GPU errors.
 fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
     let lower = message.to_ascii_lowercase();
@@ -1164,6 +1188,19 @@ fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Opti
     if lower.contains("address space") || lower.contains("guest window") || lower.contains("4 gib")
     {
         return Some(("address_space", "window_reservation_failed", errno));
+    }
+    if lower.contains("cannot launch dll image") {
+        return Some(("loader", "pe_is_dll", extract_machine_hex(message)));
+    }
+    if lower.contains("unsupported pe architecture") {
+        return Some((
+            "loader",
+            "pe_unsupported_arch",
+            extract_machine_hex(message),
+        ));
+    }
+    if lower.contains("amd64 (pe32+) executable detected") {
+        return Some(("loader", "pe_amd64_unintegrated", Some("0x8664".into())));
     }
     if lower.contains("not an x86 pe32") || lower.contains("0x8664") {
         return Some(("loader", "pe_not_x86", None));
@@ -1579,6 +1616,9 @@ fn run(options: Options) -> Result<u8, String> {
     let Some(dist) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
+    if let TargetRoute::Win64(meta) = arch::route_target(&options)? {
+        return Err(arch::win64_unintegrated_error(&meta));
+    }
     #[cfg(any(target_os = "macos", target_os = "android"))]
     if options.headless {
         return wine::run(&options, &dist);
@@ -1747,6 +1787,58 @@ fn report_failures_are_classified_without_host_text() {
         (FailureKind::Runtime, None, None)
     );
     assert_eq!(report_failure(None, Some(0), fault(), None, minute), None);
+
+    let amd64 = report_failure(
+        Some("AMD64 (PE32+) executable detected (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b): Win64 Wine session is not yet integrated"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (amd64.kind, amd64.source, amd64.op, amd64.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("pe_amd64_unintegrated".into()),
+            Some("0x8664".into()),
+        )
+    );
+    let arm64 = report_failure(
+        Some("unsupported PE architecture ARM64 (machine 0xaa64): Hitode supports x86 (PE32) and AMD64 (PE32+) executables"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (arm64.kind, arm64.source, arm64.op, arm64.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("pe_unsupported_arch".into()),
+            Some("0xaa64".into()),
+        )
+    );
+    let dll = report_failure(
+        Some("cannot launch DLL image (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b): expected an executable (.exe), not a dynamic library"),
+        None,
+        None,
+        None,
+        minute,
+    )
+    .unwrap();
+    assert_eq!(
+        (dll.kind, dll.source, dll.op, dll.code),
+        (
+            FailureKind::HostError,
+            Some("loader".into()),
+            Some("pe_is_dll".into()),
+            Some("0x8664".into()),
+        )
+    );
 }
 
 #[test]

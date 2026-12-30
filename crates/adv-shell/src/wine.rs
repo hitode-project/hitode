@@ -502,8 +502,33 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
+/// Win64 Wine session routing branch, ready to dispatch to `adv-runtime`'s
+/// Win64 session once integrated.
+#[cfg(any(target_os = "macos", target_os = "android"))]
+fn run_amd64(_options: &Options, _dist: &Path, meta: &crate::PeMetadata) -> Result<u8, String> {
+    Err(crate::arch::win64_unintegrated_error(meta))
+}
+
+/// Windowed Win64 Wine session routing branch, ready to dispatch to
+/// `adv-runtime`'s Win64 session once integrated.
+fn run_execution_amd64(
+    _options: &Options,
+    _dist: &Path,
+    meta: &crate::PeMetadata,
+    started: Instant,
+) -> Result<Finished, RunError> {
+    Err(RunError::from_message(
+        crate::arch::win64_unintegrated_error(meta),
+        started.elapsed(),
+    ))
+}
+
 #[cfg(any(target_os = "macos", target_os = "android"))]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
+    match crate::arch::route_target(options)? {
+        crate::TargetRoute::Win32(_) => {}
+        crate::TargetRoute::Win64(meta) => return run_amd64(options, dist, &meta),
+    }
     crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;
     let mut background =
@@ -583,6 +608,14 @@ pub(super) fn run_execution(
     background: adv_sync::background::Sender,
 ) -> Result<Finished, RunError> {
     let started = Instant::now();
+    match crate::arch::route_target(options)
+        .map_err(|e| RunError::from_message(e, started.elapsed()))?
+    {
+        crate::TargetRoute::Win32(_) => {}
+        crate::TargetRoute::Win64(meta) => {
+            return run_execution_amd64(options, dist, &meta, started);
+        }
+    }
     super::panic_report::watch(options, true);
     let debug_display = super::debug::requested(options.debug)
         .then(|| {

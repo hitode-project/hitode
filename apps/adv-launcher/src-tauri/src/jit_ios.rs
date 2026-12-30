@@ -56,6 +56,61 @@ thread_local! {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CodePoolDiagnostics {
+    /// Observed pool lifecycle state: `"pending"`, `"ready"`, or `"failed"`.
+    status: &'static str,
+    /// Prepared executable pool size in MiB from an authoritative allocator snapshot.
+    prepared_mib: Option<usize>,
+    /// Effective adaptive size ceiling in MiB (`min(va_cap_mib, txm_cap_mib)`).
+    adaptive_cap_mib: Option<usize>,
+    /// Virtual-address-derived size cap in MiB observed by the allocator.
+    va_cap_mib: Option<usize>,
+    /// TXM physical-memory-derived size cap in MiB (`None` before TXM / iOS 26).
+    txm_cap_mib: Option<usize>,
+    /// Available Jetsam process memory in MiB observed by the allocator at preparation time.
+    available_memory_mib: Option<u64>,
+    /// Whether the process held the jumbo virtual address map at preparation time.
+    jumbo_va: Option<bool>,
+    /// Whether TXM upfront page preparation applied.
+    txm_mode: Option<bool>,
+    /// Explicit `ADV_A64_CODE_POOL_MIB` override observed by the allocator.
+    requested_mib: Option<usize>,
+    /// Structured failure category (`insufficient_headroom`, `helper_timeout`, `debugger_detach`, ...).
+    failure_kind: Option<&'static str>,
+}
+
+impl CodePoolDiagnostics {
+    fn from_telemetry(
+        telemetry: &adv_shell::CodePoolTelemetry,
+        effective_error: Option<&str>,
+    ) -> Option<Self> {
+        if telemetry.status == adv_shell::CodePoolStatus::Pending && effective_error.is_none() {
+            return None;
+        }
+        let failure_kind = effective_error
+            .map(|error| adv_shell::CodePoolFailure::classify(error).as_str())
+            .or_else(|| {
+                telemetry
+                    .failure_kind
+                    .map(adv_shell::CodePoolFailure::as_str)
+            });
+        Some(Self {
+            status: telemetry.status.as_str(),
+            prepared_mib: telemetry.prepared_mib,
+            adaptive_cap_mib: telemetry.adaptive_cap_mib(),
+            va_cap_mib: telemetry.va_cap_mib(),
+            txm_cap_mib: telemetry.txm_cap_mib(),
+            available_memory_mib: telemetry.available_memory_mib(),
+            jumbo_va: telemetry.jumbo_va(),
+            txm_mode: telemetry.txm_mode(),
+            requested_mib: telemetry.requested_mib(),
+            failure_kind,
+        })
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JitStatus {
     ready: bool,
     debuggable: bool,
@@ -69,6 +124,9 @@ pub struct JitStatus {
     pairing_file: bool,
     /// Whether the developer disk image is downloaded; `None` until checked.
     ddi: Option<bool>,
+    /// Adaptive code pool size, VA/TXM headroom caps, and structured failure classification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_pool: Option<CodePoolDiagnostics>,
 }
 
 #[link(name = "Security", kind = "framework")]
@@ -174,15 +232,19 @@ pub async fn jit_status(app: AppHandle) -> JitStatus {
             tauri::async_runtime::spawn_blocking(adv_shell::prepare_code_pool_if_debugged).await;
         state = adv_shell::code_pool_state();
     }
+    let ready = matches!(state, Some(Ok(())));
+    let telemetry = adv_shell::code_pool_telemetry();
     let request = REQUEST.lock().unwrap();
+    let error = request
+        .error
+        .clone()
+        .or_else(|| state.and_then(Result::err));
+    let code_pool = CodePoolDiagnostics::from_telemetry(&telemetry, error.as_deref());
     JitStatus {
-        ready: matches!(state, Some(Ok(()))),
+        ready,
         debuggable: signing_allows_debugging(),
         increased_memory_limit: increased_memory_limit(),
-        error: request
-            .error
-            .clone()
-            .or_else(|| state.and_then(Result::err)),
+        error,
         waiting: request.waiting,
         task: request.task,
         stage: request.stage.clone(),
@@ -190,6 +252,7 @@ pub async fn jit_status(app: AppHandle) -> JitStatus {
         external_only,
         pairing_file: pairing_path(&app).is_ok_and(|path| path.is_file()),
         ddi: *DDI.lock().unwrap(),
+        code_pool,
     }
 }
 
@@ -311,9 +374,13 @@ fn extension_unavailable(error: String) -> String {
 
 fn finish(app: &AppHandle, result: Result<(), String>) {
     let error = result.err();
+    let telemetry = adv_shell::code_pool_telemetry();
     match &error {
-        Some(error) => log::warn!("JIT request: {error}"),
-        None => log::info!("JIT request finished"),
+        Some(error) => {
+            let kind = adv_shell::CodePoolFailure::classify(error).as_str();
+            log::warn!("JIT request [{kind}] ({telemetry}): {error}");
+        }
+        None => log::info!("JIT request finished ({telemetry})"),
     }
     // Cancel the completed extension request on its owning thread.
     let _ = app.run_on_main_thread(move || {
@@ -526,8 +593,12 @@ fn listen(
         let prepared = thread
             .join()
             .map_err(|_| "JIT preparation thread failed".to_string())?;
-        result?;
-        prepared
+        if let (Err(helper_err), Err(pool_err)) = (&result, &prepared) {
+            log::warn!(
+                "JIT enable failed in both helper ({helper_err}) and pool preparation ({pool_err})"
+            );
+        }
+        adv_shell::merge_helper_and_pool_errors(result, prepared)
     } else {
         result.and(Err("JIT extension did not attach".into()))
     }
