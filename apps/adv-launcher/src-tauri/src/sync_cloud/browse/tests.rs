@@ -262,7 +262,7 @@ fn decrypts_archives_without_materialization_and_isolates_damage() {
             .is_err()
     );
     for raw in [true, false] {
-        let dest = out.join(format!("one.{}", extension(raw)));
+        let dest = out.join(format!("one.{}", save_sets::export_extension(raw)));
         reader.export(revision(), &dest, raw).unwrap();
         let files = read_zip(&fs::read(&dest).unwrap(), 932).unwrap();
         assert!(

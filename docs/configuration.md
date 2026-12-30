@@ -64,6 +64,9 @@ The runtime also loads game fonts and shared fonts in the prefix's `windows\Font
 
 Snapshots include game data and registry. Automatic backups are on and retain
 five copies (choices 3, 5 or 10). Manual backups are separate.
+Local and repository exports use `.htsave.zip` for Hitode packages. Imports
+also accept `.htsave`. Local packages carry the effective sync key, including
+a manual override.
 
 Sync uses a linked VNDB, Bangumi or NextMoe ID, an executable fingerprint
 or a manual work key. Existing fingerprint pairs keep working after linking.

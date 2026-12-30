@@ -170,8 +170,12 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
                                       width: 1, height: 1)
           popover.permittedArrowDirections = []
         }
+        // The caller owns the staged file until the share sheet finishes.
+        share.completionWithItemsHandler = { _, _, _, error in
+          if let error { invoke.reject(error.localizedDescription) }
+          else { invoke.resolve() }
+        }
         presenter.present(share, animated: true)
-        invoke.resolve()
       } catch {
         invoke.reject(error.localizedDescription)
       }

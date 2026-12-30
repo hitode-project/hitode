@@ -3476,7 +3476,14 @@ pub fn export_save_set_core(
             version: crate::save_archive::PACKAGE_VERSION,
             set_id: meta.set_id.clone(),
             set_name: meta.name.clone(),
-            work_key: meta.work_key.clone(),
+            work_key: crate::save_sync::resolve_work_key(
+                game,
+                &crate::save_sync::load_sync_state(roots.data_dir)?,
+                &crate::save_sync::load_or_create_device_identity(roots.data_dir)
+                    .map_err(|e| e.to_string())?
+                    .device_id,
+                Some(roots.game_folder),
+            ),
             game_title: game.title.clone(),
             created_at: library::now(),
             groups: rev.groups.clone(),
@@ -5120,8 +5127,12 @@ pub(crate) fn sanitize_export_stem(raw: &str) -> String {
     }
 }
 
+pub(crate) fn export_extension(raw: bool) -> &'static str {
+    if raw { "zip" } else { "htsave.zip" }
+}
+
 fn export_filename(game: &LibraryGame, set_name: Option<&str>, raw_zip: bool) -> String {
-    let ext = if raw_zip { "zip" } else { "htsave" };
+    let ext = export_extension(raw_zip);
     let game_stem = sanitize_export_stem(&game.title);
     match set_name {
         Some(name) if !name.is_empty() && name != DEFAULT_SET_NAME => {
@@ -5484,6 +5495,27 @@ pub async fn save_export_interactive(
     .await
 }
 
+#[cfg(any(mobile, test))]
+struct ExportStage(PathBuf);
+
+#[cfg(any(mobile, test))]
+impl ExportStage {
+    fn create(cache: &Path) -> Reply<Self> {
+        let root = cache.join("save-exports");
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let path = root.join(new_random_id("export"));
+        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(any(mobile, test))]
+impl Drop for ExportStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) async fn export_interactive(
     app: AppHandle,
     filename: String,
@@ -5520,17 +5552,16 @@ pub(crate) async fn export_interactive(
     #[cfg(mobile)]
     {
         use tauri_plugin_storage::StorageExt;
-        let cache_dir = app
-            .path()
-            .app_cache_dir()
-            .map_err(|e| e.to_string())?
-            .join("save-exports");
-        let _ = fs::create_dir_all(&cache_dir);
-        let tmp_path = cache_dir.join(&filename);
-        let tmp_for_export = tmp_path.clone();
-        let bytes = tauri::async_runtime::spawn_blocking(move || export(&tmp_for_export))
-            .await
-            .map_err(|e| e.to_string())??;
+        let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        let name = filename.clone();
+        let (_stage, tmp_path, bytes) = tauri::async_runtime::spawn_blocking(move || {
+            let stage = ExportStage::create(&cache)?;
+            let path = stage.0.join(name);
+            let bytes = export(&path)?;
+            Ok::<_, String>((stage, path, bytes))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
         #[cfg(target_os = "ios")]
         {
@@ -5545,7 +5576,6 @@ pub(crate) async fn export_interactive(
         #[cfg(target_os = "android")]
         {
             let exported = app.storage().save_file(&tmp_path, &filename).await?;
-            let _ = fs::remove_file(&tmp_path);
             Ok(exported.map(|e| ExportOutcome {
                 label: e.label,
                 path: e.path,
@@ -5573,7 +5603,7 @@ fn export_games_into(
     raw_zip: bool,
 ) -> BatchExport {
     let _guard = saves::lock_profiles();
-    let ext = if raw_zip { "zip" } else { "htsave" };
+    let ext = export_extension(raw_zip);
     let mut out = BatchExport {
         count: 0,
         bytes: 0,
@@ -5676,27 +5706,18 @@ pub(crate) async fn export_batch_interactive(
     {
         use tauri_plugin_storage::StorageExt;
         let folder_name = format!("Hitode-Saves-{}", library::now());
-        let stage_dir = app
-            .path()
-            .app_cache_dir()
-            .map_err(|e| e.to_string())?
-            .join("save-exports")
-            .join(&folder_name);
-        fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-        let stage_for_work = stage_dir.clone();
-        let batch = tauri::async_runtime::spawn_blocking(move || export(&stage_for_work))
-            .await
-            .map_err(|e| e.to_string())??;
+        let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        let (stage, batch) = tauri::async_runtime::spawn_blocking(move || {
+            let stage = ExportStage::create(&cache)?;
+            let batch = export(&stage.0)?;
+            Ok::<_, String>((stage, batch))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         if batch.count == 0 {
-            let _ = fs::remove_dir_all(&stage_dir);
             return Err(batch.failed.join("\n"));
         }
-
-        let exported = app
-            .storage()
-            .export_folder(&stage_dir, &folder_name)
-            .await?;
-        let _ = fs::remove_dir_all(&stage_dir);
+        let exported = app.storage().export_folder(&stage.0, &folder_name).await?;
         Ok(exported.map(|e| BatchExportOutcome {
             count: batch.count,
             bytes: batch.bytes,
@@ -6031,6 +6052,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn export_errors_clean_only_their_own_stage() {
+        let root = unique_dir("export-stage");
+        let other = ExportStage::create(&root).unwrap();
+        let fail = || -> Reply<()> {
+            let stage = ExportStage::create(&root)?;
+            fs::write(stage.0.join("save.htsave.zip"), b"partial").unwrap();
+            Err("cancelled".into())
+        };
+        assert!(fail().is_err());
+        assert!(other.0.is_dir());
+        assert_eq!(fs::read_dir(root.join("save-exports")).unwrap().count(), 1);
+        drop(other);
+        fs::remove_dir_all(root).unwrap();
     }
 
     struct MockRegistry {
@@ -7171,9 +7209,17 @@ mod tests {
         })
         .unwrap();
 
+        crate::save_sync::set_work_key_override(&data, "g1", Some("manual:fixture")).unwrap();
+        assert!(export_filename(&game, None, false).ends_with(".htsave.zip"));
         let pkg = root.join("backup.htsave");
         let bytes = export_save_set_core(&game, None, &pkg, false, &roots, &reg).unwrap();
         assert!(bytes > 0);
+
+        let exported = load_import_source(std::slice::from_ref(&pkg), 932).unwrap();
+        assert_eq!(
+            exported.package.unwrap().work_key.as_deref(),
+            Some("manual:fixture")
+        );
 
         // Overwrite live disk and registry, then re-import the `.htsave` package.
         fs::write(game_dir.join("savedata/slot01.sav"), b"OVERWRITTEN").unwrap();

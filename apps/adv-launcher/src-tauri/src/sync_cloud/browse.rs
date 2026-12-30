@@ -501,7 +501,7 @@ impl Reader {
                 continue;
             }
             let stem = stem(&format!("{}_{}", h.work_key, h.set_name));
-            let ext = extension(raw);
+            let ext = save_sets::export_extension(raw);
             let mut name = format!("{stem}.{ext}");
             let mut suffix = 2;
             while !names.insert(name.to_lowercase())
@@ -537,10 +537,6 @@ fn stem(name: &str) -> String {
     }
 }
 
-fn extension(raw: bool) -> &'static str {
-    if raw { "zip" } else { "htsave.zip" }
-}
-
 #[tauri::command]
 pub(crate) async fn save_sync_cloud_browse(
     app: AppHandle,
@@ -574,7 +570,7 @@ pub(crate) async fn save_sync_cloud_export_interactive(
     let filename = format!(
         "{}.{}",
         stem(suggested_name.as_deref().unwrap_or(&work_key)),
-        extension(raw_zip)
+        save_sets::export_extension(raw_zip)
     );
     save_sets::export_interactive(app, filename, move |dest| {
         let reader = source.open(&data)?;
