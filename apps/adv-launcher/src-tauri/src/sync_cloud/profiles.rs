@@ -308,7 +308,7 @@ pub(super) fn remove(data: &Path, id: &str) -> Result<(), String> {
     forget(&dir)
 }
 
-fn forget(dir: &Path) -> Result<(), String> {
+pub(super) fn forget(dir: &Path) -> Result<(), String> {
     for file in [cloud_secrets_path(dir), cloud_config_path(dir)] {
         if let Err(e) = fs::remove_file(file)
             && e.kind() != io::ErrorKind::NotFound

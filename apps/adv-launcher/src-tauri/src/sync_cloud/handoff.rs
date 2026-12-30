@@ -128,8 +128,7 @@ pub(crate) fn accept(
             .iter()
             .position(|d| backend_identity_matches(&read_config(d).backend, &backend));
         let primary_target = !primary.enabled || (replace && i == 0);
-        // A matching extra already owns this destination. Do not duplicate it.
-        let target = existing.or_else(|| primary_target.then_some(0));
+        let target = if primary_target { Some(0) } else { existing };
         let mut new_id = None;
         let dir = if let Some(slot) = target {
             dirs[slot].clone()
@@ -165,7 +164,14 @@ pub(crate) fn accept(
             write_json_atomic(&profiles::index(data), &ids)
                 .map_err(|_| "Cannot save repositories")?;
             dirs.push(dir);
-        } else if existing.is_none() {
+        } else if primary_target && existing != Some(0) {
+            if let Some(slot) = existing {
+                // Retire the duplicate only after the protected primary is durable.
+                ids.remove(slot - 1);
+                write_json_atomic(&profiles::index(data), &ids)
+                    .map_err(|_| "Cannot save repositories")?;
+                profiles::forget(&dirs.remove(slot))?;
+            }
             prune_pending_for_other_destinations_unlocked(
                 data,
                 backend_identity_tag(&cfg.backend).as_deref(),

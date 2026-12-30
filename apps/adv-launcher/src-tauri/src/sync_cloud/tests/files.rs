@@ -660,4 +660,12 @@ fn smb_bundle_and_secondary_handoff() {
             .updated_count,
         2
     );
+    let id = profiles::members(&a.data_dir).unwrap().remove(0);
+    let (rows, bytes) = handoff::prepare(&a.data_dir, vec![Some(id)]).unwrap();
+    handoff::accept(&b.data_dir, &bytes, &rows, true).unwrap();
+    assert!(matches!(
+        read_config(&b.data_dir).backend,
+        CloudBackendConfig::WebDav { .. }
+    ));
+    assert!(profiles::members(&b.data_dir).unwrap().is_empty());
 }
