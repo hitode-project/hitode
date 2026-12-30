@@ -11,6 +11,20 @@
 //! hot method, which the machine tries first. Interfaces are the `u32` keys of
 //! [`adv_abi::com::InterfaceLayout::Win64`]. No method here returns a
 //! structure, so none takes a hidden return pointer.
+//!
+//! Methods a front has no entry for are answered by its Win32 handlers through
+//! the [`bridge`].
+pub(crate) mod bridge;
+mod lens;
+mod realm;
+
+#[cfg(feature = "gpu")]
+pub(crate) use realm::has_ended;
+pub(crate) use realm::{
+    Interfaces, Loan, SURFACES, describe_surface, forget, has_context, holds_surfaces, interfaces,
+    keep_exact_deadline, lend, mapped, named, reclaim, retain_surfaces, submitted_frame,
+};
+
 use adv_abi::com::Header64;
 use adv_abi::guest::ms_x64::{
     Arguments, Callee, Class, DirectBody64, Frame, Invocation, ReturnValue, Scalar,
@@ -22,12 +36,20 @@ use bytemuck::Pod;
 
 /// A process stopped at a method's first instruction.
 ///
-/// The guest's address space can be the very memory the environment's CPU sees
-/// below 4 GiB, so the two are lent one at a time.
+/// The guest's address space and the memory the environment's CPU sees are lent one
+/// at a time, since both can belong to one processor. They are apart all the same:
+/// a handler that needs both gets the first while the second is empty.
 pub trait Host {
     fn invocation(&mut self) -> Invocation<'_>;
     /// Its `thunk` must be the method's, which diagnostics name.
     fn env(&mut self) -> Env<'_>;
+    /// Where guest code enters a method directly, if the machine has such a place.
+    /// Without one, the method's vtable slots lead through the entry the process
+    /// first called, for [`dispatch`] to tell apart.
+    fn method(&mut self, module: &str, name: &str) -> Option<u64> {
+        let _ = (module, name);
+        None
+    }
 }
 
 /// A call an entry is answering.
@@ -40,14 +62,28 @@ pub type Entry = fn(&mut Call<'_>) -> Result<Outcome, MemoryError>;
 
 /// The entry for a method or export, named as the registry names it.
 pub fn lookup(module: &str, name: &str) -> Option<Entry> {
-    match module {
+    let entry = match module {
         "d3d11.dll" => crate::d3d11::win64(name),
         #[cfg(feature = "gpu")]
         "d3d9.dll" => crate::d3d9::win64(name),
         "dsound.dll" => crate::dsound::win64(name),
         "dxgi.dll" => crate::dxgi::win64(name),
         _ => None,
-    }
+    };
+    entry.or_else(|| bridge::lookup(module, name))
+}
+
+/// What the Win32 handlers of each front answer for 64-bit callers.
+fn fronts() -> impl Iterator<Item = &'static bridge::Front> {
+    [
+        &crate::d3d11::WIN64,
+        #[cfg(feature = "gpu")]
+        &crate::d3d9::WIN64,
+        &crate::ddraw::WIN64,
+        &crate::dsound::WIN64,
+        &crate::dxgi::WIN64,
+    ]
+    .into_iter()
 }
 
 /// The host body for a hot method, which answers without an environment or
@@ -60,23 +96,69 @@ pub fn body(module: &str, name: &str) -> Option<DirectBody64> {
     }
 }
 
-/// Run `entry` and [`settle`] what it asks for.
+/// Run `entry` and [`settle`] what it asks for. The guest also comes back here
+/// from a callback of the method, whose call then goes on.
 pub fn dispatch(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
+    if let Some((thunk, outcome)) = bridge::resume(host) {
+        return settle(&mut realm::Through { host, thunk }, outcome);
+    }
+    if let Some((thunk, entry)) = realm::arrived(host) {
+        let host = &mut realm::Through { host, thunk };
+        return match entry {
+            Some(entry) => answer(entry, host),
+            None => {
+                let env = host.env();
+                let name = &env.sys.thunks.get(thunk).name;
+                Some(Outcome::Fail(format!("{name} has no 64-bit entry")))
+            }
+        };
+    }
+    answer(entry, host)
+}
+
+fn answer(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
+    if let Err(error) = realm::enter(host) {
+        return Some(fault(error));
+    }
     let outcome = entry(&mut Call { host }).unwrap_or_else(fault);
     settle(host, outcome)
 }
 
-/// Return a finished call to its caller. Any other outcome is the machine's to
-/// carry out, and what its continuation answers comes back here.
-pub fn settle(host: &mut dyn Host, outcome: Outcome) -> Option<Outcome> {
-    let value = match outcome {
-        Outcome::Return(value) => ReturnValue::scalar(value),
-        Outcome::Return64(value) => ReturnValue::scalar(value),
-        Outcome::ReturnF32(value) => ReturnValue::scalar(value),
-        Outcome::ReturnF64(value) => ReturnValue::scalar(value),
-        unfinished => return Some(unfinished),
+/// Return a finished call to its caller, or leave the guest at the callback the
+/// call asks for, which gives `None`.
+///
+/// Any other outcome is the machine's to carry out. Once it has, it runs the
+/// outcome's continuation, on the thread that made the call, with
+/// [`env`](Host::env) of a host that has not moved, and settles what that answers
+/// here. A handler's continuation needs its caller's memory, so all this one does
+/// is ask to be settled. The time of a [`Block`](Outcome::Block) is exact, and
+/// waiting beyond it for a timer tick is the machine's choice. A machine that
+/// drops a continuation cancels its call, and nothing of it is left.
+pub fn settle(host: &mut dyn Host, mut outcome: Outcome) -> Option<Outcome> {
+    let result = loop {
+        outcome = match outcome {
+            Outcome::Call { .. } => match bridge::transfer(host, outcome) {
+                Ok(bridge::Transfer::Entered) => return None,
+                Ok(bridge::Transfer::Answered(outcome)) => outcome,
+                Ok(bridge::Transfer::Declined(outcome)) => break Err(outcome),
+                Err(error) => return Some(fault(error)),
+            },
+            Outcome::Return(value) => break Ok(ReturnValue::scalar(value)),
+            Outcome::Return64(value) => break Ok(ReturnValue::scalar(value)),
+            Outcome::ReturnF32(value) => break Ok(ReturnValue::scalar(value)),
+            Outcome::ReturnF64(value) => break Ok(ReturnValue::scalar(value)),
+            Outcome::Fail(_) => return Some(outcome),
+            unfinished => break Err(unfinished),
+        };
     };
-    host.invocation().finish(Some(value)).err().map(fault)
+    // Other threads run while a call waits, and may find what it made so far.
+    if let Err(error) = realm::publish(host) {
+        return Some(fault(error));
+    }
+    match result {
+        Ok(value) => host.invocation().finish(Some(value)).err().map(fault),
+        Err(unfinished) => Some(unfinished),
+    }
 }
 
 fn fault(error: MemoryError) -> Outcome {

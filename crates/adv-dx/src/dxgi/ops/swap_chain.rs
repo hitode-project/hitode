@@ -331,7 +331,7 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
             if flags & 8 != 0 {
                 return Ok(Outcome::Return(0x887a000a));
             }
-            env.sys.keep_exact_deadline();
+            crate::win64::keep_exact_deadline(env.sys);
             return Ok(Outcome::block(Wait::Until(deadline), move |env, _| {
                 present(env, this, interval, flags)
             }));
@@ -357,7 +357,7 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
                         ));
                     }
                     let deadline = now + 1000;
-                    env.sys.keep_exact_deadline();
+                    crate::win64::keep_exact_deadline(env.sys);
                     return Ok(Outcome::block(Wait::Until(deadline), move |env, _| {
                         present(env, this, interval, flags)
                     }));

@@ -9,7 +9,7 @@ const IID_DECLARATION: Iid = [
     0x9c, 0xc5, 0x13, 0xdd, 0xfa, 0x36, 0x98, 0x40, 0xa8, 0xfb, 0xc7, 0xed, 0x39, 0xdc, 0x85, 0x46,
 ];
 /// MAXD3DDECLLENGTH elements plus the D3DDECL_END terminator.
-const MAX_ELEMENTS: usize = 65;
+pub(super) const MAX_ELEMENTS: usize = 65;
 
 pub(super) struct Declaration {
     pub pointer: u32,
@@ -39,7 +39,7 @@ unknown!(
     "IDirect3DVertexDeclaration9::AddRef",
     "IDirect3DVertexDeclaration9::Release"
 );
-fn declaration<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Declaration> {
+pub(super) fn declaration<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Declaration> {
     match com(env).get::<Payload>(&env.sys.objects, pointer)? {
         Payload::Declaration(declaration) => Some(declaration),
         _ => None,
@@ -55,7 +55,7 @@ pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Opti
     let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
     (com(env).references(&env.sys.objects, id)? == 0).then_some(device)
 }
-fn end(element: &[u8; 8]) -> bool {
+pub(super) fn end(element: &[u8; 8]) -> bool {
     element[..2] == [0xff, 0]
 }
 fn valid(element: &[u8; 8]) -> bool {

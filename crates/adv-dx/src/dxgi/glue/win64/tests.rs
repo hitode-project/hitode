@@ -4,7 +4,8 @@ use super::*;
 use crate::dxgi::object::{Kind, Object};
 use crate::dxgi::state::Owner;
 use crate::dxgi::swap::{Buffers, Services, Window};
-use crate::win64::tests::{Arg, DATA, Guest, UNMAPPED, args, check_registered, methods, slot};
+use crate::win64::tests::{Arg, CALLBACK, DATA, Guest, UNMAPPED, args, check_registered, slot};
+use adv_abi::com::Header64;
 use adv_cpu::JitCpu;
 use adv_gpu::Caps;
 use adv_machine::Ext;
@@ -154,18 +155,21 @@ fn guest_with_limits(limits: adv_machine::ObjectLimits) -> (Guest, u32) {
         exhausted: false,
         presents: Vec::new(),
     });
-    m.ext.insert(Services {
-        reported_build: 19045,
-        buffers: &Device,
-        window: |_, _, window| {
-            (window == WINDOW).then_some(Window {
-                client: [640, 480],
-                minimized: false,
-            })
+    crate::dxgi::glue::install_swap_chains(
+        &mut m,
+        Services {
+            reported_build: 19045,
+            buffers: &Device,
+            window: |_, _, window| {
+                (window == WINDOW).then_some(Window {
+                    client: [640, 480],
+                    minimized: false,
+                })
+            },
+            resize: |_, _, _, _| Outcome::Return(0),
+            completed: None,
         },
-        resize: |_, _, _, _| Outcome::Return(0),
-        completed: None,
-    });
+    );
     let mut guest = Guest::new(m);
     let origin = ops::FactoryOrigin::Device;
     let factory = ops::create_factory(&mut host(&mut guest), origin, IID_IDXGIFACTORY1).unwrap();
@@ -228,7 +232,6 @@ fn chain_guest() -> (Guest, u64) {
     guest.put(DESC, desc());
     assert_eq!(factory_call(&mut guest, factory, DEVICE, DESC, OUT), 0);
     let chain = guest.get::<u64>(OUT);
-    guest.publish(chain as u32, "dxgi.dll", methods("IDXGISwapChain2"));
     (guest, chain)
 }
 
@@ -621,4 +624,231 @@ fn an_output_or_adapter_without_a_reference_to_give_is_not_handed_out() {
     chain_mut(env, chain).unwrap().target = output;
     assert_eq!(chains::fullscreen_output(env, chain), refused);
     assert_eq!(owned(env, &[adapter, output]), before);
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn adapters_and_outputs_describe_themselves_in_64_bit_records() {
+    let (mut guest, factory) = guest();
+    let mut call = |name: &str, arguments: &[Arg]| guest.call("dxgi.dll", name, arguments);
+    let factory = u64::from(factory);
+    let first = args![factory, 0u32, OUT];
+    assert_eq!(call("IDXGIFactory7::EnumAdapters1", first), 0);
+    let beyond = args![factory, 99u32, OUT + 8];
+    assert_eq!(call("IDXGIFactory7::EnumAdapters1", beyond), 0x887a_0002);
+    let adapter = guest.get::<u64>(OUT);
+    assert!(adapter != 0 && adapter >> 32 == 0);
+    guest.put(SCRATCH, [JUNK; 40]);
+    let describe = "IDXGIAdapter4::GetDesc1";
+    assert_eq!(guest.call("dxgi.dll", describe, args![adapter, SCRATCH]), 0);
+    // Three SIZE_Ts between the identity and the LUID, then flags.
+    let sizes = guest.get::<[u64; 3]>(SCRATCH + 272);
+    assert!(sizes.iter().all(|size| size >> 32 == 0), "{sizes:x?}");
+    assert_eq!(guest.get::<u64>(SCRATCH + 312), JUNK);
+
+    let first = args![adapter, 0u32, OUT];
+    let outputs = guest.call("dxgi.dll", "IDXGIAdapter4::EnumOutputs", first);
+    assert_eq!(outputs, 0);
+    let output = guest.get::<u64>(OUT);
+    let mut call = |name: &str, arguments: &[Arg]| {
+        let arguments = [args![output], arguments].concat();
+        let name = format!("IDXGIOutput6::{name}");
+        guest.call("dxgi.dll", &name, &arguments)
+    };
+    assert_eq!(call("GetDesc", args![SCRATCH]), 0);
+    let (count, modes) = (OUT + 8, SCRATCH + 0x100);
+    let list = args![28u32, 0u32, count, 0u64];
+    assert_eq!(call("GetDisplayModeList", list), 0);
+    let list = args![28u32, 0u32, count, modes];
+    let answers = [
+        call("GetDisplayModeList", list),
+        call("GetDisplayModeList", list),
+    ];
+    assert_eq!(answers, [0; 2]);
+    let monitor = guest.get::<u64>(SCRATCH + 88);
+    assert!(monitor != 0 && monitor != JUNK, "{monitor:#x}");
+    let total = guest.get::<u32>(count);
+    assert!(total > 0);
+    let last = modes + 28 * u64::from(total - 1);
+    assert_eq!(guest.get::<DXGI_MODE_DESC>(last).Format, 28);
+    guest.put(count, total - 1);
+    let short = guest.call(
+        "dxgi.dll",
+        "IDXGIOutput6::GetDisplayModeList",
+        args![output, 28u32, 0u32, count, modes],
+    );
+    assert_eq!(short, Error::MoreData.hresult());
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn private_interfaces_are_64_bit_pointers() {
+    let (mut guest, factory) = guest();
+    let factory = u64::from(factory);
+    let (size, data) = (OUT + 8, SCRATCH);
+    let interface = SCRATCH + 0x100;
+    let vtable = GuestPtr64::new(interface + 0x20);
+    let counter = GuestPtr64::default();
+    guest.put(interface, Header64 { vtable, counter });
+    guest.put(interface + 0x20, [CALLBACK, CALLBACK + 1, CALLBACK + 2]);
+    guest.put(IID, [0xfdu8; 16]);
+    let set = "IDXGIFactory7::SetPrivateDataInterface";
+    let get = "IDXGIFactory7::GetPrivateData";
+    let expect = |guest: &mut Guest, name: &str, arguments: &[Arg], method: u64| {
+        assert!(guest.outcome("dxgi.dll", name, arguments).is_none());
+        let (code, given) = guest.entered_code();
+        assert_eq!((code, given[0]), (CALLBACK + method, interface), "{name}");
+        assert_eq!(guest.answer(5), Some(0), "{name}");
+    };
+    expect(&mut guest, set, args![factory, IID, interface], 1);
+    let read = args![factory, IID, size, data];
+    guest.put(size, 7u32);
+    let short = guest.call("dxgi.dll", get, read);
+    assert_eq!(short, Error::MoreData.hresult());
+    assert_eq!(guest.get::<u32>(size), 8);
+    guest.put(data, [JUNK; 2]);
+    expect(&mut guest, get, read, 1);
+    assert_eq!(guest.get::<[u64; 2]>(data), [interface, JUNK]);
+    // Null takes the interface away.
+    expect(&mut guest, set, args![factory, IID, 0u64], 2);
+    let missing = guest.call("dxgi.dll", get, read);
+    assert_eq!(missing, Error::NotFound.hresult());
+}
+
+/// The hardware adapter's output, and the adapter.
+fn output(guest: &mut Guest, factory: u32) -> (u64, u64) {
+    let first = args![u64::from(factory), 0u32, OUT];
+    let name = "IDXGIFactory7::EnumAdapters1";
+    assert_eq!(guest.call("dxgi.dll", name, first), 0);
+    let adapter = guest.get::<u64>(OUT);
+    let name = "IDXGIAdapter4::EnumOutputs";
+    let first = args![adapter, 0u32, OUT];
+    assert_eq!(guest.call("dxgi.dll", name, first), 0);
+    (guest.get(OUT), adapter)
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn every_interface_has_a_64_bit_table() {
+    let (mut guest, factory) = guest();
+    let (output, adapter) = output(&mut guest, factory);
+    guest.put(DESC, desc());
+    assert_eq!(factory_call(&mut guest, factory, DEVICE, DESC, OUT), 0);
+    let chain = guest.get::<u64>(OUT);
+    for (this, iid) in [
+        (u64::from(factory), IID_IDXGIFACTORY1),
+        (adapter, IID_IDXGIOBJECT),
+        (output, IID_IDXGIOBJECT),
+        (chain, IID_IDXGIOBJECT),
+    ] {
+        let before = guest.check_interface(this);
+        guest.put(IID, iid);
+        guest.put(OUT, JUNK);
+        assert_eq!(guest.method(this, 0, args![IID, OUT]), 0);
+        let alias = guest.get::<u64>(OUT);
+        assert_eq!(guest.check_interface(alias), before + 1);
+        assert_eq!(guest.method(alias, 2, &[]), before);
+        // A reference an output has no room for is not taken.
+        let fixed = guest.read_only(JUNK);
+        assert_ne!(guest.method(this, 0, args![IID, fixed]), 0);
+        assert_eq!(guest.check_interface(this), before);
+    }
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn a_duplication_nobody_can_get_leaves_the_output_free() {
+    let (mut guest, factory) = guest();
+    let (output, _) = output(&mut guest, factory);
+    let fixed = guest.read_only(JUNK);
+    let before = owned(&host(&mut guest), &[output as u32]);
+    let duplicate = |guest: &mut Guest, out: u64| {
+        let duplicate = args![output, u64::from(DEVICE), out];
+        guest.call("dxgi.dll", "IDXGIOutput6::DuplicateOutput", duplicate)
+    };
+    for out in [fixed, UNMAPPED, 0] {
+        assert_ne!(duplicate(&mut guest, out), 0);
+        assert_eq!(owned(&host(&mut guest), &[output as u32]), before);
+    }
+    assert_eq!(duplicate(&mut guest, OUT), 0);
+    let duplicate = guest.get::<u64>(OUT);
+    guest.check_interface(duplicate);
+}
+
+// spec: GFX-DXGI-1
+#[cfg(feature = "gpu")]
+#[test]
+fn a_frame_that_is_yet_to_come_is_waited_for() {
+    use crate::win64::settle;
+    use adv_machine::{Resume, Wait, WakeReason};
+    let (mut guest, factory) = guest();
+    let (output, _) = output(&mut guest, factory);
+    let name = "IDXGIOutput6::DuplicateOutput";
+    let duplicate = args![output, u64::from(DEVICE), OUT];
+    assert_eq!(guest.call("dxgi.dll", name, duplicate), 0);
+    let duplication = guest.get::<u64>(OUT);
+    // A capture whose frame never comes.
+    let (_frames, capture) = std::sync::mpsc::channel();
+    let env = &mut host(&mut guest);
+    let Kind::Duplication(state) = &mut ops::object_mut(env, duplication as u32).unwrap().kind
+    else {
+        unreachable!()
+    };
+    state.capture = Some(((0, 0), capture));
+    // The threads of a 64-bit process are none of the machine's contexts.
+    assert!(env.sys.contexts.is_empty());
+
+    let (info, out) = (SCRATCH, OUT);
+    let start = env.sys.clock.now_us();
+    guest.put(out, JUNK);
+    let acquire = args![duplication, 2u32, info, out];
+    let name = "IDXGIOutputDuplication::AcquireNextFrame";
+    let mut outcome = guest.outcome("dxgi.dll", name, acquire);
+    // It looks again each millisecond, up to the time its caller gave it.
+    for passed in [1000, 2000] {
+        let Some(Outcome::Block { wait, then, .. }) = outcome else {
+            panic!("a frame is there before it is made");
+        };
+        assert!(matches!(wait, Wait::Until(at) if at == start + passed));
+        assert_eq!(guest.get::<u64>(out), 0);
+        let env = &mut host(&mut guest);
+        env.sys.clock.advance_to(start + passed);
+        let resumed = then(env, Resume::Woke(WakeReason::Timeout));
+        outcome = settle(&mut guest, resumed);
+    }
+    assert!(outcome.is_none());
+    let answer = guest.state.regs[adv_abi::guest::ms_x64::Gpr::Rax as usize];
+    assert_eq!(answer as u32, Error::WaitTimeout.hresult());
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn guest_code_finds_the_private_data_it_is_asked_to_count() {
+    let (mut guest, factory) = guest();
+    let factory = u64::from(factory);
+    let (size, data, interface) = (OUT + 8, SCRATCH, SCRATCH + 0x100);
+    let vtable = GuestPtr64::new(interface + 0x20);
+    let counter = GuestPtr64::default();
+    guest.put(interface, Header64 { vtable, counter });
+    guest.put(interface + 0x20, [CALLBACK; 3]);
+    guest.put(IID, [0xfdu8; 16]);
+    let set = args![factory, IID, interface];
+    let name = "IDXGIFactory7::SetPrivateDataInterface";
+    assert!(guest.outcome("dxgi.dll", name, set).is_none());
+    assert_eq!(guest.answer(2), Some(0));
+
+    guest.put(size, 16u32);
+    guest.put(data, [JUNK; 2]);
+    let get = args![factory, IID, size, data];
+    let name = "IDXGIFactory7::GetPrivateData";
+    assert!(guest.outcome("dxgi.dll", name, get).is_none());
+    assert_eq!(guest.entered_code().0, CALLBACK);
+    // Its AddRef finds both outputs written, and what it leaves there stays.
+    assert_eq!(guest.get::<u32>(size), 8);
+    assert_eq!(guest.get::<[u64; 2]>(data), [interface, JUNK]);
+    guest.put(size, 99u32);
+    guest.put(data, [1u64, 2]);
+    assert_eq!(guest.answer(3), Some(0));
+    assert_eq!(guest.get::<u32>(size), 99);
+    assert_eq!(guest.get::<[u64; 2]>(data), [1, 2]);
 }

@@ -285,6 +285,13 @@ impl Parameters {
     }
 }
 
+/// How many DWORDs the parameters of the effect object at `pointer` take.
+pub(super) fn parameter_words(e: &Env<'_>, pointer: u32) -> Option<u64> {
+    let com = e.ext.get::<Sound>().com;
+    let object = com.get::<Object>(&e.sys.objects, pointer)?;
+    Some(object.effect.as_ref()?.words.len() as u64)
+}
+
 /// Set or get all parameters of the effect object at `pointer`.
 pub(super) fn method(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, CallError> {
     let data = e.arg(1);

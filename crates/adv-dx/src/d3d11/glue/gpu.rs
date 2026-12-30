@@ -146,11 +146,7 @@ impl Execution {
         let generation = wake.generation();
         let mut progress = false;
         self.present_waits.retain_mut(|wait| {
-            if sys
-                .contexts
-                .get(wait.context as usize)
-                .is_none_or(|context| context.is_done())
-            {
+            if crate::win64::has_ended(sys, wait.context) {
                 sys.objects.close(wait.event);
                 return false;
             }
@@ -485,7 +481,7 @@ pub(super) fn unmap_buffer(env: &mut Env<'_>, pointer: u32, subresource: u32) ->
         .unwrap()
         .mapping()
         .unwrap()
-        .unmap_buffer();
+        .unmap(0);
     if !resource.bind().contains(Bind::CONSTANT) || null_device(env)? {
         return Ok(());
     }
@@ -980,7 +976,14 @@ struct Location {
 
 impl Location {
     fn new(env: &Env<'_>, pointer: u32, subresource: u32) -> Result<Self, Error> {
-        let resource = description(env, pointer)?;
+        Self::of(env, env.arg(0), (pointer, subresource))
+    }
+
+    /// [`Self::new`] for a caller that holds its context as a value.
+    fn of(env: &Env<'_>, context: u32, (pointer, subresource): (u32, u32)) -> Result<Self, Error> {
+        let resource = context::bindings::owned(env, context, pointer)
+            .and_then(Object::resource)
+            .ok_or(Error::InvalidArgument)?;
         if subresource >= resource.subresources() {
             return Err(Error::InvalidArgument);
         }
@@ -1435,64 +1438,170 @@ pub(super) fn update_resource(env: &mut Env<'_>) -> Result<(), Error> {
 /// read, rereading its arguments.
 fn note_update(env: &Env<'_>) -> Result<(), Error> {
     let destination = Location::new(env, env.arg(1), env.arg(2))?;
-    let Resource::Texture(texture) = destination.resource else {
-        return Ok(());
-    };
     let (area, data, row_pitch) = (env.arg(3), env.arg(4), env.arg(5));
     let (origin, size) = if area == 0 {
         ([0; 3], destination.extent())
     } else {
         box_extent(read(env, area)?)
     };
-    if let Some(mut plane) = texture_plane(texture, destination.subresource, data, row_pitch) {
-        plane.size = [size[0] as i32, size[1] as i32];
-        let write = key(env, destination.pointer, destination.subresource);
-        let rect = Rect {
-            x: origin[0],
-            y: origin[1],
-            w: size[0],
-            h: size[1],
-        };
-        crate::text::uploaded(env, plane, write, rect);
-    }
+    let update = Update {
+        destination,
+        origin,
+        size,
+    };
+    update.note(env, data, row_pitch);
     Ok(())
+}
+
+/// The part of a subresource an UpdateSubresource replaces.
+#[derive(Clone, Copy)]
+pub(super) struct Update {
+    destination: Location,
+    origin: [u32; 3],
+    size: [u32; 3],
+}
+
+/// The pixels of an [`Update`].
+pub(super) enum Pixels {
+    /// Rows a Win32 caller laid out.
+    Guest {
+        data: u32,
+        row_pitch: u32,
+        slice_pitch: u32,
+    },
+    /// Rows with nothing between them, already read from the caller.
+    Packed(Vec<u8>),
+}
+
+impl Update {
+    /// Validate an update of `target`, or `None` where nothing is to change.
+    pub(super) fn new(
+        env: &Env<'_>,
+        context: u32,
+        target: (u32, u32),
+        area: Option<D3D11_BOX>,
+    ) -> Result<Option<Self>, Error> {
+        if null_context(env, context)? {
+            return Ok(None);
+        }
+        let destination = Location::of(env, context, target)?;
+        let extent = destination.extent();
+        let (origin, size) = area.map_or(([0; 3], extent), box_extent);
+        if size.contains(&0) {
+            return Ok(None);
+        }
+        if (0..3).any(|i| {
+            origin[i]
+                .checked_add(size[i])
+                .is_none_or(|end| end > extent[i])
+        }) || destination.resource.usage() != Usage::Default
+        {
+            return Err(Error::InvalidArgument);
+        }
+        if let Resource::Texture(texture) = destination.resource
+            && !aligned_box(texture, extent, origin, size)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(Some(Self {
+            destination,
+            origin,
+            size,
+        }))
+    }
+
+    /// Note for text records that a completed update read its pixels at `data`.
+    pub(super) fn note(&self, env: &Env<'_>, data: u32, row_pitch: u32) {
+        let Self {
+            destination,
+            origin,
+            size,
+        } = *self;
+        let Resource::Texture(texture) = destination.resource else {
+            return;
+        };
+        if let Some(mut plane) = texture_plane(texture, destination.subresource, data, row_pitch) {
+            plane.size = [size[0] as i32, size[1] as i32];
+            let write = key(env, destination.pointer, destination.subresource);
+            let rect = Rect {
+                x: origin[0],
+                y: origin[1],
+                w: size[0],
+                h: size[1],
+            };
+            crate::text::uploaded(env, plane, write, rect);
+        }
+    }
+
+    /// Bytes in a row, rows in a slice, and slices.
+    pub(super) fn layout(&self) -> [u64; 3] {
+        update_layout(self.destination.resource, self.size)
+    }
+}
+
+fn update_layout(resource: Resource, size: [u32; 3]) -> [u64; 3] {
+    let Resource::Texture(texture) = resource else {
+        return [size[0].into(), 1, 1];
+    };
+    let format = texture.format();
+    let units = u64::from(size[0].div_ceil(format.alignment[0].into()));
+    let rows = size[1].div_ceil(format.alignment[1].into());
+    let row = units * u64::from(format.aligned_unit_bytes);
+    [row, rows.into(), size[2].into()]
+}
+
+/// The bytes from the first to the last that an update of `size` reads.
+pub(super) fn update_span(
+    resource: Resource,
+    size: [u32; 3],
+    (row_pitch, slice_pitch): (u32, u32),
+) -> Option<u32> {
+    let [row, rows, slices] = update_layout(resource, size);
+    let above = rows.checked_sub(1)?.checked_mul(row_pitch.into())?;
+    let before = slices.checked_sub(1)?.checked_mul(slice_pitch.into())?;
+    let bytes = above.checked_add(before)?.checked_add(row)?;
+    u32::try_from(bytes).ok()
 }
 
 fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let destination = Location::new(env, env.arg(1), env.arg(2))?;
     let area = env.arg(3);
-    let data = env.arg(4);
-    let (row_pitch, slice_pitch) = (env.arg(5), env.arg(6));
-    let (origin, size) = if area == 0 {
-        ([0; 3], destination.extent())
-    } else {
-        box_extent(read(env, area)?)
-    };
-    if size.contains(&0) {
+    let area = (area != 0).then(|| read(env, area)).transpose()?;
+    let target = (env.arg(1), env.arg(2));
+    let Some(update) = Update::new(env, env.arg(0), target, area)? else {
         return Ok(());
-    }
+    };
+    let pixels = Pixels::Guest {
+        data: env.arg(4),
+        row_pitch: env.arg(5),
+        slice_pitch: env.arg(6),
+    };
+    upload(env, update, pixels)
+}
+
+pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Result<(), Error> {
+    let [row, rows, slices] = update.layout();
+    let Update {
+        destination,
+        origin,
+        size,
+    } = update;
     let extent = destination.extent();
-    if (0..3).any(|i| {
-        origin[i]
-            .checked_add(size[i])
-            .is_none_or(|end| end > extent[i])
-    }) || destination.resource.usage() != Usage::Default
-    {
-        return Err(Error::InvalidArgument);
-    }
-    if let Resource::Texture(texture) = destination.resource
-        && !aligned_box(texture, extent, origin, size)
-    {
-        return Err(Error::InvalidArgument);
-    }
     if destination.resource.bind().contains(Bind::CONSTANT) {
         let cpu = &*env.cpu;
-        let source = execution(env.ext)?.gpu.uniform_window(size[0], |out| {
-            cpu.read(data, out).map_err(|_| Error::InvalidArgument)
-        })?;
+        let source = execution(env.ext)?
+            .gpu
+            .uniform_window(size[0], |out| match &pixels {
+                Pixels::Guest { data, .. } => {
+                    cpu.read(*data, out).map_err(|_| Error::InvalidArgument)
+                }
+                Pixels::Packed(bytes) => {
+                    out.copy_from_slice(bytes);
+                    Ok(())
+                }
+            })?;
         if size == extent {
             replace_constants(env, destination.pointer, source);
             return Ok(());
@@ -1514,7 +1623,10 @@ fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
     let backing = destination.acquire(env, !whole)?;
     let transfer = match (&backing, destination.resource) {
         (Backing::Buffer(buffer), Resource::Buffer(_)) => {
-            let bytes = array::<u8>(env, data, size[0])?;
+            let bytes = match pixels {
+                Pixels::Guest { data, .. } => array::<u8>(env, data, size[0])?,
+                Pixels::Packed(bytes) => bytes,
+            };
             let source = resource::upload(
                 &execution(env.ext)?.gpu,
                 &bytes,
@@ -1531,27 +1643,32 @@ fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
             })
         }
         (_, Resource::Texture(texture)) => {
-            let format = texture.format();
-            let row = size[0].div_ceil(u32::from(format.alignment[0]))
-                * u32::from(format.aligned_unit_bytes);
-            let rows = size[1].div_ceil(u32::from(format.alignment[1]));
-            let row_len = row as usize;
-            let total = (size[2] as usize)
-                .checked_mul(rows as usize)
-                .and_then(|n| n.checked_mul(row_len))
-                .ok_or(Error::InvalidArgument)?;
-            let mut packed = vec![0u8; total];
-            let mut dst = 0usize;
-            for z in 0..size[2] {
-                for y in 0..rows {
-                    let offset =
-                        u64::from(z) * u64::from(slice_pitch) + u64::from(y) * u64::from(row_pitch);
-                    let addr = u32::try_from(u64::from(data) + offset)
-                        .map_err(|_| Error::InvalidArgument)?;
-                    read_bytes_into(env, addr, &mut packed[dst..dst + row_len])?;
-                    dst += row_len;
+            let packed = match pixels {
+                Pixels::Packed(bytes) => bytes,
+                Pixels::Guest {
+                    data,
+                    row_pitch,
+                    slice_pitch,
+                } => {
+                    let row_len = row as usize;
+                    let total = (slices as usize)
+                        .checked_mul(rows as usize)
+                        .and_then(|n| n.checked_mul(row_len))
+                        .ok_or(Error::InvalidArgument)?;
+                    let mut packed = vec![0u8; total];
+                    let mut dst = 0usize;
+                    for z in 0..slices {
+                        for y in 0..rows {
+                            let offset = z * u64::from(slice_pitch) + y * u64::from(row_pitch);
+                            let addr = u32::try_from(u64::from(data) + offset)
+                                .map_err(|_| Error::InvalidArgument)?;
+                            read_bytes_into(env, addr, &mut packed[dst..dst + row_len])?;
+                            dst += row_len;
+                        }
+                    }
+                    packed
                 }
-            }
+            };
             backing.upload_texture(
                 &execution(env.ext)?.gpu,
                 texture,

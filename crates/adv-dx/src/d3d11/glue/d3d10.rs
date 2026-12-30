@@ -297,24 +297,27 @@ fn invoke(
     })
 }
 
+/// The context the methods of `device` go to, or `None` while the state of
+/// another version is active, when they do nothing.
+pub(super) fn active_context(env: &Env<'_>, device: u32) -> Result<Option<u32>, Error> {
+    let context = ops::object(env, table(env), device)?
+        .immediate()
+        .ok_or(Error::InvalidArgument)?;
+    let immediate = ops::object(env, table(env), context)?
+        .context_data()
+        .ok_or(Error::InvalidArgument)?;
+    Ok((immediate.active_state == 0 || immediate.d3d10).then_some(context))
+}
+
 fn context_call(env: &mut Env<'_>, method: &'static str) -> Outcome {
     let mut args = arguments(env);
-    let table = table(env);
-    args[0] = table
-        .get(&env.sys.objects, args[0])
-        .unwrap()
-        .immediate()
-        .unwrap();
+    args[0] = match active_context(env, args[0]) {
+        Ok(Some(context)) => context,
+        Ok(None) => return Outcome::Return(0),
+        Err(error) => return Outcome::Return(error.hresult()),
+    };
     let mut outputs = [(0, 0); 2];
     let mut scratch = 0;
-    let immediate = table
-        .get(&env.sys.objects, args[0])
-        .unwrap()
-        .context_data()
-        .unwrap();
-    if immediate.active_state != 0 && !immediate.d3d10 {
-        return Outcome::Return(0);
-    }
     match method {
         "VSSetShader" | "PSSetShader" | "GSSetShader" | "VSGetShader" | "PSGetShader"
         | "GSGetShader" => {
@@ -346,7 +349,8 @@ fn context_call(env: &mut Env<'_>, method: &'static str) -> Outcome {
             outputs[0] = (args[2], args[1]);
             let offsets = args.pop().unwrap();
             if offsets != 0 {
-                let values = immediate.state.groups().so.offsets;
+                let immediate = table(env).get(&env.sys.objects, args[0]).unwrap();
+                let values = immediate.context_data().unwrap().state.groups().so.offsets;
                 let _ = context::output_array(env, offsets, &values[..args[1].min(4) as usize]);
             }
         }
@@ -431,6 +435,7 @@ fn child_device(env: &mut Env<'_>) -> Outcome {
     let pointer = env.arg(0);
     let out = env.arg(1);
     call((|| {
+        write(env, out, 0u32)?;
         let device = table
             .get(&env.sys.objects, pointer)
             .unwrap()
@@ -446,6 +451,7 @@ fn child_resource(env: &mut Env<'_>) -> Outcome {
     let pointer = env.arg(0);
     let out = env.arg(1);
     call((|| {
+        write(env, out, 0u32)?;
         let (resource, _) = table
             .get(&env.sys.objects, pointer)
             .unwrap()
@@ -563,20 +569,7 @@ fn device_call(env: &mut Env<'_>, method: &'static str) -> Outcome {
         Ok(match method {
             "CreateBuffer" => {
                 let desc: D3D10_BUFFER_DESC = read(env, args[1])?;
-                Some((
-                    1,
-                    temporary(
-                        env,
-                        bytemuck::bytes_of(&D3D11_BUFFER_DESC {
-                            ByteWidth: desc.ByteWidth,
-                            Usage: desc.Usage,
-                            BindFlags: desc.BindFlags,
-                            CPUAccessFlags: desc.CPUAccessFlags,
-                            MiscFlags: resource_flags_11(desc.MiscFlags),
-                            StructureByteStride: 0,
-                        }),
-                    )?,
-                ))
+                Some((1, temporary(env, bytemuck::bytes_of(&buffer_11(desc)))?))
             }
             "CreateTexture1D" => {
                 let mut desc: D3D11_TEXTURE1D_DESC = read(env, args[1])?;
@@ -714,6 +707,11 @@ fn map_resource(env: &mut Env<'_>) -> Outcome {
         (env.arg(1), env.arg(2), env.arg(3), env.arg(4))
     };
     call((|| {
+        match kind {
+            None | Some(TextureKind::D1) => writable::<u32>(env, out),
+            Some(TextureKind::D2) => writable::<D3D10_MAPPED_TEXTURE2D>(env, out),
+            Some(TextureKind::D3) => writable::<D3D10_MAPPED_TEXTURE3D>(env, out),
+        }?;
         let mapped = context::map_subresource(env, pointer, subresource, mode, flags)?;
         match kind {
             None | Some(TextureKind::D1) => write(env, out, mapped.pData),
@@ -861,7 +859,18 @@ fn blend_description1(env: &mut Env<'_>) -> Outcome {
     ))
 }
 
-fn resource_flags_11(flags: u32) -> u32 {
+pub(super) fn buffer_11(desc: D3D10_BUFFER_DESC) -> D3D11_BUFFER_DESC {
+    D3D11_BUFFER_DESC {
+        ByteWidth: desc.ByteWidth,
+        Usage: desc.Usage,
+        BindFlags: desc.BindFlags,
+        CPUAccessFlags: desc.CPUAccessFlags,
+        MiscFlags: resource_flags_11(desc.MiscFlags),
+        StructureByteStride: 0,
+    }
+}
+
+pub(super) fn resource_flags_11(flags: u32) -> u32 {
     (flags & !0x30) | ((flags & 0x30) << 4)
 }
 

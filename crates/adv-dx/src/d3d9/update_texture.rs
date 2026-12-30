@@ -441,12 +441,7 @@ pub(super) fn reap_cancelled(env: &mut Env<'_>) {
     let cancelled: Vec<_> = transfers
         .active
         .iter()
-        .filter(|t| {
-            env.sys
-                .contexts
-                .get(t.context as usize)
-                .is_none_or(|c| c.is_done())
-        })
+        .filter(|t| crate::win64::has_ended(env.sys, t.context))
         .map(|t| t.destination)
         .collect();
     for destination in cancelled {

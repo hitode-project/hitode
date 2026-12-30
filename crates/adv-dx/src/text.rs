@@ -25,6 +25,30 @@ pub(crate) fn resource(key: ResourceKey) -> Store {
     })
 }
 
+/// The guest thread that calls, or zero for one of a 64-bit process, which none
+/// of the machine's contexts stands for.
+fn thread(env: &Env<'_>) -> u32 {
+    if crate::win64::has_context(env.sys) {
+        text_records::thread(env)
+    } else {
+        0
+    }
+}
+
+/// Note pixels a front moved, while records are on.
+fn moved(
+    env: &Env<'_>,
+    kind: MoveKind,
+    destination: Store,
+    rect: [i32; 4],
+    source: Store,
+    map: Option<Map>,
+) {
+    if let Some(mut records) = text_records::records(env.ext) {
+        records.moved(thread(env), kind, destination, rect, source, map);
+    }
+}
+
 fn corners(rect: Rect) -> [i32; 4] {
     [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h].map(|v| v as i32)
 }
@@ -87,7 +111,7 @@ pub(crate) fn recorded(env: &Env<'_>, effects: &damage::Input<'_>, origin: Origi
 #[cfg(feature = "gpu")]
 pub(crate) fn uploaded(env: &Env<'_>, plane: Plane, target: ResourceKey, bounds: Rect) {
     let rect = corners(bounds);
-    text_records::moved(
+    moved(
         env,
         MoveKind::Upload,
         resource(target),
@@ -116,7 +140,7 @@ pub(crate) fn drew(
         // A draw that blends reads its own target; that moves nothing.
         for &source in reads.iter().filter(|key| key.2 == 0 && **key != target) {
             let destination = resource(target);
-            text_records::moved(env, kind, destination, rect, resource(source), map(source));
+            moved(env, kind, destination, rect, resource(source), map(source));
         }
     }
 }
@@ -125,7 +149,7 @@ pub(crate) fn drew(
 pub(crate) fn presented(env: &Env<'_>, source: Store, window: u32, rect: Rect, map: Map) {
     let destination = Store::Window(window);
     let rect = corners(rect);
-    text_records::moved(env, MoveKind::Present, destination, rect, source, Some(map));
+    moved(env, MoveKind::Present, destination, rect, source, Some(map));
 }
 
 /// Text records' handle where a handler has split its `Env`: the calling
@@ -140,7 +164,7 @@ pub(crate) struct Noter {
 impl Noter {
     pub(crate) fn new(env: &Env<'_>) -> Option<Self> {
         on(env).then(|| Self {
-            thread: text_records::thread(env),
+            thread: thread(env),
         })
     }
 
@@ -229,7 +253,7 @@ impl SurfaceMove {
         let Some(destination) = self.destination.or(window.map(Store::Window)) else {
             return;
         };
-        text_records::moved(
+        moved(
             env,
             self.kind,
             destination,

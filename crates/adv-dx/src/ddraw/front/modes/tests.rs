@@ -262,7 +262,11 @@ fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
     )
 }
 
-fn setup(jit: bool, legacy: bool, mut registry: Registry) -> (Machine<JitCpu>, u32) {
+pub(in crate::ddraw) fn setup(
+    jit: bool,
+    legacy: bool,
+    mut registry: Registry,
+) -> (Machine<JitCpu>, u32) {
     front::register(&mut registry);
     assert!(registry.signature_conflicts().is_empty());
     let mut m = Machine::new(

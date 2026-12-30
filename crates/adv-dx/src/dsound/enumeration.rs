@@ -52,7 +52,9 @@ fn start(env: &mut Env<'_>, callback: u32, context: u32, wide: bool, installed: 
     let Some(bottom) = scratch.checked_sub(CALLBACK_STACK) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
-    if bottom < env.ctx().stack_lo
+    // A thread the machine does not run has only its mapped stack for a bound.
+    let thread = env.sys.contexts.get(env.context as usize);
+    if thread.is_some_and(|thread| bottom < thread.stack_lo)
         || check_range(env.cpu, bottom, SCRATCH + CALLBACK_STACK, Prot::RW).is_err()
     {
         return Outcome::Return(OUT_OF_MEMORY);

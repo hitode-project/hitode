@@ -17,7 +17,7 @@ mod enumeration;
 mod spatial;
 mod win64;
 use spatial::{Deferred, Listener, Source, Vector};
-pub(crate) use win64::lookup as win64;
+pub(crate) use win64::{WIN64, lookup as win64};
 
 const INVALID: u32 = 0x80070057;
 /// The largest secondary buffer Windows accepts.
@@ -1071,6 +1071,10 @@ fn alloc(e: &mut Env<'_>, len: u32) -> Option<u32> {
     heaps.alloc(e.cpu, &mut e.sys.vm, heaps.process_heap, len, true)
 }
 fn free(e: &mut Env<'_>, ptr: u32) {
+    crate::win64::forget(e.ext, ptr);
+    if crate::win64::interfaces(e.ext).is_some_and(|interfaces| interfaces.free(ptr)) {
+        return;
+    }
     if let Some(allocator) = e.ext.get::<Sound>().host.allocator {
         return (allocator.free)(e, ptr);
     }
@@ -1140,7 +1144,11 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
 }
 /// An interface pointer whose method table is `INTERFACES[table]`.
 fn interface(e: &mut Env<'_>, table: usize) -> Result<Option<u32>, String> {
-    let Some(ptr) = alloc(e, 8) else {
+    let ptr = match crate::win64::interfaces(e.ext) {
+        Some(interfaces) => interfaces.alloc(),
+        None => alloc(e, 8),
+    };
+    let Some(ptr) = ptr else {
         return Ok(None);
     };
     if let Err(error) = e.cpu.write_u32(ptr, e.ext.get::<Sound>().tables[table]) {

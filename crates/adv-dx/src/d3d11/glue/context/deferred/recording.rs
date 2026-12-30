@@ -26,6 +26,8 @@ enum Operation {
 struct Mapping {
     storage: map::Storage,
     mapped: Option<u32>,
+    /// Whether the list has contents of the storage, which a map can add to.
+    recorded: bool,
 }
 
 struct Command {
@@ -114,6 +116,48 @@ pub(in crate::d3d11::glue::context) fn record(
     Ok(())
 }
 
+/// Record the UpdateSubresource of the current thunk with pixels read already,
+/// whose rows and slices follow each other.
+pub(in crate::d3d11::glue::context) fn record_update(
+    env: &mut Env<'_>,
+    context: u32,
+    (resource, subresource): (u32, u32),
+    area: Option<D3D11_BOX>,
+    source: u32,
+    ([row, rows, _], bytes): ([u64; 3], Vec<u8>),
+) -> Result<(), Error> {
+    let pitch = |bytes: u64| u32::try_from(bytes).map_err(|_| Error::InvalidArgument);
+    // A replay finds a box and pixels of the command's own where these are.
+    let mut arguments = vec![
+        0,
+        resource,
+        subresource,
+        0,
+        source,
+        pitch(row)?,
+        pitch(rows * row)?,
+    ];
+    let function = env.sys.thunks.get(env.thunk).f;
+    // UpdateSubresource1 has flags, which change nothing.
+    arguments.resize(function.conv.argc().into(), 0);
+    let mut data = Vec::new();
+    if let Some(area) = area {
+        data.push((3, bytemuck::bytes_of(&area).to_vec()));
+    }
+    data.push((4, bytes));
+    let command = Command {
+        binding: env.thunk,
+        arguments: arguments.into(),
+        data,
+        state: None,
+    };
+    retain_binding(env, context, resource)?;
+    recording_mut(env, context)
+        .list
+        .push(Operation::Call(command));
+    Ok(())
+}
+
 impl Command {
     fn capture(&mut self, env: &Env<'_>, slot: usize, bytes: u32) -> Result<(), Error> {
         let pointer = self.arguments[slot];
@@ -148,19 +192,8 @@ impl Command {
         if extent.contains(&0) {
             return Ok(());
         }
-        let bytes = match resource {
-            Resource::Buffer(_) => extent[0],
-            Resource::Texture(texture) => {
-                let format = texture.format();
-                let row = u64::from(extent[0].div_ceil(u32::from(format.alignment[0])))
-                    * u64::from(format.aligned_unit_bytes);
-                let rows = extent[1].div_ceil(u32::from(format.alignment[1]));
-                let bytes = row
-                    + u64::from(rows - 1) * u64::from(self.arguments[5])
-                    + u64::from(extent[2] - 1) * u64::from(self.arguments[6]);
-                u32::try_from(bytes).map_err(|_| Error::InvalidArgument)?
-            }
-        };
+        let pitches = (self.arguments[5], self.arguments[6]);
+        let bytes = gpu::update_span(resource, extent, pitches).ok_or(Error::InvalidArgument)?;
         self.capture(env, 4, bytes)
     }
 
@@ -246,8 +279,9 @@ pub(in crate::d3d11::glue::context) fn retain_binding(
     context: u32,
     pointer: u32,
 ) -> Result<(), Error> {
-    if recording_mut(env, context).references.insert(pointer) {
+    if !recording_mut(env, context).references.contains(&pointer) {
         table(env).retain_bound(&mut env.sys.objects, pointer)?;
+        recording_mut(env, context).references.insert(pointer);
     }
     Ok(())
 }
@@ -342,6 +376,16 @@ impl Recording {
     }
 }
 
+/// Where the maps of `resource` find what the context records.
+pub(in crate::d3d11::glue::context) fn mapping<'a>(
+    env: &'a Env<'_>,
+    context: u32,
+    resource: u32,
+) -> Option<&'a map::Storage> {
+    let mapping = current(env, context)?.recording.mappings.get(&resource)?;
+    Some(&mapping.storage)
+}
+
 pub(in crate::d3d11::glue::context) fn map_resource(
     env: &mut Env<'_>,
     context: u32,
@@ -375,12 +419,16 @@ pub(in crate::d3d11::glue::context) fn map_resource(
                 true,
             )
             .ok_or(ObjectError::Exhausted)?;
-        retain(env, context, [pointer].into())?;
+        if let Err(error) = retain_binding(env, context, pointer) {
+            free(env, address);
+            return Err(error);
+        }
         recording_mut(env, context).mappings.insert(
             pointer,
             Mapping {
                 storage: layouts.attach(address),
                 mapped: None,
+                recorded: false,
             },
         );
     }
@@ -418,12 +466,31 @@ pub(in crate::d3d11::glue::context) fn unmap_resource(
         Resource::Texture(texture) => texture.extent(subresource % texture.levels())[2],
     };
     let bytes = array(env, layout.slice(base, 0), layout.depth_pitch() * depth)?;
-    recording_mut(env, context).list.push(Operation::Write {
+    let recording = recording_mut(env, context);
+    if let Some(mapping) = recording.mappings.get_mut(&pointer) {
+        mapping.recorded = true;
+    }
+    recording.list.push(Operation::Write {
         resource: pointer,
         subresource,
         bytes,
     });
     Ok(())
+}
+
+/// Forget a map whose caller never got its address, and the storage it was of
+/// unless the list has contents of it.
+pub(in crate::d3d11::glue::context) fn drop_map(env: &mut Env<'_>, context: u32, resource: u32) {
+    let mappings = &mut recording_mut(env, context).mappings;
+    let Some(mapping) = mappings.get_mut(&resource) else {
+        return;
+    };
+    mapping.mapped = None;
+    if !mapping.recorded {
+        let address = mapping.storage.allocation();
+        mappings.remove(&resource);
+        free(env, address);
+    }
 }
 
 pub(super) fn finish(env: &mut Env<'_>, context: u32) -> Result<(), Error> {

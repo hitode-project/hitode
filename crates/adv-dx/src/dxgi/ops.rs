@@ -110,10 +110,14 @@ fn publish(
     interfaces: impl IntoIterator<Item = Iid>,
 ) -> Result<u32, Error> {
     let com = env.ext.get::<State>().com;
-    let heaps = env.ext.get_mut::<adv_os::Heaps>();
-    let pointer = heaps
-        .alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, 4, false)
-        .ok_or(Error::OutOfMemory)?;
+    let pointer = match crate::win64::interfaces(env.ext) {
+        Some(interfaces) => interfaces.alloc(),
+        None => {
+            let heaps = env.ext.get_mut::<adv_os::Heaps>();
+            heaps.alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, 4, false)
+        }
+    }
+    .ok_or(Error::OutOfMemory)?;
     let object = Object {
         kind,
         parent,
@@ -136,6 +140,9 @@ fn publish(
 }
 
 fn free(env: &mut Env<'_>, pointer: u32) {
+    if crate::win64::interfaces(env.ext).is_some_and(|interfaces| interfaces.free(pointer)) {
+        return;
+    }
     let heaps = env.ext.get_mut::<adv_os::Heaps>();
     heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
 }

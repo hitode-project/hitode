@@ -69,6 +69,15 @@ impl Fixture {
         native: bool,
         dialect: Dialect,
     ) -> Self {
+        Self::build_on(limits, native, dialect, |m| m)
+    }
+    /// A fixture whose objects are made once `prepare` has had the machine.
+    pub(in crate::d3d9) fn build_on(
+        limits: adv_machine::ObjectLimits,
+        native: bool,
+        dialect: Dialect,
+        prepare: impl FnOnce(Machine<JitCpu>) -> Machine<JitCpu>,
+    ) -> Self {
         let mut m = super::super::tests::machine_with_native(native);
         // The ownership-only base deliberately limits references to three.
         // This fixture exercises two live DEFAULT resources and a device wait.
@@ -107,6 +116,7 @@ impl Fixture {
             ext.get_mut::<Surfaces>().targets.remove(&surface).unwrap();
             Ok(())
         };
+        let mut m = prepare(m);
         let (factory, _) = object(
             &mut env(&mut m),
             "IDirect3D9",

@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 mod calls;
 pub(super) mod win64;
-use calls::{Created, Source};
+use calls::Created;
+pub(super) use calls::Source;
 pub(super) use calls::{report, state};
 
 macro_rules! methods {

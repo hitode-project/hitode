@@ -323,6 +323,8 @@ fn duplicate(
         capture: None,
     };
     let vtable = state.duplication_vtable;
+    // Nobody has a duplication that cannot be handed out.
+    write(env, out, 0u32)?;
     backend.retain_device(env, device)?;
     let pointer = ops::create(
         env,
@@ -484,7 +486,7 @@ fn acquire_frame(
                 return Outcome::Return(Error::WaitTimeout.hresult());
             }
             let next = deadline.map_or(now + 1000, |deadline| deadline.min(now + 1000));
-            env.sys.keep_exact_deadline();
+            crate::win64::keep_exact_deadline(env.sys);
             Outcome::block(Wait::Until(next), move |env, _| {
                 acquire_frame(env, this, deadline, info, out)
             })

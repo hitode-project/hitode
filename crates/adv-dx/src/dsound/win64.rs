@@ -1,8 +1,10 @@
 //! Microsoft x64 entries for playback devices, buffers and their 3D controls.
 use super::*;
-use crate::win64::{Call, Entry, Interface, entries, handle};
+use crate::win64::bridge::{self, Count, Front, Parameter, Passed, Rule, Storage};
+use crate::win64::{Call, Entry, Interface, Loan, entries, handle, lend, mapped, named, reclaim};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_cpu::amd64::{Access, MemoryError};
+use adv_cpu::backend::MemFault;
 
 /// Where a caller wants an interface pointer.
 type Output = GuestPtr64<u64>;
@@ -97,6 +99,142 @@ entries!(fn methods {
         Release => release_interface,
     }
 });
+
+/// What the Win32 handlers answer through the [`bridge`]: getters, effects,
+/// enumeration, and the capture objects, which never find a device.
+///
+/// [`bridge`]: crate::win64::bridge
+pub(crate) const WIN64: Front = Front {
+    module: "dsound.dll",
+    faces: &[],
+    exports: &[
+        "DirectSoundCaptureCreate",
+        "DirectSoundCaptureCreate8",
+        "DirectSoundEnumerateA",
+        "DirectSoundEnumerateW",
+        "DirectSoundFullDuplexCreate",
+        "GetDeviceID",
+    ],
+    undocumented: &[
+        (
+            "IDirectSoundBuffer8::GetObjectInPath",
+            &["Guid*", "u32", "Guid*", "void**"],
+        ),
+        (
+            "IDirectSoundBuffer8::SetFX",
+            &["u32", "DSEFFECTDESC*", "u32*"],
+        ),
+        ("IDirectSound3DBuffer::GetAllParameters", &["DS3DBUFFER*"]),
+        ("IDirectSound3DBuffer::GetConeAngles", &["u32*", "u32*"]),
+        ("IDirectSound3DBuffer::GetConeOrientation", &["D3DVECTOR*"]),
+        ("IDirectSound3DBuffer::GetConeOutsideVolume", &["i32*"]),
+        ("IDirectSound3DBuffer::GetMaxDistance", &["f32*"]),
+        ("IDirectSound3DBuffer::GetMinDistance", &["f32*"]),
+        ("IDirectSound3DBuffer::GetMode", &["u32*"]),
+        ("IDirectSound3DBuffer::GetPosition", &["D3DVECTOR*"]),
+        ("IDirectSound3DBuffer::GetVelocity", &["D3DVECTOR*"]),
+        (
+            "IDirectSound3DBuffer::SetAllParameters",
+            &["DS3DBUFFER*", "u32"],
+        ),
+        (
+            "IDirectSound3DListener::GetAllParameters",
+            &["DS3DLISTENER*"],
+        ),
+        ("IDirectSound3DListener::GetDistanceFactor", &["f32*"]),
+        ("IDirectSound3DListener::GetDopplerFactor", &["f32*"]),
+        (
+            "IDirectSound3DListener::GetOrientation",
+            &["D3DVECTOR*", "D3DVECTOR*"],
+        ),
+        ("IDirectSound3DListener::GetPosition", &["D3DVECTOR*"]),
+        ("IDirectSound3DListener::GetRolloffFactor", &["f32*"]),
+        ("IDirectSound3DListener::GetVelocity", &["D3DVECTOR*"]),
+        (
+            "IDirectSound3DListener::SetAllParameters",
+            &["DS3DLISTENER*", "u32"],
+        ),
+        ("IDirectSoundCapture::QueryInterface", &["Guid*", "void**"]),
+        ("IDirectSoundCapture::AddRef", &[]),
+        ("IDirectSoundCapture::Release", &[]),
+        (
+            "IDirectSoundCapture::CreateCaptureBuffer",
+            &["DSCBUFFERDESC*", "void**", "IUnknown"],
+        ),
+        ("IDirectSoundCapture::GetCaps", &["DSCCAPS*"]),
+        ("IDirectSoundCapture::Initialize", &["Guid*"]),
+        (
+            "IDirectSoundFullDuplex::QueryInterface",
+            &["Guid*", "void**"],
+        ),
+        ("IDirectSoundFullDuplex::AddRef", &[]),
+        ("IDirectSoundFullDuplex::Release", &[]),
+        (
+            "IDirectSoundFullDuplex::Initialize",
+            &[
+                "Guid*",
+                "Guid*",
+                "DSCBUFFERDESC*",
+                "DSBUFFERDESC*",
+                "HWND",
+                "u32",
+                "void**",
+                "void**",
+            ],
+        ),
+        ("IDirectSoundFX::QueryInterface", &["Guid*", "void**"]),
+        ("IDirectSoundFX::AddRef", &[]),
+        ("IDirectSoundFX::Release", &[]),
+        ("IDirectSoundFX::GetAllParameters", &["u32*"]),
+        ("IDirectSoundFX::SetAllParameters", &["u32*"]),
+        (
+            "IKsPropertySet::Get",
+            &["Guid*", "u32", "void*", "u32", "void*", "u32", "u32*"],
+        ),
+        (
+            "IKsPropertySet::Set",
+            &["Guid*", "u32", "void*", "u32", "void*", "u32"],
+        ),
+        ("IKsPropertySet::QuerySupport", &["Guid*", "u32", "u32*"]),
+    ],
+    rule: bridged,
+    refusal: |_, _| INVALID,
+    storage: Storage::none,
+};
+
+fn bridged(face: &str, method: &str, index: usize) -> Option<Rule> {
+    use Count::{Argument, Measured};
+    const DEVICE_A: &[Passed] = &[Passed::Guid, Passed::Text, Passed::Text, Passed::Context];
+    const DEVICE_W: &[Passed] = &[
+        Passed::Guid,
+        Passed::WideText,
+        Passed::WideText,
+        Passed::Context,
+    ];
+    Some(match (face, method, index) {
+        ("", "DirectSoundEnumerateA", 0) => Rule::Exactly(Parameter::Callback(DEVICE_A)),
+        ("", "DirectSoundEnumerateW", 0) => Rule::Exactly(Parameter::Callback(DEVICE_W)),
+        ("", "DirectSoundEnumerateA" | "DirectSoundEnumerateW", 1) => {
+            Rule::Exactly(Parameter::Context)
+        }
+        // Without a capture device no buffer is ever described to one.
+        ("", "DirectSoundFullDuplexCreate", 2 | 3)
+        | ("IDirectSoundFullDuplex", "Initialize", 3 | 4)
+        | ("IDirectSoundCapture", "CreateCaptureBuffer", 1) => Rule::Exactly(Parameter::Opaque),
+        ("IDirectSoundBuffer8", "SetFX", 2) => Rule::Array(Argument(1)),
+        ("IDirectSoundBuffer8", "SetFX", 3) => Rule::Array(Argument(1)),
+        ("IDirectSoundFX", "GetAllParameters", 1) => Rule::Array(Measured(effect_words)),
+        ("IDirectSoundFX", "SetAllParameters", 1) => Rule::Array(Measured(effect_words)),
+        // A buffer has no properties to exchange.
+        ("IKsPropertySet", "Get" | "Set", 3 | 5) => Rule::Exactly(Parameter::Opaque),
+        _ => return None,
+    })
+}
+
+/// The DWORDs of an effect object's parameters.
+fn effect_words(call: &mut Call<'_>, arguments: &[u64]) -> Option<u64> {
+    effects::parameter_words(&call.env(), arguments[0] as u32)
+}
 
 /// `DSBUFFERDESC`, whose first version ends before the 3D algorithm.
 #[repr(C)]
@@ -623,7 +761,9 @@ fn lock(
         let lock = with_buffer(call, this, |s, buffer, now| {
             calls::plan_lock(s, buffer, now, offset, len, flags)
         })??;
-        let [first, second] = lock.outputs();
+        let pieces = lock.outputs();
+        let [first, second] = bridge::with_storage(call, |e| lend_pieces(e, this.0, pieces))
+            .map_err(|_| OUT_OF_MEMORY)?;
         put_piece(call, (p1, n1), first)?;
         put_piece(call, (p2, n2), second)?;
         let e = &mut call.env();
@@ -633,14 +773,75 @@ fn lock(
     })
 }
 
+/// Lend a caller the samples of `owner` it locks, and tell where it has them.
+fn lend_pieces(
+    e: &mut Env<'_>,
+    owner: u32,
+    pieces: [(u32, u32); 2],
+) -> Result<[(u64, u32); 2], MemFault> {
+    let mut lent = [(0, 0); 2];
+    for (index, (at, length)) in pieces.into_iter().enumerate() {
+        let loan = Loan {
+            owner,
+            at,
+            length,
+            read: true,
+            written: true,
+        };
+        if length == 0 {
+            continue;
+        }
+        if let Err(fault) = lend(e, loan) {
+            // Only what is lent already is to take back.
+            for (at, length) in pieces.into_iter().take(index) {
+                let _ = reclaim(e, at, length);
+            }
+            lend_locked(e, owner);
+            return Err(fault);
+        }
+        lent[index] = (mapped(e, at), length);
+    }
+    Ok(lent)
+}
+
+/// Lend what is locked of the samples `this` plays. Its duplicates share them, and
+/// a loan taken back from one buffer may have been another's too.
+fn lend_locked(e: &mut Env<'_>, this: u32) {
+    let s = e.ext.get::<Sound>();
+    let objects = &e.sys.objects;
+    let samples = |buffer: &Buffer| buffer.storage.as_ref().map(|storage| storage.id);
+    let shared = s.buffer(objects, this).and_then(samples);
+    let mut loans = Vec::new();
+    for &id in s.buffer_ids.values() {
+        let buffer = s.com.get_identity(objects, id);
+        let buffer = buffer.and_then(|object| object.buffer.as_ref());
+        if let Some(buffer) = buffer.filter(|&buffer| samples(buffer) == shared)
+            && let Some(owner) = s.com.canonical(objects, id)
+        {
+            let storage = buffer.storage_addr();
+            loans.extend(buffer.locks.iter().map(|&(start, length, _)| Loan {
+                owner,
+                at: storage + start,
+                length,
+                read: true,
+                written: true,
+            }));
+        }
+    }
+    for loan in loans {
+        // Memory the caller took from itself is its own to miss.
+        let _ = lend(e, loan);
+    }
+}
+
 /// Tell a caller the address and length of a locked piece, where it asks.
 fn put_piece(
     call: &mut Call<'_>,
     (address, length): Locked,
-    (at, n): (u32, u32),
+    (at, n): (u64, u32),
 ) -> Result<(), MemoryError> {
     if !address.is_null() {
-        call.write(address, at.into())?;
+        call.write(address, at)?;
     }
     if !length.is_null() {
         call.write(length, n)?;
@@ -653,15 +854,27 @@ fn unlock(
     (this, p1, n1, p2, n2): (Interface, GuestPtr64<u8>, u32, GuestPtr64<u8>, u32),
 ) -> Outcome {
     answer(call, |call| {
-        // Samples lie below 4 GiB, so no lock starts at the last address.
-        let address = |at: GuestPtr64<u8>| at.narrow().map_or(u32::MAX, |at| at.addr());
-        let pieces = [(address(p1), n1), (address(p2), n2)];
-        let e = &mut call.env();
-        check_buffer(e, this.0)?;
-        let now = now(e);
-        let s = e.ext.get_mut::<Sound>();
-        let objects = &mut e.sys.objects;
-        let hr = calls::unlock(e.cpu, objects, s, this.0, e.context, now, pieces)?;
+        check_buffer(&call.env(), this.0)?;
+        let hr = bridge::with_storage(call, |e| -> Answer {
+            let pieces = [(p1, n1), (p2, n2)].map(|(at, n)| (named(e, at.addr()), n));
+            for (at, _) in pieces.into_iter().filter(|&(at, _)| at != 0) {
+                let s = e.ext.get::<Sound>();
+                let buffer = s.buffer(&e.sys.objects, this.0);
+                // The first piece that is not locked ends the call, and leaves
+                // those after it.
+                if !buffer.is_some_and(|buffer| buffer.is_locked_at(at)) {
+                    break;
+                }
+                // Memory the caller took from itself is its own to miss.
+                let _ = reclaim(e, at, 1);
+            }
+            let now = now(e);
+            let s = e.ext.get_mut::<Sound>();
+            let objects = &mut e.sys.objects;
+            let result = calls::unlock(e.cpu, objects, s, this.0, e.context, now, pieces);
+            lend_locked(e, this.0);
+            Ok(result?)
+        })?;
         settled(call, hr)
     })
 }

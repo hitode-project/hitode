@@ -856,6 +856,14 @@ impl Lock {
     }
 }
 
+impl Buffer {
+    /// Whether a piece of the samples is locked that starts at `address`.
+    pub fn is_locked_at(&self, address: u32) -> bool {
+        let at = address.wrapping_sub(self.storage_addr());
+        self.locks.iter().any(|&(start, ..)| start == at)
+    }
+}
+
 pub fn plan_lock(
     s: &Sound,
     buf: &Buffer,

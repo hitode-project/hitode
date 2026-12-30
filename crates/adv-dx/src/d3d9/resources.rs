@@ -208,6 +208,21 @@ pub(super) fn container_level(env: &Env<'_>, pointer: u32) -> Option<(u32, u32)>
         resource(env, pointer)?.level,
     ))
 }
+/// End a lock whose caller never got its address: of a surface, or of `level` of a
+/// texture.
+pub(super) fn drop_lock(env: &mut Env<'_>, pointer: u32, level: u32) {
+    let (pointer, level) = container_level(env, pointer).unwrap_or((pointer, level));
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+        return;
+    };
+    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+        match r.levels.get_mut(level as usize) {
+            Some(level) if r.kind == Kind::Texture => level.lock = None,
+            _ => r.lock = None,
+        }
+    }
+    invalidate_hot_texture(env, id);
+}
 /// Resolve a borrowed surface through its sole pixel owner. The view itself
 /// never caches a heap address that could outlive its controlling texture.
 pub(super) fn storage(env: &Env<'_>, r: &Resource) -> Option<u32> {

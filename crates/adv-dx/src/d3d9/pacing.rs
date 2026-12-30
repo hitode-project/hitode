@@ -205,7 +205,7 @@ pub(super) fn raster_status(
     } else {
         vblank_us.min(now.saturating_add(RASTER_POLL_STEP_US))
     };
-    env.sys.keep_exact_deadline();
+    crate::win64::keep_exact_deadline(env.sys);
     Outcome::block_timed(Wait::Until(wake_us), move |env, _| {
         let now = env.sys.clock.now_us();
         if now >= vblank_us {
@@ -383,7 +383,7 @@ pub(super) fn repeat(env: &mut Env<'_>, extension: Extension) -> Option<Outcome>
         });
         event
     };
-    env.sys.keep_exact_deadline();
+    crate::win64::keep_exact_deadline(env.sys);
     Some(Outcome::block_then_return(
         Wait::Object {
             handle,
@@ -409,7 +409,7 @@ pub(super) fn finish(
             // This remains the single Machine timed-wait path. GPU fence/object
             // waits retain their distinct, non-skippable completion semantics.
             // Display boundaries are not timer ticks.
-            env.sys.keep_exact_deadline();
+            crate::win64::keep_exact_deadline(env.sys);
             Outcome::block_then_return(Wait::Until(time), result)
         }
         _ => Outcome::Return(result),

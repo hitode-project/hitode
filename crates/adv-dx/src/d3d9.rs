@@ -61,7 +61,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 pub use video::process as video_process_blt;
-pub(crate) use win64::lookup as win64;
+pub(crate) use win64::{WIN64, lookup as win64};
 
 const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;
@@ -486,6 +486,43 @@ pub fn install<B: Backend>(
     machine: &mut Machine<B>,
     provider: SurfaceProvider,
 ) -> Result<(), String> {
+    let tables = publish_tables(machine)?;
+    let com = Com::new(&mut machine.sys.objects).ok_or("D3D9 COM namespace exhausted")?;
+    machine.ext.insert(State {
+        com,
+        tables,
+        gpu: None,
+        upload_admission: 0,
+        upload_scratch: Vec::new(),
+        copy_scratch: Vec::new(),
+        provider,
+        pending: Vec::new(),
+        private_releases: Vec::new(),
+        transfers: Vec::new(),
+        dcs: Vec::new(),
+        sender: None,
+        wake: None,
+        copy: true,
+        shader_caps: ShaderCaps::default(),
+        shader_stats: ShaderStats::default(),
+        shader_translations: shaders::TranslationCache::default(),
+        programs: programmable::ProgramCache::default(),
+        indices: recording::IndexCache::default(),
+        shader_cache: None,
+        frames: FrameCounters::default(),
+        raster_poll: pacing::RasterPoll::default(),
+        fullscreen: None,
+        verify_frames: std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1"),
+        shared: Rc::new(RefCell::new(SharedD3D9::default())),
+    });
+    machine.sys.add_body_services(direct::body_services);
+    Ok(())
+}
+
+/// The vtable of every interface, by its name.
+fn publish_tables<B: Backend>(
+    machine: &mut Machine<B>,
+) -> Result<BTreeMap<&'static str, u32>, String> {
     let mut tables = BTreeMap::new();
     for interface in [
         "IDirect3D9",
@@ -537,36 +574,7 @@ pub fn install<B: Backend>(
         tables.insert(interface, table);
     }
     d3d8::install(machine, &mut tables)?;
-    let com = Com::new(&mut machine.sys.objects).ok_or("D3D9 COM namespace exhausted")?;
-    machine.ext.insert(State {
-        com,
-        tables,
-        gpu: None,
-        upload_admission: 0,
-        upload_scratch: Vec::new(),
-        copy_scratch: Vec::new(),
-        provider,
-        pending: Vec::new(),
-        private_releases: Vec::new(),
-        transfers: Vec::new(),
-        dcs: Vec::new(),
-        sender: None,
-        wake: None,
-        copy: true,
-        shader_caps: ShaderCaps::default(),
-        shader_stats: ShaderStats::default(),
-        shader_translations: shaders::TranslationCache::default(),
-        programs: programmable::ProgramCache::default(),
-        indices: recording::IndexCache::default(),
-        shader_cache: None,
-        frames: FrameCounters::default(),
-        raster_poll: pacing::RasterPoll::default(),
-        fullscreen: None,
-        verify_frames: std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1"),
-        shared: Rc::new(RefCell::new(SharedD3D9::default())),
-    });
-    machine.sys.add_body_services(direct::body_services);
-    Ok(())
+    Ok(tables)
 }
 pub fn set_gpu(ext: &mut Ext, mut gpu: Gpu) -> Result<(), String> {
     let state = ext.get_mut::<State>();
@@ -637,6 +645,10 @@ fn alloc(env: &mut Env<'_>, len: u32) -> Option<u32> {
     (allocator.allocate)(env, len)
 }
 fn free(env: &mut Env<'_>, pointer: u32) {
+    if crate::win64::interfaces(env.ext).is_some_and(|interfaces| interfaces.free(pointer)) {
+        return;
+    }
+    crate::win64::forget(env.ext, pointer);
     let allocator = env.ext.get::<State>().provider.allocator;
     (allocator.free)(env, pointer);
 }
@@ -676,7 +688,10 @@ fn object(
 ) -> Option<(u32, Id)> {
     let (interface, iid) = d3d8::face(dialect(env, &payload), interface, iid);
     let table = *env.ext.get::<State>().tables.get(interface)?;
-    let pointer = alloc(env, 8)?;
+    let pointer = match crate::win64::interfaces(env.ext) {
+        Some(interfaces) => interfaces.alloc(),
+        None => alloc(env, 8),
+    }?;
     if env.cpu.write_u32(pointer, table).is_err() {
         free(env, pointer);
         return None;
@@ -2067,12 +2082,7 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
             ext: &mut machine.ext,
             thunk: 0,
         };
-        if env
-            .sys
-            .contexts
-            .get(wait.context as usize)
-            .is_none_or(|ctx| ctx.is_done())
-        {
+        if crate::win64::has_ended(env.sys, wait.context) {
             if let Some(operation) = &wait.operation {
                 readback::upload_failed(&mut env, operation, true);
             }

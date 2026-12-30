@@ -287,6 +287,14 @@ impl Object {
         }
     }
 
+    /// Where a resource's maps find its contents, if it has such a place.
+    pub(super) fn mapped_storage(&self) -> Option<&map::Storage> {
+        match &self.kind {
+            Kind::Resource { mapping, .. } => mapping.as_ref(),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "gpu")]
     pub(super) fn shadow(&self) -> &map::Storage {
         let Kind::Resource { mapping, .. } = &self.kind else {
@@ -629,6 +637,8 @@ impl Table {
         device: u32,
         flags: u32,
     ) -> Result<(), Error> {
+        // Only a front that records has more fields.
+        #[cfg_attr(not(feature = "gpu"), allow(clippy::needless_update))]
         let context = Context {
             deferred: Some(CommandList {
                 flags,

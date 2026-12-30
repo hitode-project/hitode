@@ -14,6 +14,8 @@
 //! Translation deliberately fails for semantics requiring unavailable host state.
 pub mod analysis;
 mod cache;
+// Render targets take these masks.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 mod color_writes;
 pub mod dxbc;
 #[cfg(feature = "gpu")]

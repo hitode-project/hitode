@@ -1,6 +1,7 @@
 //! Microsoft x64 entries for swap chains and the factory methods that make them.
 use super::*;
 use crate::dxgi::ops::swap_chain::{self as chains, Destination, chain, chain_mut};
+use crate::win64::bridge::{self, Count, Front, Parameter, Rule, Storage};
 use crate::win64::{Call, Interface, entries, handle, wide_handle};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_abi::types::{DXGI_MATRIX_3X2_F, DXGI_SAMPLE_DESC};
@@ -52,6 +53,54 @@ entries!(pub(crate) fn lookup {
         GetMatrixTransform => matrix,
     }
 });
+
+/// What the Win32 handlers answer through the
+/// [`bridge`](crate::win64::bridge): factories, adapters, outputs and private
+/// data. None of them touches a frame.
+pub(crate) const WIN64: Front = Front {
+    module: "dxgi.dll",
+    faces: &[
+        ("IDXGIFactory7", None),
+        ("IDXGIAdapter4", None),
+        ("IDXGIOutput6", None),
+        ("IDXGIOutputDuplication", None),
+    ],
+    exports: &["CreateDXGIFactory", "CreateDXGIFactory1"],
+    undocumented: &[
+        (
+            "IDXGISwapChain2::GetPrivateData",
+            &["Guid*", "u32*", "void*"],
+        ),
+        (
+            "IDXGISwapChain2::SetPrivateData",
+            &["Guid*", "u32", "void*"],
+        ),
+        (
+            "IDXGISwapChain2::SetPrivateDataInterface",
+            &["Guid*", "IUnknown"],
+        ),
+    ],
+    rule: bridged,
+    refusal: |_, _| Error::InvalidArgument.hresult(),
+    storage: Storage::none,
+};
+
+fn bridged(_: &str, method: &str, index: usize) -> Option<Rule> {
+    use Count::{Argument, At};
+    Some(match (method, index) {
+        // A swap chain's description is its own entry's to read.
+        (method, _) if method.starts_with("CreateSwapChain") => Rule::Exactly(Parameter::Opaque),
+        ("GetDisplayModeList" | "GetDisplayModeList1", 4) => Rule::Array(At(3)),
+        ("CheckFeatureSupport", 2) => Rule::Array(Argument(3)),
+        ("DuplicateOutput1", 4) => Rule::Array(Argument(3)),
+        ("GetFrameDirtyRects", 2) => Rule::Array(Count::Measured(|_, a| Some(a[1] / 16))),
+        ("GetFrameMoveRects", 2) => Rule::Array(Count::Measured(|_, a| Some(a[1] / 24))),
+        ("GetFramePointerShape", 2) => Rule::Array(Argument(1)),
+        // Null removes what is stored.
+        ("SetPrivateDataInterface", 2) => Rule::Exactly(Parameter::Foreign),
+        _ => return bridge::private_data(method, index),
+    })
+}
 
 /// `DXGI_SWAP_CHAIN_DESC` with a 64-bit window handle.
 #[repr(C)]

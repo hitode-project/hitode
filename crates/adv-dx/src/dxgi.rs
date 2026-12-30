@@ -17,7 +17,7 @@ pub(crate) use glue::output::gamma as output_gamma;
 pub(crate) use glue::release_device_adapter;
 #[cfg(feature = "gpu")]
 pub(crate) use glue::set_adapter;
-pub(crate) use glue::win64::{SwapChainDesc64, create_device_swap_chain64, lookup as win64};
+pub(crate) use glue::win64::{SwapChainDesc64, WIN64, create_device_swap_chain64, lookup as win64};
 pub use glue::{
     adapter_kind, create_device_adapter, create_device_factory, install, query_adapter, register,
 };

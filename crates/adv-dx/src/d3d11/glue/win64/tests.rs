@@ -1,8 +1,12 @@
 //! A device and its immediate context driven by a 64-bit caller.
 use super::*;
 use crate::win64::Host;
-use crate::win64::tests::{Arg, DATA, Guest, UNMAPPED, args, check_registered, methods, slot};
+use crate::win64::tests::{Arg, DATA, Guest, UNMAPPED, args, check_registered, slot};
 use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_DESC};
+
+mod bridged;
+#[cfg(feature = "gpu")]
+mod uploads;
 
 const OUT: u64 = DATA + 0x100;
 const DESC: u64 = DATA + 0x200;
@@ -45,14 +49,15 @@ fn create_device_with(guest: &mut Guest, flags: u32, levels: u64, out: u64) -> u
 
 impl Fixture {
     fn new() -> Self {
-        let mut guest = Guest::new(super::super::tests::machine());
+        Self::of(super::super::tests::machine(), 0)
+    }
+
+    fn of(machine: Machine<adv_cpu::JitCpu>, flags: u32) -> Self {
+        let mut guest = Guest::new(machine);
         guest.put(ARRAY, [0xb000u32, 0xa000]);
-        assert_eq!(create_device(&mut guest, ARRAY, OUT), 0);
+        assert_eq!(create_device_with(&mut guest, flags, ARRAY, OUT), 0);
         assert_eq!(guest.get::<u32>(OUT + 16), 0xb000);
         let [device, context] = guest.get::<[u64; 2]>(OUT);
-        for (key, interface) in [(device, "ID3D11Device2"), (context, "ID3D11DeviceContext2")] {
-            guest.publish(key as u32, "d3d11.dll", methods(interface));
-        }
         Self {
             guest,
             device,
@@ -371,10 +376,11 @@ fn swap_chain_desc() -> crate::dxgi::SwapChainDesc64 {
     .into()
 }
 
-/// The objects there are, and the blocks of the heap that interfaces come from.
+/// The objects there are, and the interfaces and blocks of the heap.
 fn owned(env: &Env<'_>) -> (usize, usize) {
     let heaps = env.ext.get::<adv_os::Heaps>();
-    let (mut after, mut flags, mut busy) = (0, 0, 0);
+    let (mut after, mut flags) = (0, 0);
+    let mut busy = crate::win64::interfaces(env.ext).unwrap().live();
     while let Some(row) = heaps
         .walk(env.cpu, &env.sys.vm, heaps.process_heap, after, flags)
         .unwrap()

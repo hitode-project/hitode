@@ -248,6 +248,8 @@ fn close_list(
     };
     #[cfg(feature = "gpu")]
     recording::finish(env, context)?;
+    // Only a front that records has more fields.
+    #[cfg_attr(not(feature = "gpu"), allow(clippy::needless_update))]
     let empty = || CommandList {
         flags,
         ..Default::default()
@@ -311,5 +313,6 @@ mod recording;
 pub(in crate::d3d11) use recording::Recording;
 #[cfg(feature = "gpu")]
 pub(super) use recording::{
-    map_resource, record, record_counters, replay, retain_binding, unmap_resource,
+    drop_map, map_resource, mapping, record, record_counters, record_update, replay,
+    retain_binding, unmap_resource,
 };

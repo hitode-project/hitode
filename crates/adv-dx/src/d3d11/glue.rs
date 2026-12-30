@@ -206,10 +206,14 @@ fn table(env: &Env<'_>) -> Table {
 
 fn alloc(env: &mut Env<'_>, face: &str) -> Result<u32, ObjectError> {
     let vtable = env.ext.get::<State>().vtables[face];
-    let heaps = env.ext.get_mut::<adv_os::Heaps>();
-    let pointer = heaps
-        .alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, 4, false)
-        .ok_or(ObjectError::Exhausted)?;
+    let pointer = match crate::win64::interfaces(env.ext) {
+        Some(interfaces) => interfaces.alloc(),
+        None => {
+            let heaps = env.ext.get_mut::<adv_os::Heaps>();
+            heaps.alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, 4, false)
+        }
+    }
+    .ok_or(ObjectError::Exhausted)?;
     if env.cpu.write_u32(pointer, vtable).is_err() {
         free(env, pointer);
         return Err(ObjectError::Exhausted);
@@ -218,6 +222,10 @@ fn alloc(env: &mut Env<'_>, face: &str) -> Result<u32, ObjectError> {
 }
 
 fn free(env: &mut Env<'_>, pointer: u32) {
+    if crate::win64::interfaces(env.ext).is_some_and(|interfaces| interfaces.free(pointer)) {
+        return;
+    }
+    crate::win64::forget(env.ext, pointer);
     let heaps = env.ext.get_mut::<adv_os::Heaps>();
     heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
 }
@@ -379,6 +387,13 @@ pub(super) fn read<T: Pod>(env: &Env<'_>, addr: u32) -> Result<T, Error> {
 pub(super) fn write<T: Pod>(env: &mut Env<'_>, addr: u32, value: T) -> Result<(), Error> {
     GuestPtr::new(addr)
         .write(env.cpu, value)
+        .map_err(|_| Error::InvalidArgument)
+}
+
+/// Whether a `T` can be written at `addr`, for what has effects of its own before
+/// it is.
+fn writable<T>(env: &Env<'_>, addr: u32) -> Result<(), Error> {
+    adv_abi::guest::check_range(env.cpu, addr, size_of::<T>() as u32, Prot::WRITE)
         .map_err(|_| Error::InvalidArgument)
 }
 
@@ -707,6 +722,7 @@ pub(super) fn array<T: Pod>(env: &Env<'_>, address: u32, count: u32) -> Result<V
     Ok(values)
 }
 
+#[cfg(feature = "gpu")]
 pub(super) fn read_bytes_into(env: &Env<'_>, address: u32, out: &mut [u8]) -> Result<(), Error> {
     let bytes = u32::try_from(out.len()).map_err(|_| Error::InvalidArgument)?;
     if bytes == 0 {

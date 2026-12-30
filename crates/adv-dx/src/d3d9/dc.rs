@@ -392,14 +392,7 @@ pub(super) fn reap_cancelled(env: &mut Env<'_>) {
         .get::<State>()
         .dcs
         .iter()
-        .filter(|l| {
-            l.phase != Phase::Active
-                && env
-                    .sys
-                    .contexts
-                    .get(l.context as usize)
-                    .is_none_or(|c| c.is_done())
-        })
+        .filter(|l| l.phase != Phase::Active && crate::win64::has_ended(env.sys, l.context))
         .map(|l| l.owner)
         .collect();
     for owner in cancelled {

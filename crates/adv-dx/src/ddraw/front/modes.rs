@@ -252,7 +252,7 @@ impl DirectDraw {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::ddraw) mod tests;
 
 /// DXGI and DirectDraw share the exclusive-mode owner. COM headers and
 /// DirectDraw's monotonic device IDs use disjoint ranges.

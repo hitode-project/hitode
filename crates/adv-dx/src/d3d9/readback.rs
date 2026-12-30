@@ -1363,13 +1363,7 @@ pub(super) fn pump(env: &mut Env<'_>) -> bool {
     for mut transfer in transfers {
         // A detached readback outlives its calling thread; the copy belongs
         // to the destination surface.
-        if !transfer.detached
-            && env
-                .sys
-                .contexts
-                .get(transfer.context as usize)
-                .is_none_or(|ctx| ctx.is_done())
-        {
+        if !transfer.detached && crate::win64::has_ended(env.sys, transfer.context) {
             cleanup(env, transfer);
             continue;
         }

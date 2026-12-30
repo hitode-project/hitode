@@ -1,10 +1,11 @@
 //! A 64-bit caller draws and presents through the full handlers.
 use super::*;
 use crate::d3d9::stretch::tests::Fixture;
-use crate::win64::tests::{Arg, DATA, Guest, UNMAPPED, args, methods, slot};
-use adv_cpu::backend::Guest as _;
+use crate::win64::tests::{Arg, CALLBACK, DATA, Guest, UNMAPPED, args, slot};
 use adv_cpu::body::Stop;
 use adv_device::gpu::test_support;
+
+mod bridged;
 
 const RECTS: u64 = DATA + 0x100;
 const REGION: u64 = DATA + 0x200;
@@ -14,7 +15,14 @@ const REGION: u64 = DATA + 0x200;
 struct Presents(u64);
 
 fn fixture() -> Fixture {
-    let mut f = Fixture::new();
+    let mut f = Fixture::build_on(Default::default(), false, Dialect::D3D9, |mut m| {
+        let registry = m.sys.thunks.resolver_mut::<adv_abi::Registry>().unwrap();
+        crate::d3d9::register(registry);
+        let tables = crate::d3d9::publish_tables(&mut m).unwrap();
+        m.ext.get_mut::<State>().tables = tables;
+        // The process enters its realm before it has any objects.
+        Guest::new(m).suspend()
+    });
     f.m.ext.insert(Presents::default());
     let provider = &mut f.m.ext.get_mut::<State>().provider;
     provider.present = |env, _, surface, _, gpu| {
@@ -34,23 +42,20 @@ fn device_call(guest: &mut Guest, device: u64, name: &str, arguments: &[Arg]) ->
     guest.method(device, slot("IDirect3DDevice9", name), arguments)
 }
 
-fn caller(m: Machine<adv_cpu::JitCpu>, device: u64) -> Guest {
-    let mut guest = Guest::new(m);
-    guest.publish(device as u32, "d3d9.dll", methods("IDirect3DDevice9"));
-    guest
-}
-
-/// A buffer of the fixture's device holding `bytes`.
-fn buffer(f: &mut Fixture, create: &str, face: &str, usage: u32, bytes: &[u8]) -> u32 {
-    let output = f.packet(0u32);
+/// A buffer of the device holding `bytes`.
+fn buffer(guest: &mut Guest, device: u64, face: &str, format: u32, bytes: &[u8]) -> u64 {
     let length = bytes.len() as u32;
-    let create = format!("IDirect3DDevice9::{create}");
-    f.okay(&create, &[f.device, length, 0, usage, 1, output, 0]);
-    let buffer = f.m.cpu.read_u32(output).unwrap();
-    f.okay(&format!("{face}::Lock"), &[buffer, 0, 0, output, 0]);
-    let at = f.m.cpu.read_u32(output).unwrap();
-    f.m.cpu.write(at, bytes).unwrap();
-    f.okay(&format!("{face}::Unlock"), &[buffer]);
+    let create = args![length, 0u32, format, 1u32, OUT, 0u64];
+    let created = device_call(guest, device, &format!("Create{face}"), create);
+    assert_eq!(created, 0);
+    let buffer = guest.get::<u64>(OUT);
+    let face = format!("IDirect3D{face}9");
+    let mut call = |name, arguments: &[Arg]| guest.method(buffer, slot(&face, name), arguments);
+    assert_eq!(call("Lock", args![0u32, 0u32, OUT, 0u32]), 0);
+    let at = guest.get::<u64>(OUT);
+    guest.space.write(at, bytes).unwrap();
+    let mut call = |name, arguments: &[Arg]| guest.method(buffer, slot(&face, name), arguments);
+    assert_eq!(call("Unlock", args![]), 0);
     buffer
 }
 
@@ -59,6 +64,7 @@ fn buffer(f: &mut Fixture, create: &str, face: &str, usage: u32, bytes: &[u8]) -
 fn draws_reach_the_target_with_and_without_indices() {
     const FVF: u32 = 0x44; // D3DFVF_XYZRHW | D3DFVF_DIFFUSE
     let mut f = fixture();
+    let device = u64::from(f.device);
     let mut vertices = Vec::new();
     // The second triangle is the first in another color.
     for color in [0xff40_80c0u32, 0xffc0_8040] {
@@ -68,24 +74,23 @@ fn draws_reach_the_target_with_and_without_indices() {
         }
     }
     let vertices = bytemuck::cast_slice(&vertices);
-    let face = "IDirect3DVertexBuffer9";
-    let vertices = buffer(&mut f, "CreateVertexBuffer", face, FVF, vertices);
+    let mut guest = Guest::new(f.m);
+    let vertices = buffer(&mut guest, device, "VertexBuffer", FVF, vertices);
     let indices = [0xffffu16, 0, 1, 2];
     let indices = bytemuck::cast_slice(&indices);
-    let face = "IDirect3DIndexBuffer9";
-    let indices = buffer(&mut f, "CreateIndexBuffer", face, 101, indices);
+    let indices = buffer(&mut guest, device, "IndexBuffer", 101, indices);
+    f.m = guest.suspend();
 
-    let device = u64::from(f.device);
     let mut pixel = [[0; 4]; 2];
     for (indexed, pixel) in pixel.iter_mut().enumerate() {
-        let mut guest = caller(f.m, device);
+        let mut guest = Guest::new(f.m);
         let mut call =
             |name: &str, arguments: &[Arg]| device_call(&mut guest, device, name, arguments);
         assert_eq!(call("SetFVF", args![FVF]), 0);
         assert_eq!(call("SetRenderState", args![22u32, 1u32]), 0);
-        let stream = args![0u32, u64::from(vertices), 0u32, 20u32];
+        let stream = args![0u32, vertices, 0u32, 20u32];
         assert_eq!(call("SetStreamSource", stream), 0);
-        assert_eq!(call("SetIndices", args![u64::from(indices)]), 0);
+        assert_eq!(call("SetIndices", args![indices]), 0);
         assert_eq!(call("DrawPrimitive", args![4u32, 0u32, 1u32]), INVALID);
         assert_eq!(call("BeginScene", args![]), 0);
         assert_eq!(call("DrawPrimitive", args![9u32, 0u32, 0u32]), INVALID);
@@ -99,7 +104,7 @@ fn draws_reach_the_target_with_and_without_indices() {
         };
         assert_eq!(drawn, 0);
         assert_eq!(call("EndScene", args![]), 0);
-        f.m = guest.m;
+        f.m = guest.suspend();
         let back = f.image(f.back);
         let at = (2 * 16 + 2) * 4;
         pixel.copy_from_slice(&f.pixels(&back)[at..at + 4]);
@@ -112,7 +117,7 @@ fn draws_reach_the_target_with_and_without_indices() {
 fn presents_read_64_bit_regions_once_the_device_is_known() {
     let f = fixture();
     let device = u64::from(f.device);
-    let mut guest = caller(f.m, device);
+    let mut guest = Guest::new(f.m);
     let presents = |guest: &Guest| guest.m.ext.get::<Presents>().0;
     let present = |guest: &mut Guest, source: u64, dirty: u64| {
         let present = args![source, 0u64, 0u64, dirty];
@@ -253,7 +258,7 @@ fn calls_a_recording_device_stops_finish_in_their_full_entries() {
     let device = u64::from(f.device);
     let output = f.packet(0u32);
     let Fixture { m, .. } = f;
-    let mut guest = caller(m, device);
+    let mut guest = Guest::new(m);
     let read = |guest: &mut Guest, record: &Record| {
         let (get, arguments) = (record.get, record.arguments(OUT));
         guest.put(OUT, [0xccu8; 128]);
@@ -298,7 +303,7 @@ fn calls_a_recording_device_stops_finish_in_their_full_entries() {
 fn full_entries_settle_the_device_then_judge_what_they_read() {
     let f = fixture();
     let device = u64::from(f.device);
-    let mut guest = caller(f.m, device);
+    let mut guest = Guest::new(f.m);
     for record in &records() {
         let (set, get) = (record.set, record.get);
         record.put(&mut guest);
@@ -342,14 +347,12 @@ fn full_entries_settle_the_device_then_judge_what_they_read() {
 #[test]
 fn scalar_getters_and_texture_levels_answer_without_their_bodies() {
     let mut f = fixture();
-    let state = f.m.ext.get_mut::<State>();
-    state.tables.insert("IDirect3DTexture9", 0);
     let output = f.packet(0u32);
     let create = [f.device, 8, 4, 2, 0, 21, 1, output, 0];
     f.okay("IDirect3DDevice9::CreateTexture", &create);
     let texture = u64::from(f.m.cpu.read_u32(output).unwrap());
     let device = u64::from(f.device);
-    let mut guest = caller(f.m, device);
+    let mut guest = Guest::new(f.m);
     for (set, get, option, value) in [
         ("SetRenderState", "GetRenderState", args![22u32], 1u32),
         (

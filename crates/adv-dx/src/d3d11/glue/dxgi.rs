@@ -929,6 +929,7 @@ fn surface_map(env: &mut Env<'_>) -> Outcome {
         let pointer = table(env)
             .canonical(&env.sys.objects, surface)
             .ok_or(Error::InvalidArgument)?;
+        writable::<adv_abi::types::DXGI_MAPPED_RECT>(env, out)?;
         let mapped = context::map_subresource(env, pointer, 0, mode, 0)?;
         write(
             env,

@@ -488,7 +488,7 @@ pub(super) fn bound<'a>(env: &'a Env<'_>, id: Id) -> Option<&'a Shader> {
         _ => None,
     }
 }
-fn shader<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Shader> {
+pub(super) fn shader<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Shader> {
     bound(
         env,
         com(env).identity::<Payload>(&env.sys.objects, pointer)?,

@@ -16,7 +16,9 @@ use adv_machine::Objects;
 mod creation;
 pub mod d3d;
 pub mod front;
+mod win64;
 pub use front::{Provider, WindowGeometry, install, register};
+pub(crate) use win64::WIN64;
 
 pub mod api {
     pub const DD_CREATE: u32 = 200;
@@ -245,6 +247,8 @@ pub struct DirectDraw {
     /// Text records' surface moves for the call in progress (WINE-UNIX-8).
     pub(crate) text: crate::text::SurfaceMoves,
     com: Option<CommonCom>,
+    /// Where interfaces go in a 64-bit process.
+    interfaces: Option<crate::win64::Interfaces>,
     pending_guest: Vec<ComIdentity<ComState>>,
     #[cfg(feature = "gpu")]
     d3d: Option<d3d::State>,
@@ -352,6 +356,7 @@ impl DirectDraw {
             primary_origin: None,
             display: None,
             palette_table: 0,
+            interfaces: None,
             surface_palettes: BTreeMap::new(),
             creation_modes: BTreeMap::new(),
             lost: BTreeMap::new(),
@@ -774,7 +779,45 @@ fn surface_version(device: u8) -> u8 {
     }
 }
 
+/// Put the interfaces of a 64-bit process where its callers find them.
+pub(crate) fn use_interfaces(ext: &mut adv_machine::Ext, interfaces: &crate::win64::Interfaces) {
+    if let Some(state) = ext.try_get_mut::<front::State>() {
+        state.draw.interfaces = Some(interfaces.clone());
+    }
+}
+
 impl DirectDraw {
+    /// A new interface with the methods in `table`.
+    fn alloc_interface<P: Presenter>(
+        &self,
+        surfaces: &mut Surfaces<P>,
+        table: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<u32, String> {
+        let pointer = match &self.interfaces {
+            Some(interfaces) => interfaces.alloc().ok_or("no room for an interface")?,
+            None => surfaces.alloc(16, m)?,
+        };
+        let written = m
+            .put_u32(pointer, table)
+            .and_then(|()| m.put_u32(pointer + 4, 0));
+        if let Err(error) = written {
+            self.free_interface(surfaces, pointer);
+            return Err(error);
+        }
+        Ok(pointer)
+    }
+
+    fn free_interface<P: Presenter>(&self, surfaces: &mut Surfaces<P>, pointer: u32) {
+        let freed = self
+            .interfaces
+            .as_ref()
+            .is_some_and(|all| all.free(pointer));
+        if !freed {
+            surfaces.release(pointer, 16);
+        }
+    }
+
     fn table<P: Presenter>(
         &mut self,
         surfaces: &mut Surfaces<P>,
@@ -969,17 +1012,14 @@ impl DirectDraw {
         };
         let mut pointers = Vec::new();
         for (_, _, table) in &mut layouts {
-            let result = surfaces.alloc(16, m).and_then(|p| {
-                pointers.push(p);
-                m.put_u32(p, *table)?;
-                m.put_u32(p + 4, 0)?;
-                Ok(p)
-            });
-            match result {
-                Ok(p) => *table = p,
+            match self.alloc_interface(surfaces, *table, m) {
+                Ok(p) => {
+                    pointers.push(p);
+                    *table = p;
+                }
                 Err(error) => {
                     for p in pointers {
-                        surfaces.release(p, 16);
+                        self.free_interface(surfaces, p);
                     }
                     return Err(error.into());
                 }
@@ -1018,7 +1058,7 @@ impl DirectDraw {
         };
         let Some(identity) = com.create(objects, canonical, initial_iid, value) else {
             for p in pointers {
-                surfaces.release(p, 16);
+                self.free_interface(surfaces, p);
             }
             return Ok(None);
         };
@@ -1029,12 +1069,15 @@ impl DirectDraw {
         {
             com.release_identity(objects, identity);
             for p in pointers {
-                surfaces.release(p, 16);
+                self.free_interface(surfaces, p);
             }
             return Ok(None);
         }
+        // Direct3D before version 8 has no 64-bit interfaces.
         #[cfg(feature = "gpu")]
-        if let Some(state) = &self.d3d {
+        if let Some(state) = &self.d3d
+            && self.interfaces.is_none()
+        {
             let caps = match kind {
                 Kind::Surface(sid) => self.caps(sid)[0],
                 Kind::Device | Kind::Clipper => 0,
@@ -1044,7 +1087,7 @@ impl DirectDraw {
                 result => {
                     com.release_identity(objects, identity);
                     for pointer in pointers {
-                        surfaces.release(pointer, 16);
+                        self.free_interface(surfaces, pointer);
                     }
                     result?;
                     return Ok(None);
@@ -1157,7 +1200,7 @@ impl DirectDraw {
                 );
             }
             for pointer in destroyed.interfaces {
-                surfaces.release(pointer, 16);
+                self.free_interface(surfaces, pointer);
                 self.clipper_windows.remove(&pointer);
                 self.clipper_origins.remove(&pointer);
                 self.clip_lists.remove(&pointer);
@@ -1208,7 +1251,7 @@ impl DirectDraw {
                     self.lost.remove(&sid);
                     self.creation_modes.remove(&sid);
                     if let Some(palette) = self.surface_palettes.remove(&sid) {
-                        front::palette::release(com, objects, surfaces, palette);
+                        front::palette::release(self, objects, surfaces, palette);
                     }
                     self.surface_owners.remove(&sid);
                     self.page_locks.remove(&sid);
@@ -1741,6 +1784,8 @@ impl DirectDraw {
                 let Some(&clipper) = self.surface_clippers.get(&sid) else {
                     return Ok(NO_CLIPPER_ATTACHED);
                 };
+                // Nobody has a reference that cannot be handed out.
+                m.arg_put_u32(a[1], 0)?;
                 com.add_ref::<ComState>(objects, clipper);
                 m.arg_put_u32(a[1], clipper)?;
                 0

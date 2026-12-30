@@ -273,6 +273,26 @@ pub(super) fn owned<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Object> {
     bindings::owned(env, env.arg(0), pointer)
 }
 
+/// Whether `context` is one whose calls are recorded.
+pub(super) fn is_recording(env: &Env<'_>, context: u32) -> bool {
+    deferred::current(env, context).is_some()
+}
+
+/// Where the maps of `resource` find what `context` records.
+pub(super) fn recorded_mapping<'a>(
+    env: &'a Env<'_>,
+    context: u32,
+    resource: u32,
+) -> Option<&'a map::Storage> {
+    #[cfg(feature = "gpu")]
+    return deferred::mapping(env, context, resource);
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (env, context, resource);
+        None
+    }
+}
+
 fn is_deferred(env: &Env<'_>) -> bool {
     deferred::current(env, env.arg(0)).is_some()
 }
@@ -865,6 +885,7 @@ fn map_resource(env: &mut Env<'_>) -> Outcome {
         if owned(env, pointer).is_none() {
             return Err(Error::InvalidArgument);
         }
+        writable::<D3D11_MAPPED_SUBRESOURCE>(env, out)?;
         let mapped = if is_deferred(env) {
             #[cfg(feature = "gpu")]
             {
@@ -937,6 +958,22 @@ pub(super) fn map_subresource(
     #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
     gpu::count_map(env.ext, constant_time);
     Ok(mapped)
+}
+
+/// Take back a map of `resource`, by the context that recorded it if one did,
+/// whose caller never got its address.
+pub(super) fn drop_map(env: &mut Env<'_>, context: Option<u32>, resource: u32, subresource: u32) {
+    #[cfg(feature = "gpu")]
+    if let Some(context) = context {
+        deferred::drop_map(env, context, resource);
+    } else {
+        let object = table(env).get_mut(&mut env.sys.objects, resource);
+        if let Some(storage) = object.and_then(Object::mapping) {
+            storage.unmap(subresource);
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = (env, context, resource, subresource);
 }
 
 fn unmap_resource(env: &mut Env<'_>) -> Outcome {

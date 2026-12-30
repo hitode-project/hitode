@@ -93,10 +93,9 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                     flags,
                     entries,
                 };
-                let pointer = store.alloc(16, memory)?;
-                memory.arg_put_u32(pointer, draw.palette_table)?;
+                let pointer = draw.alloc_interface(store, draw.palette_table, memory)?;
                 if com.create(objects, pointer, IID, palette).is_none() {
-                    store.release(pointer, 16);
+                    draw.free_interface(store, pointer);
                     return Ok(OUT_OF_MEMORY);
                 }
                 memory.arg_put_u32(args[3], pointer)?;
@@ -136,7 +135,7 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                     draw.surface_palettes.insert(sid, pointer)
                 };
                 if let Some(previous) = previous {
-                    release(com, objects, store, previous);
+                    release(draw, objects, store, previous);
                 }
             }
             _ => unreachable!(),
@@ -168,7 +167,7 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
                 }
             }
             1 => return Ok(com.add_ref::<Palette>(objects, this).unwrap_or(0)),
-            2 => return Ok(release(com, objects, store, this)),
+            2 => return Ok(release(draw, objects, store, this)),
             3..=6 => {
                 let Some(palette) = com.get_mut::<Palette>(objects, this) else {
                     return Ok(INVALID);
@@ -226,16 +225,19 @@ fn outcome(
 }
 
 pub(in crate::ddraw) fn release(
-    com: adv_abi::com::Com,
+    draw: &crate::ddraw::DirectDraw,
     objects: &mut Objects,
     store: &mut Surfaces<impl Presenter>,
     pointer: u32,
 ) -> u32 {
-    let Some(released) = com.release::<Palette>(objects, pointer) else {
+    let released = draw
+        .com
+        .and_then(|com| com.release::<Palette>(objects, pointer));
+    let Some(released) = released else {
         return 0;
     };
     if released.destroyed.is_some() {
-        store.release(pointer, 16);
+        draw.free_interface(store, pointer);
     }
     released.references
 }

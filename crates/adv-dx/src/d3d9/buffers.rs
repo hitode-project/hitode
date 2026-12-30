@@ -122,6 +122,12 @@ pub(super) fn buffer<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Buffer> {
         _ => None,
     }
 }
+/// End a lock whose caller never got its address.
+pub(super) fn drop_lock(env: &mut Env<'_>, pointer: u32) {
+    if let Some(Payload::Buffer(buffer)) = com(env).get_mut(&mut env.sys.objects, pointer) {
+        buffer.locks = buffer.locks.saturating_sub(1);
+    }
+}
 pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let buffer = buffer(env, pointer)?;
     let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;

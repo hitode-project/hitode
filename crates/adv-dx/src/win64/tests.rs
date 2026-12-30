@@ -3,7 +3,8 @@ use super::*;
 use adv_abi::Registry;
 use adv_abi::guest::ms_x64::Gpr;
 use adv_cpu::JitCpu;
-use adv_cpu::amd64::{GuestAddressSpace, Permissions, ScalarState};
+use adv_cpu::amd64::{Access, GuestAddressSpace, Permissions, ScalarState};
+use adv_cpu::backend::{GuestExt, Prot};
 #[cfg(feature = "gpu")]
 use adv_cpu::body::Stop;
 use adv_machine::Machine;
@@ -12,13 +13,13 @@ const PAGE: u64 = 0x1000;
 /// Four writable pages, then nothing.
 pub(crate) const DATA: u64 = 0x1_4000_0000;
 pub(crate) const UNMAPPED: u64 = DATA + 4 * PAGE;
-const VTABLES: u64 = 0x7ff6_4000_0000;
-/// Where vtables point: each method published so far, 16 bytes apart.
-const METHODS: u64 = 0x7ff6_5000_0000;
+/// The first method the process called, through which it reaches the others.
 const ENTRY: u64 = 0x7ff6_6000_0000;
+/// An executable page for the callbacks a call is given.
+pub(crate) const CALLBACK: u64 = 0x7ff6_7000_0000;
 const CALLER: u64 = 0x7ff6_1000_0123;
 const STACK: u64 = 0x2_0000_0000;
-const RSP: u64 = STACK + 0xf00;
+const RSP: u64 = STACK + 0xf08;
 
 /// An argument as a compiler passes it, with whatever else is in its slot.
 #[derive(Clone, Copy)]
@@ -71,7 +72,10 @@ pub(crate) struct Guest {
     pub state: ScalarState,
     pub space: GuestAddressSpace,
     thunk: u32,
-    methods: Vec<(&'static str, String)>,
+    /// RSP at a call's first instruction.
+    rsp: u64,
+    /// The call in progress and its arguments.
+    calling: Option<(Entry, Vec<Arg>)>,
     /// How often the call in progress asked for its registers and memory.
     lent: usize,
 }
@@ -95,20 +99,64 @@ impl Host for Guest {
     }
 }
 
+/// The address space of a process whose machine runs without it.
+struct Suspended(Option<GuestAddressSpace>);
+
+/// What a method reached through a stub never runs.
+const WRONG: Entry = |_| panic!("the stub does not name its method");
+
 impl Guest {
-    pub fn new(m: Machine<JitCpu>) -> Self {
-        let mut space = GuestAddressSpace::new(16);
-        for (at, pages) in [(DATA, 4), (STACK, 1), (VTABLES, 1)] {
-            space.map_zeroed(at, pages * PAGE, WRITABLE).unwrap();
-        }
-        Self {
+    /// A process on `m`, or the one it was [suspended](Self::suspend) from.
+    pub fn new(mut m: Machine<JitCpu>) -> Self {
+        let suspended = m.ext.try_get_mut::<Suspended>();
+        let space = suspended.and_then(|suspended| suspended.0.take());
+        let mut guest = Self {
             m,
             state: ScalarState::new(ENTRY),
-            space,
+            space: space.unwrap_or_else(Self::space),
             thunk: 0,
-            methods: Vec::new(),
+            rsp: RSP,
+            calling: None,
             lent: 0,
+        };
+        realm::enter(&mut guest).unwrap();
+        realm::publish(&mut guest).unwrap();
+        guest
+    }
+
+    /// The machine by itself, for tests that look at its side.
+    #[cfg(feature = "gpu")]
+    pub fn suspend(mut self) -> Machine<JitCpu> {
+        self.m.ext.insert(Suspended(Some(self.space)));
+        self.m
+    }
+
+    fn space() -> GuestAddressSpace {
+        let mut space = GuestAddressSpace::new(8192);
+        for (at, pages) in [(DATA, 4), (STACK, 1)] {
+            space.map_zeroed(at, pages * PAGE, WRITABLE).unwrap();
         }
+        let code = Permissions {
+            read: true,
+            write: false,
+            execute: true,
+        };
+        space.map_zeroed(CALLBACK, PAGE, code).unwrap();
+        space
+    }
+
+    /// An interface whose methods are `names`, in vtable order.
+    pub fn object(&mut self, module: &str, names: &[&str]) -> u64 {
+        let env = &mut self.env();
+        let key = interfaces(env.ext).unwrap().alloc().unwrap();
+        let table = env.sys.vm.alloc(env.cpu, 0x1000, Prot::RW).unwrap();
+        for (slot, name) in names.iter().enumerate() {
+            let method = env.sys.thunks.publish(env.cpu, module, name).unwrap();
+            env.cpu.write_u32(table + 4 * slot as u32, method).unwrap();
+        }
+        env.cpu.write_u32(key, table).unwrap();
+        realm::publish(self).unwrap();
+        key.into()
     }
 
     pub fn put<T: Pod>(&mut self, at: u64, value: T) {
@@ -116,6 +164,71 @@ impl Guest {
     }
     pub fn get<T: Pod>(&self, at: u64) -> T {
         GuestPtr64::new(at).read(&self.space).unwrap()
+    }
+
+    /// The address of `value` on a page the caller can only read.
+    pub fn read_only<T: Pod>(&mut self, value: T) -> u64 {
+        const AT: u64 = 0x1_7000_0000;
+        if self.space.map_zeroed(AT, PAGE, WRITABLE).is_err() {
+            self.space.protect(AT, PAGE, WRITABLE).unwrap();
+        }
+        self.put(AT, value);
+        let readable = Permissions {
+            write: false,
+            ..WRITABLE
+        };
+        self.space.protect(AT, PAGE, readable).unwrap();
+        AT
+    }
+
+    /// What `calls` do while the process has no memory left to map.
+    pub fn starved<R>(&mut self, calls: impl FnOnce(&mut Self) -> R) -> R {
+        const AT: u64 = 0x3_0000_0000;
+        let mut end = AT;
+        for size in (0..14).rev().map(|shift| PAGE << shift) {
+            while self.space.map_zeroed(end, size, WRITABLE).is_ok() {
+                end += size;
+            }
+        }
+        let result = calls(self);
+        self.space.unmap(AT, end - AT).unwrap();
+        result
+    }
+
+    /// What an entry does by itself, whatever call it is of.
+    #[cfg(feature = "gpu")]
+    pub fn on_call<R>(&mut self, body: impl FnOnce(&mut Call<'_>) -> R) -> R {
+        body(&mut Call { host: self })
+    }
+
+    /// Judge the header, table and `IUnknown` methods of an interface by what
+    /// guest code finds in its own memory, and tell its references.
+    pub fn check_interface(&mut self, this: u64) -> u32 {
+        assert!(this != 0 && this.is_multiple_of(8), "{this:#x}");
+        let header = self.get::<Header64>(this);
+        assert!(header.counter.is_null(), "the host counts references");
+        // The addresses there fill their eight bytes.
+        let table = header.vtable.addr();
+        assert!(table >> 32 != 0 && table.is_multiple_of(8), "{table:#x}");
+        let methods = self.get::<[u64; 3]>(table);
+        for (index, method) in methods.into_iter().enumerate() {
+            let is_code = self.space.check(method, 1, Access::Execute).is_ok();
+            assert!(is_code, "slot {index}: {method:#x}");
+            assert!(!methods[..index].contains(&method), "slot {index}");
+        }
+        let more = self.method(this, 1, &[]);
+        let count = self.method(this, 2, &[]);
+        assert_eq!(count + 1, more, "{this:#x}");
+        count
+    }
+
+    /// The words at `at`, which a method mapped.
+    #[cfg(feature = "gpu")]
+    pub fn words(&self, at: u64, count: u32) -> Vec<u32> {
+        let mut words = vec![0; count as usize];
+        let bytes = bytemuck::cast_slice_mut(&mut words);
+        self.space.read(at, bytes).unwrap();
+        words
     }
 
     /// Stand at the first instruction of a callee given `arguments`.
@@ -126,8 +239,8 @@ impl Guest {
         }
         self.state.xmm = [[0x77; 16]; 16];
         self.state.rip = ENTRY;
-        self.state.regs[Gpr::Rsp as usize] = RSP;
-        self.put(RSP, CALLER);
+        self.state.regs[Gpr::Rsp as usize] = self.rsp;
+        self.put(self.rsp, CALLER);
         let registers = [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9];
         for (index, &argument) in arguments.iter().enumerate() {
             let bits = argument.bits();
@@ -136,7 +249,7 @@ impl Guest {
                     self.state.xmm[index][..8].copy_from_slice(&bits.to_le_bytes())
                 }
                 (Some(&register), _) => self.state.regs[register as usize] = bits,
-                (None, _) => self.put(RSP + 8 + 8 * index as u64, bits),
+                (None, _) => self.put(self.rsp + 8 + 8 * index as u64, bits),
             }
         }
     }
@@ -147,6 +260,8 @@ impl Guest {
         let mut kept = self.state.regs;
         kept[Gpr::Rax as usize] = before.regs[Gpr::Rax as usize];
         kept[Gpr::Rsp as usize] -= 8;
+        // Nothing the convention preserves, which a stub uses.
+        kept[Gpr::R11 as usize] = before.regs[Gpr::R11 as usize];
         assert_eq!(kept, before.regs);
         assert_eq!(self.state.xmm, before.xmm);
         self.state.regs[Gpr::Rax as usize]
@@ -155,9 +270,69 @@ impl Guest {
     pub fn outcome(&mut self, module: &str, name: &str, arguments: &[Arg]) -> Option<Outcome> {
         let entry = lookup(module, name).unwrap_or_else(|| panic!("no entry for {name}"));
         // Diagnostics name the method by its thunk, where the fixture has one.
-        self.thunk = self.m.sys.thunks.published_index(module, name).unwrap_or(0);
+        let known = self.m.sys.thunks.resolver().host_fn(module, name).is_some();
+        self.thunk = if known {
+            self.m
+                .sys
+                .thunks
+                .publish(&mut self.m.cpu, module, name)
+                .unwrap();
+            self.m.sys.thunks.published_index(module, name).unwrap()
+        } else {
+            0
+        };
+        // Of the objects a test made without a call.
+        realm::publish(self).unwrap();
         self.enter(arguments);
+        self.calling = Some((entry, arguments.to_vec()));
         dispatch(entry, self)
+    }
+
+    /// Where the call in progress entered guest code, and the integers in the
+    /// first five argument slots there.
+    pub fn entered_code(&mut self) -> (u64, [u64; 5]) {
+        let regs = &self.state.regs;
+        let rsp = regs[Gpr::Rsp as usize];
+        let answer = regs[Gpr::Rax as usize];
+        assert_eq!(rsp % 16, 8, "a misaligned call, or the answer {answer:#x}");
+        assert_eq!(self.get::<u64>(rsp), ENTRY, "returns to the method");
+        let [a, b, c, d] = [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9].map(|r| regs[r as usize]);
+        (self.state.rip, [a, b, c, d, self.get(rsp + 40)])
+    }
+
+    /// What `calls` do from the guest code a call entered, further down its
+    /// stack.
+    pub fn within<R>(&mut self, calls: impl FnOnce(&mut Self) -> R) -> R {
+        let (state, calling, rsp) = (self.state.clone(), self.calling.take(), self.rsp);
+        self.rsp = (state.regs[Gpr::Rsp as usize] - 0x100) & !15 | 8;
+        let result = calls(self);
+        (self.state, self.calling, self.rsp) = (state, calling, rsp);
+        result
+    }
+
+    /// Answer the guest code a call entered, which goes on with the call: its
+    /// result, once it has one.
+    pub fn answer(&mut self, value: u64) -> Option<u64> {
+        let rsp = self.state.regs[Gpr::Rsp as usize];
+        self.state.rip = self.get(rsp);
+        self.state.regs[Gpr::Rsp as usize] = rsp + 8;
+        // The callee keeps what it must and leaves the rest.
+        for register in [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9] {
+            self.state.regs[register as usize] = 0x6666_0000_0000_0000;
+        }
+        self.state.regs[Gpr::Rax as usize] = value;
+        let (entry, arguments) = self.calling.clone().unwrap();
+        let outcome = dispatch(entry, self);
+        assert!(outcome.is_none(), "the call did not go on");
+        (self.state.rip == CALLER).then(|| {
+            let kept = [Gpr::Rbx, Gpr::Rsi, Gpr::Rdi, Gpr::Rbp].map(|r| r as usize);
+            let before = self.entered(&arguments);
+            for register in kept {
+                assert_eq!(self.state.regs[register], before.regs[register]);
+            }
+            assert_eq!(self.state.regs[Gpr::Rsp as usize], self.rsp + 8);
+            self.state.regs[Gpr::Rax as usize]
+        })
     }
 
     pub fn call64(&mut self, module: &str, name: &str, arguments: &[Arg]) -> u64 {
@@ -173,9 +348,11 @@ impl Guest {
     /// The answer of a call and how often it reached for guest memory, beyond
     /// decoding its arguments and returning.
     pub fn accesses(&mut self, module: &str, name: &str, arguments: &[Arg]) -> (u32, usize) {
+        // Which may take time for the interfaces of later calls.
+        realm::enter(self).unwrap();
         self.lent = 0;
         let answer = self.call(module, name, arguments);
-        (answer, self.lent - 2)
+        (answer, self.lent - 4)
     }
 
     /// The answer of an entry no method has.
@@ -201,41 +378,35 @@ impl Guest {
             .expect("a zero-extended result")
     }
 
-    /// Give interface `key` a 64-bit header whose vtable lists `methods`.
-    pub fn publish(
-        &mut self,
-        key: u32,
-        module: &'static str,
-        methods: impl IntoIterator<Item = String>,
-    ) {
-        let header = GuestPtr64::<Header64>::new(key.into());
-        assert_eq!(header.key(), Some(key), "{key:#x} is no 64-bit interface");
-        let page = u64::from(key) & !(PAGE - 1);
-        if header.read(&self.space).is_err() {
-            self.space.map_zeroed(page, PAGE, WRITABLE).unwrap();
+    /// Call a method as guest code does: through the table its interface points
+    /// to, and whatever code the slot leads to.
+    pub fn method(&mut self, this: u64, slot: u16, arguments: &[Arg]) -> u32 {
+        let arguments = [&[Arg::Wide(this)], arguments].concat();
+        let outcome = self.method_outcome(this, slot, &arguments);
+        if let Some(Outcome::Fail(error)) = &outcome {
+            panic!("slot {slot}: {error}");
         }
-        let vtable = VTABLES + 8 * self.methods.len() as u64;
-        self.put(
-            header.addr(),
-            Header64 {
-                vtable: GuestPtr64::new(vtable),
-                counter: GuestPtr64::default(),
-            },
-        );
-        for name in methods {
-            let index = self.methods.len() as u64;
-            self.put(VTABLES + 8 * index, METHODS + 16 * index);
-            self.methods.push((module, name));
-        }
+        assert!(outcome.is_none(), "slot {slot} did not finish");
+        let before = self.entered(&arguments);
+        self.returned(&before).try_into().unwrap()
     }
 
-    /// Call a method as guest code does, through its interface's vtable.
-    pub fn method(&mut self, this: u64, slot: u16, arguments: &[Arg]) -> u32 {
-        let entry = GuestPtr64::<Header64>::new(this).method(&self.space, slot);
-        let (module, name) = &self.methods[((entry.unwrap() - METHODS) / 16) as usize];
-        let (module, name) = (*module, name.clone());
-        let arguments = [&[Arg::Wide(this)], arguments].concat();
-        self.call(module, &name, &arguments)
+    /// What a method asks for that is called through its slot.
+    pub fn method_outcome(&mut self, this: u64, slot: u16, arguments: &[Arg]) -> Option<Outcome> {
+        let header = GuestPtr64::<Header64>::new(this);
+        let code = header.method(&self.space, slot).unwrap();
+        self.enter(arguments);
+        self.state.rip = code;
+        for _ in 0..4 {
+            if self.state.rip == ENTRY {
+                break;
+            }
+            self.state.step(&mut self.space).unwrap();
+        }
+        assert_eq!(self.state.rip, ENTRY, "slot {slot} leads nowhere");
+        self.thunk = 0;
+        self.calling = Some((WRONG, arguments.to_vec()));
+        dispatch(WRONG, self)
     }
 
     /// Run a hot method's host body, which changes nothing if it stops.
@@ -297,7 +468,7 @@ pub(crate) fn check_registered(registry: &Registry, module: &str, methods: &[&st
     }
 }
 
-fn guest() -> Guest {
+pub(crate) fn guest() -> Guest {
     let cpu = JitCpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
     let clock = adv_machine::Clock::virtual_time();
     Guest::new(Machine::new(cpu, Registry::default(), clock).unwrap())
@@ -404,10 +575,58 @@ fn unfinished_and_unreadable_calls_stay_where_they_are() {
 fn unknown_modules_and_methods_have_no_entry() {
     for (module, name) in [
         ("d3d8.dll", "IDirect3DDevice8::SetRenderState"),
-        ("dxgi.dll", "IDXGISwapChain2::SetPrivateData"),
+        ("dxgi.dll", "IDXGISwapChain2::Presents"),
         ("d3d11.dll", "IDXGISwapChain2::Present"),
     ] {
         assert!(lookup(module, name).is_none(), "{name}");
         assert!(body(module, name).is_none(), "{name}");
     }
+}
+
+/// Everything the fronts answer 32-bit callers with.
+fn win32_methods() -> Registry {
+    let mut registry = Registry::default();
+    crate::d3d11::register_children(&mut registry);
+    crate::dsound::register(&mut registry);
+    crate::dxgi::register(&mut registry);
+    crate::ddraw::register(&mut registry);
+    #[cfg(feature = "gpu")]
+    {
+        crate::d3d9::register(&mut registry);
+        crate::ddraw::d3d::register(&mut registry);
+    }
+    registry
+}
+
+/// Whether no 64-bit program calls a method: the Direct3D versions before 9
+/// have no 64-bit runtime, and the others are private to Microsoft's own DLLs.
+fn only_win32(module: &str, name: &str) -> bool {
+    let private = [
+        "D3DKMT",
+        "OpenAdapter10",
+        "D3D11CoreCreateLayeredDevice",
+        "D3D11CoreGetLayeredDeviceSize",
+        "D3D11CoreRegisterLayers",
+        "DXGID3D10",
+        "DXGIDumpJournal",
+        "DXGIReportAdapterConfiguration",
+    ];
+    matches!(module, "d3d8.dll" | "d3d10core.dll" | "d3d10_1core.dll")
+        || module == "ddraw.dll" && name.starts_with("IDirect3D")
+        || private.iter().any(|prefix| name.starts_with(prefix))
+}
+
+#[test]
+fn every_win32_method_has_an_entry() {
+    let registry = win32_methods();
+    let missing: Vec<_> = registry
+        .registered()
+        .filter(|(module, name, _)| !only_win32(module, name) && lookup(module, name).is_none())
+        .map(|(module, name, _)| format!("{module} {name}"))
+        .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+    let unregistered: Vec<_> = bridge::names()
+        .filter(|(module, name)| registry.get(module, name).is_none())
+        .collect();
+    assert!(unregistered.is_empty(), "{unregistered:#?}");
 }

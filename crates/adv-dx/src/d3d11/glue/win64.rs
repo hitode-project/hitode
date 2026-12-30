@@ -1,7 +1,11 @@
 //! Microsoft x64 entries for the device and its immediate context.
+mod bridged;
+
 use super::*;
 use crate::win64::{Call, Entry, Interface};
 use adv_abi::{com::Header64, guest::GuestPtr64};
+
+pub(crate) use bridged::WIN64;
 
 /// Where a caller wants an interface pointer.
 pub(super) type Output = GuestPtr64<u64>;

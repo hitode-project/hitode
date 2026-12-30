@@ -29,6 +29,11 @@ impl Layout {
         self.depth_pitch
     }
 
+    /// The bytes of every slice.
+    pub fn size(self) -> u32 {
+        self.depth_pitch * self.depth
+    }
+
     pub fn slice(self, storage: u32, depth_slice: u32) -> u32 {
         storage + self.offset + depth_slice * self.depth_pitch
     }
@@ -325,8 +330,8 @@ impl Storage {
     }
 
     #[cfg(feature = "gpu")]
-    pub(in crate::d3d11) fn unmap_buffer(&mut self) {
-        self.subresources[0].mapped = false;
+    pub(in crate::d3d11) fn unmap(&mut self, subresource: u32) {
+        self.subresources[subresource as usize].mapped = false;
     }
 
     #[cfg(feature = "gpu")]

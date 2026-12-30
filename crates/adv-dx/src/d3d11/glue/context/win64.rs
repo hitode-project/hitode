@@ -1,10 +1,32 @@
 //! Microsoft x64 entries over the context's [`bindings`].
 use super::super::win64::{Interfaces, add_ref, array, interfaces, query, read, related, release};
 use super::{bindings, *};
-use crate::win64::{Call, Interface, entries};
+use crate::win64::{Call, Entry, Interface, bridge, entries};
 use adv_abi::guest::GuestPtr64;
+#[cfg(feature = "gpu")]
+use adv_abi::types::D3D11_BOX;
+#[cfg(feature = "gpu")]
+use adv_cpu::amd64::Access;
 
-entries!(pub(in crate::d3d11::glue) fn lookup {
+pub(in crate::d3d11::glue) fn lookup(name: &str) -> Option<Entry> {
+    match name {
+        #[cfg(feature = "gpu")]
+        "ID3D11DeviceContext2::UpdateSubresource" | "ID3D11DeviceContext2::UpdateSubresource1" => {
+            Some(|call| {
+                let arguments = call.arguments()?;
+                Ok(update(call, arguments))
+            })
+        }
+        #[cfg(feature = "gpu")]
+        "ID3D10Device1::UpdateSubresource" => Some(|call| {
+            let arguments = call.arguments()?;
+            Ok(update_10(call, arguments))
+        }),
+        _ => method(name),
+    }
+}
+
+entries!(pub(in crate::d3d11::glue) fn method {
     "ID3D11DeviceContext2" {
         QueryInterface => query,
         AddRef => add_ref,
@@ -429,10 +451,108 @@ fn set_min_lod(
     call: &mut Call<'_>,
     (context, resource, lod): (Interface, Interface, f32),
 ) -> Outcome {
-    let env = &mut call.env();
-    if deferred::current(env, context.0).is_some() {
-        // A command list replays Win32 calls, which this one is not.
-        return Outcome::Fail("SetResourceMinLOD on a 64-bit deferred context".into());
+    if deferred::current(&call.env(), context.0).is_some() {
+        // A command list replays Win32 calls, so this becomes one.
+        return bridge::answer(call);
     }
+    let env = &mut call.env();
     super::call(bindings::set_min_lod(env, context.0, resource.0, lod))
+}
+
+/// The context, destination and its subresource, box, pixels, and their row and
+/// slice pitch. The flags of `UpdateSubresource1` follow and change nothing.
+#[cfg(feature = "gpu")]
+type UpdateCall = (
+    Interface,
+    Interface,
+    u32,
+    GuestPtr64<D3D11_BOX>,
+    GuestPtr64<u8>,
+    u32,
+    u32,
+);
+
+/// An update reads the caller's rows, and nothing between them, into the one
+/// packed copy the upload takes or a deferred context keeps.
+#[cfg(feature = "gpu")]
+fn update(call: &mut Call<'_>, arguments: UpdateCall) -> Outcome {
+    let (context, resource, subresource, area, data, row_pitch, slice_pitch) = arguments;
+    super::call((|| {
+        admit(call, context)?;
+        let area = (!area.is_null()).then(|| read(call, area)).transpose()?;
+        let target = (resource.0, subresource);
+        let Some(update) = gpu::Update::new(&call.env(), context.0, target, area)? else {
+            return Ok(());
+        };
+        let layout = update.layout();
+        let bytes = packed(call, data, layout, (row_pitch, slice_pitch))?;
+        let env = &mut call.env();
+        // Records name memory in Win32 terms, which not every address has.
+        let source = match crate::win64::named(env, data.addr()) {
+            u32::MAX => data.narrow().map(|data| data.addr()),
+            mapped => Some(mapped),
+        };
+        if is_recording(env, context.0) {
+            let source = source.unwrap_or(0);
+            let pixels = (layout, bytes);
+            return deferred::record_update(env, context.0, target, area, source, pixels);
+        }
+        gpu::upload(env, update, gpu::Pixels::Packed(bytes))?;
+        if let Some(source) = source
+            && crate::text::on(env)
+        {
+            update.note(env, source, row_pitch);
+        }
+        Ok(())
+    })())
+}
+
+/// The same update of a Direct3D 10 device, which is its own context.
+#[cfg(feature = "gpu")]
+fn update_10(call: &mut Call<'_>, mut arguments: UpdateCall) -> Outcome {
+    match d3d10::active_context(&call.env(), arguments.0.0) {
+        Ok(Some(context)) => {
+            arguments.0 = Interface(context);
+            update(call, arguments)
+        }
+        Ok(None) => Outcome::Return(0),
+        Err(error) => Outcome::Return(error.hresult()),
+    }
+}
+
+/// The rows at `data` without the gaps between them.
+#[cfg(feature = "gpu")]
+pub(in crate::d3d11::glue) fn packed(
+    call: &mut Call<'_>,
+    data: GuestPtr64<u8>,
+    [row, rows, slices]: [u64; 3],
+    (row_pitch, slice_pitch): (u32, u32),
+) -> Result<Vec<u8>, Error> {
+    let (row_pitch, slice_pitch) = (u64::from(row_pitch), u64::from(slice_pitch));
+    let slice = rows * row;
+    let total = slices.checked_mul(slice).ok_or(Error::InvalidArgument)?;
+    let tight = (rows == 1 || row_pitch == row) && (slices == 1 || slice_pitch == slice);
+    if tight {
+        return array(call, data, total);
+    }
+    // No row starts past the last one, so its end bounds every address.
+    let last = (slices - 1) * slice_pitch + (rows - 1) * row_pitch;
+    let end = data.addr().checked_add(last + row);
+    end.ok_or(Error::InvalidArgument)?;
+    let total = usize::try_from(total).map_err(|_| Error::InvalidArgument)?;
+    let row = usize::try_from(row).map_err(|_| Error::InvalidArgument)?;
+    let starts = (0..slices)
+        .flat_map(|z| (0..rows).map(move |y| (z, y)))
+        .map(|(z, y)| GuestPtr64::<u8>::new(data.addr() + z * slice_pitch + y * row_pitch));
+    // The rows are mapped before their size is allocated.
+    for at in starts.clone() {
+        call.range(at, row, Access::Read)
+            .map_err(|_| Error::InvalidArgument)?;
+    }
+    let mut bytes = vec![0; total];
+    for (at, out) in starts.zip(bytes.chunks_exact_mut(row)) {
+        call.read_bytes(at, out)
+            .map_err(|_| Error::InvalidArgument)?;
+    }
+    Ok(bytes)
 }

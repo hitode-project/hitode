@@ -8,7 +8,7 @@ use super::shaders::{ConstantKind, stateblocks};
 use super::*;
 use crate::fixed::Setting;
 use crate::shader::Stage;
-use crate::win64::{Call, Interface, entries, handle};
+use crate::win64::{Call, Interface, bridge, entries, handle};
 use adv_abi::GuestReturn;
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_abi::types::{D3DSURFACE_DESC, D3DVIEWPORT9};
@@ -21,7 +21,10 @@ macro_rules! forward {
             call: &mut Call<'_>,
             (this, $($argument,)*): (Interface, $($type,)*),
         ) -> Outcome {
-            $handler(&mut call.env(), key(this), $($argument.value()),*).into_outcome()
+            // Draws and flushes may read buffers and levels the caller has locked.
+            bridge::beside_storage(call, |env| {
+                $handler(env, key(this), $($argument.value()),*).into_outcome()
+            })
         }
     )+};
 }
@@ -447,6 +450,9 @@ fn present_chain(
         Err(code) => Outcome::Return(code),
     }
 }
+
+mod bridged;
+pub(crate) use bridged::WIN64;
 
 #[cfg(test)]
 mod tests;
