@@ -7,7 +7,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { formatPlatform, pickRepositoryFolder, setGameWorkKey } from "../lib/save-sync.svelte";
+  import { type PassphraseSource, formatPlatform, pickRepositoryFolder, setGameWorkKey } from "../lib/save-sync.svelte";
   import { formatSaveTime, type BatchExportOutcome, type ExportOutcome } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import CloudPanel from "./CloudPanel.svelte";
@@ -21,9 +21,10 @@
   };
   type View = { repoId: string; encrypted: boolean; entries: Entry[]; failed: string[] };
   type Target = { id: string | null; title: string; needsPassphrase: boolean };
-  let { initial, targets, busy = $bindable(), onclose }: {
+  let { initial, sources, targets, busy = $bindable(), onclose }: {
     initial: Target | null;
     targets: Target[];
+    sources: PassphraseSource[];
     busy: boolean;
     onclose: () => void;
   } = $props();
@@ -35,6 +36,9 @@
   let picker = $state<HTMLButtonElement>();
   let path = $state("");
   let passphrase = $state("");
+  let show = $state(false);
+  let slot = $state(untrack(() => sources[0]?.slot ?? ""));
+  let savedPassphraseSlot = $state<string | null>(null);
   let view = $state.raw<View | null>(null);
   let query = $state("");
   let unmatchedOnly = $state(false);
@@ -61,7 +65,7 @@
   function source() {
     return target
       ? { kind: "configured", id: target.id, passphrase: passphrase || null }
-      : { kind: "directory", path, passphrase: passphrase || null };
+      : { kind: "directory", path, savedPassphraseSlot, passphrase: savedPassphraseSlot ? null : passphrase || null };
   }
 
   async function run(label: string, action: (current: () => boolean) => Promise<void>, browsing = false) {
@@ -105,12 +109,17 @@
     binding = null;
   }
 
-  async function open() {
+  async function open(saved: string | null = null) {
+    savedPassphraseSlot = saved;
+    show = false;
+    if (saved) passphrase = "";
     await run(t("正在读取存档列表…"), load, true);
   }
 
   function reset() {
     requests.invalidate();
+    show = false;
+    savedPassphraseSlot = null;
     busy = reading = false;
     view = binding = null;
     unmatchedOnly = false;
@@ -137,6 +146,7 @@
       const folder = await pickRepositoryFolder();
       if (folder) {
         path = folder;
+        show = false;
         passphrase = "";
       }
     });
@@ -217,9 +227,29 @@
         <bdi>{path}</bdi>
       </div>
     {/if}
+    {#if !target && sources.length}
+      <div class="toolbar">
+        {#if sources.length > 1}
+          <select class="field" aria-label={t("使用本机已保存口令")} disabled={busy} bind:value={slot}>
+            {#each sources as source (source.slot)}
+              <option value={source.slot}>{source.label}</option>
+            {/each}
+          </select>
+        {/if}
+        <button class="quiet" disabled={busy || !path}
+          onclick={() => open(sources.find(s => s.slot === slot)?.slot ?? sources[0]!.slot)}>{t("使用本机已保存口令")}</button>
+      </div>
+    {/if}
     <form class="toolbar" onsubmit={(event) => { event.preventDefault(); void open(); }}>
-      <input class="field" type="password" autocomplete="off" aria-label={t("加密口令")}
+      <input class="field" type={show ? "text" : "password"} autocomplete="off" spellcheck="false" aria-label={t("加密口令")}
         placeholder={t("加密口令")} bind:this={password} bind:value={passphrase} disabled={busy} />
+      <button type="button" class="quiet" disabled={busy} onclick={() => show = !show}>{show ? t("隐藏") : t("显示")}</button>
+      {#if passphrase}
+        <button type="button" class="quiet" disabled={busy} onclick={() => run("", async () => {
+          await navigator.clipboard.writeText(passphrase);
+          notice = t("已复制加密口令");
+        })}>{t("复制")}</button>
+      {/if}
       <button class="primary" disabled={busy || (!target && !path)}>{t("读取存档列表")}</button>
     </form>
   {/if}
@@ -306,7 +336,7 @@
   {/if}
   {#snippet actions()}
     {#if view}
-      <button class="quiet" disabled={busy} onclick={open}>{t("刷新")}</button>
+      <button class="quiet" disabled={busy} onclick={() => open(savedPassphraseSlot)}>{t("刷新")}</button>
     {/if}
   {/snippet}
 </CloudPanel>

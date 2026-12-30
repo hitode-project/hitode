@@ -491,6 +491,7 @@ fn setup_repository(pc: &TestPeerEnv) -> PathBuf {
             passphrase: Some("synthetic prefetch fixture".into()),
             webdav_password: None,
             s3_secret_access_key: None,
+            reuse_passphrase_from: None,
             clear_passphrase: false,
         },
     )

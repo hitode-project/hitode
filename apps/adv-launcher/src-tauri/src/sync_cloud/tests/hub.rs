@@ -111,7 +111,7 @@ fn a_hub_grant_is_separate_revocable_and_scoped_on_every_request() {
     let (desktop, id) = pair(&host, &server, &phone);
     let peer = open(&phone, &desktop);
     let store = &peer.store;
-    assert!(store.probe_auth_readonly().is_err());
+    store.probe_auth_readonly().unwrap();
     assert!(sync_lan::set_hub_access(&host, "unknown", true).is_err());
     sync_lan::set_hub_access(&host, &id, true).unwrap();
     store.probe_auth_readonly().unwrap();
@@ -160,5 +160,5 @@ fn a_hub_grant_is_separate_revocable_and_scoped_on_every_request() {
     assert_eq!(direct.companion_access(), (false, false, false));
     assert!(store.probe_auth_readonly().is_err());
     let (desktop, _) = pair(&host, &server, &phone);
-    assert!(open(&phone, &desktop).store.probe_auth_readonly().is_err());
+    open(&phone, &desktop).store.probe_auth_readonly().unwrap();
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { bundleQr } from "../lib/pairing-qr";
+  import SecretField from "./SecretField.svelte";
   import CloudPanel from "./CloudPanel.svelte";
   import { t } from "../lib/i18n.svelte";
   import { cloudSync, exportCloudBundle, importCloudBundle } from "../lib/save-sync.svelte";
@@ -70,23 +71,16 @@
 
 <CloudPanel title={target?.title ?? t("导入存档仓库配置")} focus="input, textarea"
   {busy} {error} {notice} {done} {onclose}>
+  <p class="meta">{t("局域网内已配对的设备可直接使用「发送仓库配置…」，无需复制配置或保护码。")}</p>
   {#if target}
-    <div class="form-row">
-      <span class="meta">{t("传输保护码（可选）")}</span>
-      <div class="inline-form">
-        <input
-          class="field mono"
-          disabled={busy} aria-label={t("传输保护码（可选）")}
-          type="text"
-          placeholder={t("经聊天软件发送时建议填写")}
-          bind:value={exportProtectCode}
-          oninput={() => (exportedBundle = "")}
-        />
-        <button class="quiet" type="button" disabled={busy} onclick={fillRandomProtectCode}>
-          {t("随机 6 位码")}
-        </button>
-      </div>
-    </div>
+    <details>
+      <summary>{t("通过聊天软件发送时可设传输保护码（可选）")}</summary>
+      <SecretField label={t("传输保护码（可选）")} {busy} onerror={e => error = e}
+        bind:value={() => exportProtectCode, v => { exportProtectCode = v; exportedBundle = ""; }} />
+      <button class="quiet" type="button" disabled={busy} onclick={fillRandomProtectCode}>
+        {t("随机 6 位码")}
+      </button>
+    </details>
     {#if exportedBundle}
       {#await bundleQr(exportedBundle).catch(() => "") then qr}
         {#if qr}<img src={qr} alt={t("存档仓库配置二维码")} style="width: min(100%, 360px); align-self: center" />{/if}
@@ -112,16 +106,7 @@
         ></textarea>
       </label>
       {#if importNeedsCode}
-        <label class="form-row">
-          <span class="meta">{t("传输保护码")}</span>
-          <input
-            class="field mono"
-            type="text"
-            placeholder={t("输入导出时设置的保护码")}
-            disabled={busy}
-            bind:value={importProtectCode}
-          />
-        </label>
+        <SecretField label={t("传输保护码")} {busy} onerror={e => error = e} bind:value={importProtectCode} />
       {/if}
     </div>
   {/if}
@@ -152,13 +137,6 @@
     font-size: 12px;
     color: var(--fg3);
   }
-  .inline-form {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
   .form-stack {
     display: flex;
     flex-direction: column;
@@ -171,13 +149,9 @@
     min-width: 0;
   }
   .field { width: 100%; }
-  .inline-form .field {
-    flex: 1 1 200px;
-    width: auto;
-  }
   .bundle-box {
     height: auto;
-    min-height: 68px;
+    min-height: calc(2 * var(--action-height));
     padding: 8px 10px;
     resize: vertical;
     font-size: 12px;

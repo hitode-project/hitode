@@ -768,6 +768,8 @@ pub struct CloudConfigureInput {
     #[serde(default)]
     pub passphrase: Option<String>,
     #[serde(default)]
+    pub reuse_passphrase_from: Option<String>,
+    #[serde(default)]
     pub clear_passphrase: bool,
 }
 
@@ -810,9 +812,35 @@ fn resolve_effective_secrets(
     secrets
 }
 
+// Caller holds the cloud state lock. Only the passphrase crosses slots.
+fn saved_passphrase(data: &Path, source: &str) -> Result<String, String> {
+    let dir = profiles::selected_readonly(data, (source != "primary").then_some(source))?;
+    let cfg = read_config(&dir);
+    let mut secrets: CloudSecrets = CLOUD_SECRETS
+        .read_only(&cloud_secrets_path(&dir))
+        .map_err(|_| "Cannot read saved cloud credentials")?;
+    secrets
+        .passphrase
+        .take()
+        .filter(|p| cfg.enabled && cfg.encrypt && !p.is_empty())
+        .ok_or_else(|| "The selected repository has no saved passphrase".into())
+}
+
+impl CloudConfigureInput {
+    fn resolve_passphrase(&mut self, data: &Path) -> Result<(), String> {
+        if let Some(source) = self.reuse_passphrase_from.take() {
+            if !self.encrypt || self.clear_passphrase || self.passphrase.is_some() {
+                return Err("Choose one passphrase source".into());
+            }
+            self.passphrase = Some(saved_passphrase(data, &source)?);
+        }
+        Ok(())
+    }
+}
+
 pub fn configure_cloud(
     data_dir: &Path,
-    input: CloudConfigureInput,
+    mut input: CloudConfigureInput,
 ) -> Result<CloudStatusView, String> {
     let normalized_backend = validate_and_normalize_backend(input.backend.clone())?;
     let _guard = lock_cloud_state();
@@ -823,6 +851,7 @@ pub fn configure_cloud(
     } else {
         profiles::unique(data_dir, &normalized_backend)?;
     }
+    input.resolve_passphrase(data_dir)?;
     configure_unlocked(data_dir, input, normalized_backend, None)
 }
 
@@ -935,6 +964,35 @@ pub fn generate_cloud_passphrase() -> Result<String, String> {
     Ok(out)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CredentialField {
+    Password,
+    SecretKey,
+}
+
+fn export_cloud_credential(
+    data: &Path,
+    id: Option<&str>,
+    field: CredentialField,
+) -> Result<Option<String>, String> {
+    let _guard = lock_cloud_state();
+    let dir = profiles::selected(data, id)?;
+    let cfg = read_config(&dir);
+    let mut secrets = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(&dir)?.0);
+    let value = match (field, cfg.backend) {
+        (
+            CredentialField::Password,
+            CloudBackendConfig::WebDav { .. } | CloudBackendConfig::Smb { .. },
+        ) => secrets.webdav_password.take(),
+        (CredentialField::SecretKey, CloudBackendConfig::S3 { .. }) => {
+            secrets.s3_secret_access_key.take()
+        }
+        _ => None,
+    };
+    Ok(value.filter(|s| !s.is_empty()))
+}
+
 /// Explicitly reads the locally saved E2EE passphrase on user request (never exposed by status).
 pub fn export_cloud_passphrase(
     data_dir: &Path,
@@ -988,7 +1046,7 @@ pub fn export_cloud_bundle(
 ) -> Result<String, String> {
     let bundle = {
         let _guard = lock_cloud_state();
-        selected_bundle(data_dir, id)?
+        selected_bundle(data_dir, id, None)?
     };
     let json = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| e.to_string())?);
     let code = protect_code.map(str::trim).filter(|s| !s.is_empty());
@@ -1035,7 +1093,7 @@ pub fn import_cloud_bundle(
     let bundle_res = serde_json::from_slice::<CloudConfigBundle>(&json);
     json.zeroize();
     let bundle = bundle_res.map_err(|e| format!("invalid cloud config bundle: {e}"))?;
-    let (normalized_backend, secrets, known_repo_id) = validate_bundle(&bundle)?;
+    let (normalized_backend, secrets, known_repo_id) = validate_bundle(&bundle, None)?;
     let _guard = lock_cloud_state();
     profiles::unique(data_dir, &normalized_backend)?;
     let prev_cfg = read_config(data_dir);
@@ -1064,6 +1122,7 @@ pub fn import_cloud_bundle(
             webdav_password: secrets.webdav_password.clone(),
             s3_secret_access_key: secrets.s3_secret_access_key.clone(),
             passphrase: secrets.passphrase.clone(),
+            reuse_passphrase_from: None,
             clear_passphrase: false,
         };
         profiles::configure_locked(data_dir, None, input, cfg.known_repo_id)?;
@@ -1082,7 +1141,11 @@ pub fn import_cloud_bundle(
     Ok(cloud_status(cfg, &secrets, protection))
 }
 
-fn selected_bundle(data_dir: &Path, id: Option<&str>) -> Result<CloudConfigBundle, String> {
+fn selected_bundle(
+    data_dir: &Path,
+    id: Option<&str>,
+    sender: Option<&str>,
+) -> Result<CloudConfigBundle, String> {
     let (cfg, sec) = {
         let dir = profiles::selected(data_dir, id)?;
         let mut cfg = read_config(&dir);
@@ -1095,12 +1158,22 @@ fn selected_bundle(data_dir: &Path, id: Option<&str>) -> Result<CloudConfigBundl
     if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
         return Err("cloud sync is not configured".into());
     }
-    if !portable_backend(&cfg.backend) {
-        return Err("Choose this device or folder on the receiving device".into());
-    }
+    let backend = match (&cfg.backend, sender) {
+        (CloudBackendConfig::Hub { peer }, Some(sender))
+            if cfg!(windows) && peer.is_empty() && cfg.encrypt =>
+        {
+            CloudBackendConfig::Hub {
+                peer: sender.into(),
+            }
+        }
+        (backend, _) if portable_backend(backend) => cfg.backend,
+        _ => {
+            return Err("Choose this device or folder on the receiving device".into());
+        }
+    };
     let bundle = CloudConfigBundle {
         v: CLOUD_BUNDLE_VERSION,
-        backend: cfg.backend,
+        backend,
         encrypt: cfg.encrypt,
         auto_sync_on_launch: cfg.auto_sync_on_launch,
         auto_sync_on_exit: cfg.auto_sync_on_exit,
@@ -1118,6 +1191,7 @@ fn selected_bundle(data_dir: &Path, id: Option<&str>) -> Result<CloudConfigBundl
 
 fn validate_bundle(
     bundle: &CloudConfigBundle,
+    sender: Option<&str>,
 ) -> Result<(CloudBackendConfig, CloudSecrets, Option<String>), String> {
     if bundle.v != CLOUD_BUNDLE_VERSION {
         return Err(format!(
@@ -1126,7 +1200,9 @@ fn validate_bundle(
         ));
     }
     let normalized_backend = validate_and_normalize_backend(bundle.backend.clone())?;
-    if !portable_backend(&normalized_backend) {
+    let hosted = matches!(&normalized_backend, CloudBackendConfig::Hub { peer }
+        if bundle.encrypt && !peer.is_empty() && Some(peer.as_str()) == sender);
+    if !hosted && !portable_backend(&normalized_backend) {
         return Err("cloud config bundle has no backend configured".into());
     }
     let secrets = CloudSecrets {
@@ -2718,7 +2794,8 @@ fn test_repository_connection(
         }
         let prev_sec = load_cloud_secrets_unlocked(data_dir)?.0;
         match override_input {
-            Some(input) => {
+            Some(mut input) => {
+                input.resolve_passphrase(local_data)?;
                 let backend = validate_and_normalize_backend(input.backend.clone())?;
                 let same = backend_identity_matches(&prev_cfg.backend, &backend);
                 let sec = resolve_effective_secrets(&prev_cfg.backend, &backend, &prev_sec, &input);
@@ -3454,6 +3531,21 @@ pub async fn save_sync_cloud_retry_pending(
 #[tauri::command]
 pub async fn save_sync_cloud_generate_passphrase() -> Result<String, String> {
     generate_cloud_passphrase()
+}
+
+#[tauri::command]
+pub(crate) async fn save_sync_cloud_export_credential(
+    app: tauri::AppHandle,
+    id: Option<String>,
+    field: CredentialField,
+) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        export_cloud_credential(&data, id.as_deref(), field)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4228,6 +4320,7 @@ mod tests {
             webdav_password: Some("secret-pw-A".into()),
             s3_secret_access_key: None,
             passphrase: Some("my-secret-pass".into()),
+            reuse_passphrase_from: None,
             clear_passphrase: false,
         };
         let test_res = test_cloud_connection(&dev_c.data_dir, Some(cfg_input.clone())).unwrap();
@@ -4254,6 +4347,7 @@ mod tests {
             webdav_password: None,
             s3_secret_access_key: None,
             passphrase: None,
+            reuse_passphrase_from: None,
             clear_passphrase: false,
         };
         let _ = test_cloud_connection(&dev_c.data_dir, Some(new_host_input));
@@ -4536,6 +4630,7 @@ mod tests {
                 webdav_password: Some("dav-secret-1".into()),
                 s3_secret_access_key: None,
                 passphrase: Some(k1.clone()),
+                reuse_passphrase_from: None,
                 clear_passphrase: false,
             },
         )
@@ -4683,6 +4778,32 @@ mod tests {
             } if access_key_id == "AKIA123"
         ));
 
+        let device = TestCloudDevice::new("credentials", "Desktop", "v151");
+        let data = &device.data_dir;
+        configure_cloud(data, dav).unwrap();
+        profiles::configure(data, None, s3.clone()).unwrap();
+        let id = profiles::members(data).unwrap().remove(0);
+        assert_eq!(
+            export_cloud_credential(data, None, CredentialField::Password)
+                .unwrap()
+                .as_deref(),
+            Some("pw")
+        );
+        assert_eq!(
+            export_cloud_credential(data, Some(&id), CredentialField::SecretKey)
+                .unwrap()
+                .as_deref(),
+            Some("secret")
+        );
+        assert!(
+            export_cloud_credential(data, Some(&id), CredentialField::Password)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            export_cloud_credential(data, Some("../invalid"), CredentialField::SecretKey).is_err()
+        );
+
         let encoded_s3 = serde_json::to_value(&s3.backend).unwrap();
         assert_eq!(encoded_s3["kind"], "s3");
         assert_eq!(encoded_s3["accessKeyId"], "AKIA123");
@@ -4757,6 +4878,7 @@ mod tests {
                 webdav_password: Some("secret".into()),
                 s3_secret_access_key: None,
                 passphrase: Some("passphrase-123".into()),
+                reuse_passphrase_from: None,
                 clear_passphrase: false,
             },
         )
@@ -4803,6 +4925,7 @@ mod tests {
                 webdav_password: Some("secret2".into()),
                 s3_secret_access_key: None,
                 passphrase: Some("passphrase-123".into()),
+                reuse_passphrase_from: None,
                 clear_passphrase: false,
             },
         )
@@ -4845,6 +4968,7 @@ mod tests {
             webdav_password: Some("secret".into()),
             s3_secret_access_key: None,
             passphrase: Some("super-secret-passphrase".into()),
+            reuse_passphrase_from: None,
             clear_passphrase: false,
         };
         configure_cloud(&dev_a.data_dir, make_cfg()).unwrap();

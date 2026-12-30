@@ -47,6 +47,8 @@ pub(crate) enum CloudBrowseSource {
     },
     Directory {
         path: String,
+        #[serde(rename = "savedPassphraseSlot")]
+        saved_passphrase_slot: Option<String>,
         passphrase: Option<Zeroizing<String>>,
     },
 }
@@ -60,15 +62,27 @@ struct Reader {
 impl CloudBrowseSource {
     fn open(self, data: &Path) -> Result<Reader, String> {
         let (cfg, mut secrets, passphrase) = match self {
-            Self::Directory { path, passphrase } => (
-                CloudConfig {
-                    backend: CloudBackendConfig::Directory { path },
-                    encrypt: false,
-                    ..Default::default()
-                },
-                CloudSecrets::default(),
+            Self::Directory {
+                path,
                 passphrase,
-            ),
+                saved_passphrase_slot,
+            } => {
+                let passphrase = if let Some(slot) = saved_passphrase_slot {
+                    let _guard = lock_cloud_state();
+                    Some(Zeroizing::new(saved_passphrase(data, &slot)?))
+                } else {
+                    passphrase
+                };
+                (
+                    CloudConfig {
+                        backend: CloudBackendConfig::Directory { path },
+                        encrypt: false,
+                        ..Default::default()
+                    },
+                    CloudSecrets::default(),
+                    passphrase,
+                )
+            }
             Self::Configured { id, passphrase } => {
                 let _guard = lock_cloud_state();
                 let dir = profiles::selected_readonly(data, id.as_deref())?;

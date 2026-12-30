@@ -344,7 +344,7 @@ impl Publisher {
         if manifest.edition != *expected {
             return Err(CHANGED.into());
         }
-        if fresh && !self.assess(game, &root, &program).supported() {
+        if !self.assess(game, &root, &program).supported() {
             return Err("network_program_unsupported".into());
         }
         let result = match &request {

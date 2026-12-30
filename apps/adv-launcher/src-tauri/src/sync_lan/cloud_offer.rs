@@ -195,9 +195,11 @@ pub(super) fn offer(
     data: &Path,
     peer_id: String,
     repo_ids: Vec<Option<String>>,
+    include_hub: bool,
 ) -> Result<Outgoing, String> {
     let peer = paired(data, &peer_id)?;
-    let (repositories, bytes) = handoff::prepare(data, repo_ids)?;
+    let sender = save_sync::load_or_create_device_identity(data).map_err(|e| e.to_string())?;
+    let (repositories, bytes) = handoff::prepare(data, repo_ids, &sender.device_id, include_hub)?;
     let expires_at = library::now() + TTL.as_millis() as u64;
     let preview = Preview {
         id: crate::save_sets::new_random_id("offer"),
@@ -208,6 +210,9 @@ pub(super) fn offer(
     let mut transfers = active();
     if !peer.keys_match(&paired(data, &peer_id)?) {
         return Err("Pairing changed".into());
+    }
+    if repositories.iter().any(|r| r.kind == "hub") {
+        set_hub_access(data, &peer_id, true)?;
     }
     transfers.offers.insert(
         key,
@@ -245,9 +250,10 @@ pub(crate) async fn save_sync_lan_offer_cloud_keys(
     app: AppHandle,
     peer_id: String,
     repo_ids: Vec<Option<String>>,
+    include_hub: bool,
 ) -> Result<Outgoing, String> {
     let dir = data(&app)?;
-    tauri::async_runtime::spawn_blocking(move || offer(&dir, peer_id, repo_ids))
+    tauri::async_runtime::spawn_blocking(move || offer(&dir, peer_id, repo_ids, include_hub))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -322,8 +328,9 @@ pub(crate) async fn save_sync_lan_accept_cloud_offer(
     let dir = data(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let t = connect(&dir, &peer_id)?;
-        let (repositories, bytes) = retrieve(&(dir.clone(), peer_id), |req| t.rpc(req, &[]))?;
-        handoff::accept(&dir, &bytes, &repositories, replace_primary)
+        let (repositories, bytes) =
+            retrieve(&(dir.clone(), peer_id.clone()), |req| t.rpc(req, &[]))?;
+        handoff::accept(&dir, &bytes, &repositories, replace_primary, &peer_id)
     })
     .await
     .map_err(|e| e.to_string())?

@@ -32,6 +32,7 @@ pub(in crate::sync_cloud) fn input(root: &Path) -> CloudConfigureInput {
         webdav_password: None,
         s3_secret_access_key: None,
         passphrase: Some("synthetic repository fixture".into()),
+        reuse_passphrase_from: None,
         clear_passphrase: false,
     }
 }
@@ -671,25 +672,77 @@ fn smb_bundle_and_secondary_handoff() {
         allow_insecure_http: false,
     };
     profiles::configure(&a.data_dir, None, second).unwrap();
-    let (rows, bytes) = handoff::prepare(&a.data_dir, vec![]).unwrap();
+    let (rows, bytes) = handoff::prepare(&a.data_dir, vec![], "sender", false).unwrap();
     let preview = serde_json::to_value(&rows).unwrap();
     assert_eq!(preview[0]["bucketOrShare"], "saves");
     assert!(!preview.to_string().contains("fixture-password"));
     assert!(!preview.to_string().contains("/path"));
-    let outcome = handoff::accept(&b.data_dir, &bytes, &rows, false).unwrap();
+    let outcome = handoff::accept(&b.data_dir, &bytes, &rows, false, "sender").unwrap();
     assert_eq!((outcome.imported_count, outcome.updated_count), (1, 1));
     assert_eq!(
-        handoff::accept(&b.data_dir, &bytes, &rows, false)
+        handoff::accept(&b.data_dir, &bytes, &rows, false, "sender")
             .unwrap()
             .updated_count,
         2
     );
     let id = profiles::members(&a.data_dir).unwrap().remove(0);
-    let (rows, bytes) = handoff::prepare(&a.data_dir, vec![Some(id)]).unwrap();
-    handoff::accept(&b.data_dir, &bytes, &rows, true).unwrap();
+    let (rows, bytes) = handoff::prepare(&a.data_dir, vec![Some(id)], "sender", false).unwrap();
+    handoff::accept(&b.data_dir, &bytes, &rows, true, "sender").unwrap();
     assert!(matches!(
         read_config(&b.data_dir).backend,
         CloudBackendConfig::WebDav { .. }
     ));
     assert!(profiles::members(&b.data_dir).unwrap().is_empty());
+}
+
+// spec: HOST-SAVE-10 HOST-SAVE-21 HOST-SAVE-22
+#[test]
+fn saved_passphrase_opens_an_independent_repository() {
+    let d = TestCloudDevice::new("reuse", "Desktop", "v152");
+    let data = &d.data_dir;
+    let a = d.root.join("one");
+    let b = d.root.join("two");
+    for dir in [&a, &b] {
+        fs::create_dir(dir).unwrap();
+    }
+    configure_cloud(data, input(&a)).unwrap();
+    let mut next = input(&b);
+    next.passphrase = None;
+    next.reuse_passphrase_from = Some("../invalid".into());
+    assert!(profiles::configure(data, None, next.clone()).is_err());
+    next.reuse_passphrase_from = Some("primary".into());
+    profiles::configure(data, None, next.clone()).unwrap();
+    d.write_save("one.sav", b"progress");
+    run(&d).unwrap();
+    let id = profiles::members(data).unwrap().remove(0);
+    let slot = profiles::selected(data, Some(&id)).unwrap();
+    let meta = |root: &Path| {
+        serde_json::from_slice::<RemoteRepoMeta>(&fs::read(root.join("repo.json")).unwrap())
+            .unwrap()
+    };
+    let first = meta(&a);
+    let second = meta(&b);
+    assert_ne!(first.repo_id, second.repo_id);
+    assert_ne!(
+        serde_json::to_value(first.encryption.unwrap()).unwrap(),
+        serde_json::to_value(second.encryption.unwrap()).unwrap()
+    );
+    assert!(
+        test_repository_connection(data, &slot, Some(next.clone()))
+            .unwrap()
+            .repo_existed
+    );
+    next.reuse_passphrase_from = Some(id.clone());
+    assert!(
+        test_cloud_connection(data, Some(next))
+            .unwrap()
+            .repo_existed
+    );
+    let mut changed = input(&a);
+    changed.passphrase = Some("changed".into());
+    configure_cloud(data, changed).unwrap();
+    assert_eq!(
+        export_cloud_passphrase(data, Some(&id)).unwrap(),
+        input(&b).passphrase
+    );
 }

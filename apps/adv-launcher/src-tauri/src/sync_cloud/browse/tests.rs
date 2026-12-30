@@ -16,6 +16,7 @@ use crate::sync_cloud::tests::{TestCloudDevice, files::input};
 
 fn folder(root: &Path, passphrase: Option<String>) -> CloudBrowseSource {
     CloudBrowseSource::Directory {
+        saved_passphrase_slot: None,
         path: root.to_string_lossy().into_owned(),
         passphrase: passphrase.map(Zeroizing::new),
     }
@@ -362,4 +363,17 @@ fn local_host_recovery_does_not_create_a_device_identity() {
     .unwrap();
     assert_eq!(reader.list(&d.data_dir, &[]).unwrap().entries.len(), 3);
     assert_eq!(snapshot(&d.root), before);
+}
+
+// spec: HOST-SAVE-10 HOST-SAVE-22
+#[test]
+fn downloaded_folder_can_use_saved_passphrase_without_writing() {
+    let (d, path, _) = fixture();
+    let before = snapshot(&d.data_dir);
+    let source: CloudBrowseSource = serde_json::from_value(serde_json::json!({
+        "kind": "directory", "path": path, "savedPassphraseSlot": "primary"
+    }))
+    .unwrap();
+    source.open(&d.data_dir).unwrap();
+    assert_eq!(before, snapshot(&d.data_dir));
 }

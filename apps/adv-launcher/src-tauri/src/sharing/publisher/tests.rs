@@ -113,8 +113,8 @@ fn five_hundred_titles_keep_page_order_when_an_offer_is_accepted() {
         .collect();
     let binding = Root::new(&f.game.folder, &f.data).unwrap().binding();
     publisher
-        .edit(|rules| {
-            rules.extend(library.iter().map(|game| Rule {
+        .edit(|policy| {
+            policy.rules.extend(library.iter().map(|game| Rule {
                 peer: "phone".into(),
                 share: format!("share-{}", game.id),
                 binding: binding.clone(),
@@ -241,4 +241,42 @@ fn broken_or_invalid_grants_fail_closed() {
     let server = Publisher::new(&f.data);
     assert!(server.grants("phone").is_err());
     assert!(server.revoke_peer("phone").is_err());
+}
+
+// spec: HOST-NET-13 HOST-NET-14 HOST-NET-15
+#[test]
+fn full_library_tracks_new_titles_and_respects_exclusions_after_restart() {
+    let mut f = Fixture::new();
+    let server = Publisher::new(&f.data);
+    server.share_library("phone").unwrap();
+    assert_eq!(f.catalog(&server, "phone")[0].access, Access::Download);
+    server.grant("phone", &f.game, None, false).unwrap();
+    let server = Publisher::new(&f.data);
+    assert!(f.catalog(&server, "phone").is_empty());
+    f.game.id = "new_game".into();
+    f.game.codepage = 1252;
+    assert!(f.catalog(&server, "phone").is_empty());
+    assert!(server.grants("phone").unwrap().is_empty());
+    f.game.codepage = 932;
+    assert_eq!(f.catalog(&server, "phone")[0].access, Access::Download);
+    f.game.codepage = 1252;
+    let item = f.catalog(&server, "phone").pop().unwrap();
+    assert_eq!(item.access, Access::Browse);
+    assert!(
+        f.request(
+            &server,
+            "phone",
+            Request::Manifest {
+                share: item.share,
+                edition: item.edition,
+                cursor: 0,
+                offline: true,
+            }
+        )
+        .is_err()
+    );
+    server.revoke_peer("phone").unwrap();
+    assert!(!server.permissions("phone").unwrap().full_library);
+    assert!(server.permissions("phone").unwrap().excluded.is_empty());
+    assert!(f.catalog(&server, "phone").is_empty());
 }

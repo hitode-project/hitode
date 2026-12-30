@@ -1,16 +1,18 @@
 <script lang="ts">
+  import SecretField from "./SecretField.svelte";
   import SelectFace from "./SelectFace.svelte";
   import { call } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { RepositoryDraft } from "../lib/repository";
-  import type { CloudStatusView, TrustedPeer } from "../lib/save-sync.svelte";
+  import { exportCloudCredential, type CloudStatusView, type TrustedPeer } from "../lib/save-sync.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
 
   let {
     draft = $bindable(), password = $bindable(), secret = $bindable(),
-    saved, peers, fixed, busy, onerror,
+    id, saved, peers, fixed, busy, onerror,
   }: {
+    id: string | null;
     draft: RepositoryDraft;
     password: string;
     secret: string;
@@ -61,9 +63,9 @@
       </SelectFace>
     </label>
     {#if !draft.peer && device.windowsNative}
-      <p>{t("在已配对设备中授权。其他设备需使用相同的仓库口令。")}</p>
+      <p>{t("启用后，可直接向已配对设备发送仓库配置。")}</p>
     {:else}
-      <p>{t("先与 Windows 电脑配对，在电脑上允许本设备读写仓库，再输入相同的仓库口令。")}</p>
+      <p>{t("在 Windows 电脑的已配对设备中点击「发送仓库配置…」，即可免输口令。也可在这里输入电脑上的仓库口令。")}</p>
     {/if}
   {:else if draft.kind === "directory"}
     <label>
@@ -155,19 +157,16 @@
   {/if}
 </fieldset>
 
-{#if draft.kind === "webDav" || (draft.kind === "smb" && !device.windowsNative)}
-  <label>
-    {t("密码或应用专用密码")}
-    <input class="field" type="password" disabled={busy} autocomplete="current-password" bind:value={password}
-      placeholder={saved?.hasPassword ? t("已保存（留空保持不变）") : ""} />
-  </label>
-{:else if draft.kind === "s3" || draft.kind === "r2"}
-  <label>
-    Secret Access Key
-    <input class="field" type="password" disabled={busy} autocomplete="new-password" bind:value={secret}
-      placeholder={saved?.hasSecretKey ? t("已保存（留空保持不变）") : ""} />
-  </label>
-{/if}
+{#key draft.kind + Boolean(saved)}
+  {#if draft.kind === "webDav" || (draft.kind === "smb" && (!device.windowsNative || saved?.hasPassword))}
+    <SecretField label={t("密码或应用专用密码")} bind:value={password} {busy} {onerror}
+      readonly={draft.kind === "smb" && device.windowsNative}
+      read={saved?.hasPassword ? () => exportCloudCredential(id, "password") : undefined} />
+  {:else if draft.kind === "s3" || draft.kind === "r2"}
+    <SecretField label="Secret Access Key" bind:value={secret} {busy} {onerror}
+      read={saved?.hasSecretKey ? () => exportCloudCredential(id, "secretKey") : undefined} />
+  {/if}
+{/key}
 
 <style>
   .fields, label {

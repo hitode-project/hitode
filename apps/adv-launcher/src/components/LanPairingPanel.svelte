@@ -245,7 +245,7 @@
       onchange={(v) => void toggleEnabled(v)}
     />
   </div>
-  <p class="meta">{t("启用后，附近设备可在配对前发现本机。共享游戏需要单独授权。")}</p>
+  <p class="meta">{t("请只与可信设备配对。Windows 会允许新配对设备读写托管仓库，并向非 Windows 设备共享现有和新增的兼容游戏，允许游玩和离线下载。可随时撤销。")}</p>
 
   <div class="toolbar" bind:this={toolbar}>
     {#if canScan}

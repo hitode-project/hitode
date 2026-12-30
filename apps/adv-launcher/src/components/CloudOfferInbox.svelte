@@ -92,8 +92,8 @@
     </div>
     {#each preview.repositories as repo}
       <div>
-        <strong>{repo.kind === "webDav" ? "WebDAV" : repo.kind === "s3" ? "S3" : "SMB"}</strong>
-        <bdi>{repo.endpoint}{repo.bucketOrShare ? "/" + repo.bucketOrShare : ""}</bdi>
+        <strong>{repo.kind === "hub" ? t("Hitode 托管仓库") : repo.kind === "webDav" ? "WebDAV" : repo.kind === "s3" ? "S3" : "SMB"}</strong>
+        <bdi>{repo.kind === "hub" ? preview.senderDeviceName : repo.endpoint}{repo.bucketOrShare ? "/" + repo.bucketOrShare : ""}</bdi>
         · {repo.encrypted ? t("已加密") : t("未加密")}
         {#if repo.alreadyConfigured} · {t("已配置")}{/if}
       </div>

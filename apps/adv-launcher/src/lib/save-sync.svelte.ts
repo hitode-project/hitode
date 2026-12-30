@@ -143,6 +143,7 @@ export type CloudConfigureInput = {
   webdavPassword?: string | null;
   s3SecretAccessKey?: string | null;
   passphrase?: string | null;
+  reusePassphraseFrom?: string | null;
   clearPassphrase?: boolean;
 };
 
@@ -741,6 +742,16 @@ export async function listRepositories(): Promise<AdditionalRepository[]> {
   return call("save_sync_repositories", {}, mockRepositories);
 }
 
+export type PassphraseSource = { slot: string; label: string };
+
+function mockPassphrase(input: CloudConfigureInput) {
+  const slot = input.reusePassphraseFrom;
+  if (!slot) return input.passphrase;
+  const value = (slot === "primary" ? mockCloudSecrets : mockSecrets.get(slot))?.passphrase;
+  if (!value) throw new Error(t("所选仓库没有已保存的口令。"));
+  return value;
+}
+
 export async function configureRepository(
   id: string | null,
   input: CloudConfigureInput,
@@ -757,7 +768,7 @@ export async function configureRepository(
       ...mockCloudStatus, paused: previous?.paused ?? false, backend: { ...input.backend }, encrypt: input.encrypt,
       hasPassword: !!(input.webdavPassword || previous?.hasPassword),
       hasSecretKey: !!(input.s3SecretAccessKey || previous?.hasSecretKey),
-      hasPassphrase: input.encrypt && !!(input.passphrase || previous?.hasPassphrase),
+      hasPassphrase: input.encrypt && !!(mockPassphrase(input) || previous?.hasPassphrase),
       knownRepoId: previous?.knownRepoId ?? null,
       lastSyncedAt: previous?.lastSyncedAt ?? null,
     };
@@ -766,7 +777,7 @@ export async function configureRepository(
     mockSecrets.set(key, {
       webdavPassword: input.webdavPassword || old?.webdavPassword || "",
       s3SecretAccessKey: input.s3SecretAccessKey || old?.s3SecretAccessKey || "",
-      passphrase: input.encrypt ? input.passphrase || old?.passphrase || "" : "",
+      passphrase: input.encrypt ? mockPassphrase(input) || old?.passphrase || "" : "",
     });
     mockRepositories = id === null
       ? [...mockRepositories, { id: key, status }]
@@ -818,7 +829,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
         : "";
     const nextPp = config.clearPassphrase
       ? ""
-      : (config.passphrase || (same ? mockCloudSecrets.passphrase : ""));
+      : (mockPassphrase(config) || (same ? mockCloudSecrets.passphrase : ""));
     if (config.enabled && config.backend.kind !== "none" && config.encrypt && !nextPp) {
       throw new Error("encryption requires a non-empty passphrase");
     }
@@ -884,11 +895,19 @@ export async function exportCloudPassphrase(id: string | null = null): Promise<s
   return call<string | null>("save_sync_cloud_export_passphrase", { id }, null);
 }
 
+export async function exportCloudCredential(id: string | null, field: "password" | "secretKey") {
+  if (!inTauri) {
+    const saved = id ? mockSecrets.get(id) : mockCloudSecrets;
+    return (field === "password" ? saved?.webdavPassword : saved?.s3SecretAccessKey) || null;
+  }
+  return call<string | null>("save_sync_cloud_export_credential", { id, field }, null);
+}
+
 export async function exportCloudBundle(protectCode?: string | null, id: string | null = null): Promise<string> {
   if (!inTauri) {
     const view = id ? mockRepositories.find((r) => r.id === id)?.status : mockCloudStatus;
     const secrets = id ? mockSecrets.get(id) : mockCloudSecrets;
-    if (!secrets || !view?.enabled || view.backend.kind === "none") {
+    if (!secrets || !view?.enabled || !["webDav", "s3", "smb"].includes(view.backend.kind)) {
       throw new Error("cloud sync is not configured");
     }
     const payload = JSON.stringify({
@@ -980,6 +999,7 @@ export async function testCloudConnection(
   config?: CloudConfigureInput | null,
 ): Promise<CloudTestResult> {
   if (!inTauri) {
+    if (config) mockPassphrase(config);
     const encrypt = config ? config.encrypt : mockCloudStatus.encrypt;
     const existed =
       mockCloudStatus.enabled &&
@@ -1876,7 +1896,7 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
 }
 
 export interface CloudOfferSummary {
-  kind: "webDav" | "s3" | "smb";
+  kind: "webDav" | "s3" | "smb" | "hub";
   label: string;
   endpoint: string;
   bucketOrShare?: string;
@@ -1902,8 +1922,8 @@ export interface CloudOfferImportOutcome {
   skippedCount: number;
 }
 
-export function offerCloudKeys(peerId: string, repoIds: (string | null)[] = []) {
-  return call<OutgoingCloudOffer>("save_sync_lan_offer_cloud_keys", { peerId, repoIds },
+export function offerCloudKeys(peerId: string, repoIds: (string | null)[] = [], includeHub = false) {
+  return call<OutgoingCloudOffer>("save_sync_lan_offer_cloud_keys", { peerId, repoIds, includeHub },
     { peerId, expiresAt: 0, repositories: [] });
 }
 

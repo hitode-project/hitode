@@ -14,10 +14,11 @@
   import {
     cloudSync, configureCloud, configureRepository, exportCloudPassphrase, generateCloudPassphrase,
     sameCloudBackendIdentity, testCloudConnection, testRepository,
-    type CloudConfigureInput, type CloudStatusView, type TrustedPeer,
+    type PassphraseSource, type CloudConfigureInput, type CloudStatusView, type TrustedPeer,
   } from "../lib/save-sync.svelte";
 
-  let { title, id, saved, hubPeer, peers, busy = $bindable(), onclose }: {
+  let { title, id, saved, sources, hubPeer, peers, busy = $bindable(), onclose }: {
+    sources: PassphraseSource[];
     title: string;
     id: string | null;
     saved: CloudStatusView | null;
@@ -33,6 +34,7 @@
   let draft = $state<RepositoryDraft>(untrack(() => saved ? repositoryDraft(saved.backend)
     : hubPeer !== undefined ? newRepository("hub", hubPeer) : newRepository("webDav")));
   let cloudEncrypt = $state(untrack(() => saved?.encrypt ?? true));
+  let mounted = true;
   let done = $state(false);
   let error = $state("");
   let notice = $state("");
@@ -55,7 +57,10 @@
   let revealedPassphrase = $state<string | null>(null);
   let editingPassphrase = $state(false);
   const sameSavedCloudBackend = $derived(sameCloudBackendIdentity(saved?.backend, backend));
-  const passphraseLocked = $derived(
+  const source = untrack(() => !saved && hubPeer !== "" ? sources[0] : undefined);
+  const reuse = $derived(source && !editingPassphrase ? source : null);
+  const passphraseId = $derived(reuse ? (reuse.slot === "primary" ? null : reuse.slot) : id);
+  const passphraseLocked = $derived(!!reuse ||
     Boolean(saved?.hasPassphrase && sameSavedCloudBackend && !editingPassphrase),
   );
   const canGeneratePassphrase = $derived(
@@ -63,7 +68,12 @@
   );
 
   onMount(() => {
-    if (hubPeer === "") void generateKey();
+    if (!saved && !source && hubPeer === undefined) void generateKey();
+    return () => {
+      mounted = false;
+      davPass = s3SecretKey = cloudPassphrase = "";
+      revealedPassphrase = null;
+    };
   });
 
   function pickService(kind: RepositoryKind) {
@@ -78,6 +88,7 @@
     const host = device.windowsNative ? "" : peers.find((p) => p.platform === "windows")?.deviceId;
     draft = newRepository(kind, host);
     cloudEncrypt = true;
+    if (!saved && !source && (kind !== "hub" || host === "")) void generateKey();
   }
 
   function buildCloudInput(): CloudConfigureInput {
@@ -89,6 +100,7 @@
       autoSyncOnExit: cloudSync.status?.autoSyncOnExit ?? true,
       ...repositorySecrets(backend, device.windowsNative, davPass, s3SecretKey),
       passphrase: cloudEncrypt ? enteredPassphrase() : null,
+      reusePassphraseFrom: cloudEncrypt && reuse ? reuse.slot : null,
       clearPassphrase: !cloudEncrypt,
     };
   }
@@ -96,7 +108,7 @@
   async function saveCloudSettings() {
     if (busy || unavailable) return;
     error = notice = "";
-    if (cloudEncrypt && !cloudPassphrase.trim() && !(saved?.hasPassphrase && sameSavedCloudBackend)) {
+    if (cloudEncrypt && !cloudPassphrase.trim() && !passphraseLocked) {
       passphraseError = true;
       await tick();
       revealControl(passphraseField);
@@ -127,12 +139,12 @@
     const before = cloudPassphrase;
     try {
       const generated = await generateCloudPassphrase();
-      if (current !== draft || before !== cloudPassphrase || !canGeneratePassphrase) return;
+      if (!mounted || done || current !== draft || before !== cloudPassphrase || !canGeneratePassphrase) return;
       cloudPassphrase = generated;
       passphraseError = false;
-      showPassphrase = true;
+      showPassphrase = false;
       revealedPassphrase = null;
-      notice = cloudKind === "hub" ? "" : t("已生成恢复密钥，请妥善保存");
+      notice = t("已生成口令，可直接发送给已配对设备。");
     } catch (e) {
       error = String(e);
     }
@@ -148,11 +160,11 @@
       revealedPassphrase = null;
       return;
     }
-    if (!saved?.hasPassphrase || !sameSavedCloudBackend) return;
+    if (!passphraseLocked) return;
     try {
       const current = draft;
-      const key = await exportCloudPassphrase(id);
-      if (key && current === draft && sameSavedCloudBackend) {
+      const key = await exportCloudPassphrase(passphraseId);
+      if (mounted && key && current === draft && passphraseLocked && !done && cloudEncrypt) {
         revealedPassphrase = key;
       }
     } catch (e) {
@@ -171,8 +183,8 @@
       const text =
         enteredPassphrase() ||
         revealedPassphrase ||
-        (sameSavedCloudBackend && saved?.hasPassphrase ? await exportCloudPassphrase(id) : null);
-      if (!text) return;
+        (passphraseLocked ? await exportCloudPassphrase(passphraseId) : null);
+      if (!mounted || !text) return;
       await navigator.clipboard.writeText(text);
       notice = t("已复制加密口令");
     } catch {
@@ -229,7 +241,7 @@
     <p class="alert">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
   {/if}
   <RepositoryFields
-    bind:draft bind:password={davPass} bind:secret={s3SecretKey}
+    {id} bind:draft bind:password={davPass} bind:secret={s3SecretKey}
     saved={sameSavedCloudBackend ? saved : null}
     {peers}
     fixed={targetFixed}
@@ -253,55 +265,56 @@
         label={t("端到端加密")}
         disabled={busy}
         checked={cloudEncrypt}
-        onchange={(v) => { cloudEncrypt = v; passphraseError = false; }}
+        onchange={(v) => { cloudEncrypt = v; passphraseError = showPassphrase = false; revealedPassphrase = null; }}
       />
     {/if}
   </div>
 
   {#if cloudEncrypt}
-    {#if cloudKind === "hub" && cloudPassphrase && showPassphrase}
-      <p class="hint">{t("请妥善保存口令，在其他设备上输入同一口令。")}</p>
+    {#if reuse}
+      <p class="hint">{t("沿用「{0}」的加密口令，无需重复记录。", reuse.label)}</p>
     {/if}
     <div class="form-row">
       <div class="field-head">
         <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
         <div class="field-links">
           {#if passphraseLocked}
-            <button class="link-btn" disabled={busy} type="button" onclick={() => void togglePassphraseView()}>
+            <button class="quiet" disabled={busy} type="button" onclick={() => void togglePassphraseView()}>
               {revealedPassphrase ? t("隐藏") : t("查看")}
             </button>
-            <button class="link-btn" disabled={busy} type="button" onclick={() => void copyPassphrase()}>
+            <button class="quiet" disabled={busy} type="button" onclick={() => void copyPassphrase()}>
               {t("复制")}
             </button>
             <button
-              class="link-btn" disabled={busy}
+              class="quiet" disabled={busy}
               type="button"
               onclick={() => {
                 editingPassphrase = true;
                 revealedPassphrase = null;
                 cloudPassphrase = "";
                 showPassphrase = false;
+                if (source && cloudKind !== "hub") void generateKey();
               }}
             >
-              {t("重新输入")}
+              {reuse ? t("改用独立口令") : t("重新输入")}
             </button>
           {:else}
             {#if canGeneratePassphrase}
-              <button class="link-btn" disabled={busy} type="button" onclick={() => void generateKey()}>
+              <button class="quiet" disabled={busy} type="button" onclick={() => void generateKey()}>
                 {t("随机生成")}
               </button>
             {/if}
             {#if cloudPassphrase.length > 0}
-              <button class="link-btn" disabled={busy} type="button" onclick={() => void togglePassphraseView()}>
+              <button class="quiet" disabled={busy} type="button" onclick={() => void togglePassphraseView()}>
                 {showPassphrase ? t("隐藏") : t("查看")}
               </button>
-              <button class="link-btn" disabled={busy} type="button" onclick={() => void copyPassphrase()}>
+              <button class="quiet" disabled={busy} type="button" onclick={() => void copyPassphrase()}>
                 {t("复制")}
               </button>
             {/if}
-            {#if editingPassphrase && saved?.hasPassphrase && sameSavedCloudBackend}
+            {#if editingPassphrase && (source || (saved?.hasPassphrase && sameSavedCloudBackend))}
               <button
-                class="link-btn" disabled={busy}
+                class="quiet" disabled={busy}
                 type="button"
                 onclick={() => {
                   editingPassphrase = false;
@@ -399,7 +412,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: var(--inline-gap);
   }
   .field-links {
     display: flex;
@@ -407,27 +421,16 @@
     align-items: center;
     gap: 10px;
   }
-  .link-btn {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--accent);
-    font-size: 12px;
-    cursor: pointer;
-    line-height: 1.4;
-  }
-  .link-btn:hover {
-    text-decoration: underline;
-  }
   .saved-key {
-    min-height: 36px;
+    min-height: var(--action-height);
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     background: var(--field);
     color: var(--fg);
     font-size: 13px;
     letter-spacing: 0.04em;
     user-select: all;
+    white-space: pre-wrap;
     word-break: break-all;
     box-sizing: border-box;
     display: flex;

@@ -5,6 +5,17 @@ export interface Grant {
   offered: boolean;
 }
 
+export interface Permissions {
+  fullLibrary: boolean;
+  excluded: string[];
+  grants: Grant[];
+}
+
+export function gameAccess(grant: Grant | undefined, inherited: boolean, compatible: boolean) {
+  if (!grant) return inherited && compatible ? "download" : "";
+  return compatible ? grant.access : "browse";
+}
+
 export interface Readiness {
   machine: string;
   codepage: number;

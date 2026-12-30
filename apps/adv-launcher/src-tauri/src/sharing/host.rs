@@ -1,7 +1,7 @@
 //! The UI and LAN listener must see the very same grants and manifest cache.
 use super::{
     protocol::Access,
-    publisher::{Grant, Publisher},
+    publisher::{Permissions, Publisher},
 };
 use std::{
     collections::HashMap,
@@ -23,7 +23,8 @@ pub(crate) fn publisher(data: &Path) -> Arc<Publisher> {
 
 pub(crate) fn forget(data: &Path, peer: &str) -> Result<(), String> {
     let publisher = publisher(data);
-    if !publisher.grants(peer)?.is_empty() {
+    let current = publisher.permissions(peer)?;
+    if current.full_library || !current.grants.is_empty() {
         publisher.revoke_peer(peer)?;
     }
     Ok(())
@@ -41,10 +42,31 @@ fn paired(data: &Path, peer: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) async fn library_grants(app: AppHandle, peer: String) -> Result<Vec<Grant>, String> {
+pub(crate) async fn library_grants(app: AppHandle, peer: String) -> Result<Permissions, String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     paired(&data, &peer)?;
-    publisher(&data).grants(&peer)
+    publisher(&data).permissions(&peer)
+}
+
+#[tauri::command]
+pub(crate) async fn library_share_all(
+    app: AppHandle,
+    peer: String,
+    enabled: bool,
+) -> Result<Permissions, String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    paired(&data, &peer)?;
+    let host = publisher(&data);
+    if enabled {
+        host.share_library(&peer)?;
+        if let Err(err) = paired(&data, &peer) {
+            host.revoke_peer(&peer)?;
+            return Err(err);
+        }
+    } else {
+        host.revoke_peer(&peer)?;
+    }
+    host.permissions(&peer)
 }
 
 #[tauri::command]
@@ -54,7 +76,7 @@ pub(crate) async fn library_share(
     game_id: String,
     access: Option<Access>,
     offer: bool,
-) -> Result<Vec<Grant>, String> {
+) -> Result<Permissions, String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -65,7 +87,7 @@ pub(crate) async fn library_share(
             host.revoke_peer(&peer)?;
             return Err(err);
         }
-        host.grants(&peer)
+        host.permissions(&peer)
     })
     .await
     .map_err(|e| e.to_string())?

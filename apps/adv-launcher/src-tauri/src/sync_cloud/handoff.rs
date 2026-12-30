@@ -4,7 +4,7 @@ use super::*;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CloudOfferSummary {
-    kind: String,
+    pub(crate) kind: String,
     label: String,
     endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +30,7 @@ fn summary(backend: &CloudBackendConfig, encrypted: bool) -> Result<CloudOfferSu
         CloudBackendConfig::WebDav { url, .. } => ("webDav", "WebDAV", origin(url)?),
         CloudBackendConfig::S3 { endpoint, .. } => ("s3", "S3", origin(endpoint)?),
         CloudBackendConfig::Smb { server, .. } => ("smb", "SMB", server.clone()),
+        CloudBackendConfig::Hub { peer } => ("hub", "Hitode", peer.clone()),
         _ => return Err("Unsupported repository".into()),
     };
     Ok(CloudOfferSummary {
@@ -66,7 +67,12 @@ pub(crate) fn mark_configured(data: &Path, rows: &mut [CloudOfferSummary]) -> Re
 }
 
 pub(crate) type Payload = (Vec<CloudOfferSummary>, Zeroizing<Vec<u8>>);
-pub(crate) fn prepare(data: &Path, mut ids: Vec<Option<String>>) -> Result<Payload, String> {
+pub(crate) fn prepare(
+    data: &Path,
+    mut ids: Vec<Option<String>>,
+    sender: &str,
+    include_hub: bool,
+) -> Result<Payload, String> {
     let _guard = lock_cloud_state();
     profiles::recover(data)?;
     if ids.is_empty() {
@@ -80,11 +86,12 @@ pub(crate) fn prepare(data: &Path, mut ids: Vec<Option<String>>) -> Result<Paylo
     let mut bundles = Vec::new();
     for id in ids {
         let cfg = read_config(&profiles::selected(data, id.as_deref())?);
-        if !cfg.enabled || !portable_backend(&cfg.backend) {
+        let local = matches!(&cfg.backend, CloudBackendConfig::Hub { peer } if peer.is_empty());
+        if !cfg.enabled || !(portable_backend(&cfg.backend) || include_hub && local) {
             continue;
         }
-        let bundle = selected_bundle(data, id.as_deref())?;
-        let (backend, _, _) = validate_bundle(&bundle)?;
+        let bundle = selected_bundle(data, id.as_deref(), Some(sender))?;
+        let (backend, _, _) = validate_bundle(&bundle, Some(sender))?;
         let row = summary(&backend, bundle.encrypt)?;
         if rows.contains(&row) {
             return Err("Duplicate repository".into());
@@ -210,6 +217,7 @@ pub(crate) fn accept(
     bytes: &[u8],
     expected: &[CloudOfferSummary],
     replace: bool,
+    sender: &str,
 ) -> Result<CloudOfferImportOutcome, String> {
     if bytes.len() > 128 * 1024 {
         return Err("Offer too large".into());
@@ -222,7 +230,7 @@ pub(crate) fn accept(
     let mut validated = Vec::new();
     for (bundle, row) in bundles.iter().zip(expected) {
         let (backend, secrets, pin) =
-            validate_bundle(bundle).map_err(|_| "Invalid repository settings")?;
+            validate_bundle(bundle, Some(sender)).map_err(|_| "Invalid repository settings")?;
         let mut actual = summary(&backend, bundle.encrypt)?;
         // Earlier peers send only the origin and the same full identity tag.
         if row.bucket_or_share.is_none() {

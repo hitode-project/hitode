@@ -6,10 +6,11 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { networkError } from "../lib/network.svelte";
-  import { VisibleChecks, assessment, supported, type Access, type Grant, type Readiness } from "../lib/sharing";
+  import { VisibleChecks, assessment, supported, type Access, gameAccess, type Permissions, type Readiness } from "../lib/sharing";
 
   let { peer, name, initial }: {peer: string; name: string; initial?: string | undefined} = $props();
-  let grants = $state<Grant[]>([]);
+  let permissions = $state.raw<Permissions>({ fullLibrary: false, grants: [], excluded: [] });
+  const excluded = $derived(new Set(permissions.excluded));
   let open = $state(false);
   let loading = $state(false);
   let busy = $state(false);
@@ -20,7 +21,7 @@
   let queue: VisibleChecks;
   let observer: IntersectionObserver | undefined;
   let session = 0;
-  const byGame = $derived(new Map(grants.map(g => [g.gameId, g])));
+  const byGame = $derived(new Map(permissions.grants.map(g => [g.gameId, g])));
   const matches = $derived.by(() => {
     const text = query.trim().toLowerCase();
     const rows = library.games.filter(g => !g.setup && g.title.toLowerCase().includes(text));
@@ -30,12 +31,11 @@
   });
 
   onMount(() => {
-    if (!initial) return;
-    const game = library.get(initial);
+    const game = initial && library.get(initial);
     if (game) {
       query = game.title;
       void toggle();
-    }
+    } else void load();
   });
 
   async function toggle(retry = false) {
@@ -46,11 +46,15 @@
     if (!open) return;
     failed = false;
     queue = new VisibleChecks(id => check(id, current));
+    await load();
+  }
+
+  async function load() {
     loading = true;
     error = "";
     checks = {};
     try {
-      grants = await call<Grant[]>("library_grants", { peer }, []);
+      permissions = await call<Permissions>("library_grants", { peer }, permissions);
     } catch (e) {
       failed = true;
       error = networkError(e);
@@ -59,12 +63,24 @@
     }
   }
 
+  async function shareAll(enabled: boolean) {
+    busy = true;
+    error = "";
+    try {
+      permissions = await call("library_share_all", { peer, enabled }, permissions);
+    } catch (e) {
+      error = networkError(e);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function set(gameId: string, access: Access | null, offer = false) {
     busy = true;
     error = "";
     try {
       // The host revalidates the program and the grant before every change.
-      grants = await call("library_share", { peer, gameId, access, offer }, grants);
+      permissions = await call("library_share", { peer, gameId, access, offer }, permissions);
     } catch (e) {
       error = networkError(e);
     } finally {
@@ -103,10 +119,20 @@
 
 <div class="grant">
   <button class="quiet" aria-expanded={open} disabled={loading || busy} onclick={() => toggle()}>
-    {t("向 {0} 共享游戏", name)} {open ? "▴" : "▾"}
+    {permissions.fullLibrary ? t("向 {0} 默认共享兼容游戏", name) : t("向 {0} 共享游戏", name)} {open ? "▴" : "▾"}
   </button>
   {#if open}
     <p>{t("授权仅适用于这台设备。按需游玩允许读取游戏文件，撤销共享不会删除对方已保存的副本。")}</p>
+    {#if !loading && !failed}
+      <div class="row-acts">
+        {#if !permissions.fullLibrary}
+          <button class="quiet" disabled={busy} onclick={() => shareAll(true)}>{t("共享全部兼容游戏")}</button>
+        {/if}
+        {#if permissions.fullLibrary || permissions.grants.length}
+          <button class="quiet" disabled={busy} onclick={() => shareAll(false)}>{t("撤销全部共享")}</button>
+        {/if}
+      </div>
+    {/if}
     <div class="field input-wrap">
       <input type="search" bind:value={query} placeholder={t("搜索游戏")} aria-label={t("搜索游戏")} />
     </div>
@@ -121,6 +147,7 @@
           {@const rule = byGame.get(game.id)}
           {@const info = checks[game.id]}
           {@const incompatible = !info || !supported(info)}
+          {@const access = gameAccess(rule, permissions.fullLibrary && !excluded.has(game.id), !incompatible)}
           <div class="entry row-acts" data-game={game.id} use:watch={game.id}>
             <div class="title">
               <strong>{game.title}</strong>
@@ -136,8 +163,8 @@
             <button class="quiet" aria-label={t("重新检查 {0}", game.title)} disabled={busy || info === undefined}
               onclick={() => check(game.id)}>{info === null ? t("重试") : t("预检")}</button>
             <SelectFace>
-              <select aria-label={t("共享权限 · {0}",game.title)} disabled={busy} value={rule?.access ?? ""}
-                onchange={event => {const v=event.currentTarget.value as Access | ""; event.currentTarget.value=rule?.access ?? ""; void set(game.id,v || null);}}>
+              <select aria-label={t("共享权限 · {0}",game.title)} disabled={busy} value={access}
+                onchange={event => {const v=event.currentTarget.value as Access | ""; event.currentTarget.value=access; void set(game.id,v || null);}}>
                 <option value="">{t("不共享")}</option>
                 <option value="browse">{t("仅浏览")}</option>
                 <option value="play" disabled={incompatible}>{t("按需游玩")}</option>

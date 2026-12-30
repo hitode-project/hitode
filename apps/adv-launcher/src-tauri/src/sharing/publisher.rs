@@ -1,5 +1,5 @@
-//! Windows publishes explicit, per-peer directory grants. A paired device has no
-//! access until the owner shares a title. All requests carry opaque share IDs.
+//! Windows binds each published game to a directory and an opaque per-peer share ID.
+//! Full-library peers inherit access to new titles unless explicitly excluded.
 mod files;
 mod local;
 mod private;
@@ -12,6 +12,7 @@ use crate::library::LibraryGame;
 use crate::{metadata, save_sets, save_sync};
 use local::Root;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -54,9 +55,24 @@ fn program_tag(game: &LibraryGame, program: &local::Open) -> String {
         .tag(&format!("{}#{}", game.exe, game.codepage))
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Policy {
+    rules: Vec<Rule>,
+    // Presence means full-library access. The set records explicit exclusions.
+    libraries: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Permissions {
+    pub(super) full_library: bool,
+    excluded: BTreeSet<String>,
+    pub(super) grants: Vec<Grant>,
+}
+
 pub(crate) struct Publisher {
     data: PathBuf,
-    rules: Mutex<Reply<Vec<Rule>>>,
+    rules: Mutex<Reply<Policy>>,
     checks: Checks,
     cache: files::Cache,
 }
@@ -64,8 +80,16 @@ pub(crate) struct Publisher {
 impl Publisher {
     pub(crate) fn new(data: &Path) -> Self {
         let rules = match fs::read(data.join("library-shares.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| DENIED.to_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .or_else(|_| {
+                    // Older installations stored explicit grants only.
+                    serde_json::from_slice(&bytes).map(|rules| Policy {
+                        rules,
+                        ..Default::default()
+                    })
+                })
+                .map_err(|_| DENIED.to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Policy::default()),
             Err(_) => Err(DENIED.into()),
         };
         Self {
@@ -76,13 +100,13 @@ impl Publisher {
         }
     }
 
-    fn edit(&self, apply: impl FnOnce(&mut Vec<Rule>) -> Reply<()>) -> Reply<()> {
+    fn edit(&self, apply: impl FnOnce(&mut Policy) -> Reply<()>) -> Reply<()> {
         let mut locked = self.rules.lock().map_err(|_| BUSY)?;
         let mut next = locked.clone()?;
         apply(&mut next)?;
         save_sets::write_json_atomic(&self.data.join("library-shares.json"), &next)
             .map_err(|_| BUSY)?;
-        self.cache.retain_grants(&next);
+        self.cache.retain_grants(&next.rules);
         *locked = Ok(next);
         Ok(())
     }
@@ -92,6 +116,7 @@ impl Publisher {
         Ok(locked
             .as_ref()
             .map_err(|_| DENIED)?
+            .rules
             .iter()
             .filter(|r| r.peer == peer)
             .cloned()
@@ -100,6 +125,82 @@ impl Publisher {
 
     pub(crate) fn grants(&self, peer: &str) -> Reply<Vec<Grant>> {
         Ok(self.rules(peer)?.into_iter().map(|r| r.grant).collect())
+    }
+
+    pub(crate) fn permissions(&self, peer: &str) -> Reply<Permissions> {
+        let locked = self.rules.lock().map_err(|_| BUSY)?;
+        let policy = locked.as_ref().map_err(|_| DENIED)?;
+        Ok(Permissions {
+            full_library: policy.libraries.contains_key(peer),
+            excluded: policy.libraries.get(peer).cloned().unwrap_or_default(),
+            grants: policy
+                .rules
+                .iter()
+                .filter(|r| r.peer == peer)
+                .map(|r| r.grant.clone())
+                .collect(),
+        })
+    }
+
+    pub(crate) fn share_library(&self, peer: &str) -> Reply<()> {
+        self.edit(|policy| {
+            policy.libraries.entry(peer.into()).or_default();
+            Ok(())
+        })
+    }
+
+    // Bind new titles once. Never refresh an existing binding after a folder swap.
+    fn bind_new_games(&self, peer: &str, library: &[LibraryGame]) -> Reply<()> {
+        let permissions = self.permissions(peer)?;
+        if !permissions.full_library {
+            return Ok(());
+        }
+        let known: BTreeSet<_> = permissions.grants.iter().map(|g| &g.game_id).collect();
+        let additions: Vec<_> = library
+            .iter()
+            .filter_map(|game| {
+                if game.setup.is_some()
+                    || known.contains(&game.id)
+                    || permissions.excluded.contains(&game.id)
+                    || !save_sets::valid_id(&game.id)
+                    || !local::component(&game.exe)
+                {
+                    return None;
+                }
+                let root = Root::new(&game.folder, &self.data).ok()?;
+                let program = root.program(&game.exe).ok()?;
+                if !self.assess(game, &root, &program).supported() {
+                    return None;
+                }
+                Some(Rule {
+                    peer: peer.into(),
+                    share: save_sets::new_random_id("share"),
+                    binding: root.binding(),
+                    grant: Grant {
+                        game_id: game.id.clone(),
+                        access: Access::Download,
+                        offered: false,
+                    },
+                })
+            })
+            .collect();
+        if additions.is_empty() {
+            return Ok(());
+        }
+        self.edit(|policy| {
+            // Recheck overrides made while opening directories.
+            let excluded = policy.libraries.get(peer).ok_or(DENIED)?;
+            let existing: BTreeSet<_> = policy
+                .rules
+                .iter()
+                .filter(|r| r.peer == peer)
+                .map(|r| r.grant.game_id.clone())
+                .collect();
+            policy.rules.extend(additions.into_iter().filter(|r| {
+                !excluded.contains(&r.grant.game_id) && !existing.contains(&r.grant.game_id)
+            }));
+            Ok(())
+        })
     }
 
     pub(crate) fn grant(
@@ -125,7 +226,15 @@ impl Publisher {
         } else {
             String::new()
         };
-        self.edit(|rules| {
+        self.edit(|policy| {
+            if let Some(excluded) = policy.libraries.get_mut(peer) {
+                if access.is_some() {
+                    excluded.remove(&game.id);
+                } else {
+                    excluded.insert(game.id.clone());
+                }
+            }
+            let rules = &mut policy.rules;
             let same = |r: &Rule| r.peer == peer && r.grant.game_id == game.id;
             if let Some(access) = access {
                 let grant = Grant {
@@ -161,8 +270,9 @@ impl Publisher {
     }
 
     pub(crate) fn revoke_peer(&self, peer: &str) -> Reply<()> {
-        self.edit(|rules| {
-            rules.retain(|r| r.peer != peer);
+        self.edit(|policy| {
+            policy.libraries.remove(peer);
+            policy.rules.retain(|r| r.peer != peer);
             Ok(())
         })
     }
@@ -183,6 +293,7 @@ impl Publisher {
     }
 
     fn catalog(&self, peer: &str, library: &[LibraryGame], cursor: u32) -> Reply<Response> {
+        self.bind_new_games(peer, library)?;
         let rules = self.rules(peer)?;
         let by_id: std::collections::HashMap<_, _> = library.iter().map(|g| (&g.id, g)).collect();
         let entries: Vec<_> = rules
@@ -260,6 +371,10 @@ impl Publisher {
                         Some(&root.path),
                     );
                 }
+                if !entry.available || !entry.readiness.supported() {
+                    entry.access = Access::Browse;
+                    entry.offered = false;
+                }
                 games.push(entry);
             }
         }
@@ -276,6 +391,7 @@ impl Publisher {
             .map_err(|_| BUSY)?
             .as_ref()
             .map_err(|_| DENIED)?
+            .rules
             .iter()
             .find(|r| r.peer == peer && r.share == share)
             .cloned()
@@ -323,8 +439,9 @@ impl Publisher {
                 if !self.assess(game, &root, &program).supported() {
                     return Err("network_program_unsupported".into());
                 }
-                self.edit(|rules| {
-                    let rule = rules
+                self.edit(|policy| {
+                    let rule = policy
+                        .rules
                         .iter_mut()
                         .find(|r| {
                             r.peer == peer && r.share == share && r.grant.access == Access::Download

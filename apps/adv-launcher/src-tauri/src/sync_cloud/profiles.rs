@@ -254,6 +254,7 @@ pub(super) fn configure_locked(
     mut input: CloudConfigureInput,
     pin: Option<String>,
 ) -> Result<(), String> {
+    input.resolve_passphrase(data)?;
     let primary = load_cloud_config_unlocked(data);
     let backend = validate_and_normalize_backend(input.backend.clone())?;
     if !primary.enabled || !input.enabled || matches!(backend, CloudBackendConfig::None) {

@@ -616,8 +616,13 @@ fn add_trusted_peer_inner(
             return Ok(existing.clone());
         }
         #[cfg(windows)]
-        crate::sharing::host::forget(data_dir, &peer.device_id)?;
-        cfg.hub_peers.remove(&peer.device_id);
+        {
+            crate::sharing::host::forget(data_dir, &peer.device_id)?;
+            if peer.platform != "windows" {
+                crate::sharing::host::publisher(data_dir).share_library(&peer.device_id)?;
+            }
+            cfg.hub_peers.insert(peer.device_id.clone());
+        }
         cfg.peers.push(peer.clone());
         Ok(peer)
     })
@@ -6403,6 +6408,13 @@ mod tests {
         )
         .unwrap();
         let tablet = TestPeerEnv::new("library_guest", "tablet", "v123");
+        let mut mobile = save_sync::load_or_create_device_identity(&tablet.data_dir).unwrap();
+        mobile.platform = "android".into();
+        crate::save_sets::write_json_atomic(
+            &save_sync::device_identity_path(&tablet.data_dir),
+            &mobile,
+        )
+        .unwrap();
         host.write_save("one.sav", b"private");
         fs::write(host.game_dir.join("progress.bin"), b"state").unwrap();
         let server = LanServerHandle::start(
@@ -6432,8 +6444,17 @@ mod tests {
         let desktop = identity(&host.data_dir);
         let connect = || Client::new(&tablet.data_dir, &desktop);
         let client = connect();
-        assert!(client.catalog(0).unwrap().0.is_empty());
         let publisher = publisher(&host.data_dir);
+        let initial = client.catalog(0).unwrap().0.pop().unwrap();
+        assert_eq!(initial.access, Access::Download);
+        let files = manifest(&client, &initial, true);
+        publisher.revoke_peer(&guest).unwrap();
+        assert!(
+            client
+                .request(read(&initial, &files[0], 0, 1, true))
+                .is_err()
+        );
+        publisher.share_library(&guest).unwrap();
         publisher
             .grant(&guest, &host.game, Some(Access::Play), false)
             .unwrap();
@@ -6517,6 +6538,14 @@ mod tests {
         );
         assert!(client.catalog(0).unwrap().0.is_empty());
         assert_eq!(host.read_save("one.sav"), b"private");
+        remove_trusted_peer(&host.data_dir, &guest).unwrap();
+        assert!(publisher.grants(&guest).unwrap().is_empty());
+        assert!(
+            !load_lan_config(&host.data_dir)
+                .unwrap()
+                .hub_peers
+                .contains(&guest)
+        );
     }
 
     // spec: HOST-SAVE-9 HOST-SAVE-10 HOST-SAVE-22
@@ -6556,8 +6585,8 @@ mod tests {
             "enabled":true,"backend":{"kind":"webDav","url":"https://example.org/storage","username":"private-user"},
             "webdavPassword":"private-password","passphrase":"private-phrase"
         })).unwrap()).unwrap();
-        assert!(cloud_offer::offer(data, "unknown".into(), vec![]).is_err());
-        let offer = || cloud_offer::offer(data, id.clone(), vec![]).unwrap();
+        assert!(cloud_offer::offer(data, "unknown".into(), vec![], false).is_err());
+        let offer = || cloud_offer::offer(data, id.clone(), vec![], false).unwrap();
         assert!(
             !serde_json::to_string(&offer())
                 .unwrap()
@@ -6580,8 +6609,16 @@ mod tests {
         };
         assert!(t.rpc(&request, &[]).unwrap().1.is_empty());
         assert!(!t.companion_access().2);
-        let accept =
-            || handoff::accept(&client.data_dir, &body, &preview.repositories, false).unwrap();
+        let accept = || {
+            handoff::accept(
+                &client.data_dir,
+                &body,
+                &preview.repositories,
+                false,
+                &paired.device_id,
+            )
+            .unwrap()
+        };
         assert_eq!(accept().imported_count, 1);
         assert_eq!(accept().updated_count, 1);
         assert_eq!(
@@ -6596,6 +6633,64 @@ mod tests {
         offer();
         t.rpc(&LanRequest::DeclineCloudOffer, &[]).unwrap();
         assert!(!t.companion_access().2);
+
+        // spec: HOST-SAVE-9 HOST-SAVE-20
+        #[cfg(windows)]
+        {
+            assert!(t.companion_access().0);
+            set_hub_access(data, &id, false).unwrap();
+            assert!(!t.companion_access().0);
+            sync_cloud::configure_cloud(
+                data,
+                serde_json::from_value(serde_json::json!({
+                    "enabled":true,"backend":{"kind":"hub","peer":""},"passphrase":"private-hub"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(sync_cloud::export_cloud_bundle(data, None, None).is_err());
+            assert!(cloud_offer::offer(data, id.clone(), vec![None], false).is_err());
+            cloud_offer::offer(data, id.clone(), vec![None], true).unwrap();
+            assert!(t.companion_access().0);
+            let (
+                LanResponse::CloudPreview {
+                    offer: Some(preview),
+                },
+                _,
+            ) = t.rpc(&LanRequest::PreviewCloudOffer, &[]).unwrap()
+            else {
+                panic!()
+            };
+            let mut rows = preview.repositories;
+            assert_eq!(rows[0].kind, "hub");
+            assert!(
+                !serde_json::to_string(&rows)
+                    .unwrap()
+                    .contains("private-hub")
+            );
+            let (_, bytes) = t
+                .rpc(&LanRequest::TakeCloudOffer { id: preview.id }, &[])
+                .unwrap();
+            assert!(
+                handoff::accept(&client.data_dir, &bytes, &rows, true, "another_peer").is_err()
+            );
+            handoff::accept(&client.data_dir, &bytes, &rows, true, &paired.device_id).unwrap();
+            assert!(
+                matches!(sync_cloud::get_cloud_status(&client.data_dir).unwrap().backend,
+                sync_cloud::CloudBackendConfig::Hub { peer } if peer == paired.device_id)
+            );
+            handoff::mark_configured(&client.data_dir, &mut rows).unwrap();
+            assert_eq!(
+                serde_json::to_value(rows).unwrap()[0]["alreadyConfigured"],
+                true
+            );
+            assert_eq!(
+                sync_cloud::export_cloud_passphrase(&client.data_dir, None)
+                    .unwrap()
+                    .as_deref(),
+                Some("private-hub")
+            );
+        }
     }
 
     struct TestPeerEnv {

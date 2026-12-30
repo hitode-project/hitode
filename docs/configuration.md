@@ -78,7 +78,7 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 
 | Setting | Default and scope |
 |---|---|
-| LAN (`lan.json`) | On. While active, listens and advertises this device even before pairing, including in the Windows tray. Pairing permits save sync; sharing games or hosting a repository needs separate grants. |
+| LAN (`lan.json`) | On. While active, listens and advertises this device even before pairing, including in the Windows tray. Pair only with trusted devices. Windows grants new peers hosted save access and shares compatible games with non-Windows peers. Both permissions can be revoked. |
 | Save repositories (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Primary repository plus up to seven additional destinations across WebDAV, S3 / Cloudflare R2, dedicated directories, SMB shares and paired Windows companion hosts. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to all active destinations. Pausing a repository skips connections without clearing credentials, identity or order. Resume to include it in the next pass. Removing the primary promotes the first additional destination and keeps queued uploads. Replacing the primary leaves additional destinations configured. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
 | Portable library and preferences (`syncLibrary`) | On for paired LAN and end-to-end encrypted repositories. Shares titles, favorites, adult flags, linked metadata, display and reading preferences, per-work overrides and verified custom covers up to 2 MiB each. Consent, credentials, game files, local paths, tools and launch options stay local. Turning it off stops sending and applying these fields without deleting existing copies. |
 | Sync and combine playtime | On for matching keys over paired LAN or encrypted save repositories. Per-game exclusions persist. Disabling tracking pauses sharing. Turning off sync hides remote totals and leaves existing copies on peers. |
@@ -104,9 +104,9 @@ selected. Review other suggestions before selecting them. Ambiguous matches
 are omitted.
 
 In **Saves & sync**, choose **Browse saves…** beside an active repository,
-or **Open repo folder with passphrase…** to read a downloaded copy. Select
-a directly accessible folder containing `repo.json` and enter its passphrase (leave it blank
-for plaintext). Browsing uses saved credentials when available and does
+or expand **More import and recovery options** to read a downloaded copy.
+Select a folder containing `repo.json`. Choose a saved passphrase or enter
+one manually (leave it blank for plaintext). Browsing uses saved credentials when available and does
 not save temporary passphrases. No library game is required. Export a
 plain ZIP with original files and any `registry.reg`, or a portable
 `.htsave.zip` for Hitode. **Export all as ZIP…** takes the newest version
@@ -136,16 +136,23 @@ checks every five minutes with the manager closed. Each pass budgets eight secon
 and 32 MiB of repository objects. It caches verified content without publishing,
 changing live saves or resolving conflicts.
 
-Each repository has its own passphrase. WebDAV, S3, R2 and SMB settings can be
+The first new encrypted repository gets a generated passphrase. Additional
+repositories default to a copy of a saved passphrase. Choose **Use a separate
+passphrase** for independent recovery. Each repository keeps its own identity,
+salt, master key and credential file. **View passphrase** on a row reveals
+the saved value for copying. **Edit** also lets you reveal and copy saved
+passwords and S3 secret keys. Status never includes these values.
+
+WebDAV, S3, R2 and SMB settings can be
 exported directly from the corresponding row. The launcher also renders
 short links as QR codes locally. Treat both as credentials.
 Import it as the primary or add it alongside the existing repositories.
 A paired device can also receive selected repository credentials and passphrases
-over an authenticated LAN session. Choose **Send repository settings and
-keys** beside an online peer. On the receiver, check the sender fingerprint,
+over an authenticated LAN session. Choose **Send repository settings** beside an online peer. On the receiver, check the sender fingerprint,
 destinations and encryption before accepting or replacing the primary.
 The offer expires after three minutes or one retrieval. Declining, cancelling
-or unpairing clears it. Directory paths and paired host grants stay local.
+or unpairing clears it. Directory paths stay local. Only the hosting PC can
+send its hosted repository, and only over a paired connection.
 On Windows, SMB uses the signed-in account.
 
 On a game's Saves page, **Sync now** checks paired LAN devices and then all
@@ -309,17 +316,20 @@ link**. Check the address before pairing, or use the short code. Keep it
 private until it expires. The QR code is generated locally. Windows protects
 the LAN identity and cloud credentials with DPAPI for the signed-in user.
 
-To host saves, choose **Host saves on this PC** under paired devices. Save
-the generated passphrase and configuration, then grant each device access
-separately. Keep Hitode running on the PC. On an authorized device, choose
-**Add as a save repository** under the online PC and enter the same passphrase.
-An existing primary repository stays primary.
+To host saves, choose **Host saves on this PC** under paired devices.
+Keep Hitode running and select **Send repository settings** beside the peer.
+Confirming a send that includes this PC restores the recipient’s repository
+access. Withdrawing the offer leaves access enabled. Revoke it separately
+under paired devices. As a fallback, choose **Add as a save repository**
+on the receiver and enter the PC’s passphrase. Existing primary settings stay intact.
 
-Sharing games is separate from pairing. Choose **Send to a paired device** in
-a game’s menu, or in **Saves & sync**, expand a paired
-device to allow browsing, on-demand play or offline download for a specific
-game. The send action grants download access and leaves an invitation on the
-PC. The receiver must accept the invitation to download it. Only share a
+Windows automatically shares current and future compatible games with newly
+paired non-Windows devices for on-demand play and offline download.
+Existing pairings retain their grants. Expand the device’s game sharing
+controls to revoke all game access or restrict individual titles. Unpairing
+clears all grants and exclusions. Use **Send to a paired device** to invite
+a peer to download a specific game. The send action grants download access
+and leaves an invitation on the PC. The receiver must accept the invitation to download it. Only share a
 dedicated game folder. On-demand access permits reading game files. Revoking
 access stops future reads but cannot recall copies already received.
 

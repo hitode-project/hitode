@@ -618,9 +618,11 @@ The player can turn this off for each game, when adding it and later. Each uploa
 
 ### HOST-NET-13 Paired Windows game catalog
 
-**Rule**: Pairing MUST grant no game access. A Windows catalog MUST list only the games shared with that peer, without host paths, and reject a replaced game directory. A revoked grant or unpaired device MUST lose access on subsequent requests, including requests on open connections.
+**Rule**: Windows MUST share current and future compatible games for play and download with newly paired non-Windows devices by default. A Windows catalog MUST list only the games shared with that peer, without host paths, and reject a replaced game directory. A revoked grant or unpaired device MUST lose access on subsequent requests, including requests on open connections.
 **Applies to**: Launcher, Windows
 **Verification**: Test
+
+Owners MUST be able to revoke sharing per device or game. Unpairing MUST clear all grants and overrides.
 
 ### HOST-NET-14 Cross-device program checks
 
@@ -800,7 +802,7 @@ An older LAN sequence or a different save under the same sequence MUST NOT recei
 
 A partial transfer advances only the sets received. A direct push carries only the selected work. The inbox retains pending handoffs until the outbox accepts them, including across a restart without the sender.
 
-Repository offers MUST stay in memory, expire within 180 seconds and allow one retrieval by the selected authenticated peer. Previews MUST omit credentials. Import MUST validate destinations and use device-protected storage.
+Repository offers MUST stay in memory, expire within 180 seconds and allow one retrieval by the selected authenticated peer. Previews MUST omit credentials. Import MUST validate destinations and use device-protected storage. A hosted repository offer MUST name the authenticated sender and require encryption.
 
 ### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
 
@@ -811,11 +813,11 @@ Browsing MUST open only existing repositories, without changing settings, creden
 
 ### HOST-SAVE-20 Hosted save repositories
 
-**Rule**: A paired device MUST have a separate grant before accessing the host's encrypted save repository. Hosting MUST work independently of the installed library, local gameplay and live save paths. Revocation MUST deny further operations on open sessions without disabling ordinary paired save sync.
+**Rule**: Windows MUST grant newly paired devices access to the encrypted repository and check the grant on each request. Hosting MUST work independently of the installed library, local gameplay and live save paths. Revocation MUST deny further operations on open sessions without disabling ordinary paired save sync.
 **Applies to**: Launcher
 **Verification**: Test
 
-An authenticated Windows peer may report the requesting device’s repository grant and whether it has pending game offers. These hints MUST NOT grant access or initialize a repository. Older peers without hints retain save sync.
+Confirming a hosted repository offer restores that device’s grant. An authenticated Windows peer may report the requesting device’s repository grant and whether it has pending game offers. These hints MUST NOT grant access or initialize a repository. Older peers without hints retain save sync.
 
 ### HOST-SAVE-21 Filesystem save repositories
 
@@ -830,6 +832,8 @@ An authenticated Windows peer may report the requesting device’s repository gr
 **Verification**: Test
 
 Health checks MUST report each configured repository separately. Only a fully connected active group MAY appear connected. Paused repositories MUST skip network operations and preserve credentials, identity and slot order. Health MUST exclude paused destinations and report paused when none remain active. Authentication, passphrase and identity failures MUST take precedence over partial outages.
+
+Reusing a saved passphrase MUST copy only that value, leaving repository keys independent.
 
 Removing the primary MUST promote the first remaining repository with its credentials, pinned identity, group schedule and pending deliveries. Replacing the primary MUST preserve other destinations. Portable configuration transfers MUST use only the selected repository's credentials and identity.
 

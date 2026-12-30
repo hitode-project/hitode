@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { firstShareReceiver, pairedComputers, VisibleChecks, assessment, sharedActions, type SharedGame } from "./sharing.ts";
+import { gameAccess, firstShareReceiver, pairedComputers, VisibleChecks, assessment, sharedActions, type SharedGame } from "./sharing.ts";
+
+// spec: HOST-NET-13 HOST-NET-14
+test("compatible games inherit download access unless restricted", () => {
+  assert.equal(gameAccess(undefined, true, true), "download");
+  assert.equal(gameAccess(undefined, true, false), "");
+  assert.equal(gameAccess(undefined, false, true), "");
+  assert.equal(gameAccess({ gameId: "one", access: "play", offered: false }, true, true), "play");
+});
 
 const item: SharedGame = {
   share: "id", title: "Game", exe: "main.exe", edition: "a", available: true, offered: true,

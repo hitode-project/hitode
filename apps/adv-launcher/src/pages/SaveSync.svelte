@@ -26,7 +26,8 @@
   import { revealControl } from "../lib/reduced-motion";
   import {
     cancelCloudOffer, cloudOfferStatus, offerCloudKeys, type OutgoingCloudOffer,
-    clearCloudConfig, cloudSync, configureCloud, formatPlatform, hasRetryablePending, lanSync,
+    clearCloudConfig, cloudSync, configureCloud, configureRepository, exportCloudPassphrase,
+    generateCloudPassphrase, formatPlatform, hasRetryablePending, lanSync,
     removeLanPeer, removeRepository, renameSyncDevice, setHubAccess, setRepositoryPaused,
     testCloudConnection, testRepository,
     type CloudBackendConfig, type CloudHealthStatus, type CloudStatusView,
@@ -63,7 +64,63 @@
     ...repositories,
   ]);
   const transferable = $derived(rows.filter(row => row.status.enabled && !row.error &&
-    ["smb", "webDav", "s3"].includes(row.status.backend.kind)));
+    (["smb", "webDav", "s3"].includes(row.status.backend.kind) || localHub(row))));
+  function localHub({ status }: Row) {
+    return status.backend.kind === "hub" && !status.backend.peer;
+  }
+  const includeHub = $derived(transferable.some(row => localHub(row) && selected.includes(row.id)));
+  const sources = $derived(rows.filter(({ status, error }) =>
+    status.enabled && status.encrypt && status.hasPassphrase && !error
+  ).map(({ id, status }) => ({ slot: id ?? "primary", label: id ? labelFor(status.backend) : t("主仓库") })));
+
+  async function enableHub(opener: HTMLElement) {
+    await run(async () => {
+      const source = sources[0];
+      const input = {
+        enabled: true, backend: { kind: "hub" as const, peer: "" }, encrypt: true,
+        autoSyncOnLaunch: cloudView?.autoSyncOnLaunch ?? true,
+        autoSyncOnExit: cloudView?.autoSyncOnExit ?? true,
+        reusePassphraseFrom: source?.slot ?? null,
+        passphrase: source ? null : await generateCloudPassphrase(),
+      };
+      // A previously removed host may still have an encrypted repository on disk.
+      try {
+        await testRepository(null, input);
+      } catch (e) {
+        if (!/passphrase/i.test(String(e))) throw e;
+        openPanel({ kind: "add", hubPeer: "" }, opener);
+        error = t("请输入此仓库的正确加密口令。");
+        return;
+      }
+      if (cloudView?.enabled) await configureRepository(null, input);
+      else await configureCloud(input);
+      await cloudSync.configurationSaved(true);
+      notice = t("已启用本机存档仓库。在下方已配对设备中点击「发送仓库配置」即可免抄口令同步，或随时点击「查看口令」查看。");
+    });
+  }
+
+  let mounted = true;
+  let revealed = $state.raw<{ row: Row; value: string } | null>(null);
+  $effect(() => {
+    const current = revealed?.row;
+    if (current && !rows.some(r => r.id === current.id && r.status === current.status)) revealed = null;
+  });
+
+  function reveal(row: Row) {
+    void run(async () => {
+      revealed = null;
+      const value = await exportCloudPassphrase(row.id);
+      if (mounted && value) revealed = { row, value };
+    });
+  }
+
+  function copy(value: string) {
+    void run(async () => {
+      try { await navigator.clipboard.writeText(value); }
+      catch { throw new Error(t("无法写入剪贴板，请手动复制")); }
+    }, t("已复制加密口令"));
+  }
+
   let outgoing = $state.raw<OutgoingCloudOffer[]>([]);
   let recipient = $state("");
   let selected = $state<(string | null)[]>([]);
@@ -102,7 +159,8 @@
     busy = true;
     offerRequest++;
     try {
-      const offer = await offerCloudKeys(id, ids);
+      const offer = await offerCloudKeys(id, ids, includeHub);
+      if (includeHub) void lanSync.refresh().catch(() => null);
       outgoing = [...outgoing.filter(item => item.peerId !== id), offer];
       recipient = offerError = "";
       selected = [];
@@ -123,6 +181,7 @@
   let repositoryHeading = $state<HTMLElement>();
 
   function openPanel(next: Panel, button: HTMLElement) {
+    revealed = null;
     opener = button;
     panel = next;
   }
@@ -203,6 +262,7 @@
     pendingConfirm = {
       text, label: t("移除"),
       act: () => run(async () => {
+        revealed = null;
         if (id === null) await clearCloudConfig();
         else await removeRepository(id);
         // Promotion changes which credentials the primary slot refers to.
@@ -285,7 +345,11 @@
       if (document.visibilityState === "visible") void refresh();
     };
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    return () => {
+      mounted = false;
+      revealed = null;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   });
 
   async function run(work: () => Promise<void>, okMsg?: string) {
@@ -425,9 +489,9 @@
         {#if device.windowsNative}
           {#if !hubs.has("")}
             <div class="pair-card">
-              <span class="meta">{t("保存仓库配置后，把口令交给已授权的设备。")}</span>
+              <span class="meta">{t("启用后，可直接向已配对设备发送仓库配置。")}</span>
               {#if room}
-                <button class="secondary" disabled={busy} onclick={(e) => openPanel({ kind: "add", hubPeer: "" }, e.currentTarget)}>{t("启用本机作为存档仓库")}</button>
+                <button class="secondary" disabled={busy || !!cloudView?.error} onclick={(e) => enableHub(e.currentTarget)}>{t("启用本机作为存档仓库")}</button>
               {:else}
                 <span class="meta">{t("仓库已满，请先移除一个仓库。")}</span>
               {/if}
@@ -484,12 +548,16 @@
                   sendButton = e.currentTarget;
                   selected = transferable.map(row => row.id);
                   recipient = peer.deviceId;
-                }}>{t("发送仓库配置与密钥…")}</button>
+                }}>{t("发送仓库配置…")}</button>
               </div>
             {/if}
             {#if recipient === peer.deviceId}
               <CloudPanel title={t("发送给「{0}」", peer.deviceName)} focus="input" {busy} error={offerError} notice="" done={false} onclose={closeSend}>
                 <span class="meta">{t("指纹")} <bdi>{peer.fingerprint}</bdi> · {t("3 分钟内有效")}</span>
+                <span class="meta">{t("将通过加密连接发送所选仓库的配置、登录凭据和加密口令。")}</span>
+                {#if includeHub}
+                  <span class="meta">{t("发送本机托管仓库也会授权这台设备读写仓库。撤回发送不会撤销授权。")}</span>
+                {/if}
                 {#each transferable as repo (repo.id)}
                   <label class="repo-option">
                     <input type="checkbox" disabled={busy} checked={selected.includes(repo.id)}
@@ -508,7 +576,6 @@
               <div class="row compact">
                 <span class="t two">
                   <span>{t("允许读写本机存档仓库")}</span>
-                  <span class="meta">{t("此授权允许访问整个加密存档仓库，不会共享游戏文件。")}</span>
                 </span>
                 <SettingsSwitch
                   touch={device.touch}
@@ -590,6 +657,9 @@
               </button>
               <button class="quiet" disabled={busy || status.paused || cloudSync.probing || cloudSync.retrying}
                 onclick={() => testSaved(row)}>{testing === id ? t("正在测试…") : t("测试连接")}</button>
+              {#if status.encrypt && status.hasPassphrase && revealed?.row.id !== id}
+                <button class="quiet" disabled={busy} onclick={() => reveal(row)}>{t("查看口令")}</button>
+              {/if}
               <button class="quiet" disabled={busy || editing}
                 onclick={(e) => openPanel({ kind: "edit", id }, e.currentTarget)}>
                 {editing ? t("编辑中") : t("编辑")}
@@ -602,35 +672,48 @@
               {/if}
               <button class="quiet destructive" disabled={busy} onclick={() => confirmRemove(row)}>{t("移除")}</button>
             </div>
+            {#if revealed && revealed.row.id === id && revealed.row.status === status}
+              {@const value = revealed.value}
+              <div class="row-acts revealed">
+                <bdi class="mono">{value}</bdi>
+                <button class="quiet" onclick={() => copy(value)}>{t("复制")}</button>
+                <button class="quiet" onclick={() => revealed = null}>{t("隐藏")}</button>
+              </div>
+            {/if}
           </div>
         {:else}
           <p class="empty">{t("尚未配置存档仓库")}</p>
         {/each}
 
-        <div class="toolbar">
-          <button class="quiet" disabled={busy}
-            onclick={(event) => openPanel({ kind: "browse", target: null }, event.currentTarget)}>{t("用密钥读取本地仓库…")}</button>
-          {#if room}
+        {#if room}
+          <div class="toolbar">
             <button class="primary" disabled={busy}
               onclick={(e) => openPanel({ kind: "add" }, e.currentTarget)}>{t("添加存档仓库")}</button>
-          {/if}
-          <button class="quiet" disabled={busy}
-            onclick={(e) => openPanel({ kind: "import" }, e.currentTarget)}>{t("导入配置…")}</button>
-        </div>
+          </div>
+        {/if}
+        <details>
+          <summary>{t("更多导入与恢复方式")}</summary>
+          <div class="toolbar">
+            <button class="quiet" disabled={busy}
+              onclick={(e) => openPanel({ kind: "import" }, e.currentTarget)}>{t("导入配置…")}</button>
+            <button class="quiet" disabled={busy}
+              onclick={(event) => openPanel({ kind: "browse", target: null }, event.currentTarget)}>{t("用密钥读取本地仓库…")}</button>
+          </div>
+        </details>
 
         {#key panel}
           {#if panel?.kind === "edit" || panel?.kind === "add"}
             {@const target = panel}
             {@const row = target.kind === "edit" ? rows.find(r => r.id === target.id) : null}
             {#if row !== undefined}
-              <CloudRepositoryEditor
+              <CloudRepositoryEditor {sources}
                 title={row ? t("正在编辑：{0} — {1}", row.id === null ? t("主仓库") : t("附加仓库"), labelFor(row.status.backend)) : t("正在添加新的存档仓库")}
                 id={row?.id ?? null} saved={row?.status ?? null}
                 hubPeer={target.kind === "add" ? target.hubPeer : undefined}
                 peers={statusView.peers} bind:busy onclose={closePanel} />
             {/if}
           {:else if panel?.kind === "browse"}
-            <CloudBrowsePanel targets={browseTargets} initial={panel.target} bind:busy onclose={closePanel} />
+            <CloudBrowsePanel {sources} targets={browseTargets} initial={panel.target} bind:busy onclose={closePanel} />
           {:else if panel}
             <CloudTransferPanel target={panel.kind === "export" ? panel : null} bind:busy onclose={closePanel} />
           {/if}
@@ -797,6 +880,8 @@
     color: var(--fg);
   }
   .row-acts { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .revealed { flex-basis: 100%; padding: var(--inline-gap); background: var(--field); border-radius: var(--radius-control); }
+  .revealed bdi { flex: 1 1 12rem; overflow-wrap: anywhere; user-select: all; white-space: pre-wrap; }
   .repository-row { flex-wrap: wrap; gap: 8px; }
   .repository-row .two { flex: 1 1 12rem; overflow-wrap: anywhere; }
   .location { overflow-wrap: anywhere; }
