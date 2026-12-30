@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout_at};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 // Keep all files in a DDI set at the same upstream revision, including the mirror.
@@ -37,23 +38,48 @@ pub async fn enable(
     // debugger gets a fresh one.
     let (major, minor) = local_version();
     let cryptex = uses_cryptex(major, minor);
-    let (port, remote) = find_service(&pairing, ports, progress).await?;
-    let mut tunnel = Tunnel::open(remote).await?;
-    progress("checkingDdi");
-    if !ddi_mounted(&mut tunnel, cryptex).await? {
-        let directory = download_ddi(cache, cryptex, progress).await?;
-        progress("mounting");
-        mount_ddi(&mut tunnel, cryptex, &directory).await?;
-    }
-    tunnel.adapter.close().await?;
+    let end = Instant::now() + Duration::from_secs(240);
+    // Five seconds to drain replies, three to detach and two to close.
+    let work = end - Duration::from_secs(10);
+    let (port, remote) = timeout_at(work, find_service(&pairing, ports, progress)).await??;
+    let mut tunnel = Tunnel::open(remote, work).await?;
+    let mounted = timeout_at(work, async {
+        progress("checkingDdi");
+        if !ddi_mounted(&mut tunnel, cryptex).await? {
+            let directory = download_ddi(cache, cryptex, progress).await?;
+            progress("mounting");
+            mount_ddi(&mut tunnel, cryptex, &directory).await?;
+        }
+        Result::Ok(())
+    })
+    .await;
+    let close = timeout_at(end, tunnel.adapter.close()).await;
+    mounted??;
+    close??;
+
     progress("connecting");
-    let remote = pair(&pairing, port).await.map_err(Miss::into_error)?;
-    let mut tunnel = Tunnel::open(remote).await?;
-    // StikJIT holds the instruments hub open while it debugs.
-    let _hub = RemoteServerClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd).await?;
-    let mut debugger = gdb::Debugger::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd).await?;
-    gdb::attach(&mut debugger, pid, major >= 26, progress).await?;
-    tunnel.adapter.close().await?;
+    let remote = timeout_at(work, pair(&pairing, port))
+        .await?
+        .map_err(Miss::into_error)?;
+    let mut tunnel = Tunnel::open(remote, work).await?;
+    let result: Result<()> = async {
+        // StikJIT holds the instruments hub open while it debugs.
+        let _hub = timeout_at(
+            work,
+            RemoteServerClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd),
+        )
+        .await??;
+        let mut debugger = timeout_at(
+            work,
+            gdb::Debugger::connect_rsd(&mut tunnel.adapter, &mut tunnel.rsd),
+        )
+        .await??;
+        gdb::attach(&mut debugger, pid, major >= 26, progress, work).await
+    }
+    .await;
+    let close = timeout_at(end, tunnel.adapter.close()).await;
+    result?;
+    close??;
     Ok(port)
 }
 
@@ -167,22 +193,37 @@ struct Tunnel {
 }
 
 impl Tunnel {
-    async fn open(mut remote: Remote) -> Result<Self> {
-        let listener = remote.create_tcp_listener().await?;
-        let tunnel =
-            connect_tls_psk_tunnel_native(connect_vpn(listener).await?, remote.encryption_key())
-                .await?;
-        let rsd_port = tunnel.info.server_rsd_port;
-        let client_address = tunnel.info.client_address.parse()?;
-        let server_address = tunnel.info.server_address.parse()?;
-        let mut adapter = Adapter::new(
-            Box::new(tunnel.into_inner()),
-            client_address,
-            server_address,
-        )
-        .to_async_handle();
-        let rsd = RsdHandshake::new(adapter.connect(rsd_port).await?).await?;
-        Ok(Self { adapter, rsd })
+    async fn open(mut remote: Remote, deadline: Instant) -> Result<Self> {
+        let (mut adapter, rsd_port) = timeout_at(deadline, async {
+            let listener = remote.create_tcp_listener().await?;
+            let tunnel = connect_tls_psk_tunnel_native(
+                connect_vpn(listener).await?,
+                remote.encryption_key(),
+            )
+            .await?;
+            let rsd_port = tunnel.info.server_rsd_port;
+            let client_address = tunnel.info.client_address.parse()?;
+            let server_address = tunnel.info.server_address.parse()?;
+            let adapter = Adapter::new(
+                Box::new(tunnel.into_inner()),
+                client_address,
+                server_address,
+            )
+            .to_async_handle();
+            Result::Ok((adapter, rsd_port))
+        })
+        .await??;
+        let handshake = timeout_at(deadline, async {
+            Result::Ok(RsdHandshake::new(adapter.connect(rsd_port).await?).await?)
+        })
+        .await;
+        if !matches!(handshake, Ok(Ok(_))) {
+            let _ = adapter.close().await;
+        }
+        Ok(Self {
+            adapter,
+            rsd: handshake??,
+        })
     }
 }
 

@@ -267,7 +267,10 @@ pub(crate) struct Lowered {
 impl Lowered {
     /// Makes the exit word branch to `opt_exit` from code placed at `at`.
     pub(crate) fn place(&mut self, at: usize, opt_exit: usize) {
-        self.words[self.exit] = b(opt_exit as i32 - (at + self.exit * 4) as i32);
+        self.words[self.exit] = b(
+            i32::try_from(opt_exit as i128 - (at + self.exit * 4) as i128)
+                .expect("local optimized exit"),
+        );
     }
 }
 

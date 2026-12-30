@@ -22,7 +22,7 @@ impl Drop for Mapping {
 }
 
 #[cfg(target_os = "ios")]
-pub(super) use os::{debugged, finish_preparation};
+pub(super) use os::{debugged, finish_preparation, pool_mib};
 pub(super) use os::{synchronize, writable};
 
 /// Keeps the calling thread's JIT mapping writable across a batch of code
@@ -301,11 +301,18 @@ mod os {
 #[cfg(target_os = "ios")]
 mod os {
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
     unsafe extern "C" {
         static mach_task_self_: libc::mach_port_t;
+        fn os_proc_available_memory() -> usize;
+        fn task_info(
+            task: libc::mach_port_t,
+            flavor: u32,
+            info: *mut i32,
+            count: *mut u32,
+        ) -> libc::kern_return_t;
         fn csops(
             pid: libc::pid_t,
             ops: libc::c_uint,
@@ -344,9 +351,6 @@ mod os {
     /// A debugger without a script detaches right after attaching; one that
     /// runs the script stays until told to detach.
     const SCRIPT_GRACE: Duration = Duration::from_millis(500);
-
-    /// The script's debugger prepared the pool and still waits for detach.
-    static SCRIPTED: AtomicBool = AtomicBool::new(false);
 
     /// x16 = 1: the debugger prepares an RX region of x1 bytes; x0 = null
     /// asks it to allocate one. The region returns in x0.
@@ -428,17 +432,38 @@ mod os {
         text.split('.').next()?.parse().ok()
     }
 
-    /// Whether the debugger runs the script: it is still attached after a
-    /// scriptless one would have left.
+    pub fn pool_mib(requested: Option<usize>) -> Result<usize, String> {
+        // TASK_VM_INFO revision 2 ends in min_address and max_address.
+        const TASK_VM_INFO: u32 = 22;
+        let mut info = [0u64; 21];
+        let words = (info.len() * 2) as u32;
+        let mut count = words;
+        // SAFETY: count is the size of info in 32-bit words.
+        let result =
+            unsafe { task_info(task(), TASK_VM_INFO, info.as_mut_ptr().cast(), &mut count) };
+        let jumbo = result == 0 && count >= words && info[20] > 0x4_5800_0000;
+        let va = info[20].saturating_sub(info[19]).saturating_sub(info[0]);
+        let txm = ios_major().is_none_or(|major| major >= 26);
+        // SAFETY: query the current task's remaining physical memory allowance.
+        let memory = unsafe { os_proc_available_memory() } as u64;
+        super::super::ios_pool_mib(jumbo, txm, va, memory, requested)
+            .ok_or_else(|| "insufficient headroom for the iOS code pool".into())
+    }
+
+    /// Check the scriptless grace period once, whether the first operation
+    /// is mapping the pool or detaching after a rejected configuration.
     fn scripted() -> bool {
-        let deadline = Instant::now() + SCRIPT_GRACE;
-        while traced() {
-            if Instant::now() >= deadline {
-                return true;
+        static SCRIPTED: OnceLock<bool> = OnceLock::new();
+        *SCRIPTED.get_or_init(|| {
+            let deadline = Instant::now() + SCRIPT_GRACE;
+            while traced() {
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        false
+            false
+        })
     }
 
     /// Maps the pages of `source` again at a new address with `protection`.
@@ -510,7 +535,6 @@ mod os {
                 NonNull::new(region).filter(|r| (r.as_ptr() as usize).is_multiple_of(PAGE))
             })
             .ok_or("the debugger did not prepare an executable region")?;
-        SCRIPTED.store(true, Ordering::Relaxed);
         let write = alias(
             exec.as_ptr() as usize,
             len,
@@ -557,10 +581,10 @@ mod os {
         Ok((write, exec))
     }
 
-    /// Ends the script's part once the pool exists; nothing executable can
+    /// Ends the script's part after the preparation attempt; nothing executable can
     /// be added afterwards. A debugger without the script has already left.
     pub fn finish_preparation() {
-        if SCRIPTED.load(Ordering::Relaxed) && traced() {
+        if scripted() && traced() {
             // SAFETY: the script's debugger is attached and services the breakpoint.
             unsafe { detach() };
         }

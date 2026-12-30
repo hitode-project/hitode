@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::cache::CodeCache;
-use crate::encode::{NOP, b, bl};
+use crate::encode::{NOP, Reg, Size, add_imm, b, bl, br};
 use crate::facts::Key;
 use adv_cpu_core::{CpuState, Memory};
 
@@ -89,9 +89,9 @@ pub(super) struct Linked {
 impl Linked {
     pub(super) fn branch(&self, target: usize) -> u32 {
         if self.original & 0xFC00_0000 == 0x9400_0000 {
-            bl((target as i64 - self.point as i64) as i32)
+            bl(displacement(self.point, target))
         } else {
-            b((target as i64 - self.point as i64) as i32)
+            branch(self.point, target)
         }
     }
 }
@@ -172,7 +172,98 @@ pub(super) fn place_stubs(
 }
 
 pub(super) fn branch(from: usize, to: usize) -> u32 {
-    b((to as i64 - from as i64) as i32)
+    b(displacement(from, to))
+}
+
+fn displacement(from: usize, to: usize) -> i32 {
+    i32::try_from(to as i128 - from as i128).expect("branch within one domain")
+}
+
+pub(super) const DOMAIN: usize = 128 << 20;
+pub(super) const CHUNK: usize = 8 << 20;
+const VENEER: usize = 12;
+
+/// Only canonical inter-unit edges use veneers. IP1 (x17) is dead at these
+/// edges. The original B/BL stays at the caller and BR preserves LR and RAS.
+/// ADRP always addresses 4 KiB architectural pages in the executable view.
+fn veneer(at: usize, target: usize) -> [u32; 3] {
+    let ip = Reg::new(17);
+    let pages = displacement(at >> 12, target >> 12);
+    assert!((-(1 << 20)..1 << 20).contains(&pages));
+    let imm = pages as u32 & 0x1f_ffff;
+    [
+        0x9000_0011 | (imm & 3) << 29 | (imm >> 2) << 5,
+        add_imm(Size::X, ip, ip, (target & 4095) as u32, false),
+        br(ip),
+    ]
+}
+
+#[derive(Default)]
+pub(super) struct Chunk {
+    pub(super) generation: u64,
+    pub(super) owners: FxHashSet<u32>,
+    /// Tier-1 host starts and guest entries in emission order.
+    placed: Vec<(usize, u32)>,
+    helper_base: u32,
+    pub(super) helpers: Vec<Helper>,
+    /// Veneers are allocated downwards, only when a link crosses a domain.
+    tail: usize,
+    reserved: usize,
+    slots: FxHashMap<usize, usize>,
+}
+
+impl Chunk {
+    fn reserve(&mut self, cache: &mut CodeCache, bytes: usize, count: usize) -> bool {
+        if !cache.reserve_tail(bytes, count * VENEER) {
+            return false;
+        }
+        self.reserved += count;
+        true
+    }
+
+    fn allocate(&mut self) -> usize {
+        assert!(self.reserved != 0);
+        self.reserved -= 1;
+        self.tail -= VENEER;
+        self.tail
+    }
+
+    /// Emission-time targets shared by several local instructions. Repointing
+    /// one such instruction later uses its own slot.
+    fn local(&mut self, cache: &mut CodeCache, target: usize) -> usize {
+        let base = cache.base();
+        if (cache.next() - base) / DOMAIN == (target - base) / DOMAIN {
+            return target;
+        }
+        let offset = self.allocate();
+        cache.emit_at(offset, &veneer(base + offset, target));
+        base + offset
+    }
+}
+
+fn local_target(cache: &mut CodeCache, chunks: &mut [Chunk], from: usize, to: usize) -> usize {
+    let base = cache.base();
+    let offset = from - base;
+    if offset / DOMAIN == (to - base) / DOMAIN {
+        return to;
+    }
+    let chunk = &mut chunks[offset / CHUNK];
+    if let Some(&slot) = chunk.slots.get(&from) {
+        let address = base + slot;
+        for (i, word) in veneer(address, to).into_iter().enumerate() {
+            cache.patch(address + 4 * i, word);
+        }
+        return address;
+    }
+    let slot = chunk.allocate();
+    chunk.slots.insert(from, slot);
+    cache.emit_at(slot, &veneer(base + slot, to));
+    base + slot
+}
+
+fn patch_branch(cache: &mut CodeCache, chunks: &mut [Chunk], from: usize, to: usize) {
+    let local = local_target(cache, chunks, from, to);
+    cache.patch(from, branch(from, local));
 }
 
 pub(super) struct ResidentVersion<R> {
@@ -331,7 +422,8 @@ pub(super) struct CodeStore<R> {
     pub(super) linked: Vec<Linked>,
     /// Link points of the units the current translation placed.
     pub(super) points: Vec<(usize, u32, bool)>,
-    pub(super) back_points: FxHashSet<usize>,
+    /// Original first sensor instruction, retained across target retirement.
+    pub(super) back_points: FxHashMap<usize, u32>,
     pub(super) direct_points: FxHashMap<usize, usize>,
     pub(super) point_facts: FxHashMap<usize, Key>,
     pub(super) internal_edges: FxHashMap<u32, Vec<InternalEdge>>,
@@ -340,11 +432,9 @@ pub(super) struct CodeStore<R> {
     pub(super) uses_permissions: bool,
     /// When true, `sync` defers icache invalidation to the enclosing batch.
     pub(super) defer_sync: bool,
-    /// Each placed unit's host address and entry, ascending.
-    pub(super) placed: Vec<(usize, u32)>,
-    /// Prepared operand operations, indexed by generated value calls.
-    pub(super) helpers: Vec<Helper>,
-    /// Counts cache clears, which invalidate link points.
+    pub(super) chunks: Vec<Chunk>,
+    pub(super) current: usize,
+    /// Advances on any reuse, invalidating deferred link observations.
     pub(super) generation: u64,
     /// The indirect table the runtime points at.
     pub(super) table: Box<[[u64; 2]]>,
@@ -353,8 +443,101 @@ pub(super) struct CodeStore<R> {
 }
 
 impl<R> CodeStore<R> {
-    pub(super) fn used(&self) -> usize {
-        self.cache.used()
+    /// Keep the original consecutive helper immediates during initial
+    /// emission. Reused chunks get disjoint ranges above the high bit.
+    pub(super) fn next_helper(&self) -> u32 {
+        let chunk = &self.chunks[self.current];
+        chunk.helper_base + chunk.helpers.len() as u32
+    }
+
+    pub(super) fn helper(&self, index: u32) -> &Helper {
+        let chunk = if index >> 31 != 0 {
+            &self.chunks[((index >> 25) & 63) as usize]
+        } else {
+            self.chunks
+                .iter()
+                .rev()
+                .find(|chunk| chunk.helper_base <= index)
+                .unwrap()
+        };
+        &chunk.helpers[(index - chunk.helper_base) as usize]
+    }
+
+    pub(super) fn select_chunk(&mut self, index: usize) {
+        let start = index * CHUNK;
+        let end = (start + CHUNK).min(self.cache.len());
+        let first = start.is_multiple_of(DOMAIN);
+        let new = index == self.chunks.len();
+        let helper_base = if index == 0 && new {
+            0
+        } else if new && self.chunks[self.current].helper_base >> 31 == 0 {
+            self.next_helper()
+        } else {
+            0x8000_0000 | (index as u32) << 25
+        };
+        if new {
+            self.chunks.push(Chunk::default());
+        }
+        self.current = index;
+        let generation = self
+            .chunks
+            .iter()
+            .map(|chunk| chunk.generation)
+            .max()
+            .unwrap_or_default()
+            + 1;
+        self.chunks[index] = Chunk {
+            tail: end,
+            generation,
+            helper_base,
+            ..Chunk::default()
+        };
+        // Pin a complete stub image at each domain base. These calls may
+        // carry live scratch registers, so only ordinary links use IP1.
+        self.cache
+            .select(start + if first { self.stub_len } else { 0 }, end);
+        if first && new && index != 0 {
+            let words: Vec<_> = (0..self.stub_len)
+                .step_by(4)
+                .map(|offset| self.cache.word(self.cache.base() + offset))
+                .collect();
+            self.cache.emit_at(start, &words);
+        }
+    }
+
+    pub(super) fn domain_offset(&self) -> usize {
+        self.current * CHUNK / DOMAIN * DOMAIN
+    }
+
+    pub(super) fn local_stubs(&self) -> Stubs {
+        let offset = self.domain_offset();
+        let s = self.stubs;
+        if offset == 0 {
+            return s;
+        }
+        Stubs {
+            exit: s.exit + offset,
+            dispatch: s.dispatch + offset,
+            lookup: s.lookup + offset,
+            lookup_slow: s.lookup_slow + offset,
+            ret_miss: s.ret_miss + offset,
+            access: s.access + offset,
+            call: s.call + offset,
+            fault: s.fault + offset,
+            opt_exit: s.opt_exit + offset,
+            x87: s.x87.map(|stubs| stubs.at(offset)),
+        }
+    }
+
+    pub(super) fn record_owner(&mut self, eip: u32) {
+        self.chunks[self.current].owners.insert(eip);
+    }
+
+    pub(super) fn placement(&self, pc: usize) -> Option<(usize, u32)> {
+        let index = pc.checked_sub(self.cache.base())? / CHUNK;
+        let placed = &self.chunks.get(index)?.placed;
+        let end = placed.partition_point(|&(start, _)| start <= pc);
+        end.checked_sub(1).map(|i| placed[i])
     }
 
     pub(super) fn next(&self) -> usize {
@@ -517,12 +700,16 @@ impl<R> CodeStore<R> {
         for counter in &slot.domain_sensor {
             counter.set(crate::policy::resident::DOMAIN_MISS_SAMPLE);
         }
-        if !self
-            .cache
-            .ensure((layout.words.len() + layout.row_failures.len() * 32 + 512) * 4)
-        {
+        // One initial fallback, next, miss, cold, proved and domain
+        // fallback, plus each link and its possible transition.
+        if !self.chunks[self.current].reserve(
+            &mut self.cache,
+            (layout.words.len() + layout.row_failures.len() * 32 + 512) * 4,
+            6 + layout.links.len() * 2,
+        ) {
             return false;
         }
+        let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
         let base = self.cache.next();
         let mut entry = ingress::emit(
             (eip, index),
@@ -536,8 +723,8 @@ impl<R> CodeStore<R> {
                 proved_body: (row_target.is_none() && !key.uses_resident_context())
                     .then_some(layout.body),
                 tier1: fallback,
-                exit: self.stubs.exit,
-                resident_exit: self.resident_exit,
+                exit: self.local_stubs().exit,
+                resident_exit: self.resident_exit + self.domain_offset(),
                 split: layout.split.is_some(),
                 domain: layout.domain_miss.is_some(),
             },
@@ -605,7 +792,7 @@ impl<R> CodeStore<R> {
         });
         for &(offset, _) in layout.links {
             let word = offset / 4 + 3;
-            words[word] = branch(entry.form + word * 4, self.stubs.dispatch);
+            words[word] = branch(entry.form + word * 4, self.local_stubs().dispatch);
         }
         let mut feedback_words = Vec::new();
         let row_failures = layout.row_price.map(|_| Box::<[Cell<u64>; 6]>::default());
@@ -618,7 +805,7 @@ impl<R> CodeStore<R> {
                 words[offset] = branch(from, at);
                 feedback_words.extend(ingress::row_failure(
                     eip,
-                    (at, cold, self.stubs.exit),
+                    (at, cold, self.local_stubs().exit),
                     (&failures[reason as usize], next),
                     reason,
                 ));
@@ -651,6 +838,7 @@ impl<R> CodeStore<R> {
         if self.cache.append(&entry.words).is_none() {
             return false;
         }
+        self.chunks[self.current].owners.insert(eip);
         self.direct_points.extend(
             layout
                 .transitions
@@ -714,7 +902,7 @@ impl<R> CodeStore<R> {
             versions[index] = version;
         }
         self.uses_permissions = true;
-        self.faults.end.set(self.cache.next());
+        self.faults.end.set(self.cache.end());
         true
     }
 
@@ -726,8 +914,9 @@ impl<R> CodeStore<R> {
             return None;
         }
         let at = self.cache.next();
-        let words = ingress::version_miss(eip, at, self.stubs.dispatch);
+        let words = ingress::version_miss(eip, at, self.local_stubs().dispatch);
         self.cache.append(&words)?;
+        self.record_owner(eip);
         self.resident_mut(eip).unwrap().fallback = at;
         Some(at)
     }
@@ -774,16 +963,25 @@ impl<R> CodeStore<R> {
                     version.row_price.and_then(|price| price.count_register) == Some(reg)
                 })
             });
-        if !self.cache.ensure((cases.len() * 16 + 128) * 4) {
+        if !self.chunks[self.current].reserve(
+            &mut self.cache,
+            (cases.len() * 16 + 128) * 4,
+            cases.len() + 3,
+        ) {
             return false;
         }
         let fallback = first.map_or(tier1, |version| version.cold);
+        let chunk = &mut self.chunks[self.current];
+        let fallback = chunk.local(&mut self.cache, fallback);
+        for (_, target) in &mut cases {
+            *target = target.map(|to| chunk.local(&mut self.cache, to));
+        }
         let at = self.cache.next();
         let (words, points) = ingress::row_entry(
             eip,
             slot,
             &cases,
-            (at, fallback, self.stubs.exit),
+            (at, fallback, self.local_stubs().exit),
             site.row_feedback.as_deref().unwrap(),
             row_counter,
             counters,
@@ -792,6 +990,7 @@ impl<R> CodeStore<R> {
             return false;
         };
         let fallback = first.is_none().then_some(points);
+        self.record_owner(eip);
         let site = self.resident_mut(eip).unwrap();
         site.row_router_words = words.len() as u32;
         site.row_entry = Some(RowEntry {
@@ -804,15 +1003,20 @@ impl<R> CodeStore<R> {
 
     pub(super) fn install_row_retry(&mut self, eip: u32) -> bool {
         let site = self.resident(eip).unwrap();
-        if site.row_retry.is_some() || site.entry().is_none() || !self.cache.ensure(64) {
+        if site.row_retry.is_some()
+            || site.entry().is_none()
+            || !self.chunks[self.current].reserve(&mut self.cache, 64, 3)
+        {
             return false;
         }
         let at = self.cache.next();
         let fallback = self.resident_fallback(eip).unwrap();
+        let fallback = self.chunks[self.current].local(&mut self.cache, fallback);
         let (words, points) = ingress::row_retry(eip, at, fallback);
         let Some(entry) = self.cache.append(&words) else {
             return false;
         };
+        self.record_owner(eip);
         self.resident_mut(eip).unwrap().row_retry = Some((entry, points));
         true
     }
@@ -848,9 +1052,8 @@ impl<R> CodeStore<R> {
                 .find(|candidate| candidate.enabled && version.row_target.is_none());
             let tail = next.is_none();
             let next = next.map_or(fallback, |candidate| candidate.entry);
-            self.cache.patch(version.next, branch(version.next, next));
-            self.cache
-                .patch(version.cold, branch(version.cold, fallback));
+            patch_branch(&mut self.cache, &mut self.chunks, version.next, next);
+            patch_branch(&mut self.cache, &mut self.chunks, version.cold, fallback);
             if let Some(point) = version.domain_fallback {
                 let general = site.versions.iter().enumerate().find_map(|(j, candidate)| {
                     (j != index
@@ -859,8 +1062,12 @@ impl<R> CodeStore<R> {
                         && candidate.row_target.is_none())
                     .then_some(candidate.entry)
                 });
-                self.cache
-                    .patch(point, branch(point, general.unwrap_or(fallback)));
+                patch_branch(
+                    &mut self.cache,
+                    &mut self.chunks,
+                    point,
+                    general.unwrap_or(fallback),
+                );
             }
             let target =
                 if let Some(period) = period.filter(|_| tail && version.row_target.is_none()) {
@@ -874,11 +1081,15 @@ impl<R> CodeStore<R> {
                 self.cache.patch(counter.literal, address as u32);
                 self.cache
                     .patch(counter.literal + 4, (address >> 32) as u32);
-                self.cache.patch(counter.next, branch(counter.next, target));
-                self.cache
-                    .patch(version.miss, branch(version.miss, counter.entry));
+                patch_branch(&mut self.cache, &mut self.chunks, counter.next, target);
+                patch_branch(
+                    &mut self.cache,
+                    &mut self.chunks,
+                    version.miss,
+                    counter.entry,
+                );
             } else {
-                self.cache.patch(version.miss, branch(version.miss, target));
+                patch_branch(&mut self.cache, &mut self.chunks, version.miss, target);
             }
         }
     }
@@ -897,14 +1108,14 @@ impl<R> CodeStore<R> {
         };
         if let Some(points) = site.row_entry.as_ref().and_then(|row| row.fallback) {
             for point in points {
-                self.cache.patch(point, branch(point, target));
+                patch_branch(&mut self.cache, &mut self.chunks, point, target);
             }
         }
         if let Some((_, [_, point])) = site.row_retry {
-            self.cache.patch(point, branch(point, target));
+            patch_branch(&mut self.cache, &mut self.chunks, point, target);
         }
         for (index, version) in site.versions.iter().enumerate() {
-            self.cache.patch(version.cold, branch(version.cold, target));
+            patch_branch(&mut self.cache, &mut self.chunks, version.cold, target);
             if let Some(point) = version.domain_fallback {
                 let has_general = site.versions.iter().enumerate().any(|(j, candidate)| {
                     j != index
@@ -913,21 +1124,21 @@ impl<R> CodeStore<R> {
                         && candidate.row_target.is_none()
                 });
                 if !has_general {
-                    self.cache.patch(point, branch(point, target));
+                    patch_branch(&mut self.cache, &mut self.chunks, point, target);
                 }
             }
             if let Some(point) = version.proved_cold {
-                self.cache.patch(point, branch(point, target));
+                patch_branch(&mut self.cache, &mut self.chunks, point, target);
             }
         }
         if let Some(tail) = site.versions.iter().rfind(|v| v.enabled) {
-            self.cache.patch(tail.next, branch(tail.next, target));
+            patch_branch(&mut self.cache, &mut self.chunks, tail.next, target);
             let point = tail
                 .miss_counter
                 .as_ref()
                 .map_or(tail.miss, |counter| counter.next);
             if self.cache.word(point) != branch(point, tail.retry) {
-                self.cache.patch(point, branch(point, target));
+                patch_branch(&mut self.cache, &mut self.chunks, point, target);
             }
         }
     }
@@ -937,13 +1148,16 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn install_offer(&mut self, eip: u32, gate: OfferEntry) {
-        if !self.cache.ensure(128) {
+        if !self.chunks[self.current].reserve(&mut self.cache, 128, 2) {
             return;
         }
         let at = self.cache.next();
-        let unit = self.tier1(eip).map(|entry| entry.unit);
-        let (words, fallback) = ingress::offer_link(eip, at, self.stubs.exit, unit, gate);
+        let unit = self
+            .tier1(eip)
+            .map(|entry| self.chunks[self.current].local(&mut self.cache, entry.unit));
+        let (words, fallback) = ingress::offer_link(eip, at, self.local_stubs().exit, unit, gate);
         if self.cache.append(&words).is_some() {
+            self.record_owner(eip);
             self.chains.entry(eip).or_default().offer = Some((at, fallback));
         }
     }
@@ -1015,18 +1229,34 @@ impl<R> CodeStore<R> {
         if link.back {
             let fallback = point + runtime::BACK_UNIT;
             self.repoint(fallback, target);
-            if !counting {
-                self.repoint(point + runtime::BACK_COUNT, fallback);
+            let sensor = point + runtime::BACK_COUNT;
+            if counting {
+                // The source may survive stop_counting and target retirement.
+                let original = self.back_points[&point];
+                if self.cache.word(sensor) != original {
+                    self.cache.patch(sensor, original);
+                }
+            } else {
+                self.repoint(sensor, fallback);
             }
         }
         let checked = self.resident(eip).and_then(ResidentSite::entry);
         let resident = self.resident_target(eip, point, link.back, checked);
         let gate = self.offer(eip).filter(|_| offer).map(|(entry, _)| entry);
-        Self::route_link(&mut self.cache, &link, resident, counting, gate, target);
+        Self::route_link(
+            &mut self.cache,
+            &mut self.chunks,
+            &link,
+            resident,
+            counting,
+            gate,
+            target,
+        );
     }
 
     fn route_link(
         cache: &mut CodeCache,
+        chunks: &mut [Chunk],
         link: &Linked,
         resident: Option<usize>,
         counting: bool,
@@ -1037,13 +1267,14 @@ impl<R> CodeStore<R> {
         let target = match (resident, link.back, link.direct, offer, counting) {
             (Some(entry), true, _, _, _) => entry,
             (Some(entry), false, Some(transition), _, _) => {
-                cache.patch(transition + 4, branch(transition + 4, entry));
+                patch_branch(cache, chunks, transition + 4, entry);
                 transition
             }
             (_, _, _, Some(gate), _) => gate,
             (_, true, _, _, true) => point + runtime::BACK_COUNT,
             _ => tier1,
         };
+        let target = local_target(cache, chunks, point, target);
         cache.patch(point, link.branch(target));
     }
 
@@ -1066,7 +1297,15 @@ impl<R> CodeStore<R> {
             if resident.is_some() && (link.back || link.direct.is_some()) {
                 continue;
             }
-            Self::route_link(&mut self.cache, &link, resident, counting, gate, target);
+            Self::route_link(
+                &mut self.cache,
+                &mut self.chunks,
+                &link,
+                resident,
+                counting,
+                gate,
+                target,
+            );
         }
     }
 
@@ -1098,7 +1337,15 @@ impl<R> CodeStore<R> {
             if edge.back || edge.direct.is_some() || gate.is_some() {
                 let target = self.linked_target(edge.point, eip, tier1);
                 let resident = self.resident_target(eip, edge.point, edge.back, resident);
-                Self::route_link(&mut self.cache, &edge, resident, counting, offer, target);
+                Self::route_link(
+                    &mut self.cache,
+                    &mut self.chunks,
+                    &edge,
+                    resident,
+                    counting,
+                    offer,
+                    target,
+                );
             }
         }
     }
@@ -1111,6 +1358,7 @@ impl<R> CodeStore<R> {
         for edge in self.internal_edges.get_mut(&eip).into_iter().flatten() {
             Self::route_internal(
                 &mut self.cache,
+                &mut self.chunks,
                 edge,
                 site.zip(resident),
                 self.point_facts.get(&edge.point),
@@ -1121,6 +1369,7 @@ impl<R> CodeStore<R> {
 
     fn route_internal(
         cache: &mut CodeCache,
+        chunks: &mut [Chunk],
         edge: &InternalEdge,
         resident: Option<(&ResidentSite<R>, usize)>,
         facts: Option<&Key>,
@@ -1138,19 +1387,19 @@ impl<R> CodeStore<R> {
                     .any(|inst| inst.pc == edge.source_pc)
         }) {
             let entry = Self::resident_link_target(site, facts, edge.back, entry);
-            cache.patch(edge.link, branch(edge.link, entry));
+            patch_branch(cache, chunks, edge.link, entry);
             edge.transition
         } else if let Some(((sensor, _), offer)) = edge.sensor.zip(offer) {
             let words = ingress::internal_offer(sensor, edge.transition, edge.target);
             for (i, word) in words.into_iter().enumerate() {
                 cache.patch(sensor + i * 4, word);
             }
-            cache.patch(edge.link, branch(edge.link, offer));
+            patch_branch(cache, chunks, edge.link, offer);
             sensor
         } else {
             edge.target
         };
-        cache.patch(edge.point, branch(edge.point, target));
+        patch_branch(cache, chunks, edge.point, target);
     }
 
     pub(super) fn publish_switch(&mut self, eip: u32, target: usize) {
@@ -1170,7 +1419,7 @@ impl<R> CodeStore<R> {
             return;
         }
         self.cache.sync();
-        self.faults.end.set(self.cache.next());
+        self.faults.end.set(self.cache.end());
     }
 
     pub(super) fn bind_counter(&mut self, point: usize, address: u64) {
@@ -1192,7 +1441,7 @@ impl<R> CodeStore<R> {
         }
         for edge in self.internal_edges.get(&eip).into_iter().flatten() {
             if let Some((sensor, _)) = edge.sensor {
-                self.cache.patch(sensor, branch(sensor, edge.target));
+                patch_branch(&mut self.cache, &mut self.chunks, sensor, edge.target);
             }
         }
     }
@@ -1206,15 +1455,19 @@ impl<R> CodeStore<R> {
                 for (i, word) in words.into_iter().enumerate() {
                     self.cache.patch(sensor + i * 4, word);
                 }
-                self.cache.patch(edge.point, branch(edge.point, sensor));
+                patch_branch(&mut self.cache, &mut self.chunks, edge.point, sensor);
             }
         }
     }
 
     pub(super) fn settle_sample(&mut self, eip: u32) {
         let version = &self.chains[&eip].resident.as_ref().unwrap().versions[0];
-        self.cache
-            .patch(version.probe, branch(version.probe, version.entry));
+        patch_branch(
+            &mut self.cache,
+            &mut self.chunks,
+            version.probe,
+            version.entry,
+        );
     }
 
     pub(super) fn specialize_link(&mut self, eip: u32, point: usize, version: usize) {
@@ -1381,6 +1634,51 @@ impl<R> CodeStore<R> {
         self.shadow.top()
     }
 
+    pub(super) fn grow_chunk(&mut self) -> bool {
+        let index = self.chunks.len();
+        if !self.cache.extend_to((index + 1) * CHUNK) {
+            return false;
+        }
+        self.select_chunk(index);
+        true
+    }
+
+    /// Incoming edges were restored by invalidate_unit. Discard outgoing
+    /// patch points too, including unlinked and superseded placements.
+    pub(super) fn retire_chunk(&mut self, index: usize) {
+        let base = self.cache.base();
+        let start = base + index * CHUNK;
+        let victim = start..start + CHUNK;
+        self.reload.clear();
+        self.points.clear();
+        if let Some(sites) = self.faults.sites.get_mut(index) {
+            sites.clear();
+        }
+        self.back_points.retain(|pc, _| !victim.contains(pc));
+        self.direct_points.retain(|pc, _| !victim.contains(pc));
+        self.point_facts.retain(|pc, _| !victim.contains(pc));
+        self.internal_edges.retain(|_, edges| {
+            edges.retain(|edge| !victim.contains(&edge.point));
+            !edges.is_empty()
+        });
+        let previous = std::mem::take(&mut self.linked);
+        self.links.retain(|_, head| {
+            let mut cursor = *head;
+            *head = u32::MAX;
+            while let Some(mut link) = previous.get(cursor as usize).copied() {
+                cursor = link.next;
+                if !victim.contains(&link.point) {
+                    link.next = *head;
+                    *head = self.linked.len() as u32;
+                    self.linked.push(link);
+                }
+            }
+            *head != u32::MAX
+        });
+        self.generation += 1;
+        self.select_chunk(index);
+    }
+
     pub(super) fn clear(&mut self) {
         self.cache.truncate(self.stub_len);
         self.reload.clear();
@@ -1399,11 +1697,11 @@ impl<R> CodeStore<R> {
         self.point_facts.clear();
         self.internal_edges.clear();
         self.tier1_words.clear();
-        self.placed.clear();
-        self.helpers.clear();
         self.generation += 1;
+        self.chunks.clear();
+        self.select_chunk(0);
         self.faults.sites.clear();
-        self.faults.end.set(self.cache.next());
+        self.faults.end.set(self.cache.end());
     }
 
     pub(super) fn link(&mut self, point: usize, eip: u32) -> Linked {
@@ -1414,7 +1712,7 @@ impl<R> CodeStore<R> {
                 .links
                 .insert(eip, self.linked.len() as u32)
                 .unwrap_or(u32::MAX),
-            back: self.back_points.contains(&point),
+            back: self.back_points.contains_key(&point),
             direct: self.direct_points.get(&point).copied(),
         };
         self.linked.push(link);
@@ -1422,8 +1720,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn repoint(&mut self, point: usize, target: usize) {
-        self.cache
-            .patch(point, b((target as i64 - point as i64) as i32));
+        patch_branch(&mut self.cache, &mut self.chunks, point, target);
     }
 
     pub(super) fn linked_target(&self, point: usize, eip: u32, checked: usize) -> usize {
@@ -1572,11 +1869,11 @@ impl<R> CodeStore<R> {
         let at = self.cache.next();
         for &(index, is_fault) in far {
             let to = if is_fault {
-                self.stubs.fault
+                self.local_stubs().fault
             } else {
-                self.stubs.exit
+                self.local_stubs().exit
             };
-            let offset = to as i64 - (at + 4 * index) as i64;
+            let offset = to as i128 - (at + 4 * index) as i128;
             let offset = i32::try_from(offset)
                 .ok()
                 .filter(|offset| (-(1 << 27)..(1 << 27)).contains(offset))?;
@@ -1595,7 +1892,7 @@ impl<R> CodeStore<R> {
         if !self.cache.ensure(words.len() * 4) {
             return None;
         }
-        words[exit] = branch(self.cache.next() + exit * 4, self.stubs.opt_exit);
+        words[exit] = branch(self.cache.next() + exit * 4, self.local_stubs().opt_exit);
         self.place_worker(words, sites)
     }
 
@@ -1627,6 +1924,18 @@ impl<R> CodeStore<R> {
         mut counter: impl FnMut(u32) -> (u64, u32),
     ) -> Option<Tier1Unit> {
         let _w = crate::cache::write_batch();
+        let slots = work
+            .links
+            .iter()
+            .map(|link| 1 + usize::from(link.back) + usize::from(link.direct.is_some()))
+            .sum::<usize>()
+            + work.internal_links.len()
+            + usize::from(work.version.miss.is_some());
+        if work.far_overflow
+            || !self.chunks[self.current].reserve(&mut self.cache, work.words.len() * 4, slots)
+        {
+            return None;
+        }
         let entry = self.install_unit(
             eip,
             work.words,
@@ -1635,7 +1944,6 @@ impl<R> CodeStore<R> {
             work.marks,
             work.version,
         )?;
-        assert!(!work.far_overflow, "far branch out of range inside cache");
         let at = entry.unit;
         if !unit.tables.is_empty() {
             let source_targets = self.table_sources.entry(eip).or_default();
@@ -1666,7 +1974,8 @@ impl<R> CodeStore<R> {
             }
             if link.back {
                 has_backedge = true;
-                self.back_points.insert(point);
+                self.back_points
+                    .insert(point, work.words[(link.offset + runtime::BACK_COUNT) / 4]);
                 let (address, count) = counter(link.eip);
                 self.bind_counter(point + runtime::BACK_COUNTER, address);
                 if count == u32::MAX {
@@ -1704,7 +2013,7 @@ impl<R> CodeStore<R> {
             if value == u32::MAX
                 && let Some((sensor, _)) = edge.sensor
             {
-                self.cache.patch(sensor, branch(sensor, edge.target));
+                patch_branch(&mut self.cache, &mut self.chunks, sensor, edge.target);
             }
             let chain = self.chains.get(&link.eip);
             let resident = chain.and_then(|chain| chain.resident.as_deref());
@@ -1720,6 +2029,7 @@ impl<R> CodeStore<R> {
                     .map(|(entry, _)| entry);
                 Self::route_internal(
                     &mut self.cache,
+                    &mut self.chunks,
                     &edge,
                     resident.and_then(|site| Some((site, site.entry()?))),
                     self.point_facts.get(&edge.point),
@@ -1760,7 +2070,8 @@ impl<R> CodeStore<R> {
             retired,
         };
         crate::jit_map::record(unit, words, eip, retired, marks, "a64");
-        self.placed.push((unit, eip));
+        self.chunks[self.current].placed.push((unit, eip));
+        self.record_owner(eip);
         Some(entry)
     }
 }
@@ -1832,8 +2143,8 @@ pub(super) struct Faults {
     /// Executable range of translated code.
     pub(super) start: usize,
     pub(super) end: Cell<usize>,
-    /// Cache-relative offset of each site, ascending. The owner cache fits in u32.
-    pub(super) sites: Vec<(u32, Site)>,
+    /// Ascending cache-relative offsets within each independently recycled chunk.
+    pub(super) sites: Vec<Vec<(u32, Site)>>,
     pub(super) stub: usize,
     pub(super) capture: FaultCapture,
     /// The shadow stack's guard pages.
@@ -1866,30 +2177,35 @@ impl Faults {
         if sites.is_empty() {
             return;
         }
-        let prev_len = self.sites.len();
-        let prev_max = self.sites.last().map(|&(at, _)| at);
         let base = base - self.start;
-        self.sites.extend(
+        let index = base / CHUNK;
+        if index >= self.sites.len() {
+            self.sites.resize_with(index + 1, Vec::new);
+        }
+        let chunk = &mut self.sites[index];
+        let prev_len = chunk.len();
+        let prev_max = chunk.last().map(|&(at, _)| at);
+        chunk.extend(
             sites
                 .iter()
                 .map(|&(offset, site)| ((base + offset) as u32, site)),
         );
-        let suffix = &mut self.sites[prev_len..];
+        let suffix = &mut chunk[prev_len..];
         if !suffix.is_sorted_by_key(|&(at, _)| at) {
             suffix.sort_unstable_by_key(|&(at, _)| at);
         }
-        if prev_max.is_some_and(|max| self.sites[prev_len].0 < max) {
-            self.sites.sort_unstable_by_key(|&(at, _)| at);
+        if prev_max.is_some_and(|max| chunk[prev_len].0 < max) {
+            chunk.sort_unstable_by_key(|&(at, _)| at);
         }
     }
 
     pub(super) fn site(&self, pc: usize) -> Option<Site> {
-        let offset = u32::try_from(pc.checked_sub(self.start)?).ok()?;
-        let index = self
-            .sites
-            .binary_search_by_key(&offset, |&(at, _)| at)
+        let offset = pc.checked_sub(self.start)?;
+        let chunk = self.sites.get(offset / CHUNK)?;
+        let index = chunk
+            .binary_search_by_key(&(offset as u32), |&(at, _)| at)
             .ok()?;
-        Some(self.sites[index].1)
+        Some(chunk[index].1)
     }
 }
 
@@ -2066,6 +2382,190 @@ mod tests {
         }
     }
 
+    fn place_test_unit<R>(code: &mut CodeStore<R>, eip: u32) -> usize {
+        let entry = code
+            .install_unit(
+                eip,
+                &[b(4); 2],
+                &[(0, dummy_site(eip))],
+                1,
+                &[],
+                Default::default(),
+            )
+            .unwrap();
+        code.set_tier1(eip, entry, false, None);
+        entry.unit
+    }
+
+    // spec: A64-CTL-4, A64-CTL-6
+    #[test]
+    fn relinking_a_surviving_backedge_rearms_its_sensor() {
+        let mut native = crate::native::Native::with_lease(0, 2 * CHUNK, 2 * CHUNK).unwrap();
+        let code = &mut native.code;
+        let head = 0x1000;
+        let target = place_test_unit(code, head);
+        assert!(code.grow_chunk());
+        let mut words = [b(4); runtime::BACK_END / 4];
+        let load = crate::encode::ldr_literal(
+            Reg::new(3),
+            (runtime::BACK_COUNTER - runtime::BACK_COUNT) as i32,
+        );
+        words[runtime::BACK_COUNT / 4] = load;
+        let point = code.cache.append(&words).unwrap();
+        code.back_points.insert(point, load);
+        code.patch_link(head, point, target, true, false);
+        code.stop_counting(head);
+        assert_eq!(
+            code.cache.word(point + runtime::BACK_COUNT),
+            b(runtime::SENSOR_BYTES as i32)
+        );
+        native.reclaim_chunk();
+        let code = &mut native.code;
+        let target = place_test_unit(code, head);
+        code.patch_link(head, point, target, true, false);
+        assert_eq!(code.cache.word(point), b(runtime::BACK_COUNT as i32));
+        assert_eq!(code.cache.word(point + runtime::BACK_COUNT), load);
+    }
+
+    // spec: A64-CTL-4, A64-MEM-10
+    #[test]
+    fn recycling_a_lower_chunk_leaves_higher_indexes_in_place() {
+        let mut native = crate::native::Native::with_lease(0, 2 * CHUNK, 2 * CHUNK).unwrap();
+        let code = &mut native.code;
+        let first = place_test_unit(code, 1);
+        assert!(code.grow_chunk());
+        let second = place_test_unit(code, 2);
+        let sites = code.faults.sites[1].as_ptr();
+        let placed = code.chunks[1].placed.as_ptr();
+        native.reclaim_chunk();
+        let code = &mut native.code;
+        assert!(code.placement(first).is_none());
+        assert!(code.faults.site(first).is_none());
+        for eip in 3..100 {
+            let pc = place_test_unit(code, eip);
+            assert_eq!(code.placement(pc + 4), Some((pc, eip)));
+            assert_eq!(code.faults.site(pc).unwrap().eip, eip);
+        }
+        assert_eq!(code.faults.sites[1].as_ptr(), sites);
+        assert_eq!(code.chunks[1].placed.as_ptr(), placed);
+        assert_eq!(code.placement(second), Some((second, 2)));
+        assert_eq!(code.faults.site(second).unwrap().eip, 2);
+    }
+
+    // spec: A64-CTL-4
+    #[test]
+    fn emitted_bytes_exclude_chunk_gaps_and_count_reused_space() {
+        let mut native = crate::native::Native::with_lease(0, 2 * CHUNK, 2 * CHUNK).unwrap();
+        let code = &mut native.code;
+        let first = place_test_unit(code, 1);
+        let before = code.cache.emitted();
+        assert!(code.grow_chunk());
+        place_test_unit(code, 2);
+        assert_eq!(code.cache.emitted() - before, 8);
+        let before = code.cache.emitted();
+        native.reclaim_chunk();
+        let code = &mut native.code;
+        assert_eq!(place_test_unit(code, 3), first);
+        code.cache.patch(first, b(8));
+        assert_eq!(code.cache.emitted() - before, 8);
+    }
+
+    // spec: A64-CTL-1, A64-CTL-4, A64-CTL-6, A64-MEM-10
+    #[test]
+    fn cross_domain_call_returns_and_reclamation_unlinks_both_directions() {
+        use crate::encode::{
+            Size::{W, X},
+            mov, movz, ret,
+        };
+        use crate::native::Native;
+        let len = DOMAIN + CHUNK;
+        let mut native = Native::with_lease(0, len, len).unwrap();
+        let code = &mut native.code;
+        let callee = 0x1000;
+        let caller = 0x2000;
+        let target = code
+            .install_unit(
+                callee,
+                &[movz(W, Reg::new(0), 42, 0), ret(Reg::LR), b(4)],
+                &[(0, dummy_site(callee))],
+                1,
+                &[],
+                Default::default(),
+            )
+            .unwrap();
+        code.set_tier1(callee, target, false, None);
+        code.pages_by_unit.insert(callee, vec![callee]);
+        code.pages.insert(callee, vec![(callee, 1)]);
+        code.publish_indirect(callee, target.unit);
+        assert!(code.chunks[0].reserve(&mut code.cache, 0, 1));
+        for _ in 0..DOMAIN / CHUNK {
+            assert!(code.grow_chunk());
+        }
+        assert_eq!(code.local_stubs().exit, code.stubs.exit + DOMAIN);
+        let saved = Reg::new(8);
+        let body = [mov(X, saved, Reg::LR), bl(4), ret(saved)];
+        assert!(code.chunks[code.current].reserve(&mut code.cache, 12, 1));
+        let source = code
+            .install_unit(
+                caller,
+                &body,
+                &[(0, dummy_site(caller))],
+                1,
+                &[],
+                Default::default(),
+            )
+            .unwrap();
+        code.set_tier1(caller, source, false, None);
+        let point = source.unit + 4;
+        code.patch_link(callee, point, target.unit, false, false);
+        code.patch_link(caller, target.unit + 8, source.unit, false, false);
+        code.sync();
+        let slot = code.chunks[code.current].slots[&point] + code.cache.base();
+        assert_eq!(code.cache.word(point), bl(displacement(point, slot)));
+        // SAFETY: the synthetic leaf and its caller obey AAPCS64 and are synchronized.
+        let call: extern "C" fn() -> u32 = unsafe { std::mem::transmute(source.unit) };
+        assert_eq!(call(), 42);
+        let generation = code.generation;
+        let shadow = native.shadow_generation.clone();
+        native.reclaim_chunk();
+        let code = &mut native.code;
+        assert_eq!(code.generation, generation + 1);
+        assert!(!Arc::ptr_eq(&shadow, &native.shadow_generation));
+        assert!(code.tier1(callee).is_none());
+        assert!(code.tier1(caller).is_some());
+        assert!(code.pages.is_empty() && code.pages_by_unit.is_empty());
+        assert!(code.faults.site(target.unit).is_none());
+        assert_eq!(code.faults.site(source.unit).unwrap().eip, caller);
+        assert_eq!(code.cache.word(point), bl(4));
+        assert!(code.linked.is_empty() && code.links.is_empty());
+        assert_eq!(code.table[runtime::table_slot(callee)], EMPTY);
+        let new = code
+            .cache
+            .append(&[movz(W, Reg::new(0), 7, 0), ret(Reg::LR)])
+            .unwrap();
+        assert_eq!(new, target.unit);
+        let before = code.cache.emitted();
+        code.patch_link(callee, point, new, false, false);
+        assert_eq!(code.cache.emitted(), before);
+        code.sync();
+        assert_eq!(call(), 7);
+    }
+
+    // spec: A64-CTL-1
+    #[test]
+    fn branch_offsets_cross_the_signed_low_word_boundary() {
+        assert_eq!(branch(0x0001_7fff_fffc, 0x0001_8000_0004), b(8));
+        assert_eq!(branch(0x0001_8000_0004, 0x0001_7fff_fffc), b(-8));
+        // Architectural ADRP pages are 4 KiB even on 16 KiB hosts.
+        let words = veneer(0x0001_7fff_fffc, 0x0001_8000_1120);
+        assert_eq!(words[0], 0xd000_0011);
+        assert_eq!(
+            words[1],
+            add_imm(Size::X, Reg::new(17), Reg::new(17), 0x120, false)
+        );
+        assert_eq!(words[2], br(Reg::new(17)));
+    }
+
     // spec: A64-MEM-10
     #[test]
     fn faults_append_keeps_sorted_order_on_out_of_order_suffix() {
@@ -2093,14 +2593,14 @@ mod tests {
                 (12, dummy_site(0x5)),
             ],
         );
-        assert!(faults.sites.is_sorted_by_key(|&(at, _)| at));
+        assert!(faults.sites[0].is_sorted_by_key(|&(at, _)| at));
         assert_eq!(faults.site(0x10104).unwrap().eip, 0x4);
         assert_eq!(faults.site(0x1010c).unwrap().eip, 0x5);
         assert_eq!(faults.site(0x10118).unwrap().eip, 0x3);
 
         // Interleaving suffix whose minimum precedes prev_max (triggers full sort).
         faults.append(0x10000, &[(8, dummy_site(0x6)), (4, dummy_site(0x7))]);
-        assert!(faults.sites.is_sorted_by_key(|&(at, _)| at));
+        assert!(faults.sites[0].is_sorted_by_key(|&(at, _)| at));
         for (pc, expected) in [
             (0x10000, 0x1),
             (0x10004, 0x7),

@@ -1,7 +1,7 @@
 //! Executable storage for translated code (A64-CTL-1, A64-CTL-2).
 //!
 //! Each owner leases a contiguous range from the host process code pool,
-//! so a direct `B`/`BL` reaches every unit within that lease. Code is
+//! split by the store into local branch domains. Code is
 //! never writable and executable through the same mapping at once:
 //!
 //! - Linux and Android map one memfd twice, a read-write view the
@@ -9,7 +9,7 @@
 //! - macOS uses one `MAP_JIT` range and flips the calling thread between
 //!   writing and executing with `pthread_jit_write_protect_np`.
 //!
-//! When the cache fills, the owner clears it and translates again.
+//! The owner retires a full chunk before rewinding its allocation cursor.
 //!
 //! Writes only record what changed; `sync` makes it visible to instruction
 //! fetch, once per batch, before the owner runs translated code again. An
@@ -31,8 +31,7 @@ fn next_sync_generation() -> u64 {
     SYNC_GENERATION.fetch_add(1, Ordering::Release) + 1
 }
 
-/// Direct branches reach ±128 MiB.
-pub const MAX_LEN: usize = 128 << 20;
+pub const MAX_LEN: usize = 512 << 20;
 
 /// Keeps the calling thread's JIT mapping writable across a batch of writes.
 pub(crate) use backend::write_batch;
@@ -51,6 +50,12 @@ pub struct CodeCache {
     len: usize,
     max_len: usize,
     used: usize,
+    /// End of the current allocation area, below reserved veneers.
+    limit: usize,
+    /// Earlier chunks may remain live above the allocation cursor.
+    high: usize,
+    /// Bytes of new code issued over all cursor moves and generations.
+    emitted: usize,
     storage: Storage,
     /// Writes not yet synchronized, as offset and length.
     dirty: Vec<(usize, usize)>,
@@ -144,6 +149,9 @@ impl CodeCache {
             len,
             max_len,
             used: 0,
+            high: 0,
+            emitted: 0,
+            limit: max_len,
             storage,
             dirty: Vec::new(),
             sync_generation: next_sync_generation(),
@@ -159,6 +167,10 @@ impl CodeCache {
         self.used
     }
 
+    pub fn emitted(&self) -> usize {
+        self.emitted
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -168,19 +180,54 @@ impl CodeCache {
         self.sync_generation
     }
 
-    /// Whether this cache can still grow within the prepared pool.
-    pub fn can_grow(&self) -> bool {
-        matches!(self.storage, Storage::Lease(_)) && self.len < self.max_len
-    }
-
     /// Ensures at least `bytes` remain free, extending the pool lease in place
     /// when adjacent free space is available.
     pub fn ensure(&mut self, bytes: usize) -> bool {
+        if self.used + bytes > self.limit {
+            return false;
+        }
         let free = self.len - self.used;
         if bytes <= free {
             return true;
         }
         self.grow(bytes - free)
+    }
+
+    pub fn base(&self) -> usize {
+        self.exec.as_ptr() as usize
+    }
+
+    pub fn end(&self) -> usize {
+        self.base() + self.high
+    }
+
+    pub fn extend_to(&mut self, end: usize) -> bool {
+        end <= self.len || self.grow(end - self.len)
+    }
+
+    /// The store has retired this range or just leased it.
+    pub fn select(&mut self, start: usize, end: usize) {
+        assert!(start < end && end <= self.len);
+        self.used = start;
+        self.limit = end;
+    }
+
+    /// Each patchable cross-domain edge can claim its own tail slot.
+    pub fn reserve_tail(&mut self, bytes: usize, tail: usize) -> bool {
+        if !self.ensure(bytes + tail) {
+            return false;
+        }
+        self.limit -= tail;
+        true
+    }
+
+    pub fn emit_at(&mut self, offset: usize, words: &[u32]) {
+        let bytes = words.len() * 4;
+        assert!(offset + bytes <= self.len);
+        self.store(offset, words);
+        self.mark(offset, bytes);
+        self.high = self.high.max(offset + bytes);
+        self.emitted += bytes;
     }
 
     fn grow(&mut self, min_extra: usize) -> bool {
@@ -225,6 +272,8 @@ impl CodeCache {
         }
         self.len = lease.range().len();
         self.used = 0;
+        self.high = 0;
+        self.limit = self.max_len;
         self.dirty.clear();
         Some(self.exec.as_ptr() as usize)
     }
@@ -237,8 +286,7 @@ impl CodeCache {
             return None;
         }
         let address = self.next();
-        self.store(self.used, words);
-        self.mark(self.used, bytes);
+        self.emit_at(self.used, words);
         self.used += bytes;
         Some(address)
     }
@@ -247,7 +295,7 @@ impl CodeCache {
     pub fn patch(&mut self, address: usize, word: u32) {
         let offset = address
             .checked_sub(self.exec.as_ptr() as usize)
-            .filter(|&offset| offset + 4 <= self.used && offset.is_multiple_of(4))
+            .filter(|&offset| offset + 4 <= self.high && offset.is_multiple_of(4))
             .expect("patch inside the cache");
         self.store(offset, &[word]);
         self.mark(offset, 4);
@@ -264,7 +312,7 @@ impl CodeCache {
     pub fn word(&self, address: usize) -> u32 {
         let offset = address
             .checked_sub(self.exec.as_ptr() as usize)
-            .filter(|&offset| offset + 4 <= self.used && offset.is_multiple_of(4))
+            .filter(|&offset| offset + 4 <= self.high && offset.is_multiple_of(4))
             .expect("word inside the cache");
         // SAFETY: inside the live, readable write view.
         unsafe { self.write.as_ptr().add(offset).cast::<u32>().read() }
@@ -286,6 +334,8 @@ impl CodeCache {
     pub fn truncate(&mut self, keep: usize) {
         assert!(keep <= self.used);
         self.used = keep;
+        self.high = keep;
+        self.limit = self.max_len;
         // Later appends reuse the space and are synchronized themselves.
         self.dirty.retain(|&(start, _)| start < keep);
     }
@@ -380,6 +430,58 @@ unsafe impl Sync for PreparedPool {}
 
 static POOL: OnceLock<Result<PreparedPool, String>> = OnceLock::new();
 
+/// Preserve 4 GiB on jumbo maps for later views and allocations. TXM touches
+/// every page immediately, so spend at most a quarter of remaining memory
+/// and leave at least 512 MiB for the player. Lazy mappings pay only for VA.
+#[cfg(any(test, target_os = "ios"))]
+fn ios_pool_mib(
+    jumbo: bool,
+    txm: bool,
+    available_va: u64,
+    available_memory: u64,
+    requested: Option<usize>,
+) -> Option<usize> {
+    // Both aliases consume VA. Work in MiB limits so even an oversized
+    // configured request cannot overflow a byte or headroom calculation.
+    let mut limit = if jumbo {
+        available_va.saturating_sub(4 << 30) / (2 << 20)
+    } else {
+        (available_va / (2 << 20)).min(128)
+    };
+    if txm {
+        let budget = (available_memory / 4).min(available_memory.saturating_sub(512 << 20));
+        limit = limit.min(budget >> 20);
+    }
+    match requested {
+        Some(mib) => (mib != 0 && mib as u64 <= limit).then_some(mib),
+        None => [512, 384, 256, 128]
+            .into_iter()
+            .find(|&mib| mib as u64 <= limit),
+    }
+}
+
+fn create_pool() -> Result<PreparedPool, String> {
+    let requested = match std::env::var("ADV_A64_CODE_POOL_MIB") {
+        Ok(value) => Some(
+            value
+                .parse::<usize>()
+                .map_err(|_| "invalid ADV_A64_CODE_POOL_MIB")?,
+        ),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err("invalid ADV_A64_CODE_POOL_MIB".into()),
+    };
+    #[cfg(target_os = "ios")]
+    let mib = backend::pool_mib(requested)?;
+    #[cfg(not(target_os = "ios"))]
+    let mib = requested.unwrap_or(512);
+    let len = mib
+        .checked_mul(1 << 20)
+        .ok_or("A64 code pool size overflow")?;
+    let ranges = CodePool::new(len, page_size()?)?;
+    let mapping = backend::Mapping::new(len)?;
+    Ok(PreparedPool { ranges, mapping })
+}
+
 fn prepared_pool() -> Result<&'static PreparedPool, String> {
     // iOS: JIT may still be granted later, so its absence is not kept.
     #[cfg(target_os = "ios")]
@@ -387,26 +489,11 @@ fn prepared_pool() -> Result<&'static PreparedPool, String> {
         return Err("JIT unavailable: no debugger is attached (launch through StikDebug)".into());
     }
     POOL.get_or_init(|| {
-        let mib = match std::env::var("ADV_A64_CODE_POOL_MIB") {
-            Ok(value) => value
-                .parse::<usize>()
-                .map_err(|_| "invalid ADV_A64_CODE_POOL_MIB")?,
-            // iOS: the debugger marks every 16 KiB page, so launch time follows the size.
-            Err(std::env::VarError::NotPresent) if cfg!(target_os = "ios") => 128,
-            Err(std::env::VarError::NotPresent) => 512,
-            Err(_) => return Err("invalid ADV_A64_CODE_POOL_MIB".into()),
-        };
-        let len = mib
-            .checked_mul(1 << 20)
-            .ok_or("A64 code pool size overflow")?;
-        let ranges = CodePool::new(len, page_size()?)?;
-        let mapping = backend::Mapping::new(len);
+        let pool = create_pool();
+        // Even a rejected override ends the universal script's session.
         #[cfg(target_os = "ios")]
         backend::finish_preparation();
-        Ok(PreparedPool {
-            ranges,
-            mapping: mapping?,
-        })
+        pool
     })
     .as_ref()
     .map_err(Clone::clone)
@@ -431,6 +518,61 @@ mod tests {
         // SAFETY: the code at `address` is a complete leaf function.
         let function: extern "C" fn() -> u32 = unsafe { std::mem::transmute(address) };
         function()
+    }
+
+    // spec: IOS-JIT-1, A64-CTL-13
+    #[test]
+    fn ios_pool_respects_address_space_and_txm_commit_cost() {
+        let unlimited = u64::MAX;
+        for txm in [false, true] {
+            assert_eq!(
+                ios_pool_mib(false, txm, unlimited, unlimited, None),
+                Some(128)
+            );
+        }
+        assert_eq!(ios_pool_mib(true, false, unlimited, 0, None), Some(512));
+        for tier in [128, 256, 384, 512] {
+            let va = (4096 + 2 * tier as u64) << 20;
+            let memory = (4 * tier as u64).max(tier as u64 + 512) << 20;
+            let below = (tier > 128).then_some(tier - 128);
+            assert_eq!(ios_pool_mib(true, true, va, memory, None), Some(tier));
+            assert_eq!(ios_pool_mib(true, true, va - 1, unlimited, None), below);
+            assert_eq!(ios_pool_mib(true, false, va - 1, 0, None), below);
+            assert_eq!(ios_pool_mib(true, true, unlimited, memory - 1, None), below);
+        }
+    }
+
+    // spec: IOS-JIT-1, A64-CTL-13
+    #[test]
+    fn ios_pool_limits_apply_to_configured_sizes_and_limited_maps() {
+        let limited = |va, memory, requested| ios_pool_mib(false, true, va, memory, requested);
+        for requested in [None, Some(128)] {
+            assert_eq!(limited(256 << 20, 640 << 20, requested), Some(128));
+            assert_eq!(limited((256 << 20) - 1, u64::MAX, requested), None);
+            assert_eq!(limited(u64::MAX, (640 << 20) - 1, requested), None);
+        }
+        for txm in [false, true] {
+            for mib in [0, 129, usize::MAX] {
+                assert_eq!(
+                    ios_pool_mib(false, txm, u64::MAX, u64::MAX, Some(mib)),
+                    None
+                );
+            }
+            assert_eq!(
+                ios_pool_mib(true, txm, (4096 + 384) << 20, u64::MAX, Some(193)),
+                None
+            );
+        }
+        assert_eq!(limited(128 << 20, 576 << 20, Some(64)), Some(64));
+        assert_eq!(
+            ios_pool_mib(true, true, u64::MAX, 768 << 20, Some(192)),
+            Some(192)
+        );
+        assert_eq!(
+            ios_pool_mib(true, true, u64::MAX, (768 << 20) - 1, Some(192)),
+            None
+        );
+        assert_eq!(ios_pool_mib(true, false, u64::MAX, 0, Some(192)), Some(192));
     }
 
     // spec: A64-CTL-2

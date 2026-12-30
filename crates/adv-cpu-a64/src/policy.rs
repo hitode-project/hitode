@@ -22,7 +22,7 @@ pub(crate) mod tier1 {
     #[cfg(native)]
     pub const FALLBACK_CACHE_LEN: usize = 64 << 20;
     #[cfg(native)]
-    pub const MAX_CACHE_LEN: usize = 128 << 20;
+    pub const MAX_CACHE_LEN: usize = 512 << 20;
     #[cfg(native)]
     pub const PROMOTION: u8 = 4;
     #[cfg(native)]

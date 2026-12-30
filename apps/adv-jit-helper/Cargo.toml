@@ -23,7 +23,7 @@ objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "
 
 [dev-dependencies]
 idevice = { version = "=0.1.68", default-features = false, features = ["ring", "debug_proxy"] }
-tokio = { version = "1", features = ["rt", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "test-util"] }
 
 [lints]
 workspace = true
