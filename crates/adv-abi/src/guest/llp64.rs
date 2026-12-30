@@ -2,6 +2,8 @@
 //! wide; `int`, `long`, `DWORD`, `BOOL` and `HRESULT` stay `u32` or `i32`.
 use core::marker::PhantomData;
 
+use adv_cpu::amd64::{GuestAddressSpace, MemoryError};
+
 use super::{GuestPtr, Handle};
 
 /// A 32-bit guest pointer, named for code that handles both widths.
@@ -69,6 +71,29 @@ impl<T> GuestPtr64<T> {
     }
 }
 
+impl<T: bytemuck::Pod> GuestPtr64<T> {
+    /// Null is never readable, even where a guest has mapped page 0.
+    pub fn read(self, space: &GuestAddressSpace) -> Result<T, MemoryError> {
+        self.reject_null()?;
+        let mut value = T::zeroed();
+        space.read(self.address, bytemuck::bytes_of_mut(&mut value))?;
+        Ok(value)
+    }
+    /// A fault writes nothing, even when only part of the value is out of
+    /// reach. Null is never writable, even where a guest has mapped page 0.
+    pub fn write(self, space: &mut GuestAddressSpace, value: T) -> Result<(), MemoryError> {
+        self.reject_null()?;
+        space.write(self.address, bytemuck::bytes_of(&value))
+    }
+    /// An empty access touches no memory, so any address will do.
+    fn reject_null(self) -> Result<(), MemoryError> {
+        if self.is_null() && core::mem::size_of::<T>() != 0 {
+            return Err(MemoryError::Unmapped(0));
+        }
+        Ok(())
+    }
+}
+
 impl<T> From<GuestPtr32<T>> for GuestPtr64<T> {
     fn from(pointer: GuestPtr32<T>) -> Self {
         Self::new(u64::from(pointer.addr()))
@@ -120,6 +145,32 @@ mod tests {
         assert_eq!(wide.offset(u64::MAX), None);
         assert_eq!(wide.cast::<u8>().offset(1).unwrap().addr(), 0xffff_fff1);
         assert!(GuestPtr64::<u32>::default().is_null() && !wide.is_null());
+    }
+
+    #[test]
+    fn null_is_out_of_reach_even_where_page_0_is_mapped() {
+        let mut space = GuestAddressSpace::new(1);
+        let access = adv_cpu::amd64::Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        space.map_zeroed(0, 0x1000, access).unwrap();
+        space.write(0, &[0xa5; 16]).unwrap();
+
+        let null = GuestPtr64::<u64>::default();
+        assert_eq!(null.read(&space), Err(MemoryError::Unmapped(0)));
+        assert_eq!(null.write(&mut space, 7), Err(MemoryError::Unmapped(0)));
+        let mut bytes = [0; 16];
+        space.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xa5; 16]);
+
+        // Only null itself is refused, and only for an access with a size.
+        let next = null.offset(1).unwrap();
+        next.write(&mut space, 7).unwrap();
+        assert_eq!(next.read(&space), Ok(7));
+        assert_eq!(null.cast::<()>().read(&space), Ok(()));
+        assert_eq!(null.cast::<()>().write(&mut space, ()), Ok(()));
     }
 
     #[test]

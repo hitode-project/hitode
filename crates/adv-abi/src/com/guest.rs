@@ -1,6 +1,8 @@
 //! Guest counters retain one Objects owner until both public and internal
 //! references vanish. The storage is worker-confined and survives guest unmap.
 use super::*;
+use crate::guest::GuestPtr64;
+use adv_cpu::amd64::{GuestAddressSpace, MemoryError};
 use adv_cpu::backend::{Guest, MemFault, Prot};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -59,6 +61,46 @@ impl InterfaceLayout {
             Self::Win32 => cpu.write(field, &counter.to_le_bytes()),
             Self::Win64 => cpu.write(field, &u64::from(counter).to_le_bytes()),
         }
+    }
+}
+
+/// The header of an [`InterfaceLayout::Win64`] interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct Header64 {
+    /// May point anywhere in the address space, as may the methods it lists.
+    pub vtable: GuestPtr64<u64>,
+    /// The shared count, or null while the host counts references.
+    pub counter: GuestPtr64<u32>,
+}
+
+const _: () = {
+    let layout = InterfaceLayout::Win64;
+    assert!(core::mem::size_of::<Header64>() == layout.header_size() as usize);
+    assert!(core::mem::offset_of!(Header64, counter) == layout.counter_offset() as usize);
+};
+
+impl GuestPtr64<Header64> {
+    /// The key [`Com`] knows this interface by, if a whole aligned header at
+    /// this address lies below 4 GiB.
+    pub fn key(self) -> Option<u32> {
+        let key = self.narrow()?.addr();
+        InterfaceLayout::Win64.admits(key).then_some(key)
+    }
+
+    /// The code address of method `slot`. An interface the guest implements
+    /// may lie anywhere and has no counter, so only its vtable pointer is read.
+    /// A null vtable has no methods, though a high slot of one would lie past
+    /// the unmapped low pages.
+    pub fn method(self, space: &GuestAddressSpace, slot: u16) -> Result<u64, MemoryError> {
+        let vtable = self.cast::<GuestPtr64<u64>>().read(space)?;
+        if vtable.is_null() {
+            return Err(MemoryError::Unmapped(0));
+        }
+        vtable
+            .offset(u64::from(slot))
+            .ok_or(MemoryError::AddressOverflow)?
+            .read(space)
     }
 }
 

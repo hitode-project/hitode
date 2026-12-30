@@ -367,9 +367,11 @@ fn separately_counted_interfaces_keep_their_own_counts_and_share_one_lifetime() 
 mod interface_headers {
     //! Guest counters publish their address after a vtable pointer of the
     //! process's width, without disturbing what surrounds it.
-    use adv_abi::com::{Com, InterfaceLayout};
+    use adv_abi::com::{Com, Header64, InterfaceLayout};
+    use adv_abi::guest::GuestPtr64;
     use adv_abi::{Env, Registry};
     use adv_cpu::JitCpu;
+    use adv_cpu::amd64::{GuestAddressSpace, MemoryError, Permissions};
     use adv_cpu::backend::{Guest, GuestExt, Prot};
     use adv_machine::{Clock, Machine, layout::PARK_ADDR};
 
@@ -474,6 +476,35 @@ mod interface_headers {
         }
     }
 
+    #[test]
+    fn null_interfaces_and_null_vtables_have_no_methods() {
+        const OBJECT: u64 = 0x7ff6_1234_8000;
+        /// Slot 8192 of a table at null.
+        const LOW: u64 = 0x10000;
+        let mut space = GuestAddressSpace::new(3);
+        let access = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        for page in [0, LOW, OBJECT] {
+            space.map_zeroed(page, u64::from(PAGE), access).unwrap();
+        }
+        space.write(LOW, &VTABLE.to_le_bytes()).unwrap();
+        // Page 0 holds a pointer to that page, as if null were an interface.
+        space.write(0, &LOW.to_le_bytes()).unwrap();
+
+        let null = GuestPtr64::<Header64>::default();
+        assert_eq!(null.method(&space, 0), Err(MemoryError::Unmapped(0)));
+        let object = GuestPtr64::<Header64>::new(OBJECT);
+        for slot in [0, 1, 8192] {
+            assert_eq!(object.method(&space, slot), Err(MemoryError::Unmapped(0)));
+        }
+        // The same entry is reachable through a table that is there.
+        space.write(OBJECT, &LOW.to_le_bytes()).unwrap();
+        assert_eq!(object.method(&space, 0), Ok(VTABLE));
+    }
+
     // spec: PERS-SCOPE-4
     #[test]
     fn a_header_without_a_writable_counter_field_publishes_nothing() {
@@ -558,5 +589,76 @@ mod interface_headers {
             assert!(!com.register_separate(&mut objects, id, C, past));
             assert_eq!(com.identity::<u32>(&objects, past), None);
         }
+    }
+
+    #[test]
+    fn wide_headers_have_a_key_only_when_the_object_table_admits_them() {
+        for (address, key) in [
+            (0x1000, Some(0x1000)),
+            (0xffff_fff0, Some(0xffff_fff0)),
+            (0, None),
+            (0x1004, None),
+            (0xffff_fff8, None),
+            // The low half of an address is not its key.
+            (0x1_0000_1000, None),
+        ] {
+            let interface = GuestPtr64::<Header64>::new(address);
+            assert_eq!(interface.key(), key, "{address:#x}");
+            if let Some(key) = key {
+                let mut objects = adv_machine::Objects::default();
+                let com = Com::new(&mut objects).unwrap();
+                let layout = InterfaceLayout::Win64;
+                assert!(
+                    com.create_with_layout(&mut objects, layout, key, A, 7u32)
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_methods_resolve_through_the_whole_vtable_pointer() {
+        const HEAP: u64 = 0x1_4000_0000;
+        const TABLE: u64 = 0x7ff6_1234_8000;
+        let mut space = GuestAddressSpace::new(8);
+        let access = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        for page in [HEAP, TABLE] {
+            space.map_zeroed(page, u64::from(PAGE), access).unwrap();
+        }
+        let interface = GuestPtr64::<Header64>::new(HEAP + 0x20);
+        let header = Header64 {
+            vtable: GuestPtr64::new(TABLE),
+            counter: GuestPtr64::new(0x5000),
+        };
+        interface.write(&mut space, header).unwrap();
+        assert_eq!(interface.read(&space), Ok(header));
+        for slot in [0, 2, 511] {
+            let method = 0x7ff6_4321_0000 | u64::from(slot);
+            let layout = InterfaceLayout::Win64;
+            GuestPtr64::new(TABLE + u64::from(layout.slot_offset(slot)))
+                .write(&mut space, method)
+                .unwrap();
+            assert_eq!(interface.method(&space, slot), Ok(method));
+        }
+        let past = TABLE + u64::from(PAGE);
+        assert_eq!(
+            interface.method(&space, 512),
+            Err(MemoryError::Unmapped(past))
+        );
+        let null = GuestPtr64::<Header64>::default();
+        assert_eq!(null.method(&space, 0), Err(MemoryError::Unmapped(0)));
+        let wrapping = Header64 {
+            vtable: GuestPtr64::new(u64::MAX - 7),
+            ..header
+        };
+        interface.write(&mut space, wrapping).unwrap();
+        assert_eq!(
+            interface.method(&space, 1),
+            Err(MemoryError::AddressOverflow)
+        );
     }
 }

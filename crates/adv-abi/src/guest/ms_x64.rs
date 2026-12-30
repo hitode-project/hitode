@@ -9,9 +9,13 @@
 //! [`Prototype`] places a function's values, [`Arguments`] and [`ReturnValue`]
 //! decode and answer a call the guest made, and [`Outgoing`] lays out a call
 //! the host makes. [`DirectBody`] binds a host leaf function to a prototype.
+//! [`Invocation`] is the call itself, over AMD64 registers and memory.
 use adv_cpu::body::{BodyContext, BodyResult};
 
 use super::{GuestPtr64, Handle64, Usize64};
+
+mod invocation;
+pub use invocation::Invocation;
 
 /// Bytes a caller reserves below the stack arguments for the callee to spill
 /// the register arguments, however many there are.

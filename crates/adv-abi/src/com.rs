@@ -17,7 +17,7 @@ use adv_machine::{Env, Identity, Namespace, Objects};
 
 mod guest;
 use guest::GuestCounter;
-pub use guest::{BindingReferences, GuestReferences, InterfaceLayout};
+pub use guest::{BindingReferences, GuestReferences, Header64, InterfaceLayout};
 
 /// Bytes in the guest GUID's little-endian in-memory layout.
 pub type Iid = [u8; 16];
