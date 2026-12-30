@@ -12,12 +12,15 @@
 
 pub mod builtin;
 pub mod elf;
+pub mod elf64;
+pub mod elf64_image;
 mod file;
 mod libc;
 pub mod loader;
 mod ntdll;
 mod pthread;
 mod stdcall;
+pub mod sysv64;
 pub use pthread::mutex_locked;
 
 use adv_cpu::backend::Backend;
