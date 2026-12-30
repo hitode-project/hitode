@@ -2380,3 +2380,123 @@ fn staging_mirror_and_prefetched_readback_track_gpu_writes_including_shared_alia
     assert_eq!(cleared2, [0xffff_0000u32; 4]);
     assert_eq!(method(&mut machine, context_a, 15, &[staging, 0]), 0);
 }
+
+// spec: GFX-DXGI-5
+#[test]
+fn flip_model_swap_chain_preserves_back_buffer_zero_identity_across_presents() {
+    use crate::dxgi::swap::Window;
+    use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_DESC};
+    use adv_device::frame::test_support::CapturePresenter;
+
+    for swap_effect in [3i32, 4i32] {
+        let mut machine = machine();
+        let (presenter, frames) = CapturePresenter::new();
+        let (hardware, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
+            software: SOFTWARE_ADAPTER,
+            validation: !cfg!(target_os = "android"),
+            ..Default::default()
+        })
+        .unwrap();
+        let gpu = Gpu::request_with_presenter(hardware, queue, Box::new(presenter)).unwrap();
+        machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+        configure_swap_chains(
+            &mut machine,
+            9600,
+            |_, _, window| {
+                (window == 1).then_some(Window {
+                    client: [8, 6],
+                    minimized: false,
+                })
+            },
+            |env, _, _, then| then(env, adv_machine::Resume::Returned(1)),
+            None,
+        );
+
+        let swap_output = OUT + 32;
+        let desc = DXGI_SWAP_CHAIN_DESC {
+            BufferDesc: DXGI_MODE_DESC {
+                Format: 28,
+                ..Default::default()
+            },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: 32,
+            BufferCount: 2,
+            OutputWindow: 1,
+            Windowed: 1,
+            SwapEffect: swap_effect,
+            Flags: 0,
+        };
+        write_value(&mut machine, DESCRIPTOR, desc);
+        let create = machine
+            .resolve_import(DLL, "D3D11CreateDeviceAndSwapChain")
+            .unwrap();
+        assert_eq!(
+            guest_call(
+                &mut machine,
+                create,
+                &[
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    7,
+                    DESCRIPTOR,
+                    swap_output,
+                    OUT,
+                    LEVEL,
+                    CONTEXT
+                ]
+            ),
+            0
+        );
+        let chain = machine.cpu.read_u32(swap_output).unwrap();
+        let device = machine.cpu.read_u32(OUT).unwrap();
+        let context = machine.cpu.read_u32(CONTEXT).unwrap();
+
+        machine.cpu.write(IID, &IID_ID3D11TEXTURE2D).unwrap();
+        assert_eq!(method(&mut machine, chain, 9, &[0, IID, OUT]), 0);
+        let back_buffer = machine.cpu.read_u32(OUT).unwrap();
+        let rtv = create_object(&mut machine, device, 9, &[back_buffer, 0]);
+        assert_eq!(method(&mut machine, back_buffer, 2, &[]), 0);
+
+        let expected: [([f32; 4], [u8; 4]); 3] = [
+            ([1.0, 0.0, 0.0, 1.0], [0, 0, 255, 255]),
+            ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+            ([0.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]),
+        ];
+        for (clear, bgra) in expected {
+            write_value(&mut machine, DESCRIPTOR, clear);
+            assert_eq!(method(&mut machine, context, 50, &[rtv, DESCRIPTOR]), 0);
+            assert_eq!(method(&mut machine, chain, 8, &[0, 0]), 0);
+            let frame = frames
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            assert_eq!((frame.pixels.width, frame.pixels.height), (8, 6));
+            assert!(
+                frame
+                    .pixels
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == bgra),
+                "swap_effect={swap_effect}: expected {bgra:?}, got {:?}",
+                &frame.pixels.bgra[..4]
+            );
+            assert_eq!(method(&mut machine, chain, 9, &[0, IID, OUT]), 0);
+            let after = machine.cpu.read_u32(OUT).unwrap();
+            assert_eq!(after, back_buffer);
+            assert_eq!(method(&mut machine, after, 2, &[]), 0);
+        }
+
+        assert_eq!(method(&mut machine, rtv, 2, &[]), 0);
+        assert_eq!(method(&mut machine, chain, 2, &[]), 0);
+        assert_eq!(method(&mut machine, context, 2, &[]), 0);
+        assert_eq!(method(&mut machine, device, 2, &[]), 0);
+    }
+}

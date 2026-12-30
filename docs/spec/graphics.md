@@ -112,6 +112,7 @@ DXGI output ownership uses the same exclusive-mode owner as DirectDraw and DXGI 
 DXGI fullscreen gamma capabilities write 256 equally spaced control points between zero and one, preserving the unused positions. Gamma programming round-trips the full control structure. Scanout uses the first 256 points without scale or offset. Desktop duplication rejects null metadata buffers with `E_INVALIDARG` and preserves the required-size output.
 
 A Win32 desktop process can create a composition chain with a hardware or software device. Its buffers have no window until a compositor attaches the chain.
+Flip-model swap chains MUST keep back-buffer zero identity across presentations so views created from `GetBuffer(0)` continue targeting every subsequent presented frame until `ResizeBuffers`.
 The D3D11 device exposes one DXGI device face through IDXGIDevice3.
 The session delivers EnqueueSetEvent after the earlier graphics work completes.
 

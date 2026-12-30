@@ -427,9 +427,9 @@ fn present_call(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outc
         let chain = chain_mut(env, this)?;
         chain.queue.submit(now, interval, hz);
         chain.generation = serial;
-        if raw.SwapEffect >= 3 {
-            chain.buffers.rotate_left(1);
-        }
+        // D3D11 flip-model swap chains keep a single logical back-buffer 0
+        // COM identity across Present so RTVs created from GetBuffer(0) keep
+        // targeting every subsequent presented frame until ResizeBuffers.
         update_latency_timer(env, this)?;
         Ok(complete_present(env, hwnd, completed_serial))
     })();
