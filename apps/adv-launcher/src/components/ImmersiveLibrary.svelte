@@ -9,7 +9,7 @@
   import { libraryShortcutsBlocked } from "../lib/dialog-focus";
   import { onDestroy, tick, untrack } from "svelte";
   import { cubicInOut } from "svelte/easing";
-  import { MediaQuery } from "svelte/reactivity";
+  import { MediaQuery, SvelteMap } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { ambientSurface, imagePalette, slantSurface, solidSurface } from "../lib/cover-hue";
@@ -24,7 +24,7 @@
     shelfHeight,
     type Light,
   } from "../lib/cover-light";
-  import { expectedCoverNaturalWidth } from "../lib/cover-upscale.svelte";
+  import { expectedCoverNaturalWidth, knownCoverDimensions } from "../lib/cover-upscale.svelte";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { locale, t } from "../lib/i18n.svelte";
@@ -255,21 +255,29 @@
       return true;
     });
   });
-  let placed = false;
+  const measured = new SvelteMap<string, number>();
+  function tileRatio(item: Game) {
+    const url = item.coverUrl ?? item.immersiveUrl;
+    if (!url) return 5 / 7;
+    const dims = knownCoverDimensions(url);
+    return measured.get(url) ?? (dims ? dims[0] / dims[1] : ratios.get(`${item.id}|${url}`) ?? 5 / 7);
+  }
+
+  let lastSize = "";
   $effect(() => {
     const id = game.id;
     const currentIdx = index;
-    const currentShelfW = shelfWidth;
-    void [currentIdx, currentShelfW];
+    const size = [width, height, shelfWidth].join("/");
+    const resizing = size !== lastSize;
+    lastSize = size;
     void tick().then(() => {
       if (!strip || game.id !== id) return;
       const tile = strip.children[currentIdx] as HTMLElement | undefined;
       if (tile)
         strip.scrollTo({
           left: tile.offsetLeft - (strip.clientWidth - tile.offsetWidth) / 2,
-          behavior: reduced.current || !placed ? "instant" : "smooth",
+          behavior: reduced.current || resizing ? "instant" : "smooth",
         });
-      placed = true;
     });
   });
   function key(event: KeyboardEvent) {
@@ -435,6 +443,7 @@
   <div class="strip" bind:this={strip} bind:offsetWidth={shelfWidth} onwheel={stripWheel}>
     {#each items as item, i (item.id)}
       <button
+        style:--ratio={tileRatio(item)}
         aria-pressed={item.id === game.id}
         aria-label={item.title}
         title={item.title}
@@ -443,7 +452,8 @@
           pick(item);
         }}
       >
-        <Cover game={item} hero lazy={Math.abs(i - index) > 6} windowed />
+        <Cover game={item} hero measure={(url, ratio) => { if (ratio) measured.set(url, ratio); }}
+          lazy={Math.abs(i - index) > 6} windowed />
       </button>
     {/each}
   </div>
@@ -813,7 +823,8 @@
     flex: none;
     gap: clamp(9px, 1.1vw, 16px);
     padding: 0 5vw var(--safe-bottom);
-    height: clamp(83px, 19vh, 202px);
+    --strip-h: clamp(83px, 19vh, 202px);
+    height: var(--strip-h);
     overflow: auto hidden;
     scrollbar-width: none;
     background: linear-gradient(transparent, #ffffff58);
@@ -828,7 +839,8 @@
   }
   .strip button {
     flex: none;
-    height: 62%;
+    height: calc(var(--strip-h) * 0.62);
+    width: calc(var(--strip-h) * 0.62 * var(--ratio, 0.7143));
     opacity: 0.72;
     transition:
       transform 0.25s,
@@ -837,7 +849,8 @@
     border-radius: 10px;
   }
   .strip :global(.cv.hero) {
-    width: auto;
+    width: 100%;
+    aspect-ratio: auto;
     height: 100%;
     border-radius: 9px;
   }
@@ -1006,7 +1019,7 @@
     box-sizing: border-box;
     width: max-content;
     max-width: calc(var(--from) - var(--arrows, 124px));
-    height: clamp(96px, 16vh, 170px);
+    --strip-h: clamp(96px, 16vh, 170px);
     margin-bottom: clamp(8px, 2.6vh, 30px);
     padding: 0 54px 0 calc(max(var(--safe-left), var(--edge)) + 6px);
     background: none;
@@ -1143,7 +1156,7 @@
     }
     .strip {
       gap: 10px;
-      height: clamp(68px, 19vh, 126px);
+      --strip-h: clamp(68px, 19vh, 126px);
     }
   }
   /* Keep the actions above the cover strip even on short landscape phones. */
@@ -1159,7 +1172,7 @@
       line-clamp: 2;
     }
     .copy :global(.game-actions.immersive) { margin-top: 0; }
-    .strip { height: clamp(56px, 17vh, 78px); }
+    .strip { --strip-h: clamp(56px, 17vh, 78px); }
   }
   @media (orientation: landscape) and (max-height: 365px) {
     .title { line-height: 1.2; }
@@ -1189,7 +1202,7 @@
       -webkit-line-clamp: 2;
     }
     .strip {
-      height: 14vh;
+      --strip-h: 14vh;
     }
   }
   @media (max-width: 360px), (min-width: 621px) and (max-width: 700px) {

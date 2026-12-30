@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { call } from "../lib/bridge";
+  import { notice } from "../lib/notice.svelte";
   import { device } from "../lib/device.svelte";
   import { popStar } from "../lib/star";
   import { fly } from "svelte/transition";
@@ -120,6 +122,15 @@
     }
   }
 
+  async function createShortcut(target: Game) {
+    try {
+      const name = await call<string>("windows_create_shortcut", { id: target.id }, "");
+      notice.status = t("已在桌面创建 {0}", name || target.title);
+    } catch {
+      notice.error = t("无法创建快捷方式，请检查主程序和桌面写入权限。");
+    }
+  }
+
   function go(run: (game: Game) => void) {
     // The game goes with the menu.
     const target = game;
@@ -181,7 +192,13 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
-    {#if device.windowsNative && !game.setup && lanSync.status?.peers.some(peer => peer.platform !== "windows")}
+    {#if device.windowsNative && !game.setup && !game.offline}
+      <button class="mi send" role="menuitem" onclick={() => go(createShortcut)}>
+        <span class="ic"><Icon name="play" size={14} /></span>
+        <span>{t("创建桌面快捷方式")}</span>
+      </button>
+    {/if}
+    {#if device.windowsNative && !game.setup && !game.offline && lanSync.status?.peers.some(peer => peer.platform !== "windows")}
       <button class="mi send" role="menuitem" onclick={() => go(target => nav.go({ name: "save-sync" }, { shareGame: target.id }))}>
         <svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true">
           <path d="M2 2l12 6-12 6 2-6zM4 8h10" />

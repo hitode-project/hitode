@@ -196,7 +196,7 @@ leaves the installed tool intact.
 The Anki controls here use the same deck and connection as **Dictionaries & glossary**,
 where **Paste and look up** searches from the start of the clipboard text.
 
-Use **Create desktop shortcut** in game settings to add a link with the main
+Use **Create desktop shortcut** in the game menu or game settings to add a link with the main
 program’s icon. A number distinguishes duplicate names. Use **Copy launch command**
 for another launcher. The command uses
 `--launch` with the registered game ID and follows the ordinary save preflight.

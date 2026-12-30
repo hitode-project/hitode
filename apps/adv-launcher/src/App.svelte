@@ -226,15 +226,20 @@
   $effect(() =>
     startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch" || runs.running !== null),
   );
+  $effect(() => {
+    if (!notice.status) return;
+    const timer = setTimeout(() => notice.status = "", 4000);
+    return () => clearTimeout(timer);
+  });
 </script>
 
 {#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />
 {:else if route.name === "library" && !prefs.sourcesAsked && library.games.length}<MetadataGuide />{/if}
-{#if notice.error}
-  <div class="error-notice" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
-    <span class="error-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
-    <span class="error-msg">{notice.error}</span>
-    <button type="button" class="quiet" onclick={() => (notice.error = "")}>{t("关闭")}</button>
+{#if notice.error || notice.status}
+  <div class="error-notice" role={notice.error ? "alert" : "status"} transition:fly={{ y: -12, duration: motionMs("base") }}>
+    {#if notice.error}<span class="error-icon"><Icon name="warning" size={16} stroke={1.5} /></span>{/if}
+    <span class="error-msg">{notice.error || notice.status}</span>
+    <button type="button" class="quiet" onclick={() => { if (notice.error) notice.error = ""; else notice.status = ""; }}>{t("关闭")}</button>
   </div>
 {/if}
 {#if cloudSync.toast && route.name !== "game"}
