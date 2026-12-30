@@ -28,8 +28,8 @@ const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_PIPE_INFORMATION: u32 = 23;
 const FILE_PIPE_LOCAL_INFORMATION: u32 = 24;
 const FILE_MAILSLOT_QUERY_INFORMATION: u32 = 26;
-const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
+pub const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
+pub const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
 const FILE_ID_INFORMATION: u32 = 59;
 const FILE_STAT_INFORMATION: u32 = 68;
 const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
@@ -44,7 +44,6 @@ static START_UMASK: std::sync::LazyLock<libc::mode_t> = std::sync::LazyLock::new
 });
 
 const BUFFER_OVERFLOW: u32 = 0x8000_0005;
-const INVALID_PARAMETER_3: u32 = 0xc000_00f1;
 
 pub(super) fn read_i64(env: &Env<'_>, address: u32) -> Result<i64, Error> {
     let mut bytes = [0; 8];
@@ -212,30 +211,13 @@ fn query_in(
                     .to_le_bytes(),
                 );
             } else {
-                let allocated = if metadata.is_dir() {
-                    0
-                } else {
-                    optical
-                        .as_ref()
-                        .map_or(metadata.blocks() * 512, |entry| entry.allocated)
-                };
-                let size = if metadata.is_dir() {
-                    0
-                } else {
-                    metadata.size()
-                };
-                bytes[..8].copy_from_slice(&allocated.to_le_bytes());
-                bytes[8..16].copy_from_slice(&size.to_le_bytes());
-                bytes[16..20].copy_from_slice(
-                    &(if metadata.is_dir() {
-                        1
-                    } else {
-                        metadata.nlink() as u32
-                    })
-                    .to_le_bytes(),
-                );
-                bytes[20] = 0;
-                bytes[21] = u8::from(metadata.is_dir());
+                let mut standard = descriptor_standard_information(&metadata);
+                if !metadata.is_dir()
+                    && let Some(entry) = &optical
+                {
+                    standard[..8].copy_from_slice(&entry.allocated.to_le_bytes());
+                }
+                bytes[..22].copy_from_slice(&standard[..22]);
             }
             write_bytes(env, buffer, bytes)?;
             return Ok((status::SUCCESS, size));
@@ -286,23 +268,13 @@ fn query_in(
             }
         }
         basic[32..36].copy_from_slice(&attributes.to_le_bytes());
-        let mut standard = [0; 24];
-        if !metadata.is_dir() {
-            standard[..8].copy_from_slice(
-                &optical
-                    .as_ref()
-                    .map_or(metadata.blocks() * 512, |entry| entry.allocated)
-                    .to_le_bytes(),
-            );
-            standard[8..16].copy_from_slice(&metadata.size().to_le_bytes());
+        let mut standard = descriptor_standard_information(&metadata);
+        if !metadata.is_dir()
+            && let Some(entry) = &optical
+        {
+            standard[..8].copy_from_slice(&entry.allocated.to_le_bytes());
         }
-        let links = if metadata.is_dir() {
-            1
-        } else {
-            metadata.nlink() as u32
-        };
-        standard[16..20].copy_from_slice(&links.to_le_bytes());
-        standard[21] = u8::from(metadata.is_dir());
+        let links = u32::from_le_bytes(standard[16..20].try_into().unwrap());
         match class {
             FILE_BASIC_INFORMATION => bytes[..36].copy_from_slice(&basic[..36]),
             FILE_ALL_INFORMATION => {
@@ -325,8 +297,7 @@ fn query_in(
                 bytes[48..52].copy_from_slice(&basic[32..36]);
             }
             FILE_ATTRIBUTE_TAG_INFORMATION => {
-                bytes[..4].copy_from_slice(&basic[32..36]);
-                bytes[4..8].copy_from_slice(&reparse_tag.to_le_bytes());
+                bytes.copy_from_slice(&attribute_tag_information(attributes, reparse_tag));
             }
             FILE_STAT_INFORMATION => {
                 bytes[..8].copy_from_slice(&metadata.ino().to_le_bytes());
@@ -537,7 +508,7 @@ fn set_in(
         }
     };
     if length < size {
-        return Err(INVALID_PARAMETER_3.into());
+        return Err(status::INVALID_PARAMETER_3.into());
     }
     if !matches!(
         class,

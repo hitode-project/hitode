@@ -13,14 +13,14 @@ mod resource;
 pub mod state;
 
 pub use glue::{
-    attach_pipeline, attach_resource, attach_view, configure_devices, install_children,
-    register_children,
+    attach_pipeline, attach_resource, attach_view, configure_devices, inspect_resource,
+    install_children, register_children, shadow_write_seq,
 };
 
 #[cfg(feature = "gpu")]
 pub use glue::{
     configure_event_signal, configure_gpu, configure_surface_dc, configure_swap_chains, fork_gpu,
-    pump,
+    present_extent, pump, readback_present,
 };
 
 #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]

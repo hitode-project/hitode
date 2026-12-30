@@ -8,7 +8,10 @@
 //! depend only on their phase count and cutoff and are shared by every
 //! converter.
 use rubato::sinc_interpolator::SincInterpolator;
-use rubato::sinc_interpolator::sinc_interpolator_neon::NeonInterpolator;
+#[cfg(target_arch = "aarch64")]
+use rubato::sinc_interpolator::sinc_interpolator_neon::NeonInterpolator as HostInterpolator;
+#[cfg(target_arch = "x86_64")]
+use rubato::sinc_interpolator::sinc_interpolator_sse::SseInterpolator as HostInterpolator;
 use rubato::{Resampler, SincFixedOut, SincInterpolationType, WindowFunction};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +29,7 @@ const MAX_TABLES: usize = 64;
 /// so anti-aliasing rejection never weakens).
 const CUBIC_CUTOFF_STEPS: f32 = 128.0;
 
-struct Shared(Arc<NeonInterpolator<f32>>);
+struct Shared(Arc<HostInterpolator<f32>>);
 impl SincInterpolator<f32> for Shared {
     fn get_sinc_interpolated(&self, wave: &[f32], index: usize, subindex: usize) -> f32 {
         self.0.get_sinc_interpolated(wave, index, subindex)
@@ -39,7 +42,7 @@ impl SincInterpolator<f32> for Shared {
     }
 }
 
-type TableCache = Vec<(usize, u32, Arc<NeonInterpolator<f32>>)>;
+type TableCache = Vec<(usize, u32, Arc<HostInterpolator<f32>>)>;
 static TABLES: Mutex<TableCache> = Mutex::new(Vec::new());
 
 fn table_cutoff(ratio: f64, quantize: bool) -> f32 {
@@ -73,7 +76,7 @@ fn table(phases: usize, ratio: f64, quantize_downsampling: bool) -> Result<Share
         }
     }
     let built = Arc::new(
-        NeonInterpolator::new(SINC_LEN, phases, cutoff, WindowFunction::BlackmanHarris2)
+        HostInterpolator::new(SINC_LEN, phases, cutoff, WindowFunction::BlackmanHarris2)
             .map_err(|error| error.to_string())?,
     );
     let mut tables = TABLES.lock().unwrap_or_else(|poison| poison.into_inner());

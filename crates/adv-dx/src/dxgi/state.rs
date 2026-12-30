@@ -54,6 +54,11 @@ pub struct DeviceCall {
 pub fn shared_display(ext: &Ext, _: u32) -> Option<Display> {
     let store = ext.try_get::<SurfaceStore>()?;
     let size = (store.width, store.height);
+    Some(display_for_size(size))
+}
+
+/// Default virtual monitor and physical modes for an existing display owner.
+pub fn display_for_size(size: (u32, u32)) -> Display {
     let modes = crate::ddraw::front::modes::sizes(size)
         .into_iter()
         .map(|size| PhysicalMode {
@@ -64,14 +69,14 @@ pub fn shared_display(ext: &Ext, _: u32) -> Option<Display> {
             stereo: false,
         })
         .collect();
-    Some(Display {
+    Display {
         name: r"\\.\DISPLAY1".into(),
         monitor: 1,
         physical_rect: [0, 0, size.0 as i32, size.1 as i32],
         dpi: NonZeroU32::new(96).unwrap(),
         dpi_aware: true,
         modes,
-    })
+    }
 }
 
 pub(super) struct State {

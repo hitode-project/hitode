@@ -329,6 +329,59 @@ impl Gpu {
     pub(crate) fn publication(&self) -> Option<u64> {
         self.execution.worker.publication.get()
     }
+
+    pub fn present_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        serial: u64,
+    ) -> Result<(), String> {
+        self.check().map_err(|e| e.to_string())?;
+        let pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "frame dimensions overflow pitch".to_string())?;
+        let byte_len = (pitch as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "frame dimensions overflow byte length".to_string())?;
+        if width == 0 || height == 0 || pixels.len() < byte_len {
+            return Err("empty or truncated BGRA frame".into());
+        }
+        let slot = crate::frame::Slot::new(
+            &self.device,
+            width,
+            height,
+            pitch,
+            crate::surface::PixelFormat::Bgra32,
+        )
+        .map_err(|e| format!("display slot: {e}"))?;
+        // SAFETY: newly allocated shared slot has no in-flight GPU reads yet.
+        let dst = unsafe {
+            slot.buffer()
+                .mapped()
+                .ok_or_else(|| "display slot not mapped".to_owned())?
+                .as_mut()
+        };
+        if byte_len > dst.len() {
+            return Err("display frame exceeds slot buffer".to_owned());
+        }
+        dst[..byte_len].copy_from_slice(&pixels[..byte_len]);
+        slot.buffer().flush(std::iter::once(0..byte_len as u64));
+        self.execution
+            .worker
+            .push_present(record::WorkerItem::PresentSoftware {
+                base: crate::frame::Base::Software {
+                    slot,
+                    format: crate::surface::PixelFormat::Bgra32,
+                    palette: None,
+                    damage: crate::frame::Region::whole((width, height)),
+                },
+                video: Arc::from([]),
+                windows: Arc::from([]),
+                serial,
+            });
+        Ok(())
+    }
     pub fn set_clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;
     }

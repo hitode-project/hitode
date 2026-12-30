@@ -2,7 +2,7 @@
 //! IDirectDrawClipper objects. Objects and vtables live in guest memory from the surface
 //! arena, so a guest can read or patch them; every vtable slot points at a registry thunk.
 //! Pixels belong to the shared surface store; assembly lends a memory DC over them.
-use crate::argument::{Arguments, CallError};
+use crate::argument::{Arguments, CallError, com_ptr};
 use adv_machine::text_records::MoveKind;
 use std::collections::BTreeMap;
 
@@ -446,9 +446,11 @@ impl DirectDraw {
     fn note_present<P: Presenter>(&mut self, surfaces: &Surfaces<P>, sid: u32, damage: Rect) {
         self.showed = true;
         let rect = damage.clipped(surfaces[sid].rect());
-        if self.text.on() && !rect.empty() {
-            self.text
-                .push(crate::text::SurfaceMove::shown(&surfaces[sid], rect));
+        if self.text.on()
+            && !rect.empty()
+            && let Some(moved) = crate::text::SurfaceMove::shown(&surfaces[sid], rect)
+        {
+            self.text.push(moved);
         }
     }
 
@@ -617,12 +619,16 @@ impl DirectDraw {
             Ok(damage) => {
                 if let Blt::Copy { source, mirror, .. } = operation
                     && self.text.on()
+                    && let (Some(destination_store), Some(source_store)) = (
+                        crate::text::surface(&surfaces[destination.id]),
+                        crate::text::surface(&surfaces[source.id]),
+                    )
                 {
                     self.text.push(crate::text::SurfaceMove {
                         kind: MoveKind::Copy,
-                        destination: Some(crate::text::surface(&surfaces[destination.id])),
+                        destination: Some(destination_store),
                         rect: destination.rect,
-                        source: crate::text::surface(&surfaces[source.id]),
+                        source: source_store,
                         map: (mirror == [false; 2])
                             .then(|| crate::text::rect_map(destination.rect, source.rect))
                             .flatten(),
@@ -792,7 +798,7 @@ impl DirectDraw {
             return Ok(v);
         }
         let slots = if surface { 49 } else { 30 };
-        let p = surfaces.alloc(slots * 4, m)?;
+        let p = com_ptr(surfaces.alloc(slots * 4, m)?)?;
         for slot in 0..slots {
             let diagnostic_id = if surface { 500 + slot } else { 400 + slot };
             let thunk = self
@@ -800,7 +806,7 @@ impl DirectDraw {
                 .get(&diagnostic_id)
                 .or_else(|| self.entries.get(&api::UNIMPLEMENTED_COM))
                 .ok_or("missing COM diagnostic thunk")?;
-            m.put_u32(p + slot * 4, *thunk)?;
+            m.put_u32(u64::from(p + slot * 4), *thunk)?;
         }
         // Production tables have a generated, correctly named thunk per slot.
         // Standalone domain fixtures can still supply the common entries.
@@ -867,7 +873,7 @@ impl DirectDraw {
         }
         for (slot, id) in methods {
             m.put_u32(
-                p + slot * 4,
+                u64::from(p + slot * 4),
                 *self.entries.get(&id).ok_or("missing COM thunk")?,
             )?;
         }
@@ -918,14 +924,14 @@ impl DirectDraw {
             if let Some(table) = self.clipper_vtable {
                 table
             } else {
-                let table = surfaces.alloc(9 * 4, m)?;
+                let table = com_ptr(surfaces.alloc(9 * 4, m)?)?;
                 for slot in 0..9 {
                     let entry = self
                         .entries
                         .get(&(600 + slot))
                         .or_else(|| self.entries.get(&api::UNIMPLEMENTED_COM))
                         .ok_or("missing generated clipper thunk")?;
-                    m.put_u32(table + slot * 4, *entry)?;
+                    m.put_u32(u64::from(table + slot * 4), *entry)?;
                 }
                 for (slot, id) in [
                     (0, api::QUERY),
@@ -937,7 +943,7 @@ impl DirectDraw {
                     (8, api::CLIPPER_SET_HWND),
                 ] {
                     if slot >= 3 || !self.entries.contains_key(&600) {
-                        m.put_u32(table + slot * 4, self.entries[&id])?;
+                        m.put_u32(u64::from(table + slot * 4), self.entries[&id])?;
                     }
                 }
                 self.clipper_vtable = Some(table);
@@ -969,19 +975,23 @@ impl DirectDraw {
         };
         let mut pointers = Vec::new();
         for (_, _, table) in &mut layouts {
-            let result = surfaces.alloc(16, m).and_then(|p| {
-                pointers.push(p);
-                m.put_u32(p, *table)?;
-                m.put_u32(p + 4, 0)?;
-                Ok(p)
-            });
+            let result = surfaces
+                .alloc(16, m)
+                .map_err(CallError::from)
+                .and_then(|p| {
+                    let p = com_ptr(p)?;
+                    pointers.push(p);
+                    m.put_u32(u64::from(p), *table)?;
+                    m.put_u32(u64::from(p + 4), 0)?;
+                    Ok(p)
+                });
             match result {
                 Ok(p) => *table = p,
                 Err(error) => {
                     for p in pointers {
-                        surfaces.release(p, 16);
+                        surfaces.release(u64::from(p), 16);
                     }
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
         }
@@ -1018,7 +1028,7 @@ impl DirectDraw {
         };
         let Some(identity) = com.create(objects, canonical, initial_iid, value) else {
             for p in pointers {
-                surfaces.release(p, 16);
+                surfaces.release(u64::from(p), 16);
             }
             return Ok(None);
         };
@@ -1029,7 +1039,7 @@ impl DirectDraw {
         {
             com.release_identity(objects, identity);
             for p in pointers {
-                surfaces.release(p, 16);
+                surfaces.release(u64::from(p), 16);
             }
             return Ok(None);
         }
@@ -1044,7 +1054,7 @@ impl DirectDraw {
                 result => {
                     com.release_identity(objects, identity);
                     for pointer in pointers {
-                        surfaces.release(pointer, 16);
+                        surfaces.release(u64::from(pointer), 16);
                     }
                     result?;
                     return Ok(None);
@@ -1157,7 +1167,7 @@ impl DirectDraw {
                 );
             }
             for pointer in destroyed.interfaces {
-                surfaces.release(pointer, 16);
+                surfaces.release(u64::from(pointer), 16);
                 self.clipper_windows.remove(&pointer);
                 self.clipper_origins.remove(&pointer);
                 self.clip_lists.remove(&pointer);
@@ -1970,7 +1980,7 @@ impl DirectDraw {
                     primary
                 } else if d.flags & DDSD_LPSURFACE != 0 {
                     let memory = adv_device::surface::Surface {
-                        pixels: d.memory,
+                        pixels: u64::from(d.memory),
                         width: d.width,
                         height: d.height,
                         pitch: d.pitch,
@@ -2073,9 +2083,11 @@ impl DirectDraw {
                 } else {
                     Access::Write
                 };
-                let p = surfaces
-                    .cpu_access(sid, rect, access, m)?
-                    .row(rect.x, rect.y);
+                let p = com_ptr(
+                    surfaces
+                        .cpu_access(sid, rect, access, m)?
+                        .row(rect.x, rect.y),
+                )?;
                 m.arg_write(a[2], &self.describe(surfaces, sid, len, p))?;
                 surfaces.get_mut(sid).unwrap().locked = Some((rect, readonly));
                 surfaces.stats.locks += 1;
@@ -2089,7 +2101,7 @@ impl DirectDraw {
                     return Ok(NOT_LOCKED);
                 };
                 if a[1] != 0
-                    && a[1] != surfaces[sid].row(locked.x, locked.y)
+                    && a[1] != com_ptr(surfaces[sid].row(locked.x, locked.y))?
                     && rect(surfaces, sid, a[1], m).ok() != Some(locked)
                 {
                     return Ok(INVALID);
@@ -2519,7 +2531,7 @@ impl DirectDraw {
                 }
                 surfaces.flush(m, surface::FlushReason::Immediate)?;
                 if surfaces
-                    .rebind(sid, r.memory, (width, height, pitch), format, m)
+                    .rebind(sid, u64::from(r.memory), (width, height, pitch), format, m)
                     .is_err()
                 {
                     return Ok(INVALID);

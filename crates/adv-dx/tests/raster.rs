@@ -4,21 +4,21 @@ use std::borrow::Cow;
 
 struct Memory(Vec<u8>);
 impl SurfaceMemory for Memory {
-    fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+    fn read(&self, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, String> {
         self.0
             .get(addr as usize..addr as usize + len)
             .map(Cow::Borrowed)
             .ok_or_else(|| "read bounds".into())
     }
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         self.writable(addr, data.len())?;
         self.0[addr as usize..addr as usize + data.len()].copy_from_slice(data);
         Ok(())
     }
-    fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+    fn writable(&self, addr: u64, len: usize) -> Result<(), String> {
         self.read(addr, len).map(|_| ())
     }
-    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+    fn copy(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
         self.read(src, len)?;
         self.writable(dst, len)?;
         self.0
@@ -42,18 +42,22 @@ fn write_only_surface_locks_pair_with_unlock_and_preserve_readonly_versioning() 
     let mut f = Fixture::new();
     let (surface, pixels, _) = f.surface(8, 8, PixelFormat::Bgra32, false);
     let sid = (0..32)
-        .find(|&id| f.surfaces.get(id).is_some_and(|s| s.pixels == pixels))
+        .find(|&id| {
+            f.surfaces
+                .get(id)
+                .is_some_and(|s| s.pixels == u64::from(pixels))
+        })
         .unwrap();
     let before = f.surfaces[sid].version;
     f.memory.put_u32(64, 124).unwrap();
     assert_eq!(f.dd(dd::LOCK, &[surface, 0, 64, 0x821, 0]), 0);
-    f.memory.put_u32(pixels, 0xff123456).unwrap();
+    f.memory.put_u32(u64::from(pixels), 0xff123456).unwrap();
     assert_eq!(f.dd(dd::LOCK, &[surface, 0, 64, 0x821, 0]), 0x887601ae);
     assert_eq!(f.dd(dd::UNLOCK, &[surface, 0]), 0);
     assert_eq!(f.surfaces[sid].version, before + 1);
     assert_eq!(f.dd(dd::UNLOCK, &[surface, 0]), 0x88760248);
     assert_eq!(f.dd(dd::LOCK, &[surface, 0, 64, 0x811, 0]), 0);
-    assert_eq!(f.memory.u32(pixels).unwrap(), 0xff123456);
+    assert_eq!(f.memory.u32(u64::from(pixels)).unwrap(), 0xff123456);
     assert_eq!(f.dd(dd::UNLOCK, &[surface, 0]), 0);
     assert_eq!(f.surfaces[sid].version, before + 1);
     assert_eq!(f.dd(dd::LOCK, &[surface, 0, 64, 0x30, 0]), 0);
@@ -139,7 +143,7 @@ impl Fixture {
     fn rect(&mut self, addr: u32, values: [i32; 4]) {
         for (i, value) in values.into_iter().enumerate() {
             self.memory
-                .write(addr + i as u32 * 4, &value.to_le_bytes())
+                .write(u64::from(addr + i as u32 * 4), &value.to_le_bytes())
                 .unwrap();
         }
     }
@@ -286,7 +290,7 @@ impl Fixture {
         self.memory.put_u32(512, 124).unwrap();
         assert_eq!(self.dd(dd::LOCK, &[surface, 0, 512, 0, 0]), 0);
         assert_eq!(self.dd(dd::UNLOCK, &[surface, 0]), 0);
-        let word = |f: &Self, at: u32| f.memory.u32(512 + at).unwrap();
+        let word = |f: &Self, at: u32| f.memory.u32(u64::from(512 + at)).unwrap();
         (word(self, 4), word(self, 12), word(self, 36))
     }
 }
@@ -420,7 +424,7 @@ fn directdraw_scaled_blt_remaps_the_clip_and_requires_a_source_color_key() {
         for x in 0..5 {
             f.memory
                 .write(
-                    pixels + y * pitch + x * 4,
+                    u64::from(pixels + y * pitch + x * 4),
                     &[1 + x as u8 + y as u8 * 5, 0, 0, 0],
                 )
                 .unwrap();
@@ -477,7 +481,10 @@ fn directdraw_copy_accepts_unused_effects_and_validates_them_before_pixels() {
     for y in 0..4 {
         for x in 0..5 {
             f.memory
-                .write(pixels + y * pitch + x * 4, &[x as u8, y as u8, 42, 0])
+                .write(
+                    u64::from(pixels + y * pitch + x * 4),
+                    &[x as u8, y as u8, 42, 0],
+                )
                 .unwrap();
         }
     }
@@ -532,11 +539,14 @@ fn directdraw_overlapping_scaling_and_conversion_preserve_original_pixels() {
     for y in 0..4 {
         for x in 0..5 {
             f.memory
-                .write(pixels + y * pitch + x * 2, &raw[x as usize].to_le_bytes())
+                .write(
+                    u64::from(pixels + y * pitch + x * 2),
+                    &raw[x as usize].to_le_bytes(),
+                )
                 .unwrap();
         }
         f.memory
-            .write(pixels + y * pitch + 10, &[0xaa, 0xbb])
+            .write(u64::from(pixels + y * pitch + 10), &[0xaa, 0xbb])
             .unwrap();
     }
     f.rect(192, [0, 0, 3, 2]);
@@ -544,7 +554,10 @@ fn directdraw_overlapping_scaling_and_conversion_preserve_original_pixels() {
     assert_eq!(f.dd(dd::BLT, &[source, 208, source, 192, 0, 0]), 0);
     for y in 1..4 {
         assert_eq!(
-            f.memory.read(pixels + y * pitch, 12).unwrap().as_ref(),
+            f.memory
+                .read(u64::from(pixels + y * pitch), 12)
+                .unwrap()
+                .as_ref(),
             &[0, 0xf8, 0, 0xf8, 0, 0xf8, 0xe0, 7, 0x1f, 0, 0xaa, 0xbb]
         );
     }

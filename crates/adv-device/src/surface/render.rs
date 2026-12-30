@@ -22,6 +22,50 @@ impl<P: Presenter> Surfaces<P> {
         Ok(())
     }
 
+    /// Scale CPU-backed BGRA surfaces with the same linear texture sampler as
+    /// the native drawing fronts. Return the result to ordinary CPU ownership:
+    /// software blits and presents can access the bytes without a GPU lease.
+    pub fn linear_blit_to_cpu(
+        &mut self,
+        src: u32,
+        sr: Rect,
+        dst: u32,
+        dr: Rect,
+        memory: &mut dyn SurfaceMemory,
+    ) -> Result<(), String> {
+        let bounds = |id, area: Rect| {
+            self.surfaces
+                .get(&id)
+                .filter(|s| {
+                    s.residency.has_cpu()
+                        && s.format == super::PixelFormat::Bgra32
+                        && !area.empty()
+                        && area.clipped(s.rect()) == area
+                })
+                .map(|s| s.rect())
+        };
+        let src_bounds = bounds(src, sr).ok_or("invalid linear blit source")?;
+        if src == dst || bounds(dst, dr).is_none() {
+            return Err("invalid linear blit destination".into());
+        }
+        // Neighbouring texels can participate even when their centres lie
+        // just outside the source rectangle.
+        let result = (|| {
+            let source = self.gpu_access(src, src_bounds, Access::Read, memory)?;
+            let destination = self.gpu_access(dst, dr, Access::Write, memory)?;
+            self.gpu
+                .blit(&source, sr, &destination, dr, gpu::Filter::Linear)
+                .map_err(|e| e.to_string())
+        })();
+        let source = self.evict_surface_image(src, memory);
+        let destination = self.evict_surface_image(dst, memory);
+        result?;
+        source?;
+        destination?;
+        self.surfaces.get_mut(&dst).unwrap().version += 1;
+        Ok(())
+    }
+
     pub fn set_packed_color(&mut self, id: u32, masks: [u32; 4]) {
         self.surfaces.get_mut(&id).unwrap().packed_color = masks;
     }

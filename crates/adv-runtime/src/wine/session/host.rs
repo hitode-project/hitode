@@ -286,6 +286,7 @@ impl Host {
                     server_dir: config.prefix.join("server"),
                     install: config.dist.to_owned(),
                     debug: 0,
+                    arch: "win32",
                 },
                 &time,
             )

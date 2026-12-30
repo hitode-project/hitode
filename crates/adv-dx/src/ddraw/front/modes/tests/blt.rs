@@ -124,7 +124,10 @@ impl BltGuest {
             .unwrap();
         let store = m.ext.get_mut::<SurfaceStore>();
         let layout = &store[sid];
-        let address = (layout.pixels, layout.pitch);
+        let address = (
+            adv_device::surface::address32(layout.pixels).unwrap(),
+            layout.pitch,
+        );
         store
             .gpu_access(
                 sid,

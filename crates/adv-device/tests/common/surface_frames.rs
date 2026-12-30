@@ -266,7 +266,7 @@ mod native {
         pub fn new(
             width: u32,
             height: u32,
-            arena: u32,
+            arena: u64,
             len: u32,
             presenter: Snapshot,
         ) -> Result<Self, String> {

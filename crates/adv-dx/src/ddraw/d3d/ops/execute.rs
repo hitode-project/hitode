@@ -42,7 +42,7 @@ impl Calls<'_> {
         let size = desc.dwBufferSize;
         let owned = desc.dwFlags & 4 == 0;
         let data = if owned {
-            self.store.alloc(size, self.memory)?
+            crate::argument::com_ptr(self.store.alloc(size, self.memory)?)?
         } else {
             desc.lpData
         };
@@ -59,7 +59,7 @@ impl Calls<'_> {
         };
         let result = self.make(&[Face::ExecuteBuffer], &[], Object::ExecuteBuffer(buffer));
         if owned && !matches!(result, Ok(pointer) if pointer != OUT_OF_MEMORY) {
-            self.store.release(data, size);
+            self.store.release(u64::from(data), size);
         }
         let pointer = result?;
         if pointer == OUT_OF_MEMORY {

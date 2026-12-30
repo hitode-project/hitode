@@ -12,6 +12,8 @@
 
 pub mod builtin;
 pub mod elf;
+pub mod elf64;
+pub mod elf64_image;
 mod file;
 mod libc;
 pub mod loader;

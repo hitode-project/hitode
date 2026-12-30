@@ -116,6 +116,8 @@ pub struct Effects<'a> {
 pub struct Recording {
     inner: record::Recording<Command>,
     damage: Option<(ResourceKey, Region, Option<Rect>)>,
+    write_epoch: u64,
+    written_epochs: rustc_hash::FxHashMap<(u64, u64), u64>,
     verification: Option<Arc<Verification>>,
     verification_serial: u64,
     #[cfg(feature = "d3d9-counters")]
@@ -206,6 +208,11 @@ impl Recording {
     /// Drops the history of a destroyed allocation; identities are never reused.
     pub(super) fn forget(&mut self, allocation: (u64, u64)) {
         self.inner.forget(allocation);
+        self.written_epochs.remove(&allocation);
+    }
+
+    pub(super) fn write_epoch(&self, allocation: (u64, u64)) -> u64 {
+        self.written_epochs.get(&allocation).copied().unwrap_or(0)
     }
 
     pub fn flush(&mut self, gpu: &mut Gpu, boundary: Boundary) -> Result<(), Error> {
@@ -227,6 +234,8 @@ impl Recording {
     }
 
     pub(super) fn written(&mut self, key: ResourceKey, bounds: Rect) {
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+        self.written_epochs.insert(key.0, self.write_epoch);
         if let Some((old, damage, last)) = &mut self.damage
             && *old == key
             && *last != Some(bounds)

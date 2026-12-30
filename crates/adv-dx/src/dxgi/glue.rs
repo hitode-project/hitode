@@ -115,6 +115,14 @@ const OUTPUT: &[Slot] = vtable!("IDXGIOutput6",
     CheckHardwareCompositionSupport => composition_support Implement,
 );
 
+/// COM slot order shared with the pointer-width-specific Wine fronts.
+pub fn enumeration_slots() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [FACTORY, ADAPTER, OUTPUT]
+        .into_iter()
+        .flatten()
+        .map(|slot| slot.0.split_once("::").unwrap())
+}
+
 pub fn register(registry: &mut Registry) {
     exports::register(registry);
     registry.register(create_factory_ABI);
@@ -220,6 +228,11 @@ pub fn query_adapter(env: &mut Env<'_>, adapter: u32, iid: Iid) -> Result<u32, E
 
 pub fn adapter_kind(env: &Env<'_>, adapter: u32) -> Result<Adapter, Error> {
     ops::adapter(env, adapter)
+}
+
+/// Drop a temporary adapter passed to a device creation binding.
+pub fn release_adapter(env: &mut Env<'_>, adapter: u32) {
+    ops::release(env, adapter);
 }
 
 pub fn create_device_adapter(env: &mut Env<'_>, adapter: Adapter) -> Result<u32, Error> {

@@ -1,4 +1,5 @@
 pub use adv_sync::WakeEvent;
+#[cfg(any(host_view, feature = "gpu"))]
 use std::sync::Arc;
 
 pub enum Event {
@@ -67,6 +68,7 @@ pub enum Event {
     ),
     Repaint,
 }
+#[cfg(any(host_view, feature = "gpu"))]
 impl Event {
     /// Mouse `message` at view pixel `at`, on the guest window layer there
     /// or else at canvas point `canvas`.
@@ -95,11 +97,13 @@ impl Event {
 
 /// The guest window layers the view shows, and where a press went: until
 /// every button is up, the pointer stays with it, as a capture does.
+#[cfg(any(host_view, feature = "gpu"))]
 #[derive(Default)]
 pub(crate) struct Pointer {
     layers: Arc<[crate::display::WindowLayer]>,
     held: Option<Option<u32>>,
 }
+#[cfg(any(host_view, feature = "gpu"))]
 impl Pointer {
     pub(crate) fn set_layers(&mut self, layers: Arc<[crate::display::WindowLayer]>) {
         self.layers = layers;
@@ -183,7 +187,7 @@ pub(crate) mod android_epoch;
 #[path = "window/android/input.rs"]
 mod android_input_tests;
 
-#[cfg(test)]
+#[cfg(all(test, any(host_view, feature = "gpu")))]
 mod tests {
     use super::*;
     // spec: WINE-IN-1

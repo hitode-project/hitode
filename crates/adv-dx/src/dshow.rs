@@ -592,6 +592,34 @@ pub fn install<B: adv_cpu::backend::Backend>(m: &mut adv_machine::Machine<B>) {
     );
 }
 
+/// Filter graph classes implemented by the file playback front.
+pub fn is_filter_graph(class: &Iid) -> bool {
+    matches!(*class, CLSID_FILTERGRAPH | CLSID_FILTERGRAPH_NO_THREAD)
+}
+
+/// Shared graph identities and COM slot numbers. Each guest ABI supplies
+/// its own thunks and pointer marshalling.
+pub fn playback_interfaces() -> impl Iterator<Item = (&'static [Iid], Vec<(&'static str, u16)>)> {
+    [
+        Face::FilterGraph,
+        Face::MediaControl,
+        Face::MediaEvent,
+        Face::MediaSeeking,
+        Face::MediaPosition,
+        Face::BasicAudio,
+        Face::BasicVideo,
+        Face::VideoWindow,
+    ]
+    .into_iter()
+    .map(|face| {
+        let methods = interface_methods(face.interface())
+            .into_iter()
+            .map(|(name, _, slot)| (name, slot))
+            .collect();
+        (face.iids(), methods)
+    })
+}
+
 /// Classes exported by the native graph front. Wine retains its audio
 /// renderer factories so external push graphs receive their samples.
 pub fn has_graph_class(class: &Iid) -> bool {

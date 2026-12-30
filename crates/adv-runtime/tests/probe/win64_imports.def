@@ -1,0 +1,4 @@
+LIBRARY hitodelink
+EXPORTS
+    hitode_by_name @1
+    hitode_by_ordinal @7 NONAME

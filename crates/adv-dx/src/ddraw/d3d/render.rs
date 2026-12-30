@@ -63,7 +63,7 @@ impl Calls<'_> {
         if desc.dwSize != size_of::<D3DVERTEXBUFFERDESC>() as u32 {
             return Ok(INVALID);
         }
-        let data = self.store.alloc(size, self.memory)?;
+        let data = crate::argument::com_ptr(self.store.alloc(size, self.memory)?)?;
         let result = self.make(
             &[if face == Face::Direct3D3 {
                 Face::VertexBuffer
@@ -79,7 +79,7 @@ impl Calls<'_> {
             },
         );
         if !matches!(result, Ok(pointer) if pointer != OUT_OF_MEMORY) {
-            self.store.release(data, size);
+            self.store.release(u64::from(data), size);
         }
         let pointer = result?;
         if pointer == OUT_OF_MEMORY {
@@ -1150,13 +1150,18 @@ impl Calls<'_> {
             // Each texture the draw samples, with no map a vertex list states.
             for read in &reads {
                 let texture = &self.store[read.0.0 as u32];
-                self.draw.text.push(crate::text::SurfaceMove {
-                    kind: adv_machine::text_records::MoveKind::Draw,
-                    destination: Some(crate::text::surface(&self.store[sid])),
-                    rect: bounds,
-                    source: crate::text::surface(texture),
-                    map: None,
-                });
+                if let (Some(destination), Some(source)) = (
+                    crate::text::surface(&self.store[sid]),
+                    crate::text::surface(texture),
+                ) {
+                    self.draw.text.push(crate::text::SurfaceMove {
+                        kind: adv_machine::text_records::MoveKind::Draw,
+                        destination: Some(destination),
+                        rect: bounds,
+                        source,
+                        map: None,
+                    });
+                }
             }
         }
         if legacy_device && execute.is_none() {

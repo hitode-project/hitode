@@ -27,6 +27,7 @@ pub enum Event {
 pub enum Command {
     Next(usize, bool),
     Seek(u64),
+    SetOutput(usize, Output),
     Decode(Vec<u8>, Option<i64>, i64),
     Drain,
     Flush,
@@ -75,6 +76,9 @@ impl Worker {
 }
 #[cfg(not(feature = "media"))]
 impl Sample {
+    pub fn bytes(&self, _: Output) -> Option<&[u8]> {
+        None
+    }
     pub fn size(&self, _: Output) -> Result<usize, Error> {
         Err(Error::Unavailable)
     }

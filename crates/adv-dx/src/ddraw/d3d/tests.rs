@@ -22,16 +22,28 @@ fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
         cpu,
         MemoryOperations {
             read: |cpu, address, len| {
+                let address = adv_device::surface::address32(address)?;
                 let mut bytes = vec![0; len];
                 cpu.read(address, &mut bytes).map_err(|e| e.to_string())?;
                 Ok(Cow::Owned(bytes))
             },
-            write: |cpu, address, bytes| cpu.write(address, bytes).map_err(|e| e.to_string()),
+            write: |cpu, address, bytes| {
+                cpu.write(adv_device::surface::address32(address)?, bytes)
+                    .map_err(|e| e.to_string())
+            },
             writable: |cpu, address, len| {
+                let address = adv_device::surface::address32(address)?;
                 adv_abi::guest::check_range(cpu, address, len as u32, Prot::WRITE)
                     .map_err(|e| e.to_string())
             },
-            copy: |cpu, src, dst, len| cpu.copy_memory(src, dst, len).map_err(|e| e.to_string()),
+            copy: |cpu, src, dst, len| {
+                cpu.copy_memory(
+                    adv_device::surface::address32(src)?,
+                    adv_device::surface::address32(dst)?,
+                    len,
+                )
+                .map_err(|e| e.to_string())
+            },
         },
     )
 }

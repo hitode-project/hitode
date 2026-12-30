@@ -210,17 +210,17 @@ mod tests {
     fn window_planes_show_over_a_native_base_and_leave_it_again() {
         struct Flat(Vec<u8>);
         impl crate::surface::SurfaceMemory for Flat {
-            fn read(&self, at: u32, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+            fn read(&self, at: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
                 let at = at as usize;
                 Ok(std::borrow::Cow::Borrowed(&self.0[at..at + len]))
             }
-            fn write(&mut self, _: u32, _: &[u8]) -> Result<(), String> {
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), String> {
                 unreachable!()
             }
-            fn writable(&self, _: u32, _: usize) -> Result<(), String> {
+            fn writable(&self, _: u64, _: usize) -> Result<(), String> {
                 Ok(())
             }
-            fn copy(&mut self, _: u32, _: u32, _: usize) -> Result<(), String> {
+            fn copy(&mut self, _: u64, _: u64, _: usize) -> Result<(), String> {
                 unreachable!()
             }
         }
@@ -285,17 +285,17 @@ mod tests {
     fn native_window_plane_snapshots_gpu_surface_over_base() {
         struct Flat(Vec<u8>);
         impl crate::surface::SurfaceMemory for Flat {
-            fn read(&self, at: u32, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+            fn read(&self, at: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
                 let at = at as usize;
                 Ok(std::borrow::Cow::Borrowed(&self.0[at..at + len]))
             }
-            fn write(&mut self, _: u32, _: &[u8]) -> Result<(), String> {
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), String> {
                 unreachable!()
             }
-            fn writable(&self, _: u32, _: usize) -> Result<(), String> {
+            fn writable(&self, _: u64, _: usize) -> Result<(), String> {
                 Ok(())
             }
-            fn copy(&mut self, _: u32, _: u32, _: usize) -> Result<(), String> {
+            fn copy(&mut self, _: u64, _: u64, _: usize) -> Result<(), String> {
                 unreachable!()
             }
         }
@@ -434,18 +434,18 @@ mod tests {
     fn video_layers_reach_the_native_display_without_a_game_present() {
         struct Flat(Vec<u8>);
         impl crate::surface::SurfaceMemory for Flat {
-            fn read(&self, at: u32, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+            fn read(&self, at: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
                 let at = at as usize;
                 Ok(std::borrow::Cow::Borrowed(&self.0[at..at + len]))
             }
-            fn write(&mut self, at: u32, data: &[u8]) -> Result<(), String> {
+            fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
                 self.0[at as usize..at as usize + data.len()].copy_from_slice(data);
                 Ok(())
             }
-            fn writable(&self, _: u32, _: usize) -> Result<(), String> {
+            fn writable(&self, _: u64, _: usize) -> Result<(), String> {
                 Ok(())
             }
-            fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+            fn copy(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
                 self.0
                     .copy_within(src as usize..src as usize + len, dst as usize);
                 Ok(())

@@ -128,7 +128,7 @@ impl Device {
         if let Some(&handle) = self.material_handles.get(&material) {
             return Ok(handle);
         }
-        let handle = surfaces.alloc(4, memory)?;
+        let handle = crate::argument::com_ptr(surfaces.alloc(4, memory)?)?;
         self.material_handles.insert(material, handle);
         Ok(handle)
     }
@@ -157,7 +157,7 @@ impl Device {
             .into_values()
             .chain(self.retired_material_handles)
         {
-            surfaces.release(handle, 4);
+            surfaces.release(u64::from(handle), 4);
         }
     }
 }
@@ -175,7 +175,7 @@ pub(super) fn create<P: Presenter>(
     for &(face, table) in faces {
         if let Err(error) = super::allocate_face(surfaces, memory, table, &mut pointers) {
             for (_, pointer) in pointers {
-                surfaces.release(pointer, 16);
+                surfaces.release(u64::from(pointer), 16);
             }
             return Err(error);
         }
@@ -184,7 +184,7 @@ pub(super) fn create<P: Presenter>(
     let (iid, pointer) = pointers[0];
     let Some(identity) = com.create(objects, pointer, iid, value) else {
         for (_, pointer) in pointers {
-            surfaces.release(pointer, 16);
+            surfaces.release(u64::from(pointer), 16);
         }
         return Ok(OUT_OF_MEMORY);
     };
@@ -201,7 +201,7 @@ pub(super) fn create<P: Presenter>(
     if !registered {
         com.release_identity(objects, identity);
         for (_, pointer) in pointers {
-            surfaces.release(pointer, 16);
+            surfaces.release(u64::from(pointer), 16);
         }
         return Ok(OUT_OF_MEMORY);
     }

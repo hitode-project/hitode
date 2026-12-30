@@ -505,7 +505,9 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
             .iter()
             .filter(|sig| sig.module == face.name());
         let mut memory = (state.provider.memory)(&mut machine.cpu);
-        let table = store.alloc(slots.clone().count() as u32 * 4, &mut memory)?;
+        let table = adv_device::surface::address32(
+            store.alloc(slots.clone().count() as u32 * 4, &mut memory)?,
+        )?;
         d3d.tables.insert(face, table);
         for sig in slots {
             let entry = machine
@@ -518,7 +520,10 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             let mut memory = (state.provider.memory)(&mut machine.cpu);
-            memory.put_u32(table + u32::from(sig.com_slot.unwrap()) * 4, entry)?;
+            memory.put_u32(
+                u64::from(table + u32::from(sig.com_slot.unwrap()) * 4),
+                entry,
+            )?;
         }
     }
     let desktop = front::modes::current(store);

@@ -10,7 +10,10 @@ use super::{PixelFormat, Surface, SurfaceMemory, convert::decode_pixel, encode_p
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaneSource {
     /// Guest memory `Bgra32` rows at `pixels` with row stride `pitch`.
-    Guest { pixels: u32, pitch: u32 },
+    Guest {
+        pixels: super::GuestAddr,
+        pitch: u32,
+    },
     /// A native GPU surface in `SurfaceStore`, with a generation bumped on each present.
     Native { surface: u32, generation: u64 },
 }
@@ -56,7 +59,8 @@ pub(crate) fn compose_row(
 ) -> Result<u64, String> {
     let start = s.format.byte_offset(r.x) as usize;
     let len = s.span(r.x, r.w) as usize;
-    row[start..start + len].copy_from_slice(&m.read(s.row(0, y) + start as u32, len)?);
+    row[start..start + len]
+        .copy_from_slice(&m.read(s.row(0, y) + super::GuestAddr::from(start as u32), len)?);
     let mut copied = len as u64;
     // Packed formats would need sub-byte edges; no window base uses them.
     if matches!(s.format, PixelFormat::Indexed4 | PixelFormat::Indexed1) {
@@ -76,8 +80,8 @@ pub(crate) fn compose_row(
             continue;
         };
         let at = pixels
-            + (i64::from(y) - i64::from(plane.y)) as u32 * pitch
-            + (i64::from(left) - i64::from(plane.x)) as u32 * 4;
+            + super::GuestAddr::from((i64::from(y) - i64::from(plane.y)) as u32 * pitch)
+            + super::GuestAddr::from((i64::from(left) - i64::from(plane.x)) as u32 * 4);
         let source = m.read(at, (right - left) as usize * 4)?;
         let out = &mut row[left as usize * bytes..right as usize * bytes];
         if s.format == PixelFormat::Bgra32 {

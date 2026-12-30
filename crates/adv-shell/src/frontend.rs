@@ -581,7 +581,7 @@ impl Ui {
     pub(crate) fn dialog_snapshot(&self) -> &DialogSet {
         self.dialogs.current()
     }
-    #[cfg(not(mobile))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn install_sinks(&self, window: &mut SinkTarget) {
         // Menu modal dispatch still runs on this UI thread. Its callbacks can
         // enqueue events immediately without waiting for the outer paint loop.

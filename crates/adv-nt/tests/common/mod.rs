@@ -245,6 +245,7 @@ pub fn run_probe_engine(
         server_dir: root.join("server"),
         install: dist,
         debug: 0,
+        arch: "win32",
     };
     let server = Server::start(&config, &clock).unwrap();
     #[cfg(target_os = "macos")]

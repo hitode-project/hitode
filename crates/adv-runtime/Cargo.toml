@@ -29,6 +29,8 @@ iced-x86 = { version = "1.21", default-features = false, features = ["std", "dec
 adv-drv = { path = "../adv-drv" }
 adv-nt = { path = "../adv-nt" }
 adv-unix = { path = "../adv-unix" }
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
 adv-wineserver = { path = "../adv-wineserver" }

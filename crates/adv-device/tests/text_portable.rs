@@ -1737,21 +1737,21 @@ fn clipping_background_alignment_and_pixel_formats_preserve_storage() {
 
 struct Memory(Vec<u8>);
 impl SurfaceMemory for Memory {
-    fn read(&self, at: u32, length: usize) -> Result<Cow<'_, [u8]>, String> {
+    fn read(&self, at: u64, length: usize) -> Result<Cow<'_, [u8]>, String> {
         Ok(Cow::Borrowed(&self.0[at as usize..at as usize + length]))
     }
-    fn write(&mut self, at: u32, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
         self.0[at as usize..at as usize + data.len()].copy_from_slice(data);
         Ok(())
     }
-    fn writable(&self, at: u32, length: usize) -> Result<(), String> {
+    fn writable(&self, at: u64, length: usize) -> Result<(), String> {
         if at as usize + length <= self.0.len() {
             Ok(())
         } else {
             Err("out of memory".into())
         }
     }
-    fn copy(&mut self, source: u32, destination: u32, length: usize) -> Result<(), String> {
+    fn copy(&mut self, source: u64, destination: u64, length: usize) -> Result<(), String> {
         self.0.copy_within(
             source as usize..source as usize + length,
             destination as usize,

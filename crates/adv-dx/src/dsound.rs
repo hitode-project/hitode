@@ -11,8 +11,13 @@ use std::io::Write;
 use std::sync::Arc;
 
 mod capture;
+pub mod core;
 mod effects;
 mod enumeration;
+pub mod format;
+#[cfg(test)]
+use format::Extensible;
+use format::Format;
 mod spatial;
 use spatial::{Deferred, Listener, Source, Vector};
 
@@ -189,31 +194,6 @@ const IID_PROPERTIES: [u8; 16] = [
 /// E_PROP_ID_UNSUPPORTED: no driver property set is available.
 const PROPERTY_UNSUPPORTED: u32 = 0x8007_0490;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Extensible {
-    valid_bits: u16,
-    channel_mask: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Format {
-    rate: u32,
-    channels: u16,
-    bits: u16,
-    float: bool,
-    extensible: Option<Extensible>,
-}
-impl Default for Format {
-    fn default() -> Self {
-        Self {
-            rate: 44100,
-            channels: 2,
-            bits: 16,
-            float: false,
-            extensible: None,
-        }
-    }
-}
 /// The WAVEFORMATEX at `pointer` as Windows keeps it: PCM-style formats
 /// without their extra bytes, WAVEFORMATEXTENSIBLE with them.
 fn described(cpu: &dyn Guest, pointer: u32) -> Result<Vec<u8>, CallError> {
@@ -229,19 +209,6 @@ fn described(cpu: &dyn Guest, pointer: u32) -> Result<Vec<u8>, CallError> {
         b[16..].fill(0);
     }
     Ok(b)
-}
-
-/// Whether the WAVEFORMATEX header in `b` is self-consistent, as both
-/// buffer creation and primary SetFormat require.
-fn consistent(b: &[u8]) -> bool {
-    let half = |at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
-    let (channels, align, bits) = (half(2), half(12), half(14));
-    bits >= 8
-        && bits % 8 == 0
-        && channels != 0
-        && b[4..8] != [0; 4]
-        && b[8..12] != [0; 4]
-        && align == channels * bits / 8
 }
 
 /// Check a secondary buffer's format as Windows does: an inconsistent
@@ -260,7 +227,7 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
     if !matches!(tag, 1 | 3 | 0xfffe) {
         return Ok(Err(UNSUPPORTED));
     }
-    if !consistent(&b) || (channels > 2 && tag != 0xfffe) {
+    if !format::consistent_wave_header(&b) || (channels > 2 && tag != 0xfffe) {
         return Ok(Err(INVALID));
     }
     if tag == 0xfffe {
@@ -281,85 +248,16 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
     Ok(Format::read(cpu, pointer).map_err(|_| 0x88780064))
 }
 impl Format {
-    fn align(self) -> u32 {
-        u32::from(self.channels) * u32::from(self.bits) / 8
-    }
     fn read(cpu: &dyn Guest, ptr: u32) -> Result<Self, String> {
-        const SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
-        let mut b = [0; 16];
-        cpu.read(ptr, &mut b).map_err(|e| e.to_string())?;
-        let tag = u16::from_le_bytes(b[..2].try_into().unwrap());
-        let channels = u16::from_le_bytes(b[2..4].try_into().unwrap());
-        let rate = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        let block_align = u16::from_le_bytes(b[12..14].try_into().unwrap());
-        let bits = u16::from_le_bytes(b[14..16].try_into().unwrap());
-        let (float, extensible) = if tag == 0xfffe {
-            let mut ext = [0; 40];
-            cpu.read(ptr, &mut ext).map_err(|e| e.to_string())?;
-            let cb_size = u16::from_le_bytes(ext[16..18].try_into().unwrap());
-            let valid_bits = u16::from_le_bytes(ext[18..20].try_into().unwrap());
-            let channel_mask = u32::from_le_bytes(ext[20..24].try_into().unwrap());
-            let sub_tag = u32::from_le_bytes(ext[24..28].try_into().unwrap());
-            if cb_size < 22 || ext[28..40] != SUBTYPE_TAIL || !matches!(sub_tag, 1 | 3) {
-                return Err("unsupported extensible PCM subformat".into());
-            }
-            if valid_bits > bits || (sub_tag == 3 && !matches!(valid_bits, 0 | 32)) {
-                return Err("unsupported extensible sample width".into());
-            }
-            (
-                sub_tag == 3,
-                Some(Extensible {
-                    valid_bits: if valid_bits == 0 { bits } else { valid_bits },
-                    channel_mask,
-                }),
-            )
-        } else if matches!(tag, 1 | 3) {
-            (tag == 3, None)
+        let mut header = [0; 16];
+        cpu.read(ptr, &mut header).map_err(|e| e.to_string())?;
+        if header[..2] == [0xfe, 0xff] {
+            let mut extended = [0; 40];
+            cpu.read(ptr, &mut extended).map_err(|e| e.to_string())?;
+            Self::from_wave(&extended)
         } else {
-            return Err("unsupported PCM format".into());
-        };
-        let f = Self {
-            rate,
-            channels,
-            bits,
-            float,
-            extensible,
-        };
-        let valid_bits =
-            (!f.float && matches!(f.bits, 8 | 16 | 24 | 32)) || (f.float && f.bits == 32);
-        if !(1..=8).contains(&f.channels)
-            || !valid_bits
-            || !(100..=200000).contains(&f.rate)
-            || u32::from(block_align) != f.align()
-        {
-            return Err("unsupported PCM format".into());
+            Self::from_wave(&header)
         }
-        Ok(f)
-    }
-    fn bytes(self) -> Vec<u8> {
-        const SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
-        let mut b = vec![0; if self.extensible.is_some() { 40 } else { 18 }];
-        let tag: u16 = if self.extensible.is_some() {
-            0xfffe
-        } else if self.float {
-            3
-        } else {
-            1
-        };
-        b[..2].copy_from_slice(&tag.to_le_bytes());
-        b[2..4].copy_from_slice(&self.channels.to_le_bytes());
-        b[4..8].copy_from_slice(&self.rate.to_le_bytes());
-        b[8..12].copy_from_slice(&(self.rate * self.align()).to_le_bytes());
-        b[12..14].copy_from_slice(&(self.align() as u16).to_le_bytes());
-        b[14..16].copy_from_slice(&self.bits.to_le_bytes());
-        if let Some(ext) = self.extensible {
-            b[16..18].copy_from_slice(&22u16.to_le_bytes());
-            b[18..20].copy_from_slice(&ext.valid_bits.to_le_bytes());
-            b[20..24].copy_from_slice(&ext.channel_mask.to_le_bytes());
-            b[24..28].copy_from_slice(&(if self.float { 3u32 } else { 1u32 }).to_le_bytes());
-            b[28..40].copy_from_slice(&SUBTYPE_TAIL);
-        }
-        b
     }
 }
 #[derive(Clone, Copy)]
@@ -495,15 +393,7 @@ impl Buffer {
         self.storage.as_ref().map_or(0, |s| s.addr)
     }
     fn stereo_gain(&self) -> [f32; 2] {
-        let db = |value: i32| {
-            if value <= -10000 {
-                0.0
-            } else {
-                10f32.powf(value as f32 / 2000.0)
-            }
-        };
-        let gain = db(self.volume);
-        [gain * db(-self.pan.max(0)), gain * db(self.pan.min(0))]
+        core::stereo_gain(self.volume, self.pan)
     }
     /// Whether a playing one-shot buffer has played out by `now`: once the
     /// mixer's end for this generation reached the consumer, so status and
@@ -517,67 +407,20 @@ impl Buffer {
             .and_then(|voice| voice.ended(now, self.generation))
             .unwrap_or(false)
     }
-    /// The device time the play cursor is read at. As on Windows, it moves in
-    /// 10 ms steps for every buffer, so full-ring writers such as Wine's
-    /// DSoundRender see no free space between steps and sleep instead of
-    /// spinning. The time is stepped before the position wraps, and a natural
-    /// end reads the unstepped time. Clamped against the last observed play
-    /// time so a cursor already reported never rewinds.
-    fn quantized_play_us(&self, now: u64) -> u64 {
-        (now - now % 10_000).max(self.last_play_us.load(std::sync::atomic::Ordering::Relaxed))
-    }
     fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
-        // A stopped buffer's cursors stay where it stopped, write on play, as
-        // on Windows, while the mixer plays out what it already mixed.
-        if !self.playing {
-            return (self.base, self.base);
-        }
-        // A natural end reads the unstepped time, so status and cursors agree.
-        if self.finished(now) {
-            return (0, 0);
-        }
-        let play_now = self.quantized_play_us(now);
-        self.last_play_us
-            .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
-        if let Some((play, write)) = self
-            .voice
-            .as_ref()
-            .and_then(|voice| voice.cursors_at(play_now, now, self.generation))
-        {
-            return (
-                play,
-                if device_connected {
-                    write
-                } else {
-                    self.staged_lead(play)
-                },
-            );
-        }
-        if self.len == 0 {
-            return (0, 0);
-        }
-        // The mixer has not mixed this generation yet: hold play at its start
-        // and expose the staged lead, so neither cursor jumps or inverts once
-        // it does.
-        (self.base, self.staged_lead(self.base))
-    }
-    /// Without a live mixer frontier (or before the first callback), a playing
-    /// buffer's write cursor leads its play cursor by the staged source window
-    /// (up to 30 ms, capped at half the buffer).
-    fn staged_lead(&self, play: u32) -> u32 {
-        if self.len == 0 {
-            return play;
-        }
-        let align = u64::from(self.format.align().max(1));
-        let frames = u64::from(self.len) / align;
-        let lead = adv_device::ring::RingVoice::staged_lead_frames(frames, self.frequency) * align;
-        let lead = lead.min(u64::from(self.len.saturating_sub(align as u32)));
-        let write = if self.looping {
-            u64::from(play) + lead
-        } else {
-            (u64::from(play) + lead).min(u64::from(self.len))
-        };
-        (write % u64::from(self.len)) as u32
+        core::buffer_cursors(
+            self.voice.as_deref(),
+            self.playing,
+            self.looping,
+            self.generation,
+            self.base,
+            self.len,
+            self.format.align(),
+            self.frequency,
+            now,
+            device_connected,
+            &self.last_play_us,
+        )
     }
     fn cursor(&self, now: u64, device_connected: bool) -> u32 {
         self.cursors(now, device_connected).0
@@ -1397,43 +1240,24 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 // Software PCM supports 3D and effects, without hardware
                 // voices. Like Windows,
                 // a primary buffer ignores DSBCAPS_LOCHARDWARE.
-                let ignored = if flags & 1 != 0 { 0x4 } else { 0 };
-                let unsupported = flags
-                    & !ignored
-                    & !(0x1
-                        | 0x2
-                        | 0x8
-                        | CTRL_3D
-                        | 0x20
-                        | 0x40
-                        | 0x80
-                        | 0x100
-                        | CTRL_FX
-                        | 0x4000
-                        | 0x8000
-                        | 0x10000
-                        | MUTE_3D_AT_MAX_DISTANCE
-                        | LOC_DEFER
-                        | 0x80000);
-                if flags & LOC_DEFER != 0 && flags & 0xc != 0 {
-                    count_create_failure(e, CreateFailure::Flags);
-                    return Ok(INVALID); // Deferred and fixed allocation are mutually exclusive.
-                }
-                if flags & (CTRL_3D | MUTE_3D_AT_MAX_DISTANCE) == MUTE_3D_AT_MAX_DISTANCE {
-                    count_create_failure(e, CreateFailure::Flags);
-                    return Ok(INVALID);
-                }
-                if unsupported != 0 {
-                    count_create_failure(e, CreateFailure::Flags);
-                    let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
-                    adv_abi::warn_unavailable(
-                        e,
-                        &api,
-                        &format!(
-                            "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
-                        ),
-                    );
-                    return Ok(UNSUPPORTED);
+                match core::validate_buffer_flags(flags) {
+                    Ok(()) => {}
+                    Err(core::FlagError::Invalid) => {
+                        count_create_failure(e, CreateFailure::Flags);
+                        return Ok(INVALID);
+                    }
+                    Err(core::FlagError::Unsupported(unsupported)) => {
+                        count_create_failure(e, CreateFailure::Flags);
+                        let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
+                        adv_abi::warn_unavailable(
+                            e,
+                            &api,
+                            &format!(
+                                "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
+                            ),
+                        );
+                        return Ok(UNSUPPORTED);
+                    }
                 }
                 let len = e.cpu.read_u32(b + 8)?;
                 let fp = e.cpu.read_u32(b + 16)?;
@@ -2135,7 +1959,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 && bytes.len() >= 20
                 && u16::from_le_bytes([bytes[18], bytes[19]])
                     > u16::from_le_bytes([bytes[14], bytes[15]]);
-            if !consistent(&bytes) || overwide {
+            if !format::consistent_wave_header(&bytes) || overwide {
                 return Ok(INVALID);
             }
             if channels > 2 && !extensible {
@@ -2804,28 +2628,23 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             // reached the notification and a refill keyed on
             // GetCurrentPosition never picks the segment playing. A natural
             // stop signals once the buffer ended, as GetStatus reports it.
-            let (visible, due) = if stop {
-                (now, crossed)
-            } else {
-                (
-                    buffer.quantized_play_us(now),
-                    crossed.div_ceil(10_000) * 10_000,
-                )
-            };
-            if due <= visible {
-                fired.push(event);
-                if let Some(trace) = s.trace.as_mut() {
-                    let _ = writeln!(
-                        trace,
-                        "dma-notice us={now} source={source} event={event:08x} due={due}"
-                    );
+            match core::evaluate_notice(now, crossed, stop, &buffer.last_play_us) {
+                Ok(due) => {
+                    fired.push(event);
+                    if let Some(trace) = s.trace.as_mut() {
+                        let _ = writeln!(
+                            trace,
+                            "dma-notice us={now} source={source} event={event:08x} due={due}"
+                        );
+                    }
+                    next = Some(guest_now);
+                    false
                 }
-                next = Some(guest_now);
-                false
-            } else {
-                let deadline = guest_now + due - now;
-                next = Some(next.map_or(deadline, |previous: u64| previous.min(deadline)));
-                true
+                Err(due) => {
+                    let deadline = guest_now + due - now;
+                    next = Some(next.map_or(deadline, |previous: u64| previous.min(deadline)));
+                    true
+                }
             }
         });
     for &identity in s.buffer_ids.values() {

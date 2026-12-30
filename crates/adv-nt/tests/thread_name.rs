@@ -59,6 +59,7 @@ fn set_native_thread_name_validates_size_and_updates_context_name() {
         server_dir: root.join("server"),
         install: root.join("install"),
         debug: 0,
+        arch: "win32",
     };
     let server = Rc::new(RefCell::new(
         Server::start(&config, clock.as_ref()).unwrap(),

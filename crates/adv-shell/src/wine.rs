@@ -43,7 +43,7 @@ const INPUT_INJECT_SLICE: Duration = Duration::from_millis(4);
 const INPUT_INJECT_CAP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PointerTarget {
+pub(crate) enum PointerTarget {
     Frame,
     Window(u32),
 }
@@ -58,11 +58,11 @@ impl PointerTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SequencedInput {
-    target: PointerTarget,
-    message: u32,
-    wparam: u32,
-    lparam: u32,
+pub(crate) struct SequencedInput {
+    pub(crate) target: PointerTarget,
+    pub(crate) message: u32,
+    pub(crate) wparam: u32,
+    pub(crate) lparam: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,12 +95,12 @@ struct Barrier {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct GuestProgress {
-    now: Instant,
-    move_pending: bool,
-    button_pending: bool,
-    presented_frames: u64,
-    idle_waits: u64,
+pub(crate) struct GuestProgress {
+    pub(crate) now: Instant,
+    pub(crate) move_pending: bool,
+    pub(crate) button_pending: bool,
+    pub(crate) presented_frames: u64,
+    pub(crate) idle_waits: u64,
 }
 
 /// Execution-side FIFO sequencer that prevents same-batch `WM_MOUSEMOVE` +
@@ -108,7 +108,7 @@ struct GuestProgress {
 /// `ProcessEvents` while keeping trackpad, desktop, same-spot double-taps, and
 /// continuous mouse motion at zero added latency.
 #[derive(Default)]
-struct InputSequencer {
+pub(crate) struct InputSequencer {
     pending: VecDeque<SequencedInput>,
     last_cursor: Option<(PointerTarget, u32)>,
     barrier: Option<Barrier>,
@@ -138,7 +138,7 @@ impl InputSequencer {
         !self.pending.is_empty()
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.pending.clear();
         self.last_cursor = None;
         self.barrier = None;
@@ -170,7 +170,7 @@ impl InputSequencer {
         })
     }
 
-    fn push<E>(
+    pub(crate) fn push<E>(
         &mut self,
         input: SequencedInput,
         now: Instant,
@@ -191,7 +191,7 @@ impl InputSequencer {
         Ok(())
     }
 
-    fn advance<E>(
+    pub(crate) fn advance<E>(
         &mut self,
         progress: GuestProgress,
         mut dispatch: impl FnMut(SequencedInput) -> Result<bool, E>,

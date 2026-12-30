@@ -17,7 +17,7 @@ const SYSTEM_CURRENT_TIME_ZONE_INFORMATION: u32 = 44;
 const SYSTEM_DYNAMIC_TIME_ZONE_INFORMATION: u32 = 102;
 const SYSTEM_INTERRUPT_INFORMATION: u32 = 23;
 /// The size of SYSTEM_INTERRUPT_INFORMATION.
-const INTERRUPT_SIZE: usize = 24;
+pub const INTERRUPT_SIZE: usize = 24;
 const SYSTEM_WINE_VERSION_INFORMATION: u32 = 1000;
 /// The Wine release whose PE modules the platform serves.
 const WINE_VERSION: &str = "11.0";
@@ -185,7 +185,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             // Wine fills it with random bytes, which RtlGenRandom uses.
             SYSTEM_INTERRUPT_INFORMATION => {
                 let mut bytes = [0; PROCESSORS as usize * INTERRUPT_SIZE];
-                random(&mut bytes)?;
+                interrupt_information(&mut bytes)?;
                 write(&bytes, false, env)
             }
             SYSTEM_WINE_VERSION_INFORMATION => write(&wine_version(), false, env),
@@ -226,8 +226,8 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 /// The boot instant stays fixed while the shared clocks advance.
 struct BootTime(u64);
 
-/// Fill the buffer from the host's entropy source.
-fn random(bytes: &mut [u8]) -> Result<(), Error> {
+/// Wine supplies host entropy for the per-processor interrupt records.
+pub fn interrupt_information(bytes: &mut [u8]) -> Result<(), Error> {
     for chunk in bytes.chunks_mut(256) {
         // SAFETY: the chunk is writable and at most 256 bytes long.
         if unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
@@ -956,6 +956,22 @@ fn handle_information(
 
 /// The guest has one processor group; each processor is a separate core.
 fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
+    processor_records(extended, relation, PROCESSORS, PROCESSOR_MASK, 0)
+}
+
+/// Extended topology for Wine64's single logical CPU. GROUP_AFFINITY and
+/// PROCESSOR_GROUP_INFO end in a pointer-sized mask or its reserved tail.
+pub fn logical_processors64(relation: u32) -> Vec<u8> {
+    processor_records(true, relation, 1, 1, 4)
+}
+
+fn processor_records(
+    extended: bool,
+    relation: u32,
+    processors: u32,
+    processor_mask: u32,
+    pad: usize,
+) -> Vec<u8> {
     let relation = if relation == 0xffff {
         u32::MAX
     } else {
@@ -969,16 +985,16 @@ fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
         if !extended && kind == 4 {
             continue;
         }
-        for core in 0..if kind == 0 { PROCESSORS } else { 1 } {
-            let mask = if kind == 0 { 1 << core } else { PROCESSOR_MASK };
+        for core in 0..if kind == 0 { processors } else { 1 } {
+            let mask = if kind == 0 { 1 << core } else { processor_mask };
             let length = if !extended {
                 24
             } else if kind == 4 {
-                76
+                76 + pad
             } else {
-                44
+                44 + pad
             };
-            let mut entry = [0u8; 76];
+            let mut entry = [0u8; 80];
             if !extended {
                 entry[..4].copy_from_slice(&mask.to_le_bytes());
                 entry[4..8].copy_from_slice(&kind.to_le_bytes());
@@ -988,8 +1004,8 @@ fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
                 if kind == 4 {
                     entry[8..10].copy_from_slice(&1u16.to_le_bytes());
                     entry[10..12].copy_from_slice(&1u16.to_le_bytes());
-                    entry[32] = PROCESSORS as u8;
-                    entry[33] = PROCESSORS as u8;
+                    entry[32] = processors as u8;
+                    entry[33] = processors as u8;
                     entry[72..76].copy_from_slice(&mask.to_le_bytes());
                 } else {
                     entry[30..32].copy_from_slice(&1u16.to_le_bytes());
@@ -1023,14 +1039,14 @@ fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
             {
                 continue;
             }
-            let mut entry = vec![0; if extended { 52 } else { 24 }];
+            let mut entry = vec![0; if extended { 52 + pad } else { 24 }];
             if extended {
                 entry[..4].copy_from_slice(&2u32.to_le_bytes());
-                entry[4..8].copy_from_slice(&52u32.to_le_bytes());
+                entry[4..8].copy_from_slice(&((52 + pad) as u32).to_le_bytes());
                 entry[38..40].copy_from_slice(&1u16.to_le_bytes());
-                entry[40..44].copy_from_slice(&PROCESSOR_MASK.to_le_bytes());
+                entry[40..44].copy_from_slice(&processor_mask.to_le_bytes());
             } else {
-                entry[..4].copy_from_slice(&PROCESSOR_MASK.to_le_bytes());
+                entry[..4].copy_from_slice(&processor_mask.to_le_bytes());
                 entry[4..8].copy_from_slice(&2u32.to_le_bytes());
             }
             entry[8] = level;

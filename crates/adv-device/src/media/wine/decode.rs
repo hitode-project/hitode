@@ -92,10 +92,25 @@ impl Worker {
                             return;
                         }
                         wake.signal();
+                        let pool = Arc::new(BufferPool::default());
+                        let mut outputs = vec![None; source.info.tracks.len()];
                         while let Ok(command) = inbox.recv() {
                             let event = match command {
+                                Command::SetOutput(index, out) => {
+                                    if let Some(slot) = outputs.get_mut(index) {
+                                        *slot = (!matches!(out, Output::Compressed)).then_some(out);
+                                    }
+                                    continue;
+                                }
                                 Command::Next(index, compressed) => {
-                                    Event::Sample(index, source.next(index, compressed))
+                                    let mut result = source.next(index, compressed);
+                                    if !compressed
+                                        && let Ok(Some(sample)) = &mut result
+                                        && let Some(Some(out)) = outputs.get(index).copied()
+                                    {
+                                        sample.preconvert(out, &pool);
+                                    }
+                                    Event::Sample(index, result)
                                 }
                                 Command::Seek(time) => Event::Done(source.seek(time)),
                                 _ => unreachable!(),
@@ -153,7 +168,13 @@ impl Worker {
                 };
                 let _ = events.send(Event::Ready(Ok(info)));
                 wake.signal();
+                let pool = Arc::new(BufferPool::default());
+                let mut output: Option<Output> = None;
                 while let Ok(command) = inbox.recv() {
+                    if let Command::SetOutput(_, out) = command {
+                        output = (!matches!(out, Output::Compressed)).then_some(out);
+                        continue;
+                    }
                     let result = (|| match command {
                         Command::Decode(data, pts, duration) => {
                             if decoder.is_none() {
@@ -182,6 +203,9 @@ impl Worker {
                         Ok(frames) => {
                             for mut sample in frames {
                                 sample.stamp(&mut next_pts, nominal);
+                                if let Some(out) = output {
+                                    sample.preconvert(out, &pool);
+                                }
                                 let _ = events.send(Event::Sample(0, Ok(Some(sample))));
                             }
                         }
@@ -216,6 +240,42 @@ impl Worker {
     }
 }
 
+const BUFFER_POOL_MIN_BYTES: usize = 64 * 1024;
+const BUFFER_POOL_CAP: usize = 4;
+
+#[derive(Default)]
+struct BufferPool(Mutex<Vec<Vec<u8>>>);
+
+impl BufferPool {
+    fn take(&self, len: usize) -> Vec<u8> {
+        if len >= BUFFER_POOL_MIN_BYTES
+            && let Ok(mut free) = self.0.lock()
+            && let Some(pos) = free.iter().position(|buf| {
+                buf.capacity() >= len && buf.capacity() <= len.saturating_add(len >> 1)
+            })
+        {
+            let mut buf = free.swap_remove(pos);
+            if buf.len() != len {
+                buf.clear();
+                buf.resize(len, 0);
+            }
+            return buf;
+        }
+        vec![0u8; len]
+    }
+
+    fn put(&self, buf: Vec<u8>) {
+        if buf.capacity() < BUFFER_POOL_MIN_BYTES {
+            return;
+        }
+        if let Ok(mut free) = self.0.lock()
+            && free.len() < BUFFER_POOL_CAP
+        {
+            free.push(buf);
+        }
+    }
+}
+
 pub struct Sample {
     pub pts: i64,
     pub duration: i64,
@@ -226,6 +286,21 @@ enum Data {
     Packet(Vec<u8>),
     Video(frame::Video),
     Audio(frame::Audio),
+    Converted {
+        output: Output,
+        bytes: Vec<u8>,
+        pool: Arc<BufferPool>,
+        fallback: Box<Data>,
+    },
+}
+
+impl Drop for Sample {
+    fn drop(&mut self) {
+        if let Data::Converted { bytes, pool, .. } = &mut self.data {
+            let recycled = std::mem::take(bytes);
+            pool.put(recycled);
+        }
+    }
 }
 
 fn pixel(id: u32) -> Result<format::Pixel, Error> {
@@ -413,9 +488,62 @@ impl Sample {
         }
         *next = self.pts.saturating_add(self.duration);
     }
+
+    fn preconvert(&mut self, output: Output, pool: &Arc<BufferPool>) {
+        if matches!(output, Output::Compressed)
+            || matches!(self.data, Data::Packet(_) | Data::Converted { .. })
+        {
+            return;
+        }
+        let Ok(needed) = self.size(output) else {
+            return;
+        };
+        let mut bytes = pool.take(needed);
+        match self.copy(output, &mut bytes) {
+            Ok(written) => {
+                bytes.truncate(written);
+                let fallback = std::mem::replace(&mut self.data, Data::Packet(Vec::new()));
+                self.data = Data::Converted {
+                    output,
+                    bytes,
+                    pool: Arc::clone(pool),
+                    fallback: Box::new(fallback),
+                };
+            }
+            Err(_) => {
+                pool.put(bytes);
+            }
+        }
+    }
+
+    pub fn bytes(&self, output: Output) -> Option<&[u8]> {
+        match &self.data {
+            Data::Packet(bytes) => Some(bytes.as_slice()),
+            Data::Converted {
+                output: converted,
+                bytes,
+                ..
+            } if *converted == output => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn size(&self, output: Output) -> Result<usize, Error> {
-        match (&self.data, output) {
+        Self::data_size(&self.data, output)
+    }
+
+    fn data_size(data: &Data, output: Output) -> Result<usize, Error> {
+        match (data, output) {
             (Data::Packet(bytes), _) => Ok(bytes.len()),
+            (
+                Data::Converted {
+                    output: converted,
+                    bytes,
+                    ..
+                },
+                requested,
+            ) if *converted == requested => Ok(bytes.len()),
+            (Data::Converted { fallback, .. }, requested) => Self::data_size(fallback, requested),
             (
                 Data::Video(_),
                 Output::Video {
@@ -455,12 +583,33 @@ impl Sample {
             _ => Err(Error::Decode("output does not match the sample".into())),
         }
     }
+
     pub fn copy(&self, output: Output, out: &mut [u8]) -> Result<usize, Error> {
-        let size = self.size(output)?;
+        Self::data_copy(&self.data, output, out)
+    }
+
+    fn data_copy(data: &Data, output: Output, out: &mut [u8]) -> Result<usize, Error> {
+        if let Data::Converted {
+            output: converted,
+            bytes,
+            fallback,
+            ..
+        } = data
+        {
+            if *converted == output {
+                if bytes.len() > out.len() {
+                    return Err(Error::Decode("sample buffer too small".into()));
+                }
+                out[..bytes.len()].copy_from_slice(bytes);
+                return Ok(bytes.len());
+            }
+            return Self::data_copy(fallback, output, out);
+        }
+        let size = Self::data_size(data, output)?;
         if size > out.len() {
             return Err(Error::Decode("sample buffer too small".into()));
         }
-        match (&self.data, output) {
+        match (data, output) {
             (Data::Packet(bytes), _) => out[..size].copy_from_slice(bytes),
             (
                 Data::Video(frame),
@@ -1236,5 +1385,55 @@ mod tests {
         WINE_RESAMPLER.with(|cell| {
             assert!(cell.borrow().len() <= WINE_CONVERTER_CACHE_CAP);
         });
+    }
+
+    // spec: WINE-MEDIA-3, WINE-MEDIA-6
+    #[test]
+    fn worker_preconverts_for_configured_output_and_falls_back_on_mismatch() {
+        let clip = include_bytes!("../../../../adv-runtime/tests/fixtures/media/synthetic.mp4");
+        let wake = WakeEvent::new().unwrap();
+        let worker = Worker::parser(clip.len() as u64, wake.clone()).unwrap();
+        let info = match receive(&worker, &wake, clip) {
+            Event::Ready(info) => info.unwrap(),
+            _ => panic!("expected metadata"),
+        };
+        let video = info
+            .tracks
+            .iter()
+            .position(|track| matches!(track.codec, CodecFormat::Video { .. }))
+            .unwrap();
+        let primary = Output::Video {
+            pixel: 1, // BGRA
+            width: 64,
+            height: 48,
+            align: 4,
+        };
+        let alternate = Output::Video {
+            pixel: 9, // NV12
+            width: 64,
+            height: 48,
+            align: 4,
+        };
+        worker.send(Command::SetOutput(video, primary)).unwrap();
+        worker.send(Command::Next(video, false)).unwrap();
+        let sample = match receive(&worker, &wake, clip) {
+            Event::Sample(index, sample) => {
+                assert_eq!(index, video);
+                sample.unwrap().unwrap()
+            }
+            _ => panic!("expected sample"),
+        };
+        let preconverted = sample
+            .bytes(primary)
+            .expect("worker must preconvert when SetOutput matches");
+        assert_eq!(preconverted.len(), 64 * 48 * 4);
+        assert_eq!(sample.size(primary).unwrap(), preconverted.len());
+
+        // Querying a different Output falls back to the underlying decoded frame.
+        assert!(sample.bytes(alternate).is_none());
+        let mut alt_bytes = vec![0; sample.size(alternate).unwrap()];
+        let copied = sample.copy(alternate, &mut alt_bytes).unwrap();
+        assert_eq!(copied, 4608);
+        assert!((75..=90).contains(&alt_bytes[0]));
     }
 }

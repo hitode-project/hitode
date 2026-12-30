@@ -380,7 +380,8 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })())
 }
 
-fn fixed_record_size(class: u32) -> Option<u32> {
+/// Byte count preceding the name in the supported directory record classes.
+pub fn fixed_record_size(class: u32) -> Option<u32> {
     match class {
         FILE_DIRECTORY_INFORMATION => Some(64),
         FILE_FULL_DIRECTORY_INFORMATION => Some(68),
@@ -478,7 +479,7 @@ fn list(directory: &std::path::Path, mask: Option<&[u16]>) -> Result<Vec<OsStrin
 }
 
 /// Match an NT search expression, including Wine's DOS wildcard tokens.
-fn matches(mask: &[u16], name: &[u16]) -> bool {
+pub fn matches(mask: &[u16], name: &[u16]) -> bool {
     let upper = |c: u16| {
         char::from_u32(c.into())
             .map(|c| c.to_uppercase().next().unwrap_or(c) as u32)

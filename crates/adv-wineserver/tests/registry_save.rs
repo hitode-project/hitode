@@ -347,6 +347,7 @@ fn periodic_save_offloads_without_cache_invalidation_and_flush_persists_atomical
         server_dir: root.join("server"),
         install,
         debug: 0,
+        arch: "win32",
     };
     let mut server = Server::start(&config, &clock).unwrap();
 

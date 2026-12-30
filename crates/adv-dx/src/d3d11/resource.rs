@@ -669,6 +669,38 @@ pub fn upload(gpu: &Gpu, bytes: &[u8], usage: BufferUsage, size: u64) -> Result<
     Ok(buffer)
 }
 
+pub fn can_direct_upload(texture: Texture, image_format: Format) -> bool {
+    !image_format.has_stencil()
+        && !matches!(texture.format().format, 5..=8 | 68 | 69 | 85 | 86 | 115)
+        && transfer_unit(texture, image_format) == u32::from(texture.format().aligned_unit_bytes)
+}
+
+pub fn texture_transfer_from_rows(
+    gpu: &Gpu,
+    region: ImageRegion,
+    row_bytes: u32,
+    rows: u32,
+    layers: u32,
+    fill: impl FnOnce(&mut [u8], u32) -> Result<(), Error>,
+) -> Result<adv_device::gpu::ModernTransfer, Error> {
+    let packing = CopyPitch::new(region.image.desc().format, row_bytes);
+    let total_rows = rows.checked_mul(layers).ok_or(Error::InvalidArgument)?;
+    let mut fill_error = None;
+    let staged = gpu.stage_image_bytes(packing.row, packing.pitch, total_rows, |output| {
+        if let Err(error) = fill(output, packing.pitch) {
+            fill_error = Some(error);
+        }
+    })?;
+    if let Some(error) = fill_error {
+        return Err(error);
+    }
+    Ok(ModernTransfer::UploadStaged {
+        source: staged,
+        rows,
+        destination: region,
+    })
+}
+
 pub fn texture_transfer(
     gpu: &Gpu,
     texture: Texture,

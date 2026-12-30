@@ -18,6 +18,7 @@ mod locale;
 mod probes;
 mod registry;
 pub mod saves;
+pub use crate::codepage::locale;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
@@ -700,16 +701,6 @@ fn new_machine(
 /// What every process of the session starts with but its program.
 const ENVIRONMENT: &[(&str, &str)] = &[("SystemDrive", "C:"), ("SystemRoot", r"C:\windows")];
 
-/// The locale whose ANSI code page is `codepage`: ja-JP for 932, zh-CN for
-/// 936, zh-TW for 950, en-US otherwise.
-pub fn locale(codepage: u32) -> u32 {
-    match codepage {
-        932 => 0x411,
-        936 => 0x804,
-        950 => 0x404,
-        _ => 0x409,
-    }
-}
 /// Default host roots, selecting the portable backend's system discovery.
 #[cfg(target_os = "macos")]
 pub const HOST_FONTS: &str = r"\??\unix\System\Library\Fonts"; // privacy: allow the system font directory

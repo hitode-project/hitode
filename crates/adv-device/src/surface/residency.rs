@@ -51,6 +51,11 @@ impl<I> Residency<I> {
         (self.stamp.0, self.stamp.1, self.gpu_writes)
     }
 
+    /// True when the CPU copy is present and has no unread GPU writes.
+    pub fn cpu_current(&self) -> bool {
+        self.cpu && self.cpu_stale.is_empty()
+    }
+
     pub fn has_cpu(&self) -> bool {
         self.cpu
     }
@@ -80,6 +85,7 @@ impl<I> Residency<I> {
 
     /// Replace every cell on the GPU without preserving the CPU copy.
     pub fn gpu_overwrite(&mut self) {
+        self.gpu_writes += 1;
         if self.gpu.is_some() && self.cpu {
             let size = self.gpu_stale.size();
             self.gpu_stale = Region::empty(size);

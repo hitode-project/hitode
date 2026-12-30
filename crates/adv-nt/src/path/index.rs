@@ -368,6 +368,7 @@ mod tests {
                 server_dir: root.join("server"),
                 install,
                 debug: 0,
+                arch: "win32",
             },
             &Time,
         )

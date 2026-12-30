@@ -378,6 +378,7 @@ dependencies = [
  "libc",
  "log",
  "png 0.17.16",
+ "rustix",
  "unicorn-engine",
 ]
 

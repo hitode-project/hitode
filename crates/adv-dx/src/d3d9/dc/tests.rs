@@ -37,7 +37,7 @@ impl Fixture {
             SurfaceStore::new(
                 4,
                 4,
-                arena,
+                u64::from(arena),
                 1024 * 1024,
                 Snapshot {
                     width: 4,

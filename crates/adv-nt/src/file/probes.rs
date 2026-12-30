@@ -198,6 +198,7 @@ mod tests {
         CloseHandleRequest, CreateFileRequest, GetFileInfoRequest, Request, SetFdDispInfoRequest,
     };
 
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     unsafe extern "C" {
         fn hitode_rmdir(path: *const std::ffi::c_char) -> std::ffi::c_int;
     }
@@ -234,10 +235,13 @@ mod tests {
         probes.insert(revision(), key.clone(), Err(0xc000_0034));
         invalidate_request(SetFdDispInfoRequest::NUMBER);
         assert!(probes.get(&key).is_none());
-        // The server's own removal of a name, such as a delete on close.
-        probes.insert(revision(), key.clone(), Err(0xc000_0034));
-        unsafe { hitode_rmdir(c"/nonexistent-adv-probe".as_ptr()) };
-        assert!(probes.get(&key).is_none());
+        // The embedded server's own removal of a name, such as a delete on close.
+        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        {
+            probes.insert(revision(), key.clone(), Err(0xc000_0034));
+            unsafe { hitode_rmdir(c"/nonexistent-adv-probe".as_ptr()) };
+            assert!(probes.get(&key).is_none());
+        }
         // A probe that a mutation overtook is not kept.
         let since = revision();
         invalidate_syscall("NtDeleteFile");

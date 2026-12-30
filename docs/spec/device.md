@@ -38,6 +38,30 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 **Rule**: Dual copies MUST have disjoint stale regions on the DEV-FRAME-5 cell grid, with empty stale regions for single copies. Access MUST synchronize only stale cells touched by the rectangle. A write MUST mark the other copy stale across its conservative bounds.
 **Verification**: Test
 
+### DEV-FRAME-14 Architecture-width surface addresses
+
+**Rule**: The shared surface store MUST name software pixels with guest addresses wider than 32 bits. A 32-bit guest personality MUST reject a store address that does not fit a 4 GiB window.
+**Verification**: Test
+
+### DEV-FRAME-15 Win64 fronts use the shared store
+
+**Rule**: A Win64 personality MUST adapt GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input onto the shared surface store. Software pixels those fronts publish MUST keep 64-bit guest addresses. Software D3D9 devices MUST retain correctly sized backbuffers, clip clears to the viewport and rebuild both on windowed Reset.
+
+Software D3D9 textured rectangles MUST preserve point-sample positions across repeated, skipped and reversed texels. Standard source-alpha blending MUST modulate the texture by the vertex color before truncating the source and destination contributions separately. In-place blending and buffered blending MUST produce identical bytes, including for white vertex colors and alpha-only fades.
+**Verification**: Test
+
+### DEV-FRAME-16 Win64 DirectDraw software copies
+
+**Rule**: A Win64 DirectDraw software Blt MUST copy the requested source region or fill the destination region with the supplied color. Unsupported effects MUST NOT replace the operation with a fixed color or report a successful copy. A subrectangle lock MUST expose its first pixel and row pitch, excluding Blt until Unlock.
+**Verification**: Test
+
+### DEV-FRAME-17 Win64 D3D9 software surface transfers
+
+**Rule**: UpdateSurface MUST copy matching system-memory RGB pixels into a default-pool surface at the specified point. Point and GPU-backed linear stretching MUST preserve pixels outside the destination rectangle without substituting point sampling when linear filtering is unavailable. Incompatible or locked surfaces MUST fail, and readback MUST preserve the full target without scaling or format conversion.
+
+For single-level software textures, `UpdateTexture` MUST copy dirty pixels from a matching system-memory texture to a default-pool texture on the same device. Locked or incompatible textures MUST fail without clearing pending damage.
+**Verification**: Test
+
 ### DEV-FRAME-6 Full-frame transitions
 
 **Rule**: Writable DirectDraw Unlock MUST damage its locked rectangle, while read-only Unlock MUST NOT publish. Unrestricted locks, palette changes, storage flips, and size/format changes MUST damage the whole surface. Video composition and removal MUST rebuild the full base before unchanged composition.
@@ -46,6 +70,21 @@ If device loss cancels an explicit flush completion, the owner wakes and closes 
 ### DEV-FRAME-7 Software reference comparison
 
 **Rule**: `ADV_VERIFY_SOFTWARE_FRAMES` MUST compare incremental software storage and conversion with full-frame references without changing displayed pixels.
+**Verification**: Test
+
+### DEV-FRAME-20 Win64 virtual window drawing contexts
+
+**Rule**: Ordinary context release MUST preserve the window surface, and paint contexts MUST remain until matching paint completion. Resizing after style changes MUST copy only the overlap of actual surfaces and rebind active window contexts. Destruction MUST retire the window surface, its drawing contexts and its queued messages without retiring other windows.
+**Verification**: Test
+
+### DEV-FRAME-19 Win64 stock brush drawing
+
+**Rule**: Win64 solid stock brushes MUST keep distinct stable identities and draw their selected colors for supported raster operations. Signed coordinates MUST be clipped against the destination and hollow brushes MUST leave existing pixels unchanged. An unsupported raster operation MUST NOT draw a substitute color.
+**Verification**: Test
+
+### DEV-FRAME-18 Windowed D3D9 COPY presentation
+
+**Rule**: Windowed COPY presentation MUST clip translated regions jointly against the backbuffer and window surface, preserving untouched window pixels. Scaled copies MUST use the shared linear sampler or report the unsupported operation.
 **Verification**: Test
 
 ### DEV-FRAME-8 Software frame boundaries
@@ -263,6 +302,17 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Rule**: `SetFX`, `GetObjectInPath` and `AcquireResources` MUST return Windows 11's results, which leave out the I3DL2 reverb. A failed effect MUST remove the whole chain. An effect object MUST keep its parameters while held, refuse any outside the documented limits, and lower filter frequencies to a third of the rate.
 **Verification**: Test
 **Basis**: Windows 11.
+### DEV-AUDIO-17 Win64 secondary PCM buffers
+
+**Rule**: A Win64 software PCM buffer MUST commit unlocked sample bytes to its own shared mixer ring and retain its rate and channel layout. Looping, stopping and seeking MUST operate on that same voice. Classic and extensible mono/stereo PCM (8/16/24/32-bit integer or 32-bit IEEE float) MUST retain their encoding in format queries and in the mixed output.
+
+An extensible format MUST include a complete extension with a supported subtype.
+**Verification**: Test
+
+### DEV-AUDIO-18 Win64 DirectSound position notifications
+
+**Rule**: Win64 DirectSound buffers MUST expose `IDirectSoundNotify` for position notifications. Crossed notification offsets MUST signal the registered guest events.
+**Verification**: Test
 
 ### DEV-AUDIO-5 Owned PCM timing
 

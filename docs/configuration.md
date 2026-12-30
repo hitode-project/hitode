@@ -311,6 +311,12 @@ Launcher defaults are [separate](#runtime).
 
 | Option | Kind | Default |
 |---|---|---|
+| `ADV_AMD64_BENCH_SCALE` | Fixture | `100` percent of the default `amd64_bench` iterations (1 to 1000) |
+| `ADV_AMD64_BENCH_WORKLOADS` | Fixture | All `amd64_bench` workloads |
+| `ADV_WINE64_DIST` | Fixture | Wine64 installation with `lib/wine/x86_64-windows` and `lib/wine/x86_64-unix`; the server runs in-process. Unset: Wine64 session tests skip and are not a pass; set: it must be complete |
+| `HITODE_WIN64_PROFILE` | Diagnostic | Off. Set to `1` for Wine64 timing, JIT block visits and software D3D9 counters. |
+| `--instruction-limit` | Fixture | `1000000` for freestanding AMD64 console probes; cannot be combined with `--wine` |
+| `--env` | Feature | None; repeat to add or override Wine64 guest environment variables (`NAME=VALUE`). Names must be ASCII identifier-shaped; values cannot contain NUL |
 | `--exe` | Feature | Required unless `--program` is given. Also accepted positionally. |
 | `--wine` | Feature | Required: the Wine userland installation the game runs on |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
@@ -321,7 +327,7 @@ Launcher defaults are [separate](#runtime).
 | `--no-tiering` | Diagnostic | Absent. Set to stay at Tier 1 without optimized loops or worker jobs. |
 | `--no-region-linking` | Diagnostic | Absent. Set to return to the dispatcher between regions. |
 | `--sync-compilation` | Diagnostic | Absent. Set to compile on the execution thread. |
-| `--no-code-cache` | Diagnostic | Absent. Set to bypass native cache and image precompilation. |
+| `--no-code-cache` | Diagnostic | Absent. Set to bypass native cache and image precompilation, including the AMD64 code cache in `--data-dir/artifacts/amd64-code/v3`. |
 | `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold |
 | `--codepage` | Feature | `auto`: 936 for marked or mostly GB2312 executables, otherwise 932; `932`, `936` and `950` (Big5) override |
 | `--headless` | Fixture | Off: a host window is shown |

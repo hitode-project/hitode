@@ -781,7 +781,7 @@ fn attach(env: &mut Env<'_>, address: u32, dirty: [i32; 4]) -> Result<Option<(u3
                 store.delete(old);
             }
             let part = adv_device::surface::Surface {
-                pixels: start,
+                pixels: u64::from(start),
                 width,
                 height,
                 pitch: full.0 * 4,
@@ -918,7 +918,7 @@ fn place_planes(
                 let plane = Plane {
                     id: hwnd,
                     source: PlaneSource::Guest {
-                        pixels: surface.pixels,
+                        pixels: u64::from(surface.pixels),
                         pitch: surface.width * 4,
                     },
                     x: left - base_left,
@@ -993,17 +993,27 @@ mod tests {
             cpu,
             MemoryOperations {
                 read: |cpu, at, len| {
+                    let at = adv_device::surface::address32(at)?;
                     let mut bytes = vec![0; len];
                     cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
                     Ok(Cow::Owned(bytes))
                 },
-                write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
+                write: |cpu, at, bytes| {
+                    cpu.write(adv_device::surface::address32(at)?, bytes)
+                        .map_err(|e| e.to_string())
+                },
                 writable: |cpu, at, len| {
+                    let at = adv_device::surface::address32(at)?;
                     adv_abi::guest::check_range(cpu, at, len as u32, Prot::WRITE)
                         .map_err(|e| e.to_string())
                 },
                 copy: |cpu, src, dst, len| {
-                    cpu.copy_memory(src, dst, len).map_err(|e| e.to_string())
+                    cpu.copy_memory(
+                        adv_device::surface::address32(src)?,
+                        adv_device::surface::address32(dst)?,
+                        len,
+                    )
+                    .map_err(|e| e.to_string())
                 },
             },
         )
@@ -1134,7 +1144,12 @@ mod tests {
             .create(4, 2, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
             .unwrap();
         let video_pixels = [10, 20, 30, 255].repeat(8);
-        m.cpu.write(store[video].pixels, &video_pixels).unwrap();
+        m.cpu
+            .write(
+                adv_device::surface::address32(store[video].pixels).unwrap(),
+                &video_pixels,
+            )
+            .unwrap();
         store
             .present(video, &memory(&mut m.cpu), store[video].rect())
             .unwrap();
@@ -1228,17 +1243,27 @@ mod tests {
                 cpu,
                 MemoryOperations {
                     read: |cpu, at, len| {
+                        let at = adv_device::surface::address32(at)?;
                         let mut bytes = vec![0; len];
                         cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
                         Ok(Cow::Owned(bytes))
                     },
-                    write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
+                    write: |cpu, at, bytes| {
+                        cpu.write(adv_device::surface::address32(at)?, bytes)
+                            .map_err(|e| e.to_string())
+                    },
                     writable: |cpu, at, len| {
+                        let at = adv_device::surface::address32(at)?;
                         adv_abi::guest::check_range(cpu, at, len as u32, Prot::WRITE)
                             .map_err(|e| e.to_string())
                     },
                     copy: |cpu, src, dst, len| {
-                        cpu.copy_memory(src, dst, len).map_err(|e| e.to_string())
+                        cpu.copy_memory(
+                            adv_device::surface::address32(src)?,
+                            adv_device::surface::address32(dst)?,
+                            len,
+                        )
+                        .map_err(|e| e.to_string())
                     },
                 },
             )
@@ -1459,7 +1484,12 @@ mod tests {
         frames.update(m.ext.get_mut::<SurfaceStore>());
         assert_eq!(m.ext.get::<SurfaceStore>().presenter.bgra, overlay);
         let store = m.ext.get_mut::<SurfaceStore>();
-        m.cpu.write(store[video].pixels, &[255; 32]).unwrap();
+        m.cpu
+            .write(
+                adv_device::surface::address32(store[video].pixels).unwrap(),
+                &[255; 32],
+            )
+            .unwrap();
         store.present(video, &memory(&mut m.cpu), rect).unwrap();
         frames.update(store);
         assert_eq!(store.presenter.bgra, overlay);
@@ -1591,17 +1621,27 @@ mod tests {
                 cpu,
                 MemoryOperations {
                     read: |cpu, at, len| {
+                        let at = adv_device::surface::address32(at)?;
                         let mut bytes = vec![0; len];
                         cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
                         Ok(Cow::Owned(bytes))
                     },
-                    write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
+                    write: |cpu, at, bytes| {
+                        cpu.write(adv_device::surface::address32(at)?, bytes)
+                            .map_err(|e| e.to_string())
+                    },
                     writable: |cpu, at, len| {
+                        let at = adv_device::surface::address32(at)?;
                         adv_abi::guest::check_range(cpu, at, len as u32, Prot::WRITE)
                             .map_err(|e| e.to_string())
                     },
                     copy: |cpu, src, dst, len| {
-                        cpu.copy_memory(src, dst, len).map_err(|e| e.to_string())
+                        cpu.copy_memory(
+                            adv_device::surface::address32(src)?,
+                            adv_device::surface::address32(dst)?,
+                            len,
+                        )
+                        .map_err(|e| e.to_string())
                     },
                 },
             )

@@ -51,6 +51,7 @@ fn first_thread_gets_ids_and_the_i386_machine() {
         server_dir: root.join("server"),
         install: root.join("install"),
         debug: 0,
+        arch: "win32",
     };
     let mut server = Server::start(&config, &clock).unwrap();
     let socket = server.socket_dir().unwrap();

@@ -245,10 +245,10 @@ mod legacy {
         table: u32,
         allocated: &mut Vec<(Iid, u32)>,
     ) -> Result<u32, CallError> {
-        let pointer = surfaces.alloc(16, memory)?;
+        let pointer = crate::argument::com_ptr(surfaces.alloc(16, memory)?)?;
         allocated.push(([0; 16], pointer));
-        memory.put_u32(pointer, table)?;
-        memory.put_u32(pointer + 4, 0)?;
+        memory.put_u32(u64::from(pointer), table)?;
+        memory.put_u32(u64::from(pointer + 4), 0)?;
         Ok(pointer)
     }
 
@@ -311,7 +311,7 @@ mod legacy {
         })();
         if !matches!(attached, Ok(true)) {
             for (_, pointer) in allocated {
-                surfaces.release(pointer, 16);
+                surfaces.release(u64::from(pointer), 16);
             }
         }
         attached
@@ -461,16 +461,16 @@ mod legacy {
                     forget(draw, objects, &destroyed.interfaces, true);
                 }
                 Object::Light { .. } => (),
-                Object::VertexBuffer { data, size, .. } => surfaces.release(data, size),
+                Object::VertexBuffer { data, size, .. } => surfaces.release(u64::from(data), size),
                 Object::ExecuteBuffer(buffer) => {
                     if buffer.owned {
-                        surfaces.release(buffer.data, buffer.size);
+                        surfaces.release(u64::from(buffer.data), buffer.size);
                     }
                     release(draw, surfaces, objects, buffer.device);
                 }
             }
             for pointer in destroyed.interfaces {
-                surfaces.release(pointer, 16);
+                surfaces.release(u64::from(pointer), 16);
             }
         }
         released.references

@@ -862,6 +862,7 @@ fn notifications(dist: &Path, pe: &Pe, image: &[u8], table: &str) {
             server_dir: root.join("server"),
             install: dist.to_owned(),
             debug: 0,
+            arch: "win32",
         },
         &Clock,
     )

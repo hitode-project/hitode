@@ -8,6 +8,8 @@ mod debug_views;
 pub mod disc;
 mod graphics;
 pub mod reallive;
+pub mod user_core;
+pub mod win64;
 /// The Wine userland: sessions, the host fronts and their drivers.
 #[cfg(unix)]
 pub mod wine;

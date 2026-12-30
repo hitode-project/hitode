@@ -12,10 +12,11 @@ mod socket;
 pub(crate) mod state;
 pub mod volume;
 
-pub use information::{query, set};
+pub use information::{FILE_ATTRIBUTE_TAG_INFORMATION, FILE_NETWORK_OPEN_INFORMATION, query, set};
 pub use io::{
     cancel, cancel_ex, cancel_sync, complete_async, create_mailslot, create_named_pipe,
-    device_control, flush, flush_ex, lock, notify_change, read, read_scatter, unlock, write_gather,
+    device_control, flush, flush_ex, lock, notify_change, read, read_scatter, sync_descriptor,
+    unlock, write_gather,
 };
 pub(crate) use probes::{invalidate_request, invalidate_syscall, revision as probe_revision};
 pub use recent::{ReadSource, RecentReads};
@@ -49,8 +50,8 @@ pub struct Files {
 
 const FILE_SYNCHRONOUS_IO: u32 = 0x30;
 const FD_TYPE_FILE: i32 = 1;
-const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+pub const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
+pub const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
 
 /// NtWriteFile(handle, event, apc, apc_context, *io, *buffer, length,
 /// *offset, *key), synchronous writes only.
@@ -199,9 +200,13 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     }
 }
 
-/// Wine's errno_to_status for host file operations.
 fn write_error() -> status::Status {
-    match std::io::Error::last_os_error().raw_os_error() {
+    host_file_error(&std::io::Error::last_os_error())
+}
+
+/// Wine's errno_to_status for host file operations.
+pub fn host_file_error(error: &std::io::Error) -> status::Status {
+    match error.raw_os_error() {
         Some(libc::EAGAIN) => 0xc000_0043, // STATUS_SHARING_VIOLATION
         Some(libc::EBADF) => status::INVALID_HANDLE,
         Some(libc::EBUSY) => 0x8000_0011,  // STATUS_DEVICE_BUSY
@@ -504,16 +509,34 @@ impl Open {
 }
 
 const FILE_FS_VOLUME_INFORMATION: u32 = 1;
-const FILE_FS_DEVICE_INFORMATION: u32 = 4;
-const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
-const FILE_CASE_PRESERVED_NAMES: u32 = 0x02;
+pub const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+pub const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+pub const FILE_CASE_PRESERVED_NAMES: u32 = 0x02;
 const FILE_PERSISTENT_ACLS: u32 = 0x08;
 /// Every volume's serial number, fixed as the machine's identity is.
 const VOLUME_SERIAL: u32 = 0x4854_4f44;
-const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 0x08;
+pub const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 0x08;
 const FILE_DEVICE_NAMED_PIPE: u32 = 0x11;
 const FILE_DEVICE_NULL: u32 = 0x15;
 const FILE_DEVICE_UNKNOWN: u32 = 0x22;
+
+/// Encode the two ULONG fields of FILE_FS_DEVICE_INFORMATION.
+pub fn volume_device_information(device: u32, characteristics: u32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&device.to_le_bytes());
+    bytes[4..].copy_from_slice(&characteristics.to_le_bytes());
+    bytes
+}
+
+/// Encode FILE_FS_ATTRIBUTE_INFORMATION and its counted UTF-16LE name.
+pub fn volume_attribute_information(flags: u32, max_component: u32, name: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(12 + name.len());
+    for word in [flags, max_component, name.len() as u32] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(name);
+    bytes
+}
 
 /// NtQueryVolumeInformationFile(handle, *io, *buffer, length, class)
 pub fn query_volume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
@@ -561,16 +584,11 @@ fn query_volume_in(
             server::handle_fd(env, handle)?;
             let name: Vec<u8> = "NTFS".encode_utf16().flat_map(u16::to_le_bytes).collect();
             let name = &name[..name.len().min(length as usize - 12)];
-            let mut bytes = Vec::with_capacity(12 + name.len());
-            for word in [
+            volume_attribute_information(
                 FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS,
                 255,
-                name.len() as u32,
-            ] {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            bytes.extend_from_slice(name);
-            bytes
+                name,
+            )
         }
         3 | 7 => {
             let size = if class == 3 { 24 } else { 32 };
@@ -601,10 +619,7 @@ fn query_volume_in(
             let device = device_type(fd.fd);
             drop(fd);
             // No removable or read-only media.
-            [device, 0]
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect()
+            volume_device_information(device, 0).to_vec()
         }
         _ => {
             return Err(Error::Unsupported(format!(
@@ -674,19 +689,33 @@ pub fn query_full_attributes(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             || basic_information(&host, &link, &metadata),
             |entry| entry.basic(),
         );
-        let mut bytes = [0u8; 56];
-        bytes[..32].copy_from_slice(&basic[..32]);
-        if let Some(entry) = volume::mounts(env).metadata(&metadata) {
-            bytes[32..40].copy_from_slice(&entry.allocated.to_le_bytes());
-            bytes[40..48].copy_from_slice(&entry.size.to_le_bytes());
-        } else {
-            bytes[32..40].copy_from_slice(&bundled::allocated(&metadata).to_le_bytes());
-            bytes[40..48].copy_from_slice(&metadata.size().to_le_bytes());
-        }
-        bytes[48..52].copy_from_slice(&basic[32..36]);
+        let (allocated, size) = volume::mounts(env).metadata(&metadata).map_or_else(
+            || (bundled::allocated(&metadata), metadata.size()),
+            |entry| (entry.allocated, entry.size),
+        );
+        let bytes = network_open_information(&basic, allocated, size);
         write_bytes(env, info, &bytes)?;
         Ok(())
     })())
+}
+
+/// Encode FILE_NETWORK_OPEN_INFORMATION using existing basic times and
+/// attributes alongside the queried allocation size and end-of-file offset.
+pub fn network_open_information(basic: &[u8; 40], allocated: u64, size: u64) -> [u8; 56] {
+    let mut bytes = [0; 56];
+    bytes[..32].copy_from_slice(&basic[..32]);
+    bytes[32..40].copy_from_slice(&allocated.to_le_bytes());
+    bytes[40..48].copy_from_slice(&size.to_le_bytes());
+    bytes[48..52].copy_from_slice(&basic[32..36]);
+    bytes
+}
+
+/// Encode FILE_ATTRIBUTE_TAG_INFORMATION from the Windows attributes and tag.
+fn attribute_tag_information(attributes: u32, reparse_tag: u32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&attributes.to_le_bytes());
+    bytes[4..].copy_from_slice(&reparse_tag.to_le_bytes());
+    bytes
 }
 
 /// The host file the OBJECT_ATTRIBUTES at `attributes` name, with its own
@@ -741,16 +770,13 @@ fn probe(
     Ok((host, link, metadata))
 }
 
-/// FILE_BASIC_INFORMATION: creation, access, write and change times, then
-/// the attributes.
-pub(crate) fn basic_information(
-    host: &std::path::Path,
-    link: &std::fs::Metadata,
-    metadata: &std::fs::Metadata,
-) -> [u8; 40] {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+/// Ordinary FILE_BASIC_INFORMATION derived only from an open descriptor's metadata.
+/// Path-only attributes and reparse information are deliberately not inferred.
+pub fn descriptor_basic_information(metadata: &std::fs::Metadata) -> [u8; 40] {
+    use std::os::unix::fs::MetadataExt;
     let ticks = |seconds: i64, nanoseconds: i64| {
-        (seconds + SECONDS_1601_TO_1970) * 10_000_000 + nanoseconds / 100
+        let seconds = i128::from(seconds) + i128::from(SECONDS_1601_TO_1970);
+        i64::try_from(seconds * 10_000_000 + i128::from(nanoseconds) / 100).unwrap_or(0)
     };
     let write = ticks(metadata.mtime(), metadata.mtime_nsec());
     let creation = metadata
@@ -766,7 +792,17 @@ pub(crate) fn basic_information(
         write,
         ticks(metadata.ctime(), metadata.ctime_nsec()),
     ];
+    let attributes = descriptor_attributes(metadata);
+    let mut bytes = [0u8; 40];
+    for (index, time) in times.into_iter().enumerate() {
+        bytes[8 * index..8 * index + 8].copy_from_slice(&time.to_le_bytes());
+    }
+    bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
+    bytes
+}
 
+fn descriptor_attributes(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
     let mut attributes = if metadata.is_dir() {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -775,6 +811,56 @@ pub(crate) fn basic_information(
     if metadata.permissions().mode() & 0o222 == 0 {
         attributes |= FILE_ATTRIBUTE_READONLY;
     }
+    attributes
+}
+
+fn descriptor_data_sizes(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.is_dir() {
+        // No regular data stream or EOF is reported for a directory.
+        (0, 0)
+    } else {
+        (metadata.blocks().saturating_mul(512), metadata.size())
+    }
+}
+
+/// FILE_NETWORK_OPEN_INFORMATION for an existing ordinary file or directory.
+pub fn descriptor_network_open_information(metadata: &std::fs::Metadata) -> [u8; 56] {
+    let (allocated, size) = descriptor_data_sizes(metadata);
+    network_open_information(&descriptor_basic_information(metadata), allocated, size)
+}
+
+/// FILE_ATTRIBUTE_TAG_INFORMATION for a descriptor known not to be a reparse point.
+pub fn descriptor_attribute_tag_information(metadata: &std::fs::Metadata) -> [u8; 8] {
+    attribute_tag_information(descriptor_attributes(metadata), 0)
+}
+
+/// Ordinary FILE_STANDARD_INFORMATION; no volume-specific storage estimate or
+/// pending deletion is inferred from a Unix fd.
+pub fn descriptor_standard_information(metadata: &std::fs::Metadata) -> [u8; 24] {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes = [0; 24];
+    let directory = metadata.is_dir();
+    let links = if directory {
+        1
+    } else {
+        metadata.nlink() as u32
+    };
+    let (allocated, size) = descriptor_data_sizes(metadata);
+    bytes[..8].copy_from_slice(&allocated.to_le_bytes());
+    bytes[8..16].copy_from_slice(&size.to_le_bytes());
+    bytes[16..20].copy_from_slice(&links.to_le_bytes());
+    bytes[21] = u8::from(directory);
+    bytes
+}
+
+pub(crate) fn basic_information(
+    host: &std::path::Path,
+    link: &std::fs::Metadata,
+    metadata: &std::fs::Metadata,
+) -> [u8; 40] {
+    let mut bytes = descriptor_basic_information(metadata);
+    let mut attributes = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
     // A link to a directory is a reparse point.
     if link.file_type().is_symlink() && metadata.is_dir() {
         attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
@@ -786,11 +872,6 @@ pub(crate) fn basic_information(
         .is_some_and(|name| name.as_bytes().starts_with(b".") && name != "." && name != "..")
     {
         attributes |= FILE_ATTRIBUTE_HIDDEN;
-    }
-
-    let mut bytes = [0u8; 40];
-    for (index, time) in times.into_iter().enumerate() {
-        bytes[8 * index..8 * index + 8].copy_from_slice(&time.to_le_bytes());
     }
     bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
     bytes

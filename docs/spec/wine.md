@@ -142,6 +142,11 @@ success from them.
 **Rule**: `NtAreMappedFilesTheSame` MUST succeed for two addresses in one view, and otherwise MUST ask the server whether two image views map one file. A private allocation MUST give `STATUS_CONFLICTING_ADDRESSES`.
 **Verification**: Test
 
+### WINE-SYS-20 Win64 section view provenance
+
+**Rule**: The Win64 section identity query MUST compare retained open-file identities instead of names and MUST NOT claim equality for missing provenance. It MUST report equality for addresses in one known view or in distinct recorded image views of the same file. Ordinary zero-offset data views MUST reject overlap and retire only their own non-executable pages and provenance on unmap.
+**Verification**: Test
+
 ### WINE-SYS-9 Unix stack alignment
 
 **Rule**: A call from the host into Unix-side ELF code MUST start its arguments on a 16-byte boundary, as Wine's system call dispatcher does. Calls into Windows code MUST keep their exact stack.

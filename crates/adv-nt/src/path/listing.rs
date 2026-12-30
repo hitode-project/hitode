@@ -171,17 +171,21 @@ mod tests {
         assert!(!absent(&root, "MISSIN~1.PNG"));
         invalidate(&root.join("missing.png"));
         assert!(!absent(&root, "missing.png"));
-        // The server's creation of a name ends every listing.
-        assert!(is_dir(&root));
-        for _ in 0..LIST_AFTER {
-            absent(&root, "missing.png");
+        // The embedded server's creation of a name ends every listing.
+        // Only Apple and Android builds link that server and its name revision.
+        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        {
+            assert!(is_dir(&root));
+            for _ in 0..LIST_AFTER {
+                absent(&root, "missing.png");
+            }
+            assert!(absent(&root, "missing.png"));
+            unsafe extern "C" {
+                fn hitode_rmdir(path: *const std::ffi::c_char) -> std::ffi::c_int;
+            }
+            unsafe { hitode_rmdir(c"/nonexistent-adv-listing".as_ptr()) };
+            assert!(!absent(&root, "missing.png"));
         }
-        assert!(absent(&root, "missing.png"));
-        unsafe extern "C" {
-            fn hitode_rmdir(path: *const std::ffi::c_char) -> std::ffi::c_int;
-        }
-        unsafe { hitode_rmdir(c"/nonexistent-adv-listing".as_ptr()) };
-        assert!(!absent(&root, "missing.png"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

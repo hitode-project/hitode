@@ -158,6 +158,13 @@ mod mac {
         let mtm = MainThreadMarker::new().expect("main thread");
         let mut window = Window::new("adv macos window test", 320, 240, true).unwrap();
         let native = find_window(mtm, "adv macos window test");
+        let delegate = native.delegate().unwrap();
+        let note = unsafe {
+            NSNotification::notificationWithName_object(
+                &NSString::from_str("test lifecycle"),
+                Some(&native),
+            )
+        };
 
         let (gpu, presenter) = window
             .create_display(false, adv_shell::window::WakeEvent::new().unwrap())
@@ -171,6 +178,9 @@ mod mac {
             ((320.0 * scale) as u32, (240.0 * scale) as u32)
         );
         window.native_canvas((1600, 900)).unwrap();
+        // A resize refreshes occlusion from AppKit. Simulate restoring the
+        // hidden test window before measuring its drawable backing pixels.
+        let _: () = unsafe { msg_send![&*delegate, windowDidDeminiaturize: &*note] };
         let size = native.contentView().unwrap().bounds().size;
         let available = native
             .contentRectForFrameRect(native.screen().unwrap().visibleFrame())
@@ -839,13 +849,6 @@ mod mac {
 
         // Exercise delegate notifications without showing a window, sleeping
         // the machine, or terminating the test process.
-        let delegate = native.delegate().unwrap();
-        let note = unsafe {
-            NSNotification::notificationWithName_object(
-                &NSString::from_str("test lifecycle"),
-                Some(&native),
-            )
-        };
         dispatch(&mut window);
         let _: () = unsafe { msg_send![&*delegate, windowDidMiniaturize: &*note] };
         assert!(inputs(dispatch(&mut window)).contains(&(5, 1, 0)));

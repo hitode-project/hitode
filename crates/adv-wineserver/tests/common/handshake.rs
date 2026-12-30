@@ -133,6 +133,7 @@ pub fn handshake(many_files: bool) {
         server_dir: root.join("server"),
         install,
         debug: 0,
+        arch: "win32",
     };
     let mut server = Server::start(&config, &clock).unwrap();
     // The server refreshes the shared user data clock every 16 ms.

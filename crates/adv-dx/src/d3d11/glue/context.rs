@@ -1228,9 +1228,11 @@ pub(super) fn map_subresource(
         .ok_or(Error::InvalidArgument)?;
     let request = map::Map::admit(resource, subresource, mode, flags)?;
     #[cfg(feature = "gpu")]
-    if let map::Map::Staging { wait, .. } = request {
-        gpu::wait_staging(env, pointer, subresource, wait)?;
-    }
+    let prefetched = if let map::Map::Staging { wait, .. } = request {
+        gpu::wait_staging(env, pointer, subresource, wait)?
+    } else {
+        None
+    };
     #[cfg(not(feature = "gpu"))]
     let _ = request;
     #[cfg(feature = "gpu")]
@@ -1249,8 +1251,7 @@ pub(super) fn map_subresource(
                 env.ext,
                 env.cpu,
                 backing,
-                resource,
-                subresource,
+                (resource, subresource),
                 gpu::Shadow {
                     base,
                     layout,
@@ -1258,13 +1259,19 @@ pub(super) fn map_subresource(
                     text,
                 },
                 parts,
+                prefetched.as_ref(),
             )
             .map_err(|_| map::Error::InvalidArgument)?;
         }
         #[cfg(not(feature = "gpu"))]
         let _ = (base, layout, slice, parts);
         Ok(())
-    })?;
+    });
+    #[cfg(feature = "gpu")]
+    if let Some(prefetched) = prefetched {
+        gpu::recycle_readback(env, pointer, subresource, prefetched);
+    }
+    let mapped = mapped?;
     #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
     gpu::count_map(env.ext, constant_time);
     Ok(mapped)

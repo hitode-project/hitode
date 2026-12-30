@@ -52,6 +52,7 @@ pub mod overlay;
 mod performance;
 mod performance_hint;
 pub mod radial;
+#[cfg(host_view)]
 mod record;
 #[cfg(host_view)]
 mod session;
@@ -59,10 +60,15 @@ mod session;
 mod subtitles;
 #[cfg(host_view)]
 mod text_log;
+#[cfg(host_view)]
 mod text_probes;
 #[cfg(host_view)]
 pub use subtitles::{Subtitle, SubtitleSink};
 
+#[cfg(target_os = "macos")]
+mod macos_host;
+#[cfg(unix)]
+mod win64;
 pub mod window;
 #[cfg(host_view)]
 mod wine;
@@ -75,8 +81,10 @@ pub struct Finished {
     pub exit_code: u8,
     pub summary: adv_report::RunSummary,
     /// What a script wrote to the registry (WINE-SES-11).
+    #[cfg(host_view)]
     pub registry: Option<adv_runtime::wine::session::RegistryReport>,
     /// Portable save locations observed during the run (WINE-SES-16).
+    #[cfg(host_view)]
     pub saves: Option<adv_runtime::wine::session::SaveObservation>,
     /// Font families the game asked for that nothing installed provides,
     /// for the player to supply; never part of a report.
@@ -90,6 +98,7 @@ pub struct RunError {
     pub message: String,
     pub summary: Box<adv_report::RunSummary>,
     /// Portable save locations observed before the error stopped execution.
+    #[cfg(host_view)]
     pub saves: Option<Box<adv_runtime::wine::session::SaveObservation>>,
 }
 
@@ -98,10 +107,12 @@ impl RunError {
         Self {
             message: message.into(),
             summary: Box::new(summary),
+            #[cfg(host_view)]
             saves: None,
         }
     }
 
+    #[cfg(host_view)]
     pub fn with_saves(
         mut self,
         saves: Option<adv_runtime::wine::session::SaveObservation>,
@@ -116,6 +127,7 @@ impl RunError {
         Self {
             message,
             summary,
+            #[cfg(host_view)]
             saves: None,
         }
     }
@@ -348,6 +360,8 @@ pub struct Options {
     pub network: Option<std::sync::Arc<network::Store>>,
     pub install_dir: Option<PathBuf>,
     tuning: Option<adv_report::Tuning>,
+    /// Extra guest environment pairs (`NAME=value`) for Wine64 PEB identity.
+    pub guest_env: Vec<(String, String)>,
     jit: bool,
     /// The Wine installation to run on.
     pub wine: Option<PathBuf>,
@@ -375,6 +389,7 @@ pub struct Options {
     height: u32,
     frames: Option<u64>,
     seconds: Option<f64>,
+    instruction_limit: Option<u64>,
     report: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     trace: Option<PathBuf>,
@@ -392,7 +407,12 @@ pub struct Options {
     pub debug: bool,
     frame_budget: bool,
     pub audio: bool,
+    #[cfg(host_view)]
     codec_kernels: adv_runtime::wine::codec::Mode,
+    #[cfg(unix)]
+    win64_unsupported_option: Option<String>,
+    #[cfg(unix)]
+    win64_jit_requested: bool,
     time_skip: bool,
 }
 
@@ -595,8 +615,8 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --exe PATH              guest executable (also accepted positionally)\n\
   --program PATH          start PATH instead, on the EXE's drives: a DOS path on a\n\
                           --cdrom disc, or a host file; the EXE may then be left out\n\
-  --arguments TEXT        the program's command line after its path\n\
-  --backend jit|interpreter   shared guest backend (default: jit)\n\
+  --arguments TEXT        command line after the image path (--program when set, else the EXE)\n\
+  --backend jit|interpreter   shared guest backend (default: jit on AArch64, with interpreter fallback where JIT is unavailable)\n\
   --row-workers N         additional row helpers, 0 runs batches inline (default: up to 3)\n\
   --no-row-batching       disable proven row batches for comparison\n\
   --no-time-skip           disable startup clock-poll and Ctrl time skipping\n\
@@ -612,17 +632,19 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --hidden                create a hidden host window for frontend tests\n\
   --gpu-software          select a software GPU adapter for diagnostics\n\
   --headless-gpu         opt in to a GPU frontend without a window\n\
-  --wine DIST             the Wine userland installed in DIST (required)\n\
+  --wine DIST             Wine userland in DIST (required for Win32; AMD64 uses Wine64 modules in DIST or DIST/win64)\n\
   --wine-prefix PATH      the Wine prefix games share (default: beside the data dir)\n\
   --d3d9-sm3             opt in to the SM3 capability milestone (default: off)\n\
   --d3d9-shader-cache PATH opt in to a bounded local WGSL disk cache\n\
   --width N --height N    initial guest canvas (default: 640 x 480)\n\
   --frames N              stop after N presented guest frames\n\
   --seconds N             stop after N seconds of host wall time\n\
+  --instruction-limit N   freestanding AMD64 console only; incompatible with --wine (default: 1000000 instructions)\n\
   --data-dir PATH         guest write overlay (default: target/adv-data/<exe>)\n\
   --no-code-cache         troubleshoot startup: bypass native cache and image precompilation\n\
   --cdrom D=PATH          attach a read-only disc image to guest drive D (repeatable)\n\
   --install-dir DIR       back guest C:\\Program Files with DIR, written in place\n\
+  --env NAME=VALUE        add or override a Wine64 guest environment variable (repeatable)\n\
   --report PATH           write a JSON execution report\n\
   --screenshot PATH       write the final frame as PNG\n\
   --trace PATH            write every completed guest API call to a local trace\n\
@@ -677,6 +699,7 @@ impl Options {
             network: None,
             install_dir: None,
             tuning: None,
+            guest_env: Vec::new(),
             jit: true,
             wine: None,
             wine_prefix: None,
@@ -697,6 +720,7 @@ impl Options {
             height: 480,
             frames: None,
             seconds: None,
+            instruction_limit: None,
             report: None,
             screenshot: None,
             trace: None,
@@ -711,7 +735,12 @@ impl Options {
             debug: false,
             frame_budget: false,
             audio: false,
+            #[cfg(host_view)]
             codec_kernels: adv_runtime::wine::codec::Mode::Native,
+            #[cfg(unix)]
+            win64_unsupported_option: None,
+            #[cfg(unix)]
+            win64_jit_requested: false,
             time_skip: true,
         }
     }
@@ -759,6 +788,30 @@ impl Options {
         let mut arguments = None;
         let mut options = Self::with(None, PathBuf::new());
         while let Some(arg) = args.next() {
+            // Freestanding AMD64 console allowlist. `--codepage` is shared with
+            // Wine64 so it is not recorded here; freestanding still rejects it
+            // in win64::run_console when a non-auto value is set.
+            #[cfg(unix)]
+            if arg.starts_with('-')
+                && !matches!(
+                    arg.as_str(),
+                    "--help"
+                        | "-h"
+                        | "--exe"
+                        | "--headless"
+                        | "--backend"
+                        | "--seconds"
+                        | "--instruction-limit"
+                        | "--report"
+                        | "--wine"
+                        | "--wine-prefix"
+                        | "--data-dir"
+                        | "--codepage"
+                )
+                && options.win64_unsupported_option.is_none()
+            {
+                options.win64_unsupported_option = Some(arg.clone());
+            }
             let mut value = || args.next().ok_or_else(|| format!("{arg} requires a value"));
             match arg.as_str() {
                 "--help" | "-h" => {
@@ -798,12 +851,24 @@ impl Options {
                 }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
+                "--env" => {
+                    let pair = value()?;
+                    let (name, value) = pair.split_once('=').ok_or("--env requires NAME=VALUE")?;
+                    if name.is_empty() {
+                        return Err("--env requires a non-empty NAME".into());
+                    }
+                    options.guest_env.push((name.to_owned(), value.to_owned()));
+                }
                 "--no-time-skip" => options.time_skip = false,
                 "--backend" => {
                     options.jit = match value()?.as_str() {
                         "jit" => true,
                         "interpreter" => false,
                         other => return Err(format!("unknown backend: {other}")),
+                    };
+                    #[cfg(unix)]
+                    {
+                        options.win64_jit_requested = options.jit;
                     }
                 }
                 "--codepage" => {
@@ -823,6 +888,8 @@ impl Options {
                     }
                     options.row_workers = Some(workers);
                 }
+                #[cfg(not(host_view))]
+                "--codec-kernels" => return Err("--codec-kernels requires a Wine session".into()),
                 "--no-row-batching" => options.row_batching = false,
                 "--compile" => {
                     options.compile_strategy = match value()?.as_str() {
@@ -849,6 +916,7 @@ impl Options {
                 "--frame-budget" => options.frame_budget = true,
                 "--audio" => options.audio = true,
                 "--width" => options.width = value()?.parse().map_err(|_| "invalid width")?,
+                #[cfg(host_view)]
                 "--codec-kernels" => {
                     options.codec_kernels = match value()?.as_str() {
                         "guest" => adv_runtime::wine::codec::Mode::Guest,
@@ -863,6 +931,13 @@ impl Options {
                 }
                 "--seconds" => {
                     options.seconds = Some(value()?.parse().map_err(|_| "invalid time limit")?)
+                }
+                "--instruction-limit" => {
+                    let limit: u64 = value()?.parse().map_err(|_| "invalid instruction limit")?;
+                    if limit == 0 {
+                        return Err("instruction limit must be greater than zero".into());
+                    }
+                    options.instruction_limit = Some(limit);
                 }
                 "--report" => options.report = Some(value()?.into()),
                 "--screenshot" => options.screenshot = Some(value()?.into()),
@@ -883,11 +958,11 @@ impl Options {
         }
         options.exe = exe;
         if let Some(arguments) = arguments {
-            options
-                .program
-                .as_mut()
-                .ok_or("--arguments requires --program")?
-                .arguments = arguments;
+            if let Some(program) = options.program.as_mut() {
+                program.arguments = arguments;
+            } else {
+                options.main_arguments = arguments;
+            }
         }
         #[cfg(not(any(host_view, feature = "gpu")))]
         if options.headless_gpu || options.d3d9_sm3 || options.d3d9_shader_cache.is_some() {
@@ -895,6 +970,9 @@ impl Options {
         }
         if options.headless_gpu && !options.headless {
             return Err("--headless-gpu requires --headless".into());
+        }
+        if options.instruction_limit.is_some() && options.wine.is_some() {
+            return Err("--instruction-limit is for freestanding AMD64 consoles and cannot be used with --wine".into());
         }
         if options.text_probes.is_some() && options.text_log.is_none() {
             return Err("--text-probes requires --text-log".into());
@@ -927,6 +1005,104 @@ impl Options {
             return Err("--frames must be positive".into());
         }
         Ok(Some(options))
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::Options;
+
+    // spec: EXEC-AMD64-17 EXEC-AMD64-60
+    #[test]
+    fn instruction_limit_is_console_only_regardless_of_argument_order() {
+        let parse = |args: &[&str]| Options::parse_args(args.iter().map(|s| (*s).to_owned()));
+        for args in [
+            ["game.exe", "--wine", "dist", "--instruction-limit", "12"],
+            ["game.exe", "--instruction-limit", "12", "--wine", "dist"],
+        ] {
+            let error = parse(&args).err().expect("conflicting modes must fail");
+            assert!(error.contains("--instruction-limit") && error.contains("--wine"));
+        }
+        let console = parse(&["game.exe", "--instruction-limit", "12"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(console.instruction_limit, Some(12));
+        let wine = parse(&["game.exe", "--wine", "dist"]).unwrap().unwrap();
+        assert!(wine.wine.is_some() && wine.instruction_limit.is_none());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn arguments_apply_to_main_exe_or_program() {
+        let parse = |args: &[&str]| Options::parse_args(args.iter().map(|s| (*s).to_owned()));
+        let main = parse(&["game.exe", "--arguments", "--safe"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(main.main_arguments, "--safe");
+        assert!(main.program.is_none());
+        let program = parse(&["game.exe", "--program", "setup.exe", "--arguments", "/S"])
+            .unwrap()
+            .unwrap();
+        assert!(program.main_arguments.is_empty());
+        assert_eq!(
+            program.program.as_ref().map(|p| p.arguments.as_str()),
+            Some("/S")
+        );
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn codepage_is_not_recorded_as_win64_unsupported() {
+        let options = Options::parse_args(
+            ["game.exe", "--wine", "dist", "--codepage", "936"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.codepage, Some(936));
+        #[cfg(unix)]
+        assert!(options.win64_unsupported_option.is_none());
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn invalid_codepage_is_rejected_at_the_cli() {
+        let error = Options::parse_args(
+            ["game.exe", "--codepage", "1252"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .err()
+        .expect("invalid --codepage must fail parse");
+        assert!(error.contains("--codepage"), "{error}");
+    }
+
+    // spec: EXEC-AMD64-60
+    #[test]
+    fn wine64_shared_diagnostic_flags_parse() {
+        assert!(
+            !super::HELP.contains("no-op on Wine64"),
+            "HELP must not mark implemented Wine64 flags as no-ops"
+        );
+        let options = Options::parse_args(
+            [
+                "fixture.exe",
+                "--wine",
+                "dist",
+                "--no-time-skip",
+                "--no-code-cache",
+                "--frames",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!options.time_skip);
+        assert!(options.no_code_cache);
+        assert_eq!(options.frames, Some(2));
     }
 }
 
@@ -1573,18 +1749,28 @@ fn write_report(path: &std::path::Path, report: &str, cpu: &impl Engine) -> Resu
 }
 
 fn run(options: Options) -> Result<u8, String> {
+    #[cfg(unix)]
+    if let Some(code) = win64::run(&options)? {
+        return Ok(code);
+    }
     if options.frame_budget && !options.headless {
         return Err("--frame-budget requires headless execution".into());
     }
-    let Some(dist) = options.wine.clone() else {
+    let Some(root) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
+    #[cfg(unix)]
+    let dist = adv_runtime::win64::resolve_wine_dist(&root, false).unwrap_or(root);
+    #[cfg(not(unix))]
+    let dist = root;
     #[cfg(any(target_os = "macos", target_os = "android"))]
     if options.headless {
         return wine::run(&options, &dist);
     }
     #[cfg(target_os = "macos")]
     {
+        let mut options = options;
+        options.wine = Some(dist);
         session::run_cli(options)
     }
     #[cfg(not(target_os = "macos"))]

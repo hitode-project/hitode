@@ -8,10 +8,55 @@ use frames::{Snapshot, Store, frame_mailbox};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+// spec: DEV-FRAME-18
+#[test]
+fn translated_rectangles_preserve_offsets_and_bound_both_surfaces() {
+    use adv_device::surface::translated_rects;
+    let pair = translated_rects([-2, 1, 5, 7], [1, -1, 8, 5], (4, 6), (6, 4));
+    assert_eq!(
+        pair,
+        Some((
+            Rect {
+                x: 0,
+                y: 2,
+                w: 3,
+                h: 4
+            },
+            Rect {
+                x: 3,
+                y: 0,
+                w: 3,
+                h: 4
+            }
+        ))
+    );
+    assert_eq!(
+        translated_rects([0, 0, 4, 4], [-8, -8, -4, -4], (4, 4), (4, 4)),
+        None
+    );
+    assert_eq!(
+        translated_rects([0, 0, 4, 4], [0, 0, 3, 4], (4, 4), (4, 4)),
+        None
+    );
+    let pair = translated_rects(
+        [i32::MIN, 0, i32::MAX, 1],
+        [i32::MIN, 0, i32::MAX, 1],
+        (3, 1),
+        (3, 1),
+    );
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: 3,
+        h: 1,
+    };
+    assert_eq!(pair, Some((full, full)));
+}
+
 struct Memory {
     bytes: Vec<u8>,
     owned_reads: bool,
-    denied: Option<(u32, usize)>,
+    denied: Option<(u64, usize)>,
 }
 
 impl Memory {
@@ -24,7 +69,7 @@ impl Memory {
     }
 }
 impl SurfaceMemory for Memory {
-    fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+    fn read(&self, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, String> {
         let data = self
             .bytes
             .get(addr as usize..addr as usize + len)
@@ -35,12 +80,12 @@ impl SurfaceMemory for Memory {
             Cow::Borrowed(data)
         })
     }
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         self.writable(addr, data.len())?;
         self.bytes[addr as usize..addr as usize + data.len()].copy_from_slice(data);
         Ok(())
     }
-    fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+    fn writable(&self, addr: u64, len: usize) -> Result<(), String> {
         self.read(addr, len)?;
         if let Some((start, count)) = self.denied
             && (addr as usize) < start as usize + count
@@ -50,7 +95,7 @@ impl SurfaceMemory for Memory {
         }
         Ok(())
     }
-    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+    fn copy(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
         self.read(src, len)?;
         self.writable(dst, len)?;
         self.bytes
@@ -591,16 +636,16 @@ fn headless_foreground_handoff_keeps_deferred_capture_and_frame_sequence() {
 fn segmented_storage_reuses_deleted_blocks_and_rolls_back_initialization_failure() {
     struct FailedWrite<'a>(&'a mut Memory);
     impl SurfaceMemory for FailedWrite<'_> {
-        fn read(&self, address: u32, length: usize) -> Result<Cow<'_, [u8]>, String> {
+        fn read(&self, address: u64, length: usize) -> Result<Cow<'_, [u8]>, String> {
             self.0.read(address, length)
         }
-        fn writable(&self, address: u32, length: usize) -> Result<(), String> {
+        fn writable(&self, address: u64, length: usize) -> Result<(), String> {
             self.0.writable(address, length)
         }
-        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), String> {
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), String> {
             Err("authored write failure".into())
         }
-        fn copy(&mut self, source: u32, destination: u32, length: usize) -> Result<(), String> {
+        fn copy(&mut self, source: u64, destination: u64, length: usize) -> Result<(), String> {
             self.0.copy(source, destination, length)
         }
     }
@@ -680,7 +725,7 @@ fn pattern(s: &Store, id: u32, m: &mut Memory) {
         let padding = surface.pitch - surface.width * surface.format.bytes();
         if padding != 0 {
             m.write(
-                surface.row(0, y) + surface.width * surface.format.bytes(),
+                surface.row(0, y) + u64::from(surface.width * surface.format.bytes()),
                 &[0xcc; 3][..padding as usize],
             )
             .unwrap();
@@ -2162,11 +2207,14 @@ fn window_planes_cover_the_base_and_expose_it_again_without_a_base_draw() {
     s.set_frame_mailbox(producer, adv_sync::WakeEvent::new().unwrap());
     // A 4x3 window whose rows hold their column and row, two pixels of
     // which lie left of the base.
-    let window = 40000;
+    let window = 40000u64;
     for y in 0..3u32 {
         for x in 0..4u32 {
-            m.write(window + y * 16 + x * 4, &[0xf0 | x as u8, y as u8, 0, 0xff])
-                .unwrap();
+            m.write(
+                window + u64::from(y * 16 + x * 4),
+                &[0xf0 | x as u8, y as u8, 0, 0xff],
+            )
+            .unwrap();
         }
     }
     let plane = adv_device::surface::Plane {
@@ -2242,7 +2290,7 @@ fn layered_planes_blend_premultiplied_alpha_over_base() {
     s.flush(&m, FlushReason::Immediate).unwrap();
     let _ = consumer.update();
 
-    let layer_pixels = 40000;
+    let layer_pixels = 40000u64;
     // Pixel 0: transparent black; Pixel 1: half-opaque premultiplied red (128, a=128).
     m.write(layer_pixels, &[0, 0, 0, 0, 0, 0, 128, 128])
         .unwrap();
@@ -2289,7 +2337,7 @@ fn layered_planes_blend_premultiplied_alpha_over_rgb565_base() {
     s.flush(&m, FlushReason::Immediate).unwrap();
     let _ = consumer.update();
 
-    let layer_pixels = 40000;
+    let layer_pixels = 40000u64;
     // Pixel 0: transparent black; Pixel 1: half-opaque premultiplied red (128, a=128).
     m.write(layer_pixels, &[0, 0, 0, 0, 0, 0, 128, 128])
         .unwrap();
@@ -2317,5 +2365,62 @@ fn layered_planes_blend_premultiplied_alpha_over_rgb565_base() {
     assert_eq!(
         out.bgra,
         vec![255, 0, 0, 0, blended[0], blended[1], blended[2], 0]
+    );
+}
+
+struct HighMemory {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl HighMemory {
+    fn range(&self, addr: u64, len: usize) -> Result<std::ops::Range<usize>, String> {
+        let start = usize::try_from(addr.checked_sub(self.base).ok_or("read bounds")?)
+            .map_err(|_| "read bounds".to_string())?;
+        let end = start.checked_add(len).ok_or("read bounds")?;
+        if end > self.bytes.len() {
+            return Err("read bounds".into());
+        }
+        Ok(start..end)
+    }
+}
+
+impl SurfaceMemory for HighMemory {
+    fn read(&self, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        Ok(Cow::Borrowed(&self.bytes[self.range(addr, len)?]))
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let range = self.range(addr, data.len())?;
+        self.bytes[range].copy_from_slice(data);
+        Ok(())
+    }
+    fn writable(&self, addr: u64, len: usize) -> Result<(), String> {
+        self.range(addr, len).map(|_| ())
+    }
+    fn copy(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
+        let data = self.read(src, len)?.into_owned();
+        self.write(dst, &data)
+    }
+}
+
+// spec: DEV-FRAME-14
+#[test]
+fn shared_store_names_software_pixels_above_the_32_bit_window() {
+    use adv_device::surface::{PixelFormat, SurfaceStore, address32};
+    let base = 0x1_0000_0000;
+    let mut memory = HighMemory {
+        base,
+        bytes: vec![0; 65536],
+    };
+    let mut store = SurfaceStore::new(2, 2, base, 65536, Default::default()).unwrap();
+    let id = store
+        .create(2, 2, false, PixelFormat::Bgra32, &mut memory)
+        .unwrap();
+    assert!(store[id].pixels >= base);
+    assert!(address32(store[id].pixels).is_err());
+    memory.write(store[id].pixels, &[9, 8, 7, 6]).unwrap();
+    assert_eq!(
+        memory.read(store[id].pixels, 4).unwrap().as_ref(),
+        &[9, 8, 7, 6]
     );
 }

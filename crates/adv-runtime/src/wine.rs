@@ -26,7 +26,7 @@ pub use video::media_diagnostics;
 
 mod class;
 mod dmsynth;
-mod fonts;
+pub(crate) mod fonts;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod musica;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]

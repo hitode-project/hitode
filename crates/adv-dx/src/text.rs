@@ -177,18 +177,18 @@ pub(crate) fn rect_map(destination: Rect, source: Rect) -> Option<Map> {
     })
 }
 
-/// The guest pixels of a DirectDraw surface, top row first.
-pub(crate) fn surface(surface: &Surface) -> Store {
+/// The guest pixels of a DirectDraw surface, top row first. A 32-bit
+/// personality cannot name a store address outside its 4 GiB window.
+pub(crate) fn surface(surface: &Surface) -> Option<Store> {
     let [pitch, rows] = [surface.pitch, surface.height].map(|v| v as i32);
+    let pixels = adv_device::surface::address32(surface.pixels).ok()?;
     let (bits, stride) = if surface.bottom_up {
-        let last = surface
-            .pixels
-            .wrapping_add((rows.max(1) - 1) as u32 * surface.pitch);
+        let last = pixels.wrapping_add((rows.max(1) - 1) as u32 * surface.pitch);
         (last, -pitch)
     } else {
-        (surface.pixels, pitch)
+        (pixels, pitch)
     };
-    Store::Memory(Plane {
+    Some(Store::Memory(Plane {
         bits,
         stride,
         bpp: match surface.format {
@@ -198,7 +198,7 @@ pub(crate) fn surface(surface: &Surface) -> Store {
         },
         origin: [0, 0],
         size: [surface.width as i32, rows],
-    })
+    }))
 }
 
 /// A move a DirectDraw call made, which its front notes once the call returns.
@@ -214,14 +214,14 @@ pub(crate) struct SurfaceMove {
 
 impl SurfaceMove {
     /// The screen showing `rect` of `surface`, the primary, unscaled.
-    pub(crate) fn shown(surface: &Surface, rect: Rect) -> Self {
-        Self {
+    pub(crate) fn shown(surface: &Surface, rect: Rect) -> Option<Self> {
+        Some(Self {
             kind: MoveKind::Present,
             destination: None,
             rect,
-            source: self::surface(surface),
+            source: self::surface(surface)?,
             map: Some(Map::offset(0, 0)),
-        }
+        })
     }
 
     /// Note the move, naming the screen by `window`; without one it is dropped.

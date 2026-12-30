@@ -37,8 +37,7 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
                     env.ext,
                     env.cpu,
                     &backing,
-                    resource,
-                    0,
+                    (resource, 0),
                     gpu::Shadow {
                         base,
                         layout,
@@ -46,6 +45,7 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
                         text,
                     },
                     parts,
+                    None,
                 )?;
             }
             Ok::<_, Error>(())
@@ -138,6 +138,7 @@ pub(super) fn release(env: &mut Env<'_>) -> Outcome {
                                 .mapping()
                                 .unwrap();
                             storage.cpu_access(0, Access::Write, |_, _, _| Ok::<_, Error>(()))?;
+                            storage.shadow_written(0);
                             gpu::staging_access(env, pointer, resource, 0, &backing, Access::Read)
                         });
                     let mut released = table.release(&mut env.sys.objects, pointer);

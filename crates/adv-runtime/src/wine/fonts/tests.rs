@@ -395,7 +395,7 @@ fn ansi_text_decodes_through_the_code_page_windows_uses() {
 #[test]
 fn traditional_chinese_sessions_use_big5_as_the_ansi_code_page() {
     let (mut machine, _, _) = fixture();
-    let locale = crate::wine::session::locale(950);
+    let locale = crate::codepage::locale(950);
     assert_eq!(locale, 0x404);
     install(
         &mut machine,

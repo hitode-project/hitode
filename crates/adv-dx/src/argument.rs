@@ -57,6 +57,11 @@ impl CallError {
     }
 }
 
+/// Convert a shared-store address into the 32-bit COM pointer this front uses.
+pub fn com_ptr(addr: u64) -> Result<u32, CallError> {
+    adv_device::surface::address32(addr).map_err(CallError::from)
+}
+
 /// Surface-memory access to caller-supplied pointers.
 pub trait Arguments {
     fn arg_read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, CallError>;
@@ -67,15 +72,17 @@ pub trait Arguments {
 
 impl<M: SurfaceMemory + ?Sized> Arguments for M {
     fn arg_read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, CallError> {
-        self.read(addr, len).map_err(CallError::Argument)
+        self.read(u64::from(addr), len).map_err(CallError::Argument)
     }
     fn arg_u32(&self, addr: u32) -> Result<u32, CallError> {
-        self.u32(addr).map_err(CallError::Argument)
+        self.u32(u64::from(addr)).map_err(CallError::Argument)
     }
     fn arg_write(&mut self, addr: u32, data: &[u8]) -> Result<(), CallError> {
-        self.write(addr, data).map_err(CallError::Argument)
+        self.write(u64::from(addr), data)
+            .map_err(CallError::Argument)
     }
     fn arg_put_u32(&mut self, addr: u32, value: u32) -> Result<(), CallError> {
-        self.put_u32(addr, value).map_err(CallError::Argument)
+        self.put_u32(u64::from(addr), value)
+            .map_err(CallError::Argument)
     }
 }

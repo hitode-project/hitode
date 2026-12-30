@@ -6,17 +6,13 @@ use crate::{
 use adv_runtime::{DialogEvent, DialogSet, MenuBar, MenuEvent, MenuItem};
 use adv_sync::{WakeEvent, input::KeyState, spsc};
 #[cfg(target_os = "macos")]
-use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
+use objc2::{MainThreadMarker, rc::Retained};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::NSApplication;
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::{
-    CFAbsoluteTimeGetCurrent, CFFileDescriptor, CFFileDescriptorContext, CFOptionFlags, CFRetained,
-    CFRunLoop, CFRunLoopSource, CFRunLoopTimer, CFRunLoopTimerContext,
-    kCFFileDescriptorReadCallBack, kCFRunLoopCommonModes,
+    CFFileDescriptor, CFOptionFlags, CFRetained, CFRunLoopTimer, kCFFileDescriptorReadCallBack,
 };
-#[cfg(target_os = "macos")]
-use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 #[cfg(target_os = "macos")]
 use std::{ffi::c_void, time::Duration};
@@ -24,11 +20,7 @@ use std::{ffi::c_void, time::Duration};
 pub struct Session {
     driver: Rc<Driver>,
     #[cfg(target_os = "macos")]
-    descriptor: CFRetained<CFFileDescriptor>,
-    #[cfg(target_os = "macos")]
-    source: CFRetained<CFRunLoopSource>,
-    #[cfg(target_os = "macos")]
-    timer: CFRetained<CFRunLoopTimer>,
+    _bridge: crate::macos_host::RunLoopBridge,
 }
 type OnFinished = Box<dyn FnOnce(Result<Finished, RunError>)>;
 
@@ -156,7 +148,7 @@ struct Driver {
     #[cfg(mobile)]
     main_loop: RefCell<Option<platform::MainLoop>>,
     #[cfg(target_os = "macos")]
-    activity: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    _activity: crate::macos_host::AppNapGuard,
     view: View,
     ui: RefCell<Option<frontend::Ui>>,
     #[cfg(target_os = "android")]
@@ -431,10 +423,7 @@ impl Session {
             #[cfg(mobile)]
             main_loop: RefCell::new(None),
             #[cfg(target_os = "macos")]
-            activity: NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-                &NSString::from_str("Guest execution and audio playback"),
-            ),
+            _activity: crate::macos_host::AppNapGuard::begin_guest_execution(),
             view,
             wake: ui.wake(),
             ui: RefCell::new(Some(ui)),
@@ -486,50 +475,18 @@ impl Session {
         #[cfg(target_os = "macos")]
         {
             let info = Rc::as_ptr(&driver) as *mut c_void;
-            let context = CFFileDescriptorContext {
-                version: 0,
-                info,
-                retain: None,
-                release: None,
-                copyDescription: None,
-            };
-            // The Session retains Driver and invalidates both sources before dropping it.
-            let descriptor = unsafe {
-                CFFileDescriptor::new(
-                    None,
+            // SAFETY: Session retains Driver and drops `_bridge` (invalidating
+            // both sources) before Driver is released.
+            let bridge = unsafe {
+                crate::macos_host::RunLoopBridge::attach(
                     driver.wake.as_raw_fd(),
-                    false,
-                    Some(wake_callback),
-                    &context,
+                    info,
+                    wake_callback,
+                    timer_callback,
+                    crate::macos_host::TimerSchedule::OnDemand,
                 )
-            }
-            .ok_or("CFFileDescriptorCreate failed")?;
-            let source = CFFileDescriptor::new_run_loop_source(None, Some(&descriptor), 0)
-                .ok_or("CFFileDescriptorCreateRunLoopSource failed")?;
-            let mut context = CFRunLoopTimerContext {
-                version: 0,
-                info,
-                retain: None,
-                release: None,
-                copyDescription: None,
-            };
-            let timer = unsafe {
-                CFRunLoopTimer::new(
-                    None,
-                    f64::MAX,
-                    f64::MAX,
-                    0,
-                    0,
-                    Some(timer_callback),
-                    &mut context,
-                )
-            }
-            .ok_or("CFRunLoopTimerCreate failed")?;
-            *driver.timer.borrow_mut() = Some(timer.clone());
-            let run_loop = CFRunLoop::main().ok_or("no main run loop")?;
-            run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-            run_loop.add_timer(Some(&timer), unsafe { kCFRunLoopCommonModes });
-            descriptor.enable_call_backs(kCFFileDescriptorReadCallBack);
+            }?;
+            *driver.timer.borrow_mut() = Some(bridge.timer());
             let weak = Rc::downgrade(&driver);
             driver.view.start_frame_clock(Rc::new(move || {
                 if let Some(driver) = weak.upgrade() {
@@ -539,9 +496,7 @@ impl Session {
             }));
             Ok(Self {
                 driver,
-                descriptor,
-                source,
-                timer,
+                _bridge: bridge,
             })
         }
     }
@@ -1013,14 +968,8 @@ impl Driver {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some(timer) = self.timer.borrow().as_ref()
-            && timer.is_valid()
-        {
-            let date = next.map_or(f64::MAX, |next| {
-                CFAbsoluteTimeGetCurrent()
-                    + next.saturating_duration_since(Instant::now()).as_secs_f64()
-            });
-            timer.set_next_fire_date(date);
+        if let Some(timer) = self.timer.borrow().as_ref() {
+            crate::macos_host::set_timer_deadline(timer, next);
         }
     }
 }
@@ -1060,12 +1009,7 @@ impl Drop for Session {
         #[cfg(mobile)]
         self.driver.main_loop.borrow_mut().take();
         #[cfg(target_os = "macos")]
-        {
-            self.driver.view.stop_frame_clock();
-            self.timer.invalidate();
-            self.descriptor.invalidate();
-            self.source.invalidate();
-        }
+        self.driver.view.stop_frame_clock();
     }
 }
 impl Drop for Driver {
@@ -1076,10 +1020,6 @@ impl Drop for Driver {
             let _ = execution.join();
         }
         self.service.get_mut().shutdown();
-        #[cfg(target_os = "macos")]
-        unsafe {
-            NSProcessInfo::processInfo().endActivity(&self.activity);
-        }
     }
 }
 
@@ -1113,10 +1053,7 @@ pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
             *output.borrow_mut() = Some(value);
             closing.borrow().finish_termination();
             let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-            app.stop(None);
-            if let Some(event) = crate::window::macos::wake_event() {
-                app.postEvent_atStart(&event, false);
-            }
+            crate::macos_host::stop_app_run_loop(&app);
         }),
         None,
         projection,

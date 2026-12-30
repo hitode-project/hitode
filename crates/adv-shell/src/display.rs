@@ -190,6 +190,14 @@ impl Ui {
         self.shared.refreshes.fetch_add(1, Ordering::Relaxed);
         self.shared.settings.lock().unwrap().poke();
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresher(&self) -> impl Fn() + 'static {
+        let shared = self.shared.clone();
+        move || {
+            shared.refreshes.fetch_add(1, Ordering::Relaxed);
+            shared.settings.lock().unwrap().poke();
+        }
+    }
     pub fn trim(&mut self) {
         let mut m = self.shared.settings.lock().unwrap();
         m.trim = true;
@@ -239,6 +247,55 @@ impl Startup {
             Box::new(self.presenter),
         )
         .map_err(|e| format!("display start: {e}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn present_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        serial: u64,
+    ) -> Result<(), String> {
+        let pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "display pitch overflow".to_owned())?;
+        let slot = adv_device::frame::Slot::new(
+            &self.device,
+            width,
+            height,
+            pitch,
+            adv_device::frame::PixelFormat::Bgra32,
+        )
+        .map_err(|e| format!("display slot: {e}"))?;
+        let len = pixels.len();
+        // SAFETY: newly allocated shared slot has no in-flight GPU reads yet.
+        let dst = unsafe {
+            slot.buffer()
+                .mapped()
+                .ok_or_else(|| "display slot not mapped".to_owned())?
+                .as_mut()
+        };
+        if len > dst.len() {
+            return Err("display frame exceeds slot buffer".to_owned());
+        }
+        dst[..len].copy_from_slice(pixels);
+        slot.buffer().flush(std::iter::once(0..len as u64));
+        let frame = adv_device::frame::Frame {
+            base: adv_device::frame::Base::Software {
+                slot,
+                format: adv_device::frame::PixelFormat::Bgra32,
+                palette: None,
+                damage: adv_device::frame::Region::whole((width, height)),
+            },
+            video: Arc::from([]),
+            windows: Arc::from([]),
+            serial,
+            published_at: std::time::Instant::now(),
+        };
+        adv_device::frame::Presenter::present(&mut self.presenter, &mut self.queue, frame);
+        Ok(())
     }
 }
 struct Presenter {

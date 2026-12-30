@@ -2263,3 +2263,120 @@ fn batched_download_preserves_multiple_disjoint_dirty_rects() {
     }
     assert_eq!(method(&mut machine, context, 15, &[staging, 0]), 0);
 }
+
+// spec: GFX-REC-7, GFX-RES-1
+#[test]
+fn staging_mirror_and_prefetched_readback_track_gpu_writes_including_shared_aliases() {
+    let mut machine = machine();
+    let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
+    machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+    let (device_a, context_a) = create(&mut machine, 1, 0, &[0xb000]);
+    let (device_b, context_b) = create(&mut machine, 1, 0, &[0xb000]);
+
+    // Shared Default texture (like mfplat's video surface) + paired Staging texture.
+    write_value(
+        &mut machine,
+        DESCRIPTOR,
+        D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: 28,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: 0,
+            BindFlags: Bind::SHADER | Bind::RENDER_TARGET,
+            CPUAccessFlags: 0,
+            MiscFlags: Misc::SHARED,
+        },
+    );
+    let default_a = create_object(&mut machine, device_a, 5, &[DESCRIPTOR, 0]);
+    let staging = texture(&mut machine, device_a, 3, 0, 0x30000, 0, 4);
+
+    // Open a shared alias on device B and create an RTV on it.
+    let dxgi_res_iid = adv_abi::gfx_iids::IID_IDXGIRESOURCE;
+    write_value(&mut machine, ARRAY, dxgi_res_iid);
+    assert_eq!(method(&mut machine, default_a, 0, &[ARRAY, OUT]), 0);
+    let dxgi_res = machine.cpu.read_u32(OUT).unwrap();
+    assert_eq!(method(&mut machine, dxgi_res, 8, &[OUT]), 0); // GetSharedHandle
+    let handle = machine.cpu.read_u32(OUT).unwrap();
+    assert_ne!(handle, 0);
+    write_value(&mut machine, ARRAY, adv_abi::gfx_iids::IID_ID3D11TEXTURE2D);
+    assert_eq!(method(&mut machine, device_b, 28, &[handle, ARRAY, OUT]), 0); // OpenSharedResource
+    let default_b = machine.cpu.read_u32(OUT).unwrap();
+    let rtv_b = create_object(&mut machine, device_b, 9, &[default_b, 0]);
+
+    // 1. Upload CPU pixels via Staging -> Default (direct UploadStaged + mirror recorded).
+    let mapped = map(&mut machine, context_a, staging, 3);
+    for row in 0..4u32 {
+        write_value(
+            &mut machine,
+            mapped.pData + row * mapped.RowPitch,
+            [0xff11_2233u32; 4],
+        );
+    }
+    assert_eq!(method(&mut machine, context_a, 15, &[staging, 0]), 0);
+    assert_eq!(
+        method(
+            &mut machine,
+            context_a,
+            46,
+            &[default_a, 0, 0, 0, 0, staging, 0, 0]
+        ),
+        0
+    );
+
+    // 2. Copy Default -> Staging with no intervening GPU write: clean mirror
+    //    skips GPU readback while preserving exact CPU contents.
+    assert_eq!(
+        method(
+            &mut machine,
+            context_a,
+            46,
+            &[staging, 0, 0, 0, 0, default_a, 0, 0]
+        ),
+        0
+    );
+    let mapped = map(&mut machine, context_a, staging, 3);
+    let first: [u32; 4] = GuestPtr::new(mapped.pData).read(&machine.cpu).unwrap();
+    assert_eq!(first, [0xff11_2233u32; 4]);
+    assert_eq!(method(&mut machine, context_a, 15, &[staging, 0]), 0);
+
+    // 3. GPU ClearRenderTargetView on Device B's shared alias MUST invalidate
+    //    the mirror on Device A's default_a, triggering the prefetched readback.
+    write_value(&mut machine, ARRAY, [0.0f32, 1.0, 0.0, 1.0]);
+    assert_eq!(method(&mut machine, context_b, 50, &[rtv_b, ARRAY]), 0);
+    assert_eq!(
+        method(
+            &mut machine,
+            context_a,
+            46,
+            &[staging, 0, 0, 0, 0, default_a, 0, 0]
+        ),
+        0
+    );
+    let mapped = map(&mut machine, context_a, staging, 1);
+    let cleared: [u32; 4] = GuestPtr::new(mapped.pData).read(&machine.cpu).unwrap();
+    assert_eq!(cleared, [0xff00_ff00u32; 4]);
+    assert_eq!(method(&mut machine, context_a, 15, &[staging, 0]), 0);
+
+    // 4. A second GPU clear + Copy(Default -> Staging) reuses the cached readback buffer.
+    write_value(&mut machine, ARRAY, [0.0f32, 0.0, 1.0, 1.0]);
+    assert_eq!(method(&mut machine, context_b, 50, &[rtv_b, ARRAY]), 0);
+    assert_eq!(
+        method(
+            &mut machine,
+            context_a,
+            46,
+            &[staging, 0, 0, 0, 0, default_a, 0, 0]
+        ),
+        0
+    );
+    let mapped = map(&mut machine, context_a, staging, 1);
+    let cleared2: [u32; 4] = GuestPtr::new(mapped.pData).read(&machine.cpu).unwrap();
+    assert_eq!(cleared2, [0xffff_0000u32; 4]);
+    assert_eq!(method(&mut machine, context_a, 15, &[staging, 0]), 0);
+}

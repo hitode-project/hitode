@@ -53,7 +53,8 @@ pub(in crate::ddraw) fn register(registry: &mut Registry) {
 pub(in crate::ddraw) fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
     let (state, store) = machine.ext.get2_installed_mut::<State, SurfaceStore>();
     let mut memory = (state.provider.memory)(&mut machine.cpu);
-    let table = store.alloc(METHODS.len() as u32 * 4, &mut memory)?;
+    let table =
+        adv_device::surface::address32(store.alloc(METHODS.len() as u32 * 4, &mut memory)?)?;
     for (slot, (name, _)) in METHODS.into_iter().enumerate() {
         let thunk = machine
             .sys
@@ -93,10 +94,10 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                     flags,
                     entries,
                 };
-                let pointer = store.alloc(16, memory)?;
+                let pointer = crate::argument::com_ptr(store.alloc(16, memory)?)?;
                 memory.arg_put_u32(pointer, draw.palette_table)?;
                 if com.create(objects, pointer, IID, palette).is_none() {
-                    store.release(pointer, 16);
+                    store.release(u64::from(pointer), 16);
                     return Ok(OUT_OF_MEMORY);
                 }
                 memory.arg_put_u32(args[3], pointer)?;
@@ -235,7 +236,7 @@ pub(in crate::ddraw) fn release(
         return 0;
     };
     if released.destroyed.is_some() {
-        store.release(pointer, 16);
+        store.release(u64::from(pointer), 16);
     }
     released.references
 }

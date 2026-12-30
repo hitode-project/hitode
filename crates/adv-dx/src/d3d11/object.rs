@@ -64,6 +64,21 @@ pub(super) struct Keyed {
     pub abandoned: bool,
 }
 
+#[cfg(feature = "gpu")]
+pub(super) struct PrefetchedReadback {
+    pub buffer: adv_gpu::Buffer,
+    pub pitch: u32,
+    pub transfer_row: u32,
+    #[cfg(feature = "d3d9-counters")]
+    pub readback_bytes: u64,
+}
+
+#[cfg(feature = "gpu")]
+pub(super) struct PendingStaging {
+    pub completion: std::sync::mpsc::Receiver<()>,
+    pub prefetched: Option<PrefetchedReadback>,
+}
+
 enum Kind {
     Device(Device),
     Context(Box<Context>),
@@ -92,7 +107,9 @@ enum Kind {
         #[cfg(feature = "gpu")]
         shared: Option<Arc<Shared>>,
         #[cfg(feature = "gpu")]
-        pending: BTreeMap<u32, std::sync::mpsc::Receiver<()>>,
+        pending: BTreeMap<u32, PendingStaging>,
+        #[cfg(feature = "gpu")]
+        readback_cache: BTreeMap<u32, adv_gpu::Buffer>,
     },
     View {
         desc: Arc<View>,
@@ -287,6 +304,13 @@ impl Object {
         }
     }
 
+    pub fn mapping_ref(&self) -> Option<&map::Storage> {
+        match &self.kind {
+            Kind::Resource { mapping, .. } => mapping.as_ref(),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "gpu")]
     pub(super) fn shadow(&self) -> &map::Storage {
         let Kind::Resource { mapping, .. } = &self.kind else {
@@ -324,9 +348,17 @@ impl Object {
     }
 
     #[cfg(feature = "gpu")]
-    pub(super) fn pending(&mut self) -> &mut BTreeMap<u32, std::sync::mpsc::Receiver<()>> {
+    pub(super) fn pending(&mut self) -> &mut BTreeMap<u32, PendingStaging> {
         match &mut self.kind {
             Kind::Resource { pending, .. } => pending,
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn readback_cache(&mut self) -> &mut BTreeMap<u32, adv_gpu::Buffer> {
+        match &mut self.kind {
+            Kind::Resource { readback_cache, .. } => readback_cache,
             _ => unreachable!(),
         }
     }
@@ -820,6 +852,8 @@ impl Table {
                 shared: None,
                 #[cfg(feature = "gpu")]
                 pending: BTreeMap::new(),
+                #[cfg(feature = "gpu")]
+                readback_cache: BTreeMap::new(),
             },
         )
     }

@@ -5,22 +5,22 @@ use PixelFormat::Bgra32;
 struct Memory(Vec<u8>);
 
 impl SurfaceMemory for Memory {
-    fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+    fn read(&self, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, String> {
         let at = addr as usize;
         Ok(Cow::Borrowed(&self.0[at..at + len]))
     }
 
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         let at = addr as usize;
         self.0[at..at + data.len()].copy_from_slice(data);
         Ok(())
     }
 
-    fn writable(&self, _: u32, _: usize) -> Result<(), String> {
+    fn writable(&self, _: u64, _: usize) -> Result<(), String> {
         Ok(())
     }
 
-    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+    fn copy(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
         self.0
             .copy_within(src as usize..src as usize + len, dst as usize);
         Ok(())

@@ -13,11 +13,11 @@ pub(crate) struct Slots {
     entries: [Entry; 3],
     next: usize,
     last: Option<usize>,
-    layout: (u32, u32, u32, PixelFormat, u32, bool),
+    layout: (u32, u32, u32, PixelFormat, super::GuestAddr, bool),
     palette: Option<crate::frame::Palette>,
 }
 impl Slots {
-    fn layout(s: &Surface) -> (u32, u32, u32, PixelFormat, u32, bool) {
+    fn layout(s: &Surface) -> (u32, u32, u32, PixelFormat, super::GuestAddr, bool) {
         (s.width, s.height, s.pitch, s.format, s.pixels, s.bottom_up)
     }
     pub fn matches(&self, s: &Surface) -> bool {
@@ -30,7 +30,7 @@ impl Slots {
                 .map_err(|e| e.to_string())?;
             let bytes = s.pitch * s.height;
             s.pixels
-                .checked_add(bytes - 1)
+                .checked_add(super::GuestAddr::from(bytes.saturating_sub(1)))
                 .ok_or("software slot guest address overflow")?;
             entries.push(Entry {
                 buffer: slot.buffer.clone(),
@@ -114,7 +114,7 @@ impl Slots {
             let start = s.format.byte_offset(r.x);
             let len = s.span(r.x, r.w) as usize;
             for y in r.y..r.y + r.h {
-                let row = m.read(s.row(0, y) + start, len)?;
+                let row = m.read(s.row(0, y) + super::GuestAddr::from(start), len)?;
                 let at = (y * s.pitch + start) as usize;
                 output[at..at + len].copy_from_slice(&row);
                 copied += len as u64;
@@ -159,23 +159,28 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(20);
     struct Memory {
         bytes: Vec<u8>,
-        reads: Mutex<Vec<(u32, usize)>>,
+        reads: Mutex<Vec<(super::GuestAddr, usize)>>,
     }
     impl SurfaceMemory for Memory {
-        fn read(&self, at: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        fn read(&self, at: super::GuestAddr, len: usize) -> Result<Cow<'_, [u8]>, String> {
             self.reads.lock().unwrap().push((at, len));
             self.bytes
                 .get(at as usize..at as usize + len)
                 .map(Cow::Borrowed)
                 .ok_or("guest read".into())
         }
-        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), String> {
+        fn write(&mut self, _: super::GuestAddr, _: &[u8]) -> Result<(), String> {
             unreachable!()
         }
-        fn writable(&self, _: u32, _: usize) -> Result<(), String> {
+        fn writable(&self, _: super::GuestAddr, _: usize) -> Result<(), String> {
             unreachable!()
         }
-        fn copy(&mut self, _: u32, _: u32, _: usize) -> Result<(), String> {
+        fn copy(
+            &mut self,
+            _: super::GuestAddr,
+            _: super::GuestAddr,
+            _: usize,
+        ) -> Result<(), String> {
             unreachable!()
         }
     }
@@ -266,7 +271,7 @@ mod tests {
             let reads = memory.reads.lock().unwrap();
             if frame < 3 {
                 assert_eq!(copied, 64 * 2 * 3);
-                assert_eq!(*reads, [(0, 192), (s.pitch, 192)]);
+                assert_eq!(*reads, [(0, 192), (u64::from(s.pitch), 192)]);
             } else {
                 // Three cells of 8 pixels, each on both rows.
                 assert_eq!(copied, 3 * 2 * 24);

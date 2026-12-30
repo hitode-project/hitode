@@ -25,13 +25,13 @@ static ALLOCATOR: Allocator = Allocator;
 
 struct Memory(Vec<u8>);
 impl SurfaceMemory for Memory {
-    fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+    fn read(&self, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, String> {
         self.0
             .get(addr as usize..addr as usize + len)
             .map(Cow::Borrowed)
             .ok_or_else(|| "read out of bounds".into())
     }
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         let dst = self
             .0
             .get_mut(addr as usize..addr as usize + data.len())
@@ -39,10 +39,10 @@ impl SurfaceMemory for Memory {
         dst.copy_from_slice(data);
         Ok(())
     }
-    fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+    fn writable(&self, addr: u64, len: usize) -> Result<(), String> {
         self.read(addr, len).map(|_| ())
     }
-    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+    fn copy(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
         self.writable(src, len)?;
         self.writable(dst, len)?;
         self.0

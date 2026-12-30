@@ -163,6 +163,28 @@ fn regional_zone(locale: u32) -> Option<RegionalZone> {
     }
 }
 
+impl RegionalZone {
+    fn fallback(&self) -> TimeZone {
+        TimeZone {
+            bias: self.bias_minutes,
+            standard_name: self.standard_name.encode_utf16().collect(),
+            plain_standard_name: self.standard_name.encode_utf16().collect(),
+            standard_date: Date::default(),
+            standard_bias: 0,
+            daylight_name: self.daylight_name.encode_utf16().collect(),
+            plain_daylight_name: self.daylight_name.encode_utf16().collect(),
+            daylight_date: Date::default(),
+            daylight_bias: -60,
+            key_name: self.key_name.encode_utf16().collect(),
+        }
+    }
+}
+
+/// Fixed regional defaults for sessions without a time-zone registry.
+pub fn regional_default(locale: u32) -> Option<TimeZone> {
+    regional_zone(locale).map(|zone| zone.fallback())
+}
+
 impl TimeZone {
     /// Standard offset from UTC in minutes (`UTC - Local`).
     pub fn bias(&self) -> i32 {
@@ -310,18 +332,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
         }
         let zone = match read_named_registry_entry(env, regional.key_name, year + 1900)? {
             Some(entry) => entry,
-            None => TimeZone {
-                bias: regional.bias_minutes,
-                standard_name: regional.standard_name.encode_utf16().collect(),
-                plain_standard_name: regional.standard_name.encode_utf16().collect(),
-                standard_date: Date::default(),
-                standard_bias: 0,
-                daylight_name: regional.daylight_name.encode_utf16().collect(),
-                plain_daylight_name: regional.daylight_name.encode_utf16().collect(),
-                daylight_date: Date::default(),
-                daylight_bias: -60,
-                key_name: regional.key_name.encode_utf16().collect(),
-            },
+            None => regional.fallback(),
         };
         env.ext.insert(Cached {
             locale,

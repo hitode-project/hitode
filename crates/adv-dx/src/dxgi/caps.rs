@@ -38,7 +38,7 @@ pub enum Adapter {
 pub const ADAPTERS: [Adapter; 2] = [Adapter::Hardware, Adapter::Software];
 
 impl Adapter {
-    pub(super) fn description(self, gpu: &AdapterInfo) -> DXGI_ADAPTER_DESC2 {
+    pub fn description(self, gpu: &AdapterInfo) -> DXGI_ADAPTER_DESC2 {
         let (name, vendor, device, subsystem, revision, video, system, shared, flags, luid) =
             match self {
                 Self::Hardware => (

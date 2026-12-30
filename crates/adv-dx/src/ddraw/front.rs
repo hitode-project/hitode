@@ -245,7 +245,11 @@ fn publish_counters(env: &mut Env<'_>) {
 /// space, not by the store's first mapping. A primary may bring a back buffer.
 fn reserve_surface(env: &mut Env<'_>, desc: u32) -> Result<(), u32> {
     let provider = env.ext.get::<State>().provider;
-    let read = |env: &mut Env<'_>, offset| (provider.memory)(env.cpu).u32(desc + offset).ok();
+    let read = |env: &mut Env<'_>, offset| {
+        (provider.memory)(env.cpu)
+            .u32(u64::from(desc + offset))
+            .ok()
+    };
     let (caps, width, height) = (read(env, 104), read(env, 12), read(env, 8));
     let store = env.ext.get::<SurfaceStore>();
     let pixels = match (caps, width, height) {
@@ -271,7 +275,7 @@ fn reserve_arena(env: &mut Env<'_>, needed: u32) -> Result<(), u32> {
         .map_err(|_| OUT_OF_MEMORY)?;
     let length = env.sys.vm.region(address).unwrap();
     let store = env.ext.get_mut::<SurfaceStore>();
-    if store.extend_arena(address, length).is_err() {
+    if store.extend_arena(u64::from(address), length).is_err() {
         let _ = env.sys.vm.free(env.cpu, address);
         return Err(OUT_OF_MEMORY);
     }
@@ -1124,16 +1128,16 @@ fn get_fourcc_codes(
     }
 }
 
-fn dc_surface(env: &Env<'_>, sid: u32) -> DcSurface {
+fn dc_surface(env: &Env<'_>, sid: u32) -> Result<DcSurface, String> {
     let surface = &env.ext.get::<SurfaceStore>()[sid];
-    DcSurface {
+    Ok(DcSurface {
         surface: Some(sid),
-        pixels: surface.pixels,
+        pixels: adv_device::surface::address32(surface.pixels)?,
         width: surface.width,
         height: surface.height,
         pitch: surface.pitch,
         format: surface.format,
-    }
+    })
 }
 fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
     let state = env.ext.get::<State>();
@@ -1144,7 +1148,7 @@ fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
         return Outcome::Return(BUSY);
     }
     let provider = state.provider;
-    if let Err(error) = (provider.memory)(env.cpu).writable(output, 4) {
+    if let Err(error) = (provider.memory)(env.cpu).writable(u64::from(output), 4) {
         return CallError::Argument(error).outcome(env);
     }
     {
@@ -1157,7 +1161,10 @@ fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
             return Outcome::Fail(format!("DirectDraw: {error}"));
         }
     }
-    let surface = dc_surface(env, sid);
+    let surface = match dc_surface(env, sid) {
+        Ok(surface) => surface,
+        Err(error) => return Outcome::Fail(format!("DirectDraw: {error}")),
+    };
     (provider.dc.create)(
         env,
         surface,
@@ -1169,8 +1176,8 @@ fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
             let result = {
                 let mut memory = (provider.memory)(env.cpu);
                 memory
-                    .writable(output, 4)
-                    .and_then(|()| memory.put_u32(output, dc))
+                    .writable(u64::from(output), 4)
+                    .and_then(|()| memory.put_u32(u64::from(output), dc))
             };
             if let Err(error) = result {
                 return (provider.dc.release)(
@@ -1190,7 +1197,10 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
         return Outcome::Return(INVALID);
     };
     let provider = state.provider;
-    let surface = dc_surface(env, sid);
+    let surface = match dc_surface(env, sid) {
+        Ok(surface) => surface,
+        Err(error) => return Outcome::Fail(format!("DirectDraw: {error}")),
+    };
     (provider.dc.flush)(
         env,
         dc,
@@ -1208,9 +1218,12 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
                     }
                     env.ext.get_mut::<State>().draw.surface_dcs.remove(&dc);
                     let store = env.ext.get::<SurfaceStore>();
-                    if store.primary_id() == Some(sid) && crate::text::on(env) {
-                        crate::text::SurfaceMove::shown(&store[sid], store[sid].rect())
-                            .note(env, State::screen_window(env.ext));
+                    if store.primary_id() == Some(sid)
+                        && crate::text::on(env)
+                        && let Some(moved) =
+                            crate::text::SurfaceMove::shown(&store[sid], store[sid].rect())
+                    {
+                        moved.note(env, State::screen_window(env.ext));
                     }
                     let (present_result, serial) = {
                         let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();

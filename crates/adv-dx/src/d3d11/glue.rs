@@ -406,7 +406,7 @@ fn reclaim(env: &mut Env<'_>, released: Release) -> Vec<u32> {
     #[cfg(feature = "gpu")]
     if let Ok(execution) = gpu::execution(env.ext) {
         for allocation in released.forgotten {
-            execution.recording.forget(allocation);
+            execution.forget(allocation);
         }
     }
     for pointer in released.allocations {
@@ -826,4 +826,29 @@ pub fn configure_surface_dc<B: Backend>(
     provider: crate::interop::MemoryDc,
 ) {
     machine.ext.insert(provider);
+}
+
+/// Inspect the validated D3D11 resource description for a live object pointer.
+pub fn inspect_resource(env: &Env<'_>, pointer: u32) -> Option<Resource> {
+    table(env).get(&env.sys.objects, pointer)?.resource()
+}
+
+/// Monotonic revision of host writes into a resource subresource's CPU shadow.
+pub fn shadow_write_seq(env: &Env<'_>, pointer: u32, subresource: u32) -> Option<u64> {
+    table(env)
+        .get(&env.sys.objects, pointer)?
+        .mapping_ref()?
+        .shadow_write_seq(subresource)
+}
+
+/// Extent of the most recent D3D11 swap-chain presentation target, without reading pixels back.
+#[cfg(feature = "gpu")]
+pub fn present_extent(ext: &adv_machine::Ext) -> Option<(u32, u32)> {
+    gpu::present_extent(ext)
+}
+
+/// Read back the most recent D3D11 swap-chain presentation target as BGRA8 pixels.
+#[cfg(feature = "gpu")]
+pub fn readback_present(ext: &mut adv_machine::Ext) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    gpu::readback_present(ext)
 }

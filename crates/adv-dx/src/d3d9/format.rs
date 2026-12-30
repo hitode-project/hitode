@@ -515,19 +515,11 @@ pub(super) fn upload(
     Some((output, output_pitch))
 }
 
-fn rgb565([b, g, r, _]: [u8; 4]) -> [u16; 3] {
-    [u16::from(r >> 3), u16::from(g >> 2), u16::from(b >> 3)]
-}
-
-fn pack565(pixel: [u8; 4]) -> [u8; 2] {
-    let [r, g, b] = rgb565(pixel);
-    (r << 11 | g << 5 | b).to_le_bytes()
-}
-
 /// Clear and ColorFill discard the same low bits before the GPU encodes UNORM.
 pub(super) fn clear_color(target: &Target, color: u32) -> [f64; 4] {
     if target.extra_colors().is_empty() && target.image.texel_format() == TexelFormat::B5g6r5 {
-        let [r, g, b] = rgb565(color.to_le_bytes()).map(f64::from);
+        let packed = adv_device::surface::d3d_rgb565(color.to_le_bytes());
+        let [r, g, b] = [packed >> 11, (packed >> 5) & 63, packed & 31].map(f64::from);
         [r / 31., g / 63., b / 31., 1.]
     } else {
         let [b, g, r, a] = color.to_le_bytes();
@@ -557,7 +549,7 @@ pub(super) fn pack(format: u32, color: u32) -> Option<Vec<u8>> {
     Some(match texel(format)? {
         Bgra8 => p.to_vec(),
         Bgrx8 => (color | 0xff000000).to_le_bytes().to_vec(),
-        B5g6r5 => pack565(p).to_vec(),
+        B5g6r5 => adv_device::surface::d3d_rgb565(p).to_le_bytes().to_vec(),
         Bgra4 => pack4444(p).to_vec(),
         A8 => vec![p[3]],
     })
@@ -574,7 +566,11 @@ pub(super) fn readback(format: u32, pixels: Vec<u8>) -> Option<Vec<u8>> {
         Layout::Texel(Bgra8 | Bgrx8) => pixels,
         Layout::Texel(A8) => bgra.iter().map(|p| p[3]).collect(),
         Layout::Luminance => bgra.iter().map(|p| p[0]).collect(),
-        Layout::Texel(B5g6r5) => bgra.iter().copied().flat_map(pack565).collect(),
+        Layout::Texel(B5g6r5) => bgra
+            .iter()
+            .copied()
+            .flat_map(|pixel| adv_device::surface::d3d_rgb565(pixel).to_le_bytes())
+            .collect(),
         Layout::Texel(Bgra4) => bgra.iter().copied().flat_map(pack4444).collect(),
         Layout::Block(..) => return None,
     })

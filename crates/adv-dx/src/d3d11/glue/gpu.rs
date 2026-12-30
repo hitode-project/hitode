@@ -7,6 +7,7 @@ mod gamma;
 mod queries;
 use crate::d3d11::{
     desc::{Bind, Texture, Usage},
+    object,
     recording::{Boundary, Command, Effects, Recording, ResourceKey},
     resource::{self, Backing},
 };
@@ -37,6 +38,7 @@ pub(super) struct Execution {
     events: Vec<(u32, std::sync::mpsc::Receiver<()>)>,
     present_waits: Vec<PresentWait>,
     pub(super) recording: Recording,
+    staging_mirrors: rustc_hash::FxHashMap<ResourceKey, StagingMirror>,
     active_queries: BTreeMap<(u64, u64), u32>,
     zero_constants: Option<UniformWindow>,
     present_target: Option<adv_device::gpu::Target>,
@@ -53,6 +55,13 @@ pub(super) struct Execution {
     initial_creations: adv_gpu::queue::ResourceCreations,
     #[cfg(feature = "d3d9-counters")]
     initial_descriptor_work: (u64, u64, u64),
+}
+
+#[derive(Clone, Copy)]
+struct StagingMirror {
+    staging_key: ResourceKey,
+    staging_stamp: (u64, u64, u64),
+    dst_write_epoch: u64,
 }
 
 impl Execution {
@@ -72,6 +81,7 @@ impl Execution {
             events: Vec::new(),
             present_waits: Vec::new(),
             recording: Recording::default(),
+            staging_mirrors: rustc_hash::FxHashMap::default(),
             active_queries: BTreeMap::new(),
             zero_constants: None,
             present_target: None,
@@ -137,6 +147,12 @@ impl Execution {
 
     pub(super) fn trim(&mut self) {
         self.zero_constants = None;
+    }
+
+    pub(super) fn forget(&mut self, allocation: (u64, u64)) {
+        self.recording.forget(allocation);
+        self.staging_mirrors
+            .retain(|key, mirror| key.0 != allocation && mirror.staging_key.0 != allocation);
     }
 
     pub(super) fn wake_presents(&mut self, sys: &mut adv_machine::Sys) -> bool {
@@ -503,26 +519,39 @@ pub(super) fn wait_staging(
     pointer: u32,
     subresource: u32,
     wait: bool,
-) -> Result<(), Error> {
+) -> Result<Option<object::PrefetchedReadback>, Error> {
     let table = table(env);
     let pending = table
         .get_mut(&mut env.sys.objects, pointer)
         .unwrap()
         .pending();
-    let Some(completion) = pending.get(&subresource) else {
-        return Ok(());
+    let Some(entry) = pending.get(&subresource) else {
+        return Ok(None);
     };
     if wait {
-        completion.recv().map_err(|_| Error::Device)?;
+        entry.completion.recv().map_err(|_| Error::Device)?;
     } else {
-        match completion.try_recv() {
+        match entry.completion.try_recv() {
             Ok(()) => (),
             Err(TryRecvError::Empty) => return Err(map::Error::StillDrawing.into()),
             Err(TryRecvError::Disconnected) => return Err(Error::Device),
         }
     }
-    pending.remove(&subresource);
-    Ok(())
+    Ok(pending.remove(&subresource).and_then(|e| e.prefetched))
+}
+
+pub(super) fn recycle_readback(
+    env: &mut Env<'_>,
+    pointer: u32,
+    subresource: u32,
+    prefetched: object::PrefetchedReadback,
+) {
+    let table = table(env);
+    if let Some(object) = table.get_mut(&mut env.sys.objects, pointer) {
+        object
+            .readback_cache()
+            .insert(subresource, prefetched.buffer);
+    }
 }
 
 fn pixel_region(
@@ -621,23 +650,65 @@ pub(super) fn download(
     ext: &mut Ext,
     cpu: &mut dyn Guest,
     backing: &Backing,
-    resource: Resource,
-    subresource: u32,
+    target: (Resource, u32),
     shadow: Shadow,
     parts: &[Rect],
+    prefetched: Option<&object::PrefetchedReadback>,
 ) -> Result<(), Error> {
+    let (resource, subresource) = target;
     let Shadow {
         base,
         layout,
         slice,
         ..
     } = shadow;
-    let execution = execution(ext)?;
-    execution.barrier(Boundary::Map)?;
     let unit = match resource {
         Resource::Buffer(_) => 1,
         Resource::Texture(texture) => u32::from(texture.format().aligned_unit_bytes),
     };
+    let physical_unit = match (backing, resource) {
+        (Backing::Image(image), Resource::Texture(texture)) => {
+            resource::transfer_unit(texture, image.desc().format)
+        }
+        _ => unit,
+    };
+    if let Some(pre) = prefetched
+        && slice == 0
+        && parts.len() == 1
+        && parts[0] == layout.full()
+        && let (Backing::Image(image), Resource::Texture(texture)) = (backing, resource)
+        && !image.desc().format.has_stencil()
+    {
+        #[cfg(feature = "d3d9-counters")]
+        execution(ext)?.gpu.count_readback(pre.readback_bytes);
+        let readback = pre.buffer.mapped().unwrap();
+        // SAFETY: the prefetched copy's completion already finished on the GPU.
+        let bytes = unsafe { readback.as_ref() };
+        let rect = parts[0];
+        let needs_pack =
+            physical_unit != unit || image.desc().format == adv_gpu::Format::Abgr4Unorm;
+        if !needs_pack && pre.pitch == layout.row_pitch() && pre.transfer_row == pre.pitch {
+            let total = (u64::from(pre.pitch) * u64::from(rect.h)) as usize;
+            cpu.write(layout.slice(base, 0), &bytes[..total])
+                .map_err(|_| Error::InvalidArgument)?;
+        } else {
+            let mut packed = Vec::new();
+            for line in 0..rect.h {
+                let src = (u64::from(line) * u64::from(pre.pitch)) as usize;
+                let dst = layout.slice(base, 0) + line * layout.row_pitch();
+                let mut row = &bytes[src..src + pre.transfer_row as usize];
+                if needs_pack {
+                    resource::readback_row(texture, image.desc().format, row, &mut packed);
+                    row = &packed;
+                }
+                cpu.write(dst, row).map_err(|_| Error::InvalidArgument)?;
+            }
+        }
+        shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
+        return Ok(());
+    }
+    let execution = execution(ext)?;
+    execution.barrier(Boundary::Map)?;
     if let Backing::Blocks(blocks) = backing {
         for &rect in parts {
             let row = rect.w * unit;
@@ -656,12 +727,6 @@ pub(super) fn download(
         shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
         return Ok(());
     }
-    let physical_unit = match (backing, resource) {
-        (Backing::Image(image), Resource::Texture(texture)) => {
-            resource::transfer_unit(texture, image.desc().format)
-        }
-        _ => unit,
-    };
     let depth_stencil = match (backing, resource) {
         (Backing::Image(image), Resource::Texture(texture))
             if image.desc().format.has_stencil() =>
@@ -814,6 +879,25 @@ pub(super) fn download(
             // allocation lives through all copies into the guest shadow.
             let bytes = unsafe { readback.as_ref() };
             let rect = plan.rect;
+            let needs_pack = depth_stencil.is_some()
+                || matches!(
+                    (backing, resource),
+                    (Backing::Image(image), Resource::Texture(_))
+                        if physical_unit != unit
+                            || image.desc().format == adv_gpu::Format::Abgr4Unorm
+                );
+            if !needs_pack
+                && rect.x == 0
+                && plan.pitch == layout.row_pitch()
+                && plan.transfer_row == plan.pitch
+            {
+                let src = plan.depth_offset as usize;
+                let total = (u64::from(plan.pitch) * u64::from(rect.h)) as usize;
+                let dst = layout.slice(base, slice) + rect.y * layout.row_pitch();
+                cpu.write(dst, &bytes[src..src + total])
+                    .map_err(|_| Error::InvalidArgument)?;
+                continue;
+            }
             for line in 0..rect.h {
                 let src = (plan.depth_offset + u64::from(line) * u64::from(plan.pitch)) as usize;
                 let dst = layout.slice(base, slice)
@@ -922,6 +1006,38 @@ fn upload_shadow(
             Resource::Texture(texture) => u32::from(texture.format().aligned_unit_bytes),
         };
         let row = rect.w * unit;
+        if let (Backing::Image(image), Resource::Texture(texture)) = (backing, resource)
+            && resource::can_direct_upload(texture, image.desc().format)
+        {
+            let destination = pixel_region(image, texture, subresource, shadow.slice, rect);
+            let slice_base = shadow.layout.slice(shadow.base, shadow.slice);
+            let row_pitch = shadow.layout.row_pitch();
+            let transfer = resource::texture_transfer_from_rows(
+                &execution.gpu,
+                destination,
+                row,
+                rect.h,
+                1,
+                |output, pitch| {
+                    if rect.x == 0 && row_pitch == pitch && row == pitch {
+                        let start = slice_base + rect.y * row_pitch;
+                        let total = (pitch as usize) * (rect.h as usize);
+                        cpu.read(start, &mut output[..total])
+                            .map_err(|_| Error::InvalidArgument)?;
+                    } else {
+                        for line in 0..rect.h {
+                            let address = slice_base + (rect.y + line) * row_pitch + rect.x * unit;
+                            let dst = (line as usize) * (pitch as usize);
+                            cpu.read(address, &mut output[dst..dst + row as usize])
+                                .map_err(|_| Error::InvalidArgument)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            execution.gpu.transfer(transfer)?;
+            continue;
+        }
         let mut bytes = vec![0u8; (row * rect.h) as usize];
         for (line, output) in bytes.chunks_exact_mut(row as usize).enumerate() {
             let address = shadow.layout.slice(shadow.base, shadow.slice)
@@ -1089,7 +1205,13 @@ impl Location {
             .get_mut(&mut env.sys.objects, self.pointer)
             .unwrap()
             .pending()
-            .insert(self.subresource, completion);
+            .insert(
+                self.subresource,
+                object::PendingStaging {
+                    completion,
+                    prefetched: None,
+                },
+            );
         Ok(())
     }
 }
@@ -1129,8 +1251,282 @@ fn submit_copy(
         return Err(Error::InvalidArgument);
     }
     let whole = at == [0; 3] && size == destination.extent();
+    let read = key(env, source.pointer, source.subresource);
+    let write = key(env, destination.pointer, destination.subresource);
+    if !crate::text::on(env)
+        && let (Resource::Texture(from), Resource::Texture(to)) =
+            (source.resource, destination.resource)
+        && from.format().parent == to.format().parent
+        && from.kind() == to.kind()
+        && from.samples() == to.samples()
+        && from.samples() == 1
+        && aligned_box(from, source.extent(), origin, size)
+        && aligned_box(to, destination.extent(), at, size)
+    {
+        // Fast path 1: Default -> Staging when Default has not been written since
+        // this exact Staging subresource uploaded to it. Shared aliases map to the
+        // same canonical allocation identity (`read.0`) within this execution, so
+        // writes on any device invalidate `dst_write_epoch`.
+        if whole
+            && origin == [0; 3]
+            && size == source.extent()
+            && size[2] == 1
+            && source.resource.usage() == Usage::Default
+            && destination.resource.usage() == Usage::Staging
+        {
+            let mirror = execution(env.ext)?.staging_mirrors.get(&read).copied();
+            let current_epoch = execution(env.ext)?.recording.write_epoch(read.0);
+            if let Some(mirror) = mirror
+                && mirror.staging_key == write
+                && mirror.dst_write_epoch == current_epoch
+            {
+                let dst_obj = table(env)
+                    .get_mut(&mut env.sys.objects, destination.pointer)
+                    .unwrap();
+                let no_pending = !dst_obj.pending().contains_key(&destination.subresource);
+                let stamp_matches = dst_obj.mapping().is_some_and(|storage| {
+                    storage.staging_cpu_current(destination.subresource)
+                        && storage.staging_write_stamp(destination.subresource)
+                            == Some(mirror.staging_stamp)
+                });
+                if no_pending && stamp_matches {
+                    return Ok(());
+                }
+            }
+        }
+        // Fast path 2: Staging (CPU-current) -> Default direct UploadStaged,
+        // skipping Staging's GPU image, intermediate Vec, and Map barrier.
+        if source.resource.usage() == Usage::Staging
+            && destination.resource.usage() == Usage::Default
+        {
+            let src_info = {
+                let src_obj = table(env)
+                    .get_mut(&mut env.sys.objects, source.pointer)
+                    .unwrap();
+                let no_pending = !src_obj.pending().contains_key(&source.subresource);
+                if no_pending {
+                    src_obj.mapping().and_then(|storage| {
+                        storage.staging_cpu_current(source.subresource).then(|| {
+                            (
+                                storage.pointer(),
+                                storage.layout(source.subresource),
+                                storage.staging_write_stamp(source.subresource),
+                            )
+                        })
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((src_base, src_layout, src_stamp)) = src_info {
+                let dest = destination.acquire(env, !whole)?;
+                if let Backing::Image(dest_image) = &dest
+                    && !dest_image.desc().format.has_depth()
+                    && resource::can_direct_upload(to, dest_image.desc().format)
+                {
+                    let mut destination_region =
+                        resource::region(dest_image, to, destination.subresource);
+                    destination_region.origin = at.into();
+                    destination_region.extent = Extent {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_layers: size[2],
+                    };
+                    let fmt = from.format();
+                    let (bw, bh) = (u32::from(fmt.alignment[0]), u32::from(fmt.alignment[1]));
+                    let unit = u32::from(fmt.aligned_unit_bytes);
+                    let src_bx = origin[0] / bw;
+                    let src_by = origin[1] / bh;
+                    let blocks_w = size[0].div_ceil(bw);
+                    let blocks_h = size[1].div_ceil(bh);
+                    let row_bytes = blocks_w * unit;
+                    let row_pitch = src_layout.row_pitch();
+                    let cpu = &*env.cpu;
+                    let transfer = resource::texture_transfer_from_rows(
+                        &execution(env.ext)?.gpu,
+                        destination_region,
+                        row_bytes,
+                        blocks_h,
+                        size[2],
+                        |output, pitch| {
+                            if size[2] == 1
+                                && src_bx == 0
+                                && row_pitch == pitch
+                                && row_bytes == pitch
+                            {
+                                let start =
+                                    src_layout.slice(src_base, origin[2]) + src_by * row_pitch;
+                                let total = (pitch as usize) * (blocks_h as usize);
+                                cpu.read(start, &mut output[..total])
+                                    .map_err(|_| Error::InvalidArgument)?;
+                            } else {
+                                for z in 0..size[2] {
+                                    let slice_base = src_layout.slice(src_base, origin[2] + z);
+                                    for y in 0..blocks_h {
+                                        let addr =
+                                            slice_base + (src_by + y) * row_pitch + src_bx * unit;
+                                        let dst = ((z * blocks_h + y) as usize) * (pitch as usize);
+                                        cpu.read(addr, &mut output[dst..dst + row_bytes as usize])
+                                            .map_err(|_| Error::InvalidArgument)?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let exec = execution(env.ext)?;
+                    exec.append_region(
+                        Command::Transfer(transfer),
+                        extent_rect(destination.extent()),
+                        Rect {
+                            x: at[0],
+                            y: at[1],
+                            w: size[0],
+                            h: size[1],
+                        },
+                        None,
+                        write,
+                    )?;
+                    if whole
+                        && origin == [0; 3]
+                        && size == source.extent()
+                        && size[2] == 1
+                        && let Some(staging_stamp) = src_stamp
+                    {
+                        let dst_write_epoch = exec.recording.write_epoch(write.0);
+                        exec.staging_mirrors.insert(
+                            write,
+                            StagingMirror {
+                                staging_key: read,
+                                staging_stamp,
+                                dst_write_epoch,
+                            },
+                        );
+                    }
+                    return destination.written(env, &dest, whole);
+                }
+            }
+        }
+    }
     let src = source.acquire(env, true)?;
     let dest = destination.acquire(env, !whole)?;
+    // Fast path 3: Whole 2D image copy into a Staging texture encodes both
+    // CopyImage and Download into a cached Readback buffer in one submission.
+    if whole
+        && size[2] == 1
+        && destination.resource.usage() == Usage::Staging
+        && let (
+            Backing::Image(source_image),
+            Backing::Image(destination_image),
+            Resource::Texture(from),
+            Resource::Texture(to),
+        ) = (&src, &dest, source.resource, destination.resource)
+        && from.format().parent == to.format().parent
+        && from.kind() == to.kind()
+        && from.samples() == to.samples()
+        && !source_image.desc().format.has_depth()
+        && !destination_image.desc().format.has_depth()
+        && aligned_box(from, source.extent(), origin, size)
+        && aligned_box(to, destination.extent(), at, size)
+    {
+        let fmt = to.format();
+        let blocks_w = size[0].div_ceil(u32::from(fmt.alignment[0]));
+        let blocks_h = size[1].div_ceil(u32::from(fmt.alignment[1]));
+        let physical_unit = resource::transfer_unit(to, destination_image.desc().format);
+        let transfer_row = blocks_w * physical_unit;
+        let pitch = resource::CopyPitch::new(destination_image.desc().format, transfer_row).pitch;
+        let bytes = u64::from(pitch) * u64::from(blocks_h);
+        let max_buffer = execution(env.ext)?
+            .gpu
+            .device()
+            .caps()
+            .limits
+            .max_buffer_size;
+        if bytes <= max_buffer {
+            let mut source_region = resource::region(source_image, from, source.subresource);
+            source_region.origin = origin.into();
+            source_region.extent = Extent {
+                width: size[0],
+                height: size[1],
+                depth_or_layers: 1,
+            };
+            let mut destination_region =
+                resource::region(destination_image, to, destination.subresource);
+            destination_region.origin = [0; 3].into();
+            destination_region.extent = source_region.extent;
+            // Ensure any prior unread prefetched transfer on this subresource finishes
+            // before reusing its cached readback buffer.
+            let old_pending = table(env)
+                .get_mut(&mut env.sys.objects, destination.pointer)
+                .unwrap()
+                .pending()
+                .remove(&destination.subresource);
+            if let Some(old) = old_pending {
+                let _ = old.completion.recv();
+                if let Some(pre) = old.prefetched {
+                    table(env)
+                        .get_mut(&mut env.sys.objects, destination.pointer)
+                        .unwrap()
+                        .readback_cache()
+                        .insert(destination.subresource, pre.buffer);
+                }
+            }
+            let cached = table(env)
+                .get_mut(&mut env.sys.objects, destination.pointer)
+                .unwrap()
+                .readback_cache()
+                .remove(&destination.subresource)
+                .filter(|buf| buf.desc().size >= bytes);
+            let exec = execution(env.ext)?;
+            let buffer = match cached {
+                Some(buf) => buf,
+                None => exec.gpu.device().create_buffer(&BufferDesc {
+                    size: bytes,
+                    usage: BufferUsage::COPY_DST,
+                    memory: Memory::Readback,
+                    label: "D3D11 Staging readback",
+                })?,
+            };
+            exec.barrier(Boundary::Map)?;
+            exec.gpu.transfer(ModernTransfer::CopyImage {
+                source: source_region.clone(),
+                destination: destination_region,
+            })?;
+            exec.gpu.transfer(ModernTransfer::Download {
+                source: source_region,
+                destination: TransferBuffer {
+                    buffer: buffer.clone(),
+                    offset: 0,
+                    row_pitch: pitch,
+                    rows: blocks_h,
+                },
+            })?;
+            exec.recording
+                .written(write, extent_rect(destination.extent()));
+            let completion = exec.gpu.completion()?;
+            let dst_obj = table(env)
+                .get_mut(&mut env.sys.objects, destination.pointer)
+                .unwrap();
+            dst_obj
+                .mapping()
+                .unwrap()
+                .staging_gpu_overwrite(destination.subresource);
+            dst_obj.pending().insert(
+                destination.subresource,
+                object::PendingStaging {
+                    completion,
+                    prefetched: Some(object::PrefetchedReadback {
+                        buffer,
+                        pitch,
+                        transfer_row,
+                        #[cfg(feature = "d3d9-counters")]
+                        readback_bytes: u64::from(transfer_row) * u64::from(blocks_h),
+                    }),
+                },
+            );
+            return Ok(());
+        }
+    }
     if let (
         Backing::Blocks(src),
         Backing::Blocks(dst),
@@ -1230,8 +1626,6 @@ fn submit_copy(
         }
         _ => return Err(Error::InvalidArgument),
     };
-    let read = key(env, source.pointer, source.subresource);
-    let write = key(env, destination.pointer, destination.subresource);
     execution(env.ext)?.append_region(
         Command::Transfer(transfer),
         extent_rect(destination.extent()),
@@ -2080,6 +2474,37 @@ pub(super) fn present(
     Ok((publish, completed))
 }
 
+pub(super) fn present_extent(ext: &Ext) -> Option<(u32, u32)> {
+    let target = ext
+        .get::<State>()
+        .execution
+        .as_ref()?
+        .present_target
+        .as_ref()?;
+    Some((target.image.width(), target.image.height()))
+}
+
+pub(super) fn readback_present(ext: &mut Ext) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    let Some(execution) = ext.get_mut::<State>().execution.as_mut() else {
+        return Ok(None);
+    };
+    let Some(target) = execution.present_target.clone() else {
+        return Ok(None);
+    };
+    let mut rb = execution
+        .gpu
+        .readback(&target.image, None)
+        .map_err(|e| format!("{e:?}"))?;
+    if let Some(job) = rb.take_completion_job() {
+        job();
+    }
+    let bytes = rb
+        .poll()
+        .ok_or_else(|| "D3D11 present readback incomplete".to_string())?
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(Some((rb.width, rb.height, bytes)))
+}
+
 pub(super) fn capture(ext: &mut Ext) -> Result<adv_device::frame::Waker, Error> {
     Ok(execution(ext)?.gpu.waker())
 }
@@ -2107,9 +2532,10 @@ pub(super) fn copy_capture(
     let Backing::Image(image) = &dest else {
         return Err(Error::InvalidArgument);
     };
-    let execution = execution(env.ext)?;
-    execution.recording.submit(&mut execution.gpu)?;
-    let gpu = &mut execution.gpu;
+    let write = key(env, pointer, 0);
+    let exec = execution(env.ext)?;
+    exec.recording.submit(&mut exec.gpu)?;
+    let gpu = &mut exec.gpu;
     let source = gpu.image(frame.width, frame.height)?;
     let source_rect = extent_rect([frame.width, frame.height, 1]);
     gpu.upload(&source, source_rect, frame.width * 4, &frame.bgra)?;
@@ -2122,6 +2548,8 @@ pub(super) fn copy_capture(
         source: resource::region(&converted, texture, 0),
         destination: resource::region(image, texture, 0),
     })?;
+    exec.recording
+        .written(write, extent_rect(location.extent()));
     location.written(env, &dest, true)
 }
 

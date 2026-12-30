@@ -246,6 +246,16 @@ pub(crate) fn validate_components(name: &str, unix: bool) -> Result<(), Status> 
     Ok(())
 }
 
+/// Check one Windows path component before a descriptor-relative lookup.
+pub fn valid_component(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['\\', '/', ':']) && validate_components(name, false).is_ok()
+}
+
+/// Shared case key for Windows long names, without altering the original spelling.
+pub fn folded_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
 /// The entry of `directory` named `name`, in any case.
 fn find(directory: &Path, name: &str) -> Option<PathBuf> {
     let exact = directory.join(name);

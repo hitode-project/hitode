@@ -85,6 +85,8 @@ pub struct Config {
     pub install: PathBuf,
     /// The server's debug level (`wineserver -d`); traces go to stderr.
     pub debug: i32,
+    /// Guest architecture the prefix serves: `"win32"` or `"win64"`.
+    pub arch: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +124,7 @@ struct Environment {
     prefix: CString,
     executable: CString,
     server_root: CString,
+    arch: CString,
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -351,6 +354,7 @@ impl Server {
             prefix: c_path(&config.prefix)?,
             server_root: c_path(&config.server_dir)?,
             executable: c_path(&config.install.join("wineserver"))?,
+            arch: CString::new(config.arch).map_err(|_| Error::Path(PathBuf::from(config.arch)))?,
         };
         if STARTED.swap(true, Ordering::SeqCst) {
             return Err(Error::AlreadyStarted);
@@ -532,10 +536,14 @@ extern "C" fn hitode_host_getenv(name: *const c_char) -> *const c_char {
     // SAFETY: the server passes NUL-terminated names.
     match unsafe { CStr::from_ptr(name) }.to_bytes() {
         b"WINEPREFIX" => environment.prefix.as_ptr(),
-        // Hitode builds i386 prefixes only.
-        b"WINEARCH" => c"win32".as_ptr(),
+        b"WINEARCH" => environment.arch.as_ptr(),
         _ => std::ptr::null(),
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hitode_server_arch() -> *const c_char {
+    ENVIRONMENT.get().expect("server environment").arch.as_ptr()
 }
 
 #[unsafe(no_mangle)]

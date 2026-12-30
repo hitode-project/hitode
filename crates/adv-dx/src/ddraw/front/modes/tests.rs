@@ -248,16 +248,28 @@ fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
         cpu,
         MemoryOperations {
             read: |cpu, addr, len| {
+                let addr = adv_device::surface::address32(addr)?;
                 let mut bytes = vec![0; len];
                 cpu.read(addr, &mut bytes).map_err(|e| e.to_string())?;
                 Ok(Cow::Owned(bytes))
             },
-            write: |cpu, addr, bytes| cpu.write(addr, bytes).map_err(|e| e.to_string()),
+            write: |cpu, addr, bytes| {
+                cpu.write(adv_device::surface::address32(addr)?, bytes)
+                    .map_err(|e| e.to_string())
+            },
             writable: |cpu, addr, len| {
+                let addr = adv_device::surface::address32(addr)?;
                 adv_abi::guest::check_range(cpu, addr, len as u32, Prot::WRITE)
                     .map_err(|e| e.to_string())
             },
-            copy: |cpu, src, dst, len| cpu.copy_memory(src, dst, len).map_err(|e| e.to_string()),
+            copy: |cpu, src, dst, len| {
+                cpu.copy_memory(
+                    adv_device::surface::address32(src)?,
+                    adv_device::surface::address32(dst)?,
+                    len,
+                )
+                .map_err(|e| e.to_string())
+            },
         },
     )
 }

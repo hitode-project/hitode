@@ -13,6 +13,7 @@ mod driver;
 mod dwrite;
 mod enumeration;
 mod eudc;
+pub(crate) mod files;
 mod kerning;
 mod layout;
 mod logical;
@@ -24,6 +25,16 @@ mod spacing;
 mod widths;
 use logical::from_font;
 const GDI_ERROR: u32 = u32::MAX;
+
+pub(crate) fn logical_font(raw: [u8; 92]) -> FontRequest {
+    let units: [u16; 32] =
+        std::array::from_fn(|i| u16::from_le_bytes([raw[28 + i * 2], raw[29 + i * 2]]));
+    let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    from_font(&LogFont {
+        raw,
+        face: String::from_utf16_lossy(&units[..len]),
+    })
+}
 
 struct LogFont {
     raw: [u8; 92],
@@ -165,22 +176,25 @@ fn font_request_for_dc(env: &Env<'_>, dc: u32) -> FontRequest {
     }
     request
 }
+pub(crate) fn stock_font(index: u32) -> FontRequest {
+    let mut request = from_font(&LogFont {
+        raw: [0; 92],
+        face: String::new(),
+    });
+    request.default = Some(match index {
+        10 => text::DefaultFont::Console,
+        11 => text::DefaultFont::Fixed,
+        12 => text::DefaultFont::Variable,
+        14 => text::DefaultFont::Device,
+        16 => text::DefaultFont::SystemFixed,
+        17 => text::DefaultFont::Interface,
+        _ => text::DefaultFont::System,
+    });
+    request
+}
 fn request_for_handle(env: &Env<'_>, font: u32) -> FontRequest {
     if font & 0xffff >= 42 && font & 0xffff <= 49 {
-        let mut request = from_font(&LogFont {
-            raw: [0; 92],
-            face: String::new(),
-        });
-        request.default = Some(match (font & 0xffff) - 32 {
-            10 => text::DefaultFont::Console,
-            11 => text::DefaultFont::Fixed,
-            12 => text::DefaultFont::Variable,
-            14 => text::DefaultFont::Device,
-            16 => text::DefaultFont::SystemFixed,
-            17 => text::DefaultFont::Interface,
-            _ => text::DefaultFont::System,
-        });
-        return request;
+        return stock_font((font & 0xffff) - 32);
     }
 
     let pointer = object(env, font, 10).expect("Wine font object");
@@ -201,54 +215,31 @@ fn request_for_logfont(env: &Env<'_>, raw: [u8; 92]) -> FontRequest {
             }
             return cache[0].1.clone();
         }
-        let mut units = [0u16; 32];
-        let mut len = 0;
-        for chunk in raw[28..].as_chunks::<2>().0 {
-            let u = u16::from_le_bytes(*chunk);
-            if u == 0 {
-                break;
-            }
-            units[len] = u;
-            len += 1;
-        }
-        let request = from_font(&LogFont {
-            raw,
-            face: String::from_utf16_lossy(&units[..len]),
-        });
+        let request = logical_font(raw);
         if cache.len() >= 16 {
             cache.pop();
         }
         cache.insert(0, (raw, request.clone()));
         return request;
     }
-    let mut units = [0u16; 32];
-    let mut len = 0;
-    for chunk in raw[28..].as_chunks::<2>().0 {
-        let u = u16::from_le_bytes(*chunk);
-        if u == 0 {
-            break;
-        }
-        units[len] = u;
-        len += 1;
-    }
-    from_font(&LogFont {
-        raw,
-        face: String::from_utf16_lossy(&units[..len]),
-    })
+    logical_font(raw)
 }
 
 /// ANSI/default text belongs to the guest locale, never the host process ACP.
 /// Explicit supported DBCS repertoires also remain independent of host locale.
 /// Symbol and other explicit repertoires retain their existing backend mapping.
 fn ansi_codepage(env: &Env<'_>, request: &FontRequest) -> Option<u32> {
-    Some(match request.encoding {
+    character_codepage(env.ext.get::<Fonts>().codec, request.encoding)
+}
+fn character_codepage(codec: adv_os::nls::Codec, encoding: Encoding) -> Option<u32> {
+    Some(match encoding {
         // GDI decodes these through the ANSI code page; Windows never
         // realizes a Macintosh font.
         Encoding::Automatic
         | Encoding::Latin
         | Encoding::Oem
         | Encoding::MacRoman
-        | Encoding::Reserved(_) => env.ext.get::<Fonts>().codec.acp,
+        | Encoding::Reserved(_) => codec.acp,
         Encoding::Japanese => 932,
         Encoding::SimplifiedChinese => 936,
         Encoding::TraditionalChinese => 950,
@@ -282,10 +273,18 @@ fn ansi_text(env: &Env<'_>, request: &FontRequest, bytes: &[u8]) -> Option<Vec<u
 }
 
 fn ansi_character(env: &Env<'_>, font: &FontRequest, character: u32) -> Character {
+    packed_character(env.ext.get::<Fonts>().codec, font.encoding, character)
+}
+
+pub(crate) fn packed_character(
+    codec: adv_os::nls::Codec,
+    encoding: Encoding,
+    character: u32,
+) -> Character {
     // Native GDI reads only the packed low word; engines pass whatever the
     // register's high half held.
     let character = character & 0xffff;
-    let Some(codepage) = ansi_codepage(env, font) else {
+    let Some(codepage) = character_codepage(codec, encoding) else {
         return Character::Encoded(character);
     };
     // GGO packs a DBCS lead byte in the high byte, unlike a counted A string.
@@ -293,20 +292,15 @@ fn ansi_character(env: &Env<'_>, font: &FontRequest, character: u32) -> Characte
     // default charset may have been selected under a different system locale.
     let packed = character as u16;
     let bytes = packed.to_be_bytes();
-    let bytes = if env
-        .ext
-        .get::<Fonts>()
-        .codec
-        .is_lead_byte(codepage, bytes[0])
-    {
+    let bytes = if codec.is_lead_byte(codepage, bytes[0]) {
         &bytes[..]
     } else {
         &bytes[1..]
     };
-    match ansi_units(env, font, bytes) {
+    match codec.to_utf16_checked(codepage, bytes) {
         // A replacement produced by the codec is not a decoded ANSI character.
         // Keep the backend's native invalid-sequence behavior in that case.
-        Some((units, false)) if units.len() == 1 => Character::Unicode(u32::from(units[0])),
+        (units, false) if units.len() == 1 => Character::Unicode(u32::from(units[0])),
         _ => Character::Encoded(character),
     }
 }
@@ -368,13 +362,7 @@ fn metrics_w(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> i32 {
     let request = font_request(env, dc.0);
     match env.ext.get_mut::<Fonts>().text.unicode_metrics(&request) {
         Ok((metrics, characters)) => {
-            let common = pack_metrics(&metrics);
-            let mut bytes = [0; 60];
-            bytes[..44].copy_from_slice(&common[..44]);
-            for (index, character) in characters.into_iter().enumerate() {
-                bytes[44 + index * 2..46 + index * 2].copy_from_slice(&character.to_le_bytes());
-            }
-            bytes[52..57].copy_from_slice(&common[48..53]);
+            let bytes = pack_metrics_w(&metrics, characters);
             if env.cpu.write(output.addr(), &bytes).is_err() {
                 set_last_error(env, 87);
                 return 0;
@@ -757,6 +745,44 @@ fn glyph_w(
         env, dc.0, character, format, metrics, capacity, buffer, matrix, false,
     )
 }
+pub(crate) fn glyph_request(
+    font: &FontRequest,
+    character: u32,
+    format: u32,
+    matrix: [u8; 16],
+    ansi: Option<adv_os::nls::Codec>,
+) -> Option<GlyphRequest> {
+    if format & !0x1ff != 0 {
+        return None;
+    }
+    let fixed = |at| i32::from_le_bytes(matrix[at..at + 4].try_into().unwrap());
+    Some(GlyphRequest {
+        character: if format & 0x80 != 0 {
+            Character::GlyphIndex(character)
+        } else if let Some(codec) = ansi {
+            packed_character(codec, font.encoding, character)
+        } else {
+            Character::Unicode(character)
+        },
+        format: match format & 0x7f {
+            0 => GlyphFormat::Metrics,
+            1 => GlyphFormat::Monochrome,
+            2 => GlyphFormat::QuadraticOutline,
+            3 => GlyphFormat::CubicOutline,
+            4 => GlyphFormat::Gray2,
+            5 => GlyphFormat::Gray4,
+            6 => GlyphFormat::Gray8,
+            _ => return None,
+        },
+        hinted: format & 0x100 == 0,
+        transform: Transform {
+            xx: fixed(0),
+            xy: fixed(4),
+            yx: fixed(8),
+            yy: fixed(12),
+        },
+    })
+}
 #[expect(
     clippy::too_many_arguments,
     reason = "shared A/W API behavior; typed adapters match the generated signature"
@@ -785,32 +811,15 @@ fn glyph(
     let Ok(matrix) = matrix.read(env.cpu) else {
         return fail(env);
     };
-    let fixed = |at| i32::from_le_bytes(matrix[at..at + 4].try_into().unwrap());
     let font = font_request(env, dc);
-    let request = GlyphRequest {
-        character: if format & 0x80 != 0 {
-            Character::GlyphIndex(character)
-        } else if ansi {
-            ansi_character(env, &font, character)
-        } else {
-            Character::Unicode(character)
-        },
-        format: match format & 0x7f {
-            0 => GlyphFormat::Metrics,
-            1 => GlyphFormat::Monochrome,
-            2 => GlyphFormat::QuadraticOutline,
-            3 => GlyphFormat::CubicOutline,
-            4 => GlyphFormat::Gray2,
-            5 => GlyphFormat::Gray4,
-            _ => GlyphFormat::Gray8,
-        },
-        hinted: format & 0x100 == 0,
-        transform: Transform {
-            xx: fixed(0),
-            xy: fixed(4),
-            yx: fixed(8),
-            yy: fixed(12),
-        },
+    let Some(request) = glyph_request(
+        &font,
+        character,
+        format,
+        matrix,
+        ansi.then(|| env.ext.get::<Fonts>().codec),
+    ) else {
+        return fail(env);
     };
     let character = request.character;
     match env.ext.get_mut::<Fonts>().text.glyph(&font, request) {
@@ -844,15 +853,8 @@ fn glyph(
             } else {
                 Cow::Borrowed(&[][..])
             };
-            let mut glyph_metrics = glyph.metrics;
-            if glyph_metrics.width == 0 && glyph_metrics.height == 0 {
-                // GetGlyphOutline reports a 1×1 black box for an empty glyph
-                // even when the outline or bitmap needs zero bytes.
-                glyph_metrics.width = 1;
-                glyph_metrics.height = 1;
-            }
             if metrics
-                .write(env.cpu, pack_glyph_metrics(glyph_metrics))
+                .write(env.cpu, pack_glyph_metrics(glyph.metrics))
                 .is_err()
                 || (fetch && !bytes.is_empty() && env.cpu.write(buffer.addr(), &bytes).is_err())
             {
@@ -1019,7 +1021,17 @@ fn encode_family(value: Family) -> u8 {
         Family::Reserved(value) => value,
     }
 }
-fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
+pub(crate) fn pack_metrics_w(metrics: &text::TextMetrics, characters: [u16; 4]) -> [u8; 60] {
+    let common = pack_metrics(metrics);
+    let mut bytes = [0; 60];
+    bytes[..44].copy_from_slice(&common[..44]);
+    for (index, character) in characters.into_iter().enumerate() {
+        bytes[44 + index * 2..46 + index * 2].copy_from_slice(&character.to_le_bytes());
+    }
+    bytes[52..57].copy_from_slice(&common[48..53]);
+    bytes
+}
+pub(crate) fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
     let mut bytes = [0; 56];
     for (i, value) in [
         metrics.height,
@@ -1058,7 +1070,14 @@ fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
     ]);
     bytes
 }
-fn pack_glyph_metrics(metrics: text::GlyphMetrics) -> [u8; 20] {
+pub(crate) fn pack_glyph_metrics(mut metrics: text::GlyphMetrics) -> [u8; 20] {
+    if metrics.width == 0 && metrics.height == 0 {
+        // GetGlyphOutline reports a 1×1 black box for an empty glyph
+        // even when the outline or bitmap needs zero bytes.
+        metrics.width = 1;
+        metrics.height = 1;
+    }
+
     let mut bytes = [0; 20];
     for (i, value) in [
         metrics.width,
@@ -1075,7 +1094,7 @@ fn pack_glyph_metrics(metrics: text::GlyphMetrics) -> [u8; 20] {
     bytes[18..20].copy_from_slice(&metrics.advance_y.to_le_bytes());
     bytes
 }
-fn pack_glyph_data(data: &GlyphData) -> Cow<'_, [u8]> {
+pub(crate) fn pack_glyph_data(data: &GlyphData) -> Cow<'_, [u8]> {
     match data {
         GlyphData::None => Cow::Borrowed(&[]),
         GlyphData::Bitmap(bytes) => Cow::Borrowed(bytes),

@@ -12,16 +12,19 @@ mod ops;
 mod state;
 pub mod swap;
 
+pub use glue::enumeration_slots;
 #[cfg(feature = "gpu")]
 pub(crate) use glue::output::gamma as output_gamma;
 #[cfg(feature = "gpu")]
 pub(crate) use glue::set_adapter;
 pub use glue::{
     adapter_kind, create_device_adapter, create_device_factory, install, query_adapter, register,
+    release_adapter,
 };
 pub use glue::{
     alt_enter, create_device_swap_chain, device_output, has_swap_chain, install_swap_chains,
 };
+pub use state::display_for_size;
 pub use state::{DeviceCall, DeviceOperation, Devices, Provider, shared_display};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

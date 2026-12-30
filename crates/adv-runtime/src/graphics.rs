@@ -11,12 +11,14 @@ pub use adv_device::surface::{
     FrameConsumer, FrameProducer, FrameView, GraphicsStats, PendingFrame, Presenter, Snapshot,
     SurfaceMemory, VideoCursorRegion, frame_mailbox,
 };
-/// One byte-access adapter, borrowed on the stack by the fronts.
+/// One byte-access adapter for the 32-bit guest window, borrowed on the stack by the fronts.
+/// Store addresses that do not fit that window are rejected (DEV-FRAME-14).
 pub(crate) fn guest_memory<'a>(cpu: &'a mut (dyn Guest + 'a)) -> MemoryView<'a, dyn Guest + 'a> {
     MemoryView::new(
         cpu,
         MemoryOperations {
             read: |cpu, addr, len| {
+                let addr = adv_device::surface::address32(addr)?;
                 if let Some(bytes) = cpu.shared_bytes(addr, len) {
                     return Ok(Cow::Borrowed(bytes));
                 }
@@ -24,8 +26,12 @@ pub(crate) fn guest_memory<'a>(cpu: &'a mut (dyn Guest + 'a)) -> MemoryView<'a, 
                 cpu.read(addr, &mut bytes).map_err(|e| e.to_string())?;
                 Ok(Cow::Owned(bytes))
             },
-            write: |cpu, addr, bytes| cpu.write(addr, bytes).map_err(|e| e.to_string()),
+            write: |cpu, addr, bytes| {
+                cpu.write(adv_device::surface::address32(addr)?, bytes)
+                    .map_err(|e| e.to_string())
+            },
             writable: |cpu, addr, len| {
+                let addr = adv_device::surface::address32(addr)?;
                 let len32 =
                     u32::try_from(len).map_err(|_| "surface memory length overflow".to_owned())?;
                 if cpu.accessible(addr, len32, Prot::WRITE) {
@@ -36,7 +42,14 @@ pub(crate) fn guest_memory<'a>(cpu: &'a mut (dyn Guest + 'a)) -> MemoryView<'a, 
                     ))
                 }
             },
-            copy: |cpu, src, dst, len| cpu.copy_memory(src, dst, len).map_err(|e| e.to_string()),
+            copy: |cpu, src, dst, len| {
+                cpu.copy_memory(
+                    adv_device::surface::address32(src)?,
+                    adv_device::surface::address32(dst)?,
+                    len,
+                )
+                .map_err(|e| e.to_string())
+            },
         },
     )
 }
@@ -64,7 +77,11 @@ pub(crate) fn install_store<B: Backend>(
         ..Default::default()
     };
     machine.ext.insert(SurfaceStore::new(
-        width, height, arena, arena_len, snapshot,
+        width,
+        height,
+        u64::from(arena),
+        arena_len,
+        snapshot,
     )?);
     machine.ext.insert(RunControl::default());
     Ok(())

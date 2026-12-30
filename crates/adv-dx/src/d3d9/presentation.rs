@@ -221,33 +221,16 @@ pub(super) fn validate(
     let dest_width = i64::from(destination.right) - i64::from(destination.left);
     let dest_height = i64::from(destination.bottom) - i64::from(destination.top);
     let transfer = if source_width == dest_width && source_height == dest_height {
-        // Equal-size rectangles are a translation. Clip both rectangles together,
-        // retaining the original source/destination pixel correspondence.
-        let dx = i64::from(destination.left) - i64::from(source.left);
-        let dy = i64::from(destination.top) - i64::from(source.top);
-        let left = i64::from(source.left).max(0).max(-dx);
-        let top = i64::from(source.top).max(0).max(-dy);
-        let right = i64::from(source.right)
-            .min(i64::from(parameters.BackBufferWidth))
-            .min(i64::from(width) - dx);
-        let bottom = i64::from(source.bottom)
-            .min(i64::from(parameters.BackBufferHeight))
-            .min(i64::from(height) - dy);
-        (left < right && top < bottom).then(|| {
-            let rect = Rect {
-                x: left as u32,
-                y: top as u32,
-                w: (right - left) as u32,
-                h: (bottom - top) as u32,
-            };
-            Transfer::Translate {
-                source: rect,
-                destination: Rect {
-                    x: (left + dx) as u32,
-                    y: (top + dy) as u32,
-                    ..rect
-                },
-            }
+        let edges = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        adv_device::surface::translated_rects(
+            edges(source),
+            edges(destination),
+            (parameters.BackBufferWidth, parameters.BackBufferHeight),
+            (width, height),
+        )
+        .map(|(source, destination)| Transfer::Translate {
+            source,
+            destination,
         })
     } else {
         let edges = |r: RECT| [r.left, r.top, r.right, r.bottom];

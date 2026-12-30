@@ -27,6 +27,7 @@ fn unchanged_input_does_not_resume_server() {
             server_dir: root.join("server"),
             install,
             debug: 0,
+            arch: "win32",
         },
         &clock,
     )
