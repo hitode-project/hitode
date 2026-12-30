@@ -1657,3 +1657,6 @@ mod wake_tests {
         assert!(!link.inproc.contains_key(&raw_context));
     }
 }
+
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+mod wow64;
