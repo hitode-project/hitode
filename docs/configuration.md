@@ -189,20 +189,25 @@ token at the service to invalidate it.
 The main program runs in its folder by default. Game settings remember a working
 directory and launch arguments for each program.
 
-In **Settings → External tools**, Locale Emulator, LunaTranslator and Magpie
-each have their own default switch, off initially. A game can follow each
-default or turn that tool on or off independently. Paths and preferences stay
-on this PC. Removing a shared path clears its automatic launch choices and
-leaves the installed tool intact.
+In **Settings → External tools**, choose the shared `LEProc.exe` path for
+Locale Emulator. LunaTranslator and Magpie each have a **Start with games**
+switch, initially off. A game can follow either default or override it.
+Paths and preferences stay on this PC. Removing a shared path clears its
+automatic launch choices and leaves the installed tool intact.
 
-- Windows runs both x86 and x64 games. When locale switching is enabled,
-  Hitode uses `LEProc.exe` for x86 games and launches x64 games directly.
-  You can choose a different executable and profile GUID per program.
-  Choose a profile by name from the adjacent LEConfig.xml (up to 1 MiB),
-  or enter a custom GUID. Missing or unreadable profiles leave manual entry available.
-  The tool controls the working directory and may supply its own arguments.
-  Existing program selections stay active until you disable them or return
-  to the global default. Hitode cannot change the locale of a running game.
+- For an installed x86 game with a configured tool, the game card’s **Locale**
+  menu replaces **Encoding**. Choose direct launch, the Locale Emulator default,
+  or a named profile from the adjacent `LEConfig.xml` (up to 1 MiB).
+  A Japanese profile sets code page 932, Simplified Chinese 936 and Traditional
+  Chinese 950. Direct launch and profiles without a recognized location leave
+  the encoding unchanged. Direct launch keeps the selected tool path.
+- Game settings let you enable or disable Locale Emulator, choose a different
+  tool per program or enter a custom profile GUID. While enabled, changing
+  **Encoding** selects a matching profile if available, preserving a matching
+  selection or an unlisted GUID. Older shared launch defaults still apply
+  until you choose a launch mode for that game. The tool controls the working
+  directory and may supply arguments. Changes take effect on the next launch.
+  Windows always launches x64 games directly.
 - Select `LunaTranslator.exe` and `Magpie.exe` to enable their **Start** buttons
   and automatic launches, including for main games detected outside Hitode.
   Installers and alternate files do not start either tool. Hitode skips

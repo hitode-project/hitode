@@ -290,6 +290,21 @@ pub(super) fn valid_guid(guid: &str) -> bool {
 pub(crate) struct LocaleProfile {
     name: String,
     guid: String,
+    location: Option<String>,
+    codepage: Option<u32>,
+}
+
+fn locale_codepage(location: &str) -> Option<u32> {
+    let tag = location.to_ascii_lowercase();
+    match tag.as_str() {
+        "ja" => Some(932),
+        "zh-cn" | "zh-sg" | "zh-hans" => Some(936),
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => Some(950),
+        _ if tag.starts_with("ja-") => Some(932),
+        _ if tag.starts_with("zh-hans-") => Some(936),
+        _ if tag.starts_with("zh-hant-") => Some(950),
+        _ => None,
+    }
 }
 
 fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
@@ -297,7 +312,9 @@ fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
     let mut found = BTreeMap::new();
-    let mut depth = 0;
+    let mut depth = 0usize;
+    let mut profile = None;
+    let mut location = None;
     let mut root = false;
     loop {
         match reader.read_event().ok()? {
@@ -307,7 +324,17 @@ fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
                 }
                 root = true;
                 depth += 1;
-                if !tag.local_name().as_ref().eq_ignore_ascii_case("Profile") {
+                let local = tag.local_name();
+                if let Some((level, _)) = &profile {
+                    if depth == level + 1 && local.as_ref().eq_ignore_ascii_case("Location") {
+                        location = Some(String::new());
+                    } else if location.is_some() {
+                        // Only plain text in a direct child can identify the locale.
+                        location = None;
+                    }
+                    continue;
+                }
+                if !local.as_ref().eq_ignore_ascii_case("Profile") {
                     continue;
                 }
                 let mut name = String::new();
@@ -322,12 +349,39 @@ fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
                     }
                 }
                 if !name.is_empty() && valid_guid(&guid) {
-                    found
-                        .entry(guid.clone())
-                        .or_insert(LocaleProfile { name, guid });
+                    profile = Some((
+                        depth,
+                        LocaleProfile {
+                            name,
+                            guid,
+                            location: None,
+                            codepage: None,
+                        },
+                    ));
                 }
             }
-            Event::End(_) => depth -= 1,
+            Event::Text(text) if location.is_some() => {
+                location.as_mut()?.push_str(text.as_ref());
+            }
+            Event::CData(text) if location.is_some() => {
+                location.as_mut()?.push_str(text.as_ref());
+            }
+            Event::GeneralRef(_) if location.is_some() => location = None,
+            Event::End(_) => {
+                if let Some(text) = location.take() {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        let (_, item) = profile.as_mut()?;
+                        item.location = Some(text.to_owned());
+                        item.codepage = locale_codepage(text);
+                    }
+                }
+                if profile.as_ref().is_some_and(|(level, _)| *level == depth) {
+                    let (_, item) = profile.take()?;
+                    found.entry(item.guid.clone()).or_insert(item);
+                }
+                depth = depth.checked_sub(1)?;
+            }
             Event::DocType(_) => return None,
             Event::Text(t) if depth == 0 && !t.as_ref().trim().is_empty() => {
                 return None;
@@ -373,6 +427,61 @@ pub(crate) async fn windows_locale_profiles(exe: PathBuf) -> Vec<LocaleProfile> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn profile_locations_are_optional_and_match_language_subtags() {
+        for (tag, expected) in [
+            ("ja-JP", Some(932)),
+            ("JA", Some(932)),
+            ("zh-CN", Some(936)),
+            ("zh-SG", Some(936)),
+            ("zh-Hans", Some(936)),
+            ("zh-Hans-CN", Some(936)),
+            ("zh-TW", Some(950)),
+            ("zh-HK", Some(950)),
+            ("zh-MO", Some(950)),
+            ("zh-Hant", Some(950)),
+            ("zh-Hant-TW", Some(950)),
+            ("jaunty", None),
+            ("zh-Hantish", None),
+            ("en-US", None),
+            ("", None),
+        ] {
+            let xml = format!(
+                r#"<Profile Name="A" Guid="12345678-1234-1234-1234-1234567890AB"><Location> {tag} </Location></Profile>"#
+            );
+            let list = profiles(&xml).unwrap();
+            assert_eq!(
+                list[0].location.as_deref(),
+                (!tag.is_empty()).then_some(tag)
+            );
+            assert_eq!(list[0].codepage, expected, "{tag}");
+        }
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn profile_location_is_scoped_and_duplicate_guids_keep_the_first_entry() {
+        let xml = r#"<Profiles>
+            <Profile Name="First" Guid="12345678-1234-1234-1234-1234567890AB"><Other><Location>ja-JP</Location></Other></Profile>
+            <Profile Name="Second" Guid="12345678-1234-1234-1234-1234567890ab"><Location>zh-TW</Location></Profile>
+            <Location>zh-CN</Location>
+        </Profiles>"#;
+        let list = profiles(xml).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "First");
+        assert_eq!(list[0].location, None);
+        assert_eq!(list[0].codepage, None);
+        for invalid in [
+            format!("<!DOCTYPE Profiles>{xml}"),
+            format!("{xml}<Extra/>"),
+            format!("{xml}junk"),
+            xml.replace("</Location>", ""),
+        ] {
+            assert!(profiles(&invalid).is_none());
+        }
+    }
 
     // spec: HOST-LIB-14
     #[test]

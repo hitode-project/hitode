@@ -6,11 +6,14 @@
   import { library } from "../lib/library.svelte";
   import { SOURCES, workKey } from "../lib/metadata";
   import type { Game } from "../lib/types";
+  import { GameLocale } from "../lib/windows-tools.svelte";
+  import LocalePicker from "./LocalePicker.svelte";
   import DetailSaveRow from "./DetailSaveRow.svelte";
   import Icon from "./Icon.svelte";
   import VndbLink from "./VndbLink.svelte";
 
   let { game, phone = false }: { game: Game; phone?: boolean } = $props();
+  const locale = new GameLocale(() => game);
   const source = $derived(SOURCES[workKey(game)?.source ?? "vndb"].name);
 </script>
 
@@ -19,22 +22,27 @@
   <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
   {#if device.saveSets}<DetailSaveRow gameId={game.id} />{/if}
   <dt>{source}</dt><dd><VndbLink {game} /></dd>
-  <dt>{t("编码")}</dt>
-  <dd>
-    <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>
-      <span>{codepageLabel(game.codepage)}</span>
-      <Icon name="chevron-down" size={12} stroke={1.6} />
-      <select
-        aria-label={t("编码")}
-        value={String(game.codepage)}
-        onchange={(e) => void library.setRun(game.id, { codepage: Number(e.currentTarget.value) as Codepage })}
-      >
-        <option value="932">{t("日文")}</option>
-        <option value="936">{t("简体中文")}</option>
-        <option value="950">{t("繁体中文")}</option>
-      </select>
-    </label>
-  </dd>
+  {#if !phone && locale.supported && locale.tools.path && locale.tools.settings}
+    <dt class="locale">{t("语言转区")}</dt>
+    <dd><LocalePicker {locale} /></dd>
+  {:else}
+    <dt>{t("编码")}</dt>
+    <dd>
+      <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>
+        <span>{codepageLabel(game.codepage)}</span>
+        <Icon name="chevron-down" size={12} stroke={1.6} />
+        <select
+          aria-label={t("编码")}
+          value={String(game.codepage)}
+          onchange={(e) => void library.setRun(game.id, { codepage: Number(e.currentTarget.value) as Codepage })}
+        >
+          <option value="932">{t("日文")}</option>
+          <option value="936">{t("简体中文")}</option>
+          <option value="950">{t("繁体中文")}</option>
+        </select>
+      </label>
+    </dd>
+  {/if}
 </dl>
 
 <style>
@@ -44,7 +52,7 @@
     column-gap: 12px;
     row-gap: 12px;
     margin: 0;
-    font-size: 13px;
+    font-size: var(--text-body);
   }
   .meta dt {
     color: var(--fg3);
@@ -55,6 +63,7 @@
     text-align: right;
     font-variant-numeric: tabular-nums;
   }
+  .locale { align-self: center; }
   .cp {
     position: relative;
     display: inline-flex;
@@ -62,7 +71,7 @@
     gap: 4px;
     margin: -3px -6px -3px 0;
     padding: 3px 6px 3px 8px;
-    border-radius: 6px;
+    border-radius: var(--radius-control);
     color: var(--fg);
     cursor: pointer;
   }
@@ -82,8 +91,8 @@
     cursor: pointer;
   }
   :global([data-layout="floating"]) .meta:not(.phone) { row-gap: 8px; }
-  .meta.phone { column-gap: 20px; margin-top: 26px; font-size: 14px; }
+  .meta.phone { column-gap: 20px; margin-top: 26px; font-size: var(--text-lead); }
   @media (max-height: 540px) and (min-width: 540px) {
-    .meta.phone { margin-top: 16px; row-gap: 9px; font-size: 13.5px; }
+    .meta.phone { margin-top: 16px; row-gap: 9px; font-size: var(--text-body); }
   }
 </style>

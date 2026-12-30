@@ -1,9 +1,13 @@
+import { untrack } from "svelte";
+import { GameLocale } from "./windows-tools.svelte";
+import { supportsLocale } from "./locale-profiles";
 import { device } from "./device.svelte";
 import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
 import {
   GAME_DEFAULTS,
   gameOverrides,
+  gameNativeLaunch,
   codepagePreview,
   fakeRegistryFiles,
   fakeRoots,
@@ -84,6 +88,7 @@ interface GameFonts {
  */
 export class GameForm {
   readonly #initial: Game;
+  readonly locale: GameLocale;
   setup: GameSetup;
   /** The folder's selectable programs in Tauri; read once when the form opens. */
   #candidates = $state<ExeCandidate[]>([]);
@@ -175,7 +180,15 @@ export class GameForm {
       if (all.length === 0) return "";
       return all.length === 1 ? all[0]! : t("{0} 等 {1} 项", all[0]!, all.length);
     });
-    $effect(() => saveGameSetup(game.id, $state.snapshot(this.setup)));
+    this.locale = new GameLocale(() => this.game, () => this.supportsLocale);
+    $effect(() => {
+      // Native choices can also change from the game card while this form is open.
+      const setup = $state.snapshot(this.setup);
+      const native = untrack(() => gameNativeLaunch(game.id));
+      if (native) setup.nativeLaunch = native;
+      else delete setup.nativeLaunch;
+      saveGameSetup(game.id, setup);
+    });
     $effect(() => {
       const incoming = gameOverrides(game.id);
       if (JSON.stringify(incoming) !== JSON.stringify(this.setup.overrides)) {
@@ -240,28 +253,15 @@ export class GameForm {
   }
 
   get nativeOptions() {
-    return this.setup.nativeLaunch?.[this.exe];
+    return this.locale.options;
   }
 
   get supportsLocale(): boolean {
-    return this.#candidates.some(e => e.path.toLowerCase() === this.exe.toLowerCase() && e.arch === "x86");
+    return supportsLocale(this.#candidates, this.exe);
   }
 
   nativeOption(key: "workingDirectory" | "localeEmulator" | "localeProfile", value: string) {
-    const table = (this.setup.nativeLaunch ??= {});
-    const options = (table[this.exe] ??= {});
-    if (value) options[key] = value;
-    else delete options[key];
-    if (key === "localeEmulator") {
-      delete options.localeProfile;
-      delete options.useGlobalLocale;
-    }
-  }
-
-  useGlobalLocale() {
-    this.nativeOption("localeEmulator", "");
-    const options = this.nativeOptions;
-    if (options) options.useGlobalLocale = true;
+    this.locale.nativeOption(key, value);
   }
 
   get launchArguments(): string {
@@ -274,8 +274,7 @@ export class GameForm {
   }
 
   setCodepage(codepage: Codepage): void {
-    if (inTauri) void library.setRun(this.game.id, { codepage });
-    else this.game.codepage = codepage;
+    void this.locale.setCodepage(codepage);
   }
 
   value<K extends OverrideKey>(key: K): GameValues[K] {

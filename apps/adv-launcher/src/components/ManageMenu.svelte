@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { GameLocale } from "../lib/windows-tools.svelte";
+  import LocalePicker from "./LocalePicker.svelte";
   import { call } from "../lib/bridge";
   import { notice } from "../lib/notice.svelte";
   import { device } from "../lib/device.svelte";
@@ -46,6 +48,8 @@
     onsettings,
   }: Props = $props();
 
+  const locale = new GameLocale(() => game);
+  const showLocale = $derived(locale.supported && !!locale.tools.path && !!locale.tools.settings);
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
   let deleteCopy = $state(false);
@@ -80,7 +84,7 @@
   }
 
   function items(): HTMLElement[] {
-    return menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')) : [];
+    return menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled), select:not(:disabled)')) : [];
   }
 
   // Focus moves into the menu (or its confirm step) as it opens; arrow keys reach the items.
@@ -88,6 +92,7 @@
   $effect(() => {
     void confirming;
     menu?.focus();
+    void showLocale;
     if (!position || !menu) {
       placed = null;
       return;
@@ -108,6 +113,7 @@
       else onclose();
       return;
     }
+    if (e.target instanceof HTMLSelectElement) return;
     const list = items();
     if (!list.length) return;
     const i = list.indexOf(e.target as HTMLElement);
@@ -192,6 +198,12 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
+    {#if showLocale}
+      <div class="locale">
+        <span>{t("语言转区")}</span>
+        <LocalePicker {locale} />
+      </div>
+    {/if}
     {#if game.offline === "unlinked"}
       <button class="mi send" role="menuitem" disabled={!!library.relocating} onclick={() => go(g => void library.relocate(g.id))}>
         <span class="ic"><Icon name="folder" /></span>
@@ -243,9 +255,9 @@
       <span>{t("从游戏库移除")}</span>
     </button>
   {:else}
-    <div style="padding: 8px 10px 4px">
-      <div style="font-size: 13px; font-weight: 500">{t("从游戏库移除？")}</div>
-      <div style="margin-top: 3px; font-size: 12px; color: var(--fg3)">{prompt.subtitle}</div>
+    <div class="confirm">
+      <div class="confirm-title">{t("从游戏库移除？")}</div>
+      <div class="confirm-hint">{prompt.subtitle}</div>
     </div>
     {#if prompt.canDeleteCopy}
       <label class="mcopy">
@@ -254,7 +266,7 @@
       </label>
     {/if}
     {#if removeError}<div class="merr" role="alert">{removeError}</div>{/if}
-    <div style="display: flex; justify-content: flex-end; gap: 6px; padding: 8px 4px 4px">
+    <div class="confirm-actions">
       <button class="mbtn" role="menuitem" disabled={removing} onclick={() => (confirming = false)}>{t("取消")}</button>
       <button class="mbtn danger" role="menuitem" disabled={removing} onclick={() => void removeConfirmed()}>{prompt.action}</button>
     </div>
@@ -262,6 +274,14 @@
 </div>
 
 <style>
+  .locale {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--label-gap);
+    padding: var(--label-gap) var(--control-padding);
+    font-size: var(--text-caption);
+    color: var(--fg2);
+  }
   .menu {
     position: absolute;
     top: calc(100% + 6px);
@@ -280,7 +300,7 @@
     outline: none;
   }
   :global([data-layout="floating"]) .menu {
-    border-radius: 24px;
+    border-radius: var(--dialog-radius);
     padding: 10px;
   }
   :global([data-layout="floating"]) .menu:not(.fixed) {
@@ -310,15 +330,15 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    height: 33px;
+    min-height: var(--action-height);
     padding: 0 10px;
-    border-radius: 7px;
-    font-size: 13px;
+    border-radius: var(--nav-radius);
+    font-size: var(--text-body);
     color: var(--fg);
     cursor: pointer;
     white-space: nowrap;
   }
-  .mi.send { white-space: normal; min-height: 33px; height: auto; padding-block: 6px; }
+  .mi.send { white-space: normal; padding-block: var(--label-gap); }
   .mi .ic {
     flex: 0 0 auto;
     width: 16px;
@@ -362,12 +382,12 @@
   .mbtn {
     all: unset;
     box-sizing: border-box;
-    height: 30px;
+    min-height: var(--action-height-sm);
     padding: 0 12px;
     display: flex;
     align-items: center;
-    border-radius: 15px;
-    font-size: 13px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-body);
     cursor: pointer;
     color: var(--fg2);
   }
@@ -387,12 +407,16 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
+  .confirm { padding: var(--inline-gap) var(--control-padding) var(--nav-inset); }
+  .confirm-title { font-size: var(--text-body); font-weight: 500; }
+  .confirm-hint { margin-top: var(--nav-inset); font-size: var(--text-caption); color: var(--fg3); }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: var(--label-gap); padding: var(--inline-gap) var(--nav-inset) var(--nav-inset); }
   .mcopy {
     display: flex;
     align-items: flex-start;
     gap: 7px;
     margin: 6px 10px 2px;
-    font-size: 12px;
+    font-size: var(--text-caption);
     line-height: 1.35;
     color: var(--fg2);
     cursor: pointer;
@@ -403,7 +427,7 @@
   }
   .merr {
     margin: 4px 10px 0;
-    font-size: 11.5px;
+    font-size: var(--text-caption);
     color: var(--danger);
   }
   @media (prefers-reduced-motion: reduce) {

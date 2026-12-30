@@ -3,12 +3,14 @@
   import { revealControl } from "../lib/reduced-motion";
   import { onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
-  import { launchLabel, toolIds, tools, windowsTools, type ToolAction, type ToolSettings } from "../lib/windows-tools";
+  import { WindowsToolsState } from "../lib/windows-tools.svelte";
+  import { launchLabel, toolIds, tools, type ToolAction } from "../lib/windows-tools";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import AnkiSetting from "./AnkiSetting.svelte";
 
-  let settings = $state<ToolSettings>();
-  let busy = $state(false);
+  const toolState = new WindowsToolsState();
+  const settings = $derived(toolState.settings);
+  const busy = $derived(toolState.busy);
   let status = $state("");
   let error = $state("");
 
@@ -19,23 +21,19 @@
 
   async function run(action: ToolAction) {
     if (busy) return;
-    busy = true;
     status = error = "";
     try {
-      settings = await windowsTools(action);
+      await toolState.run(action);
       if (action.kind === "start") status = t("已启动 {0}", tools[action.tool].name);
     } catch (reason) {
       if (reason === "tool_running" && action.kind === "start") status = t("{0} 已在运行", tools[action.tool].name);
       else if (reason === "invalid_tool" && action.kind !== "list") error = t("请选择已安装的 {0}。", tools[action.tool].file);
       else error = t("无法读取设置或启动工具，请检查本机路径。");
-    } finally {
-      busy = false;
     }
   }
 
   let heading: HTMLElement;
   onMount(() => {
-    void run({ kind: "list" });
     if (nav.visit.focusTools) {
       nav.visit.focusTools = false;
       requestAnimationFrame(() => revealControl(heading));
@@ -65,14 +63,20 @@
         {/if}
       </div>
     </div>
-    <div class="auto">
-      <span>{tool === "localeEmulator" ? t("启动游戏时自动转区") : t("随游戏启动")}</span>
-      <SettingsSwitch label={launchLabel(tool)} disabled={busy || !path}
-        checked={!!settings?.defaults[tool]}
-        onchange={enabled => run({ kind: "setLaunch", tool, enabled })} />
-    </div>
+    {#if tool === "localeEmulator"}
+      <p>{path
+        ? t("LEConfig.xml 中有 {0} 个配置，可在游戏卡片上选择转区。", toolState.profiles.length)
+        : t("选择 LEProc.exe 后，可在游戏卡片上选择转区。")}</p>
+    {:else}
+      <div class="auto">
+        <span>{t("随游戏启动")}</span>
+        <SettingsSwitch label={launchLabel(tool)} disabled={busy || !path}
+          checked={!!settings?.defaults[tool]}
+          onchange={enabled => run({ kind: "setLaunch", tool, enabled })} />
+      </div>
+    {/if}
   {/each}
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if error || toolState.error}<p role="alert">{error || toolState.error}</p>{/if}
   {#if status}<p role="status">{status}</p>{/if}
   <p>{t("路径和启动偏好仅保存在本机。可在单个游戏中单独设置，已运行的工具不会重复启动。")}</p>
   <AnkiSetting />

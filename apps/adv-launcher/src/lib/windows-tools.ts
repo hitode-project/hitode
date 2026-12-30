@@ -1,3 +1,5 @@
+import { codepageLabel } from "./format";
+import type { LocaleProfile } from "./locale-profiles";
 import { invokeHost } from "./bridge";
 import { t } from "./i18n.svelte";
 
@@ -10,6 +12,10 @@ export const tools = {
 export type Tool = keyof typeof tools;
 export const toolIds = Object.keys(tools) as Tool[];
 type Choices = Partial<Record<Tool, boolean>>;
+
+export function profileLabel(profile: LocaleProfile) {
+  return profile.codepage ? `${profile.name} · ${codepageLabel(profile.codepage)} (${profile.codepage})` : profile.name;
+}
 
 export function launchLabel(tool: Tool) {
   return tool === "localeEmulator" ? t("使用 Locale Emulator 转区") : t("{0} 随游戏启动", tools[tool].name);

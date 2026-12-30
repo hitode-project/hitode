@@ -1,8 +1,10 @@
 <script lang="ts">
   import { nav } from "../lib/nav.svelte";
   import SelectFace from "./SelectFace.svelte";
-  import { onMount, tick } from "svelte";
-  import { launchLabel, toolIds, windowsTools, type ToolSettings, type ToolAction, type Tool } from "../lib/windows-tools";
+  import { tick } from "svelte";
+  import SettingsSwitch from "./SettingsSwitch.svelte";
+  import { chooseProfile } from "../lib/locale-profiles";
+  import { launchLabel, profileLabel, toolIds, type ToolAction } from "../lib/windows-tools";
   import SettingsSeg from "./SettingsSeg.svelte";
   import { expand } from "../lib/transitions";
   import type { GameForm } from "../lib/settings-form.svelte";
@@ -15,63 +17,38 @@
   const id = $props.id();
   let error = $state("");
 
-  let settings = $state<ToolSettings>();
-  let saving = $state(false);
+  const locale = $derived(form.locale);
+  const settings = $derived(locale.tools.settings);
+  const saving = $derived(locale.saving);
   const shared = $derived(settings?.paths.localeEmulator);
-  const useShared = $derived(form.nativeOptions?.useGlobalLocale === true);
-  const selected = $derived(useShared || !!form.nativeOptions?.localeEmulator);
-  const emulated = $derived(form.supportsLocale && (rule("localeEmulator") ?? settings?.defaults.localeEmulator ?? false));
+  const emulated = $derived(locale.enabled);
+  const profiles = $derived(locale.tools.profiles);
 
-  function rule(tool: Tool) {
-    return settings?.overrides[tool] ?? (tool === "localeEmulator" && selected ? true : undefined);
-  }
-
-  async function configure(action: ToolAction) {
-    if (saving) return;
-    saving = true;
+  async function configure(action: Extract<ToolAction, { kind: "setLaunch" }>) {
     error = "";
     try {
-      settings = await windowsTools(action, form.game.id);
-      if (action.kind === "setLaunch" && action.tool === "localeEmulator") {
-        if (action.enabled === null && selected) form.nativeOption("localeEmulator", "");
-        else if (useShared) form.nativeOption("localeEmulator", "");
-      }
+      if (action.tool === "localeEmulator") await locale.toggle(!!action.enabled);
+      else await locale.tools.run(action);
     } catch {
       error = t("无法读取设置或启动工具，请检查本机路径。");
-    } finally {
-      saving = false;
     }
   }
 
-  onMount(() => {
-    if (device.windowsNative) void configure({ kind: "list" });
-  });
-
-  type Profile = { guid: string; name: string };
-  let profiles = $state<Profile[]>([]);
   let custom = $state(false);
   let guidInput = $state<HTMLInputElement>();
-  const guid = $derived(form.nativeOptions?.localeProfile ?? "");
-  const known = $derived(profiles.find(p => p.guid === guid.toLowerCase()));
-  const choice = $derived(custom ? "custom" : known?.guid ?? (guid ? "custom" : ""));
+  const choice = $derived(custom ? "custom" : locale.profile?.guid ?? (locale.guid ? "custom" : ""));
 
   $effect(() => {
-    const exe = form.nativeOptions?.localeEmulator || shared;
-    form.exe;
-    profiles = [];
+    void form.exe;
+    void locale.tools.path;
     custom = false;
-    if (!device.windowsNative || !emulated || !exe) return;
-    let active = true;
-    void call<Profile[]>("windows_locale_profiles", { exe }, []).then(list => {
-      if (active) profiles = list;
-    }).catch(() => { /* Manual GUID entry remains available. */ });
-    return () => { active = false; };
   });
 
   async function selectProfile(value: string) {
     custom = value === "custom";
-    if (!custom) form.nativeOption("localeProfile", value);
-    else {
+    if (!custom) {
+      await chooseProfile(profiles, value, guid => form.nativeOption("localeProfile", guid), cp => form.setCodepage(cp));
+    } else {
       await tick();
       guidInput?.select();
     }
@@ -107,6 +84,11 @@
     } catch {
       error = t("无法复制启动命令。");
     }
+  }
+
+  async function useShared() {
+    await configure({ kind: "setLaunch", tool: "localeEmulator", enabled: true });
+    if (!error) form.nativeOption("localeEmulator", "");
   }
 
   async function chooseLauncher() {
@@ -156,12 +138,15 @@
     {#each toolIds as tool}
       {@const label = launchLabel(tool)}
       {@const le = tool === "localeEmulator"}
-      {@const current = rule(tool)}
+      {@const current = settings?.overrides[tool]}
       <div class="row">
         <span>{label}</span>
-        {#if le && !form.supportsLocale}
+        {#if le && !locale.supported}
           <span class="shared">{t("由 Windows 直接启动，不转区")}</span>
-        {:else if settings?.paths[tool] || (le && selected)}
+        {:else if le && locale.tools.path}
+          <SettingsSwitch {label} checked={emulated} disabled={saving || !settings}
+            onchange={enabled => configure({ kind: "setLaunch", tool, enabled })} />
+        {:else if settings?.paths[tool]}
           <fieldset disabled={saving}>
             <SettingsSeg variant="sheet" {label}
               value={current == null ? "inherit" : current ? "on" : "off"}
@@ -174,7 +159,7 @@
         {:else if le}
           <button class="quiet" disabled={saving} onclick={chooseLauncher}>{t("选择 LEProc.exe")}</button>
         {/if}
-        {#if settings && (le ? form.supportsLocale && !shared : !settings.paths[tool])}
+        {#if settings && (le ? locale.supported && !shared : !settings.paths[tool])}
           <button class="quiet" aria-label={t("设置 {0}…", label)}
             onclick={() => nav.go({ name: "settings" }, { focusTools: true })}>{t("去设置…")}</button>
         {/if}
@@ -185,7 +170,7 @@
         <div class="row">
           <span>{t("转区工具")}</span>
           {#if form.nativeOptions?.localeEmulator && shared}
-            <button class="quiet" title={shared} onclick={() => form.useGlobalLocale()}>{t("使用全局转区工具")}</button>
+            <button class="quiet" title={shared} disabled={saving} onclick={useShared}>{t("使用全局转区工具")}</button>
           {:else if !form.nativeOptions?.localeEmulator}
             <span class="shared" title={shared}>{t("跟随全局（{0}）", shared ? "LEProc.exe" : t("未设置"))}</span>
           {/if}
@@ -196,10 +181,10 @@
         <div class="row">
           <label for={id + "-profiles"}>{t("转区配置")}</label>
           <SelectFace>
-            <select id={id + "-profiles"} value={choice} onchange={e => selectProfile(e.currentTarget.value)}>
+            <select id={id + "-profiles"} disabled={saving} value={choice} onchange={e => selectProfile(e.currentTarget.value)}>
               <option value="">{t("默认")}</option>
               {#each profiles as profile (profile.guid)}
-                <option value={profile.guid}>{profile.name}</option>
+                <option value={profile.guid}>{profileLabel(profile)}</option>
               {/each}
               <option value="custom">{t("自定义 GUID…")}</option>
             </select>
@@ -227,7 +212,7 @@
     {/if}
   </div>
   {#if shortcut}<p role="status">{shortcut}</p>{/if}
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if error || locale.tools.error}<p role="alert">{error || locale.tools.error}</p>{/if}
 {/if}
 
 <style>
