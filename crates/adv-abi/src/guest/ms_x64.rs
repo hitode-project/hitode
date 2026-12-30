@@ -8,13 +8,16 @@
 //!
 //! [`Prototype`] places a function's values, [`Arguments`] and [`ReturnValue`]
 //! decode and answer a call the guest made, and [`Outgoing`] lays out a call
-//! the host makes. [`DirectBody`] binds a host leaf function to a prototype.
+//! the host makes. [`DirectBody`] binds a host leaf function to a prototype for
+//! generated code to call, and [`DirectBody64`] one the host itself runs.
 //! [`Invocation`] is the call itself, over AMD64 registers and memory.
 use adv_cpu::body::{BodyContext, BodyResult};
 
 use super::{GuestPtr64, Handle64, Usize64};
 
+pub mod direct;
 mod invocation;
+pub use direct::DirectBody64;
 pub use invocation::Invocation;
 
 /// Bytes a caller reserves below the stack arguments for the callee to spill
@@ -279,6 +282,15 @@ pub trait Frame {
     fn xmm(&self, register: Xmm) -> u64;
     /// The eight bytes at `offset` from RSP.
     fn stack(&self, offset: u32) -> Result<u64, Self::Fault>;
+    /// The bits `slot` holds. Of [`Slot::Both`], a caller must fill only the
+    /// integer copy once it is past a variadic function's named parameters.
+    fn slot(&self, slot: Slot) -> Result<u64, Self::Fault> {
+        match slot {
+            Slot::Gpr(gpr) | Slot::Both(_, gpr) => Ok(self.gpr(gpr)),
+            Slot::Xmm(xmm) => Ok(self.xmm(xmm)),
+            Slot::Stack(offset) => self.stack(offset),
+        }
+    }
 }
 
 /// An aggregate argument: its value when it fits a register, else the address
@@ -323,11 +335,8 @@ impl<'a, F: Frame> Arguments<'a, F> {
         if self.hidden == Some(self.position) {
             self.position += 1;
         }
-        let bits = match Slot::at(self.position, floating, self.ellipsis) {
-            Slot::Gpr(gpr) | Slot::Both(_, gpr) => self.frame.gpr(gpr),
-            Slot::Xmm(xmm) => self.frame.xmm(xmm),
-            Slot::Stack(offset) => self.frame.stack(offset)?,
-        };
+        let slot = Slot::at(self.position, floating, self.ellipsis);
+        let bits = self.frame.slot(slot)?;
         self.position += 1;
         Ok(bits)
     }
@@ -461,38 +470,54 @@ impl DirectBody {
     /// return pointer included. `None` if they exceed the inputs, or if a
     /// variadic list or a vector result has no input or output to travel in.
     pub const fn bind(call: BodyFn, prototype: &Prototype<'_>, fp_clean: bool) -> Option<Self> {
-        if prototype.variadic || matches!(prototype.result, Some(Class::Vector)) {
+        let Some(inputs) = place(prototype) else {
             return None;
-        }
-        let mut body = Self {
+        };
+        Some(Self {
             call,
-            inputs: [None; 7],
+            inputs,
             output: prototype.returns(),
             fp_clean,
-        };
-        let mut position = 0;
-        while let Some(slot) = prototype.slot(position) {
-            body = match body.with(Input::Argument(slot)) {
-                Some(body) => body,
-                None => return None,
-            };
-            position += 1;
-        }
-        Some(body)
+        })
     }
 
     /// Append an input that is not an argument.
     pub const fn with(mut self, input: Input) -> Option<Self> {
-        let mut index = 0;
-        while index < self.inputs.len() {
-            if self.inputs[index].is_none() {
-                self.inputs[index] = Some(input);
-                return Some(self);
-            }
-            index += 1;
+        if append(&mut self.inputs, input) {
+            Some(self)
+        } else {
+            None
         }
-        None
     }
+}
+
+/// Inputs that take every position of `prototype` in order.
+const fn place(prototype: &Prototype<'_>) -> Option<[Option<Input>; 7]> {
+    if prototype.variadic || matches!(prototype.result, Some(Class::Vector)) {
+        return None;
+    }
+    let mut inputs = [None; 7];
+    let mut position = 0;
+    while let Some(slot) = prototype.slot(position) {
+        if !append(&mut inputs, Input::Argument(slot)) {
+            return None;
+        }
+        position += 1;
+    }
+    Some(inputs)
+}
+
+/// Fill the first free input, if one is left.
+const fn append(inputs: &mut [Option<Input>; 7], input: Input) -> bool {
+    let mut index = 0;
+    while index < inputs.len() {
+        if inputs[index].is_none() {
+            inputs[index] = Some(input);
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 #[cfg(test)]

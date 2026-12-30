@@ -38,7 +38,18 @@ impl Invocation<'_> {
     /// Return to the caller with `value`, or with nothing from a void function.
     /// The caller pops its own arguments.
     pub fn finish(self, value: Option<ReturnValue>) -> Result<(), MemoryError> {
-        let target = canonical(self.stack(0)?)?;
+        let target = self.return_target()?;
+        self.leave(target, value);
+        Ok(())
+    }
+
+    /// The address the caller resumes at, if control may transfer there.
+    pub(super) fn return_target(&self) -> Result<u64, MemoryError> {
+        canonical(self.stack(0)?)
+    }
+
+    /// [`Self::finish`] once the target is known, which nothing can stop.
+    pub(super) fn leave(self, target: u64, value: Option<ReturnValue>) {
         match value {
             Some(ReturnValue::Rax(bits)) => self.state.regs[Gpr::Rax as usize] = bits,
             Some(ReturnValue::Xmm0(bits)) => self.state.xmm[0] = bits.to_le_bytes(),
@@ -47,7 +58,6 @@ impl Invocation<'_> {
         let rsp = &mut self.state.regs[Gpr::Rsp as usize];
         *rsp = rsp.wrapping_add(u64::from(RETURN_ADDRESS));
         self.state.rip = target;
-        Ok(())
     }
 }
 
@@ -91,8 +101,7 @@ impl Outgoing {
         words[0] = return_to;
         let arguments = (RETURN_ADDRESS + HOME_SPACE) as usize / 8;
         words[arguments..][..self.stack.len()].copy_from_slice(&self.stack);
-        let bytes: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
-        space.write(rsp, &bytes)?;
+        space.write(rsp, bytemuck::cast_slice(&words))?;
 
         for (register, value) in ARGUMENT_GPRS.into_iter().zip(self.gpr) {
             state.regs[register as usize] = value;
