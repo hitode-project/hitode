@@ -1556,6 +1556,7 @@ pub struct StreamSink {
     state: Arc<SourceState>,
     gain: Arc<SourceShared>,
     shared: Arc<Shared>,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) feeder: Arc<crate::feed::Feeder>,
 }
 impl StreamSink {
@@ -1608,6 +1609,7 @@ impl StreamSink {
             .set(gain, self.shared.sent.load(Ordering::Acquire));
     }
     /// Wake the execution thread.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn wake(&self) {
         if let Some(waker) = self.shared.waker.get() {
             waker.signal();

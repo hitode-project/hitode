@@ -1,5 +1,7 @@
 //! Shared CPU stores, GPU images and presentation. Graphics fronts name surfaces
 //! by id and translate drawing and mapping calls into neutral operations.
+//! Pixel storage is named by a guest virtual address that is not limited to
+//! 32 bits, so every guest architecture draws through this same store.
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,6 +30,35 @@ pub use composite::{Composite, CompositeError, GradientVertex};
 
 type Pixels = Vec<u8>;
 
+/// Guest virtual address of software-surface storage. Distinguishes values
+/// whose low 32 bits are equal.
+pub type GuestAddr = u64;
+
+/// Convert a 32-bit guest address for a personality that still uses a 4 GiB window.
+pub fn address_from_u32(addr: u32) -> GuestAddr {
+    GuestAddr::from(addr)
+}
+
+/// Reject a surface address that does not fit a 32-bit guest window.
+pub fn address32(addr: GuestAddr) -> Result<u32, String> {
+    u32::try_from(addr)
+        .map_err(|_| format!("surface address {addr:#x} is outside the 32-bit guest window"))
+}
+
+/// Reject a guest byte range `[addr, addr + len)` that does not fit inside
+/// the 32-bit guest address space `0..2^32`.
+pub fn range32(addr: GuestAddr, len: u64) -> Result<u32, String> {
+    let end = addr.checked_add(len).ok_or_else(|| {
+        format!("surface range {addr:#x}..+{len:#x} overflows 64-bit guest space")
+    })?;
+    if end > (1u64 << 32) {
+        return Err(format!(
+            "surface range {addr:#x}..{end:#x} is outside the 32-bit guest window"
+        ));
+    }
+    address32(addr)
+}
+
 /// Memory needed by software surfaces. PAL guests with shared storage borrow pixels;
 /// other CPU backends can supply an owned buffer at this boundary.
 pub trait SurfaceMemory {
@@ -52,6 +83,55 @@ pub trait SurfaceMemory {
     }
     fn put_u32(&mut self, addr: u32, value: u32) -> Result<(), String> {
         self.write(addr, &value.to_le_bytes())
+    }
+
+    /// Architecture-width read; 32-bit implementations reject ranges outside `0..2^32`.
+    fn read_wide(&self, addr: GuestAddr, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        let len64 = u64::try_from(len).map_err(|_| "surface read length overflow".to_string())?;
+        self.read(range32(addr, len64)?, len)
+    }
+    /// Architecture-width write; 32-bit implementations reject ranges outside `0..2^32`.
+    fn write_wide(&mut self, addr: GuestAddr, data: &[u8]) -> Result<(), String> {
+        let len64 =
+            u64::try_from(data.len()).map_err(|_| "surface write length overflow".to_string())?;
+        self.write(range32(addr, len64)?, data)
+    }
+    /// Architecture-width writability check; 32-bit implementations reject ranges outside `0..2^32`.
+    fn writable_wide(&self, addr: GuestAddr, len: usize) -> Result<(), String> {
+        let len64 =
+            u64::try_from(len).map_err(|_| "surface writable length overflow".to_string())?;
+        self.writable(range32(addr, len64)?, len)
+    }
+    /// Checked architecture-width byte copy with memmove semantics when ranges overlap.
+    fn copy_wide(&mut self, src: GuestAddr, dst: GuestAddr, len: usize) -> Result<(), String> {
+        let len64 = u64::try_from(len).map_err(|_| "surface copy length overflow".to_string())?;
+        self.copy(range32(src, len64)?, range32(dst, len64)?, len)
+    }
+    /// Architecture-width SRCCOPY row comparison.
+    fn copy_changed_wide(
+        &mut self,
+        src: GuestAddr,
+        dst: GuestAddr,
+        len: usize,
+    ) -> Result<bool, String> {
+        let len64 = u64::try_from(len).map_err(|_| "surface copy length overflow".to_string())?;
+        if let (Ok(src32), Ok(dst32)) = (range32(src, len64), range32(dst, len64)) {
+            return self.copy_changed(src32, dst32, len);
+        }
+        self.writable_wide(dst, len)?;
+        if self.read_wide(src, len)?.as_ref() == self.read_wide(dst, len)?.as_ref() {
+            return Ok(false);
+        }
+        self.copy_wide(src, dst, len)?;
+        Ok(true)
+    }
+    fn u32_wide(&self, addr: GuestAddr) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(
+            self.read_wide(addr, 4)?.as_ref().try_into().unwrap(),
+        ))
+    }
+    fn put_u32_wide(&mut self, addr: GuestAddr, value: u32) -> Result<(), String> {
+        self.write_wide(addr, &value.to_le_bytes())
     }
 }
 
@@ -172,6 +252,58 @@ impl<T: ?Sized> SurfaceMemory for MemoryView<'_, T> {
         (self.operations.copy)(self.value, src, dst, len)
     }
 }
+
+/// Assembly-supplied byte access over full 64-bit guest addresses.
+pub type WideMemoryRead<T> = for<'a> fn(&'a T, GuestAddr, usize) -> Result<Cow<'a, [u8]>, String>;
+pub struct WideMemoryOperations<T: ?Sized> {
+    pub read: WideMemoryRead<T>,
+    pub write: fn(&mut T, GuestAddr, &[u8]) -> Result<(), String>,
+    pub writable: fn(&T, GuestAddr, usize) -> Result<(), String>,
+    pub copy: fn(&mut T, GuestAddr, GuestAddr, usize) -> Result<(), String>,
+}
+impl<T: ?Sized> Copy for WideMemoryOperations<T> {}
+impl<T: ?Sized> Clone for WideMemoryOperations<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Stack-only borrowed 64-bit view implementing [`SurfaceMemory`].
+pub struct WideMemoryView<'a, T: ?Sized> {
+    value: &'a mut T,
+    operations: WideMemoryOperations<T>,
+}
+impl<'a, T: ?Sized> WideMemoryView<'a, T> {
+    pub fn new(value: &'a mut T, operations: WideMemoryOperations<T>) -> Self {
+        Self { value, operations }
+    }
+}
+impl<T: ?Sized> SurfaceMemory for WideMemoryView<'_, T> {
+    fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        self.read_wide(address_from_u32(addr), len)
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+        self.write_wide(address_from_u32(addr), data)
+    }
+    fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+        self.writable_wide(address_from_u32(addr), len)
+    }
+    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+        self.copy_wide(address_from_u32(src), address_from_u32(dst), len)
+    }
+    fn read_wide(&self, addr: GuestAddr, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        (self.operations.read)(self.value, addr, len)
+    }
+    fn write_wide(&mut self, addr: GuestAddr, data: &[u8]) -> Result<(), String> {
+        (self.operations.write)(self.value, addr, data)
+    }
+    fn writable_wide(&self, addr: GuestAddr, len: usize) -> Result<(), String> {
+        (self.operations.writable)(self.value, addr, len)
+    }
+    fn copy_wide(&mut self, src: GuestAddr, dst: GuestAddr, len: usize) -> Result<(), String> {
+        (self.operations.copy)(self.value, src, dst, len)
+    }
+}
 impl Presenter for Snapshot {
     fn present(&mut self, f: FrameView<'_>) -> Result<(), String> {
         self.width = f.width;
@@ -247,9 +379,11 @@ impl Default for PendingFrame {
 }
 impl PendingFrame {
     #[cfg(not(feature = "gpu"))]
+    #[allow(clippy::too_many_arguments)]
     fn store(
         &mut self,
         surface: &Surface,
+        pixels: GuestAddr,
         memory: &dyn SurfaceMemory,
         serial: u64,
         history: &DamageHistory,
@@ -287,14 +421,22 @@ impl PendingFrame {
         let row = |y: u32| y as usize * pitch as usize..(y as usize + 1) * pitch as usize;
         for r in rects(&regions) {
             for y in r.y..r.y + r.h {
-                copied += planes::compose_row(surface, planes, memory, y, r, &mut output[row(y)])?;
+                copied += planes::compose_row(
+                    surface,
+                    pixels,
+                    planes,
+                    memory,
+                    y,
+                    r,
+                    &mut output[row(y)],
+                )?;
             }
         }
         if verify_software() {
             let mut expected = vec![0; pitch as usize];
             for y in 0..surface.height {
                 let n = surface.format.row_bytes(surface.width) as usize;
-                planes::compose_row(surface, planes, memory, y, full, &mut expected)?;
+                planes::compose_row(surface, pixels, planes, memory, y, full, &mut expected)?;
                 if output[row(y)][..n] != expected[..n] {
                     return Err("incremental software slot differs from full storage".into());
                 }
@@ -574,6 +716,7 @@ fn verify_software() -> bool {
 /// declared rectangle that mostly changed stays whole.
 fn refine_damage(
     surface: &Surface,
+    pixels: GuestAddr,
     memory: &dyn SurfaceMemory,
     previous: &[u8],
     previous_pitch: u32,
@@ -592,7 +735,10 @@ fn refine_damage(
             for row in y..y + h {
                 let start = format.byte_offset(r.x) as usize;
                 let n = surface.span(r.x, r.w) as usize;
-                let src = memory.read(surface.row(0, row) + start as u32, n)?;
+                let src = memory.read_wide(
+                    surface.row_at(pixels, 0, row) + GuestAddr::from(start as u32),
+                    n,
+                )?;
                 let at = row as usize * previous_pitch as usize + start;
                 let old = &previous[at..at + n];
                 if *src == *old {
@@ -1303,11 +1449,22 @@ impl Surface {
             }) * self.pitch
             + self.format.byte_offset(x)
     }
+    /// Guest address of `(x, y)` relative to an architecture-width base `pixels`.
+    pub fn row_at(&self, pixels: GuestAddr, x: u32, y: u32) -> GuestAddr {
+        let row = if self.bottom_up {
+            self.height - 1 - y
+        } else {
+            y
+        };
+        pixels
+            + GuestAddr::from(row) * GuestAddr::from(self.pitch)
+            + GuestAddr::from(self.format.byte_offset(x))
+    }
 }
 
 struct Arena {
-    free: Vec<(u32, u32)>,
-    regions: Vec<(u32, u32)>,
+    free: Vec<(GuestAddr, u64)>,
+    regions: Vec<(GuestAddr, u64)>,
     capacity: u64,
 }
 const ARENA_GROWTH_BYTES: u32 = 16 * 1024 * 1024;
@@ -1320,28 +1477,50 @@ pub struct ArenaUsage {
     pub pixel_bytes: u64,
     pub live_surfaces: usize,
 }
-impl Arena {
-    fn contains(&self, address: u32, bytes: u32) -> bool {
-        address.checked_add(bytes).is_some_and(|end| {
-            self.regions
-                .iter()
-                .any(|&(base, len)| address >= base && end <= base + len)
-        })
+fn merge_ranges(ranges: &mut Vec<(GuestAddr, u64)>) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(GuestAddr, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, len) in ranges.iter() {
+        if len == 0 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.0.checked_add(last.1) == Some(start)
+            && let Some(combined) = last.1.checked_add(len)
+        {
+            last.1 = combined;
+            continue;
+        }
+        merged.push((start, len));
     }
-    fn new(start: u32, len: u32) -> Result<Self, String> {
+    *ranges = merged;
+}
+
+impl Arena {
+    fn contains(&self, address: GuestAddr, bytes: u64) -> bool {
+        bytes != 0
+            && address.checked_add(bytes).is_some_and(|end| {
+                self.regions
+                    .iter()
+                    .any(|&(base, len)| address >= base && end <= base + len)
+            })
+    }
+    fn new(start: GuestAddr, len: u64) -> Result<Self, String> {
         start.checked_add(len).ok_or("arena overflow")?;
-        if !start.is_multiple_of(16) || len == 0 {
-            return Err("arena must be aligned and nonempty".into());
+        if start == 0 || !start.is_multiple_of(16) || len == 0 {
+            return Err("arena must be non-null, aligned and nonempty".into());
         }
         Ok(Self {
             free: vec![(start, len)],
             regions: vec![(start, len)],
-            capacity: u64::from(len),
+            capacity: len,
         })
     }
-    fn extend(&mut self, start: u32, len: u32) -> Result<(), String> {
+    fn extend(&mut self, start: GuestAddr, len: u64) -> Result<(), String> {
         let end = start.checked_add(len).ok_or("arena overflow")?;
-        if len == 0
+        let new_capacity = self.capacity.checked_add(len).ok_or("arena overflow")?;
+        if start == 0
+            || len == 0
             || !start.is_multiple_of(16)
             || !len.is_multiple_of(16)
             || self
@@ -1352,39 +1531,38 @@ impl Arena {
             return Err("invalid or overlapping arena extension".into());
         }
         self.regions.push((start, len));
-        self.capacity += u64::from(len);
+        merge_ranges(&mut self.regions);
+        self.capacity = new_capacity;
         self.release(start, len);
         Ok(())
     }
-    fn alloc(&mut self, n: u32, m: &mut dyn SurfaceMemory) -> Result<u32, String> {
-        let n = n.checked_add(15).ok_or("allocation overflow")? & !15;
+    fn alloc(&mut self, n: u32, m: &mut dyn SurfaceMemory) -> Result<GuestAddr, String> {
+        let n = u64::from(n.checked_add(15).ok_or("allocation overflow")? & !15);
         let index = self
             .free
             .iter()
             .position(|(_, len)| *len >= n)
             .ok_or("surface arena exhausted")?;
         let (p, len) = self.free[index];
-        m.writable(p, n as usize)?;
+        m.writable_wide(p, n as usize)?;
         self.free[index] = (p + n, len - n);
         if len == n {
             self.free.remove(index);
         }
         Ok(p)
     }
-    fn release(&mut self, p: u32, n: u32) {
-        self.free.push((p, (n + 15) & !15));
-        self.free.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::new();
-        for &(p, n) in &self.free {
-            if let Some(last) = merged.last_mut()
-                && last.0 + last.1 == p
-            {
-                last.1 += n;
-                continue;
-            }
-            merged.push((p, n));
+    fn release(&mut self, p: GuestAddr, n: u64) {
+        if n == 0 {
+            return;
         }
-        self.free = merged;
+        let Some(aligned) = n.checked_next_multiple_of(16) else {
+            return;
+        };
+        if p.checked_add(aligned).is_none() {
+            return;
+        }
+        self.free.push((p, aligned));
+        merge_ranges(&mut self.free);
     }
 }
 
@@ -1490,12 +1668,26 @@ impl<P: Presenter> Surfaces<P> {
         self.gpu.device()
     }
 
-    /// A store whose pixels and front objects live in the guest range `arena..arena + len`.
+    /// A store whose pixels and front objects live in the 32-bit guest range `arena..arena + len`.
     pub fn new(
         width: u32,
         height: u32,
         arena: u32,
         len: u32,
+        presenter: P,
+    ) -> Result<Self, String> {
+        let start = address_from_u32(arena);
+        let length = u64::from(len);
+        range32(start, length)?;
+        Self::new_wide(width, height, start, length, presenter)
+    }
+
+    /// A store whose pixels and front objects live in the architecture-width guest range `arena..arena + len`.
+    pub fn new_wide(
+        width: u32,
+        height: u32,
+        arena: GuestAddr,
+        len: u64,
         presenter: P,
     ) -> Result<Self, String> {
         size(width, height)?;
@@ -1565,27 +1757,52 @@ impl<P: Presenter> Surfaces<P> {
         self.surfaces.get_mut(&id).map(|entry| &mut entry.layout)
     }
 
+    /// Full architecture-width guest virtual address of surface `id`'s first stored row.
+    pub fn pixels_addr(&self, id: u32) -> Option<GuestAddr> {
+        self.surfaces.get(&id).map(Entry::pixels_addr)
+    }
+
+    /// 32-bit guest virtual address of surface `id`'s first stored row, rejecting
+    /// surfaces whose extent does not fit inside `0..2^32`.
+    pub fn pixels_addr32(&self, id: u32) -> Result<u32, String> {
+        let entry = self
+            .surfaces
+            .get(&id)
+            .ok_or_else(|| "unknown surface".to_string())?;
+        let bytes = u64::from(entry.pitch) * u64::from(entry.height);
+        range32(entry.pixels_addr(), bytes)
+    }
+
+    /// Full architecture-width guest virtual address of `(x, y)` in surface `id`.
+    pub fn row_addr(&self, id: u32, x: u32, y: u32) -> Option<GuestAddr> {
+        self.surfaces.get(&id).map(|entry| entry.row_wide(x, y))
+    }
+
     /// Cold allocation diagnostics. Released pixels remain reusable in the
     /// process pool; mappings belong to the assembly's guest address space.
     pub fn arena_usage(&self) -> ArenaUsage {
         ArenaUsage {
             capacity: self.arena.capacity,
-            free: self.arena.free.iter().map(|&(_, len)| u64::from(len)).sum(),
-            largest_free: self
-                .arena
-                .free
-                .iter()
-                .map(|&(_, len)| len)
-                .max()
-                .unwrap_or(0),
+            free: self.arena.free.iter().map(|&(_, len)| len).sum(),
+            largest_free: u32::try_from(self.arena_largest_free()).unwrap_or(u32::MAX),
             pixel_bytes: self
                 .surfaces
                 .values()
-                .filter(|s| s.pixels != 0)
+                .filter(|s| s.pixels_addr() != 0)
                 .map(|s| u64::from(s.pitch) * u64::from(s.height))
                 .sum(),
             live_surfaces: self.surfaces.len(),
         }
+    }
+
+    /// Full 64-bit size of the largest contiguous free block in the arena.
+    pub fn arena_largest_free(&self) -> u64 {
+        self.arena
+            .free
+            .iter()
+            .map(|&(_, len)| len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Bytes to map when an allocation does not fit a reusable block. A zero
@@ -1593,15 +1810,29 @@ impl<P: Presenter> Surfaces<P> {
     /// Mapping limits remain with the caller's shared guest address space.
     pub fn arena_growth(&self, needed: u32) -> Option<u32> {
         let needed = needed.checked_add(15)? & !15;
-        if self.arena.free.iter().any(|&(_, len)| len >= needed) {
+        if self
+            .arena
+            .free
+            .iter()
+            .any(|&(_, len)| len >= u64::from(needed))
+        {
             return Some(0);
         }
         Some(needed.max(ARENA_GROWTH_BYTES))
     }
 
-    /// Adopt a disjoint, already mapped guest range into the same allocator.
+    /// Adopt a disjoint, already mapped 32-bit guest range into the same allocator.
     /// The caller must retire its mapping if this validation fails.
     pub fn extend_arena(&mut self, address: u32, length: u32) -> Result<(), String> {
+        let start = address_from_u32(address);
+        let len = u64::from(length);
+        range32(start, len)?;
+        self.extend_arena_wide(start, len)
+    }
+
+    /// Adopt a disjoint, already mapped architecture-width guest range into the same allocator.
+    /// The caller must retire its mapping if this validation fails.
+    pub fn extend_arena_wide(&mut self, address: GuestAddr, length: u64) -> Result<(), String> {
         self.arena.extend(address, length)
     }
 
@@ -1669,18 +1900,24 @@ impl<P: Presenter> Surfaces<P> {
         self.software_source
     }
 
-    /// Delete surface `id` and free its pixels.
-    pub fn delete(&mut self, id: u32) -> bool {
-        let Some(s) = self.surfaces.remove(&id) else {
-            return false;
-        };
+    /// Drop cached presentation/publication state tied to `id`'s previous backing,
+    /// residency, or geometry so later layer updates and presentations rebuild cleanly.
+    fn invalidate_surface_presentation(&mut self, id: u32) {
         #[cfg(feature = "gpu")]
         {
             self.software_slots.remove(&id);
             self.windows.fronts.remove(&id);
+            if self.native_source == Some(id) {
+                self.native_source = None;
+                self.native_publication = None;
+            }
+            if self.software_source == Some(id) {
+                self.software_video = None;
+            }
         }
         if self.software_source == Some(id) {
             self.software_source = None;
+            self.damage_history.clear();
         }
         // A pending frame cannot outlive the pixels it would publish.
         if self
@@ -1690,24 +1927,52 @@ impl<P: Presenter> Surfaces<P> {
         {
             self.take_software_frame();
         }
-        #[cfg(feature = "gpu")]
-        if self.native_source == Some(id) {
-            self.native_source = None;
-        }
+    }
+
+    /// Delete surface `id` and free its pixels.
+    pub fn delete(&mut self, id: u32) -> bool {
+        let Some(s) = self.surfaces.remove(&id) else {
+            return false;
+        };
+        self.invalidate_surface_presentation(id);
         // Imported guest storage is retired by its frontend owner, not returned
         // to the surface allocator's free list.
-        if s.residency.has_cpu() && self.arena.contains(s.pixels, s.pitch * s.height) {
-            self.arena.release(s.pixels, s.pitch * s.height);
+        let byte_len = u64::from(s.pitch) * u64::from(s.height);
+        let pixels = s.pixels_addr();
+        if s.arena_owned && s.residency.has_cpu() && self.arena.contains(pixels, byte_len) {
+            self.arena.release(pixels, byte_len);
         }
         true
     }
 
-    /// Guest memory from the arena for front objects (COM objects, vtables).
+    /// Guest memory from the arena for 32-bit front objects (COM objects, vtables).
+    /// Rejects allocations whose extent crosses or exceeds `2^32` without leaking them.
     pub fn alloc(&mut self, n: u32, m: &mut dyn SurfaceMemory) -> Result<u32, String> {
+        let aligned = u64::from(n.checked_add(15).ok_or("allocation overflow")? & !15);
+        let addr = self.alloc_wide(n, m)?;
+        match range32(addr, aligned) {
+            Ok(addr32) => Ok(addr32),
+            Err(error) => {
+                self.arena.release(addr, aligned);
+                Err(error)
+            }
+        }
+    }
+
+    /// Guest memory from the arena at an architecture-width address.
+    pub fn alloc_wide(&mut self, n: u32, m: &mut dyn SurfaceMemory) -> Result<GuestAddr, String> {
         self.arena.alloc(n, m)
     }
 
     pub fn release(&mut self, p: u32, n: u32) {
+        let start = address_from_u32(p);
+        let len = u64::from(n);
+        if range32(start, len).is_ok() {
+            self.release_wide(start, len);
+        }
+    }
+
+    pub fn release_wide(&mut self, p: GuestAddr, n: u64) {
         self.arena.release(p, n);
     }
 
@@ -1828,6 +2093,9 @@ impl<P: Presenter> Surfaces<P> {
         extent: (u32, u32),
         m: &dyn SurfaceMemory,
     ) -> Result<(), String> {
+        for plane in &planes {
+            plane.validate_guest_extent()?;
+        }
         #[cfg(feature = "gpu")]
         self.record_windows(&planes, damage, m)?;
         #[cfg(not(feature = "gpu"))]
@@ -1884,7 +2152,9 @@ impl<P: Presenter> Surfaces<P> {
                 .iter()
                 .find(|w| w.id == plane.id)
                 .filter(|_| match plane.source {
-                    PlaneSource::Guest { .. } => self.planes.contains(plane) && !drawn(plane),
+                    PlaneSource::Guest { .. } | PlaneSource::GuestWide { .. } => {
+                        self.planes.contains(plane) && !drawn(plane)
+                    }
                     PlaneSource::Native { .. } => self.planes.iter().any(|old| {
                         old.id == plane.id
                             && old.source == plane.source
@@ -1897,17 +2167,40 @@ impl<P: Presenter> Surfaces<P> {
                     ..window.clone()
                 },
                 None => {
-                    let pixels = match plane.source {
-                        PlaneSource::Guest { pixels, pitch } => {
-                            let row = plane.width as usize * 4;
-                            let mut bytes = Vec::with_capacity(row * plane.height as usize);
+                    let pixels = match plane.source.guest_pixels() {
+                        Some((pixels, pitch)) => {
+                            let row = usize::try_from(
+                                u64::from(plane.width)
+                                    .checked_mul(4)
+                                    .ok_or("plane row overflow")?,
+                            )
+                            .map_err(|_| "plane row overflow")?;
+                            let total = row
+                                .checked_mul(plane.height as usize)
+                                .ok_or("plane size overflow")?;
+                            if total > isize::MAX as usize {
+                                return Err("plane size overflow".into());
+                            }
+                            let mut bytes = Vec::new();
+                            bytes
+                                .try_reserve_exact(total)
+                                .map_err(|_| "plane buffer allocation failed".to_string())?;
                             for y in 0..plane.height {
-                                bytes.extend_from_slice(&m.read(pixels + y * pitch, row)?);
+                                let offset = GuestAddr::from(y)
+                                    .checked_mul(GuestAddr::from(pitch))
+                                    .ok_or("plane address overflow")?;
+                                let at =
+                                    pixels.checked_add(offset).ok_or("plane address overflow")?;
+                                at.checked_add(row as u64).ok_or("plane address overflow")?;
+                                bytes.extend_from_slice(&m.read_wide(at, row)?);
                             }
                             self.stats.copied_bytes += bytes.len() as u64;
                             crate::frame::WindowPixels::Software(bytes.into())
                         }
-                        PlaneSource::Native { surface, .. } => {
+                        None => {
+                            let PlaneSource::Native { surface, .. } = plane.source else {
+                                unreachable!();
+                            };
                             let image = self.front_image(surface)?;
                             let snapshot =
                                 if (image.width(), image.height()) == (plane.width, plane.height) {
@@ -2166,24 +2459,41 @@ impl<P: Presenter> Surfaces<P> {
         #[cfg(feature = "gpu")]
         if self.is_native(primary) {
             let source = self.cpu_access(primary, rect, Access::Read, m)?.clone();
+            let source_pixels = self.surfaces[&primary].pixels_addr();
             let dst_rect = BlitRect {
                 x: i64::from(rect.x),
                 y: i64::from(rect.y),
                 w: rect.w,
                 h: rect.h,
             };
-            self.blit_surface(&source, rect, new, dst_rect, BlitOptions::default(), m)?;
+            self.blit_surface(
+                &source,
+                source_pixels,
+                rect,
+                new,
+                dst_rect,
+                BlitOptions::default(),
+                m,
+            )?;
         } else {
             self.copy(primary, rect, new, rect, m)?;
         }
         #[cfg(not(feature = "gpu"))]
         self.copy(primary, rect, new, rect, m)?;
         let surface = self.surfaces.remove(&new).unwrap();
-        self.surfaces.insert(primary, surface);
-        self.arena.release(old.pixels, old.pitch * old.height);
+        let replaced = self.surfaces.insert(primary, surface).unwrap();
+        self.invalidate_surface_presentation(primary);
+        let old_bytes = u64::from(replaced.pitch) * u64::from(replaced.height);
+        let old_pixels = replaced.pixels_addr();
+        if replaced.arena_owned
+            && replaced.residency.has_cpu()
+            && self.arena.contains(old_pixels, old_bytes)
+        {
+            self.arena.release(old_pixels, old_bytes);
+        }
         Ok(())
     }
-    /// Point surface `id` at existing writable guest pixels with a new layout,
+    /// Point surface `id` at existing writable 32-bit guest pixels with a new layout,
     /// returning its store-owned storage. The caller keeps that memory alive
     /// until it deletes or rebinds the surface again.
     pub fn rebind(
@@ -2194,9 +2504,26 @@ impl<P: Presenter> Surfaces<P> {
         format: PixelFormat,
         m: &mut dyn SurfaceMemory,
     ) -> Result<(), String> {
+        let bytes = pitch.checked_mul(height).ok_or("surface overflow")?;
+        let base = address_from_u32(pixels);
+        range32(base, u64::from(bytes))?;
+        self.rebind_wide(id, base, (width, height, pitch), format, m)
+    }
+    /// Point surface `id` at existing writable architecture-width guest pixels with a new layout,
+    /// returning its store-owned storage.
+    pub fn rebind_wide(
+        &mut self,
+        id: u32,
+        pixels: GuestAddr,
+        (width, height, pitch): (u32, u32, u32),
+        format: PixelFormat,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<(), String> {
         size(width, height)?;
         let bytes = pitch.checked_mul(height).ok_or("surface overflow")?;
-        let end = pixels.checked_add(bytes).ok_or("surface overflow")?;
+        let end = pixels
+            .checked_add(u64::from(bytes))
+            .ok_or("surface overflow")?;
         if pixels == 0
             || pitch < format.row_bytes(width)
             || self
@@ -2207,25 +2534,46 @@ impl<P: Presenter> Surfaces<P> {
         {
             return Err("invalid external surface storage".into());
         }
-        m.writable(pixels, bytes as usize)?;
+        m.writable_wide(pixels, bytes as usize)?;
         let s = self.surfaces.get_mut(&id).ok_or("unknown surface")?;
         if s.locked.is_some() {
             return Err("surface is locked".into());
         }
-        let old = (s.pixels, s.pitch * s.height);
-        (s.pixels, s.width, s.height, s.pitch, s.format) = (pixels, width, height, pitch, format);
+        let old = (
+            s.pixels_addr(),
+            u64::from(s.pitch) * u64::from(s.height),
+            s.arena_owned && s.residency.has_cpu(),
+        );
+        (s.width, s.height, s.pitch, s.format) = (width, height, pitch, format);
+        s.set_pixels(pixels, u64::from(bytes), false);
         s.version += 1;
         s.residency = residency::Residency::cpu();
-        if self.arena.contains(old.0, old.1) {
+        self.invalidate_surface_presentation(id);
+        if old.2 && self.arena.contains(old.0, old.1) {
             self.arena.release(old.0, old.1);
         }
         Ok(())
     }
-    /// Register existing writable guest pixels without copying or clearing them.
+    /// Register existing writable 32-bit guest pixels without copying or clearing them.
     /// The caller keeps that memory alive until it deletes the surface. Imported
     /// memory must lie outside the arena, so deletion never transfers it there.
     pub fn import_guest(
         &mut self,
+        surface: Surface,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<u32, String> {
+        let bytes = surface
+            .pitch
+            .checked_mul(surface.height)
+            .ok_or("surface overflow")?;
+        let pixels = address_from_u32(surface.pixels);
+        range32(pixels, u64::from(bytes))?;
+        self.import_guest_wide(pixels, surface, m)
+    }
+    /// Register existing writable architecture-width guest pixels without copying or clearing them.
+    pub fn import_guest_wide(
+        &mut self,
+        pixels: GuestAddr,
         surface: Surface,
         m: &mut dyn SurfaceMemory,
     ) -> Result<u32, String> {
@@ -2235,23 +2583,23 @@ impl<P: Presenter> Surfaces<P> {
             .pitch
             .checked_mul(surface.height)
             .ok_or("surface overflow")?;
-        let end = surface
-            .pixels
-            .checked_add(bytes)
+        let end = pixels
+            .checked_add(u64::from(bytes))
             .ok_or("surface overflow")?;
-        if surface.pixels == 0
+        if pixels == 0
             || surface.pitch < row
             || self
                 .arena
                 .regions
                 .iter()
-                .any(|&(base, len)| surface.pixels < base + len && base < end)
+                .any(|&(base, len)| pixels < base + len && base < end)
         {
             return Err("invalid external surface storage".into());
         }
-        m.writable(surface.pixels, bytes as usize)?;
+        m.writable_wide(pixels, bytes as usize)?;
         let id = self.new_id();
-        self.surfaces.insert(id, Entry::software(surface));
+        self.surfaces
+            .insert(id, Entry::software(pixels, surface, false));
         Ok(id)
     }
     /// A zeroed surface; returns its id.
@@ -2272,8 +2620,8 @@ impl<P: Presenter> Surfaces<P> {
         let mut offset = 0;
         while offset < bytes {
             let n = (bytes - offset).min(4096);
-            if let Err(error) = m.write(p + offset, &zero[..n as usize]) {
-                self.arena.release(p, bytes);
+            if let Err(error) = m.write_wide(p + GuestAddr::from(offset), &zero[..n as usize]) {
+                self.arena.release(p, u64::from(bytes));
                 return Err(error);
             }
             offset += n;
@@ -2281,17 +2629,21 @@ impl<P: Presenter> Surfaces<P> {
         let id = self.new_id();
         self.surfaces.insert(
             id,
-            Entry::software(Surface {
-                pixels: p,
-                width: w,
-                height: h,
-                pitch,
-                bottom_up,
-                locked: None,
-                version: 0,
-                format,
-                palette: format.indexed().then(|| Arc::new(BLACK_PALETTE)),
-            }),
+            Entry::software(
+                p,
+                Surface {
+                    pixels: 0,
+                    width: w,
+                    height: h,
+                    pitch,
+                    bottom_up,
+                    locked: None,
+                    version: 0,
+                    format,
+                    palette: format.indexed().then(|| Arc::new(BLACK_PALETTE)),
+                },
+                true,
+            ),
         );
         Ok(id)
     }
@@ -2422,9 +2774,14 @@ impl<P: Presenter> Surfaces<P> {
         }
         let frame_pixels = u64::from(s.width) * u64::from(s.height);
         let mut damage = match latest {
-            Some(previous) if !reset => {
-                refine_damage(s, m, &previous.pixels, previous.pitch, &damage)?
-            }
+            Some(previous) if !reset => refine_damage(
+                s,
+                s.pixels_addr(),
+                m,
+                &previous.pixels,
+                previous.pitch,
+                &damage,
+            )?,
             _ => damage,
         };
         for r in self.plane_damage.drain(..) {
@@ -2449,6 +2806,7 @@ impl<P: Presenter> Surfaces<P> {
             let overwritten = mailbox.try_publish(|frame| {
                 self.stats.copied_bytes += frame.store(
                     s,
+                    s.pixels_addr(),
                     m,
                     self.stats.presentations,
                     &self.damage_history,
@@ -2480,6 +2838,7 @@ impl<P: Presenter> Surfaces<P> {
             self.retained_frame = None;
             self.stats.copied_bytes += frame.store(
                 s,
+                s.pixels_addr(),
                 m,
                 self.stats.presentations,
                 &self.damage_history,
@@ -2504,12 +2863,14 @@ impl<P: Presenter> Surfaces<P> {
         damage: Region,
     ) -> Result<(), String> {
         let s = &self.surfaces[&id];
+        let s_pixels = s.pixels_addr();
         let layout_changed = self
             .software_slots
             .get(&id)
-            .is_none_or(|slots| !slots.matches(s));
+            .is_none_or(|slots| !slots.matches(s, s_pixels));
         if layout_changed {
-            self.software_slots.insert(id, self.gpu.software_slots(s)?);
+            self.software_slots
+                .insert(id, self.gpu.software_slots(s, s_pixels)?);
         }
         let slots = &self.software_slots[&id];
         let previous = slots.previous();
@@ -2526,6 +2887,7 @@ impl<P: Presenter> Surfaces<P> {
         } else {
             refine_damage(
                 s,
+                s_pixels,
                 m,
                 previous.expect("published software slot"),
                 s.pitch,
@@ -2545,6 +2907,7 @@ impl<P: Presenter> Surfaces<P> {
         self.stats.copied_bytes += self.gpu.publish_software(
             self.software_slots.get_mut(&id).unwrap(),
             s,
+            s.pixels_addr(),
             m,
             damage,
             whole,
@@ -2629,25 +2992,22 @@ impl<P: Presenter> Surfaces<P> {
         if surface.locked.is_some() {
             return Err("native surface is locked during replacement".into());
         }
-        if surface.residency.has_cpu()
-            && self
-                .arena
-                .contains(surface.pixels, surface.pitch * surface.height)
+        let byte_len = u64::from(surface.pitch) * u64::from(surface.height);
+        let pixels = surface.pixels_addr();
+        if surface.arena_owned
+            && surface.residency.has_cpu()
+            && self.arena.contains(pixels, byte_len)
         {
-            self.arena
-                .release(surface.pixels, surface.pitch * surface.height);
+            self.arena.release(pixels, byte_len);
         }
-        surface.pixels = 0;
+        surface.clear_pixels();
         surface.width = target.image.width();
         surface.height = target.image.height();
         surface.pitch = surface.width * 4;
         surface.version = surface.version.wrapping_add(1);
 
-        if self.native_source == Some(id) {
-            self.native_source = None;
-        }
-        self.windows.fronts.remove(&id);
         surface.replace_target(target);
+        self.invalidate_surface_presentation(id);
         Ok(old)
     }
 
@@ -2853,10 +3213,10 @@ impl<P: Presenter> Surfaces<P> {
     #[cfg(feature = "gpu")]
     fn base_extent(&self) -> Option<(u32, u32)> {
         if let Some(id) = self.native_source {
-            let image = self.surfaces[&id].residency.gpu.as_ref().unwrap();
+            let image = self.surfaces.get(&id)?.residency.gpu.as_ref()?;
             Some((image.width(), image.height()))
         } else {
-            let s = &self.surfaces[&self.software_source?];
+            let s = self.surfaces.get(&self.software_source?)?;
             Some((s.width, s.height))
         }
     }
@@ -2890,12 +3250,27 @@ impl<P: Presenter> Surfaces<P> {
             self.native_publication = self.gpu.publication();
         } else if let Some(id) = self.software_source {
             let s = &self.surfaces[&id];
+            let s_pixels = s.pixels_addr();
+            let layout_changed = self
+                .software_slots
+                .get(&id)
+                .is_none_or(|slots| !slots.matches(s, s_pixels));
+            if layout_changed {
+                self.software_slots
+                    .insert(id, self.gpu.software_slots(s, s_pixels)?);
+            }
+            let damage = if layout_changed {
+                Region::whole(extent)
+            } else {
+                damage
+            };
             self.stats.copied_bytes += self.gpu.publish_software(
                 self.software_slots.get_mut(&id).unwrap(),
                 s,
+                s_pixels,
                 m,
                 damage,
-                whole,
+                whole || layout_changed,
                 serial,
                 video,
                 windows,
@@ -2965,7 +3340,10 @@ impl<P: Presenter> Surfaces<P> {
         if self.is_native(id) {
             return Err("native text target requires an explicit GPU text command".into());
         }
-        let surface = self.get(id).ok_or("unknown text surface")?.clone();
+        let (surface, surface_pixels) = {
+            let entry = self.surfaces.get(&id).ok_or("unknown text surface")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
         if surface.locked.is_some() {
             return Err("text surface is locked".into());
         }
@@ -3021,7 +3399,16 @@ impl<P: Presenter> Surfaces<P> {
             h: (bottom - top) as u32,
         };
         if surface.format == PixelFormat::Indexed1 {
-            return self.draw_monochrome_text(id, &surface, bounds, memory, text, font, paint);
+            return self.draw_monochrome_text(
+                id,
+                &surface,
+                surface_pixels,
+                bounds,
+                memory,
+                text,
+                font,
+                paint,
+            );
         }
         let row = usize::try_from(bounds.w).unwrap() * surface.format.bytes() as usize;
         let indexed = surface.format.indexed();
@@ -3049,9 +3436,10 @@ impl<P: Presenter> Surfaces<P> {
         }
         let (bytes, original_indices) = self.text_patch[..len].split_at_mut(paint_len);
         for y in 0..bounds.h {
-            let addr = surface.row(bounds.x, bounds.y + y);
-            memory.writable(addr, surface.span(bounds.x, bounds.w) as usize)?;
-            let source = surface.read_pixels(memory, bounds.x, bounds.y + y, bounds.w)?;
+            let addr = surface.row_at(surface_pixels, bounds.x, bounds.y + y);
+            memory.writable_wide(addr, surface.span(bounds.x, bounds.w) as usize)?;
+            let source =
+                surface.read_pixels_at(surface_pixels, memory, bounds.x, bounds.y + y, bounds.w)?;
             let destination = &mut bytes[y as usize * pitch..y as usize * pitch + paint_row];
             if indexed {
                 original_indices[y as usize * row..y as usize * row + row].copy_from_slice(&source);
@@ -3095,7 +3483,8 @@ impl<P: Presenter> Surfaces<P> {
             }
         }
         let changed = (0..bounds.h).try_fold(false, |changed, y| {
-            let original = surface.read_pixels(memory, bounds.x, bounds.y + y, bounds.w)?;
+            let original =
+                surface.read_pixels_at(surface_pixels, memory, bounds.x, bounds.y + y, bounds.w)?;
             Ok::<bool, String>(
                 changed
                     || original.as_ref() != &bytes[y as usize * pitch..y as usize * pitch + row],
@@ -3103,7 +3492,8 @@ impl<P: Presenter> Surfaces<P> {
         })?;
         if changed {
             for y in 0..bounds.h {
-                surface.write_pixels(
+                surface.write_pixels_at(
+                    surface_pixels,
                     memory,
                     bounds.x,
                     bounds.y + y,
@@ -3136,7 +3526,13 @@ impl<P: Presenter> Surfaces<P> {
         value: u32,
         m: &mut dyn SurfaceMemory,
     ) -> Result<(), String> {
-        let d = self.get(dst).ok_or("unknown destination surface")?.clone();
+        let (d, d_pixels) = {
+            let entry = self
+                .surfaces
+                .get(&dst)
+                .ok_or("unknown destination surface")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
         if rect.x.checked_add(rect.w).is_none_or(|x| x > d.width)
             || rect.y.checked_add(rect.h).is_none_or(|y| y > d.height)
         {
@@ -3147,12 +3543,18 @@ impl<P: Presenter> Surfaces<P> {
         }
         if d.format.packed() {
             for y in rect.y..rect.y + rect.h {
-                m.writable(d.row(rect.x, y), d.span(rect.x, rect.w) as usize)?;
-                m.read(d.row(rect.x, y), d.span(rect.x, rect.w) as usize)?;
+                m.writable_wide(
+                    d.row_at(d_pixels, rect.x, y),
+                    d.span(rect.x, rect.w) as usize,
+                )?;
+                m.read_wide(
+                    d.row_at(d_pixels, rect.x, y),
+                    d.span(rect.x, rect.w) as usize,
+                )?;
             }
             let indices = vec![value as u8; rect.w as usize];
             for y in rect.y..rect.y + rect.h {
-                d.write_pixels(m, rect.x, y, &indices)?;
+                d.write_pixels_at(d_pixels, m, rect.x, y, &indices)?;
             }
             self.surfaces.get_mut(&dst).unwrap().version += 1;
             return Ok(());
@@ -3164,7 +3566,7 @@ impl<P: Presenter> Surfaces<P> {
             pixel.copy_from_slice(&color[..bytes]);
         }
         for y in rect.y..rect.y + rect.h {
-            m.write(d.row(rect.x, y), &self.blit_row)?;
+            m.write_wide(d.row_at(d_pixels, rect.x, y), &self.blit_row)?;
         }
         self.surfaces.get_mut(&dst).unwrap().version += 1;
         Ok(())
@@ -3209,11 +3611,14 @@ impl<P: Presenter> Surfaces<P> {
         if self.is_native(src) || self.is_native(dst) {
             return Err("native blit requires GPU copy or explicit asynchronous readback".into());
         }
-        let s = self.get(src).ok_or("unknown source surface")?.clone();
-        self.blit_surface(&s, sr, dst, dr, options, m)
+        let (s, s_pixels) = {
+            let entry = self.surfaces.get(&src).ok_or("unknown source surface")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
+        self.blit_surface(&s, s_pixels, sr, dst, dr, options, m)
     }
 
-    /// Borrow external pixels for this operation only. No id, storage or guest
+    /// Borrow external 32-bit pixels for this operation only. No id, storage or guest
     /// allocation is adopted. Palette and row order use the same blit kernel.
     pub fn blit_from(
         &mut self,
@@ -3229,13 +3634,39 @@ impl<P: Presenter> Surfaces<P> {
         }
         size(source.width, source.height)?;
         let row_bytes = source.format.row_bytes(source.width);
+        let extent = u64::from(source.height - 1)
+            .checked_mul(u64::from(source.pitch))
+            .and_then(|offset| offset.checked_add(u64::from(row_bytes)))
+            .ok_or("invalid external surface layout")?;
+        let base = address_from_u32(source.pixels);
+        range32(base, extent)?;
+        self.blit_from_wide(base, source, sr, dst, dr, options, m)
+    }
+
+    /// Borrow external architecture-width pixels for this operation only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_from_wide(
+        &mut self,
+        source_pixels: GuestAddr,
+        source: &Surface,
+        sr: Rect,
+        dst: u32,
+        dr: BlitRect,
+        options: BlitOptions,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Rect, String> {
+        if source.width == 0 || source.height == 0 {
+            return Err("empty external surface".into());
+        }
+        size(source.width, source.height)?;
+        let row_bytes = source.format.row_bytes(source.width);
         if source.pitch < row_bytes
-            || source.pixels == 0
+            || source_pixels == 0
             || (source.format.indexed() && source.palette.is_none())
-            || (source.height - 1)
-                .checked_mul(source.pitch)
-                .and_then(|offset| offset.checked_add(row_bytes))
-                .and_then(|length| source.pixels.checked_add(length - 1))
+            || u64::from(source.height - 1)
+                .checked_mul(u64::from(source.pitch))
+                .and_then(|offset| offset.checked_add(u64::from(row_bytes)))
+                .and_then(|length| source_pixels.checked_add(length))
                 .is_none()
         {
             return Err("invalid external surface layout".into());
@@ -3275,27 +3706,38 @@ impl<P: Presenter> Surfaces<P> {
         // Validate every source/destination row before the first write. DIB
         // padding is not part of a pixel and need not be readable or writable.
         for y in sr.y..sr.y + sr.h {
-            m.read(source.row(sr.x, y), source.span(sr.x, sr.w) as usize)?;
+            m.read_wide(
+                source.row_at(source_pixels, sr.x, y),
+                source.span(sr.x, sr.w) as usize,
+            )?;
         }
         for y in top..bottom {
-            m.writable(
-                d.row(left as u32, y as u32),
+            m.writable_wide(
+                d.row_wide(left as u32, y as u32),
                 d.span(left as u32, (right - left) as u32) as usize,
             )?;
         }
-        self.blit_surface(source, sr, dst, dr, options, m)
+        self.blit_surface(source, source_pixels, sr, dst, dr, options, m)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn blit_surface(
         &mut self,
         s: &Surface,
+        s_pixels: GuestAddr,
         sr: Rect,
         dst: u32,
         dr: BlitRect,
         options: BlitOptions,
         m: &mut dyn SurfaceMemory,
     ) -> Result<Rect, String> {
-        let d = self.get(dst).ok_or("unknown destination surface")?.clone();
+        let (d, d_pixels) = {
+            let entry = self
+                .surfaces
+                .get(&dst)
+                .ok_or("unknown destination surface")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
         if sr.x.checked_add(sr.w).is_none_or(|right| right > s.width)
             || sr
                 .y
@@ -3320,10 +3762,10 @@ impl<P: Presenter> Surfaces<P> {
             if s.format.packed() || d.format.packed() {
                 return Err("color-keyed blits of packed pixels are unavailable".into());
             }
-            return self.blit_keyed(s, sr, &d, dr, clipped, key, m);
+            return self.blit_keyed(s, s_pixels, sr, &d, d_pixels, dr, clipped, key, m);
         }
         if s.format.packed() || d.format.packed() {
-            return self.blit_packed(s, sr, dst, &d, dr, options, m);
+            return self.blit_packed(s, s_pixels, sr, dst, &d, d_pixels, dr, options, m);
         }
         let sb = s.format.bytes() as usize;
         let db = d.format.bytes() as usize;
@@ -3333,14 +3775,13 @@ impl<P: Presenter> Surfaces<P> {
         let colour = matches!(options.sampling, Sampling::AndColour | Sampling::OrColour);
         let sample_bytes = if colour { 4 } else { sb };
         let same_samples = same_encoding && (!colour || s.format == PixelFormat::Bgra32);
-        let same_layout = s.pixels == d.pixels
+        let same_layout = s_pixels == d_pixels
             && s.pitch == d.pitch
             && s.height == d.height
             && s.bottom_up == d.bottom_up
             && s.format == d.format;
-        let aliases = u64::from(s.pixels)
-            < u64::from(d.pixels) + u64::from(d.pitch) * u64::from(d.height)
-            && u64::from(d.pixels) < u64::from(s.pixels) + u64::from(s.pitch) * u64::from(s.height);
+        let aliases = s_pixels < d_pixels.saturating_add(u64::from(d.pitch) * u64::from(d.height))
+            && d_pixels < s_pixels.saturating_add(u64::from(s.pitch) * u64::from(s.height));
         let remap: Option<[u8; 256]> = (s.format == PixelFormat::Indexed8
             && d.format == PixelFormat::Indexed8
             && !same_encoding
@@ -3365,10 +3806,10 @@ impl<P: Presenter> Surfaces<P> {
                 } else {
                     row
                 };
-                let src = s.row(sr.x + ox, sr.y + oy + y);
-                let dst = d.row(clipped.x, clipped.y + y);
+                let src = s.row_at(s_pixels, sr.x + ox, sr.y + oy + y);
+                let dst = d.row_at(d_pixels, clipped.x, clipped.y + y);
                 let n = clipped.w as usize * sb;
-                if m.copy_changed(src, dst, n)? {
+                if m.copy_changed_wide(src, dst, n)? {
                     damage = damage.union(Rect {
                         y: clipped.y + y,
                         h: 1,
@@ -3388,7 +3829,10 @@ impl<P: Presenter> Surfaces<P> {
                 } else {
                     oy + y
                 };
-                let input = m.read(s.row(sr.x + ox, sr.y + sy), clipped.w as usize * sb)?;
+                let input = m.read_wide(
+                    s.row_at(s_pixels, sr.x + ox, sr.y + sy),
+                    clipped.w as usize * sb,
+                )?;
                 match (s.format, d.format) {
                     (PixelFormat::Bgr24, PixelFormat::Bgra32) => {
                         for (src, dst) in input
@@ -3419,7 +3863,7 @@ impl<P: Presenter> Surfaces<P> {
                         }
                     }
                 }
-                m.write(d.row(clipped.x, clipped.y + y), &self.blit_row)?;
+                m.write_wide(d.row_at(d_pixels, clipped.x, clipped.y + y), &self.blit_row)?;
             }
         } else {
             // A scaled/mirrored overlap can overwrite pixels needed by a later
@@ -3434,7 +3878,7 @@ impl<P: Presenter> Surfaces<P> {
             if overlap {
                 self.blit_source.resize(input_stride * sr.h as usize, 0);
                 for y in 0..sr.h {
-                    let row = m.read(s.row(sr.x, sr.y + y), input_stride)?;
+                    let row = m.read_wide(s.row_at(s_pixels, sr.x, sr.y + y), input_stride)?;
                     self.blit_source[y as usize * input_stride..(y as usize + 1) * input_stride]
                         .copy_from_slice(row.as_ref());
                 }
@@ -3463,7 +3907,7 @@ impl<P: Presenter> Surfaces<P> {
                                     [sy as usize * input_stride..(sy as usize + 1) * input_stride],
                             )
                         } else {
-                            m.read(s.row(sr.x, sr.y + sy), input_stride)?
+                            m.read_wide(s.row_at(s_pixels, sr.x, sr.y + sy), input_stride)?
                         };
                         if colour {
                             self.blit_row.resize(sr.w as usize * 4, 0);
@@ -3520,7 +3964,7 @@ impl<P: Presenter> Surfaces<P> {
                 } else {
                     &self.blit_row
                 };
-                m.write(d.row(clipped.x, clipped.y + y), output)?;
+                m.write_wide(d.row_at(d_pixels, clipped.x, clipped.y + y), output)?;
             }
         }
         if !damage.empty() {
@@ -3614,8 +4058,10 @@ impl<P: Presenter> Surfaces<P> {
     fn blit_keyed(
         &mut self,
         s: &Surface,
+        s_pixels: GuestAddr,
         sr: Rect,
         d: &Surface,
+        d_pixels: GuestAddr,
         dr: BlitRect,
         clipped: Rect,
         (low, high): (u32, u32),
@@ -3633,7 +4079,7 @@ impl<P: Presenter> Surfaces<P> {
         self.blit_source.resize(stride * clipped.h as usize, 0);
         for (y, input) in self.blit_source.chunks_exact_mut(stride).enumerate() {
             let row = sample(i64::from(clipped.y + y as u32) - dr.y, sr.h, dr.h, sr.y);
-            input.copy_from_slice(m.read(s.row(sr.x, row), stride)?.as_ref());
+            input.copy_from_slice(m.read_wide(s.row_at(s_pixels, sr.x, row), stride)?.as_ref());
         }
         // X8R8G8B8 keys compare color bits only.
         let mask = if s.format == PixelFormat::Bgra32 {
@@ -3645,10 +4091,10 @@ impl<P: Presenter> Surfaces<P> {
         let same =
             s.format == d.format && (s.format != PixelFormat::Indexed8 || s.palette == d.palette);
         for (y, input) in self.blit_source.chunks_exact(stride).enumerate() {
-            let address = d.row(clipped.x, clipped.y + y as u32);
+            let address = d.row_at(d_pixels, clipped.x, clipped.y + y as u32);
             self.blit_row.clear();
             self.blit_row
-                .extend_from_slice(m.read(address, clipped.w as usize * db)?.as_ref());
+                .extend_from_slice(m.read_wide(address, clipped.w as usize * db)?.as_ref());
             for (out, &column) in self.blit_row.chunks_exact_mut(db).zip(&self.blit_columns) {
                 let pixel = &input[column..column + sb];
                 let mut raw = [0; 4];
@@ -3662,9 +4108,347 @@ impl<P: Presenter> Surfaces<P> {
                     out.copy_from_slice(&d.encode_pixel(s.decode_pixel(pixel))[..db]);
                 }
             }
-            m.write(address, &self.blit_row)?;
+            m.write_wide(address, &self.blit_row)?;
         }
         Ok(clipped)
+    }
+}
+
+#[cfg(test)]
+mod arena_wide_tests {
+    use super::*;
+
+    struct VirtualMemory;
+    impl SurfaceMemory for VirtualMemory {
+        fn read(&self, _: u32, _: usize) -> Result<Cow<'_, [u8]>, String> {
+            unreachable!()
+        }
+        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn writable(&self, _: u32, _: usize) -> Result<(), String> {
+            unreachable!()
+        }
+        fn copy(&mut self, _: u32, _: u32, _: usize) -> Result<(), String> {
+            unreachable!()
+        }
+        fn writable_wide(&self, _: GuestAddr, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn arena_release_merges_adjacent_ranges_exceeding_u32_max_without_overflow() {
+        let base: GuestAddr = 0x1_0000_0000;
+        let three_gib: u64 = 0xc000_0000;
+        let mut arena = Arena::new(base, three_gib).unwrap();
+        // Adopting an adjacent 3 GiB range merges into a single 6 GiB (> u32::MAX) free extent.
+        arena.extend(base + three_gib, three_gib).unwrap();
+        assert_eq!(arena.capacity, 0x1_8000_0000);
+        assert_eq!(arena.free, [(base, 0x1_8000_0000)]);
+
+        // Allocating across the merged extent and releasing back coalesces cleanly again.
+        let mut memory = VirtualMemory;
+        let first = arena.alloc(0x1000, &mut memory).unwrap();
+        let second = arena.alloc(0x2000, &mut memory).unwrap();
+        assert_eq!(first, base);
+        assert_eq!(second, base + 0x1000);
+        arena.release(second, 0x2000);
+        arena.release(first, 0x1000);
+        assert_eq!(arena.free, [(base, 0x1_8000_0000)]);
+
+        // Releasing a range whose length cannot round up or whose end overflows u64 is ignored safely.
+        arena.release(u64::MAX - 16, 32);
+        arena.release(base, u64::MAX);
+        arena.release(base, 0);
+        assert_eq!(arena.free, [(base, 0x1_8000_0000)]);
+    }
+
+    #[test]
+    fn arena_alloc_above_4gib_works_and_checked_u32_shim_rejects_without_leaking() {
+        let base: GuestAddr = 0x2_0000_0000;
+        let mut store =
+            SurfaceStore::new_wide(4, 4, base, 0x1_8000_0000, Snapshot::default()).unwrap();
+        let mut memory = VirtualMemory;
+        let addr = store.alloc_wide(64, &mut memory).unwrap();
+        assert_eq!(addr, base);
+        assert!(address32(addr).is_err());
+        store.release_wide(addr, 64);
+        assert_eq!(store.arena_largest_free(), 0x1_8000_0000);
+        assert_eq!(store.arena_usage().largest_free, u32::MAX);
+
+        // The 32-bit compatibility shim rejects >4 GiB allocations and returns them to the arena.
+        assert!(store.alloc(64, &mut memory).is_err());
+        assert_eq!(store.arena_usage().free, 0x1_8000_0000);
+        assert_eq!(store.arena_largest_free(), 0x1_8000_0000);
+    }
+
+    struct NarrowOnlyMemory;
+    impl SurfaceMemory for NarrowOnlyMemory {
+        fn read(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+            assert_ne!(addr, 0, "legacy helper aliased guest address 0");
+            Ok(Cow::Owned(vec![0; len]))
+        }
+        fn write(&mut self, addr: u32, _: &[u8]) -> Result<(), String> {
+            assert_ne!(addr, 0, "legacy helper aliased guest address 0");
+            Ok(())
+        }
+        fn writable(&self, addr: u32, _: usize) -> Result<(), String> {
+            assert_ne!(addr, 0, "legacy helper aliased guest address 0");
+            Ok(())
+        }
+        fn copy(&mut self, src: u32, dst: u32, _: usize) -> Result<(), String> {
+            assert_ne!(src, 0);
+            assert_ne!(dst, 0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn narrow_boundaries_reject_ranges_crossing_4gib_without_leaking() {
+        // Exact boundary 0xffff_fff0 + 16 == 2^32 fits; + 32 crosses 2^32.
+        assert_eq!(range32(0xffff_fff0, 16).unwrap(), 0xffff_fff0);
+        assert!(range32(0xffff_fff0, 32).is_err());
+        assert!(range32(0x1_0000_0000, 0).is_err());
+        assert!(range32(u64::MAX, 1).is_err());
+
+        // Default SurfaceMemory *_wide shims validate full [addr, addr + len) on all operands.
+        let mut narrow = NarrowOnlyMemory;
+        assert!(narrow.read_wide(0xffff_fff0, 16).is_ok());
+        assert!(narrow.read_wide(0xffff_fff0, 32).is_err());
+        assert!(narrow.write_wide(0xffff_fff0, &[0; 32]).is_err());
+        assert!(narrow.writable_wide(0xffff_fff0, 32).is_err());
+        assert!(narrow.copy_wide(0xffff_fff0, 0x1000, 32).is_err());
+        assert!(narrow.copy_wide(0x1000, 0xffff_fff0, 32).is_err());
+        assert!(narrow.copy_changed_wide(0xffff_fff0, 0x1000, 32).is_err());
+        assert!(narrow.copy_changed_wide(0x1000, 0xffff_fff0, 32).is_err());
+
+        // 32-bit store construction and extension reject ranges crossing 2^32.
+        assert!(SurfaceStore::new(4, 4, 0xffff_fff0, 32, Snapshot::default()).is_err());
+        let mut store32 = SurfaceStore::new(4, 4, 0x1000, 0x1000, Snapshot::default()).unwrap();
+        assert!(store32.extend_arena(0xffff_fff0, 32).is_err());
+
+        // Arena straddling 2^32: wide alloc succeeds, 32-bit alloc rejects and returns bytes.
+        let mut crossing =
+            SurfaceStore::new_wide(2, 2, 0xffff_fff0, 64, Snapshot::default()).unwrap();
+        let mut vmem = VirtualMemory;
+        assert!(crossing.alloc(32, &mut vmem).is_err());
+        assert_eq!(crossing.arena_usage().free, 64);
+        assert_eq!(crossing.arena_largest_free(), 64);
+
+        // Surface created straddling 2^32 rejects pixels_addr32 and legacy narrow pixel helpers.
+        let mut crossing_bytes = std::collections::BTreeMap::<GuestAddr, Vec<u8>>::new();
+        crossing_bytes.insert(0xffff_fff0, vec![0; 64]);
+        let mut wide_mem = WideMemoryView::new(
+            &mut crossing_bytes,
+            WideMemoryOperations {
+                read: |m, addr, len| {
+                    let base = 0xffff_fff0u64;
+                    let off = (addr - base) as usize;
+                    Ok(Cow::Borrowed(&m[&base][off..off + len]))
+                },
+                write: |m, addr, data| {
+                    let base = 0xffff_fff0u64;
+                    let off = (addr - base) as usize;
+                    m.get_mut(&base).unwrap()[off..off + data.len()].copy_from_slice(data);
+                    Ok(())
+                },
+                writable: |_, _, _| Ok(()),
+                copy: |_, _, _, _| Ok(()),
+            },
+        );
+        let id = crossing
+            .create(4, 2, false, PixelFormat::Bgra32, &mut wide_mem)
+            .unwrap();
+        assert_eq!(crossing.pixels_addr(id), Some(0xffff_fff0));
+        assert_eq!(crossing[id].pixels, 0);
+        assert!(crossing.pixels_addr32(id).is_err());
+        let mut scratch = Vec::new();
+        assert!(crossing[id].read_pixels(&narrow, 0, 0, 1).is_err());
+        assert!(
+            crossing[id]
+                .read_pixels_into(&narrow, 0, 0, 1, &mut scratch)
+                .is_err()
+        );
+        assert!(
+            crossing[id]
+                .write_pixels(&mut narrow, 0, 0, &[1, 2, 3, 4])
+                .is_err()
+        );
+        assert!(
+            crossing[id]
+                .write_pixels_with_scratch(&mut narrow, 0, 0, &[1, 2, 3, 4], &mut scratch)
+                .is_err()
+        );
+
+        // 32-bit rebind, import_guest, and blit_from reject layouts crossing 2^32.
+        let mut store = SurfaceStore::new(2, 2, 0x1000, 0x1000, Snapshot::default()).unwrap();
+        let dst = store
+            .create(2, 2, false, PixelFormat::Bgra32, &mut narrow)
+            .unwrap();
+        assert!(
+            store
+                .rebind(dst, 0xffff_fff0, (4, 2, 16), PixelFormat::Bgra32, &mut vmem)
+                .is_err()
+        );
+        let bad_surface = Surface {
+            pixels: 0xffff_fff0,
+            width: 4,
+            height: 2,
+            pitch: 16,
+            bottom_up: false,
+            locked: None,
+            version: 0,
+            format: PixelFormat::Bgra32,
+            palette: None,
+        };
+        assert!(store.import_guest(bad_surface.clone(), &mut vmem).is_err());
+        assert!(
+            store
+                .blit_from(
+                    &bad_surface,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1
+                    },
+                    dst,
+                    BlitRect {
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1
+                    },
+                    BlitOptions::default(),
+                    &mut vmem,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn coalesced_arena_regions_do_not_leak_spanning_surface_on_delete() {
+        let base: GuestAddr = 0x1_0000_0000;
+        let mut store = SurfaceStore::new_wide(2, 4, base, 16, Snapshot::default()).unwrap();
+        // Extend with an adjacent 16-byte segment so a 32-byte surface spans both.
+        store.extend_arena_wide(base + 16, 16).unwrap();
+        assert_eq!(store.arena.regions, [(base, 32)]);
+        assert_eq!(store.arena.free, [(base, 32)]);
+
+        let mut buf = vec![0u8; 32];
+        let mut mem = WideMemoryView::new(
+            &mut buf,
+            WideMemoryOperations {
+                read: |m, addr, len| {
+                    let off = (addr - 0x1_0000_0000) as usize;
+                    Ok(Cow::Borrowed(&m[off..off + len]))
+                },
+                write: |m, addr, data| {
+                    let off = (addr - 0x1_0000_0000) as usize;
+                    m[off..off + data.len()].copy_from_slice(data);
+                    Ok(())
+                },
+                writable: |_, _, _| Ok(()),
+                copy: |_, _, _, _| Ok(()),
+            },
+        );
+        let id = store
+            .create(2, 4, false, PixelFormat::Bgra32, &mut mem)
+            .unwrap();
+        assert_eq!(store.pixels_addr(id), Some(base));
+        assert_eq!(store.arena_usage().free, 0);
+
+        assert!(store.delete(id));
+        assert_eq!(store.arena_usage().free, 32);
+        assert_eq!(store.arena_largest_free(), 32);
+    }
+
+    #[test]
+    fn planes_reject_u64_and_32_bit_address_wraparound() {
+        let mut store = SurfaceStore::new(4, 4, 0x1000, 0x1000, Snapshot::default()).unwrap();
+        let mem = NarrowOnlyMemory;
+        let wide_wrap = Plane {
+            id: 1,
+            source: PlaneSource::GuestWide {
+                pixels: u64::MAX - 16,
+                pitch: 16,
+            },
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 2,
+            layered: false,
+        };
+        assert!(
+            store
+                .set_planes(vec![wide_wrap], &[], (4, 4), &mem)
+                .is_err()
+        );
+
+        let narrow_wrap = Plane {
+            id: 2,
+            source: PlaneSource::Guest {
+                pixels: 0xffff_fff0,
+                pitch: 16,
+            },
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 2,
+            layered: false,
+        };
+        assert!(
+            store
+                .set_planes(vec![narrow_wrap], &[], (4, 4), &mem)
+                .is_err()
+        );
+
+        // Oversized dimensions whose product exceeds isize::MAX must fail cleanly before allocation.
+        let huge_wide = Plane {
+            id: 3,
+            source: PlaneSource::GuestWide {
+                pixels: 0x1_0000_0000,
+                pitch: 0xc000_0000,
+            },
+            x: 0,
+            y: 0,
+            width: 0x3000_0000,
+            height: 0xc000_0000,
+            layered: false,
+        };
+        assert!(
+            store
+                .set_planes(vec![huge_wide], &[], (4, 4), &mem)
+                .is_err()
+        );
+        let huge_narrow = Plane {
+            id: 4,
+            source: PlaneSource::Guest {
+                pixels: 0x1000,
+                pitch: 0xc000_0000,
+            },
+            x: 0,
+            y: 0,
+            width: 0x3000_0000,
+            height: 0xc000_0000,
+            layered: false,
+        };
+        assert!(
+            store
+                .set_planes(vec![huge_narrow], &[], (4, 4), &mem)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn arena_rejects_null_base_address() {
+        assert!(Arena::new(0, 4096).is_err());
+        assert!(SurfaceStore::new(4, 4, 0, 4096, Snapshot::default()).is_err());
+        assert!(SurfaceStore::new_wide(4, 4, 0, 4096, Snapshot::default()).is_err());
+        let mut store = SurfaceStore::new(4, 4, 16, 4096, Snapshot::default()).unwrap();
+        assert!(store.extend_arena(0, 4096).is_err());
+        assert!(store.extend_arena_wide(0, 4096).is_err());
     }
 }
 

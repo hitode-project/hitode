@@ -50,8 +50,26 @@ impl Surface {
             self.format.row_bytes(x + width) - self.format.byte_offset(x)
         }
     }
+    fn narrow_base(&self) -> Result<GuestAddr, String> {
+        if self.pixels == 0 {
+            return Err("surface has no 32-bit pixel address".into());
+        }
+        let bytes = u64::from(self.pitch) * u64::from(self.height);
+        range32(address_from_u32(self.pixels), bytes)?;
+        Ok(address_from_u32(self.pixels))
+    }
     pub fn read_pixels<'a>(
         &self,
+        memory: &'a dyn SurfaceMemory,
+        x: u32,
+        y: u32,
+        width: u32,
+    ) -> Result<Cow<'a, [u8]>, String> {
+        self.read_pixels_at(self.narrow_base()?, memory, x, y, width)
+    }
+    pub fn read_pixels_at<'a>(
+        &self,
+        pixels: GuestAddr,
         memory: &'a dyn SurfaceMemory,
         x: u32,
         y: u32,
@@ -60,7 +78,7 @@ impl Surface {
         if x.checked_add(width).is_none_or(|end| end > self.width) || y >= self.height {
             return Err("pixel range outside surface".into());
         }
-        let raw = memory.read(self.row(x, y), self.span(x, width) as usize)?;
+        let raw = memory.read_wide(self.row_at(pixels, x, y), self.span(x, width) as usize)?;
         if !self.format.packed() {
             return Ok(raw);
         }
@@ -79,10 +97,21 @@ impl Surface {
         width: u32,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
+        self.read_pixels_into_at(self.narrow_base()?, memory, x, y, width, out)
+    }
+    pub fn read_pixels_into_at(
+        &self,
+        pixels: GuestAddr,
+        memory: &dyn SurfaceMemory,
+        x: u32,
+        y: u32,
+        width: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         if x.checked_add(width).is_none_or(|end| end > self.width) || y >= self.height {
             return Err("pixel range outside surface".into());
         }
-        let raw = memory.read(self.row(x, y), self.span(x, width) as usize)?;
+        let raw = memory.read_wide(self.row_at(pixels, x, y), self.span(x, width) as usize)?;
         out.clear();
         if !self.format.packed() {
             out.extend_from_slice(&raw);
@@ -102,11 +131,32 @@ impl Surface {
         y: u32,
         pixels: &[u8],
     ) -> Result<(), String> {
+        self.write_pixels_at(self.narrow_base()?, memory, x, y, pixels)
+    }
+    pub fn write_pixels_at(
+        &self,
+        base: GuestAddr,
+        memory: &mut dyn SurfaceMemory,
+        x: u32,
+        y: u32,
+        pixels: &[u8],
+    ) -> Result<(), String> {
         let mut scratch = Vec::new();
-        self.write_pixels_with_scratch(memory, x, y, pixels, &mut scratch)
+        self.write_pixels_with_scratch_at(base, memory, x, y, pixels, &mut scratch)
     }
     pub fn write_pixels_with_scratch(
         &self,
+        memory: &mut dyn SurfaceMemory,
+        x: u32,
+        y: u32,
+        pixels: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        self.write_pixels_with_scratch_at(self.narrow_base()?, memory, x, y, pixels, scratch)
+    }
+    pub fn write_pixels_with_scratch_at(
+        &self,
+        base: GuestAddr,
         memory: &mut dyn SurfaceMemory,
         x: u32,
         y: u32,
@@ -122,12 +172,12 @@ impl Surface {
             return Err("pixel range outside surface".into());
         }
         if !self.format.packed() {
-            return memory.write(self.row(x, y), pixels);
+            return memory.write_wide(self.row_at(base, x, y), pixels);
         }
-        let address = self.row(x, y);
+        let address = self.row_at(base, x, y);
         let len = self.span(x, width) as usize;
-        memory.writable(address, len)?;
-        let raw = memory.read(address, len)?;
+        memory.writable_wide(address, len)?;
+        let raw = memory.read_wide(address, len)?;
         scratch.clear();
         scratch.extend_from_slice(&raw);
         drop(raw);
@@ -135,7 +185,7 @@ impl Surface {
         for (i, &value) in pixels.iter().enumerate() {
             self.format.put_index(scratch, offset + i as u32, value);
         }
-        memory.write(address, scratch)
+        memory.write_wide(address, scratch)
     }
 }
 
@@ -148,6 +198,7 @@ impl<P: Presenter> Surfaces<P> {
         &mut self,
         id: u32,
         surface: &Surface,
+        surface_pixels: GuestAddr,
         bounds: Rect,
         memory: &mut dyn SurfaceMemory,
         text: &mut crate::text::Text,
@@ -169,11 +220,12 @@ impl<P: Presenter> Surfaces<P> {
         let (painted, original) = self.text_patch.split_at_mut(length / 2);
         painted.fill(0);
         for y in 0..bounds.h {
-            memory.writable(
-                surface.row(bounds.x, bounds.y + y),
+            memory.writable_wide(
+                surface.row_at(surface_pixels, bounds.x, bounds.y + y),
                 surface.span(bounds.x, bounds.w) as usize,
             )?;
-            let indices = surface.read_pixels(memory, bounds.x, bounds.y + y, bounds.w)?;
+            let indices =
+                surface.read_pixels_at(surface_pixels, memory, bounds.x, bounds.y + y, bounds.w)?;
             let row = &mut painted[(y * pitch) as usize..((y + 1) * pitch) as usize];
             for (x, &index) in indices.iter().enumerate() {
                 surface.format.put_index(row, x as u32, index);
@@ -201,7 +253,7 @@ impl<P: Presenter> Surfaces<P> {
             let indices: Vec<_> = (0..bounds.w)
                 .map(|x| surface.format.index(row, x))
                 .collect();
-            surface.write_pixels(memory, bounds.x, bounds.y + y, &indices)?;
+            surface.write_pixels_at(surface_pixels, memory, bounds.x, bounds.y + y, &indices)?;
         }
         self.surfaces.get_mut(&id).unwrap().version += 1;
         Ok(true)
@@ -214,9 +266,11 @@ impl<P: Presenter> Surfaces<P> {
     pub(super) fn blit_packed(
         &mut self,
         source: &Surface,
+        source_pixels: GuestAddr,
         sr: Rect,
         dst: u32,
         destination: &Surface,
+        destination_pixels: GuestAddr,
         dr: BlitRect,
         options: BlitOptions,
         memory: &mut dyn SurfaceMemory,
@@ -232,15 +286,15 @@ impl<P: Presenter> Surfaces<P> {
         // overlapping views with different pitches or bit alignments.
         self.blit_source.resize(stride * sr.h as usize, 0);
         for y in 0..sr.h {
-            let row = source.read_pixels(memory, sr.x, sr.y + y, sr.w)?;
+            let row = source.read_pixels_at(source_pixels, memory, sr.x, sr.y + y, sr.w)?;
             self.blit_source[y as usize * stride..(y as usize + 1) * stride].copy_from_slice(&row);
         }
         for y in top..bottom {
-            let address = destination.row(left as u32, y as u32);
+            let address = destination.row_at(destination_pixels, left as u32, y as u32);
             let len = destination.span(left as u32, width) as usize;
-            memory.writable(address, len)?;
+            memory.writable_wide(address, len)?;
             if destination.format.packed() {
-                memory.read(address, len)?;
+                memory.read_wide(address, len)?;
             }
         }
         if source.format == destination.format
@@ -256,11 +310,17 @@ impl<P: Presenter> Surfaces<P> {
                 let at = sy as usize * stride + ox as usize * sb;
                 let input = &self.blit_source[at..at + width as usize * sb];
                 if destination
-                    .read_pixels(memory, left as u32, y as u32, width)?
+                    .read_pixels_at(destination_pixels, memory, left as u32, y as u32, width)?
                     .as_ref()
                     != input
                 {
-                    destination.write_pixels(memory, left as u32, y as u32, input)?;
+                    destination.write_pixels_at(
+                        destination_pixels,
+                        memory,
+                        left as u32,
+                        y as u32,
+                        input,
+                    )?;
                     damage = damage.union(Rect {
                         x: left as u32,
                         y: y as u32,
@@ -323,7 +383,13 @@ impl<P: Presenter> Surfaces<P> {
                 }
                 &self.blit_row
             };
-            destination.write_pixels(memory, left as u32, y as u32, output)?;
+            destination.write_pixels_at(
+                destination_pixels,
+                memory,
+                left as u32,
+                y as u32,
+                output,
+            )?;
         }
         self.surfaces.get_mut(&dst).unwrap().version += 1;
         self.stats.bytes_blitted +=

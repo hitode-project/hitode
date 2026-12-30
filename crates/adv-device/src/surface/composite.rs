@@ -36,11 +36,17 @@ impl<P: Presenter> Surfaces<P> {
         operation: Composite,
         memory: &mut dyn SurfaceMemory,
     ) -> Result<Rect, CompositeError> {
-        let s = self.get(source).ok_or("unknown source surface")?.clone();
-        let d = self
-            .get(destination)
-            .ok_or("unknown destination surface")?
-            .clone();
+        let (s, s_pixels) = {
+            let entry = self.surfaces.get(&source).ok_or("unknown source surface")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
+        let (d, d_pixels) = {
+            let entry = self
+                .surfaces
+                .get(&destination)
+                .ok_or("unknown destination surface")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
         let operation = match operation {
             Composite::ColorKey([b, g, r]) => {
                 let raw = s.encode_pixel([b, g, r, 0]);
@@ -88,7 +94,7 @@ impl<P: Presenter> Surfaces<P> {
             .map_err(|_| CompositeError::Allocation)?;
         let mut row = Vec::new();
         for y in sr.y..sr.y + sr.h {
-            s.read_pixels_into(memory, sr.x, y, sr.w, &mut row)?;
+            s.read_pixels_into_at(s_pixels, memory, sr.x, y, sr.w, &mut row)?;
             pixels.extend(
                 row.chunks_exact(s.format.bytes() as usize)
                     .map(|p| s.decode_pixel(p)),
@@ -96,14 +102,14 @@ impl<P: Presenter> Surfaces<P> {
         }
         for y in top..bottom {
             let span = d.span(left, bounds.w) as usize;
-            memory.writable(d.row(left, y), span)?;
-            memory.read(d.row(left, y), span)?;
+            memory.writable_wide(d.row_at(d_pixels, left, y), span)?;
+            memory.read_wide(d.row_at(d_pixels, left, y), span)?;
         }
         let bytes = d.format.bytes() as usize;
         let mut write_scratch = Vec::new();
         for y in top..bottom {
             let sy = ((i64::from(y) - dr.y) as u64 * u64::from(sr.h) / u64::from(dr.h)) as usize;
-            d.read_pixels_into(memory, left, y, bounds.w, &mut row)?;
+            d.read_pixels_into_at(d_pixels, memory, left, y, bounds.w, &mut row)?;
             for (offset, target) in row.chunks_exact_mut(bytes).enumerate() {
                 let x = left + offset as u32;
                 let sx =
@@ -135,7 +141,7 @@ impl<P: Presenter> Surfaces<P> {
                 };
                 target.copy_from_slice(&d.encode_pixel(result)[..bytes]);
             }
-            d.write_pixels_with_scratch(memory, left, y, &row, &mut write_scratch)?;
+            d.write_pixels_with_scratch_at(d_pixels, memory, left, y, &row, &mut write_scratch)?;
         }
         self.get_mut(destination).unwrap().version += 1;
         Ok(bounds)
@@ -157,10 +163,13 @@ impl<P: Presenter> Surfaces<P> {
         memory: &mut dyn SurfaceMemory,
         mut color: impl FnMut(i32, i32) -> Option<[u8; 4]>,
     ) -> Result<(), String> {
-        let d = self
-            .get(destination)
-            .ok_or("unknown gradient target")?
-            .clone();
+        let (d, d_pixels) = {
+            let entry = self
+                .surfaces
+                .get(&destination)
+                .ok_or("unknown gradient target")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
         let [left, top, right, bottom] = bounds;
         let left = left.max(0).min(d.width as i32) as u32;
         let top = top.max(0).min(d.height as i32) as u32;
@@ -172,20 +181,20 @@ impl<P: Presenter> Surfaces<P> {
         let width = right - left;
         for y in top..bottom {
             let span = d.span(left, width) as usize;
-            memory.writable(d.row(left, y), span)?;
-            memory.read(d.row(left, y), span)?;
+            memory.writable_wide(d.row_at(d_pixels, left, y), span)?;
+            memory.read_wide(d.row_at(d_pixels, left, y), span)?;
         }
         let bytes = d.format.bytes() as usize;
         let mut row = Vec::with_capacity(width as usize * bytes);
         let mut write_scratch = Vec::new();
         for y in top..bottom {
-            d.read_pixels_into(memory, left, y, width, &mut row)?;
+            d.read_pixels_into_at(d_pixels, memory, left, y, width, &mut row)?;
             for (offset, target) in row.chunks_exact_mut(bytes).enumerate() {
                 if let Some(pixel) = color((left + offset as u32) as i32, y as i32) {
                     target.copy_from_slice(&d.encode_pixel(pixel)[..bytes]);
                 }
             }
-            d.write_pixels_with_scratch(memory, left, y, &row, &mut write_scratch)?;
+            d.write_pixels_with_scratch_at(d_pixels, memory, left, y, &row, &mut write_scratch)?;
         }
         self.get_mut(destination).unwrap().version += 1;
         Ok(())

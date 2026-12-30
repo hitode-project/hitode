@@ -39,10 +39,13 @@ impl<P: Presenter> Surfaces<P> {
         dr: BlitRect,
         memory: &mut dyn SurfaceMemory,
     ) -> Result<Rect, CompositeError> {
-        let d = self
-            .get(destination)
-            .ok_or("unknown sprite destination")?
-            .clone();
+        let (d, d_pixels) = {
+            let entry = self
+                .surfaces
+                .get(&destination)
+                .ok_or("unknown sprite destination")?;
+            (entry.layout.clone(), entry.pixels_addr())
+        };
         let count = u64::from(source.width) * u64::from(source.height);
         if count > usize::MAX as u64 / 4
             || source.rgba.len() != count as usize * 4
@@ -79,8 +82,11 @@ impl<P: Presenter> Surfaces<P> {
         rows.try_reserve_exact(bounds.h as usize)
             .map_err(|_| CompositeError::Allocation)?;
         for y in top..bottom {
-            memory.writable(d.row(left, y), d.span(left, bounds.w) as usize)?;
-            rows.push(d.read_pixels(memory, left, y, bounds.w)?.into_owned());
+            memory.writable_wide(d.row_at(d_pixels, left, y), d.span(left, bounds.w) as usize)?;
+            rows.push(
+                d.read_pixels_at(d_pixels, memory, left, y, bounds.w)?
+                    .into_owned(),
+            );
         }
         let scale = |value: u8, alpha: u8| (u32::from(value) * u32::from(alpha) + 127) / 255;
         let mut changed = false;
@@ -167,7 +173,7 @@ impl<P: Presenter> Surfaces<P> {
         }
         if changed {
             for (row, y) in rows.iter().zip(top..bottom) {
-                d.write_pixels(memory, left, y, row)?;
+                d.write_pixels_at(d_pixels, memory, left, y, row)?;
             }
             let version = self.get(destination).unwrap().version.wrapping_add(1);
             self.get_mut(destination).unwrap().version = version;

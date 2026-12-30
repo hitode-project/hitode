@@ -380,9 +380,9 @@ impl<P: Presenter> Surfaces<P> {
                     },
                     conversion: rules.conversion(src.format, destination_format)?,
                 };
-                let src_format = src.format;
                 #[cfg(feature = "gpu")]
                 {
+                    let src_format = src.format;
                     let src_gpu = self.surfaces[&source.id].residency.gpu_current(source.rect);
                     let dst_residency = &self.surfaces[&destination.id].residency;
                     let dst_gpu = dst_residency.gpu_current(destination.rect);
@@ -413,9 +413,11 @@ impl<P: Presenter> Surfaces<P> {
         let s = self
             .cpu_access(source.id, sr, Access::Read, memory)?
             .clone();
+        let s_pixels = self.surfaces[&source.id].pixels_addr();
         let d = self
             .cpu_access(destination.id, dr, Access::Write, memory)?
             .clone();
+        let d_pixels = self.surfaces[&destination.id].pixels_addr();
         if params.direct_copy() && s.format == d.format && s.palette == d.palette {
             let dr = BlitRect {
                 x: i64::from(dr.x),
@@ -423,7 +425,15 @@ impl<P: Presenter> Surfaces<P> {
                 w: dr.w,
                 h: dr.h,
             };
-            return self.blit_surface(&s, sr, destination.id, dr, BlitOptions::default(), memory);
+            return self.blit_surface(
+                &s,
+                s_pixels,
+                sr,
+                destination.id,
+                dr,
+                BlitOptions::default(),
+                memory,
+            );
         }
         let sb = s.format.bytes() as usize;
         let db = d.format.bytes() as usize;
@@ -433,7 +443,7 @@ impl<P: Presenter> Surfaces<P> {
         self.blit_source.clear();
         for y in sr.y..sr.y + sr.h {
             self.blit_source
-                .extend_from_slice(&s.read_pixels(memory, sr.x, y, sr.w)?);
+                .extend_from_slice(&s.read_pixels_at(s_pixels, memory, sr.x, y, sr.w)?);
         }
         self.blit_columns.clear();
         self.blit_columns
@@ -442,8 +452,13 @@ impl<P: Presenter> Surfaces<P> {
             let start = params.y.sample(y) as usize * stride;
             self.blit_row.clear();
             if params.key.is_some() {
-                self.blit_row
-                    .extend_from_slice(&d.read_pixels(memory, dr.x, dr.y + y, dr.w)?);
+                self.blit_row.extend_from_slice(&d.read_pixels_at(
+                    d_pixels,
+                    memory,
+                    dr.x,
+                    dr.y + y,
+                    dr.w,
+                )?);
             } else {
                 self.blit_row.resize(dr.w as usize * db, 0);
             }
@@ -455,7 +470,7 @@ impl<P: Presenter> Surfaces<P> {
                     out.copy_from_slice(&params.conversion.pixel(raw).to_le_bytes()[..db]);
                 }
             }
-            d.write_pixels(memory, dr.x, dr.y + y, &self.blit_row)?;
+            d.write_pixels_at(d_pixels, memory, dr.x, dr.y + y, &self.blit_row)?;
         }
         self.surfaces.get_mut(&destination.id).unwrap().version += 1;
         self.stats.bytes_blitted += u64::from(dr.w) * u64::from(dr.h) * db as u64;

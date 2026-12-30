@@ -1,5 +1,5 @@
 //! CPU stores and GPU images share the same surface identity and cell grid.
-use super::{Rect, Region, Surface, rects};
+use super::{GuestAddr, Rect, Region, Surface, rects};
 
 #[cfg(feature = "gpu")]
 use crate::gpu::{Depth, Image, Target};
@@ -154,8 +154,23 @@ type LegacyImage = Image;
 #[cfg(not(feature = "gpu"))]
 type LegacyImage = ();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackingAddr {
+    /// Storage fits inside the 32-bit guest window: `layout.pixels` is the
+    /// single source of truth, so direct 32-bit mutations to `layout.pixels`
+    /// stay authoritative and can never desync.
+    Narrow,
+    /// Storage starts at or crosses `2^32`: `layout.pixels` stays `0` so legacy
+    /// 32-bit pixel helpers reject it instead of aliasing low guest memory.
+    Wide(GuestAddr),
+}
+
 pub(super) struct Entry {
     pub(super) layout: Surface,
+    backing: BackingAddr,
+    /// True when the current CPU storage came from `Surfaces::arena` rather
+    /// than caller-owned external memory passed to `rebind` or `import_guest`.
+    pub(super) arena_owned: bool,
     pub(super) residency: Residency<LegacyImage>,
     #[cfg(feature = "gpu")]
     pub(super) packed_color: [u32; 4],
@@ -164,9 +179,22 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    pub(super) fn software(layout: Surface) -> Self {
+    pub(super) fn software(pixels_addr: GuestAddr, mut layout: Surface, arena_owned: bool) -> Self {
+        let byte_len = u64::from(layout.pitch) * u64::from(layout.height);
+        let backing = match super::range32(pixels_addr, byte_len) {
+            Ok(addr32) => {
+                layout.pixels = addr32;
+                BackingAddr::Narrow
+            }
+            Err(_) => {
+                layout.pixels = 0;
+                BackingAddr::Wide(pixels_addr)
+            }
+        };
         Self {
             layout,
+            backing,
+            arena_owned,
             residency: Residency::cpu(),
             #[cfg(feature = "gpu")]
             packed_color: [0; 4],
@@ -180,10 +208,44 @@ impl Entry {
         let depth = target.depth().cloned();
         Self {
             layout,
+            backing: BackingAddr::Narrow,
+            arena_owned: false,
             residency: Residency::native(target.image),
             packed_color: [0; 4],
             depth,
         }
+    }
+
+    pub(super) fn pixels_addr(&self) -> GuestAddr {
+        match self.backing {
+            BackingAddr::Narrow => super::address_from_u32(self.layout.pixels),
+            BackingAddr::Wide(addr) => addr,
+        }
+    }
+
+    pub(super) fn set_pixels(&mut self, pixels_addr: GuestAddr, byte_len: u64, arena_owned: bool) {
+        self.arena_owned = arena_owned;
+        match super::range32(pixels_addr, byte_len) {
+            Ok(addr32) => {
+                self.layout.pixels = addr32;
+                self.backing = BackingAddr::Narrow;
+            }
+            Err(_) => {
+                self.layout.pixels = 0;
+                self.backing = BackingAddr::Wide(pixels_addr);
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn clear_pixels(&mut self) {
+        self.layout.pixels = 0;
+        self.backing = BackingAddr::Narrow;
+        self.arena_owned = false;
+    }
+
+    pub(super) fn row_wide(&self, x: u32, y: u32) -> GuestAddr {
+        self.layout.row_at(self.pixels_addr(), x, y)
     }
 
     #[cfg(feature = "gpu")]
@@ -222,14 +284,61 @@ impl<P: Presenter> Surfaces<P> {
     /// first's to the last. Memory and any GPU copy travel together, so a
     /// flipped-in surface presents what was drawn into it.
     pub fn rotate(&mut self, chain: &[u32]) {
+        let mut rotated = false;
         for pair in chain.windows(2) {
+            if pair[0] == pair[1] {
+                continue;
+            }
+            rotated = true;
             let mut first = self.surfaces.remove(&pair[0]).unwrap();
             let second = self.surfaces.get_mut(&pair[1]).unwrap();
             std::mem::swap(&mut first.layout.pixels, &mut second.layout.pixels);
+            std::mem::swap(&mut first.backing, &mut second.backing);
+            std::mem::swap(&mut first.arena_owned, &mut second.arena_owned);
             std::mem::swap(&mut first.residency, &mut second.residency);
             #[cfg(feature = "gpu")]
-            std::mem::swap(&mut first.packed_color, &mut second.packed_color);
+            {
+                std::mem::swap(&mut first.packed_color, &mut second.packed_color);
+                std::mem::swap(&mut first.depth, &mut second.depth);
+            }
             self.surfaces.insert(pair[0], first);
+            // Queued software frames travel with the storage they were recorded from.
+            if let Some(pending) = self.software_pending.as_mut() {
+                if pending.source == pair[0] {
+                    pending.source = pair[1];
+                } else if pending.source == pair[1] {
+                    pending.source = pair[0];
+                }
+            }
+        }
+        if !rotated {
+            return;
+        }
+        // Invalidate software publication baselines for rotated surfaces so flipping
+        // back to an unchanged buffer never skips publishing it over the screen.
+        // Preserve native_source and its last submitted front across valid
+        // native-to-native Flip chains so incremental Flip damage (GFX-D3D7-8) and
+        // intervening layer republications stay intact, clearing them only if
+        // rotation replaced native_source with a non-native backing.
+        for &id in chain {
+            #[cfg(feature = "gpu")]
+            {
+                self.software_slots.remove(&id);
+                if self.native_source == Some(id) && !self.is_native(id) {
+                    self.native_source = None;
+                    self.native_publication = None;
+                }
+                if self.native_source != Some(id) {
+                    self.windows.fronts.remove(&id);
+                }
+                if self.software_source == Some(id) {
+                    self.software_video = None;
+                }
+            }
+            if self.software_source == Some(id) {
+                self.software_source = None;
+                self.damage_history.clear();
+            }
         }
     }
 
@@ -263,12 +372,15 @@ impl<P: Presenter> Surfaces<P> {
         let entry = self.surfaces.get_mut(&id).ok_or("unknown surface")?;
         #[cfg(feature = "gpu")]
         {
-            let layout = &mut entry.layout;
-            let size = (layout.width, layout.height);
+            let size = (entry.layout.width, entry.layout.height);
             if !entry.residency.has_cpu() {
-                layout.pixels = self.arena.alloc(layout.pitch * layout.height, memory)?;
+                let bytes = entry.layout.pitch * entry.layout.height;
+                let addr = self.arena.alloc(bytes, memory)?;
+                entry.set_pixels(addr, u64::from(bytes), true);
                 entry.residency.attach_cpu(size);
             }
+            let pixels_addr = entry.pixels_addr();
+            let layout = &entry.layout;
             entry.residency.cpu_access(rect, access, |image, parts| {
                 let mut ticket = self
                     .gpu
@@ -284,7 +396,13 @@ impl<P: Presenter> Surfaces<P> {
                     if entry.packed_color[0] == 0 && bytes == 4 {
                         for y in part.y..part.y + part.h {
                             let end = offset + row_src_bytes;
-                            layout.write_pixels(memory, part.x, y, &pixels[offset..end])?;
+                            layout.write_pixels_at(
+                                pixels_addr,
+                                memory,
+                                part.x,
+                                y,
+                                &pixels[offset..end],
+                            )?;
                             offset = end;
                         }
                     } else {
@@ -300,7 +418,7 @@ impl<P: Presenter> Surfaces<P> {
                                     row.extend_from_slice(&pixel[..bytes]);
                                 }
                             }
-                            layout.write_pixels(memory, part.x, y, &row)?;
+                            layout.write_pixels_at(pixels_addr, memory, part.x, y, &row)?;
                             offset = end;
                         }
                     }
@@ -351,6 +469,7 @@ impl<P: Presenter> Surfaces<P> {
     ) -> Result<Image, String> {
         self.ensure_gpu(id)?;
         let entry = self.surfaces.get_mut(&id).ok_or("unknown surface")?;
+        let pixels_addr = entry.pixels_addr();
         let layout = &entry.layout;
         entry.residency.gpu_access(rect, access, |image, parts| {
             let bytes = layout.format.bytes() as usize;
@@ -361,7 +480,7 @@ impl<P: Presenter> Surfaces<P> {
             for part in parts {
                 if direct_bgra && !layout.bottom_up && part.x == 0 && layout.pitch == part.w * 4 {
                     let len = (part.w * part.h * 4) as usize;
-                    let raw = memory.read(layout.row(0, part.y), len)?;
+                    let raw = memory.read_wide(layout.row_at(pixels_addr, 0, part.y), len)?;
                     self.gpu
                         .upload(image, *part, part.w * 4, &raw)
                         .map_err(gpu_error)?;
@@ -372,12 +491,12 @@ impl<P: Presenter> Surfaces<P> {
                 pixels.reserve(needed);
                 if direct_bgra {
                     for y in part.y..part.y + part.h {
-                        let row = layout.read_pixels(memory, part.x, y, part.w)?;
+                        let row = layout.read_pixels_at(pixels_addr, memory, part.x, y, part.w)?;
                         pixels.extend_from_slice(&row);
                     }
                 } else {
                     for y in part.y..part.y + part.h {
-                        let row = layout.read_pixels(memory, part.x, y, part.w)?;
+                        let row = layout.read_pixels_at(pixels_addr, memory, part.x, y, part.w)?;
                         for pixel in row.chunks_exact(bytes) {
                             if let Some(format) = native {
                                 let raw = u16::from_le_bytes(pixel.try_into().unwrap());
