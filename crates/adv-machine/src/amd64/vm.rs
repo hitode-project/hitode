@@ -165,6 +165,17 @@ impl Vm64 {
         self.reservations.len()
     }
 
+    /// Share the CPU's backing pages with an independently owned device reader.
+    #[cfg(unix)]
+    pub fn map_shared(
+        &mut self,
+        at: GuestVa,
+        len: u64,
+        perm: Permissions,
+    ) -> Result<SharedRegion64, MemoryError> {
+        self.map_shared_with(at, len, perm, SparseMemory::map_shared)
+    }
+
     /// The provider installs the CPU view in this aperture and returns its
     /// independently owned atomic alias. A failed provider may leave a subset
     /// of the pages installed, but must not touch any other reservation.

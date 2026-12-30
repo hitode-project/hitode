@@ -672,7 +672,7 @@ fn parked_dispatch_survives_repeated_native_and_unix_thread_retirement() {
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod launch {
     use super::*;
-    use adv_runtime::wine::session::{Config, Host, Stop};
+    use adv_runtime::wine::session::{Config, Host, Session64, Stop};
     use adv_unix::sysv64::{Call, Class, Eightbyte};
     use std::time::{Duration, Instant};
     use std::{fs, os::unix::fs::symlink};
@@ -719,44 +719,135 @@ mod launch {
         file
     }
 
+    const DATA: u64 = PREFERRED + 0x3100;
+    const IMPORTS: u64 = DATA + 0x100;
+    const VTABLE: u64 = IMPORTS + 0x50;
+    const RESULTS: u64 = DATA + 0x200;
+    const FALLBACK: u64 = PREFERRED + 0x11f0;
+
+    fn bind_imports(session: &mut Session64) {
+        use adv_abi::guest::{
+            GuestPtr64,
+            ms_x64::{ReturnValue, direct},
+        };
+        use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut imports = Vec::new();
+        for (id, name) in [
+            "memset",
+            "memcpy",
+            "strlen",
+            "EnterCriticalSection",
+            "LeaveCriticalSection",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = session
+                .register_direct(id as u32, direct::lookup(name).unwrap(), GuestVa(FALLBACK))
+                .unwrap();
+            imports.extend_from_slice(&entry.0.to_le_bytes());
+        }
+        let mut registry = adv_abi::Registry::default();
+        adv_dx::dsound::register(&mut registry);
+        let cpu = adv_cpu::Cpu::new(PARK_ADDR, false).unwrap();
+        let mut owner = Machine::new(cpu, registry, Clock::real()).unwrap();
+        owner.sys.set_process_identity(session.process.pid).unwrap();
+        let mut heaps = adv_os::Heaps::default();
+        heaps.process_heap = heaps.create(&mut owner.cpu, &mut owner.sys.vm).unwrap();
+        owner.ext.insert(heaps);
+        adv_dx::dsound::install(&mut owner).unwrap();
+        owner.ext.get_mut::<adv_dx::dsound::Sound>().enabled = true;
+        let fronts = Rc::new(RefCell::new(owner));
+        for name in ["DirectSoundCreate8", "IDirectSound8::Release"] {
+            let entry = session.register_dx(&fronts, "dsound.dll", name).unwrap();
+            imports.extend_from_slice(&entry.0.to_le_bytes());
+        }
+        session.machine.vm.memory.write(IMPORTS, &imports).unwrap();
+
+        // Only the final Release reaches this handler, with the caller's RCX.
+        let edge = session
+            .register_host_thunk(80, |call| {
+                let this = call.state.regs[1];
+                let header = GuestPtr64::<adv_abi::com::Header64>::new(this)
+                    .read(call.space)
+                    .unwrap();
+                assert_eq!(header.vtable.addr(), VTABLE);
+                assert_eq!(header.counter.read(call.space).unwrap(), 1);
+                header.counter.write(call.space, 0).unwrap();
+                call.finish(Some(ReturnValue::Rax(0)))
+                    .map_err(|e| format!("{e:?}"))
+            })
+            .unwrap();
+        session
+            .machine
+            .vm
+            .memory
+            .write(VTABLE + 16, &edge.0.to_le_bytes())
+            .unwrap();
+        session.bind_refcounts("d3d9.dll", GuestVa(VTABLE)).unwrap();
+    }
+
     // Issue the native services from guest code, including the fifth and
     // sixth arguments above the four home slots. Store every returned status.
     fn vm_program() -> Vec<u8> {
         use iced_x86::code_asm::*;
         let mut file = executable();
         let mut a = CodeAssembler::new(64).unwrap();
+        let mut stub = a.create_label();
         let call = |a: &mut CodeAssembler, name: &str, slot: i32| {
-            a.mov(r10, u64::MAX).unwrap();
             a.mov(eax, service(name)).unwrap();
-            a.syscall().unwrap();
+            a.call(stub).unwrap();
             a.mov(dword_ptr(rbx + slot), eax).unwrap();
         };
         a.sub(rsp, 56).unwrap();
-        a.mov(rbx, PREFERRED + 0x3100).unwrap();
+        a.mov(rbx, DATA).unwrap();
+        a.mov(rsi, IMPORTS).unwrap();
+        a.mov(rdi, RESULTS).unwrap();
+        a.mov(rax, qword_ptr(0x7ffe_0014u64)).unwrap();
+        a.mov(qword_ptr(rbx + 0x78), rax).unwrap();
         a.mov(qword_ptr(rbx + 8), 4097i32).unwrap();
         a.mov(rdx, rbx).unwrap();
         a.xor(r8d, r8d).unwrap();
         a.lea(r9, ptr(rbx + 8)).unwrap();
         a.mov(
-            qword_ptr(rsp + 40),
+            qword_ptr(rsp + 32),
             (memory::MEM_RESERVE | memory::MEM_COMMIT) as i32,
         )
         .unwrap();
-        a.mov(qword_ptr(rsp + 48), memory::PAGE_READWRITE as i32)
+        a.mov(qword_ptr(rsp + 40), memory::PAGE_READWRITE as i32)
             .unwrap();
         call(&mut a, "NtAllocateVirtualMemory", 0x60);
+
+        // Build a Win64 interface in the allocation and call through its vtable.
+        a.mov(rcx, qword_ptr(rbx)).unwrap();
+        a.lea(rax, ptr(rsi + 0x50)).unwrap();
+        a.mov(qword_ptr(rcx), rax).unwrap();
+        a.lea(rax, ptr(rdi + 0x70)).unwrap();
+        a.mov(qword_ptr(rcx + 8), rax).unwrap();
+        a.mov(dword_ptr(rax), 1i32).unwrap();
+        a.mov(dword_ptr(rax + 4), -1i32).unwrap();
+        for (slot, result) in [(8, 0x60), (16, 0x64), (16, 0x68)] {
+            a.mov(rcx, qword_ptr(rbx)).unwrap();
+            a.mov(rax, qword_ptr(rcx)).unwrap();
+            a.call(qword_ptr(rax + slot)).unwrap();
+            a.mov(dword_ptr(rdi + result), eax).unwrap();
+        }
         a.mov(rdx, rbx).unwrap();
         a.lea(r8, ptr(rbx + 8)).unwrap();
         a.mov(r9d, memory::PAGE_READONLY).unwrap();
         a.lea(rax, ptr(rbx + 16)).unwrap();
-        a.mov(qword_ptr(rsp + 40), rax).unwrap();
+        a.mov(qword_ptr(rsp + 32), rax).unwrap();
         call(&mut a, "NtProtectVirtualMemory", 0x64);
         a.mov(rdx, qword_ptr(rbx)).unwrap();
         a.xor(r8d, r8d).unwrap();
         a.lea(r9, ptr(rbx + 32)).unwrap();
-        a.mov(qword_ptr(rsp + 40), 48i32).unwrap();
+        a.mov(qword_ptr(rsp + 32), 48i32).unwrap();
         a.lea(rax, ptr(rbx + 24)).unwrap();
-        a.mov(qword_ptr(rsp + 48), rax).unwrap();
+        a.mov(qword_ptr(rsp + 40), rax).unwrap();
         call(&mut a, "NtQueryVirtualMemory", 0x68);
         a.mov(rdx, rbx).unwrap();
         a.lea(r8, ptr(rbx + 8)).unwrap();
@@ -764,11 +855,67 @@ mod launch {
         call(&mut a, "NtFreeVirtualMemory", 0x6c);
         a.mov(edx, 1u32).unwrap();
         call(&mut a, "NtContinue", 0x70);
+        // memset, memcpy and strlen, using their actual return values.
+        a.mov(rcx, rdi).unwrap();
+        a.mov(edx, 65u32).unwrap();
+        a.mov(r8d, 5u32).unwrap();
+        a.call(qword_ptr(rsi)).unwrap();
+        a.mov(rdx, rax).unwrap();
+        a.lea(rcx, ptr(rdi + 8)).unwrap();
+        a.mov(r8d, 6u32).unwrap();
+        a.call(qword_ptr(rsi + 8)).unwrap();
+        a.mov(rcx, rax).unwrap();
+        a.call(qword_ptr(rsi + 16)).unwrap();
+        a.mov(qword_ptr(rdi + 16), rax).unwrap();
+
+        // Read the owner while inside the critical section.
+        a.mov(dword_ptr(rdi + 0x28), -1i32).unwrap();
+        a.lea(rcx, ptr(rdi + 0x20)).unwrap();
+        a.call(qword_ptr(rsi + 24)).unwrap();
+        a.mov(rax, qword_ptr(rdi + 0x30)).unwrap();
+        a.mov(qword_ptr(rdi + 0x18), rax).unwrap();
+        a.lea(rcx, ptr(rdi + 0x20)).unwrap();
+        a.call(qword_ptr(rsi + 32)).unwrap();
+
+        // A second acquisition and a null strlen must reach the guest
+        // fallback with RCX and the original return slot intact.
+        for slot in [40, 40, 48] {
+            a.lea(rcx, ptr(rdi + 0x48)).unwrap();
+            a.call(qword_ptr(rsi + slot)).unwrap();
+        }
+        a.xor(ecx, ecx).unwrap();
+        a.call(qword_ptr(rsi + 16)).unwrap();
+
+        a.xor(ecx, ecx).unwrap();
+        a.lea(rdx, ptr(rdi + 0x50)).unwrap();
+        a.xor(r8d, r8d).unwrap();
+        a.call(qword_ptr(rsi + 56)).unwrap();
+        a.mov(dword_ptr(rdi + 0x58), eax).unwrap();
+        a.mov(rcx, qword_ptr(rdi + 0x50)).unwrap();
+        a.call(qword_ptr(rsi + 64)).unwrap();
+        a.mov(dword_ptr(rdi + 0x5c), eax).unwrap();
+
         a.mov(edx, 73u32).unwrap();
         call(&mut a, "NtTerminateProcess", 0x74);
         a.int3().unwrap();
+        a.set_label(&mut stub).unwrap();
+        a.mov(rcx, u64::MAX).unwrap(); // Current process.
+        a.mov(r10, rcx).unwrap();
+        a.test(byte_ptr(0x7ffe_0308u64), 1i32).unwrap();
+        let mut unsupported = a.create_label();
+        a.jnz(unsupported).unwrap();
+        a.syscall().unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut unsupported).unwrap();
+        a.int3().unwrap();
         let code = a.assemble(PREFERRED + 0x1000).unwrap();
-        file[0x200..0x200 + code.len()].copy_from_slice(&code);
+        let mut fallback = CodeAssembler::new(64).unwrap();
+        fallback.inc(dword_ptr(rdi + 0x78)).unwrap();
+        fallback.add(qword_ptr(rdi + 0x80), rcx).unwrap();
+        fallback.ret().unwrap();
+        let bytes = fallback.assemble(FALLBACK).unwrap();
+        file[0x200..0x3f0][..code.len()].copy_from_slice(&code);
+        file[0x3f0..0x400][..bytes.len()].copy_from_slice(&bytes);
         file
     }
 
@@ -795,7 +942,8 @@ mod launch {
         file
     }
 
-    // spec: WINE-SES-1, WINE-SES-3, WINE-SES-6, WINE-UNIX-1, WINE-SYS-9, WINE-TIME-1, NT-SYS-2, NT-SYS-7
+    // spec: WINE-SES-1, WINE-SES-3, WINE-SES-6, WINE-UNIX-1, WINE-SYS-9, WINE-TIME-1, NT-SYS-2, NT-SYS-7, A64-AMD64-1
+    // spec: NAT-BODY-6, A64-CALL-6, PROC-MACH-8
     #[test]
     fn unified_native_entry_with_live_elf() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1020,31 +1168,43 @@ mod launch {
 
         fs::write(&exe, vm_program()).unwrap();
         let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+        bind_imports(&mut session);
+        let entry = session.machine.state.rip;
+        let rsp = session.machine.state.regs[RSP];
+        assert_eq!(session.warm_entries(&[entry, entry, DATA]), 1);
+        assert!(session.observed_entries().is_empty());
         let count = session.machine.vm.reservation_count();
         let stop = session.run();
         assert!(matches!(stop, Stop::Exited(73)), "{stop:?}");
+        assert!(session.observed_entries().contains(&(entry, 1)));
         assert_eq!(session.machine.vm.reservation_count(), count);
-        let data = PREFERRED + 0x3100;
+        let m = &session.machine;
+        assert_eq!(m.state.regs[RSP], rsp - 56 - 8);
+        assert_ne!(word(m, DATA + 0x78), 0);
+        assert_eq!(word(m, RESULTS + 8), u64::from_le_bytes(*b"AAAAA\0\0\0"));
+        assert_eq!(word(m, RESULTS + 16), 5);
         assert_eq!(
-            word(&session.machine, data + 0x10),
-            u64::from(memory::PAGE_READWRITE)
+            word(m, RESULTS + 0x18),
+            word(m, session.thread.teb.0 + 0x48)
         );
-        assert_eq!(word(&session.machine, data + 0x18), 48);
-        assert_eq!(
-            word(&session.machine, data + 0x20),
-            word(&session.machine, data)
-        );
-        assert_eq!(word(&session.machine, data + 0x38), 8192);
-        assert_eq!(
-            word(&session.machine, data + 0x44) as u32,
-            memory::PAGE_READONLY
-        );
-        assert_eq!(word(&session.machine, data + 0x60), 0);
-        assert_eq!(word(&session.machine, data + 0x68), 0);
-        assert_eq!(
-            word(&session.machine, data + 0x70),
-            u64::from(status::NOT_SUPPORTED)
-        );
+        assert_eq!(word(m, RESULTS + 0x28), u64::from(u32::MAX));
+        assert_eq!(word(m, RESULTS + 0x30), 0);
+        assert_eq!(word(m, RESULTS + 0x48), 0);
+        assert_ne!(word(m, RESULTS + 0x50), 0);
+        assert_eq!(word(m, RESULTS + 0x58), 0);
+        assert_eq!(word(m, RESULTS + 0x60), (1 << 32) | 2);
+        assert_eq!(word(m, RESULTS + 0x68), 0);
+        assert_eq!(word(m, RESULTS + 0x70) as u32, 0);
+        assert_eq!(word(m, RESULTS + 0x78), 2);
+        assert_eq!(word(m, RESULTS + 0x80), RESULTS + 0x48);
+        assert_eq!(word(m, DATA + 0x10), u64::from(memory::PAGE_READWRITE));
+        assert_eq!(word(m, DATA + 0x18), 48);
+        assert_eq!(word(m, DATA + 0x20), word(m, DATA));
+        assert_eq!(word(m, DATA + 0x38), 8192);
+        assert_eq!(word(m, DATA + 0x44) as u32, memory::PAGE_READONLY);
+        assert_eq!(word(m, DATA + 0x60), 0);
+        assert_eq!(word(m, DATA + 0x68), 0);
+        assert_eq!(word(m, DATA + 0x70), u64::from(status::NOT_SUPPORTED));
         drop(session);
 
         fs::write(&exe, query_loop()).unwrap();

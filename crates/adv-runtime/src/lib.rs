@@ -19,12 +19,12 @@ pub use adv_cpu::jit_map::{
     stub as jit_map_stub,
 };
 pub use adv_cpu::translate::context::panic_context;
+pub use adv_cpu::{CodePoolSnapshot, CompileStrategy, Cpu, Engine, EngineOptions, HostFeatures};
 #[cfg(target_os = "ios")]
 pub use adv_cpu::{
-    CodePoolSnapshot, code_pool_snapshot, code_pool_state, prepare_code_pool_after_attach,
+    code_pool_snapshot, code_pool_state, prepare_code_pool_after_attach,
     prepare_code_pool_if_debugged,
 };
-pub use adv_cpu::{CompileStrategy, Cpu, Engine, EngineOptions, HostFeatures};
 pub use adv_drv::user::input::Pointer;
 pub use adv_nt::native::{
     BodyCount as NativeBodyCount, Boundary as NativeBoundary,

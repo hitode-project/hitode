@@ -78,10 +78,17 @@ pub enum Stop64 {
     Backend(Exit64),
 }
 
-/// INT3 followed by RET. The guest performs the return after host dispatch.
+type Handler64 = Box<dyn FnMut(&mut Amd64State, &mut SparseMemory) -> Result<(), String>>;
+
+struct Thunk64 {
+    id: u32,
+    handler: Option<Handler64>,
+}
+
+/// INT3 followed by RET. Unbound calls leave the return to the guest.
 /// Unregistered INT3 instructions remain guest breakpoints.
 #[derive(Default)]
-pub struct ThunkTable64(BTreeMap<u64, u32>);
+pub struct ThunkTable64(BTreeMap<u64, Thunk64>);
 
 impl Vm64 {
     pub fn install_thunks(&mut self, ids: &[u32]) -> Result<GuestVa, MemoryError> {
@@ -95,7 +102,9 @@ impl Vm64 {
             return Err(error);
         }
         for (i, &id) in ids.iter().enumerate() {
-            self.thunks.0.insert(base.0 + i as u64 * 2, id);
+            self.thunks
+                .0
+                .insert(base.0 + i as u64 * 2, Thunk64 { id, handler: None });
         }
         Ok(base)
     }
@@ -275,9 +284,62 @@ impl Machine64 {
             state,
         }
     }
+
+    // Entry validation needs the live executable pages even between slices.
+    fn with_memory<T>(&mut self, f: impl FnOnce(&mut adv_cpu::Amd64Executor) -> T) -> T {
+        let executor = &mut self.cpu.executor;
+        std::mem::swap(&mut executor.memory, &mut self.vm.memory);
+        let result = f(executor);
+        std::mem::swap(&mut executor.memory, &mut self.vm.memory);
+        result
+    }
+
+    /// Current executable guest addresses and their hit counts, hottest first.
+    pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
+        self.with_memory(|executor| executor.observed_entries())
+            .into_iter()
+            .map(|(rip, hits)| (rip.0, hits))
+            .collect()
+    }
+
+    /// Predecode executable guest addresses without counting them as visits.
+    pub fn warm_entries(&mut self, entries: &[u64]) -> usize {
+        let entries: Vec<_> = entries.iter().copied().map(GuestVa).collect();
+        self.with_memory(|executor| executor.warm_entries(&entries))
+    }
 }
 
 impl<C> Machine64<C> {
+    /// Bind a guest-callable address for the lifetime of its executable page.
+    /// The handler owns the return or transfers the intact frame to guest code.
+    pub fn register_host_thunk(
+        &mut self,
+        id: u32,
+        handler: impl FnMut(&mut Amd64State, &mut SparseMemory) -> Result<(), String> + 'static,
+    ) -> Result<GuestVa, MemoryError> {
+        let entry = self.vm.install_thunks(&[id])?;
+        self.vm.thunks.0.get_mut(&entry.0).unwrap().handler = Some(Box::new(handler));
+        Ok(entry)
+    }
+
+    /// Dispatch a HostCall at its original RIP. Bare traps belong to the caller.
+    pub fn dispatch_host_call(&mut self, id: u32) -> Result<bool, String> {
+        let entry = self.state.rip.wrapping_sub(1);
+        let Some(handler) = self
+            .vm
+            .thunks
+            .0
+            .get_mut(&entry)
+            .filter(|thunk| thunk.id == id)
+            .and_then(|thunk| thunk.handler.as_mut())
+        else {
+            return Ok(false);
+        };
+        self.state.rip = entry;
+        handler(&mut self.state, &mut self.vm.memory)?;
+        Ok(true)
+    }
+
     pub fn capture<T>(&self, thread: T) -> Context64<T> {
         Context64::new(&self.vm, self.state.capture_architecture(), thread)
     }
@@ -360,9 +422,9 @@ impl<C: Cpu64> Machine64<C> {
                 };
                 Stop64::Fault(match fault.kind {
                     Kind::Breakpoint => {
-                        if let Some(&id) = self.vm.thunks.0.get(&fault.rip.0) {
+                        if let Some(thunk) = self.vm.thunks.0.get(&fault.rip.0) {
                             self.state.rip = fault.rip.0 + 1;
-                            return Stop64::HostCall(id);
+                            return Stop64::HostCall(thunk.id);
                         }
                         return Stop64::Breakpoint;
                     }

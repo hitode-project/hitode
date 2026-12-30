@@ -104,6 +104,38 @@ fn rejected_switch_keeps_both_architectures_and_dispatch_stacks() {
     assert_eq!(active, [1]);
 }
 
+// spec: A64-AMD64-2, A64-MEM-11
+#[cfg(unix)]
+#[test]
+fn shared_guest_stores_reach_the_device_until_unmap() {
+    let at = GuestVa(1 << 32);
+    let mut m = Machine64::with_aperture(3, at, GRANULE as usize).unwrap();
+    let shared = m.vm.map_shared(at, 2 * PAGE, RW).unwrap();
+    let code = m.vm.allocate(Placement::TopDown, PAGE).unwrap();
+    // inc dword ptr [rcx] across the page boundary, then break.
+    m.vm.memory.write(code.0, &[0xff, 0x01, 0xcc]).unwrap();
+    m.vm.protect(code, PAGE, RX).unwrap();
+    let offset = PAGE - 2;
+    let value = at.0 + offset;
+    m.vm.memory.write(value, &0xffffu32.to_le_bytes()).unwrap();
+    assert_eq!(shared.read_alias.load_u8(offset as usize), 0xff);
+    m.state.regs[1] = value;
+    m.state.rip = code.0;
+    assert_eq!(m.run_until_exit(), Stop64::Breakpoint);
+    let mut bytes = [0; 4];
+    shared.read_alias.copy_into(offset as usize, &mut bytes);
+    assert_eq!(u32::from_le_bytes(bytes), 0x10000);
+    m.vm.unmap(at).unwrap();
+    assert!(matches!(
+        m.vm.memory.read(value, &mut bytes),
+        Err(MemoryError::Unmapped(_))
+    ));
+    m.vm.allocate(Placement::Fixed(at), 2 * PAGE).unwrap();
+    m.vm.memory.write(value, &[0; 4]).unwrap();
+    drop(m);
+    assert_eq!(shared.read_alias.load_u8(PAGE as usize), 1);
+}
+
 // spec: NT-SYS-1, EXEC-CORE-6
 #[cfg(unix)]
 #[test]

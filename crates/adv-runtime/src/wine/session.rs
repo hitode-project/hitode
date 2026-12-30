@@ -20,6 +20,7 @@ pub use migration::migrate_prefix_to_win64;
 mod probes;
 mod registry;
 pub mod saves;
+mod thunks;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
@@ -198,6 +199,14 @@ enum FrameExit64 {
 }
 
 impl Session64 {
+    pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
+        self.machine.observed_entries()
+    }
+
+    pub fn warm_entries(&mut self, entries: &[u64]) -> usize {
+        self.machine.warm_entries(entries)
+    }
+
     fn refresh_time(&mut self) -> Result<(), String> {
         self.shared_data
             .refresh(&mut self.machine.vm, Time::now(&mut self.clock))
@@ -229,6 +238,7 @@ impl Session64 {
                 Stop64::HostCall(0) if self.machine.state.rip == self.exit.0 + 1 => {
                     return Ok(FrameExit64::Returned);
                 }
+                Stop64::HostCall(id) if self.machine.dispatch_host_call(id)? => continue,
                 Stop64::Budget if deadline.is_some_and(|end| Instant::now() >= end) => {
                     return Ok(FrameExit64::Paused);
                 }
