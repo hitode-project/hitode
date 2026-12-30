@@ -12,7 +12,7 @@ const FRONTS: &str = "ddraw.dll d3d8.dll d3d9.dll d3d10.dll d3d11.dll dxgi.dll d
 const INTERACTIVE: &str =
     "imm32.dll windowscodecs.dll devenum.dll winegstreamer.dll mf.dll d2d1.dll";
 // Host fronts read these originals directly when installing their replacement DLLs.
-const ORIGINALS: &str = "version.dll winmm.dll quartz.dll wmvcore.dll qasf.dll
+const ORIGINALS: &str = "version.dll winmm.dll quartz.dll wmvcore.dll qasf.dll evr.dll
     xaudio2_7.dll xaudio2_8.dll xaudio2_9.dll lunahook32.dll cmd.exe";
 const PE: &str = "lib/wine/i386-windows/";
 
@@ -218,5 +218,22 @@ pub fn plan(files: &[Input]) -> Layout {
         blocks: groups.into_values().collect(),
         pinned,
         deps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: HOST-SES-12, HOST-SES-15
+    #[test]
+    fn pins_evr_before_the_host_reads_it_without_a_game_import() {
+        let file = Input {
+            path: format!("{PE}evr.dll"),
+            size: 4096,
+            hash: [0; 32],
+            imports: Vec::new(),
+        };
+        assert!(plan(&[file]).pinned.contains(&0));
     }
 }
