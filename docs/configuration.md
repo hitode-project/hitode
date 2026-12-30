@@ -132,10 +132,13 @@ and 32 MiB of repository objects. It caches verified content without publishing,
 changing live saves or resolving conflicts.
 
 Each repository has its own passphrase. WebDAV, S3, R2 and SMB settings can be
-exported directly from the corresponding row. Treat the link as a credential.
+exported directly from the corresponding row. The launcher also renders
+short links as QR codes locally. Treat both as credentials.
 Import it as the primary or add it alongside the existing repositories.
 A paired device can also receive selected repository credentials and passphrases
-over an authenticated LAN session. Preview the sender and destinations first.
+over an authenticated LAN session. Choose **Send repository settings and
+keys** beside an online peer. On the receiver, check the sender fingerprint,
+destinations and encryption before accepting or replacing the primary.
 The offer expires after three minutes or one retrieval. Declining, cancelling
 or unpairing clears it. Directory paths and paired host grants stay local.
 On Windows, SMB uses the signed-in account.

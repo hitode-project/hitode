@@ -1255,6 +1255,11 @@ class LanSyncStore {
     return task;
   }
 
+  get cloudOffers() {
+    return this.enabled ? (this.status?.peers ?? []).filter(peer =>
+      this.isOnline(peer.deviceId) && this.presence[peer.deviceId]?.cloudOffer) : [];
+  }
+
   get computers() {
     return pairedComputers(this.status?.peers ?? [], this.presence);
   }
@@ -1873,6 +1878,7 @@ export interface CloudOfferSummary {
   kind: "webDav" | "s3" | "smb";
   label: string;
   endpoint: string;
+  bucketOrShare?: string;
   encrypted: boolean;
   alreadyConfigured: boolean;
 }
@@ -1916,7 +1922,7 @@ export function previewCloudOffer(peerId: string) {
 export async function acceptCloudOffer(peerId: string, replacePrimary = false) {
   const result = await call<CloudOfferImportOutcome>("save_sync_lan_accept_cloud_offer",
     { peerId, replacePrimary }, { importedCount: 0, updatedCount: 0, skippedCount: 0 });
-  await cloudSync.refresh();
+  await cloudSync.configurationSaved(true);
   return result;
 }
 

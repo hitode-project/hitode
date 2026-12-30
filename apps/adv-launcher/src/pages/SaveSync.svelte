@@ -1,5 +1,7 @@
 <script lang="ts">
   import { browseDefault } from "../lib/save-sync-health";
+  import CloudOfferInbox from "../components/CloudOfferInbox.svelte";
+  import CloudPanel from "../components/CloudPanel.svelte";
   import PortableSettings from "../components/PortableSettings.svelte";
   import SharedLibrary from "../components/SharedLibrary.svelte";
   import LibraryGrants from "../components/LibraryGrants.svelte";
@@ -23,6 +25,7 @@
   import { call } from "../lib/bridge";
   import { revealControl } from "../lib/reduced-motion";
   import {
+    cancelCloudOffer, cloudOfferStatus, offerCloudKeys, type OutgoingCloudOffer,
     clearCloudConfig, cloudSync, configureCloud, formatPlatform, hasRetryablePending, lanSync,
     removeLanPeer, removeRepository, renameSyncDevice, setHubAccess, setRepositoryPaused,
     testCloudConnection, testRepository,
@@ -59,6 +62,60 @@
     ...(cloudView?.enabled || cloudView?.error ? [{ id: null, status: cloudView, error: cloudView.error ?? null }] : []),
     ...repositories,
   ]);
+  const transferable = $derived(rows.filter(row => row.status.enabled && !row.error &&
+    ["smb", "webDav", "s3"].includes(row.status.backend.kind)));
+  let outgoing = $state.raw<OutgoingCloudOffer[]>([]);
+  let recipient = $state("");
+  let selected = $state<(string | null)[]>([]);
+  let offerError = $state("");
+  let sendButton: HTMLButtonElement | undefined;
+  let offerRequest = 0;
+
+  async function refreshOffers() {
+    const request = ++offerRequest;
+    try {
+      const offers = await cloudOfferStatus();
+      if (request === offerRequest) outgoing = offers;
+    } catch {
+      // Keep withdrawal available until the host confirms expiry or receipt.
+    }
+  }
+
+  $effect(() => {
+    if (!outgoing.length) return;
+    const timer = setInterval(() => {
+      if (!document.hidden && !busy) void refreshOffers();
+    }, 5000);
+    return () => clearInterval(timer);
+  });
+
+  async function closeSend() {
+    recipient = offerError = "";
+    selected = [];
+    await tick();
+    revealControl(sendButton);
+  }
+
+  async function send(id: string) {
+    const ids = transferable.filter(row => selected.includes(row.id)).map(row => row.id);
+    if (busy || !ids.length) return;
+    busy = true;
+    offerRequest++;
+    try {
+      const offer = await offerCloudKeys(id, ids);
+      outgoing = [...outgoing.filter(item => item.peerId !== id), offer];
+      recipient = offerError = "";
+      selected = [];
+      busy = false;
+      await tick();
+      revealControl(document.getElementById("withdraw-" + id));
+    } catch {
+      offerError = t("无法发送，请检查仓库凭据和设备连接。");
+    } finally {
+      busy = false;
+    }
+  }
+
   const paused = $derived(cloudSync.health === "paused");
   let testing = $state<string | null | undefined>();
   let panel = $state.raw<Panel | null>(null);
@@ -208,6 +265,7 @@
       }).catch(() => {});
     }
     const visit = nav.visit;
+    void refreshOffers();
     void refresh().then(async () => {
       await tick();
       if (visit.browseCloud && repositoryHeading?.isConnected && !panel) {
@@ -265,6 +323,8 @@
       act: () =>
         run(async () => {
           await removeLanPeer(deviceId);
+          if (recipient === deviceId) recipient = "";
+          void refreshOffers();
           await lanSync.refresh();
         }, t("已移除「{0}」", deviceName)),
     };
@@ -303,6 +363,7 @@
     <p class="empty">{t("正在读取同步设置…")}</p>
   {:else if statusView}
     <div class="section-stack">
+      <CloudOfferInbox bind:busy />
       {#if onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
       <PortableSettings bind:busy />
       <section class="sec" aria-labelledby="sync-self">
@@ -405,6 +466,40 @@
                 {t("移除")}
               </button>
             </div>
+            {@const offer = outgoing.find(item => item.peerId === peer.deviceId)}
+            {#if offer}
+              <div class="row compact">
+                <span class="t" role="status">{t("已发送 {0} 个仓库，等待接收", offer.repositories.length)}</span>
+                <button class="quiet" id={"withdraw-" + peer.deviceId} disabled={busy} onclick={() => run(async () => {
+                  offerRequest++;
+                  await cancelCloudOffer(peer.deviceId);
+                  outgoing = outgoing.filter(item => item.peerId !== peer.deviceId);
+                })}>{t("撤回")}</button>
+              </div>
+            {:else if online && transferable.length}
+              <button class="quiet send" disabled={busy || !!recipient} onclick={e => {
+                sendButton = e.currentTarget;
+                selected = transferable.map(row => row.id);
+                recipient = peer.deviceId;
+              }}>{t("发送仓库配置与密钥…")}</button>
+            {/if}
+            {#if recipient === peer.deviceId}
+              <CloudPanel title={t("发送给「{0}」", peer.deviceName)} focus="input" {busy} error={offerError} notice="" done={false} onclose={closeSend}>
+                <span class="meta">{t("指纹")} <bdi>{peer.fingerprint}</bdi> · {t("3 分钟内有效")}</span>
+                {#each transferable as repo (repo.id)}
+                  <label class="repo-option">
+                    <input type="checkbox" disabled={busy} checked={selected.includes(repo.id)}
+                      onchange={e => selected = e.currentTarget.checked ? [...selected, repo.id] : selected.filter(id => id !== repo.id)} />
+                    <bdi>{labelFor(repo.status.backend)}</bdi>
+                  </label>
+                {/each}
+                {#snippet actions()}
+                  <button class="primary" disabled={busy || !online || !selected.length} onclick={() => send(peer.deviceId)}>
+                    {t("发送所选仓库（{0}）", selected.length)}
+                  </button>
+                {/snippet}
+              </CloudPanel>
+            {/if}
             {#if device.windowsNative}
               <div class="row compact">
                 <span class="t two">
@@ -622,6 +717,8 @@
     display: flex;
     flex-direction: column;
   }
+  .repo-option { display: flex; align-items: start; gap: 8px; font-size: 13px; }
+  .send { min-height: 40px; white-space: normal; align-self: start; color: var(--accent); }
   .sec-head {
     display: flex;
     align-items: center;

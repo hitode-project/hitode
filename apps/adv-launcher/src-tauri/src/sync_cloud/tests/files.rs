@@ -672,6 +672,10 @@ fn smb_bundle_and_secondary_handoff() {
     };
     profiles::configure(&a.data_dir, None, second).unwrap();
     let (rows, bytes) = handoff::prepare(&a.data_dir, vec![]).unwrap();
+    let preview = serde_json::to_value(&rows).unwrap();
+    assert_eq!(preview[0]["bucketOrShare"], "saves");
+    assert!(!preview.to_string().contains("fixture-password"));
+    assert!(!preview.to_string().contains("/path"));
     let outcome = handoff::accept(&b.data_dir, &bytes, &rows, false).unwrap();
     assert_eq!((outcome.imported_count, outcome.updated_count), (1, 1));
     assert_eq!(

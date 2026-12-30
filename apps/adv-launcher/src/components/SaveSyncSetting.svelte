@@ -73,6 +73,15 @@
   </button>
 </div>
 
+{#each lanSync.cloudOffers as peer (peer.deviceId)}
+  <div class="row offer">
+    <span class="t" role="status">{t("来自「{0}」的存档仓库配置与密钥等待接收", peer.deviceName)}</span>
+    <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { cloudOffer: peer.deviceId })}>
+      {t("查看并接收…")}
+    </button>
+  </div>
+{/each}
+
 {#if offer}
   {@const peer = offer}
   <div class="row offer">

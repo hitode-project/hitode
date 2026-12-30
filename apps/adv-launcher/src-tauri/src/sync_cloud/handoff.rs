@@ -7,6 +7,8 @@ pub(crate) struct CloudOfferSummary {
     kind: String,
     label: String,
     endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucket_or_share: Option<String>,
     encrypted: bool,
     #[serde(default)]
     already_configured: bool,
@@ -34,6 +36,11 @@ fn summary(backend: &CloudBackendConfig, encrypted: bool) -> Result<CloudOfferSu
         kind: kind.into(),
         label: label.into(),
         endpoint,
+        bucket_or_share: match backend {
+            CloudBackendConfig::S3 { bucket, .. } => Some(bucket.clone()),
+            CloudBackendConfig::Smb { share, .. } => Some(share.clone()),
+            _ => None,
+        },
         encrypted,
         already_configured: false,
         identity: backend_identity_tag(backend).ok_or("Invalid repository")?,
@@ -113,7 +120,12 @@ pub(crate) fn accept(
     for (bundle, row) in bundles.iter().zip(expected) {
         let (backend, secrets, pin) =
             validate_bundle(bundle).map_err(|_| "Invalid repository settings")?;
-        if summary(&backend, bundle.encrypt)? != *row || pin != bundle.known_repo_id {
+        let mut actual = summary(&backend, bundle.encrypt)?;
+        // Earlier peers send only the origin and the same full identity tag.
+        if row.bucket_or_share.is_none() {
+            actual.bucket_or_share = None;
+        }
+        if actual != *row || pin != bundle.known_repo_id {
             return Err("Offer changed".into());
         }
         validated.push((backend, secrets, pin, bundle.encrypt));
