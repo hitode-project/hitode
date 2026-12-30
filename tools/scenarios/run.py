@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run behavior scenarios and judge a head build by a base build.
 
-  run.py run  --adv-run BIN --wine DIST [--tree DIR] [--out FILE] [--profile PROFILE] [NAME ...]
-  run.py gate --base-tree DIR --base-bin BIN --head-tree DIR --head-bin BIN --wine DIST [--profile PROFILE]
+  run.py run          --adv-run BIN --wine DIST [--tree DIR] [--out FILE] [--profile PROFILE] [NAME ...]
+  run.py gate         --base-tree DIR --base-bin BIN --head-tree DIR --head-bin BIN --wine DIST [--profile PROFILE]
+  run.py verify-amd64 --adv-run BIN --wine DIST --exe PE64 [--profiles PROFILE ...] [--seconds N] [--expect-exit N] [--out FILE]
+  run.py verify-amd64 --cargo [--package PKG] [--filter TEST] [--profiles PROFILE ...] [--out FILE]
 
 A scenario is a directory `tests/scenarios/NAME/` holding `scenario.json` and
 the guest C sources it builds (`Build:` lines, as in tools/wine/probes.py). The
@@ -18,11 +20,12 @@ file, so a change cannot loosen the gate that judges it.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -45,6 +48,7 @@ COUNTER = re.compile(r"\b(\w+): (\d+)\b")
 EXIT_COUNTS = re.compile(r"\bexit_counts: \{([^}]*)\}")
 
 # Cross-generation ARM64 verification profiles (env variables match docs/configuration.md).
+AMD64_COMPILER = "x86_64-w64-mingw32-gcc"
 ARMV8_BASELINE_FEATURES = "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc"
 DEFAULT_PROFILE = "native"
 PROFILE_ENV_KEYS = ("ADV_HOST_FEATURES", "ADV_A64_COMPACT_WINDOW")
@@ -58,6 +62,7 @@ PROFILES: dict[str, dict[str, str]] = {
         "ADV_A64_COMPACT_WINDOW": "1",
     },
 }
+DEFAULT_AMD64_PROFILES: tuple[str, ...] = tuple(PROFILES)
 
 
 def resolve_profile(name: str) -> str:
@@ -66,6 +71,31 @@ def resolve_profile(name: str) -> str:
         valid = ", ".join(PROFILES)
         raise ValueError(f"unknown profile {name!r}; expected one of: {valid}")
     return name
+
+
+def resolve_profiles(names: Sequence[str] | None = None) -> list[str]:
+    """Validate and deduplicate ARM64 verification profiles, preserving order."""
+    if names is None:
+        return list(DEFAULT_AMD64_PROFILES)
+    if not names:
+        raise ValueError("at least one ARM64 verification profile is required")
+    resolved: list[str] = []
+    for name in names:
+        profile = resolve_profile(name)
+        if profile not in resolved:
+            resolved.append(profile)
+    return resolved
+
+
+def amd64_profile_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    profile: str = DEFAULT_PROFILE,
+) -> dict[str, str]:
+    """Construct the subprocess environment for an AMD64 cross-generation ARM64 check."""
+    env = build_env(base_env, profile=profile)
+    env["ADV_HOST_FEATURES_REPORT"] = "1"
+    return env
 
 
 def build_env(
@@ -128,13 +158,47 @@ def digest(directory: Path) -> str:
     return h.hexdigest()
 
 
+def scenario_commands(
+    source: Path,
+    arch: str = "x86",
+) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """Extract guest compiler commands for a scenario source file."""
+    if arch == "x86":
+        return probes.commands(source)
+    if arch != "amd64":
+        raise ValueError(f"unknown scenario architecture {arch!r}; expected 'x86' or 'amd64'")
+    text = source.read_text(errors="replace")
+    end = text.find("*/")
+    header = text[: end + 2] if text.startswith("/*") and end >= 0 else ""
+    found: list[tuple[str, list[str]]] = []
+    errors: list[str] = []
+    for line in header.splitlines():
+        match = probes.BUILD.match(line)
+        if not match:
+            continue
+        words = shlex.split(match.group(1))
+        name = probes.shown(source)
+        if not words or words[0] != AMD64_COMPILER:
+            errors.append(f"{name}: a Build line must start with {AMD64_COMPILER}")
+        elif "-o" not in words[:-1] or source.name not in words:
+            errors.append(f"{name}: a Build line must name -o OUTPUT and {source.name}")
+        elif "/" in words[words.index("-o") + 1]:
+            errors.append(f"{name}: a Build output is a file name, not a path")
+        else:
+            found.append((words[words.index("-o") + 1], words))
+    if not found and not errors:
+        errors.append(f"{probes.shown(source)}: no `Build: {AMD64_COMPILER} ...` line")
+    return found, errors
+
+
 def build(scenario: dict, into: Path) -> None:
     for data in sorted(scenario["dir"].iterdir()):
         if data.is_file() and data.suffix not in (".c", ".h") and data.name != "scenario.json":
             shutil.copy(data, into / data.name)
+    arch = scenario.get("arch", "x86")
     sources = sorted(scenario["dir"].glob("*.c"))
     for source in sources:
-        outputs, errors = probes.commands(source)
+        outputs, errors = scenario_commands(source, arch=arch)
         if errors:
             raise RuntimeError("\n".join(errors))
         for output, words in outputs:
@@ -419,6 +483,181 @@ def gate(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def verify_amd64_exe(
+    binary: Path,
+    wine: Path,
+    exe: Path,
+    *,
+    profiles: Sequence[str] | None = None,
+    seconds: int = 60,
+    expect_exit: int = 0,
+    args: Sequence[str] = (),
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, dict]:
+    """Run one PE32+ executable through `adv-run` across ARM64 verification profiles."""
+    selected = resolve_profiles(profiles)
+    results: dict[str, dict] = {}
+    for profile in selected:
+        with tempfile.TemporaryDirectory(prefix=f"adv-amd64-{profile}-") as scratch:
+            work = Path(scratch)
+            report = work / "report.json"
+            command = [
+                str(binary), "--headless", "--seconds", str(seconds),
+                "--data-dir", str(work / "data"), "--wine", str(wine),
+                "--report", str(report), *args, "--exe", str(exe),
+            ]
+            env = amd64_profile_env(base_env, profile=profile)
+            tag = profile_report_tag(profile, env)
+            log = work / "log.txt"
+            start = time.monotonic()
+            with log.open("w") as sink:
+                process = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT, env=env)
+                timer = threading.Timer(seconds + 60, process.kill)
+                timer.start()
+                _, _, usage = os.wait4(process.pid, 0)
+                timer.cancel()
+            elapsed = time.monotonic() - start
+            data = json.loads(report.read_text()) if report.exists() else {}
+            data["peak_rss"] = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+            exit_code = data.get("guest_exit_code")
+            stop = data.get("stop_reason")
+            guest_arch = data.get("guest_arch")
+            passed = (
+                stop == "guest_exit"
+                and exit_code == expect_exit
+                and guest_arch in (None, "amd64")
+            )
+            results[profile] = {
+                "passed": passed,
+                "exit": exit_code,
+                "stop": stop,
+                "guest_arch": guest_arch,
+                "arch": "amd64",
+                "seconds": elapsed,
+                "counters": counters(data),
+                "host_features": data.get("host_features"),
+                "log": log.read_text(errors="replace")[-2000:],
+                **tag,
+            }
+    return results
+
+
+def verify_amd64_cargo(
+    *,
+    profiles: Sequence[str] | None = None,
+    package: str = "adv-cpu-a64",
+    filter_name: str = "amd64",
+    extra_args: Sequence[str] = (),
+    base_env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> dict[str, dict]:
+    """Run AMD64 JIT unit tests under Cargo across ARM64 verification profiles."""
+    selected = resolve_profiles(profiles)
+    results: dict[str, dict] = {}
+    for profile in selected:
+        command = ["cargo", "test", "-p", package, "--lib", "--locked", *extra_args]
+        if filter_name:
+            command.append(filter_name)
+        env = amd64_profile_env(base_env, profile=profile)
+        tag = profile_report_tag(profile, env)
+        start = time.monotonic()
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        elapsed = time.monotonic() - start
+        combined = ((completed.stdout or "") + (completed.stderr or ""))[-2000:]
+        results[profile] = {
+            "passed": completed.returncode == 0,
+            "returncode": completed.returncode,
+            "arch": "amd64",
+            "seconds": elapsed,
+            "command": command,
+            "log": combined,
+            **tag,
+        }
+    return results
+
+
+def judge_amd64_profiles(
+    results: Mapping[str, Mapping[str, object]],
+    *,
+    expect_exit: int | None = 0,
+) -> list[str]:
+    """Check that every verified ARM64 profile passed and agreed on AMD64 outcomes."""
+    if not results:
+        return ["no ARM64 verification profiles were run"]
+    failures: list[str] = []
+    baseline_profile: str | None = None
+    baseline_outcome: tuple[object, object] | None = None
+    for profile, res in results.items():
+        resolve_profile(profile)
+        if not res.get("passed"):
+            if "returncode" in res:
+                failures.append(f"[{profile}] cargo verification failed (returncode {res['returncode']})")
+            else:
+                failures.append(
+                    f"[{profile}] AMD64 run failed (exit {res.get('exit')}, {res.get('stop')})"
+                )
+            continue
+        if "guest_arch" in res and res["guest_arch"] not in (None, "amd64"):
+            failures.append(f"[{profile}] expected guest_arch 'amd64', got {res['guest_arch']!r}")
+        if "exit" in res:
+            if expect_exit is not None and res.get("exit") != expect_exit:
+                failures.append(
+                    f"[{profile}] expected exit {expect_exit}, got {res.get('exit')}"
+                )
+            outcome = (res.get("exit"), res.get("stop"))
+            if baseline_outcome is None:
+                baseline_profile = profile
+                baseline_outcome = outcome
+            elif outcome != baseline_outcome:
+                failures.append(
+                    f"[{profile}] outcome {outcome} diverged from [{baseline_profile}] {baseline_outcome}"
+                )
+    return failures
+
+
+def verify_amd64_command(args: argparse.Namespace) -> int:
+    profiles = resolve_profiles(args.profiles)
+    if args.cargo:
+        if args.exe is not None:
+            sys.exit("verify-amd64: --cargo cannot be combined with --exe")
+        results = verify_amd64_cargo(
+            profiles=profiles,
+            package=args.package,
+            filter_name=args.filter,
+        )
+        expect_exit = None
+    else:
+        if args.exe is None or args.adv_run is None or args.wine is None:
+            sys.exit("verify-amd64: pass --cargo, or provide --adv-run, --wine, and --exe")
+        results = verify_amd64_exe(
+            args.adv_run,
+            args.wine,
+            args.exe,
+            profiles=profiles,
+            seconds=args.seconds,
+            expect_exit=args.expect_exit,
+        )
+        expect_exit = args.expect_exit
+    if args.out:
+        args.out.write_text(json.dumps(results, indent=1, default=str))
+    failures = judge_amd64_profiles(results, expect_exit=expect_exit)
+    for profile, res in results.items():
+        if "returncode" in res:
+            detail = f"returncode {res['returncode']}"
+        else:
+            detail = f"exit {res.get('exit')}, {res.get('stop')}"
+        print(f"{'ok  ' if res['passed'] else 'FAIL'}  amd64 [{profile}] ({detail})")
+    for failure in failures:
+        print(f"FAIL  {failure}")
+    return 1 if failures else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -437,11 +676,26 @@ def build_parser() -> argparse.ArgumentParser:
     both.add_argument("--out", type=Path)
     both.add_argument("--gpu", action="store_true", help="also judge scenarios that need a target GPU")
     both.add_argument("--profile", choices=tuple(PROFILES), default=None, help=profile_help)
+    amd64 = commands.add_parser("verify-amd64")
+    amd64.add_argument("--profiles", nargs="+", choices=tuple(PROFILES), default=None,
+                       help="ARM64 profiles to verify (default: native armv8-baseline armv8-compact)")
+    amd64.add_argument("--adv-run", type=Path)
+    amd64.add_argument("--wine", type=Path)
+    amd64.add_argument("--exe", type=Path)
+    amd64.add_argument("--seconds", type=int, default=60)
+    amd64.add_argument("--expect-exit", type=int, default=0)
+    amd64.add_argument("--cargo", action="store_true",
+                       help="run Cargo AMD64 JIT unit tests across the selected ARM64 profiles")
+    amd64.add_argument("--package", default="adv-cpu-a64")
+    amd64.add_argument("--filter", default="amd64")
+    amd64.add_argument("--out", type=Path)
     return parser
 
 
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "verify-amd64":
+        return verify_amd64_command(args)
     if shutil.which(probes.COMPILER) is None:
         sys.exit(f"{probes.COMPILER} is not on PATH (docs/building.md)")
     if args.command == "gate":

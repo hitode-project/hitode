@@ -588,5 +588,229 @@ class Profiles(unittest.TestCase):
             self.assertEqual(saved_gate["base_on_head"]["s1"]["profile"], "armv8-compact")
 
 
+class Amd64Profiles(unittest.TestCase):
+    def test_resolve_profiles_and_amd64_profile_env(self):
+        self.assertEqual(
+            run.resolve_profiles(None),
+            ["native", "armv8-baseline", "armv8-compact"],
+        )
+        self.assertEqual(
+            run.resolve_profiles(["armv8-compact", "native", "armv8-compact"]),
+            ["armv8-compact", "native"],
+        )
+        with self.assertRaises(ValueError):
+            run.resolve_profiles([])
+        with self.assertRaises(ValueError):
+            run.resolve_profiles(["native", "bogus"])
+
+        polluted = {
+            "PATH": "/usr/bin",
+            "ADV_HOST_FEATURES": "-afp",
+            "ADV_A64_COMPACT_WINDOW": "tight",
+        }
+        native_env = run.amd64_profile_env(polluted, profile="native")
+        self.assertNotIn("ADV_HOST_FEATURES", native_env)
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", native_env)
+        self.assertEqual(native_env["ADV_AUDIO_MUTE_DEVICE"], "1")
+        self.assertEqual(native_env["ADV_HOST_FEATURES_REPORT"], "1")
+
+        baseline_env = run.amd64_profile_env(polluted, profile="armv8-baseline")
+        self.assertEqual(baseline_env["ADV_HOST_FEATURES"], run.ARMV8_BASELINE_FEATURES)
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", baseline_env)
+        self.assertEqual(baseline_env["ADV_HOST_FEATURES_REPORT"], "1")
+
+        compact_env = run.amd64_profile_env(polluted, profile="armv8-compact")
+        self.assertEqual(compact_env["ADV_HOST_FEATURES"], run.ARMV8_BASELINE_FEATURES)
+        self.assertEqual(compact_env["ADV_A64_COMPACT_WINDOW"], "1")
+        self.assertEqual(compact_env["ADV_HOST_FEATURES_REPORT"], "1")
+
+    def test_scenario_commands_supports_amd64_compiler_and_validates_headers(self):
+        with tempfile.TemporaryDirectory(prefix="adv-amd64-build-") as tmp:
+            src = Path(tmp) / "guest64.c"
+            src.write_text(
+                "/* Build: x86_64-w64-mingw32-gcc -O2 -o guest64.exe guest64.c */\n"
+                "int main(void) { return 0; }\n"
+            )
+            outputs, errors = run.scenario_commands(src, arch="amd64")
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                outputs,
+                [("guest64.exe", ["x86_64-w64-mingw32-gcc", "-O2", "-o", "guest64.exe", "guest64.c"])],
+            )
+
+            wrong = Path(tmp) / "wrong.c"
+            wrong.write_text(
+                "/* Build: i686-w64-mingw32-gcc -O2 -o wrong.exe wrong.c */\n"
+                "int main(void) { return 0; }\n"
+            )
+            _, wrong_errors = run.scenario_commands(wrong, arch="amd64")
+            self.assertTrue(any("x86_64-w64-mingw32-gcc" in err for err in wrong_errors))
+
+            with self.assertRaises(ValueError):
+                run.scenario_commands(src, arch="arm64")
+
+    def test_verify_amd64_exe_runs_all_profiles_and_judges_parity(self):
+        seen_commands = []
+        seen_envs = []
+
+        class FakeProcess:
+            pid = 9001
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, stdout, stderr, env):
+            seen_commands.append(list(command))
+            seen_envs.append(dict(env))
+            report_path = Path(command[command.index("--report") + 1])
+            report_path.write_text(json.dumps({
+                "guest_arch": "amd64",
+                "stop_reason": "guest_exit",
+                "guest_exit_code": 0,
+                "host_features": env.get("ADV_HOST_FEATURES", "native"),
+            }))
+            return FakeProcess()
+
+        usage = types.SimpleNamespace(ru_maxrss=2048)
+        polluted = {
+            "PATH": "/usr/bin",
+            "ADV_HOST_FEATURES": "-afp",
+            "ADV_A64_COMPACT_WINDOW": "tight",
+        }
+        with (
+            mock.patch.object(run.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(run.os, "wait4", return_value=(9001, 0, usage)),
+        ):
+            results = run.verify_amd64_exe(
+                Path("adv-run"),
+                Path("wine-unified"),
+                Path("guest64.exe"),
+                seconds=15,
+                base_env=polluted,
+            )
+
+        self.assertEqual(list(results.keys()), ["native", "armv8-baseline", "armv8-compact"])
+        self.assertEqual(run.judge_amd64_profiles(results, expect_exit=0), [])
+        self.assertEqual(len(seen_commands), 3)
+        for cmd in seen_commands:
+            self.assertIn("--headless", cmd)
+            self.assertIn("--exe", cmd)
+            self.assertEqual(cmd[cmd.index("--exe") + 1], "guest64.exe")
+
+        self.assertNotIn("ADV_HOST_FEATURES", seen_envs[0])
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", seen_envs[0])
+        self.assertEqual(seen_envs[1]["ADV_HOST_FEATURES"], run.ARMV8_BASELINE_FEATURES)
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", seen_envs[1])
+        self.assertEqual(seen_envs[2]["ADV_HOST_FEATURES"], run.ARMV8_BASELINE_FEATURES)
+        self.assertEqual(seen_envs[2]["ADV_A64_COMPACT_WINDOW"], "1")
+        for env in seen_envs:
+            self.assertEqual(env["ADV_HOST_FEATURES_REPORT"], "1")
+            self.assertEqual(env["ADV_AUDIO_MUTE_DEVICE"], "1")
+
+    def test_judge_amd64_profiles_catches_failures_wrong_arch_and_divergence(self):
+        self.assertEqual(run.judge_amd64_profiles({}), ["no ARM64 verification profiles were run"])
+
+        diverged = {
+            "native": {"passed": True, "exit": 0, "stop": "guest_exit", "guest_arch": "amd64"},
+            "armv8-baseline": {"passed": True, "exit": 7, "stop": "guest_exit", "guest_arch": "amd64"},
+            "armv8-compact": {"passed": False, "exit": 1, "stop": "guest_failure", "guest_arch": "amd64"},
+        }
+        failures = run.judge_amd64_profiles(diverged, expect_exit=None)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("[armv8-baseline] outcome (7, 'guest_exit') diverged from [native]", failures[0])
+        self.assertIn("[armv8-compact] AMD64 run failed", failures[1])
+
+        wrong_arch = {
+            "native": {"passed": True, "exit": 0, "stop": "guest_exit", "guest_arch": "x86"},
+        }
+        arch_failures = run.judge_amd64_profiles(wrong_arch, expect_exit=0)
+        self.assertEqual(len(arch_failures), 1)
+        self.assertIn("expected guest_arch 'amd64'", arch_failures[0])
+
+    def test_verify_amd64_cargo_and_cli_modes_work_without_mingw32(self):
+        seen = []
+
+        def fake_run(command, cwd, env, capture_output, text):
+            seen.append((list(command), dict(env)))
+            return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.object(run.subprocess, "run", side_effect=fake_run):
+            results = run.verify_amd64_cargo(
+                profiles=["native", "armv8-baseline", "armv8-compact"],
+                package="adv-cpu-a64",
+                filter_name="amd64",
+                base_env={"PATH": "/usr/bin", "ADV_HOST_FEATURES": "-afp"},
+            )
+        self.assertEqual(run.judge_amd64_profiles(results, expect_exit=None), [])
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(
+            seen[0][0],
+            ["cargo", "test", "-p", "adv-cpu-a64", "--lib", "--locked", "amd64"],
+        )
+        self.assertNotIn("ADV_HOST_FEATURES", seen[0][1])
+        self.assertEqual(seen[1][1]["ADV_HOST_FEATURES"], run.ARMV8_BASELINE_FEATURES)
+        self.assertEqual(seen[2][1]["ADV_A64_COMPACT_WINDOW"], "1")
+
+        # CLI `verify-amd64 --cargo` and `--exe` do not require i686-w64-mingw32-gcc on PATH.
+        with tempfile.TemporaryDirectory(prefix="adv-amd64-cli-") as tmp:
+            out_path = Path(tmp) / "amd64.json"
+            stdout = io.StringIO()
+            with (
+                redirect_stdout(stdout),
+                mock.patch.object(run.shutil, "which", return_value=None),
+                mock.patch.object(run, "verify_amd64_cargo", return_value=results) as mock_cargo,
+            ):
+                rc = run.main([
+                    "verify-amd64", "--cargo",
+                    "--profiles", "native", "armv8-baseline", "armv8-compact",
+                    "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("amd64 [native]", stdout.getvalue())
+            self.assertIn("amd64 [armv8-baseline]", stdout.getvalue())
+            self.assertIn("amd64 [armv8-compact]", stdout.getvalue())
+            mock_cargo.assert_called_once_with(
+                profiles=["native", "armv8-baseline", "armv8-compact"],
+                package="adv-cpu-a64",
+                filter_name="amd64",
+            )
+            saved = json.loads(out_path.read_text())
+            self.assertEqual(saved["armv8-compact"]["profile"], "armv8-compact")
+
+            exe_results = {
+                "native": {
+                    "passed": True, "exit": 0, "stop": "guest_exit", "guest_arch": "amd64",
+                    "profile": "native", "profile_env": {},
+                },
+                "armv8-baseline": {
+                    "passed": True, "exit": 0, "stop": "guest_exit", "guest_arch": "amd64",
+                    "profile": "armv8-baseline", "profile_env": run.PROFILES["armv8-baseline"],
+                },
+            }
+            exe_stdout = io.StringIO()
+            with (
+                redirect_stdout(exe_stdout),
+                mock.patch.object(run.shutil, "which", return_value=None),
+                mock.patch.object(run, "verify_amd64_exe", return_value=exe_results) as mock_exe,
+            ):
+                rc = run.main([
+                    "verify-amd64",
+                    "--adv-run", "adv-run", "--wine", "wine-unified", "--exe", "guest64.exe",
+                    "--profiles", "native", "armv8-baseline",
+                ])
+            self.assertEqual(rc, 0)
+            mock_exe.assert_called_once_with(
+                Path("adv-run"), Path("wine-unified"), Path("guest64.exe"),
+                profiles=["native", "armv8-baseline"],
+                seconds=60,
+                expect_exit=0,
+            )
+
+            with self.assertRaises(SystemExit):
+                run.main(["verify-amd64", "--cargo", "--exe", "guest64.exe"])
+            with self.assertRaises(SystemExit):
+                run.main(["verify-amd64", "--exe", "guest64.exe"])
+
+
 if __name__ == "__main__":
     unittest.main()

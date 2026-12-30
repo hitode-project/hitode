@@ -268,7 +268,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_FONT_PROFILE` | Fixture | No controlled font profile |
 | `ADV_FORCE_D3D9` | Diagnostic | Off. Set to `1` to refuse D3D10 and D3D11 device creation so titles with a D3D9 fallback use it. |
 | `ADV_VERIFY_SOFTWARE_FRAMES` | Diagnostic | Off; any value compares incremental software storage and conversion against full-frame references |
-| `ADV_HOST_FEATURES` | Diagnostic | Every detected ARM64 feature; comma-separated `-name` tokens can only turn extensions off for the AArch64 translator (also disabling dependent extensions such as `flagm2`, `rpres` and `sve2`), and are included in the persistent translation-index cache key for both x86 and AMD64 targets. |
+| `ADV_HOST_FEATURES` | Diagnostic | Every detected ARM64 feature; comma-separated `-name` tokens can only turn extensions off for the AArch64 translator (also disabling dependent extensions such as `flagm2`, `rpres` and `sve2`), and are included in the persistent translation-index cache key for both x86 and AMD64 targets. `tools/scenarios/run.py` exercises `native`, `armv8-baseline` and `armv8-compact` profiles (including `verify-amd64` for AMD64 JIT verification). |
 | `ADV_HOST_FEATURES_REPORT` | Diagnostic | Off |
 | `ADV_INTERP_TRACE_DIR` | Diagnostic | No output |
 | `ADV_INTERP_TRACE_MAX` | Diagnostic | `4096`, at most 100000 |
@@ -298,7 +298,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_TEXT_DIAGNOSTICS` | Diagnostic | Off |
 | `ADV_TIER1_CENSUS` | Diagnostic | Off; census of x87 exact-path forms |
 | `ADV_VERIFY_FRAMES` | Diagnostic | Off; `1` executes full D3D9 and D3D11 frames and asynchronously compares pixels outside computed damage with the previous readback |
-| `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. Wine tests fail when it is unset or incomplete |
+| `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. PE32+ (AMD64) executables require a unified Win64+WoW64 distribution with both `lib/wine/x86_64-windows` and `lib/wine/i386-windows` modules. Wine tests fail when it is unset or incomplete |
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Base ID `org.hitode.launcher`. Set by `package_launcher.py --side-by-side`. Debug builds append `.dev` |
