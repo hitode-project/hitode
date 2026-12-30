@@ -2,13 +2,65 @@
 #![cfg(test)]
 #![allow(dead_code)]
 use adv_abi::{Conv, Env, Outcome, Registry};
-use adv_cpu::backend::{Backend, GuestExt};
+use adv_cpu::backend::{Backend, Guest, GuestExt, MemFault, Prot, Reg};
 use adv_machine::{Machine, Wait, layout::teb};
 use adv_os::{
     Heaps, OsConfig, Vfs,
     com::{ClassFactories, Iid},
     vfs::FileObj,
 };
+
+/// A guest that records what a handler reads or probes, for refusals whose
+/// result does not say whether the caller's memory was touched first.
+pub struct ReadLog<'a> {
+    cpu: &'a mut dyn Guest,
+    reads: std::cell::RefCell<Vec<(u32, u32)>>,
+}
+
+impl<'a> ReadLog<'a> {
+    pub fn new(cpu: &'a mut dyn Guest) -> Self {
+        let reads = Default::default();
+        Self { cpu, reads }
+    }
+    /// The address and length of each access that overlaps `len` bytes at `at`.
+    pub fn within(&self, at: u32, len: u32) -> Vec<(u32, u32)> {
+        let end = |at: u32, len: u32| u64::from(at) + u64::from(len);
+        let mut reads = self.reads.borrow().clone();
+        reads.retain(|&(from, size)| {
+            u64::from(from) < end(at, len) && u64::from(at) < end(from, size)
+        });
+        reads
+    }
+}
+
+impl Guest for ReadLog<'_> {
+    fn reg(&self, r: Reg) -> u32 {
+        self.cpu.reg(r)
+    }
+    fn set_reg(&mut self, r: Reg, value: u32) {
+        self.cpu.set_reg(r, value);
+    }
+    fn read(&self, at: u32, data: &mut [u8]) -> Result<(), MemFault> {
+        self.reads.borrow_mut().push((at, data.len() as u32));
+        self.cpu.read(at, data)
+    }
+    fn write(&mut self, at: u32, data: &[u8]) -> Result<(), MemFault> {
+        self.cpu.write(at, data)
+    }
+    fn accessible(&self, at: u32, len: u32, prot: Prot) -> bool {
+        self.reads.borrow_mut().push((at, len));
+        self.cpu.accessible(at, len, prot)
+    }
+    fn map(&mut self, at: u32, len: u32, prot: Prot) -> Result<(), MemFault> {
+        self.cpu.map(at, len, prot)
+    }
+    fn protect(&mut self, at: u32, len: u32, prot: Prot) -> Result<(), MemFault> {
+        self.cpu.protect(at, len, prot)
+    }
+    fn unmap(&mut self, at: u32, len: u32) -> Result<(), MemFault> {
+        self.cpu.unmap(at, len)
+    }
+}
 
 pub fn install<B: Backend>(machine: &mut Machine<B>) {
     let mut heaps = Heaps::default();

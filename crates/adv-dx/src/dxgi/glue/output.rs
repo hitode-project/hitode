@@ -2,6 +2,7 @@
 use super::*;
 use crate::dxgi::{
     object::{Duplication, Kind},
+    ops::swap_chain as chains,
     swap::Services,
 };
 use adv_abi::types::DXGI_OUTDUPL_DESC;
@@ -34,7 +35,7 @@ impl crate::dxgi::Devices for OutputDevices {
                 if first == 0 {
                     return Ok(());
                 }
-                let backend = swap_chain::services(env)?;
+                let backend = chains::services(env)?;
                 let device = backend.identity(env, first)?;
                 let adapter = backend.adapter(env, device)?;
                 if adapter == Adapter::Software {
@@ -142,7 +143,7 @@ impl crate::dxgi::Devices for OutputDevices {
 fn set_display_surface(env: &mut Env<'_>, this: u32, pointer: u32) -> Outcome {
     let result = (|| {
         let device = owned(env)?;
-        let backend = swap_chain::services(env)?;
+        let backend = chains::services(env)?;
         let (surface, parent) = backend.surface_owner(env, pointer)?;
         if parent != device {
             return Err(Error::InvalidCall);
@@ -185,7 +186,7 @@ fn set_display_surface(env: &mut Env<'_>, this: u32, pointer: u32) -> Outcome {
             Ok::<_, Error>(completed)
         })();
         match result {
-            Ok(completed) => swap_chain::complete_present(env, window, completed),
+            Ok(completed) => chains::complete_present(env, window, completed),
             Err(error) => Outcome::Return(error.hresult()),
         }
     };
@@ -223,7 +224,7 @@ pub(crate) fn gamma(ext: &adv_machine::Ext, device: u32) -> Option<(u64, &DXGI_G
 #[cfg(feature = "gpu")]
 fn display_surface(env: &mut Env<'_>, surface: u32) -> Result<(), Error> {
     let device = owned(env)?;
-    let backend = swap_chain::services(env)?;
+    let backend = chains::services(env)?;
     let (surface, parent) = backend.surface_owner(env, surface)?;
     if parent != device {
         return Err(Error::InvalidCall);
@@ -299,7 +300,7 @@ fn duplicate(
     if env.ext.get::<Services>().reported_build < 9200 {
         return Err(Error::NotImplemented);
     }
-    let backend = swap_chain::services(env)?;
+    let backend = chains::services(env)?;
     let device = backend.identity(env, device)?;
     if backend.adapter(env, device)? != output_adapter(env, this)? {
         return Err(Error::InvalidArgument);
@@ -433,7 +434,7 @@ fn acquire_frame(
             return Err(Error::InvalidCall);
         }
         let (device, mode, last) = (duplicate.device, duplicate.mode, duplicate.last);
-        let backend = swap_chain::services(env)?;
+        let backend = chains::services(env)?;
         let publication = publication(env);
         if duplicate.capture.is_none() && last != Some(publication) {
             let capture = backend.capture(env)?.capture();

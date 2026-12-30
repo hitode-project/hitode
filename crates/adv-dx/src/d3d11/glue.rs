@@ -714,14 +714,23 @@ fn output(
         return Ok(1);
     }
     write(env, address, 0u32)?;
+    let pointer = publish(env, make)?;
+    write(env, address, pointer)?;
+    Ok(0)
+}
+
+/// Make a device child and give it the D3D10 faces its device answers.
+fn publish(
+    env: &mut Env<'_>,
+    make: impl FnOnce(&mut Env<'_>) -> Result<u32, Error>,
+) -> Result<u32, Error> {
     let pointer = make(env)?;
     if let Err(error) = d3d10::attach_child(env, pointer) {
         let release = table(env).release(&mut env.sys.objects, pointer);
         retire(env, release);
         return Err(error.into());
     }
-    write(env, address, pointer)?;
-    Ok(0)
+    Ok(pointer)
 }
 
 fn status(result: Result<u32, Error>) -> Outcome {

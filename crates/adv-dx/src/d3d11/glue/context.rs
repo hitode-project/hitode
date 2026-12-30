@@ -10,6 +10,7 @@ use crate::d3d11::{
 };
 use std::ops::Range;
 
+pub(super) mod bindings;
 pub(in crate::d3d11) mod deferred;
 use deferred::{execute_list, finish_list, get_context_flags, get_type, swap_state};
 
@@ -256,57 +257,23 @@ stage_methods!(Compute,
 
 pub(super) use deferred::list_flags;
 
-fn state<'a>(env: &'a Env<'_>) -> Result<&'a ContextState, Error> {
-    ops::object(env, table(env), env.arg(0))?
-        .context()
-        .ok_or(Error::InvalidArgument)
-}
+// The GPU paths run inside a context method, whose receiver is their context.
 
 pub(super) fn groups<'a>(env: &'a Env<'_>) -> Result<&'a Snapshot, Error> {
-    Ok(state(env)?.groups())
+    bindings::groups(env, env.arg(0))
 }
 
-fn state_mut<'a>(env: &'a mut Env<'_>) -> Result<&'a mut ContextState, Error> {
-    let context = env.arg(0);
-    ops::object_mut(env, table(env), context)?
-        .context_mut()
-        .ok_or(Error::InvalidArgument)
-}
-
+#[cfg(feature = "gpu")]
 pub(super) fn owner(env: &Env<'_>) -> Result<u32, Error> {
-    ops::object(env, table(env), env.arg(0))?
-        .device()
-        .ok_or(Error::InvalidArgument)
-}
-
-pub(super) fn report<'a>(env: &'a Env<'_>) -> Result<&'a crate::d3d11::caps::Report, Error> {
-    let level = ops::object(env, table(env), env.arg(0))?
-        .context_data()
-        .and_then(|context| context.level)
-        .ok_or(Error::InvalidArgument)?;
-    let reports = &env.ext.get::<State>().devices.reports;
-    reports[level.column()]
-        .as_deref()
-        .map_or_else(|| device::report(env, owner(env)?), Ok)
+    bindings::owner(env, env.arg(0))
 }
 
 pub(super) fn owned<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Object> {
-    let object = table(env).get(&env.sys.objects, pointer)?;
-    (object.device() == Some(owner(env).ok()?)).then_some(object)
+    bindings::owned(env, env.arg(0), pointer)
 }
 
-fn object_pointer(env: &Env<'_>, pointer: u32, valid: impl FnOnce(&Object) -> bool) -> u32 {
-    owned(env, pointer)
-        .filter(|object| valid(object))
-        .and_then(|_| table(env).canonical(&env.sys.objects, pointer))
-        .unwrap_or(0)
-}
-
-fn buffer_pointer(env: &Env<'_>, pointer: u32, bind: u32) -> u32 {
-    object_pointer(env, pointer, |object| {
-        matches!(object.resource(), Some(Resource::Buffer(_)))
-            && object.resource().unwrap().bind().contains(bind)
-    })
+fn is_deferred(env: &Env<'_>) -> bool {
+    deferred::current(env, env.arg(0)).is_some()
 }
 
 fn range(first: u32, count: u32, limit: usize) -> Result<Range<usize>, Error> {
@@ -350,45 +317,9 @@ fn reference_array(env: &mut Env<'_>, address: u32, pointers: &[u32]) -> Result<
     Ok(())
 }
 
-fn replace(
-    env: &mut Env<'_>,
-    changes: impl IntoIterator<Item = (u32, u32)>,
-    apply: impl FnOnce(&mut ContextState),
-) -> Outcome {
-    let table = table(env);
-    let mut released = Release::default();
-    let result = (|| {
-        state(env)?;
-        for (old, new) in changes {
-            if old != new {
-                if new != 0 {
-                    table.retain_bound(&mut env.sys.objects, new)?;
-                    #[cfg(feature = "gpu")]
-                    if deferred::current(env).is_some() {
-                        deferred::retain_binding(env, new)?;
-                    }
-                }
-                table.drop_binding(&mut env.sys.objects, old, &mut released);
-            }
-        }
-        apply(state_mut(env)?);
-        Ok(())
-    })();
-    released.references = result.map_or_else(Error::hresult, |()| 0);
-    retire(env, released)
-}
-
 fn clear(env: &mut Env<'_>) -> Outcome {
-    let mut released = Release::default();
-    released.references = clear_bindings(env, &mut released).map_or_else(Error::hresult, |()| 0);
-    retire(env, released)
-}
-
-fn clear_bindings(env: &mut Env<'_>, released: &mut Release) -> Result<(), Error> {
-    let table = table(env);
-    let old = state_mut(env)?.clear();
-    old.for_each_binding(|pointer| table.drop_binding(&mut env.sys.objects, pointer, released));
-    Ok(())
+    let context = env.arg(0);
+    bindings::clear(env, context)
 }
 
 /// Drops the immediate context's bindings of swap chain buffers before a resize (GFX-DXGI-6).
@@ -419,11 +350,8 @@ pub(super) fn unbind_buffers(
 }
 
 fn ia_set_layout(env: &mut Env<'_>) -> Outcome {
-    let new = object_pointer(env, env.arg(1), |object| object.input_layout().is_some());
-    match groups(env).map(|state| state.ia.layout) {
-        Ok(old) => replace(env, [(old, new)], |state| state.set_input_layout(new)),
-        Err(error) => Outcome::Return(error.hresult()),
-    }
+    let (context, layout) = (env.arg(0), env.arg(1));
+    bindings::set_input_layout(env, context, layout)
 }
 
 fn ia_get_layout(env: &mut Env<'_>) -> Outcome {
@@ -435,42 +363,26 @@ fn ia_get_layout(env: &mut Env<'_>) -> Outcome {
 }
 
 fn ia_set_vertices(env: &mut Env<'_>) -> Outcome {
-    let [first, count, buffers, strides, offsets] =
-        std::array::from_fn(|index| env.arg(index as u32 + 1));
-    let result = (|| {
-        let slots = range(first, count, STREAMS)?;
+    let [context, first, count, buffers, strides, offsets] =
+        std::array::from_fn(|index| env.arg(index as u32));
+    let vertices = (|| {
+        range(first, count, STREAMS)?;
         let buffers = array::<u32>(env, buffers, count)?;
         let strides = array::<u32>(env, strides, count)?;
         let offsets = array::<u32>(env, offsets, count)?;
-        let output = groups(env)?.so.buffers;
-        let vertices: Vec<_> = buffers
+        Ok(buffers
             .into_iter()
             .zip(strides)
             .zip(offsets)
-            .map(|((buffer, stride), offset)| {
-                if output.contains(&buffer) {
-                    VertexBuffer::default()
-                } else {
-                    VertexBuffer {
-                        buffer: buffer_pointer(env, buffer, Bind::VERTEX),
-                        stride,
-                        offset,
-                    }
-                }
+            .map(|((buffer, stride), offset)| VertexBuffer {
+                buffer,
+                stride,
+                offset,
             })
-            .collect();
-        let old = groups(env)?.ia.clone();
-        Ok((slots, old, vertices))
+            .collect())
     })();
-    match result {
-        Ok((slots, old, vertices)) => replace(
-            env,
-            old.vertices[slots.clone()]
-                .iter()
-                .zip(&vertices)
-                .map(|(old, new)| (old.buffer, new.buffer)),
-            |state| state.set_vertices(slots.start, &vertices),
-        ),
+    match vertices {
+        Ok(vertices) => bindings::set_vertices(env, context, first as usize, vertices),
         Err(error) => Outcome::Return(Error::hresult(error)),
     }
 }
@@ -491,20 +403,13 @@ fn ia_get_vertices(env: &mut Env<'_>) -> Outcome {
 }
 
 fn ia_set_index(env: &mut Env<'_>) -> Outcome {
-    let format = env.arg(2);
-    let old = match groups(env) {
-        Ok(groups) => groups.ia.indices.buffer,
-        Err(error) => return Outcome::Return(error.hresult()),
-    };
-    if !matches!(format, 0 | 42 | 57) {
-        return Outcome::Return(0);
-    }
-    let new = IndexBuffer {
-        buffer: buffer_pointer(env, env.arg(1), Bind::INDEX),
-        format,
+    let context = env.arg(0);
+    let indices = IndexBuffer {
+        buffer: env.arg(1),
+        format: env.arg(2),
         offset: env.arg(3),
     };
-    replace(env, [(old, new.buffer)], |state| state.set_indices(new))
+    bindings::set_indices(env, context, indices)
 }
 
 fn ia_get_index(env: &mut Env<'_>) -> Outcome {
@@ -518,12 +423,8 @@ fn ia_get_index(env: &mut Env<'_>) -> Outcome {
 }
 
 fn ia_set_topology(env: &mut Env<'_>) -> Outcome {
-    let topology = env.arg(1);
-    call(state_mut(env).map(|state| {
-        if matches!(topology, 0..=5 | 10..=13 | 33..=64) {
-            state.set_topology(topology);
-        }
-    }))
+    let (context, topology) = (env.arg(0), env.arg(1));
+    call(bindings::set_topology(env, context, topology))
 }
 
 fn ia_get_topology(env: &mut Env<'_>) -> Outcome {
@@ -535,116 +436,21 @@ fn ia_get_topology(env: &mut Env<'_>) -> Outcome {
 }
 
 fn set_shader(env: &mut Env<'_>, stage: Stage) -> Outcome {
-    use crate::shader::ir::Stage as ShaderStage;
-    let result = (|| {
-        let old = groups(env)?.stages[stage as usize].clone();
-        let new = object_pointer(env, env.arg(1), |object| {
-            object.shader().is_some_and(|shader| {
-                matches!(
-                    (stage, shader.stage),
-                    (Stage::Vertex, ShaderStage::Vertex)
-                        | (Stage::Geometry, ShaderStage::Geometry)
-                        | (Stage::Hull, ShaderStage::Hull)
-                        | (Stage::Domain, ShaderStage::Domain)
-                        | (Stage::Pixel, ShaderStage::Pixel)
-                        | (Stage::Compute, ShaderStage::Compute)
-                )
-            })
-        });
-        if env.arg(3) > 256 {
+    let [context, shader, instances, count] = std::array::from_fn(|index| env.arg(index as u32));
+    let decoded = (|| {
+        let new = bindings::stage_shader(env, context, stage, shader)?;
+        if count > 256 {
             return Err(Error::InvalidArgument);
         }
         let classes = if new == 0 {
             Vec::new()
         } else {
-            array::<u32>(env, env.arg(2), env.arg(3))?
+            array::<u32>(env, instances, count)?
         };
-        if old.shader == new && old.classes == classes {
-            return Ok(None);
-        }
-        let specialized = if let Some(object) = owned(env, new) {
-            let shader = object.shader().unwrap();
-            if let Some(class_tables) = &shader.linkage {
-                let linkage = object.shader_linkage().unwrap();
-                let bindings = classes
-                    .iter()
-                    .map(|&pointer| {
-                        let instance = owned(env, pointer)
-                            .and_then(Object::class_instance)
-                            .filter(|instance| instance.linkage == linkage)
-                            .ok_or(Error::InvalidArgument)?;
-                        let desc = instance.desc;
-                        if desc.Created != 0 {
-                            return Ok((
-                                instance.class.as_slice(),
-                                [
-                                    desc.ConstantBuffer,
-                                    desc.BaseConstantBufferOffset,
-                                    desc.BaseTexture,
-                                    desc.BaseSampler,
-                                ],
-                            ));
-                        }
-                        let index = desc.InstanceIndex;
-                        let named = class_tables
-                            .instances
-                            .iter()
-                            .find(|named| {
-                                named.name == instance.name && index < u32::from(named.count)
-                            })
-                            .ok_or(Error::InvalidArgument)?;
-                        let class = class_tables
-                            .class(named.class)
-                            .ok_or(Error::InvalidArgument)?;
-                        let [cb, vector, texture, sampler] = named.offsets;
-                        let texture = if class.textures == 0 {
-                            127
-                        } else {
-                            texture + index * u32::from(class.textures)
-                        };
-                        let sampler = if class.samplers == 0 {
-                            15
-                        } else {
-                            sampler + index * u32::from(class.samplers)
-                        };
-                        Ok((
-                            class.name.as_slice(),
-                            [
-                                cb,
-                                vector + index * u32::from(class.constants),
-                                texture,
-                                sampler,
-                            ],
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                Some(std::sync::Arc::new(shader.specialize(&bindings)?))
-            } else {
-                if !classes.is_empty() {
-                    return Err(Error::InvalidArgument);
-                }
-                None
-            }
-        } else {
-            None
-        };
-        Ok(Some((old, new, classes, specialized)))
+        Ok((new, classes))
     })();
-    match result {
-        Ok(Some((old, new, classes, specialized))) => {
-            let changed = std::iter::once((old.shader, new))
-                .chain((0..old.classes.len().max(classes.len())).map(|index| {
-                    (
-                        old.classes.get(index).copied().unwrap_or(0),
-                        classes.get(index).copied().unwrap_or(0),
-                    )
-                }))
-                .collect::<smallvec::SmallVec<[_; 1]>>();
-            replace(env, changed, |state| {
-                state.set_shader(stage, new, classes, specialized)
-            })
-        }
-        Ok(None) => Outcome::Return(0),
+    match decoded {
+        Ok((new, classes)) => bindings::set_shader(env, context, stage, new, classes),
         Err(error) => Outcome::Return(error.hresult()),
     }
 }
@@ -675,9 +481,9 @@ fn set_constants1(env: &mut Env<'_>, stage: Stage) -> Outcome {
 }
 
 fn constants(env: &mut Env<'_>, stage: Stage, windows: Option<(u32, u32)>) -> Outcome {
-    let (first, count, buffers) = (env.arg(1), env.arg(2), env.arg(3));
-    let result = (|| {
-        let slots = range(first, count, CONSTANTS)?;
+    let [context, first, count, buffers] = std::array::from_fn(|index| env.arg(index as u32));
+    let constants = (|| {
+        range(first, count, CONSTANTS)?;
         let pointers = array::<u32>(env, buffers, count)?;
         let (first, sizes) = windows.unwrap_or_default();
         let first = (first != 0)
@@ -686,36 +492,18 @@ fn constants(env: &mut Env<'_>, stage: Stage, windows: Option<(u32, u32)>) -> Ou
         let sizes = (sizes != 0)
             .then(|| array::<u32>(env, sizes, count))
             .transpose()?;
-        let constants: Vec<_> = pointers
-            .iter()
+        Ok(pointers
+            .into_iter()
             .enumerate()
-            .map(|(index, &buffer)| ConstantBuffer {
-                buffer: buffer_pointer(env, buffer, Bind::CONSTANT),
+            .map(|(index, buffer)| ConstantBuffer {
+                buffer,
                 first: first.as_ref().map_or(0, |first| first[index]),
                 count: sizes.as_ref().map_or(4096, |sizes| sizes[index]),
             })
-            .collect();
-        if constants
-            .iter()
-            .any(|slot| slot.first % 16 != 0 || slot.count % 16 != 0 || slot.count > 4096)
-        {
-            return Err(Error::InvalidArgument);
-        }
-        Ok((
-            slots,
-            groups(env)?.stages[stage as usize].clone(),
-            constants,
-        ))
+            .collect())
     })();
-    match result {
-        Ok((slots, old, new)) => replace(
-            env,
-            old.constants[slots.clone()]
-                .iter()
-                .zip(&new)
-                .map(|(old, new)| (old.buffer, new.buffer)),
-            |state| state.set_constants(stage, slots.start, &new),
-        ),
+    match constants {
+        Ok(constants) => bindings::set_constants(env, context, stage, first as usize, constants),
         Err(error) => Outcome::Return(Error::hresult(error)),
     }
 }
@@ -743,27 +531,10 @@ fn constant_outputs(env: &mut Env<'_>, stage: Stage, windows: (u32, u32)) -> Out
 }
 
 fn set_samplers(env: &mut Env<'_>, stage: Stage) -> Outcome {
-    let (first, count, input) = (env.arg(1), env.arg(2), env.arg(3));
-    let result = (|| {
-        let slots = range(first, count, SAMPLERS)?;
-        let mut pointers = array::<u32>(env, input, count)?;
-        for pointer in &mut pointers {
-            *pointer = object_pointer(env, *pointer, |object| {
-                matches!(object.pipeline(), Some(PipelineState::Sampler(_)))
-            });
-        }
-        Ok((slots, groups(env)?.stages[stage as usize].clone(), pointers))
-    })();
-    match result {
-        Ok((slots, old, new)) => replace(
-            env,
-            old.samplers[slots.clone()]
-                .iter()
-                .copied()
-                .zip(new.iter().copied()),
-            |state| state.set_samplers(stage, slots.start, &new),
-        ),
-        Err(error) => Outcome::Return(Error::hresult(error)),
+    let [context, first, count, input] = std::array::from_fn(|index| env.arg(index as u32));
+    match range(first, count, SAMPLERS).and_then(|_| array(env, input, count)) {
+        Ok(samplers) => bindings::set_samplers(env, context, stage, first as usize, samplers),
+        Err(error) => Outcome::Return(error.hresult()),
     }
 }
 
@@ -776,32 +547,9 @@ fn get_samplers(env: &mut Env<'_>, stage: Stage) -> Outcome {
     })())
 }
 
-fn as_view(env: &Env<'_>, pointer: u32) -> Option<BoundView> {
-    let (resource, desc) = owned(env, pointer)?.view()?;
-    let pointer = table(env).canonical(&env.sys.objects, pointer)?;
-    Some(BoundView {
-        pointer,
-        resource,
-        allocation: table(env).allocation_key(&env.sys.objects, resource)?,
-        desc: desc.clone(),
-    })
-}
-
 fn bind_views(env: &mut Env<'_>, binds: impl IntoIterator<Item = (ViewSlot, u32)>) -> Outcome {
-    let mut changes = smallvec::SmallVec::<[(u32, u32); 8]>::new();
-    let result = (|| {
-        for (slot, pointer) in binds {
-            let view = as_view(env, pointer);
-            state_mut(env)?.bind_view(slot, view, |_, old, now| {
-                changes.push((old.map_or(0, |view| view.pointer), now.unwrap_or(0)));
-            });
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => replace(env, changes, |_| ()),
-        Err(error) => Outcome::Return(Error::hresult(error)),
-    }
+    let context = env.arg(0);
+    bindings::bind_views(env, context, binds)
 }
 
 fn view_inputs<F: Fn(usize) -> Option<ViewSlot>>(
@@ -856,9 +604,7 @@ fn get_srvs(env: &mut Env<'_>, stage: Stage) -> Outcome {
 fn cs_set_uavs(env: &mut Env<'_>) -> Outcome {
     let (first, count, input) = (env.arg(1), env.arg(2), env.arg(3));
     let result = (|| {
-        let length = report(env)?
-            .level
-            .limit(crate::d3d11::caps::Requirement::ComputeUavSlots) as usize;
+        let length = bindings::compute_uav_slots(env, env.arg(0))?;
         let slots = range(first, count, UAVS)?;
         view_inputs(env, slots, input, ViewSlot::cs_uav).map(|binds| {
             binds.enumerate().map(move |(index, (slot, pointer))| {
@@ -929,10 +675,7 @@ fn om_set_uavs(env: &mut Env<'_>) -> Outcome {
         };
         let counters = binds.len();
         if uavs != u32::MAX {
-            let length = device::report(env, owner(env)?)?
-                .level
-                .limit(crate::d3d11::caps::Requirement::OutputMergerUavSlots)
-                as usize;
+            let length = bindings::output_uav_slots(env, env.arg(0))?;
             let slots = range(first, uavs, length)?;
             binds.extend(view_inputs(env, slots, pointers, ViewSlot::om_uav)?);
         }
@@ -977,13 +720,8 @@ fn om_get_uavs(env: &mut Env<'_>) -> Outcome {
 }
 
 fn rs_set_state(env: &mut Env<'_>) -> Outcome {
-    let new = object_pointer(env, env.arg(1), |object| {
-        matches!(object.pipeline(), Some(PipelineState::Rasterizer(_)))
-    });
-    match groups(env).map(|state| state.rs.state) {
-        Ok(old) => replace(env, [(old, new)], |state| state.set_rasterizer(new)),
-        Err(error) => Outcome::Return(error.hresult()),
-    }
+    let (context, rasterizer) = (env.arg(0), env.arg(1));
+    bindings::set_rasterizer(env, context, rasterizer)
 }
 
 fn rs_get_state(env: &mut Env<'_>) -> Outcome {
@@ -995,21 +733,21 @@ fn rs_get_state(env: &mut Env<'_>) -> Outcome {
 }
 
 fn rs_set_viewports(env: &mut Env<'_>) -> Outcome {
-    let (count, input) = (env.arg(1), env.arg(2));
+    let (context, count, input) = (env.arg(0), env.arg(1), env.arg(2));
     call((|| {
         range(0, count, VIEWPORTS)?;
         let viewports = array::<D3D11_VIEWPORT>(env, input, count)?;
-        state_mut(env)?.set_viewports(&viewports);
+        bindings::state_mut(env, context)?.set_viewports(&viewports);
         Ok(())
     })())
 }
 
 fn rs_set_scissors(env: &mut Env<'_>) -> Outcome {
-    let (count, input) = (env.arg(1), env.arg(2));
+    let (context, count, input) = (env.arg(0), env.arg(1), env.arg(2));
     call((|| {
         range(0, count, VIEWPORTS)?;
         let scissors = array::<RECT>(env, input, count)?;
-        state_mut(env)?.set_scissors(&scissors);
+        bindings::state_mut(env, context)?.set_scissors(&scissors);
         Ok(())
     })())
 }
@@ -1047,23 +785,15 @@ fn counted_output<T: Pod>(
 }
 
 fn om_set_blend(env: &mut Env<'_>) -> Outcome {
-    let (blend, factor, mask) = (env.arg(1), env.arg(2), env.arg(3));
-    let result = (|| {
-        let new = object_pointer(env, blend, |object| {
-            matches!(object.pipeline(), Some(PipelineState::Blend(_)))
-        });
-        let factor = if factor == 0 {
-            [1.; 4]
-        } else {
-            read(env, factor)?
-        };
-        Ok((groups(env)?.om.blend, new, factor))
-    })();
-    match result {
-        Ok((old, new, factor)) => replace(env, [(old, new)], |state| {
-            state.set_blend(new, factor, mask)
-        }),
-        Err(error) => Outcome::Return(Error::hresult(error)),
+    let [context, blend, factor, mask] = std::array::from_fn(|index| env.arg(index as u32));
+    let factor = if factor == 0 {
+        Ok([1.; 4])
+    } else {
+        read(env, factor)
+    };
+    match factor {
+        Ok(factor) => bindings::set_blend(env, context, blend, factor, mask),
+        Err(error) => Outcome::Return(error.hresult()),
     }
 }
 
@@ -1078,16 +808,8 @@ fn om_get_blend(env: &mut Env<'_>) -> Outcome {
 }
 
 fn om_set_depth(env: &mut Env<'_>) -> Outcome {
-    let (depth, reference) = (env.arg(1), env.arg(2));
-    let new = object_pointer(env, depth, |object| {
-        matches!(object.pipeline(), Some(PipelineState::DepthStencil(_)))
-    });
-    match groups(env).map(|state| state.om.depth_stencil) {
-        Ok(old) => replace(env, [(old, new)], |state| {
-            state.set_depth_stencil(new, reference)
-        }),
-        Err(error) => Outcome::Return(error.hresult()),
-    }
+    let (context, depth, reference) = (env.arg(0), env.arg(1), env.arg(2));
+    bindings::set_depth_stencil(env, context, depth, reference)
 }
 
 fn om_get_depth(env: &mut Env<'_>) -> Outcome {
@@ -1100,16 +822,8 @@ fn om_get_depth(env: &mut Env<'_>) -> Outcome {
 }
 
 fn set_predication(env: &mut Env<'_>) -> Outcome {
-    let value = env.arg(2) != 0;
-    let predicate = object_pointer(env, env.arg(1), |object| {
-        object.query().is_some_and(|query| query.predicate)
-    });
-    match groups(env).map(|state| state.predication.predicate) {
-        Ok(old) => replace(env, [(old, predicate)], |state| {
-            state.set_predication(predicate, value)
-        }),
-        Err(error) => Outcome::Return(error.hresult()),
-    }
+    let (context, predicate, value) = (env.arg(0), env.arg(1), env.arg(2) != 0);
+    bindings::set_predication(env, context, predicate, value)
 }
 
 fn get_predication(env: &mut Env<'_>) -> Outcome {
@@ -1122,63 +836,15 @@ fn get_predication(env: &mut Env<'_>) -> Outcome {
 }
 
 fn so_set_targets(env: &mut Env<'_>) -> Outcome {
-    let (count, targets, offsets) = (env.arg(1), env.arg(2), env.arg(3));
-    let result = (|| {
-        let slots = range(0, count, STREAM_OUTPUTS)?;
+    let [context, count, targets, offsets] = std::array::from_fn(|index| env.arg(index as u32));
+    let targets = (|| {
+        range(0, count, STREAM_OUTPUTS)?;
         let pointers = array::<u32>(env, targets, count)?;
-        let offsets = array::<u32>(env, offsets, count)?;
-        let mut new = StreamOutput::default();
-        for ((slot, pointer), offset) in slots.zip(pointers).zip(offsets) {
-            let pointer = buffer_pointer(env, pointer, Bind::STREAM_OUTPUT);
-            if let Some(Resource::Buffer(buffer)) = owned(env, pointer).and_then(Object::resource) {
-                if offset != u32::MAX && (offset % 4 != 0 || offset > buffer.size()) {
-                    return Err(Error::InvalidArgument);
-                }
-                if new.buffers.contains(&pointer) {
-                    return Err(Error::InvalidArgument);
-                }
-                new.buffers[slot] = pointer;
-                new.offsets[slot] = offset;
-            }
-        }
-        let old = groups(env)?.clone();
-        let mut vertices = old.ia.vertices;
-        for vertex in &mut vertices {
-            if vertex.buffer != 0 && new.buffers.contains(&vertex.buffer) {
-                *vertex = VertexBuffer::default();
-            }
-        }
-        let index = if new.buffers.contains(&old.ia.indices.buffer) {
-            IndexBuffer::default()
-        } else {
-            old.ia.indices
-        };
-        #[cfg(feature = "gpu")]
-        gpu::reset_stream_cursors(env, &new)?;
-        Ok((old, new, vertices, index))
+        Ok(pointers.into_iter().zip(array::<u32>(env, offsets, count)?))
     })();
-    match result {
-        Ok((old, new, vertices, index)) => {
-            let changes = old
-                .so
-                .buffers
-                .into_iter()
-                .zip(new.buffers)
-                .chain(
-                    old.ia
-                        .vertices
-                        .iter()
-                        .zip(&vertices)
-                        .map(|(old, new)| (old.buffer, new.buffer)),
-                )
-                .chain([(old.ia.indices.buffer, index.buffer)]);
-            replace(env, changes, |state| {
-                state.set_vertices(0, &vertices);
-                state.set_indices(index);
-                state.set_stream_output(new);
-            })
-        }
-        Err(error) => Outcome::Return(error.hresult()),
+    match targets {
+        Ok(targets) => bindings::set_stream_output(env, context, targets),
+        Err(error) => Outcome::Return(Error::hresult(error)),
     }
 }
 
@@ -1198,10 +864,12 @@ fn map_resource(env: &mut Env<'_>) -> Outcome {
         if owned(env, pointer).is_none() {
             return Err(Error::InvalidArgument);
         }
-        let mapped = if deferred::current(env).is_some() {
+        let mapped = if is_deferred(env) {
             #[cfg(feature = "gpu")]
             {
-                let mapped = deferred::map_resource(env, pointer, subresource, mode, flags)?;
+                let context = env.arg(0);
+                let mapped =
+                    deferred::map_resource(env, context, pointer, subresource, mode, flags)?;
                 #[cfg(feature = "d3d9-counters")]
                 gpu::count_map(env.ext, false);
                 mapped
@@ -1274,8 +942,9 @@ fn unmap_resource(env: &mut Env<'_>) -> Outcome {
     #[cfg(feature = "gpu")]
     {
         let (resource, subresource) = (env.arg(1), env.arg(2));
-        call(if deferred::current(env).is_some() {
-            deferred::unmap_resource(env, resource, subresource)
+        call(if is_deferred(env) {
+            let context = env.arg(0);
+            deferred::unmap_resource(env, context, resource, subresource)
         } else {
             gpu::unmap_buffer(env, resource, subresource)
         })
@@ -1291,7 +960,7 @@ macro_rules! gpu_methods {
     ($($name:ident),+ $(,)?) => {$(
         fn $name(env: &mut Env<'_>) -> Outcome {
             #[cfg(feature = "gpu")]
-            return call(if deferred::current(env).is_some() {
+            return call(if is_deferred(env) {
                 deferred::record(env, stringify!($name))
             } else {
                 gpu::$name(env)
@@ -1331,7 +1000,7 @@ gpu_methods!(
 gpu_methods!(begin_query, end_query);
 
 fn get_data(env: &mut Env<'_>) -> Outcome {
-    if deferred::current(env).is_some() {
+    if is_deferred(env) {
         return Outcome::Return(Error::InvalidArgument.hresult());
     }
     #[cfg(feature = "gpu")]
@@ -1345,20 +1014,11 @@ fn get_data(env: &mut Env<'_>) -> Outcome {
 
 fn set_min_lod(env: &mut Env<'_>) -> Outcome {
     #[cfg(feature = "gpu")]
-    if deferred::current(env).is_some() {
+    if is_deferred(env) {
         return call(deferred::record(env, "set_min_lod"));
     }
-    let (resource, lod) = (env.arg(1), f32::from_bits(env.arg(2)));
-    call((|| {
-        use crate::d3d11::desc::Misc;
-        if owned(env, resource)
-            .and_then(Object::resource)
-            .is_some_and(|resource| resource.misc().contains(Misc::RESOURCE_CLAMP))
-        {
-            ops::object_mut(env, table(env), resource)?.set_min_lod(lod.max(0.));
-        }
-        Ok(())
-    })())
+    let (context, resource, lod) = (env.arg(0), env.arg(1), f32::from_bits(env.arg(2)));
+    call(bindings::set_min_lod(env, context, resource, lod))
 }
 
 fn min_lod(env: &mut Env<'_>) -> Outcome {
@@ -1382,11 +1042,13 @@ fn reset_counters(
 ) -> Result<(), Error> {
     #[cfg(feature = "gpu")]
     {
-        let pointers: smallvec::SmallVec<[_; UAVS]> = pointers.collect();
-        if initial != 0 && deferred::current(env).is_some() {
-            return deferred::record_counters(env, &pointers, initial);
+        if initial == 0 {
+            return Ok(());
         }
-        gpu::reset_counters(env, &pointers, initial)
+        let context = env.arg(0);
+        let pointers: smallvec::SmallVec<[_; UAVS]> = pointers.collect();
+        let values = array::<u32>(env, initial, pointers.len() as u32)?;
+        bindings::reset_counters(env, context, pointers.into_iter().zip(values))
     }
     #[cfg(not(feature = "gpu"))]
     {

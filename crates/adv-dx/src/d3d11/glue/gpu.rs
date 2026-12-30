@@ -360,6 +360,12 @@ fn null_device(env: &Env<'_>) -> Result<bool, Error> {
     Ok(device_state(env)?.null_device)
 }
 
+/// [`null_device`] for a caller that holds its context as a value.
+fn null_context(env: &Env<'_>, context: u32) -> Result<bool, Error> {
+    let device = context::bindings::owner(env, context)?;
+    Ok(device::state(env, device)?.null_device)
+}
+
 fn description(env: &Env<'_>, pointer: u32) -> Result<Resource, Error> {
     context::owned(env, pointer)
         .and_then(Object::resource)
@@ -2220,9 +2226,10 @@ fn stream_cursor(env: &mut Env<'_>, pointer: u32) -> Result<BufferRange, Error> 
 
 pub(super) fn reset_stream_cursors(
     env: &mut Env<'_>,
+    context: u32,
     output: &super::super::state::StreamOutput,
 ) -> Result<(), Error> {
-    if null_device(env)? {
+    if null_context(env, context)? {
         return Ok(());
     }
     for (&pointer, offset) in output.buffers.iter().zip(output.offsets) {
@@ -2260,28 +2267,17 @@ pub(super) fn counter_buffer(env: &mut Env<'_>, pointer: u32) -> Result<Buffer, 
     Ok(buffer)
 }
 
-pub(super) fn reset_counters(
-    env: &mut Env<'_>,
-    pointers: &[u32],
-    initial: u32,
-) -> Result<(), Error> {
-    if initial == 0 || pointers.is_empty() {
-        return Ok(());
-    }
-    let values = array::<u32>(env, initial, pointers.len() as u32)?;
-    reset_counter_values(env, pointers.iter().copied().zip(values))
-}
-
 pub(super) fn reset_counter_values(
     env: &mut Env<'_>,
+    context: u32,
     counters: impl IntoIterator<Item = (u32, u32)>,
 ) -> Result<(), Error> {
-    if null_device(env)? {
+    if null_context(env, context)? {
         return Ok(());
     }
     for (pointer, value) in counters {
         if value == u32::MAX
-            || !context::owned(env, pointer)
+            || !context::bindings::owned(env, context, pointer)
                 .and_then(Object::view)
                 .is_some_and(|(_, view)| view.has_counter())
         {

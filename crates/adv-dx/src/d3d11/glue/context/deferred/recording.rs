@@ -1,6 +1,7 @@
 use super::*;
 use crate::record::List;
 use adv_abi::types::D3D11_BOX;
+use bindings::{groups, owned, state, state_mut};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -41,6 +42,7 @@ pub(in crate::d3d11::glue::context) fn record(
     if method == "flush" {
         return Ok(());
     }
+    let context = env.arg(0);
     let function = env.sys.thunks.get(env.thunk).f;
     let arguments = (0..u32::from(function.conv.argc()))
         .map(|i| env.arg(i))
@@ -58,7 +60,7 @@ pub(in crate::d3d11::glue::context) fn record(
             &[1, 6]
         }
         "update_resource" => {
-            command.capture_update(env)?;
+            command.capture_update(env, context)?;
             &[1]
         }
         "copy_resource" => &[1, 2],
@@ -81,12 +83,12 @@ pub(in crate::d3d11::glue::context) fn record(
     };
     for &slot in objects {
         let pointer = command.arguments[slot];
-        owned(env, pointer).ok_or(Error::InvalidArgument)?;
+        owned(env, context, pointer).ok_or(Error::InvalidArgument)?;
         references.insert(pointer);
     }
     if matches!(method, "begin_query" | "end_query") {
         let pointer = command.arguments[1];
-        let query = owned(env, pointer)
+        let query = owned(env, context, pointer)
             .and_then(Object::query)
             .ok_or(Error::InvalidArgument)?;
         let begin = method == "begin_query";
@@ -94,7 +96,7 @@ pub(in crate::d3d11::glue::context) fn record(
             query.kind,
             crate::d3d11::object::query::Kind::Event | crate::d3d11::object::query::Kind::Timestamp
         );
-        let recording = recording_mut(env);
+        let recording = recording_mut(env, context);
         recording.queries.insert(pointer);
         if begin && range {
             recording.open_queries.insert(pointer);
@@ -103,10 +105,12 @@ pub(in crate::d3d11::glue::context) fn record(
         }
     }
     if method.starts_with("draw") || method.starts_with("dispatch") {
-        command.state = Some(state(env)?.snapshot());
+        command.state = Some(state(env, context)?.snapshot());
     }
-    retain(env, references)?;
-    recording_mut(env).list.push(Operation::Call(command));
+    retain(env, context, references)?;
+    recording_mut(env, context)
+        .list
+        .push(Operation::Call(command));
     Ok(())
 }
 
@@ -119,8 +123,8 @@ impl Command {
         Ok(())
     }
 
-    fn capture_update(&mut self, env: &Env<'_>) -> Result<(), Error> {
-        let resource = owned(env, self.arguments[1])
+    fn capture_update(&mut self, env: &Env<'_>, context: u32) -> Result<(), Error> {
+        let resource = owned(env, context, self.arguments[1])
             .and_then(Object::resource)
             .ok_or(Error::InvalidArgument)?;
         let subresource = self.arguments[2];
@@ -192,7 +196,7 @@ impl Command {
                 address += bytes.len().next_multiple_of(4) as u32;
             }
             let previous = self.state.as_ref().map(|snapshot| {
-                state_mut(env)
+                state_mut(env, context)
                     .ok()
                     .unwrap()
                     .replace_groups(snapshot.clone())
@@ -201,7 +205,10 @@ impl Command {
                 Outcome::Return(result.value())
             });
             if let Some(previous) = previous {
-                state_mut(env).ok().unwrap().replace_groups(previous);
+                state_mut(env, context)
+                    .ok()
+                    .unwrap()
+                    .replace_groups(previous);
             }
             match result {
                 Outcome::Return(_) => Ok(()),
@@ -215,8 +222,7 @@ impl Command {
     }
 }
 
-fn recording_mut<'a>(env: &'a mut Env<'_>) -> &'a mut Recording {
-    let context = env.arg(0);
+fn recording_mut<'a>(env: &'a mut Env<'_>, context: u32) -> &'a mut Recording {
     table(env)
         .get_mut(&mut env.sys.objects, context)
         .unwrap()
@@ -228,62 +234,69 @@ fn recording_mut<'a>(env: &'a mut Env<'_>) -> &'a mut Recording {
         .unwrap()
 }
 
-fn retain(env: &mut Env<'_>, references: BTreeSet<u32>) -> Result<(), Error> {
+fn retain(env: &mut Env<'_>, context: u32, references: BTreeSet<u32>) -> Result<(), Error> {
     for pointer in references {
-        retain_binding(env, pointer)?;
+        retain_binding(env, context, pointer)?;
     }
     Ok(())
 }
 
 pub(in crate::d3d11::glue::context) fn retain_binding(
     env: &mut Env<'_>,
+    context: u32,
     pointer: u32,
 ) -> Result<(), Error> {
-    if recording_mut(env).references.insert(pointer) {
+    if recording_mut(env, context).references.insert(pointer) {
         table(env).retain_bound(&mut env.sys.objects, pointer)?;
     }
     Ok(())
 }
 
-pub(super) fn retain_current_bindings(env: &mut Env<'_>) -> Result<(), Error> {
+pub(super) fn retain_current_bindings(env: &mut Env<'_>, context: u32) -> Result<(), Error> {
     let mut references = BTreeSet::new();
-    groups(env)?.for_each_binding(|pointer| {
+    groups(env, context)?.for_each_binding(|pointer| {
         references.insert(pointer);
     });
-    retain(env, references)
+    retain(env, context, references)
 }
 
 pub(in crate::d3d11::glue::context) fn replay(
     env: &mut Env<'_>,
+    context: u32,
     pointer: u32,
 ) -> Result<(), Error> {
-    let list = owned(env, pointer).unwrap().command_list().unwrap();
-    if current(env).is_some() {
+    let list = owned(env, context, pointer)
+        .unwrap()
+        .command_list()
+        .unwrap();
+    if current(env, context).is_some() {
         let commands = list.recording.list.clone();
         let references = list.recording.references.clone();
         let queries = list.recording.queries.clone();
-        if !recording_mut(env).open_queries.is_disjoint(&queries) {
+        if !recording_mut(env, context)
+            .open_queries
+            .is_disjoint(&queries)
+        {
             return Ok(());
         }
-        retain(env, references)?;
-        let recording = recording_mut(env);
+        retain(env, context, references)?;
+        let recording = recording_mut(env, context);
         recording.queries.extend(queries);
         recording.list.splice(&commands);
     } else {
         if list.recording.queries.iter().any(|&pointer| {
-            owned(env, pointer)
+            owned(env, context, pointer)
                 .and_then(Object::query)
                 .is_some_and(|query| query.active.is_some())
         }) {
             return Ok(());
         }
         let commands = list.recording.list.clone();
-        let context = env.arg(0);
         for operation in commands.iter() {
             match operation {
                 Operation::Call(command) => command.run(env, context)?,
                 Operation::ResetCounters(counters) => {
-                    gpu::reset_counter_values(env, counters.iter().copied())?
+                    gpu::reset_counter_values(env, context, counters.iter().copied())?
                 }
                 Operation::Write {
                     resource,
@@ -300,25 +313,21 @@ pub(in crate::d3d11::glue::context) fn replay(
 
 pub(in crate::d3d11::glue::context) fn record_counters(
     env: &mut Env<'_>,
-    pointers: &[u32],
-    initial: u32,
+    context: u32,
+    counters: impl Iterator<Item = (u32, u32)>,
 ) -> Result<(), Error> {
-    let values = array::<u32>(env, initial, pointers.len() as u32)?;
-    let counters: Vec<_> = pointers
-        .iter()
-        .copied()
-        .zip(values)
+    let counters: Vec<_> = counters
         .filter(|&(pointer, value)| {
             value != u32::MAX
-                && owned(env, pointer)
+                && owned(env, context, pointer)
                     .and_then(Object::view)
                     .is_some_and(|(_, view)| view.has_counter())
         })
         .collect();
     if !counters.is_empty() {
         let references = counters.iter().map(|(pointer, _)| *pointer).collect();
-        retain(env, references)?;
-        recording_mut(env)
+        retain(env, context, references)?;
+        recording_mut(env, context)
             .list
             .push(Operation::ResetCounters(counters));
     }
@@ -335,12 +344,13 @@ impl Recording {
 
 pub(in crate::d3d11::glue::context) fn map_resource(
     env: &mut Env<'_>,
+    context: u32,
     pointer: u32,
     subresource: u32,
     mode: u32,
     flags: u32,
 ) -> Result<D3D11_MAPPED_SUBRESOURCE, Error> {
-    let resource = owned(env, pointer)
+    let resource = owned(env, context, pointer)
         .and_then(Object::resource)
         .ok_or(Error::InvalidArgument)?;
     if !matches!(
@@ -349,7 +359,7 @@ pub(in crate::d3d11::glue::context) fn map_resource(
     ) {
         return Err(Error::InvalidArgument);
     }
-    if !recording_mut(env).mappings.contains_key(&pointer) {
+    if !recording_mut(env, context).mappings.contains_key(&pointer) {
         if mode != 4 {
             return Err(Error::InitialDiscardRequired);
         }
@@ -365,8 +375,8 @@ pub(in crate::d3d11::glue::context) fn map_resource(
                 true,
             )
             .ok_or(ObjectError::Exhausted)?;
-        retain(env, [pointer].into())?;
-        recording_mut(env).mappings.insert(
+        retain(env, context, [pointer].into())?;
+        recording_mut(env, context).mappings.insert(
             pointer,
             Mapping {
                 storage: layouts.attach(address),
@@ -374,7 +384,10 @@ pub(in crate::d3d11::glue::context) fn map_resource(
             },
         );
     }
-    let mapping = recording_mut(env).mappings.get_mut(&pointer).unwrap();
+    let mapping = recording_mut(env, context)
+        .mappings
+        .get_mut(&pointer)
+        .unwrap();
     let mapped = mapping
         .storage
         .map(subresource, mode, flags, false, |_, _, _| Ok(()))?;
@@ -384,13 +397,14 @@ pub(in crate::d3d11::glue::context) fn map_resource(
 
 pub(in crate::d3d11::glue::context) fn unmap_resource(
     env: &mut Env<'_>,
+    context: u32,
     pointer: u32,
     subresource: u32,
 ) -> Result<(), Error> {
-    let resource = owned(env, pointer)
+    let resource = owned(env, context, pointer)
         .and_then(Object::resource)
         .ok_or(Error::InvalidArgument)?;
-    let Some(mapping) = recording_mut(env).mappings.get_mut(&pointer) else {
+    let Some(mapping) = recording_mut(env, context).mappings.get_mut(&pointer) else {
         return Ok(());
     };
     if mapping.mapped != Some(subresource) {
@@ -404,7 +418,7 @@ pub(in crate::d3d11::glue::context) fn unmap_resource(
         Resource::Texture(texture) => texture.extent(subresource % texture.levels())[2],
     };
     let bytes = array(env, layout.slice(base, 0), layout.depth_pitch() * depth)?;
-    recording_mut(env).list.push(Operation::Write {
+    recording_mut(env, context).list.push(Operation::Write {
         resource: pointer,
         subresource,
         bytes,
@@ -412,16 +426,16 @@ pub(in crate::d3d11::glue::context) fn unmap_resource(
     Ok(())
 }
 
-pub(super) fn finish(env: &mut Env<'_>) -> Result<(), Error> {
-    let pending: Vec<_> = recording_mut(env)
+pub(super) fn finish(env: &mut Env<'_>, context: u32) -> Result<(), Error> {
+    let pending: Vec<_> = recording_mut(env, context)
         .mappings
         .iter()
         .filter_map(|(&pointer, mapping)| mapping.mapped.map(|subresource| (pointer, subresource)))
         .collect();
     for (pointer, subresource) in pending {
-        unmap_resource(env, pointer, subresource)?;
+        unmap_resource(env, context, pointer, subresource)?;
     }
-    let queries = std::mem::take(&mut recording_mut(env).open_queries);
+    let queries = std::mem::take(&mut recording_mut(env, context).open_queries);
     if !queries.is_empty() {
         let binding = env
             .sys
@@ -429,15 +443,17 @@ pub(super) fn finish(env: &mut Env<'_>) -> Result<(), Error> {
             .published_index(DLL, "ID3D11DeviceContext2::End")
             .unwrap();
         for pointer in queries {
-            recording_mut(env).list.push(Operation::Call(Command {
-                binding,
-                arguments: Box::new([0, pointer]),
-                data: Vec::new(),
-                state: None,
-            }));
+            recording_mut(env, context)
+                .list
+                .push(Operation::Call(Command {
+                    binding,
+                    arguments: Box::new([0, pointer]),
+                    data: Vec::new(),
+                    state: None,
+                }));
         }
     }
-    let mappings = recording_mut(env).release_mappings();
+    let mappings = recording_mut(env, context).release_mappings();
     for pointer in mappings {
         free(env, pointer);
     }

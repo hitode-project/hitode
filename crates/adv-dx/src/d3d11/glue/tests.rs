@@ -434,6 +434,86 @@ fn device_entry_negotiates_levels_and_retains_its_immediate_context() {
     assert_eq!(method(&mut machine, device, 2, &[]), 0);
 }
 
+/// Call `name` directly, giving its result and what it read of `len` bytes at
+/// `at`.
+fn reads_within(
+    machine: &mut Machine<JitCpu>,
+    name: &str,
+    arguments: &[u32],
+    (at, len): (u32, u32),
+) -> (u32, Vec<(u32, u32)>) {
+    const STACK: u32 = DATA + 0xf00;
+    machine.resolve_import(DLL, name).unwrap();
+    let thunk = machine.sys.thunks.published_index(DLL, name).unwrap();
+    let handler = machine.sys.thunks.get(thunk).f.handler;
+    machine.cpu.set_reg(adv_cpu::backend::Reg::Esp, STACK);
+    machine
+        .cpu
+        .write(STACK + 4, bytemuck::cast_slice(arguments))
+        .unwrap();
+    let mut cpu = crate::test_support::ReadLog::new(&mut machine.cpu);
+    let outcome = handler(&mut Env {
+        context: machine.sys.current,
+        cpu: &mut cpu,
+        sys: &mut machine.sys,
+        ext: &mut machine.ext,
+        thunk,
+    });
+    let Outcome::Return(result) = outcome else {
+        panic!("{name} did not return");
+    };
+    (result, cpu.within(at, len))
+}
+
+// spec: GFX-INTEROP-1
+#[test]
+fn receivers_are_validated_before_the_caller_arrays_are_read() {
+    const INVALID: u32 = 0x8007_0057;
+    const ARRAY: u32 = DATA + 0x700;
+    const BYTECODE: u32 = DATA + 0x2000;
+    let mut machine = machine();
+    let (device, context) = create(&mut machine, 5, 0, &[0xb000]);
+    let bytecode = include_bytes!("../../../tests/fixtures/shader-core/vs_5_0.dxbc");
+    let size = bytecode.len() as u32;
+    machine
+        .cpu
+        .map(BYTECODE, size.next_multiple_of(4096), Prot::RW)
+        .unwrap();
+    machine.cpu.write(BYTECODE, bytecode).unwrap();
+    let args = [BYTECODE, size, 0, OUT];
+    assert_eq!(method(&mut machine, device, 12, &args), 0);
+    let shader = machine.cpu.read_u32(OUT).unwrap();
+
+    let name = "ID3D11Device2::CreateDeviceContextState";
+    machine.cpu.write(IID, &IID_ID3D11DEVICE1).unwrap();
+    machine.cpu.write_u32(ARRAY, 0xb000).unwrap();
+    let mut create_state = |device| {
+        let args = [device, 0, ARRAY, 1, 7, IID, LEVEL, 0];
+        reads_within(&mut machine, name, &args, (ARRAY, 4))
+    };
+    for receiver in [0, DATA, context, shader] {
+        assert_eq!(create_state(receiver), (INVALID, vec![]), "{receiver:#x}");
+    }
+    let (result, reads) = create_state(device);
+    assert_eq!(result, 1);
+    assert!(!reads.is_empty());
+
+    // The shader is a child of the device too, so it resolves from itself.
+    let name = "ID3D11DeviceContext2::VSSetShader";
+    machine.cpu.write_u32(ARRAY, 0).unwrap();
+    let mut set_shader = |context| {
+        let args = [context, shader, ARRAY, 1];
+        reads_within(&mut machine, name, &args, (ARRAY, 4))
+    };
+    for receiver in [0, DATA, device, shader] {
+        assert_eq!(set_shader(receiver), (INVALID, vec![]), "{receiver:#x}");
+    }
+    // This shader has no linkage to take the instance.
+    let (result, reads) = set_shader(context);
+    assert_eq!(result, INVALID);
+    assert!(!reads.is_empty());
+}
+
 #[cfg(feature = "gpu")]
 mod pixels;
 

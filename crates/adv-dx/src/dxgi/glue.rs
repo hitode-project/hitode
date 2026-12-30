@@ -1,7 +1,7 @@
 //! Marshal generated x86 signatures onto the factory, adapter and output ops.
 use super::Error;
 use super::abi::*;
-use super::caps::{ADAPTERS, Adapter};
+use super::caps::Adapter;
 use super::desc::{self, ModeRequest};
 use super::object::{Notification, PrivateData};
 use super::ops::{self, FactoryOrigin};
@@ -366,11 +366,7 @@ fn get_private(env: &mut Env<'_>) -> Outcome {
 fn enum_adapters(env: &mut Env<'_>) -> Outcome {
     let (this, index, output) = (env.arg(0), env.arg(1), env.arg(2));
     interface_out(env, output, |env| {
-        let adapter = ADAPTERS
-            .get(index as usize)
-            .copied()
-            .ok_or(Error::NotFound)?;
-        ops::enum_adapter(env, this, adapter)
+        ops::enum_adapter(env, this, ops::adapter_at(index)?)
     })
 }
 
@@ -382,13 +378,7 @@ fn enum_adapter_iid(
 ) -> Outcome {
     let this = env.arg(0);
     interface_out(env, output, |env| {
-        let iid: Iid = read(env, iid)?;
-        if !ops::ADAPTER_INTERFACES.contains(&iid)
-            && !matches!(iid, IID_IDXGIOBJECT | adv_abi::com::IUNKNOWN)
-        {
-            return Err(Error::NoInterface);
-        }
-        ops::enum_adapter(env, this, adapter?)
+        ops::enum_adapter_as(env, this, adapter, read(env, iid)?)
     })
 }
 
@@ -402,13 +392,7 @@ fn enum_adapter_by_luid(env: &mut Env<'_>) -> Outcome {
 }
 
 fn enum_adapter_by_preference(env: &mut Env<'_>) -> Outcome {
-    let adapter = match env.arg(2) {
-        0..=2 => ADAPTERS
-            .get(env.arg(1) as usize)
-            .copied()
-            .ok_or(Error::NotFound),
-        _ => Err(Error::InvalidArgument),
-    };
+    let adapter = ops::adapter_by_preference(env.arg(1), env.arg(2));
     enum_adapter_iid(env, adapter, env.arg(3), env.arg(4))
 }
 
@@ -881,7 +865,7 @@ pub fn has_swap_chain(ext: &adv_machine::Ext, window: u32) -> bool {
         .is_some_and(|state| state.chains.contains_key(&window))
 }
 
-pub use swap_chain::alt_enter;
+pub use super::ops::swap_chain::alt_enter;
 
 pub fn device_output(env: &mut Env<'_>, adapter: u32) -> Result<u32, Error> {
     ops::enum_output(env, adapter, 0)

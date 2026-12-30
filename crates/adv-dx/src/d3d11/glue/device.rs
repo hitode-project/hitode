@@ -1,4 +1,5 @@
 //! Device creation and resource factory entry points.
+use super::super::object::query::Query;
 use super::linkage::create_linkage;
 use super::*;
 use crate::d3d11::{
@@ -12,6 +13,10 @@ use adv_abi::types::{
 };
 use context::deferred::{create_deferred, create_state};
 use std::sync::Arc;
+
+mod calls;
+use calls::{Created, Source};
+pub(super) use calls::{report, state};
 
 macro_rules! methods {
     ($($method:ident => $handler:ident $level:ident),+ $(,)?) => {
@@ -156,19 +161,7 @@ fn create_device(
         if level_out != 0 {
             write(env, level_out, 0u32)?;
         }
-        let state = env.ext.get::<State>();
-        if state.force_d3d9 {
-            return Err(crate::d3d11::caps::Error::Unsupported.into());
-        }
-        let driver = match driver {
-            0 => Driver::Unknown,
-            1 => Driver::Hardware,
-            2 => Driver::Reference,
-            3 => Driver::Null,
-            4 => Driver::Software,
-            5 => Driver::Warp,
-            _ => return Err(Error::InvalidArgument),
-        };
+        let driver = calls::driver(env, driver)?;
         let levels = (levels != 0)
             .then(|| array::<u32>(env, levels, count))
             .transpose()?;
@@ -183,107 +176,37 @@ fn create_device(
             wants_device: device_out != 0 || swap.is_some_and(|(_, out)| out != 0),
             wants_context: context_out != 0,
         };
-        let devices = &state.devices;
-        let maximum = devices
-            .reports
-            .iter()
-            .rev()
-            .flatten()
-            .next()
-            .map(|report| report.level);
-        let choice = if core {
-            request.choose_core(maximum)?
-        } else {
-            request.choose(maximum)?
-        };
-        let report = devices.reports[choice.level.column()]
-            .clone()
-            .ok_or(crate::d3d11::caps::Error::Unsupported)?;
-        let adapter_kind = match choice.adapter {
-            DeviceAdapter::Explicit => crate::dxgi::adapter_kind(env, adapter)?,
-            DeviceAdapter::Hardware => crate::dxgi::caps::Adapter::Hardware,
-            DeviceAdapter::Software => crate::dxgi::caps::Adapter::Software,
-            DeviceAdapter::Null => crate::dxgi::caps::Adapter::Null,
-        };
+        let selection = calls::select(env, adapter, request, core)?;
         if level_out != 0 {
-            write(env, level_out, choice.level as u32)?;
+            write(env, level_out, selection.level as u32)?;
         }
-        if choice.status != 0 {
-            return Ok(choice.status);
+        if selection.status != 0 {
+            return Ok(selection.status);
         }
 
-        let device = alloc(env, FACE.0)?;
-        let table = table(env);
-        if let Err(error) = table.attach_device(&mut env.sys.objects, device, report) {
-            free(env, device);
-            return Err(error.into());
-        }
-        let context = match (|| {
-            dxgi::attach_device_face(env, device, adapter_kind)?;
-            attach_multithread(env, device, flags)?;
-            if flags & d3d10::CREATE_FLAGS != 0 {
-                d3d10::attach_device(env, device)?;
-            }
-            attach_context(env, device, flags)
-        })() {
-            Ok(context) => context,
-            Err(error) => {
-                let released = table.release(&mut env.sys.objects, device);
-                retire(env, released);
-                return Err(error);
-            }
-        };
+        let Created { device, context } = calls::create(env, selection, flags)?;
         if let Some((desc, output)) = swap.filter(|(_, output)| *output != 0) {
-            let adapter = ops::object(env, table, device)?
-                .device_state()
-                .unwrap()
-                .adapter;
+            let adapter = calls::state(env, device)?.adapter;
             if let Err(error) =
                 crate::dxgi::create_device_swap_chain(env, adapter, device, desc, output)
             {
-                let released = table.release(&mut env.sys.objects, context);
-                retire(env, released);
-                let released = table.release(&mut env.sys.objects, device);
-                retire(env, released);
+                calls::drop_reference(env, context);
+                calls::drop_reference(env, device);
                 return Err(error.into());
             }
         }
         if context_out != 0 {
             write(env, context_out, context)?;
         } else {
-            let released = table.release(&mut env.sys.objects, context);
-            retire(env, released);
+            calls::drop_reference(env, context);
         }
         if device_out != 0 {
             write(env, device_out, device)?;
         } else {
-            let released = table.release(&mut env.sys.objects, device);
-            retire(env, released);
+            calls::drop_reference(env, device);
         }
         Ok(0)
     })())
-}
-
-fn attach_context(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Error> {
-    let table = table(env);
-    let context = alloc(env, context::FACE.0)?;
-    if let Err(error) = table.attach_context(&mut env.sys.objects, context, device) {
-        free(env, context);
-        return Err(error.into());
-    }
-    table.retain_bound(&mut env.sys.objects, context)?;
-    let state = ops::object_mut(env, table, device)?
-        .device_state_mut()
-        .unwrap();
-    state.immediate = context;
-    state.flags = flags;
-    Ok(context)
-}
-
-pub(super) fn report<'a>(env: &'a Env<'_>, device: u32) -> Result<&'a Report, Error> {
-    ops::object(env, table(env), device)?
-        .report()
-        .ok_or(Error::InvalidArgument)
 }
 
 fn resource<T: Pod>(
@@ -305,77 +228,27 @@ fn resource<T: Pod>(
             array::<D3D11_SUBRESOURCE_DATA>(env, initial, resource.subresources())?
         };
         output(env, out, |env| {
-            attach_initialized_resource(env, device, resource, &initial)
+            let data = initial_data(env, resource, &initial)?;
+            calls::resource(env, device, resource, data)
         })
     })())
 }
 
-fn attach_initialized_resource(
-    env: &mut Env<'_>,
-    device: u32,
+fn initial_data(
+    env: &Env<'_>,
     resource: Resource,
     initial: &[D3D11_SUBRESOURCE_DATA],
-) -> Result<u32, Error> {
-    let data = initial
+) -> Result<Vec<Vec<u8>>, Error> {
+    initial
         .iter()
         .enumerate()
         .map(|(subresource, initial)| {
-            let (row, rows, depth) = match resource {
-                Resource::Buffer(buffer) => (buffer.size(), 1, 1),
-                Resource::Texture(texture) => {
-                    let [width, height, depth] =
-                        texture.extent(subresource as u32 % texture.levels());
-                    let format = texture.format();
-                    (
-                        width.div_ceil(u32::from(format.alignment[0]))
-                            * u32::from(format.aligned_unit_bytes),
-                        height.div_ceil(u32::from(format.alignment[1])),
-                        depth,
-                    )
-                }
-            };
-            let pitch = if rows == 1 { row } else { initial.SysMemPitch };
-            let last_row = pitch
-                .checked_mul(rows - 1)
-                .and_then(|bytes| bytes.checked_add(row))
-                .ok_or(Error::InvalidArgument)?;
-            let slice = if depth == 1 {
-                last_row
-            } else {
-                initial.SysMemSlicePitch
-            };
-            if pitch < row || slice < last_row {
-                return Err(Error::InvalidArgument);
-            }
-            let bytes = slice
-                .checked_mul(depth - 1)
-                .and_then(|bytes| bytes.checked_add(last_row))
-                .ok_or(Error::InvalidArgument)?;
-            let source = array::<u8>(env, initial.pSysMem, bytes)?;
-            let mut packed = Vec::with_capacity(row as usize * rows as usize * depth as usize);
-            for z in 0..depth {
-                for y in 0..rows {
-                    let start = (z * slice + y * pitch) as usize;
-                    packed.extend_from_slice(&source[start..start + row as usize]);
-                }
-            }
-            Ok(packed)
+            let (row, slice) = (initial.SysMemPitch, initial.SysMemSlicePitch);
+            let source = Source::new(resource, subresource as u32, row, slice)?;
+            let bytes = array::<u8>(env, initial.pSysMem, source.bytes)?;
+            Ok(source.pack(&bytes))
         })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let pointer = attach_resource(env, device, resource)?;
-    let object = table(env).get_mut(&mut env.sys.objects, pointer).unwrap();
-    if let Some(storage) = object.mapping() {
-        for (subresource, bytes) in data.iter().enumerate() {
-            storage.initialize(subresource as u32, bytes, |address, data| {
-                env.cpu
-                    .write(address, data)
-                    .map_err(|_| Error::InvalidArgument)
-            })?;
-        }
-    } else {
-        object.set_initial_data(data);
-    }
-    Ok(pointer)
+        .collect()
 }
 
 fn buffer(env: &mut Env<'_>) -> Outcome {
@@ -410,16 +283,7 @@ fn input_layout(env: &mut Env<'_>) -> Outcome {
             .collect::<Result<Vec<_>, Error>>()?;
         let signature = array::<u8>(env, bytecode, size)?;
         let layout = InputLayout::new(entries, &signature, report(env, device)?)?;
-        output(env, out, |env| {
-            let pointer = alloc(env, "ID3D11InputLayout")?;
-            if let Err(error) =
-                table(env).attach_input_layout(&mut env.sys.objects, pointer, device, layout)
-            {
-                free(env, pointer);
-                return Err(error.into());
-            }
-            Ok(pointer)
-        })
+        output(env, out, |env| calls::input_layout(env, device, layout))
     })())
 }
 
@@ -439,14 +303,7 @@ pub(super) fn semantic_name(env: &Env<'_>, pointer: u32) -> Result<Vec<u8>, Erro
 fn view<T: Pod + Into<ViewDesc>>(env: &mut Env<'_>, kind: ViewKind) -> Outcome {
     let (device, resource, desc, out) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
     status((|| {
-        let resource = table(env)
-            .canonical(&env.sys.objects, resource)
-            .ok_or(Error::InvalidArgument)?;
-        let object = ops::object(env, table(env), resource)?;
-        if object.device() != Some(device) {
-            return Err(Error::InvalidArgument);
-        }
-        let description = object.resource().ok_or(Error::InvalidArgument)?;
+        let (resource, description) = calls::viewed(env, device, resource)?;
         let desc = (desc != 0)
             .then(|| read::<T>(env, desc).map(Into::into))
             .transpose()?;
@@ -472,44 +329,13 @@ fn shader(env: &mut Env<'_>, stage: Stage, face: &str) -> Outcome {
     let (device, bytes, length, linkage, out) =
         (env.arg(0), env.arg(1), env.arg(2), env.arg(3), env.arg(4));
     status((|| {
-        validate_linkage(env, device, linkage)?;
+        calls::validate_linkage(env, device, linkage)?;
         let bytecode = array::<u8>(env, bytes, length)?;
         let shader = Shader::new(stage, &bytecode, linkage != 0, report(env, device)?)?;
-        attach_shader(env, device, out, face, shader, linkage)
+        output(env, out, |env| {
+            calls::shader(env, device, face, shader, linkage)
+        })
     })())
-}
-
-fn validate_linkage(env: &Env<'_>, device: u32, linkage: u32) -> Result<(), Error> {
-    if linkage != 0
-        && !table(env)
-            .get(&env.sys.objects, linkage)
-            .is_some_and(|object| {
-                object.device() == Some(device) && object.class_linkage().is_some()
-            })
-    {
-        return Err(Error::InvalidArgument);
-    }
-    Ok(())
-}
-
-fn attach_shader(
-    env: &mut Env<'_>,
-    device: u32,
-    out: u32,
-    face: &str,
-    shader: Shader,
-    linkage: u32,
-) -> Result<u32, Error> {
-    output(env, out, |env| {
-        let pointer = alloc(env, face)?;
-        if let Err(error) =
-            table(env).attach_shader(&mut env.sys.objects, pointer, device, shader, linkage)
-        {
-            free(env, pointer);
-            return Err(error.into());
-        }
-        Ok(pointer)
-    })
 }
 
 fn stream_output_shader(env: &mut Env<'_>) -> Outcome {
@@ -530,7 +356,7 @@ fn stream_output_shader(env: &mut Env<'_>) -> Outcome {
         if count > 512 || stride_count > 4 {
             return Err(Error::InvalidArgument);
         }
-        validate_linkage(env, device, linkage)?;
+        calls::validate_linkage(env, device, linkage)?;
         let entries = array::<D3D11_SO_DECLARATION_ENTRY>(env, entries, count)?
             .into_iter()
             .map(|entry| {
@@ -550,7 +376,9 @@ fn stream_output_shader(env: &mut Env<'_>) -> Outcome {
             &strides,
             rasterized,
         )?;
-        attach_shader(env, device, out, "ID3D11GeometryShader", shader, linkage)
+        output(env, out, |env| {
+            calls::shader(env, device, "ID3D11GeometryShader", shader, linkage)
+        })
     })())
 }
 
@@ -690,16 +518,11 @@ fn feature_level(env: &mut Env<'_>) -> Outcome {
 }
 
 fn creation_flags(env: &mut Env<'_>) -> Outcome {
-    status(device_state(env).map(|state| state.flags))
+    status(calls::state(env, env.arg(0)).map(|state| state.flags))
 }
 
 fn removed_reason(env: &mut Env<'_>) -> Outcome {
-    call((|| {
-        device_state(env)?;
-        #[cfg(feature = "gpu")]
-        gpu::check(env.ext)?;
-        Ok(())
-    })())
+    call(calls::removed_reason(env, env.arg(0)))
 }
 
 fn immediate_context(env: &mut Env<'_>) -> Outcome {
@@ -708,26 +531,11 @@ fn immediate_context(env: &mut Env<'_>) -> Outcome {
 
 fn set_exception_mode(env: &mut Env<'_>) -> Outcome {
     let (device, flags) = (env.arg(0), env.arg(1));
-    call((|| {
-        if flags & !1 != 0 {
-            return Err(Error::InvalidArgument);
-        }
-        let state = ops::object_mut(env, table(env), device)?
-            .device_state_mut()
-            .ok_or(Error::InvalidArgument)?;
-        state.exception_mode = flags;
-        Ok(())
-    })())
+    call(calls::set_exception_mode(env, device, flags))
 }
 
 fn exception_mode(env: &mut Env<'_>) -> Outcome {
-    status(device_state(env).map(|state| state.exception_mode))
-}
-
-fn device_state<'a>(env: &'a Env<'_>) -> Result<&'a super::super::object::Device, Error> {
-    ops::object(env, table(env), env.arg(0))?
-        .device_state()
-        .ok_or(Error::InvalidArgument)
+    status(calls::state(env, env.arg(0)).map(|state| state.exception_mode))
 }
 
 #[cfg(not(feature = "gpu"))]
@@ -780,7 +588,6 @@ fn create_predicate(env: &mut Env<'_>) -> Outcome {
 }
 
 fn new_query(env: &mut Env<'_>, predicate: bool) -> Outcome {
-    use super::super::object::query::Query;
     let (device, desc, out) = (env.arg(0), env.arg(1), env.arg(2));
     status((|| {
         report(env, device)?;
@@ -790,16 +597,7 @@ fn new_query(env: &mut Env<'_>, predicate: bool) -> Outcome {
         } else {
             "ID3D11Query"
         };
-        output(env, out, |env| {
-            let pointer = alloc(env, face)?;
-            if let Err(error) =
-                table(env).attach_query(&mut env.sys.objects, pointer, device, query)
-            {
-                free(env, pointer);
-                return Err(error.into());
-            }
-            Ok(pointer)
-        })
+        output(env, out, |env| calls::query(env, device, face, query))
     })())
 }
 
@@ -863,64 +661,16 @@ pub(super) const MULTITHREAD: (&str, &[Slot]) = (
     ],
 );
 
-fn attach_multithread(env: &mut Env<'_>, device: u32, flags: u32) -> Result<(), Error> {
-    use adv_abi::gfx_iids::{IID_ID3D10MULTITHREAD, IID_ID3D11MULTITHREAD};
-    let face = alloc(env, MULTITHREAD.0)?;
-    let table = table(env);
-    table.register_faces(
-        &mut env.sys.objects,
-        device,
-        face,
-        &[IID_ID3D11MULTITHREAD, IID_ID3D10MULTITHREAD],
-    );
-    let handle = env.sys.objects.insert(adv_machine::Object::Mutex {
-        owner: None,
-        recursion: 0,
-    });
-    let state = table
-        .get_mut(&mut env.sys.objects, device)
-        .unwrap()
-        .device_state_mut()
-        .unwrap();
-    state.thread_lock = handle;
-    state.multithreaded = flags & 1 == 0;
-    Ok(())
-}
-
 fn enter(env: &mut Env<'_>) -> Outcome {
-    match device_state(env) {
-        Ok(state) => Outcome::block_then_return(
-            adv_machine::Wait::Object {
-                handle: state.thread_lock,
-                deadline: None,
-            },
-            0,
-        ),
-        Err(error) => Outcome::Return(error.hresult()),
-    }
+    calls::enter(env, env.arg(0))
 }
 fn leave(env: &mut Env<'_>) -> Outcome {
-    call((|| {
-        let mutex = device_state(env)?.thread_lock;
-        if matches!(env.sys.objects.get(mutex), Some(adv_machine::Object::Mutex { owner: Some(owner), .. }) if *owner == env.context)
-        {
-            env.sys.release_mutex(mutex);
-        }
-        Ok(())
-    })())
+    call(calls::leave(env, env.arg(0)))
 }
 fn set_protected(env: &mut Env<'_>) -> Outcome {
-    let (pointer, value) = (env.arg(0), env.arg(1) != 0);
-    status((|| {
-        let state = ops::object_mut(env, table(env), pointer)?
-            .device_state_mut()
-            .ok_or(Error::InvalidArgument)?;
-        Ok(u32::from(std::mem::replace(
-            &mut state.multithreaded,
-            value,
-        )))
-    })())
+    let (device, value) = (env.arg(0), env.arg(1) != 0);
+    status(calls::set_protected(env, device, value).map(u32::from))
 }
 fn protected(env: &mut Env<'_>) -> Outcome {
-    status(device_state(env).map(|state| u32::from(state.multithreaded)))
+    status(calls::state(env, env.arg(0)).map(|state| u32::from(state.multithreaded)))
 }

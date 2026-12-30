@@ -1,28 +1,74 @@
 //! Vtable AddRef/Release stay in guest code above zero. CAS loops preserve
 //! concurrent x86 semantics; the original handler owns zero/overflow edges.
+//!
+//! Each stub has a 32-bit stdcall form, installed here, and a Microsoft x64
+//! form, which [`win64`] hands to a 64-bit process. The x64 forms take `this`
+//! in RCX, find the counter address at `[rcx+8]`
+//! ([`adv_abi::com::InterfaceLayout::Win64`]) and return with a plain `ret`.
+//! They change only RAX, RDX and R8, so the host still finds `this` in RCX.
 use adv_abi::{GuestCode, Registry};
 
-pub(crate) fn install(registry: &mut Registry, module: &str) {
-    let names: Vec<_> = registry
-        .registered()
-        .filter(|(m, n, _)| *m == module && (n.ends_with("::AddRef") || n.ends_with("::Release")))
-        .map(|(_, n, _)| n.to_owned())
-        .collect();
-    for name in names {
-        registry.set_guest(
-            module,
-            &name,
-            match (
-                module == "dsound.dll" || module == "quartz.dll",
-                name.ends_with("::AddRef"),
-            ) {
-                (true, true) => &AUDIO_ADDREF,
-                (true, false) => &AUDIO_RELEASE,
-                (false, true) => &ADDREF,
-                (false, false) => &RELEASE,
-            },
-        );
+/// Where the x64 audio stubs find the machine-private word that marks a thread
+/// as using audio, as an offset from the GS base. The last pointer of the
+/// two-page TEB lies past every Windows field, like `fs:[0xffc]` on x86. A null
+/// pointer there sends the call to the host.
+pub const TEB64_AUDIO_GUEST: u32 = 0x1ff8;
+
+struct Stubs {
+    add_ref: &'static GuestCode,
+    release: &'static GuestCode,
+}
+
+static X86: Stubs = Stubs {
+    add_ref: &ADDREF,
+    release: &RELEASE,
+};
+static X86_AUDIO: Stubs = Stubs {
+    add_ref: &AUDIO_ADDREF,
+    release: &AUDIO_RELEASE,
+};
+static X64: Stubs = Stubs {
+    add_ref: &ADDREF64,
+    release: &RELEASE64,
+};
+static X64_AUDIO: Stubs = Stubs {
+    add_ref: &AUDIO_ADDREF64,
+    release: &AUDIO_RELEASE64,
+};
+
+impl Stubs {
+    /// The stub for the method `name`, if it counts references.
+    fn get(&self, name: &str) -> Option<&'static GuestCode> {
+        if name.ends_with("::AddRef") {
+            Some(self.add_ref)
+        } else if name.ends_with("::Release") {
+            Some(self.release)
+        } else {
+            None
+        }
     }
+}
+
+/// Whether reference calls into `module` count as audio work.
+fn audio(module: &str) -> bool {
+    matches!(module, "dsound.dll" | "quartz.dll")
+}
+
+pub(crate) fn install(registry: &mut Registry, module: &str) {
+    let stubs = if audio(module) { &X86_AUDIO } else { &X86 };
+    let methods: Vec<_> = registry
+        .registered()
+        .filter(|(m, ..)| *m == module)
+        .filter_map(|(_, name, _)| Some((name.to_owned(), stubs.get(name)?)))
+        .collect();
+    for (name, stub) in methods {
+        registry.set_guest(module, &name, stub);
+    }
+}
+
+/// The x64 stub for the COM method `name` of `module`, if it counts references.
+pub fn win64(module: &str, name: &str) -> Option<&'static GuestCode> {
+    if audio(module) { &X64_AUDIO } else { &X64 }.get(name)
 }
 
 // .intel_syntax noprefix
@@ -108,3 +154,93 @@ static AUDIO_RELEASE: GuestCode = GuestCode {
     host: &[50],
     links: &[],
 };
+
+// .intel_syntax noprefix
+// .code64
+//  mov rdx,[rcx+8]
+//  test rdx,rdx
+//  jz host
+// again:
+//  mov eax,[rdx]
+//  test eax,eax
+//  jz host
+//  cmp eax,[rdx+4]
+//  jae host
+//  lea r8d,[rax+1]
+//  lock cmpxchg [rdx],r8d
+//  jne again
+//  mov eax,r8d
+//  ret
+// host:
+//  .byte 0xe9
+//  .long 0
+//
+static ADDREF64: GuestCode = GuestCode {
+    code: &[
+        0x48, 0x8b, 0x51, 0x8, 0x48, 0x85, 0xd2, 0x74, 0x1a, 0x8b, 0x2, 0x85, 0xc0, 0x74, 0x14,
+        0x3b, 0x42, 0x4, 0x73, 0xf, 0x44, 0x8d, 0x40, 0x1, 0xf0, 0x44, 0xf, 0xb1, 0x2, 0x75, 0xea,
+        0x44, 0x89, 0xc0, 0xc3, 0xe9, 0x0, 0x0, 0x0, 0x0,
+    ],
+    host: &[36],
+    links: &[],
+};
+
+// .intel_syntax noprefix
+// .code64
+//  mov rdx,[rcx+8]
+//  test rdx,rdx
+//  jz host
+// again:
+//  mov eax,[rdx]
+//  cmp eax,1
+//  jbe host
+//  lea r8d,[rax-1]
+//  lock cmpxchg [rdx],r8d
+//  jne again
+//  mov eax,r8d
+//  ret
+// host:
+//  .byte 0xe9
+//  .long 0
+//
+static RELEASE64: GuestCode = GuestCode {
+    code: &[
+        0x48, 0x8b, 0x51, 0x8, 0x48, 0x85, 0xd2, 0x74, 0x16, 0x8b, 0x2, 0x83, 0xf8, 0x1, 0x76, 0xf,
+        0x44, 0x8d, 0x40, 0xff, 0xf0, 0x44, 0xf, 0xb1, 0x2, 0x75, 0xee, 0x44, 0x89, 0xc0, 0xc3,
+        0xe9, 0x0, 0x0, 0x0, 0x0,
+    ],
+    host: &[32],
+    links: &[],
+};
+
+const SLOT: [u8; 4] = TEB64_AUDIO_GUEST.to_le_bytes();
+
+// The audio forms first mark the thread, then continue as above:
+//  mov rdx,gs:[TEB64_AUDIO_GUEST]
+//  test rdx,rdx
+//  jz host
+//  mov dword ptr [rdx],1
+static AUDIO_ADDREF64: GuestCode = GuestCode {
+    code: &[
+        0x65, 0x48, 0x8b, 0x14, 0x25, SLOT[0], SLOT[1], SLOT[2], SLOT[3], 0x48, 0x85, 0xd2, 0x74,
+        0x29, 0xc7, 0x2, 0x1, 0x0, 0x0, 0x0, 0x48, 0x8b, 0x51, 0x8, 0x48, 0x85, 0xd2, 0x74, 0x1a,
+        0x8b, 0x2, 0x85, 0xc0, 0x74, 0x14, 0x3b, 0x42, 0x4, 0x73, 0xf, 0x44, 0x8d, 0x40, 0x1, 0xf0,
+        0x44, 0xf, 0xb1, 0x2, 0x75, 0xea, 0x44, 0x89, 0xc0, 0xc3, 0xe9, 0x0, 0x0, 0x0, 0x0,
+    ],
+    host: &[56],
+    links: &[],
+};
+
+static AUDIO_RELEASE64: GuestCode = GuestCode {
+    code: &[
+        0x65, 0x48, 0x8b, 0x14, 0x25, SLOT[0], SLOT[1], SLOT[2], SLOT[3], 0x48, 0x85, 0xd2, 0x74,
+        0x25, 0xc7, 0x2, 0x1, 0x0, 0x0, 0x0, 0x48, 0x8b, 0x51, 0x8, 0x48, 0x85, 0xd2, 0x74, 0x16,
+        0x8b, 0x2, 0x83, 0xf8, 0x1, 0x76, 0xf, 0x44, 0x8d, 0x40, 0xff, 0xf0, 0x44, 0xf, 0xb1, 0x2,
+        0x75, 0xee, 0x44, 0x89, 0xc0, 0xc3, 0xe9, 0x0, 0x0, 0x0, 0x0,
+    ],
+    host: &[52],
+    links: &[],
+};
+
+#[cfg(test)]
+mod tests;

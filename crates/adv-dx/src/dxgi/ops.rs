@@ -9,6 +9,8 @@ use adv_abi::{Env, Outcome};
 use adv_cpu::backend::GuestExt;
 use adv_machine::Wait;
 
+pub(super) mod swap_chain;
+
 impl From<QueryError> for Error {
     fn from(error: QueryError) -> Self {
         match error {
@@ -43,7 +45,7 @@ impl FactoryOrigin {
     }
 }
 
-pub(super) const ADAPTER_INTERFACES: [Iid; 5] = [
+const ADAPTER_INTERFACES: [Iid; 5] = [
     IID_IDXGIADAPTER,
     IID_IDXGIADAPTER1,
     IID_IDXGIADAPTER2,
@@ -312,6 +314,20 @@ pub(super) fn enum_adapter(
     )
 }
 
+/// [`enum_adapter`] for a caller that names the interface it wants, which is
+/// refused before a missing adapter.
+pub(super) fn enum_adapter_as(
+    env: &mut Env<'_>,
+    factory: u32,
+    adapter: Result<Adapter, Error>,
+    iid: Iid,
+) -> Result<u32, Error> {
+    if !ADAPTER_INTERFACES.contains(&iid) && !matches!(iid, IID_IDXGIOBJECT | IUNKNOWN) {
+        return Err(Error::NoInterface);
+    }
+    enum_adapter(env, factory, adapter?)
+}
+
 pub(super) fn enum_output(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, Error> {
     if index != 0 || adapter(env, this)? != Adapter::Hardware || display(env).is_none() {
         return Err(Error::NotFound);
@@ -331,6 +347,18 @@ pub(super) fn adapter(env: &Env<'_>, this: u32) -> Result<Adapter, Error> {
 
 pub(super) fn adapter_desc(env: &Env<'_>, this: u32) -> Result<DXGI_ADAPTER_DESC2, Error> {
     Ok(adapter(env, this)?.description(&env.ext.get::<State>().provider.adapter))
+}
+
+pub(super) fn adapter_at(index: u32) -> Result<Adapter, Error> {
+    ADAPTERS.get(index as usize).copied().ok_or(Error::NotFound)
+}
+
+/// Every preference of `DXGI_GPU_PREFERENCE` keeps the enumeration order.
+pub(super) fn adapter_by_preference(index: u32, preference: u32) -> Result<Adapter, Error> {
+    match preference {
+        0..=2 => adapter_at(index),
+        _ => Err(Error::InvalidArgument),
+    }
 }
 
 pub(super) fn adapter_by_luid(env: &Env<'_>, luid: u64) -> Result<Adapter, Error> {
