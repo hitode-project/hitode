@@ -2,6 +2,9 @@
 //! loaded (that is the OS layer's job): initializers to run before the entry point, static
 //! TLS templates for every new context, and where images lie for diagnostics.
 
+#[path = "amd64/mod.rs"]
+pub mod amd64;
+
 /// A guest function to call during process (or LoadLibrary) initialization.
 #[derive(Clone, Debug)]
 pub struct InitCall {

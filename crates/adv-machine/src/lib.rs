@@ -12,6 +12,7 @@
 //! * Proved computation can run concurrently. The execution owner admits it from
 //!   saved contexts and drains it before entering ordinary guest code or services.
 
+pub use process::amd64;
 pub mod clock;
 mod computation;
 pub mod exception;
