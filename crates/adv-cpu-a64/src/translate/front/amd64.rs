@@ -227,14 +227,19 @@ pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
     insns
 }
 
-/// Include implicit writes (MUL, CMPXCHG), conditional definitions and
-/// subregister aliases when proving a loop address invariant.
-pub(crate) fn written_gprs(insns: &[Instruction]) -> [bool; 16] {
+/// Track full-register clobbers (including implicit writes) separately
+/// from definite dword definitions. Intersect facts at forward joins.
+pub(crate) fn gpr_facts(insns: &[Instruction]) -> (u16, Vec<u16>) {
     use iced_x86::{InstructionInfoFactory, OpAccess};
-    let mut writes = [false; 16];
-    let mut info = InstructionInfoFactory::new();
-    for i in insns {
-        for used in info.info(i).used_registers() {
+    let mut written = 0;
+    let mut zero = 0;
+    let mut before = vec![u16::MAX; insns.len()];
+    let mut factory = InstructionInfoFactory::new();
+    for (n, i) in insns.iter().enumerate() {
+        zero &= before[n];
+        before[n] = zero;
+        let info = factory.info(i);
+        for used in info.used_registers() {
             if used.register().is_gpr()
                 && matches!(
                     used.access(),
@@ -244,9 +249,28 @@ pub(crate) fn written_gprs(insns: &[Instruction]) -> [bool; 16] {
                         | OpAccess::ReadCondWrite
                 )
             {
-                writes[used.register().full_register().number()] = true;
+                let bit = 1 << gpr(used.register()).index;
+                written |= bit;
+                zero &= !bit;
             }
         }
+        for op in 0..i.op_count() {
+            let r = i.op_register(op);
+            if i.op_kind(op) == K::Register
+                && r.is_gpr32()
+                && !matches!(i.mnemonic(), M::Bsf | M::Bsr)
+                && matches!(info.op_access(op), OpAccess::Write | OpAccess::ReadWrite)
+            {
+                zero |= 1 << gpr(r).index;
+            }
+        }
+        if (i.is_jcc_short_or_near() || i.mnemonic() == M::Jmp)
+            && let Some(to) = insns
+                .iter()
+                .position(|j| j.ip() == i.near_branch_target() && j.ip() > i.ip())
+        {
+            before[to] &= zero;
+        }
     }
-    writes
+    (written, before)
 }

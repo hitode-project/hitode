@@ -4,7 +4,7 @@ use super::{
     abi::{self, EA, FUEL, NEXT, RSP, RUN, imm, r},
     fault::Site,
     flags,
-    lower::Lower,
+    lower::{Lower, Window},
     shadow, tier2,
 };
 use crate::{
@@ -14,9 +14,8 @@ use crate::{
         Shift::Lsl,
         Size::{W, X},
     },
-    translate::front::amd64::{Instruction, K, M, R, gpr, width},
+    translate::front::amd64::{Instruction, K, M, R, gpr, gpr_facts, width},
 };
-use adv_cpu_core::amd64::NativeAperture;
 use std::mem::offset_of;
 
 pub(super) struct Link {
@@ -122,8 +121,8 @@ impl Proof {
         let (Some(w), Some((min, max))) = (l.window, self.range) else {
             return;
         };
-        let start = w.guest_base().0 as i128;
-        let end = (start + w.width() as i128 - 1).min(u64::MAX as i128);
+        let start = w.base as i128;
+        let end = (start + w.width as i128 - 1).min(u64::MAX as i128);
         let lo = (start - min as i128).max(0);
         let hi = (end - max as i128).min(u64::MAX as i128);
         if lo > hi {
@@ -162,7 +161,7 @@ fn edge(a: &mut Asm, edges: &mut Vec<Edge>, target: u64, call: bool) {
 
 pub(super) fn compile(
     insns: &[Instruction],
-    window: Option<&NativeAperture>,
+    window: Option<Window>,
     features: adv_cpu_core::HostFeatures,
     optimize: bool,
     counter: usize,
@@ -177,11 +176,11 @@ pub(super) fn compile(
     let end = a.label();
     let indirect = a.label();
     let slow = a.label();
-    abi::enter(&mut a, window.map_or(0, |w| w.guest_base().0));
+    abi::enter(&mut a, window.map_or(0, |w| w.base));
     let entry = a.offset();
     let mut l = Lower {
         a,
-        window,
+        window: window.as_ref(),
         sites: vec![],
         accesses: vec![],
         slow,
@@ -190,8 +189,10 @@ pub(super) fn compile(
         fp_armed: false,
         stack_offset: None,
         dead_flags: false,
+        zero_upper: 0,
         features,
     };
+    let (written, zero_upper) = gpr_facts(insns);
     let demands = flags::analyze(insns, optimize);
     let mut taken_flags = Vec::new();
     let latch = demands.last().unwrap();
@@ -205,7 +206,7 @@ pub(super) fn compile(
     l.a.emit(a::cmp_imm(X, FUEL, count, false));
     l.a.b_cond(Cond::Lo, exhausted);
     proof.check(&mut l);
-    let pairs = optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, checked));
+    let pairs = optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, checked, written));
     if insns.iter().any(super::fp::needs_control) {
         super::fp::preheader(&mut l.a, (!checked).then_some(slow));
         l.fp_armed = !checked;
@@ -256,6 +257,7 @@ pub(super) fn compile(
         }
         l.a.bind(labels[n]);
         l.rip = i.ip();
+        l.zero_upper = zero_upper[n];
         l.elide = proof.elide[n];
         l.stack_offset = proof.stack[n];
         if let Some(pairs) = &pairs {
@@ -311,8 +313,8 @@ pub(super) fn compile(
         match i.mnemonic() {
             _ if fusion.is_some() || direct => l.fast_alu(
                 i,
-                fusion.is_some(),
-                fusion.is_some_and(|f| f.taken || f.fallthrough),
+                fusion.is_some_and(|f| !f.zero_branch),
+                fusion.is_some_and(|f| !f.zero_branch && (f.taken || f.fallthrough)),
             ),
             _ if i.is_jcc_short_or_near() && demand.condition.is_some() => {
                 let to = insns
@@ -331,9 +333,20 @@ pub(super) fn compile(
                     taken_flags.push((cold, n, to));
                     cold
                 };
-                l.a.b_cond(demand.condition.unwrap(), dest);
+                let condition = demand.condition.unwrap();
+                if demand.zero_branch {
+                    let reg = gpr(insns[n - 1].op0_register());
+                    l.a.cbz(
+                        if reg.bits == 64 { X } else { W },
+                        condition == Cond::Ne,
+                        abi::pinned(reg.index),
+                        dest,
+                    );
+                } else {
+                    l.a.b_cond(condition, dest);
+                }
                 if demand.fallthrough {
-                    l.materialize(&insns[n - 1]);
+                    l.materialize(&insns[n - 1], demands[n].zero_branch);
                 }
             }
             _ if let Some(cond) = demand.condition => {
@@ -352,7 +365,7 @@ pub(super) fn compile(
                     }
                 }
                 if demand.fallthrough {
-                    l.materialize(&insns[n - 1]);
+                    l.materialize(&insns[n - 1], demands[n].zero_branch);
                 }
             }
             _ if skip => {
@@ -534,7 +547,7 @@ pub(super) fn compile(
     for (cold, n, to) in taken_flags {
         l.a.bind(cold);
         if demands[n].taken {
-            l.materialize(&insns[n - 1]);
+            l.materialize(&insns[n - 1], demands[n].zero_branch);
         }
         if let Some(to) = to {
             l.a.b(to)
@@ -544,7 +557,7 @@ pub(super) fn compile(
     }
     if lazy_latch {
         l.a.bind(loop_stop);
-        l.materialize(&insns[insns.len() - 2]);
+        l.materialize(&insns[insns.len() - 2], latch.zero_branch);
         l.a.b(exhausted);
     }
     let mut links = vec![];

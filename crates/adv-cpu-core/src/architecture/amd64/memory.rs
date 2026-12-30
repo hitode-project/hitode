@@ -345,6 +345,8 @@ pub struct GuestAddressSpace {
     version: u64,
     dirty_code_pages: FxHashSet<u64>,
     tlb: Box<NativeTlb>,
+    #[cfg(feature = "testing")]
+    pub lease_page_checks: usize,
 }
 
 fn slot(address: u64) -> usize {
@@ -364,6 +366,8 @@ impl GuestAddressSpace {
             code_generation: 0,
             version: 0,
             dirty_code_pages: FxHashSet::default(),
+            #[cfg(feature = "testing")]
+            lease_page_checks: 0,
             tlb: Box::new(NativeTlb {
                 read: [INVALID; TLB_LEN],
                 write: [INVALID; TLB_LEN],
@@ -413,6 +417,67 @@ impl GuestAddressSpace {
         if write {
             self.tlb.write[n] = slot;
         }
+    }
+
+    /// Lend the checked aperture alias and a frozen sparse TLB to a split
+    /// native loop. Host granules can mix guest permissions, so the protected
+    /// view alone cannot guarantee a fault-free access even after validation.
+    ///
+    /// # Safety
+    /// All accesses must stay within the supplied grants. Workers must use
+    /// single-page operands and disjoint writes, and finish before `run`
+    /// returns (including on unwind). Neither pointer may escape the lease.
+    #[cfg(unix)]
+    pub unsafe fn with_native_lease<T>(
+        &mut self,
+        grants: &[(Range<u64>, Access)],
+        run: impl FnOnce(usize, *const NativeTlb) -> T,
+    ) -> Option<T> {
+        let mut slots = [u64::MAX; TLB_LEN];
+        let mut sparse = false;
+        for (range, access) in grants {
+            let len = range.end.checked_sub(range.start)?;
+            if len == 0 || *access == Access::Execute {
+                return None;
+            }
+            let last = last_address(range.start, len).ok()?;
+            for vpn in (range.start >> 12)..=(last >> 12) {
+                #[cfg(feature = "testing")]
+                {
+                    self.lease_page_checks += 1;
+                }
+                let address = vpn << 12;
+                let page = self.page(address)?;
+                if !page.permissions.allows(*access)
+                    || *access == Access::Write && page.code_lines != 0
+                {
+                    return None;
+                }
+                match page.bytes {
+                    Bytes::Shared(..) => return None,
+                    Bytes::Alias(_) => {}
+                    Bytes::Private(_) => {
+                        let slot = &mut slots[vpn as usize & (TLB_LEN - 1)];
+                        if *slot != u64::MAX && *slot != vpn {
+                            return None;
+                        }
+                        *slot = vpn;
+                        sparse = true;
+                    }
+                }
+            }
+        }
+        // A refused lease must leave the serial path's hot TLB entries intact.
+        if sparse {
+            for vpn in slots.into_iter().filter(|&vpn| vpn != u64::MAX) {
+                self.fill_tlb(vpn << 12);
+            }
+        }
+        let base = self
+            .aperture
+            .as_ref()
+            .map_or(0, |w| w.host_base() + w.width + w.guard);
+        Some(run(base, self.native_tlb()))
     }
 
     /// Enter translated code with the protected view. The checked write

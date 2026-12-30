@@ -50,14 +50,8 @@ impl Fiber {
             low: self.bounds.start,
             high: self.bounds.end,
             counters,
-            fp: super::fp::Control::new(state.mxcsr, features),
-            gs_base: state.gs_base,
-            fs_base: state.fs_base,
             ibt,
-            tlb,
-            memory: std::ptr::null_mut(),
-            bytes: [0; 16],
-            remaining: 0,
+            ..Runtime::slice(state, tlb, features)
         }
     }
     pub fn finish(&mut self, runtime: Runtime) {
@@ -82,6 +76,30 @@ pub(super) struct Runtime {
     pub fs_base: u64,
     ibt: *const Target,
 }
+impl Runtime {
+    pub fn slice(
+        state: &adv_cpu_core::amd64::Amd64State,
+        tlb: *const adv_cpu_core::amd64::NativeTlb,
+        features: adv_cpu_core::HostFeatures,
+    ) -> Self {
+        Self {
+            top: std::ptr::null_mut(),
+            limit: std::ptr::null(),
+            low: 0,
+            high: 0,
+            counters: std::ptr::null_mut(),
+            tlb,
+            memory: std::ptr::null_mut(),
+            bytes: [0; 16],
+            remaining: 0,
+            fp: super::fp::Control::new(state.mxcsr, features),
+            gs_base: state.gs_base,
+            fs_base: state.fs_base,
+            ibt: std::ptr::null(),
+        }
+    }
+}
+
 const TOP: u32 = offset_of!(Runtime, top) as u32;
 const LIMIT: u32 = offset_of!(Runtime, limit) as u32;
 const LOW: u32 = offset_of!(Runtime, low) as u32;

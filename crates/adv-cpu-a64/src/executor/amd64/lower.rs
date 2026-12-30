@@ -16,9 +16,27 @@ use crate::{
 use adv_cpu_core::amd64::NativeAperture;
 use std::mem::offset_of;
 
+/// Translation needs only geometry, never the owner's mappings.
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub base: u64,
+    pub width: usize,
+    pub guard_end: usize,
+}
+
+impl From<&NativeAperture> for Window {
+    fn from(w: &NativeAperture) -> Self {
+        Self {
+            base: w.guest_base().0,
+            width: w.width(),
+            guard_end: w.guard_offsets().end,
+        }
+    }
+}
+
 pub(super) struct Lower<'a> {
     pub a: Asm,
-    pub window: Option<&'a NativeAperture>,
+    pub window: Option<&'a Window>,
     pub sites: Vec<Site>,
     pub accesses: Vec<super::memory::Access>,
     pub slow: Label,
@@ -27,6 +45,7 @@ pub(super) struct Lower<'a> {
     pub fp_armed: bool,
     pub stack_offset: Option<i64>,
     pub dead_flags: bool,
+    pub zero_upper: u16,
     pub features: adv_cpu_core::HostFeatures,
 }
 
@@ -35,7 +54,7 @@ impl Lower<'_> {
         let source = abi::pinned(reg.index);
         if reg.bits < 32 {
             self.a.emit(a::ubfx(X, to, source, reg.shift, reg.bits))
-        } else if source != to || reg.bits == 32 {
+        } else if source != to || reg.bits == 32 && self.zero_upper & (1 << reg.index) == 0 {
             self.a
                 .emit(a::mov(if reg.bits == 32 { W } else { X }, to, source))
         }
@@ -102,12 +121,12 @@ impl Lower<'_> {
         let Some(window) = self.window else {
             return false;
         };
-        let base = window.guest_base().0;
+        let base = window.base;
         let covers = |lo: u64, hi: u64| {
             lo >= base
                 && hi
                     .checked_add(bytes as u64 - 1)
-                    .is_some_and(|last| last - base < window.guard_offsets().end as u64)
+                    .is_some_and(|last| last - base < window.guard_end as u64)
         };
         if matches!(i.memory_segment(), R::GS | R::FS) {
             return false;
@@ -252,8 +271,10 @@ impl Lower<'_> {
             } else {
                 let dst = abi::pinned(gpr(i.op0_register()).index);
                 if i.op1_kind() == K::Memory
-                    && self.elide
-                    && i.memory_base().is_gpr64()
+                    && (self.elide || self.proven(i, bytes))
+                    && (i.memory_base().is_gpr64()
+                        || i.memory_base().is_gpr32()
+                            && self.zero_upper & (1 << gpr(i.memory_base()).index) != 0)
                     && i.memory_index() == R::None
                     && i.memory_displacement64() == 0
                     && !matches!(i.memory_segment(), R::FS | R::GS)
@@ -273,6 +294,11 @@ impl Lower<'_> {
         }
         let bits = width(i);
         let op = i.mnemonic();
+        if op == M::Movzx && bits >= 32 {
+            // UBFX and byte/halfword loads already zero the whole destination.
+            self.source(i, 1, abi::pinned(gpr(i.op0_register()).index));
+            return;
+        }
         if matches!(op, M::Movzx | M::Movsx | M::Movsxd) {
             self.source(i, 1, r(1));
             if op != M::Movzx {

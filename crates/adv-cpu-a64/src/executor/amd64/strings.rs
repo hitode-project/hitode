@@ -1,16 +1,18 @@
 //! One element commits only after both accesses. REPE/REPNE leave the
 //! original flags live until the last successful comparison.
 use super::{
-    abi::{EA, FLAGS, FUEL, RUN, pinned, r},
+    abi::{BASE, EA, FLAGS, FUEL, PTR, RUN, pinned, r},
     lower::Lower,
     shadow::Runtime,
 };
 use crate::{
     asm::Label,
     encode::{
-        self as a, Cond,
+        self as a, Cond, Index,
         Shift::Lsl,
         Size::{W, X},
+        VReg,
+        VSize::Q,
     },
     translate::front::amd64::{Instruction, K, M, R},
 };
@@ -52,8 +54,15 @@ impl Lower<'_> {
         let done = self.a.label();
         let last = self.a.label();
         let head = self.a.label();
+        let mut bulk = None;
         if repeat {
             self.a.cbz(size, false, cx, done);
+            if size == X
+                && matches!(i.mnemonic(), M::Movsb | M::Movsq | M::Stosb | M::Stosq)
+                && !matches!(i.memory_segment(), R::FS | R::GS)
+            {
+                bulk = Some(self.bulk(src, bytes, done, exhausted));
+            }
         }
         self.a.emit_all(&[
             a::movz(X, r(5), bytes as u16, 0),
@@ -109,6 +118,9 @@ impl Lower<'_> {
             }
             self.a.cbz(X, false, FUEL, exhausted);
             self.a.emit(a::sub_imm(X, FUEL, FUEL, 1, false));
+            if let Some(block) = bulk {
+                self.a.cbz(W, true, r(4), block);
+            }
             self.a.b(head);
         }
         self.a.bind(last);
@@ -116,5 +128,97 @@ impl Lower<'_> {
             self.alu(M::Cmp, bytes * 8);
         }
         self.a.bind(done);
+    }
+
+    // Both pairs stay on one guest page. An inaccessible direct mapping
+    // lands at the first uncommitted scalar element with RCX and fuel intact.
+    fn bulk_page(&mut self, write: bool, copy: bool, scalar: Label, crossing: Label) {
+        let sparse = self.a.label();
+        let ready = self.a.label();
+        self.a.emit_all(&[
+            a::mov(X, EA, pinned(if write { 7 } else { 6 })),
+            a::and_imm(X, r(6), EA, 4095),
+            a::cmp_imm(X, r(6), 4096 - 64, false),
+        ]);
+        self.a.b_cond(Cond::Hi, crossing);
+        self.aperture(sparse);
+        self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+        self.a.b(ready);
+        self.a.bind(sparse);
+        self.sparse_pointer(write, scalar);
+        self.a.bind(ready);
+        let pair = if write { a::stp_v } else { a::ldp_v };
+        let vector = |n| VReg::new(if copy { n } else { 0 });
+        for n in [0, 2] {
+            self.access(
+                pair(
+                    Q,
+                    Index::Offset,
+                    vector(n),
+                    vector(n + 1),
+                    PTR,
+                    i32::from(n) * 16,
+                ),
+                64,
+            );
+            self.sites.last_mut().unwrap().checked = Some(scalar);
+        }
+    }
+
+    fn bulk(&mut self, copy: bool, bytes: u32, done: Label, exhausted: Label) -> Label {
+        let (cx, si, di) = (pinned(1), pinned(6), pinned(7));
+        let elements = 64 / bytes;
+        let scalar = self.a.label();
+        let crossing = self.a.label();
+        let head = self.a.label();
+        self.a.tbz(true, FLAGS, 10, scalar);
+        if copy {
+            // Compare the distance in elements to avoid count * width overflow.
+            self.a.emit_all(&[
+                a::subs(X, r(0), si, di, Lsl, 0),
+                a::sub(X, r(1), di, si, Lsl, 0),
+                a::csel(X, r(0), r(0), r(1), Cond::Hs),
+                a::cmp(X, cx, r(0), a::Shift::Lsr, bytes.trailing_zeros()),
+            ]);
+            self.a.b_cond(Cond::Hi, scalar);
+        } else {
+            self.a.emit(a::vdup(
+                a::Arr::new(bytes.trailing_zeros(), true),
+                VReg::new(0),
+                pinned(0),
+            ));
+        }
+        self.a.bind(head);
+        self.a.emit(a::cmp_imm(X, cx, elements, false));
+        self.a.b_cond(Cond::Lo, scalar);
+        // The entry has already charged the first element.
+        self.a.emit(a::cmp_imm(X, FUEL, elements - 1, false));
+        self.a.b_cond(Cond::Lo, scalar);
+        if copy {
+            self.bulk_page(false, true, scalar, crossing);
+        }
+        self.bulk_page(true, copy, scalar, crossing);
+        if copy {
+            self.a.emit(a::add_imm(X, si, si, 64, false));
+        }
+        self.a.emit_all(&[
+            a::add_imm(X, di, di, 64, false),
+            a::sub_imm(X, cx, cx, elements, false),
+            a::sub_imm(X, FUEL, FUEL, elements - 1, false),
+        ]);
+        self.a.cbz(X, false, cx, done);
+        self.a.cbz(X, false, FUEL, exhausted);
+        self.a.emit(a::sub_imm(X, FUEL, FUEL, 1, false));
+        self.a.b(head);
+        // A slice can begin one element short of a page boundary. Return
+        // to the block loop after crossing it, without retrying faults.
+        let setup = self.a.label();
+        self.a.bind(crossing);
+        self.a.emit(a::movz(W, r(4), 1, 0));
+        self.a.b(setup);
+        self.a.bind(scalar);
+        self.a.emit(a::movz(W, r(4), 0, 0));
+        self.a.bind(setup);
+        head
     }
 }

@@ -21,6 +21,43 @@ fn with_window(code: &[u8], width: usize) -> Amd64Executor {
     e
 }
 
+fn promote(e: &mut Amd64Executor, fuel: u64) {
+    for _ in 0..super::tier2::HOT {
+        assert_eq!(e.dispatch(fuel), None);
+        assert!(e.code.native.completed);
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(G));
+}
+
+// spec: A64-AMD64-4, A64-AMD64-1
+#[test]
+fn asynchronous_promotion_rejects_a_rewritten_head() {
+    let mut e = executor(&[0x48, 0x83, 0xc0, 1, 0xeb, 0xfa]); // add rax,1; jmp head
+    for _ in 0..super::tier2::HOT {
+        assert_eq!(e.dispatch(2), None);
+    }
+    assert_eq!(e.async_tier2_compilations(), 0);
+    assert_eq!(e.state.regs[0], u64::from(super::tier2::HOT));
+    e.memory.write(G + 3, &[2]).unwrap();
+    assert_eq!(e.dispatch(2), None);
+    e.code.native.finish_compilation();
+    assert_eq!(e.async_tier2_compilations(), 0);
+    assert!(!e.code.native.optimized(G));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut expected = e.state.regs[0];
+    while e.async_tier2_compilations() == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        assert_eq!(e.dispatch(2), None);
+        expected += 2;
+        std::thread::yield_now();
+    }
+    assert_eq!(e.async_tier2_compilations(), 1);
+    assert_eq!(e.state.regs[0], expected);
+    assert_eq!(e.interpreter_fallbacks(), 0);
+}
+
 // spec: A64-MEM-5, A64-MEM-10, A64-AMD64-1
 #[test]
 fn native_fault_restores_the_committed_prefix() {
@@ -177,7 +214,14 @@ fn hot_stack_loop_pairs_and_hoisted_controls() {
         let mut oracle = executor(code);
         e.code.native.features = Some(profile);
         let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
-        let unit = super::tier1::compile(&trace, e.memory.aperture(), profile, true, 0, false);
+        let unit = super::tier1::compile(
+            &trace,
+            e.memory.aperture().map(Into::into),
+            profile,
+            true,
+            0,
+            false,
+        );
         use super::abi::{PTR, r};
         use crate::encode::{self as a, Index, Size::X};
         for word in [
@@ -197,11 +241,9 @@ fn hot_stack_loop_pairs_and_hoisted_controls() {
         for _ in 0..320 {
             oracle.state.step(&mut oracle.memory).unwrap();
         }
-        for _ in 0..=super::tier2::HOT {
-            assert_eq!(e.dispatch(320), None);
-            assert!(e.code.native.completed);
-        }
-        assert!(e.code.native.optimized(G));
+        promote(&mut e, 320);
+        assert_eq!(e.dispatch(320), None);
+        assert!(e.code.native.completed);
         assert_eq!(e.state, oracle.state, "{profile}");
         let mut expected = [0; 16];
         let mut actual = [0; 16];
@@ -319,6 +361,7 @@ fn cpu_promotes_a_live_loop_and_discards_it_after_a_code_write() {
     let mut cpu = crate::amd64::Amd64Cpu::new(e.memory);
     cpu.executor.state = e.state;
     cpu.executor.state.regs[1] = 50;
+    promote(&mut cpu.executor, 3);
     let end = Exit64::Fault(Fault64 {
         rip: GuestVa(G + 9),
         kind: FaultKind64::Breakpoint,
@@ -350,11 +393,7 @@ fn native_store_invalidates_loop_head_and_inlined_fallthrough() {
             ]);
             e.code.native.features = Some(profile);
             e.state.regs[7] = DATA;
-            for _ in 0..=super::tier2::HOT {
-                assert_eq!(e.dispatch(3), None);
-                assert!(e.code.native.completed);
-            }
-            assert!(e.code.native.optimized(G));
+            promote(&mut e, 3);
             let old = e.state.regs[0];
             e.state.regs[7] = target;
             assert_eq!(e.dispatch(6), None);
@@ -404,6 +443,9 @@ fn both_native_tiers_match_scalar_widths_flags_and_double_width_arithmetic() {
             e.code.native.features = Some(profile);
             let mut oracle = executor(&code);
             for n in 0..32 {
+                if n == usize::from(super::tier2::HOT) {
+                    e.code.native.finish_compilation();
+                }
                 let x = [
                     0,
                     1,
@@ -467,9 +509,7 @@ fn shared_store_is_visible_from_both_native_tiers() {
     let shared = SP + 0x4000;
     let view = e.memory.map_shared(shared, 4096, Prot::RWX.into()).unwrap();
     e.state.regs[7] = DATA;
-    for _ in 0..super::tier2::HOT {
-        assert_eq!(e.dispatch(2), None);
-    }
+    promote(&mut e, 2);
     for (fuel, value) in [(1, 123), (2, 456)] {
         e.state.rip = G;
         e.state.regs[7] = shared;
@@ -498,10 +538,7 @@ fn crossing_pair_commits_the_first_guest_store_only() {
         0x48, 0x89, 0x04, 0x24, 0x48, 0x89, 0x54, 0x24, 8, 0xeb, 0xf5,
     ]);
     e.state.regs[4] = SP - 16;
-    for _ in 0..=super::tier2::HOT {
-        assert_eq!(e.dispatch(3), None);
-    }
-    assert!(e.code.native.optimized(G));
+    promote(&mut e, 3);
     e.state.regs[4] = SP - 8;
     e.state.regs[0] = 0x1234;
     assert_eq!(e.dispatch(3), None);
@@ -531,6 +568,9 @@ fn mixed_sse_loop_stays_native_across_mxcsr_changes() {
         let mut e = executor(code);
         e.code.native.features = Some(profile);
         for mode in (0..16).cycle().take(32) {
+            if mode == u32::from(super::tier2::HOT) {
+                e.code.native.finish_compilation();
+            }
             e.state.mxcsr = 0x1f80 | (mode & 7) << 13 | (mode >> 3) << 6;
             e.state.xmm[0][..4].copy_from_slice(&1f32.to_le_bytes());
             e.state.xmm[1][..4].copy_from_slice(&(f32::EPSILON / 2.).to_le_bytes());
@@ -571,6 +611,7 @@ fn warming_and_observations_exclude_stale_entries_and_count_native_backedges() {
     );
     assert_eq!(e.state, before);
     assert!(e.observed_entries().is_empty());
+    promote(&mut e, 256);
     while e.state.rip == G {
         assert_eq!(e.run_chunk(256), None);
     }
@@ -606,6 +647,9 @@ fn negative_immediate_flags_match_both_native_tiers() {
                 let mut e = executor(&code);
                 e.code.native.features = Some(profile);
                 for n in 0..2 * super::tier2::HOT {
+                    if n == super::tier2::HOT {
+                        e.code.native.finish_compilation();
+                    }
                     e.state.regs[0] = [1, 0, 0x8000, u64::MAX][usize::from(n % 4)];
                     e.state.rflags = 0x202 | u64::from((n / 4) & 1);
                     let mut expected = e.state.clone();
@@ -663,11 +707,10 @@ fn workload(code: &[u8], setup: impl Fn(&mut Amd64Executor), pages: &[u64]) {
         cpu.executor.code.native.features = Some(profile);
         setup(&mut cpu.executor);
         let trace = crate::translate::front::amd64::trace(&mut cpu.executor.memory, G);
-        let candidate = super::tier2::candidate(&trace);
-        assert_eq!(cpu.run(None), expected, "{profile}");
-        if candidate {
-            assert!(cpu.executor.code.native.optimized(G), "{profile}");
+        if super::tier2::candidate(&trace) {
+            promote(&mut cpu.executor, trace.len() as u64);
         }
+        assert_eq!(cpu.run(None), expected, "{profile}");
         assert_eq!(cpu.executor.code.native.exact_values, 0, "{profile}");
         assert_eq!(cpu.executor.state, oracle.state, "{profile}");
         assert_eq!(cpu.interpreter_fallbacks(), 0, "{profile}");
@@ -827,8 +870,14 @@ fn emitted_hot_path_costs() {
         let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
         assert!(super::tier2::candidate(&trace));
         for optimized in [false, true] {
-            let unit =
-                super::tier1::compile(&trace, e.memory.aperture(), profile, optimized, 0, false);
+            let unit = super::tier1::compile(
+                &trace,
+                e.memory.aperture().map(Into::into),
+                profile,
+                optimized,
+                0,
+                false,
+            );
             let body = |n: usize| &unit.words[unit.offsets[n]..unit.offsets[n + 1]];
             assert_eq!(body(0), [a::add_imm(W, pinned(0), pinned(0), 1, false)]);
             assert_eq!(body(1), [a::cmp_imm(W, pinned(1), 3, false)]);
@@ -964,7 +1013,14 @@ fn vector_dot_shuffle_compare_and_conversion() {
     );
     let mut e = executor(&[0x0f, 0x58, 0xc1, 0xcc]);
     let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
-    let unit = super::tier1::compile(&trace, e.memory.aperture(), H::AFP, false, 0, false);
+    let unit = super::tier1::compile(
+        &trace,
+        e.memory.aperture().map(Into::into),
+        H::AFP,
+        false,
+        0,
+        false,
+    );
     assert_eq!(
         &unit.words[unit.offsets[0]..unit.offsets[1]],
         &[0x4e31_d610]
@@ -1197,4 +1253,576 @@ fn self_modifying_memory_alu_preserves_flags() {
         0x81, 0x05, 0x00, 0x00, 0x00, 0x00, 0x0d, 0xd0, 0x8e, 0x00, 0x83, 0xc0, 0x01, 0xcc,
     ];
     workload(&code, |_| {}, &[]);
+}
+
+const MAP_LEN: u64 = 16_384;
+const OUTPUT: u64 = DATA + MAP_LEN * 16;
+
+fn stream_executor(code: &[u8], width: usize, pages: u64) -> Amd64Executor {
+    let mut memory = SparseMemory::with_aperture(pages as usize + 1, GuestVa(G), width).unwrap();
+    memory.map_zeroed(G, 4096, Prot::RWX.into()).unwrap();
+    memory.write(G, code).unwrap();
+    memory
+        .map_zeroed(DATA, pages * 4096, Prot::RW.into())
+        .unwrap();
+    let mut e = Amd64Executor::new(memory);
+    e.state.rip = G;
+    e.state.regs[1] = MAP_LEN;
+    e.state.regs[2] = DATA + MAP_LEN * 4;
+    e.state.regs[3] = MAP_LEN;
+    e.state.regs[6] = DATA;
+    e.state.regs[7] = OUTPUT;
+    e.state.regs[8] = 32;
+    e.state.rflags = 0xad7;
+    e
+}
+
+// Warm on separate inputs so the measured round starts at iteration zero.
+fn check_map(
+    body: &[u8],
+    branch: u8,
+    setup: impl Fn(&mut Amd64Executor),
+    expected: impl Fn(H) -> u64,
+) {
+    use adv_cpu_core::amd64::{Backend64, Tier0};
+    let mut code = body.to_vec();
+    code.extend([branch, 0u8.wrapping_sub(body.len() as u8 + 2), 0xcc]);
+    let make = |width| stream_executor(&code, width, MAP_LEN * 32 / 4096);
+    let mut oracle = make(1 << 20);
+    let initial = oracle.state.clone();
+    let init = |e: &mut Amd64Executor| {
+        e.state = initial.clone();
+        let data: Vec<u8> = (0..MAP_LEN * 32).map(|n| (n * 17 + n / 11) as u8).collect();
+        e.memory.write(DATA, &data).unwrap();
+        setup(e);
+    };
+    init(&mut oracle);
+    let mut tier0 = Tier0::default();
+    let exit = loop {
+        if let Some(exit) = tier0.step(&mut oracle.state, &mut oracle.memory) {
+            break exit;
+        }
+    };
+    for profile in profiles() {
+        // Exercise both the checked aperture alias and private sparse pages.
+        let mut e = make(if profile == H::EMPTY {
+            1 << 16
+        } else {
+            1 << 20
+        });
+        e.code.native.features = Some(profile);
+        promote(&mut e, 256);
+        init(&mut e);
+        let mut cpu = crate::amd64::Amd64Cpu::new(e.memory);
+        cpu.executor.state = e.state;
+        cpu.executor.code = e.code;
+        assert_eq!(cpu.run(None), exit, "{profile}");
+        assert!(cpu.async_tier2_compilations() >= 1);
+        assert_eq!(cpu.offloaded_iterations(), expected(profile), "{profile}");
+        assert_eq!(cpu.offloaded_loop_runs(), u64::from(expected(profile) != 0));
+        assert_eq!(cpu.interpreter_fallbacks(), 0, "{profile}");
+        assert_eq!(cpu.executor.state, oracle.state, "{profile}");
+        for addr in (G..G + 4096).chain(DATA..DATA + MAP_LEN * 32).step_by(4096) {
+            let mut a = [0; 4096];
+            let mut b = [0; 4096];
+            cpu.executor.memory.read(addr, &mut a).unwrap();
+            oracle.memory.read(addr, &mut b).unwrap();
+            assert!(a == b, "{profile} page {addr:x}");
+        }
+    }
+}
+
+const MAP: &[u8] = &[
+    0x8b, 0x06, // mov eax,[rsi]
+    0x6b, 0xc0, 3, // imul eax,eax,3
+    0x03, 0x02, // add eax,[rdx]
+    0x89, 0x07, // mov [rdi],eax
+    0x48, 0x83, 0xc6, 4, 0x48, 0x83, 0xc2, 4, 0x48, 0x83, 0xc7, 4, 0x48, 0xff,
+    0xc9, // dec rcx
+];
+
+// spec: A64-AMD64-5
+#[test]
+fn split_scalar_maps_match_tier0() {
+    check_map(MAP, 0x75, |_| {}, |_| MAP_LEN);
+    let indexed = &[
+        0x81, 0x34, 0x87, 0x5a, 0x5a, 0x5a, 0x5a, // xor dword [rdi+rax*4],5a5a5a5ah
+        0xff, 0xc0, 0x39, 0xd8, // inc eax; cmp eax,ebx
+    ];
+    for branch in [0x72, 0x7c, 0x75] {
+        check_map(indexed, branch, |_| {}, |_| MAP_LEN);
+    }
+    let reverse = &[
+        0x48, 0x83, 0x37, 0x55, // xor qword [rdi],55h
+        0x48, 0x83, 0xef, 8, // sub rdi,8
+        0x83, 0xe9, 1, // sub ecx,1
+    ];
+    check_map(
+        reverse,
+        0x75,
+        |e| e.state.regs[7] = OUTPUT + MAP_LEN * 8 - 8,
+        |_| MAP_LEN,
+    );
+}
+
+// spec: A64-AMD64-5, A64F-FP-5
+#[test]
+fn split_vector_maps_merge_exceptions_and_recover_exceptional_lanes() {
+    let blend = &[
+        0x0f, 0x10, 0x06, // movups xmm0,[rsi]
+        0x0f, 0x58, 0xc1, // addps xmm0,xmm1
+        0x0f, 0x59, 0xc2, // mulps xmm0,xmm2
+        0x0f, 0x11, 0x07, // movups [rdi],xmm0
+        0x48, 0x83, 0xc6, 16, 0x48, 0x83, 0xc7, 16, 0xff, 0xc9,
+    ];
+    for (in_place, exceptional) in [(false, false), (true, false), (false, true)] {
+        check_map(
+            blend,
+            0x75,
+            |e| {
+                e.memory
+                    .write(DATA, &vec![0; (MAP_LEN * 16) as usize])
+                    .unwrap();
+                // Only the first slice raises precision.
+                e.memory
+                    .write(DATA, &(f32::EPSILON / 2.).to_le_bytes())
+                    .unwrap();
+                if exceptional {
+                    e.memory
+                        .write(DATA + MAP_LEN * 13, &1u32.to_le_bytes())
+                        .unwrap();
+                }
+                if in_place {
+                    e.state.regs[7] = DATA;
+                }
+                e.state.xmm[1] = 1f32.to_le_bytes().repeat(4).try_into().unwrap();
+                e.state.xmm[2] = 0.5f32.to_le_bytes().repeat(4).try_into().unwrap();
+            },
+            |h| {
+                if h.contains(H::AFP) || !in_place && !exceptional {
+                    MAP_LEN
+                } else {
+                    0
+                }
+            },
+        );
+    }
+}
+
+// spec: A64-AMD64-5
+#[test]
+fn split_pitched_widening_pixel_rows() {
+    check_map(
+        &[
+            0xf3, 0x0f, 0x7e, 0x06, // movq xmm0,[rsi]
+            0xf3, 0x0f, 0x7e, 0x0f, // movq xmm1,[rdi]
+            0x66, 0x0f, 0xe0, 0xc1, // pavgb xmm0,xmm1
+            0x66, 0x0f, 0xd6, 0x07, // movq [rdi],xmm0
+            0x48, 0x83, 0xc6, 8, 0x48, 0x83, 0xc7, 8, 0xff, 0xc9,
+        ],
+        0x75,
+        |_| {},
+        |_| MAP_LEN,
+    );
+    check_map(
+        &[
+            0x66, 0x0f, 0x38, 0x30, 0x06, // pmovzxbw xmm0,[rsi]
+            0x66, 0x0f, 0xfd, 0xc1, // paddw xmm0,xmm1
+            0x66, 0x0f, 0x67, 0xc0, // packuswb xmm0,xmm0
+            0xf3, 0x0f, 0x7f, 0x07, // movdqu [rdi],xmm0
+            0x4c, 0x01, 0xc6, 0x4c, 0x01, 0xc7, // add rsi,r8; add rdi,r8
+            0xff, 0xc9,
+        ],
+        0x75,
+        |e| {
+            e.state.regs[1] = MAP_LEN / 2;
+            e.state.xmm[1] = 17u16.to_le_bytes().repeat(8).try_into().unwrap();
+        },
+        |_| MAP_LEN / 2,
+    );
+}
+
+// spec: A64-AMD64-5, A64-AMD64-2
+#[test]
+fn split_rejects_aliases_refused_pages_and_short_counts() {
+    check_map(MAP, 0x75, |e| e.state.regs[7] = DATA + 4, |_| 0);
+    check_map(MAP, 0x75, |e| e.state.regs[1] = 16, |_| 0);
+    check_map(
+        MAP,
+        0x75,
+        |e| {
+            e.memory
+                .protect(OUTPUT + MAP_LEN * 4 - 4096, 4096, Prot::READ.into())
+                .unwrap();
+        },
+        |_| 0,
+    );
+    check_map(
+        MAP,
+        0x75,
+        |e| {
+            e.memory.watch_code(OUTPUT + MAP_LEN * 4 - 4096, 1);
+        },
+        |_| 0,
+    );
+    check_map(
+        MAP,
+        0x75,
+        |e| {
+            e.memory.unmap(OUTPUT + MAP_LEN * 4 - 4096, 4096).unwrap();
+            e.memory
+                .map_shared(OUTPUT + MAP_LEN * 4 - 4096, 4096, Prot::RW.into())
+                .unwrap();
+        },
+        |_| 0,
+    );
+}
+
+// spec: A64-AMD64-5, A64F-FP-5
+#[test]
+fn exceptional_map_replays_to_the_counter_boundary_then_stays_serial() {
+    let code = &[
+        0x0f, 0x10, 0x06, 0x0f, 0x58, 0xc1, 0x0f, 0x11, 0x07, // load, addps, store
+        0x48, 0x83, 0xc6, 16, 0x48, 0x83, 0xc7, 16, 0x83, 0xc0, 2, 0x39, 0xd8, 0x72, 0xe8,
+        0xcc, // add eax,2; cmp eax,ebx; jb head
+    ];
+    let mut e = stream_executor(code, 1 << 20, 128);
+    let mut oracle = stream_executor(code, 1 << 20, 128);
+    e.code.native.features = Some(H::EMPTY);
+    promote(&mut e, 8);
+    e.state = oracle.state.clone();
+    for cpu in [&mut e, &mut oracle] {
+        cpu.state.regs[3] = MAP_LEN * 2;
+        cpu.state.xmm[1] = 1f32.to_le_bytes().repeat(4).try_into().unwrap();
+        cpu.memory
+            .write(DATA + 16 * 7900, &1u32.to_le_bytes())
+            .unwrap();
+    }
+    let mut tier0 = adv_cpu_core::amd64::Tier0::default();
+    for _ in 0..2 {
+        assert_eq!(e.dispatch(65_536), None);
+        for _ in 0..65_536 {
+            assert_eq!(tier0.step(&mut oracle.state, &mut oracle.memory), None);
+        }
+        assert_eq!(e.state, oracle.state);
+        // First round admitted once, second round backed off.
+        assert_eq!(e.memory.lease_page_checks, 64);
+        assert_eq!(e.code.native.exact_values, 1);
+    }
+    // Only the exceptional iteration needs any interior dispatches.
+    let interior: u32 = e
+        .observed_entries()
+        .iter()
+        .filter(|(rip, _)| rip.0 != G)
+        .map(|(_, n)| *n)
+        .sum();
+    assert!(interior <= 6);
+    assert_eq!(e.interpreter_fallbacks(), 0);
+    assert_eq!(e.offloaded_loop_runs(), 0);
+}
+
+const FILL: &[u8] = &[
+    0x89, 0x0f, // mov [rdi],ecx
+    0x48, 0x83, 0xc7, 4, // add rdi,4
+    0xff, 0xc9, 0x75, 0xf6, 0xcc, // dec ecx; jne head; int3
+];
+
+fn fill_executor(pages: u64, width: usize) -> Amd64Executor {
+    let mut e = stream_executor(FILL, width, pages);
+    e.state.regs[1] = pages * 1024;
+    e.state.regs[7] = DATA;
+    let initial = e.state.clone();
+    promote(&mut e, 4);
+    e.state = initial;
+    e
+}
+
+// spec: A64-AMD64-5, A64-AMD64-3
+#[test]
+fn split_respects_partial_fuel_and_reuses_helpers() {
+    let mut e = fill_executor(48, 1 << 20);
+    let mut oracle = stream_executor(FILL, 1 << 20, 48);
+    oracle.state = e.state.clone();
+    let mut tier0 = adv_cpu_core::amd64::Tier0::default();
+    for n in [MAP_LEN, MAP_LEN * 2] {
+        assert_eq!(e.dispatch(4 * n + 1), None);
+        for _ in 0..4 * n {
+            assert_eq!(tier0.step(&mut oracle.state, &mut oracle.memory), None);
+        }
+        assert_eq!(e.state, oracle.state);
+        let mut got = vec![0; 48 * 4096];
+        let mut expected = vec![0; got.len()];
+        e.memory.read(DATA, &mut got).unwrap();
+        oracle.memory.read(DATA, &mut expected).unwrap();
+        assert_eq!(got, expected);
+    }
+    assert_eq!(e.offloaded_loop_runs(), 2);
+    assert_eq!(e.offloaded_iterations(), 48 * 1024);
+    assert_eq!(
+        e.observed_entries(),
+        vec![(GuestVa(G), 48 * 1024 + u32::from(super::tier2::HOT))]
+    );
+}
+
+// spec: A64-AMD64-5
+#[test]
+fn sparse_fill_scans_only_the_current_round() {
+    let mut e = fill_executor(500, 1 << 16);
+    let start = e.state.clone();
+    e.state.regs[1] = 1024;
+    assert_eq!(e.run_slice(), None);
+    assert_eq!(e.offloaded_loop_runs(), 0);
+    assert_eq!(e.memory.lease_page_checks, 0);
+
+    e.state = start;
+    while e.state.rip == G {
+        assert_eq!(e.run_slice(), None);
+    }
+    assert_eq!(e.offloaded_iterations(), 500 * 1024);
+    assert_eq!(e.memory.lease_page_checks, 500);
+    let mut bytes = vec![0; 500 * 4096];
+    e.memory.read(DATA, &mut bytes).unwrap();
+    for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(u32::from_le_bytes(*word), 500 * 1024 - i as u32);
+    }
+    assert_eq!(e.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-AMD64-5, A64-AMD64-2
+#[test]
+fn refused_tail_backs_off_until_mapping_change() {
+    let mut e = fill_executor(500, 1 << 22);
+    let tail = DATA + 499 * 4096;
+    e.memory.protect(tail, 4096, Prot::READ.into()).unwrap();
+    let initial = e.state.clone();
+    let exit = loop {
+        if let Some(exit) = e.run_slice() {
+            break exit;
+        }
+    };
+    assert_eq!(
+        exit,
+        Exit64::Fault(Fault64 {
+            rip: GuestVa(G),
+            kind: FaultKind64::Write(GuestVa(tail))
+        })
+    );
+    assert_eq!(e.state.regs[1], 1024);
+    assert_eq!(e.offloaded_iterations(), 375 * 1024);
+    assert!(
+        e.memory.lease_page_checks <= 700,
+        "{}",
+        e.memory.lease_page_checks
+    );
+    e.memory.protect(tail, 4096, Prot::RW.into()).unwrap();
+    e.state = initial;
+    assert_eq!(e.run_slice(), None);
+    assert_eq!(e.offloaded_iterations(), 500 * 1024);
+    assert_eq!(e.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-AMD64-5
+#[test]
+fn split_rejects_carried_values_and_indirect_addresses() {
+    for body in [
+        &[0x03, 0x06, 0x89, 0x07][..],         // add eax,[rsi]; mov [rdi],eax
+        &[0x0f, 0x58, 0xc1, 0x0f, 0x11, 0x07], // addps xmm0,xmm1; movups [rdi],xmm0
+        &[0x48, 0x8b, 0x06, 0x89, 0x08],       // mov rax,[rsi]; mov [rax],ecx
+        &[0xf0, 0x01, 0x07],                   // lock add [rdi],eax
+    ] {
+        let mut code = body.to_vec();
+        code.extend([
+            0x48,
+            0x83,
+            0xc7,
+            16,
+            0xff,
+            0xc9,
+            0x75,
+            0u8.wrapping_sub(body.len() as u8 + 8),
+        ]);
+        let mut e = executor(&code);
+        let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+        assert!(super::tier2::candidate(&trace));
+        assert!(super::offload::OffloadPlan::classify(&trace).is_none());
+    }
+}
+
+// spec: A64-AMD64-3, A64-FLAG-2
+#[test]
+fn direct_zero_branches_keep_exit_and_fuel_flags() {
+    use super::abi::pinned;
+    use crate::encode::{
+        self as a,
+        Size::{W, X},
+    };
+    for profile in profiles() {
+        for dec in [&[0x48, 0xff, 0xc9][..], &[0x48, 0x83, 0xe9, 1]] {
+            let mut code = vec![0x83, 0xc0, 3]; // add eax,3
+            code.extend(dec);
+            code.extend([0x75, 0u8.wrapping_sub(code.len() as u8 + 2), 0xcc]);
+            let mut e = executor(&code);
+            e.code.native.features = Some(profile);
+            let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+            let unit = super::tier1::compile(&trace, None, profile, true, 0, false);
+            assert_eq!(
+                &unit.words[unit.offsets[1]..unit.offsets[2]],
+                &[a::sub_imm(X, pinned(1), pinned(1), 1, false)]
+            );
+            assert_eq!(
+                unit.words[unit.offsets[2]] & 0xff00_001f,
+                a::cbz(X, true, pinned(1), 0)
+            );
+            e.state.regs[0] = u32::MAX as u64 - 29;
+            e.state.regs[1] = 19;
+            let mut oracle = e.state.clone();
+            promote(&mut e, 3);
+            for _ in 0..3 * super::tier2::HOT {
+                oracle.step(&mut e.memory).unwrap();
+            }
+            for fuel in [6, 27] {
+                for _ in 0..fuel {
+                    oracle.step(&mut e.memory).unwrap();
+                }
+                assert_eq!(e.dispatch(fuel), None);
+                assert_eq!(e.state, oracle);
+            }
+            assert_eq!(e.interpreter_fallbacks(), 0);
+        }
+        for test in [&[0x85, 0xc9][..], &[0x83, 0xf9, 0]] {
+            let mut code = test.to_vec();
+            code.extend([0x74, 3, 0x83, 0xc0, 1, 0x83, 0xc2, 1, 0xcc]);
+            let mut e = executor(&code);
+            let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+            let unit = super::tier1::compile(&trace, None, profile, false, 0, false);
+            assert_eq!(unit.offsets[0], unit.offsets[1]);
+            assert_eq!(
+                unit.words[unit.offsets[1]] & 0xff00_001f,
+                a::cbz(W, false, pinned(1), 0)
+            );
+            e.code.native.features = Some(profile);
+            for value in [0, 1, 1 << 32] {
+                e.state.rip = G;
+                e.state.regs[1] = value;
+                let mut oracle = e.state.clone();
+                while oracle.rip != G + code.len() as u64 - 1 {
+                    oracle.step(&mut e.memory).unwrap();
+                }
+                assert_eq!(e.dispatch(4), None);
+                assert_eq!(e.state, oracle);
+            }
+            assert_eq!(e.interpreter_fallbacks(), 0);
+        }
+    }
+}
+
+// spec: A64-AMD64-3
+#[test]
+fn dword_definitions_elide_only_proven_extensions() {
+    let code = [
+        0x0f, 0xb6, 0xc1, // movzx eax,cl
+        0x89, 0xc0, // mov eax,eax
+        0x85, 0xd2, 0x74, 2, // test edx,edx; jz join
+        0x89, 0xc3, // mov ebx,eax
+        0x89, 0xdb, // join: mov ebx,ebx
+        0x48, 0x89, 0xc8, // mov rax,rcx
+        0x89, 0xc0, 0xcc, // mov eax,eax
+    ];
+    for profile in profiles() {
+        let mut e = executor(&code);
+        let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+        let unit = super::tier1::compile(&trace, None, profile, false, 0, false);
+        let words = |n: usize| unit.offsets[n + 1] - unit.offsets[n];
+        assert_eq!((words(0), words(1), words(5), words(7)), (1, 0, 1, 1));
+    }
+    for choice in [0, 1] {
+        workload(
+            &code,
+            |e| {
+                e.state.regs[1] = u64::MAX;
+                e.state.regs[2] = choice;
+                e.state.regs[3] = 0x1234_5678_9876_5432;
+            },
+            &[],
+        );
+    }
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2
+#[test]
+fn neon_rep_blocks_match_scalar_tails_overlap_direction_and_faults() {
+    use super::abi::PTR;
+    use crate::encode::{self as a, Index, VReg, VSize::Q};
+    use adv_cpu_core::amd64::Tier0;
+    for (copy, bytes, code) in [
+        (true, 1, &[0xf3, 0xa4, 0xcc][..]),
+        (true, 8, &[0xf3, 0x48, 0xa5, 0xcc]),
+        (false, 1, &[0xf3, 0xaa, 0xcc]),
+        (false, 8, &[0xf3, 0x48, 0xab, 0xcc]),
+    ] {
+        for profile in profiles() {
+            let width = if profile == H::EMPTY {
+                1 << 16
+            } else {
+                1 << 20
+            };
+            for (src, dst, backward, fault) in [
+                (DATA, DATA + 8192, false, false),
+                (DATA + 4096 - bytes, DATA + 12288 - bytes, false, false),
+                (DATA, DATA + bytes, false, false),
+                (DATA + 2048, DATA + 8192, true, false),
+                (DATA, SP - 128, false, true),
+                (DATA, SP - 125, false, true),
+            ] {
+                let mut e = with_window(code, width);
+                let mut oracle = with_window(code, width);
+                e.code.native.features = Some(profile);
+                let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+                let unit = super::tier1::compile(
+                    &trace,
+                    e.memory.aperture().map(Into::into),
+                    profile,
+                    false,
+                    0,
+                    false,
+                );
+                let v = |n| VReg::new(if copy { n } else { 0 });
+                for n in [0, 2] {
+                    let pair = |op: fn(_, _, _, _, _, _) -> _| {
+                        op(Q, Index::Offset, v(n), v(n + 1), PTR, i32::from(n) * 16)
+                    };
+                    assert!(unit.words.contains(&pair(a::stp_v)));
+                    assert_eq!(unit.words.contains(&pair(a::ldp_v)), copy);
+                }
+                for cpu in [&mut e, &mut oracle] {
+                    cpu.state.regs[0] = 0x1234_5678_90ab_cdef;
+                    cpu.state.regs[1] = 192 / bytes + 3;
+                    cpu.state.regs[6] = src;
+                    cpu.state.regs[7] = dst;
+                    cpu.state.rflags = if backward { 0x602 } else { 0x202 };
+                    let data: Vec<u8> = (0..8192).map(|n| n as u8).collect();
+                    cpu.memory.write(DATA, &data).unwrap();
+                }
+                let mut tier0 = Tier0::default();
+                for fuel in [64 / bytes, 256] {
+                    let mut exit = None;
+                    for _ in 0..fuel {
+                        exit = tier0.step(&mut oracle.state, &mut oracle.memory);
+                        if exit.is_some() || oracle.state.rip != G {
+                            break;
+                        }
+                    }
+                    assert_eq!(e.dispatch(fuel), exit);
+                    assert_eq!(e.state, oracle.state, "{profile} {code:x?} {dst:x}");
+                    let mut got = vec![0; 32768];
+                    let mut expected = vec![0; 32768];
+                    e.memory.read(DATA, &mut got).unwrap();
+                    oracle.memory.read(DATA, &mut expected).unwrap();
+                    assert!(got == expected);
+                }
+                assert_eq!(e.fault_address().is_some(), fault);
+                assert_eq!(e.interpreter_fallbacks(), 0);
+            }
+        }
+    }
 }

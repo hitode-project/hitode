@@ -48,15 +48,15 @@ impl Lower<'_> {
             self.a.b(miss);
             return;
         };
-        let off = if w.guest_base().0 != 0 {
-            imm(&mut self.a, r(6), w.guest_base().0);
+        let off = if w.base != 0 {
+            imm(&mut self.a, r(6), w.base);
             self.a.emit(a::sub(X, r(6), EA, r(6), Lsl, 0));
             r(6)
         } else {
             EA
         };
         self.a
-            .emit(a::lsr_imm(X, r(6), off, w.width().trailing_zeros()));
+            .emit(a::lsr_imm(X, r(6), off, w.width.trailing_zeros()));
         self.a.cbz(X, true, r(6), miss);
     }
 
@@ -176,6 +176,28 @@ impl Lower<'_> {
         });
     }
 
+    pub fn sparse_pointer(&mut self, write: bool, miss: Label) {
+        let a = &mut self.a;
+        a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
+        if write {
+            a.emit(a::add_imm(
+                X,
+                PTR,
+                PTR,
+                (offset_of!(NativeTlb, write) >> 12) as u32,
+                true,
+            ));
+        }
+        a.emit_all(&[
+            a::ubfx(X, r(6), EA, 12, TLB_BITS),
+            a::add(X, PTR, PTR, r(6), Lsl, 4),
+            a::ldp(X, Index::Offset, r(6), PTR, PTR, 0),
+            a::cmp(X, r(6), EA, Lsr, 12),
+        ]);
+        a.b_cond(Cond::Ne, miss);
+        a.emit(a::add(X, PTR, PTR, EA, Lsl, 0));
+    }
+
     pub fn cold_memory(&mut self, exit: Label) {
         if self.accesses.is_empty() {
             return;
@@ -185,26 +207,9 @@ impl Lower<'_> {
             if let Some(sparse) = op.sparse {
                 self.a.bind(sparse);
                 self.crossing(op.bytes, op.checked);
-                let a = &mut self.a;
-                a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
-                if op.write {
-                    a.emit(a::add_imm(
-                        X,
-                        PTR,
-                        PTR,
-                        (offset_of!(NativeTlb, write) >> 12) as u32,
-                        true,
-                    ));
-                }
-                a.emit_all(&[
-                    a::ubfx(X, r(6), EA, 12, TLB_BITS),
-                    a::add(X, PTR, PTR, r(6), Lsl, 4),
-                    a::ldp(X, Index::Offset, r(6), PTR, PTR, 0),
-                    a::cmp(X, r(6), EA, Lsr, 12),
-                ]);
-                a.b_cond(Cond::Ne, op.checked);
-                a.emit_all(&[a::add(X, PTR, PTR, EA, Lsl, 0), op.word]);
-                a.b(op.done);
+                self.sparse_pointer(op.write, op.checked);
+                self.a.emit(op.word);
+                self.a.b(op.done);
             }
             let a = &mut self.a;
             a.bind(op.checked);

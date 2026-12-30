@@ -10,6 +10,8 @@ use std::ops::Range;
 #[cfg(native)]
 mod abi;
 #[cfg(native)]
+mod compile;
+#[cfg(native)]
 mod fault;
 #[cfg(native)]
 mod flags;
@@ -21,6 +23,8 @@ mod integer;
 mod lower;
 #[cfg(native)]
 mod memory;
+#[cfg(native)]
+mod offload;
 #[cfg(native)]
 mod packed;
 #[cfg(native)]
@@ -136,12 +140,12 @@ impl Amd64Executor {
     }
 
     #[cfg(native)]
-    fn dispatch(&mut self, fuel: u64) -> Option<Exit64> {
+    fn dispatch(&mut self, fuel: impl Into<Option<u64>>) -> Option<Exit64> {
         use store::Run;
         let result = if self.state.rflags & 0x10100 == 0 {
             self.code
                 .native
-                .run(&mut self.memory, &mut self.state, fuel)
+                .run(&mut self.memory, &mut self.state, fuel.into())
         } else {
             Run::Interpret
         };
@@ -163,6 +167,51 @@ impl Amd64Executor {
             self.tier0.ordinary_steps()
         } else {
             0
+        }
+    }
+
+    /// Background loop regions installed by this execution owner.
+    pub fn async_tier2_compilations(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.async_tier2_compilations
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    pub fn offloaded_loop_runs(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.offloaded_loop_runs
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    pub fn offloaded_iterations(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.offloaded_iterations
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn run_slice(&mut self) -> Option<Exit64> {
+        #[cfg(native)]
+        {
+            self.dispatch(None)
+        }
+        #[cfg(not(native))]
+        {
+            self.step()
         }
     }
 

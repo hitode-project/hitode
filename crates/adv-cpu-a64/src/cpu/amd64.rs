@@ -33,6 +33,18 @@ impl Amd64Cpu {
         self.executor.interpreter_fallbacks()
     }
 
+    pub fn async_tier2_compilations(&self) -> u64 {
+        self.executor.async_tier2_compilations()
+    }
+
+    pub fn offloaded_loop_runs(&self) -> u64 {
+        self.executor.offloaded_loop_runs()
+    }
+
+    pub fn offloaded_iterations(&self) -> u64 {
+        self.executor.offloaded_iterations()
+    }
+
     #[cfg(unix)]
     pub fn with_aperture(
         max_pages: usize,
@@ -142,7 +154,7 @@ impl Backend64 for Amd64Cpu {
                 return Exit64::Interrupted { rip };
             }
             // Each REP element consumes one unit of the native slice.
-            let Some(exit) = self.executor.run_chunk(256) else {
+            let Some(exit) = self.executor.run_slice() else {
                 continue;
             };
             if let Exit64::Trap { .. } | Exit64::Syscall { .. } = exit

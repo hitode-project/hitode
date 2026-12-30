@@ -2,14 +2,16 @@
 //! change retires all direct links, return PCs and fault maps together.
 use super::{
     abi,
+    compile::{Compiler64, Job},
     fault::{self, Site},
+    offload::{OffloadPlan, Outcome, Pool},
     shadow::{Fiber, SLOTS, Target},
     tier1, tier2,
 };
 use crate::{
     cache::CodeCache,
     encode::{self as a, Reg, Size::X},
-    translate::front::amd64::trace,
+    translate::front::amd64::{Instruction, trace},
 };
 use adv_cpu_core::{
     HostFeatures,
@@ -22,12 +24,19 @@ use std::ops::Range;
 const DOMAIN: usize = 128 << 20;
 const CHUNK: usize = 8 << 20;
 
+enum Promotion {
+    None,
+    Counting { hits: u8, insns: Vec<Instruction> },
+    Pending(u64),
+}
+
 struct Entry {
     root: usize,
     counter: usize,
     body: usize,
     region: Option<usize>,
-    backedges: Option<u8>,
+    plan: Option<Box<OffloadPlan>>,
+    promotion: Promotion,
     count: u64,
     checked: bool,
 }
@@ -35,6 +44,20 @@ struct Patch {
     at: usize,
     veneer: usize,
     call: bool,
+}
+
+fn append(cache: &mut CodeCache, sites: &mut Vec<Site>, unit: &tier1::Unit) -> Option<usize> {
+    if !cache.ensure_in_domain(unit.words.len() * 4, DOMAIN) {
+        return None;
+    }
+    let start = cache.used();
+    let root = cache.append(&unit.words)?;
+    sites.extend(unit.sites.iter().copied().map(|mut s| {
+        s.offset += start;
+        s.resume += start;
+        s
+    }));
+    Some(root)
 }
 
 fn link(cache: &mut CodeCache, patch: Patch, target: usize) {
@@ -70,6 +93,11 @@ pub(super) enum Run {
 #[derive(Default)]
 pub(super) struct Store {
     cache: Option<CodeCache>,
+    compiler: Option<Compiler64>,
+    pub async_tier2_compilations: u64,
+    pool: Option<Pool>,
+    pub offloaded_loop_runs: u64,
+    pub offloaded_iterations: u64,
     pub features: Option<HostFeatures>,
     values: FxHashMap<u64, SimdValue>,
     legacy: FxHashMap<u64, LegacyValue>,
@@ -147,11 +175,46 @@ impl Store {
         self.entries.get(&rip).is_some_and(|e| e.region.is_some())
     }
 
+    fn drain(&mut self) {
+        while let Some(result) = self.compiler.as_mut().and_then(Compiler64::poll) {
+            if result.identity != self.identity {
+                continue;
+            }
+            let Some(entry) = self.entries.get_mut(&result.rip) else {
+                continue;
+            };
+            // A checked rebuild or a rollover can replace the entry even
+            // without a guest code write.
+            if !matches!(entry.promotion, Promotion::Pending(ticket) if ticket == result.ticket) {
+                continue;
+            }
+            let cache = self.cache.as_mut().unwrap();
+            let Some(root) = append(cache, &mut self.sites, &result.unit) else {
+                self.clear();
+                continue;
+            };
+            cache.sync();
+            entry.promotion = Promotion::None;
+            entry.region = Some(root);
+            entry.plan = result.plan;
+            self.async_tier2_compilations += 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn finish_compilation(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.compiler.as_ref().is_some_and(|c| c.outstanding != 0) {
+            self.drain();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
     fn place(
         &mut self,
         memory: &mut SparseMemory,
         rip: u64,
-        optimize: bool,
         checked: bool,
         fuel: u64,
     ) -> Option<()> {
@@ -174,30 +237,22 @@ impl Store {
             .map_or(self.counters.len(), |e| e.counter);
         let unit = tier1::compile(
             &insns,
-            memory.aperture(),
+            memory.aperture().map(Into::into),
             self.features.unwrap_or_else(HostFeatures::get),
-            optimize,
+            false,
             counter,
             checked || prefix,
         );
-        let bytes = unit.words.len() * 4;
         let cache = self.cache.as_mut()?;
-        if !cache.ensure_in_domain(bytes, DOMAIN) {
+        let Some(root) = append(cache, &mut self.sites, &unit) else {
             self.clear();
-            self.place(memory, rip, false, checked, u64::MAX)?;
+            self.place(memory, rip, checked, u64::MAX)?;
             if prefix {
-                self.place(memory, rip, false, true, fuel)?;
+                self.place(memory, rip, true, fuel)?;
             }
             return Some(());
-        }
-        let start = cache.used();
-        let root = cache.append(&unit.words)?;
+        };
         let body = root + unit.entry;
-        self.sites.extend(unit.sites.into_iter().map(|mut s| {
-            s.offset += start;
-            s.resume += start;
-            s
-        }));
         for i in &insns {
             if let Some(value) = SimdValue::decode(i) {
                 self.values.insert(i.ip(), value);
@@ -210,34 +265,38 @@ impl Store {
                 self.legacy.insert(i.ip(), value);
             }
         }
-        let candidate = tier2::candidate(&insns);
         if prefix {
             self.prefixes.insert((rip, fuel), root);
             cache.sync();
             return Some(());
-        } else if optimize {
-            self.entries.get_mut(&rip)?.region = Some(root);
-        } else if let Some(entry) = self.entries.get_mut(&rip) {
-            entry.checked = true;
-            entry.body = body;
-            entry.root = root;
-            entry.region = None;
-        } else {
-            self.counters.push(0);
-            self.entries.insert(
-                rip,
-                Entry {
-                    root,
-                    counter,
-                    body,
-                    region: None,
-                    backedges: candidate.then_some(0),
-                    count: insns.len() as u64,
-                    checked,
-                },
-            );
         }
-        for l in unit.links.into_iter().filter(|_| !optimize) {
+        let candidate = tier2::candidate(&insns);
+        if candidate && self.compiler.is_none() {
+            self.compiler = Compiler64::new().ok();
+        }
+        let count = insns.len() as u64;
+        let promotion = if candidate && self.compiler.is_some() {
+            Promotion::Counting { hits: 0, insns }
+        } else {
+            Promotion::None
+        };
+        if counter == self.counters.len() {
+            self.counters.push(0);
+        }
+        self.entries.insert(
+            rip,
+            Entry {
+                root,
+                counter,
+                body,
+                region: None,
+                plan: None,
+                promotion,
+                count,
+                checked,
+            },
+        );
+        for l in unit.links {
             // Leave the cold backedge with the owner until it earns a region.
             if l.target == rip && candidate {
                 continue;
@@ -262,7 +321,12 @@ impl Store {
         Some(())
     }
 
-    pub fn run(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
+    pub fn run(
+        &mut self,
+        memory: &mut SparseMemory,
+        state: &mut Amd64State,
+        limit: Option<u64>,
+    ) -> Run {
         if self.unavailable {
             return Run::Interpret;
         }
@@ -271,21 +335,56 @@ impl Store {
             self.clear();
             self.identity = key
         }
+        self.drain();
         let rip = state.rip;
-        let promote = self.entries.get(&rip).is_some_and(|e| {
-            e.backedges == Some(tier2::HOT) && e.region.is_none() && e.count <= fuel
-        });
-        let checked = self.entries.get(&rip).is_some_and(|e| e.checked);
-        if (promote || !self.entries.contains_key(&rip))
-            && self
-                .place(memory, rip, promote, checked, u64::MAX)
-                .is_none()
+        if let Some(entry) = self.entries.get_mut(&rip)
+            && let (Some(root), Some(plan)) = (entry.region, &mut entry.plan)
+            && let Some(outcome) = plan.run(
+                root,
+                memory,
+                state,
+                limit.unwrap_or(u64::MAX),
+                self.features.unwrap_or_else(HostFeatures::get),
+                &mut self.pool,
+            )
         {
+            match outcome {
+                Outcome::Complete(n) => {
+                    self.offloaded_loop_runs += 1;
+                    self.offloaded_iterations += n;
+                    self.counters[entry.counter] =
+                        self.counters[entry.counter].saturating_add(n as u32);
+                }
+                Outcome::Replay(round) => {
+                    // A non-AFP value exit is possible only when no input
+                    // aliases an output. Finish the entire round before polling
+                    // so speculative output cannot be observed by the guest.
+                    loop {
+                        let fuel = round.fuel(state, rip);
+                        if fuel == 0 {
+                            break;
+                        }
+                        assert!(matches!(self.serial(memory, state, fuel), Run::Complete));
+                    }
+                }
+            }
+            return Run::Complete;
+        }
+        self.serial(
+            memory,
+            state,
+            limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE)),
+        )
+    }
+
+    fn serial(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
+        let rip = state.rip;
+        if !self.entries.contains_key(&rip) && self.place(memory, rip, false, u64::MAX).is_none() {
             return Run::Interpret;
         }
         let prefix = fuel < self.entries[&rip].count;
         if prefix && !self.prefixes.contains_key(&(rip, fuel)) {
-            self.place(memory, rip, false, true, fuel)
+            self.place(memory, rip, true, fuel)
                 .expect("existing executable prefix");
         }
         if self.fibers.is_empty() {
@@ -345,11 +444,11 @@ impl Store {
         fiber.finish(runtime);
         if result == abi::GUARD {
             if !self.entries[&state.rip].checked {
-                self.place(memory, state.rip, false, true, u64::MAX)
+                self.place(memory, state.rip, true, u64::MAX)
                     .expect("guarded executable entry");
             }
             return if remaining == fuel {
-                self.run(memory, state, fuel)
+                self.serial(memory, state, fuel)
             } else {
                 Run::Complete
             };
@@ -361,9 +460,22 @@ impl Store {
         }
         if result == 0
             && state.rip == rip
-            && let Some(hits) = &mut entry.backedges
+            && let Promotion::Counting { hits, insns } = &mut entry.promotion
         {
-            *hits = hits.saturating_add(1).min(tier2::HOT);
+            *hits = (*hits + 1).min(tier2::HOT);
+            if *hits == tier2::HOT
+                && let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
+                    rip,
+                    identity: self.identity,
+                    insns: insns.clone(),
+                    window: memory.aperture().map(Into::into),
+                    features: self.features.unwrap_or_else(HostFeatures::get),
+                    counter: entry.counter,
+                    checked: entry.checked,
+                })
+            {
+                entry.promotion = Promotion::Pending(ticket);
+            }
         }
         if result == 0
             || (result & !abi::COUNTED == abi::LEGACY
@@ -430,14 +542,14 @@ fn rollover_retires_old_targets_and_runs_the_new_body() {
     let mut state = Amd64State::new(4096);
     let mut store = Store::default();
     assert!(matches!(
-        store.run(&mut memory, &mut state, 1),
+        store.run(&mut memory, &mut state, Some(1)),
         Run::Complete
     ));
     let cache = store.cache.as_mut().unwrap();
     cache.select(CHUNK - 4, CHUNK);
     state.rip = 4098;
     assert!(matches!(
-        store.run(&mut memory, &mut state, 1),
+        store.run(&mut memory, &mut state, Some(1)),
         Run::Complete
     ));
     assert_eq!((state.rip, state.regs[0]), (4101, 1));

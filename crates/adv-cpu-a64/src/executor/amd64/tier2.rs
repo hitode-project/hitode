@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     encode::{self as a, Index, Size::X},
-    translate::front::amd64::{Instruction, K, M, R, gpr, written_gprs},
+    translate::front::amd64::{Instruction, K, M, R, gpr},
 };
 
 pub(super) const HOT: u8 = 8;
@@ -65,9 +65,9 @@ pub(super) fn prepare(
     insns: &[Instruction],
     proof: &mut Proof,
     checked: bool,
+    written: u16,
 ) -> Vec<bool> {
-    let written = written_gprs(insns);
-    let invariant = |r: R| !r.is_gpr() || !written[r.full_register().number()];
+    let invariant = |r: R| !r.is_gpr() || written & (1 << gpr(r).index) == 0;
 
     let mut pairs = Vec::with_capacity(insns.len());
 

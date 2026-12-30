@@ -31,6 +31,7 @@ pub(super) fn immediate(value: u64) -> Option<(u32, bool)> {
 pub(super) struct Demand {
     pub dead: bool,
     pub condition: Option<Cond>,
+    pub zero_branch: bool,
     pub taken: bool,
     pub fallthrough: bool,
 }
@@ -136,8 +137,20 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
         }
         let taken = j.is_jcc_short_or_near()
             && target[n + 1].is_none_or(|to| (to <= n && !optimize) || live[to] & defs != 0);
+        let zero_branch = j.is_jcc_short_or_near()
+            && !taken
+            && matches!(c, Cond::Eq | Cond::Ne)
+            && match i.mnemonic() {
+                M::Dec => true,
+                M::Test => i.op1_register() == i.op0_register(),
+                M::Sub | M::Cmp if i.op1_kind() != K::Register => {
+                    i.immediate(1) == u64::from(i.mnemonic() == M::Sub)
+                }
+                _ => false,
+            };
         plan[n + 1] = Demand {
             condition: Some(c),
+            zero_branch,
             taken,
             fallthrough,
             ..Demand::default()
@@ -203,10 +216,20 @@ impl Lower<'_> {
         }
     }
 
-    pub fn materialize(&mut self, i: &Instruction) {
+    pub fn materialize(&mut self, i: &Instruction, zero_branch: bool) {
         self.dead_flags = false;
         if matches!(i.mnemonic(), M::Cmp | M::Test) {
             self.read(gpr(i.op0_register()), r(0));
+        } else if zero_branch {
+            // SUB/DEC kept no saved operand on the hot edge.
+            let size = if width(i) == 64 { X } else { W };
+            self.a.emit(a::add_imm(
+                size,
+                r(0),
+                abi::pinned(gpr(i.op0_register()).index),
+                1,
+                false,
+            ));
         }
         if matches!(i.mnemonic(), M::Inc | M::Dec) {
             imm(&mut self.a, r(1), 1);
