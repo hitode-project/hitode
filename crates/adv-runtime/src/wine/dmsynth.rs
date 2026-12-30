@@ -37,7 +37,7 @@ pub(super) fn install<B: Backend>(
 /// Ensure `C:\windows\system32\drivers\gm.dls` exists so Wine's `dmloader.dll`
 /// resolves `GUID_DefaultGMCollection`. A user-supplied file stays untouched.
 pub(super) fn ensure_gm_dls(drive: &Path) -> Result<(), String> {
-    let drivers = drive.join("windows/system32/drivers");
+    let drivers = adv_unix::builtin::system_directory(drive).join("drivers");
     let path = drivers.join("gm.dls");
     if path.exists() {
         return Ok(());

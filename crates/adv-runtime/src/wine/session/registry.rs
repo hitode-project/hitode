@@ -6,14 +6,14 @@
 //! (WINE-SES-11): Wine's `cmd.exe` reads a copy with common UAC elevation and
 //! `pause` steps neutralized, so the original file stays untouched. A
 //! [`RegistryWatch`] taken before the run mirrors the `WOW6432Node` keys it
-//! wrote to the 32-bit `SOFTWARE` tree afterwards.
+//! wrote on a win32 prefix to the 32-bit `SOFTWARE` tree afterwards.
 use super::*;
 use adv_nt::registry::{Client as RegistryClient, TreeSnapshot};
 use adv_os::nls::Codec;
 use std::collections::BTreeSet;
 
-const WOW64_ROOT: &str = r"\Registry\Machine\Software\WOW6432Node";
-const SOFTWARE_ROOT: &str = r"\Registry\Machine\Software";
+pub(super) const WOW64_ROOT: &str = r"\Registry\Machine\Software\WOW6432Node";
+pub(super) const SOFTWARE_ROOT: &str = r"\Registry\Machine\Software";
 
 /// Summary of a completed registry restore operation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +44,10 @@ pub fn decode_codepage_text(bytes: &[u8], codepage: u32) -> String {
 /// Validates that `logical` names a safe, non-system vendor subtree under
 /// `HKCU\Software\<vendor>` or `HKLM\Software\<vendor>`.
 pub fn validate_save_registry_root(logical: &str) -> Option<(bool, String)> {
+    save_registry_root(logical, PrefixArch::Win32)
+}
+
+fn save_registry_root(logical: &str, arch: PrefixArch) -> Option<(bool, String)> {
     let parts: Vec<&str> = logical.split('\\').filter(|p| !p.is_empty()).collect();
     if parts.len() < 3 {
         return None;
@@ -62,7 +66,12 @@ pub fn validate_save_registry_root(logical: &str) -> Option<(bool, String)> {
     if !parts[1].eq_ignore_ascii_case("software") {
         return None;
     }
-    let first_sub = parts[2];
+    let first_sub =
+        if !is_hkcu && arch == PrefixArch::Win64 && parts[2].eq_ignore_ascii_case("WOW6432Node") {
+            *parts.get(3)?
+        } else {
+            parts[2]
+        };
     if SKIPPED_SOFTWARE_SUBKEYS
         .iter()
         .any(|skip| first_sub.eq_ignore_ascii_case(skip))
@@ -89,9 +98,11 @@ pub(super) fn export_trees(
         let user_key = client
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
+        let arch = prefix_arch(config.prefix)?;
+        let legacy = arch == PrefixArch::Win32;
         let mut out = BTreeMap::new();
         for logical in logical_keys {
-            let Some((is_hkcu, rest)) = validate_save_registry_root(logical) else {
+            let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
                 continue;
             };
             let primary_nt = if is_hkcu {
@@ -102,7 +113,7 @@ pub(super) fn export_trees(
             let mut snapshot = client
                 .snapshot(&primary_nt)
                 .map_err(|e| format!("export registry {logical}: {e:?}"))?;
-            if snapshot.is_empty() && !is_hkcu {
+            if legacy && snapshot.is_empty() && !is_hkcu {
                 let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
                 snapshot = client
                     .snapshot(&wow64_nt)
@@ -147,6 +158,8 @@ pub(super) fn restore_trees(
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
 
+        let arch = prefix_arch(config.prefix)?;
+        let legacy = arch == PrefixArch::Win32;
         // 1. Delete existing managed subtrees before writing replacements.
         let mut to_clear: Vec<&String> = managed_roots.iter().collect();
         for root in trees.keys() {
@@ -158,7 +171,7 @@ pub(super) fn restore_trees(
             }
         }
         for logical in to_clear {
-            let Some((is_hkcu, rest)) = validate_save_registry_root(logical) else {
+            let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
                 continue;
             };
             let nt_path = if is_hkcu {
@@ -168,7 +181,7 @@ pub(super) fn restore_trees(
             };
             let mut primary_had_entries = false;
             if !is_protected_root(&nt_path, &user_key) {
-                if !is_hkcu {
+                if legacy && !is_hkcu {
                     primary_had_entries =
                         client.snapshot(&nt_path).is_ok_and(|snap| !snap.is_empty());
                 }
@@ -179,7 +192,7 @@ pub(super) fn restore_trees(
             // Mirror `export_trees`: only clear WOW6432Node when the native 32-bit
             // tree had no entries, so a populated WOW64 view is never wiped without
             // having been backed up.
-            if !is_hkcu && !primary_had_entries {
+            if legacy && !is_hkcu && !primary_had_entries {
                 let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
                 if !is_protected_root(&wow64_nt, &user_key) {
                     let _ = client.delete_key_tree(&wow64_nt);
@@ -190,7 +203,7 @@ pub(super) fn restore_trees(
         // 2. Materialize target subtrees deterministically.
         let mut written = 0usize;
         for (logical, tree) in trees {
-            let Some((is_hkcu, rest)) = validate_save_registry_root(logical) else {
+            let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
                 continue;
             };
             let base_nt = if is_hkcu {
@@ -280,7 +293,7 @@ pub(super) fn settle(
     watch: &RegistryWatch,
 ) -> Result<RegistryReport, String> {
     host.serve(config, |socket, shared, time| {
-        sync_and_count(socket, shared, time, &watch.0)
+        sync_and_count(socket, shared, time, &watch.0, prefix_arch(config.prefix)?)
     })
 }
 
@@ -295,9 +308,8 @@ pub(super) fn import_reg(
     }
     let raw = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let codepage = codepage_for_locale(config.locale);
-    let actions = parse_reg(&raw, codepage)?;
-
     host.serve(config, |socket, shared, time| {
+        let actions = parse_reg(&raw, codepage, prefix_arch(config.prefix)?)?;
         let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
             .map_err(|e| format!("registry connection: {e}"))?;
         let mut client = RegistryClient::new(&mut connection, shared, time);
@@ -480,12 +492,13 @@ fn sync_and_count(
     shared: &mut Shared,
     time: Time,
     before: &WatchedSnapshot,
+    arch: PrefixArch,
 ) -> Result<RegistryReport, String> {
     let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
         .map_err(|e| format!("registry sync: {e}"))?;
     let mut client = RegistryClient::new(&mut connection, shared, time);
     let user_key = client.user_key().map_err(|e| format!("user key: {e:?}"))?;
-    let after_wow64 = client
+    let mut after_wow64 = client
         .snapshot(WOW64_ROOT)
         .map_err(|e| format!("snapshot WOW6432Node: {e:?}"))?;
     let after_hklm = snapshot_filtered_software(&mut client, SOFTWARE_ROOT)?;
@@ -495,11 +508,14 @@ fn sync_and_count(
     report.entries += diff_vendor_maps(&before.hklm_vendor, &after_hklm);
     report.entries += diff_vendor_maps(&before.hkcu_vendor, &after_hkcu);
 
+    // The view root itself is not a vendor entry.
+    after_wow64.remove("");
+    if arch == PrefixArch::Win64 {
+        report.entries += diff_tree_count(&before.wow64, &after_wow64);
+        return Ok(report);
+    }
     // Mirror any new or modified WOW6432Node entries onto 32-bit HKLM\SOFTWARE.
     for (subkey, values) in &after_wow64 {
-        if subkey.is_empty() {
-            continue;
-        }
         let target = format!("{SOFTWARE_ROOT}\\{subkey}");
         let prev = before.wow64.get(subkey);
         let mut wrote_any = false;
@@ -580,7 +596,7 @@ fn encode_utf16_nul(text: &str) -> Vec<u8> {
     out
 }
 
-fn parse_reg(bytes: &[u8], codepage: u32) -> Result<Vec<RegAction>, String> {
+fn parse_reg(bytes: &[u8], codepage: u32, arch: PrefixArch) -> Result<Vec<RegAction>, String> {
     let text = decode_text(bytes, codepage);
     let raw_lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut index = 0;
@@ -634,11 +650,11 @@ fn parse_reg(bytes: &[u8], codepage: u32) -> Result<Vec<RegAction>, String> {
         }
         if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if let Some(removed) = inner.strip_prefix('-') {
-                let (normalized, _) = normalize_key_path(removed.trim());
+                let (normalized, _) = normalize_key_path(removed.trim(), arch);
                 actions.push(RegAction::DeleteKey { path: normalized });
                 current_key = None;
             } else {
-                let (normalized, wow64) = normalize_key_path(inner.trim());
+                let (normalized, wow64) = normalize_key_path(inner.trim(), arch);
                 actions.push(RegAction::CreateKey {
                     path: normalized.clone(),
                     wow64,
@@ -777,9 +793,10 @@ fn ansi_bytes_to_utf16le(bytes: &[u8], codepage: u32) -> Vec<u8> {
 
 /// Normalizes `HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\<subpath>` onto 32-bit
 /// `HKEY_LOCAL_MACHINE\SOFTWARE\<subpath>` for Hitode's `win32` Wine prefix.
-fn normalize_key_path(path: &str) -> (String, bool) {
+fn normalize_key_path(path: &str, arch: PrefixArch) -> (String, bool) {
     let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 4
+    if arch == PrefixArch::Win32
+        && parts.len() >= 4
         && (parts[0].eq_ignore_ascii_case("HKEY_LOCAL_MACHINE")
             || parts[0].eq_ignore_ascii_case("HKLM"))
         && parts[1].eq_ignore_ascii_case("SOFTWARE")
@@ -923,6 +940,239 @@ fn find_trailing_pause(line: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    // spec: WINE-SES-1, WINE-SES-11, WINE-SES-14
+    #[test]
+    fn unified_prefix_keeps_native_and_wow64_views_separate() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wine::session::registry::tests::unified_server",
+                "--ignored",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "one in-process Wine server per test process"]
+    fn unified_server() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("adv-unified-{}", std::process::id()));
+        let dist = root.join("dist");
+        let prefix_dir = root.join("prefix");
+        let template = dist.join(TEMPLATE);
+        for d in [MODULES, MODULES64, TEMPLATE, "share/wine/nls"] {
+            fs::create_dir_all(dist.join(d)).unwrap();
+        }
+        for d in [MODULES, MODULES64] {
+            fs::write(dist.join(d).join("ntdll.dll"), d).unwrap();
+            fs::write(dist.join(d).join("dxgi.dll"), d).unwrap();
+        }
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../vendor/wine/nls/l_intl.nls"
+            ),
+            dist.join("share/wine/nls/l_intl.nls"),
+        )
+        .unwrap();
+        fs::write(template.join("links.tsv"), "").unwrap();
+        for hive in HIVES {
+            fs::write(
+                template.join(hive),
+                "WINE REGISTRY Version 2\n\n#arch=win32\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            template.join("system.reg"),
+            r#"WINE REGISTRY Version 2
+#arch=win32
+
+[Software\\Wow6432Node\\Migrated] 1
+"Existing"=dword:00000003
+"Conflict"=dword:00000005
+
+[Software\\Migrated] 2
+"Save"=dword:0000002a
+"Conflict"=dword:00000004
+
+[Software\\Classes\\Shared] 3
+"Native"=dword:00000007
+"#,
+        )
+        .unwrap();
+        let config = Config {
+            dist: &dist,
+            prefix: &prefix_dir,
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: None,
+            width: 640,
+            height: 480,
+            jit: false,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        let (_, drive, lock) = host.prefix(&config).unwrap();
+        // A same-process migration must fail even before the server starts.
+        let error = std::thread::scope(|scope| {
+            scope
+                .spawn(|| migrate_prefix_to_win64(&prefix_dir, &dist))
+                .join()
+                .unwrap()
+                .unwrap_err()
+        });
+        assert_eq!(error, "prefix preparation or migration in progress");
+        assert_eq!(prefix_arch(&prefix_dir).unwrap(), PrefixArch::Win64);
+        for directory in ["system32", "syswow64"] {
+            assert_eq!(
+                drive
+                    .join("windows")
+                    .join(directory)
+                    .join("dxgi.dll")
+                    .is_symlink(),
+                cfg!(feature = "gpu")
+            );
+        }
+        let devices = prefix_dir.join("dosdevices");
+        let native = adv_nt::file::volume::Mounts::default();
+        let mut wow = native.clone();
+        wow.enable_wow64();
+        for (mounts, directory, expected) in [
+            (&native, "system32", MODULES64),
+            (&wow, "SyStEm32", MODULES),
+            (&wow, "sysnative", MODULES64),
+        ] {
+            let name: Vec<_> = format!(r"\??\C:\windows\{directory}\ntdll.dll")
+                .encode_utf16()
+                .collect();
+            let resolved = mounts
+                .lookup(&devices, &name)
+                .unwrap_or_else(|| adv_nt::path::lookup(&devices, &name))
+                .unwrap();
+            let adv_nt::path::Lookup::Found(file) = resolved else {
+                panic!("missing ntdll")
+            };
+            assert_eq!(fs::read_to_string(file).unwrap(), expected);
+        }
+        assert_eq!(
+            adv_unix::builtin::system_directory(&drive),
+            drive.join("windows/syswow64")
+        );
+        let mut clock = adv_machine::Clock::real();
+        let wake = WakeEvent::new().unwrap();
+        let mut shared = host
+            .connect(&config, &mut clock, &wake, native, lock)
+            .unwrap();
+        let socket = shared.driver.borrow().server.socket_dir().unwrap();
+        let time = Time::now(&mut clock);
+        let before = snapshot_watched(&socket, &mut shared, time).unwrap();
+        let (mut conn, first) = Connection::connect(&socket, &mut shared, time).unwrap();
+        assert_eq!(first.machines, [0x8664, 0x14c]);
+        let mut client = RegistryClient::new(&mut conn, &mut shared, time);
+        let migrated = client.snapshot(&format!(r"{WOW64_ROOT}\Migrated")).unwrap();
+        for (name, value) in [("Save", 42u32), ("Existing", 3), ("Conflict", 5)] {
+            assert_eq!(migrated[""][name].1, value.to_le_bytes());
+        }
+        assert!(
+            client
+                .has_any_value(&format!(r"{SOFTWARE_ROOT}\Classes\Shared"))
+                .unwrap()
+        );
+        assert!(
+            !client
+                .has_any_value(&format!(r"{WOW64_ROOT}\Classes\Shared"))
+                .unwrap()
+        );
+        RegistryClient::new(&mut conn, &mut shared, time)
+            .set_value(
+                &format!(r"{WOW64_ROOT}\Studio"),
+                "Save",
+                4,
+                &42u32.to_le_bytes(),
+            )
+            .unwrap();
+        let report = sync_and_count(
+            &socket,
+            &mut shared,
+            time,
+            &before,
+            prefix_arch(&prefix_dir).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((report.entries, report.normalized_wow64), (1, 0));
+        assert!(
+            RegistryClient::new(&mut conn, &mut shared, time)
+                .snapshot(&format!(r"{SOFTWARE_ROOT}\Studio"))
+                .unwrap()
+                .is_empty()
+        );
+        drop(conn);
+        drop(shared);
+        // Exercise the host registry APIs against the already connected server.
+        host.finish_boot();
+        for folder in ["Native", "Guest"] {
+            fs::create_dir_all(drive.join("Apps").join(folder)).unwrap();
+        }
+        let file = root.join("installed.reg");
+        fs::write(
+            &file,
+            r#"Windows Registry Editor Version 5.00
+[HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Native]
+"InstallLocation"="C:\\Apps\\Native"
+[HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Guest]
+"InstallLocation"="C:\\Apps\\Guest"
+[HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Shared]
+"InstallLocation"="C:\\Apps\\Native"
+"#,
+        )
+        .unwrap();
+        let report = host.import_registry(&config, &file).unwrap();
+        assert_eq!((report.entries, report.normalized_wow64), (3, 0));
+        let apps = host.installed(&config, &SessionOptions::default()).unwrap();
+        let folders = drive.canonicalize().unwrap().join("Apps");
+        assert_eq!(
+            apps,
+            ["Native", "Guest"].map(|name| Installed {
+                name: name.to_owned(),
+                folder: folders.join(name)
+            })
+        );
+        let mut journal = adv_nt::journal::WriteJournal::default();
+        journal.record_registry_key(format!(r"{WOW64_ROOT}\Studio"));
+        let mut context = SaveTrackingContext::new(None, drive, None, vec![]);
+        context.arch = PrefixArch::Win64;
+        let pending = saves::PendingSaves { journal, context };
+        let keys = vec![r"HKLM\Software\WOW6432Node\Studio".to_owned()];
+        assert_eq!(pending.settle_offline().registry_keys, keys);
+        assert_eq!(
+            host.settle_saves(&config, &pending).unwrap().registry_keys,
+            keys
+        );
+        let saved = host.export_registry_trees(&config, &keys).unwrap();
+        assert_eq!(saved[&keys[0]][""][0].data, 42u32.to_le_bytes());
+        host.restore_registry_trees(&config, &keys, &BTreeMap::new())
+            .unwrap();
+        assert!(
+            host.export_registry_trees(&config, &keys)
+                .unwrap()
+                .is_empty()
+        );
+        host.restore_registry_trees(&config, &keys, &saved).unwrap();
+        assert_eq!(host.export_registry_trees(&config, &keys).unwrap(), saved);
+        assert!(
+            host.export_registry_trees(&config, &[r"HKLM\Software\Studio".to_owned()])
+                .unwrap()
+                .is_empty()
+        );
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn parses_v5_utf16le_and_normalizes_wow6432node() {
         let text = concat!(
@@ -941,7 +1191,12 @@ mod tests {
         for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        let actions = parse_reg(&bytes, 936).unwrap();
+        let unified = parse_reg(&bytes, 936, PrefixArch::Win64).unwrap();
+        assert!(
+            matches!(&unified[0], RegAction::CreateKey { path, wow64: false }
+            if path == r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game")
+        );
+        let actions = parse_reg(&bytes, 936, PrefixArch::Win32).unwrap();
         assert_eq!(actions.len(), 7);
         assert_eq!(
             actions[0],
@@ -1016,7 +1271,7 @@ mod tests {
         );
         let units: Vec<u16> = text.encode_utf16().collect();
         let (gbk, _) = codec.from_utf16(936, &units);
-        let actions = parse_reg(&gbk, 936).unwrap();
+        let actions = parse_reg(&gbk, 936, PrefixArch::Win32).unwrap();
         assert_eq!(
             actions[1],
             RegAction::SetValue {

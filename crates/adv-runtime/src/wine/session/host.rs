@@ -18,7 +18,10 @@ struct Binding {
 }
 
 impl Host {
-    pub(super) fn prefix(&mut self, config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
+    pub(super) fn prefix(
+        &mut self,
+        config: &Config<'_>,
+    ) -> Result<(PathBuf, PathBuf, Option<PrefixLock>), String> {
         let drive = config
             .drive
             .map_or_else(|| config.prefix.join("drive_c"), Path::to_owned);
@@ -27,13 +30,13 @@ impl Host {
             .as_ref()
             .is_some_and(|binding| binding.drive == drive)
         {
-            Ok((config.prefix.to_owned(), drive))
+            Ok((config.prefix.to_owned(), drive, None))
         } else {
-            let prepared = prefix(config)?;
+            let (prefix, prepared, lock) = prefix(config)?;
             if let Some(binding) = &mut self.binding {
                 binding.drive = drive;
             }
-            Ok(prepared)
+            Ok((prefix, prepared, Some(lock)))
         }
     }
 
@@ -101,8 +104,7 @@ impl Host {
         }
     }
 
-    /// What a script wrote since `watch`, its `WOW6432Node` keys mirrored to
-    /// the 32-bit `SOFTWARE` tree (WINE-SES-11).
+    /// Count script writes and mirror WOW6432Node only on win32 prefixes (WINE-SES-11).
     pub fn settle_registry(
         &mut self,
         config: &Config<'_>,
@@ -224,11 +226,11 @@ impl Host {
         work: impl FnOnce(&Path, &mut Shared, Time) -> Result<R, String>,
     ) -> Result<R, String> {
         self.check(config)?;
-        let (prefix, drive) = self.prefix(config)?;
+        let (prefix, drive, lock) = self.prefix(config)?;
         let wake = WakeEvent::new().map_err(|e| e.to_string())?;
         let mut clock = adv_machine::Clock::real();
         let mounts = adv_nt::file::volume::Mounts::default();
-        let mut shared = self.connect(config, &mut clock, &wake, mounts.clone())?;
+        let mut shared = self.connect(config, &mut clock, &wake, mounts.clone(), lock)?;
         let _lease = Lease(shared.clone());
         let socket = shared
             .driver
@@ -277,10 +279,11 @@ impl Host {
         clock: &mut adv_machine::Clock,
         wake: &WakeEvent,
         mounts: adv_nt::file::volume::Mounts,
+        _lock: Option<PrefixLock>,
     ) -> Result<Shared, String> {
         if self.binding.is_none() {
             let time = GuestClock(Cell::new(Time::now(clock)));
-            let mut server = Server::start(
+            let mut server = Server::start_with_arch(
                 &adv_wineserver::Config {
                     prefix: config.prefix.to_owned(),
                     server_dir: config.prefix.join("server"),
@@ -288,6 +291,7 @@ impl Host {
                     debug: 0,
                 },
                 &time,
+                prefix_arch(config.prefix)?,
             )
             .map_err(|e| e.to_string())?;
             server.keep_alive();

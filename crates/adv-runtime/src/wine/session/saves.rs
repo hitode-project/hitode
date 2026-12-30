@@ -15,7 +15,7 @@ use adv_nt::journal::{JournalEvent, MappedCandidate, WriteJournal, fast_digest_p
 use adv_nt::registry::Client as RegistryClient;
 
 use super::registry::SKIPPED_SOFTWARE_SUBKEYS;
-use super::{Config, Host, Shared, Time};
+use super::{Config, Host, PrefixArch, Shared, Time};
 
 /// Single-file size ceiling for automatic inclusion (32 MiB).
 const MAX_AUTO_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -104,6 +104,7 @@ impl SaveObservation {
 /// every written host path back to its portable [`SaveAnchor`].
 #[derive(Clone, Debug)]
 pub struct SaveTrackingContext {
+    pub(super) arch: PrefixArch,
     pub game_dir: Option<PathBuf>,
     pub drive_c: PathBuf,
     pub install_dir: Option<PathBuf>,
@@ -119,6 +120,7 @@ impl SaveTrackingContext {
         replacements: Vec<(PathBuf, PathBuf)>,
     ) -> Self {
         Self {
+            arch: PrefixArch::Win32,
             game_dir: game_dir.map(canon_or_keep),
             drive_c: canon_or_keep(drive_c),
             install_dir: install_dir.map(canon_or_keep),
@@ -160,7 +162,13 @@ pub(super) fn settle_on_host(
     let mut observation = settle_files_and_raw_registry(&pending.journal, &pending.context, None);
     if !pending.journal.registry_keys.is_empty() {
         let verified = host.serve(config, |socket, shared, time| {
-            verify_registry_keys(socket, shared, time, &pending.journal.registry_keys)
+            verify_registry_keys(
+                socket,
+                shared,
+                time,
+                &pending.journal.registry_keys,
+                super::prefix_arch(config.prefix)?,
+            )
         })?;
         observation.registry_keys = verified;
     }
@@ -328,7 +336,8 @@ pub fn settle_files_and_raw_registry(
         .collect();
 
     // Stage 6 (offline normalization): normalize and collapse registry keys.
-    observation.registry_keys = normalize_registry_keys(&journal.registry_keys, user_sid_key);
+    observation.registry_keys =
+        registry_keys_for_arch(&journal.registry_keys, user_sid_key, context.arch);
     observation
 }
 
@@ -1572,6 +1581,7 @@ fn verify_registry_keys(
     shared: &mut Shared,
     time: Time,
     raw_keys: &HashSet<String>,
+    arch: PrefixArch,
 ) -> Result<Vec<String>, String> {
     let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
         .map_err(|e| format!("save registry verification connection: {e}"))?;
@@ -1579,10 +1589,10 @@ fn verify_registry_keys(
     let user_key = client
         .user_key()
         .map_err(|e| format!("save registry user key: {e:?}"))?;
-    let candidates = normalize_registry_keys(raw_keys, Some(&user_key));
+    let candidates = registry_keys_for_arch(raw_keys, Some(&user_key), arch);
     let mut live = Vec::new();
     for logical in candidates {
-        let has_values = logical_to_nt_candidates(&logical, &user_key)
+        let has_values = logical_to_nt_candidates(&logical, &user_key, arch)
             .iter()
             .any(|nt_path| client.has_any_value(nt_path).unwrap_or(false));
         if has_values {
@@ -1596,9 +1606,17 @@ fn verify_registry_keys(
 /// Normalizes raw NT registry paths to portable `HKCU\Software\...` /
 /// `HKLM\Software\...`, filtering system subtrees and collapsing descendants.
 pub fn normalize_registry_keys(raw_keys: &HashSet<String>, user_key: Option<&str>) -> Vec<String> {
+    registry_keys_for_arch(raw_keys, user_key, PrefixArch::Win32)
+}
+
+fn registry_keys_for_arch(
+    raw_keys: &HashSet<String>,
+    user_key: Option<&str>,
+    arch: PrefixArch,
+) -> Vec<String> {
     let mut normalized = Vec::new();
     for raw in raw_keys {
-        let Some(logical) = normalize_one_registry_key(raw, user_key) else {
+        let Some(logical) = normalize_one_registry_key(raw, user_key, arch) else {
             continue;
         };
         normalized.push(logical);
@@ -1606,11 +1624,16 @@ pub fn normalize_registry_keys(raw_keys: &HashSet<String>, user_key: Option<&str
     collapse_registry_keys(normalized)
 }
 
-fn normalize_one_registry_key(raw: &str, user_key: Option<&str>) -> Option<String> {
+fn normalize_one_registry_key(
+    raw: &str,
+    user_key: Option<&str>,
+    arch: PrefixArch,
+) -> Option<String> {
     let parts: Vec<&str> = raw.split('\\').filter(|part| !part.is_empty()).collect();
     if parts.len() < 4 || !parts[0].eq_ignore_ascii_case("registry") {
         return None;
     }
+    let mut view = "";
     let (hive, software_rest): (&str, &[&str]) = if parts[1].eq_ignore_ascii_case("machine") {
         if !parts[2].eq_ignore_ascii_case("software") {
             return None;
@@ -1620,6 +1643,9 @@ fn normalize_one_registry_key(raw: &str, user_key: Option<&str>) -> Option<Strin
             .first()
             .is_some_and(|sub| sub.eq_ignore_ascii_case("wow6432node"))
         {
+            if arch == PrefixArch::Win64 {
+                view = "WOW6432Node\\";
+            }
             ("HKLM", &rest[1..])
         } else {
             ("HKLM", rest)
@@ -1656,13 +1682,18 @@ fn normalize_one_registry_key(raw: &str, user_key: Option<&str>) -> Option<Strin
     {
         return None;
     }
-    Some(format!("{hive}\\Software\\{}", software_rest.join("\\")))
+    Some(format!(
+        "{hive}\\Software\\{view}{}",
+        software_rest.join("\\")
+    ))
 }
 
-fn logical_to_nt_candidates(logical: &str, user_key: &str) -> Vec<String> {
+fn logical_to_nt_candidates(logical: &str, user_key: &str, arch: PrefixArch) -> Vec<String> {
     if let Some(rest) = logical.strip_prefix("HKCU\\") {
         vec![format!("{user_key}\\{rest}")]
-    } else if let Some(rest) = logical.strip_prefix("HKLM\\Software\\") {
+    } else if arch == PrefixArch::Win32
+        && let Some(rest) = logical.strip_prefix("HKLM\\Software\\")
+    {
         vec![
             format!("\\Registry\\Machine\\Software\\{rest}"),
             format!("\\Registry\\Machine\\Software\\WOW6432Node\\{rest}"),
@@ -2356,8 +2387,11 @@ mod tests {
     // spec: WINE-SES-16
     #[test]
     fn wow6432node_candidate_probe_paths_cover_both_views() {
-        let paths =
-            logical_to_nt_candidates(r"HKLM\Software\Brand\Game", r"\Registry\User\S-1-5-21-1");
+        let paths = logical_to_nt_candidates(
+            r"HKLM\Software\Brand\Game",
+            r"\Registry\User\S-1-5-21-1",
+            PrefixArch::Win32,
+        );
         assert_eq!(
             paths,
             vec![

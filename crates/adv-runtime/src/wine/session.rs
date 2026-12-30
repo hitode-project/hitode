@@ -15,6 +15,8 @@ mod host;
 mod hotpatch;
 mod installed;
 mod locale;
+mod migration;
+pub use migration::migrate_prefix_to_win64;
 mod probes;
 mod registry;
 pub mod saves;
@@ -68,12 +70,12 @@ use adv_machine::{HostFn, Machine, RunResult, SliceResult, layout::PARK_ADDR};
 use adv_nt::server::{Connection, Progress, Time};
 use adv_nt::{params::Startup, process};
 use adv_sync::WakeEvent;
-use adv_wineserver::{Clock, Server, State};
+use adv_wineserver::{Clock, PrefixArch, Server, State};
 
 /// What a session starts.
 pub struct Config<'a> {
-    /// The Wine installation: `lib/wine/i386-windows`, `i386-unix` and
-    /// `share/wine/nls`.
+    /// Wine installation with `lib/wine/i386-windows`, `i386-unix`,
+    /// `share/wine/nls` and optional `x86_64-windows` modules.
     pub dist: &'a Path,
     /// The player's prefix, which every game shares as one Windows user's
     /// machine, and the server's runtime files.
@@ -480,9 +482,40 @@ impl Progress for Shared {
 /// `tools/wine/prefix-template.sh`.
 const TEMPLATE: &str = "share/hitode/prefix";
 const MODULES: &str = "lib/wine/i386-windows";
+const MODULES64: &str = "lib/wine/x86_64-windows";
+const HIVES: [&str; 3] = ["system.reg", "user.reg", "userdef.reg"];
 const NTDLL: &str = "lib/wine/i386-windows/ntdll.dll";
 /// How long wineboot may take.
 const BOOT: Duration = Duration::from_secs(120);
+
+fn dist_arch(dist: &Path) -> PrefixArch {
+    if dist.join(MODULES64).join("ntdll.dll").is_file() && dist.join(NTDLL).is_file() {
+        PrefixArch::Win64
+    } else {
+        PrefixArch::Win32
+    }
+}
+
+fn prefix_arch(prefix: &Path) -> Result<PrefixArch, String> {
+    use std::io::{BufRead, BufReader};
+    let path = prefix.join("system.reg");
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("#arch=") {
+            return match value {
+                "win64" => Ok(PrefixArch::Win64),
+                "win32" => Ok(PrefixArch::Win32),
+                _ => Err(format!("unknown Wine prefix architecture {value}")),
+            };
+        }
+    }
+    // Wine treats an unmarked existing system hive as win32.
+    Ok(PrefixArch::Win32)
+}
 
 /// Copy the template's files and directories under `from` to `to`.
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
@@ -539,8 +572,17 @@ fn ensure_user_temp(drive: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Create or refresh the prefix; returns it and drive C:.
-fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
+// Wine's server and POSIX byte-range locks are process-wide. Serialize
+// startup with migration here and hold the directory lock until the server
+// has acquired its own lock, including the gap after prefix provisioning.
+static PREFIX_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct PrefixLock {
+    _directory: std::fs::File,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf, PrefixLock), String> {
     let prefix = config.prefix.to_owned();
     let drive = config
         .drive
@@ -552,11 +594,28 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
             config.dist.display()
         ));
     }
-    if !prefix.join("system.reg").exists() {
-        for file in ["system.reg", "user.reg", "userdef.reg"] {
-            std::fs::create_dir_all(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
+    let process = PREFIX_ACCESS.lock().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
+    let directory = std::fs::File::open(&prefix).map_err(|e| e.to_string())?;
+    directory
+        .try_lock()
+        .map_err(|e| format!("{}: {e}", prefix.display()))?;
+    let lock = PrefixLock {
+        _directory: directory,
+        _process: process,
+    };
+    let arch = dist_arch(config.dist);
+    if prefix.join("system.reg").exists() {
+        if prefix_arch(&prefix)? != arch {
+            return Err("Wine prefix architecture differs from the installation. Migrate a win32 prefix offline before using a unified installation.".into());
+        }
+    } else {
+        for file in HIVES {
             std::fs::copy(template.join(file), prefix.join(file))
                 .map_err(|e| format!("{}: {e}", prefix.join(file).display()))?;
+            if arch == PrefixArch::Win64 {
+                migration::upgrade_hive(&prefix.join(file))?;
+            }
         }
     }
     std::fs::create_dir_all(&drive).map_err(|e| format!("{}: {e}", drive.display()))?;
@@ -591,50 +650,111 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
         Some(drive) => link(drive, &prefix.join("dosdevices/c:"))?,
         None => link(Path::new("../drive_c"), &prefix.join("dosdevices/c:"))?,
     }
-    for directory in [MODULES, "share/wine/nls"] {
-        let entries = std::fs::read_dir(config.dist.join(directory))
-            .map_err(|e| format!("{}: {e}", config.dist.join(directory).display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name();
-            if directory == MODULES
-                && !cfg!(feature = "gpu")
-                && name.eq_ignore_ascii_case("dxgi.dll")
-            {
-                let target = windows.join("system32").join(&name);
-                if target
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    adv_wineserver::names_changed();
-                    std::fs::remove_file(&target)
-                        .map_err(|e| format!("{}: {e}", target.display()))?;
-                }
-                continue;
-            }
-            let target = if name == "sortdefault.nls" {
-                windows.join("globalization/sorting").join(name)
-            } else {
-                windows.join("system32").join(name)
-            };
-            link(&entry.path(), &target)?;
-        }
-    }
+    link_modules(config.dist, &windows, arch)?;
     // The modules wine.inf installs as copies elsewhere in drive_c.
     let links = template.join("links.tsv");
     let links = std::fs::read_to_string(&links).map_err(|e| format!("{}: {e}", links.display()))?;
-    for line in links.lines() {
-        let (path, module) = line
-            .split_once('\t')
-            .ok_or_else(|| format!("links.tsv: {line}"))?;
-        let path = path
-            .strip_prefix("drive_c/")
-            .ok_or_else(|| format!("links.tsv: {line}"))?;
-        link(&config.dist.join(MODULES).join(module), &drive.join(path))?;
-    }
+    link_template(config.dist, &drive, &links, arch)?;
     ensure_documents(&drive)?;
     super::dmsynth::ensure_gm_dls(&drive)?;
-    Ok((prefix, drive))
+    Ok((prefix, drive, lock))
+}
+
+fn remove_module_link(target: &Path) -> Result<(), String> {
+    if target.is_symlink() {
+        adv_wineserver::names_changed();
+        std::fs::remove_file(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn link_module(source: &Path, target: &Path) -> Result<(), String> {
+    if !cfg!(feature = "gpu")
+        && [source, target].iter().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("dxgi.dll"))
+        })
+    {
+        return remove_module_link(target);
+    }
+    link(source, target)
+}
+
+fn link_template(dist: &Path, drive: &Path, links: &str, arch: PrefixArch) -> Result<(), String> {
+    for line in links.lines() {
+        let invalid = || format!("links.tsv: {line}");
+        let (path, module) = line.split_once('\t').ok_or_else(invalid)?;
+        let path = path.strip_prefix("drive_c/").ok_or_else(invalid)?;
+        let (directory, name) = match module.split_once('/') {
+            Some(("x86_64-windows", name)) => (MODULES64, name),
+            Some(("i386-windows", name)) => (MODULES, name),
+            None => (MODULES, module),
+            _ => return Err(invalid()),
+        };
+        if matches!(name, "" | ".")
+            || name.contains("..")
+            || name.contains(['/', '\\', '\t'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(invalid());
+        }
+        let source = dist.join(directory).join(name);
+        let target = drive.join(path);
+        // An unqualified entry comes from a win32 template. Its system
+        // directory denotes the redirected view even on a unified install.
+        const SYSTEM: &str = "windows/system32/";
+        if module == name
+            && arch == PrefixArch::Win64
+            && path
+                .get(..SYSTEM.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(SYSTEM))
+        {
+            link_module(
+                &source,
+                &drive.join("windows/syswow64").join(&path[SYSTEM.len()..]),
+            )?;
+            let native = dist.join(MODULES64).join(name);
+            if native.is_file() {
+                link_module(&native, &target)?;
+            } else {
+                remove_module_link(&target)?;
+            }
+        } else {
+            link_module(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn link_modules(dist: &Path, windows: &Path, arch: PrefixArch) -> Result<(), String> {
+    let sources = if arch == PrefixArch::Win64 {
+        &[
+            (MODULES64, "system32"),
+            (MODULES, "syswow64"),
+            ("share/wine/nls", "system32"),
+            ("share/wine/nls", "syswow64"),
+        ][..]
+    } else {
+        &[(MODULES, "system32"), ("share/wine/nls", "system32")][..]
+    };
+    for &(directory, system) in sources {
+        let entries = std::fs::read_dir(dist.join(directory))
+            .map_err(|e| format!("{}: {e}", dist.join(directory).display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let target = if name == "sortdefault.nls" {
+                if system == "syswow64" {
+                    continue;
+                }
+                windows.join("globalization/sorting").join(name)
+            } else {
+                windows.join(system).join(name)
+            };
+            link_module(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// SHGetFolderPath(CSIDL_PERSONAL) checks that the folder exists. The
@@ -956,7 +1076,7 @@ impl Session {
             std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
         let (ntdll, apisets) = (module("ntdll.dll")?, module("apisetschema.dll")?);
-        let (prefix, drive) = host.prefix(&config)?;
+        let (prefix, drive, lock) = host.prefix(&config)?;
         let prepared = files::prepare(&config, options, &prefix)?;
         let process_config = Config {
             fonts: "",
@@ -965,7 +1085,7 @@ impl Session {
 
         let mut clock = adv_machine::Clock::real();
         clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
-        let shared = host.connect(&config, &mut clock, &wake, prepared.mounts.clone())?;
+        let shared = host.connect(&config, &mut clock, &wake, prepared.mounts.clone(), lock)?;
         let lease = host::Lease(shared.clone());
         let socket = shared
             .driver
@@ -1071,12 +1191,13 @@ impl Session {
         let (write_journal, save_context) = if config.exe.is_some() && !prepared.script {
             let journal: adv_nt::journal::SharedJournal = Rc::default();
             machine.ext.insert(journal.clone());
-            let context = saves::SaveTrackingContext::new(
+            let mut context = saves::SaveTrackingContext::new(
                 prepared.game_dir,
                 drive.clone(),
                 options.install_dir.clone(),
                 prepared.replaced_files,
             );
+            context.arch = prefix_arch(config.prefix)?;
             (Some(journal), Some(context))
         } else {
             (None, None)
@@ -1545,6 +1666,14 @@ impl Session {
             return Ok(());
         }
         for child in std::mem::take(pending) {
+            let shared = self.shared.process();
+            let image = child.image;
+            let (connection, registered) = Connection::from_socket(
+                child.socket,
+                &mut shared.clone(),
+                Time::now(&mut self.machine.sys.clock),
+            )
+            .map_err(|e| e.to_string())?;
             self.processes_spawned = self.processes_spawned.saturating_add(1);
             // spec: PROC-CLOCK-2
             // This family stays in real time even after its children exit.
@@ -1552,7 +1681,6 @@ impl Session {
             for machine in self.shared.driver.borrow_mut().parked.values_mut() {
                 machine.set_time_skip_source(None);
             }
-            let shared = self.shared.process();
             let c = &self.settings;
             let config = Config {
                 dist: &c.dist,
@@ -1560,19 +1688,13 @@ impl Session {
                 drive: None,
                 locale: c.locale,
                 fonts: &c.fonts,
-                exe: Some(Path::new(&child.image)),
+                exe: Some(Path::new(&image)),
                 width: c.width,
                 height: c.height,
                 jit: c.jit,
                 debug: &c.debug,
                 stdout: None,
             };
-            let (connection, registered) = Connection::from_socket(
-                child.socket,
-                &mut shared.clone(),
-                Time::now(&mut self.machine.sys.clock),
-            )
-            .map_err(|e| e.to_string())?;
             shared.id.set(registered.unix_pid);
             let mut machine = new_machine(
                 &config,
@@ -1622,7 +1744,7 @@ impl Session {
             machine.ext.get_mut::<SurfaceStore>().milestones = Some(self.milestones.clone());
             machine.ext.insert(c.hotpatch.clone());
             let startup = Startup {
-                image: &child.image,
+                image: &image,
                 command_line: "",
                 directory: "",
                 environment: &[],
@@ -1939,7 +2061,7 @@ impl Session {
     pub fn missing_import(&self) -> Option<String> {
         missing_import(
             self.settings.exe.as_deref()?,
-            &self.settings.drive.join("windows/system32"),
+            &adv_unix::builtin::system_directory(&self.settings.drive),
         )
     }
 
@@ -2103,6 +2225,103 @@ mod server_quiet;
 
 #[cfg(test)]
 mod link_tests {
+    // spec: WINE-SES-1, WINE-SES-3
+    #[test]
+    fn qualified_and_bare_template_modules_use_the_recorded_source() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("adv-links-{}", std::process::id()));
+        let drive = root.join("drive_c");
+        let dist = root.join("dist");
+        for directory in [super::MODULES, super::MODULES64] {
+            let modules = dist.join(directory);
+            fs::create_dir_all(&modules).unwrap();
+            for name in ["a.dll", "dxgi.dll", "dxgi_v6.dll"] {
+                fs::write(modules.join(name), directory).unwrap();
+            }
+        }
+        let entries = [
+            (
+                "windows/system32/wbem/a.dll",
+                "x86_64-windows/a.dll",
+                super::MODULES64,
+            ),
+            (
+                "windows/syswow64/wbem/a.dll",
+                "i386-windows/a.dll",
+                super::MODULES,
+            ),
+            ("windows/command/a.dll", "a.dll", super::MODULES),
+        ];
+        for (path, module, directory) in entries {
+            super::link_template(
+                &dist,
+                &drive,
+                &format!("drive_c/{path}\t{module}\n"),
+                super::PrefixArch::Win64,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_link(drive.join(path)).unwrap(),
+                dist.join(directory).join("a.dll")
+            );
+        }
+        let bare = "drive_c/windows/system32/wbem/b.dll\ta.dll";
+        let native = drive.join("windows/system32/wbem/b.dll");
+        let wow = drive.join("windows/syswow64/wbem/b.dll");
+        super::link_template(&dist, &drive, bare, super::PrefixArch::Win32).unwrap();
+        assert_eq!(fs::read_to_string(&native).unwrap(), super::MODULES);
+        assert!(!wow.is_symlink());
+        super::link_template(&dist, &drive, bare, super::PrefixArch::Win64).unwrap();
+        assert_eq!(fs::read_to_string(&native).unwrap(), super::MODULES64);
+        assert_eq!(fs::read_to_string(&wow).unwrap(), super::MODULES);
+        fs::remove_file(dist.join(super::MODULES64).join("a.dll")).unwrap();
+        super::link_template(&dist, &drive, bare, super::PrefixArch::Win64).unwrap();
+        assert!(!native.is_symlink());
+        assert_eq!(fs::read_to_string(&wow).unwrap(), super::MODULES);
+
+        let dxgi = "drive_c/windows/system32/wbem/dxgi.dll\tdxgi.dll\n\
+                    drive_c/windows/syswow64/wbem/dxgi.dll\ti386-windows/dxgi.dll\n\
+                    drive_c/windows/system32/DxGi.DLL\tx86_64-windows/dxgi_v6.dll\n\
+                    drive_c/windows/syswow64/alias.dll\ti386-windows/dxgi.dll";
+        let targets = [
+            (native.with_file_name("dxgi.dll"), super::MODULES64),
+            (wow.with_file_name("dxgi.dll"), super::MODULES),
+            (drive.join("windows/system32/DxGi.DLL"), super::MODULES64),
+            (drive.join("windows/syswow64/alias.dll"), super::MODULES),
+        ];
+        for (target, _) in &targets {
+            std::os::unix::fs::symlink("stale", target).unwrap();
+        }
+        super::link_template(&dist, &drive, dxgi, super::PrefixArch::Win64).unwrap();
+        for (target, directory) in targets {
+            if cfg!(feature = "gpu") {
+                assert_eq!(fs::read_to_string(target).unwrap(), directory);
+            } else {
+                assert!(!target.is_symlink());
+            }
+        }
+        for module in [
+            "arm/a.dll",
+            "i386-windows/../a.dll",
+            "x86_64-windows/a/b.dll",
+            r"i386-windows/a\b.dll",
+            "..",
+            "i386-windows/",
+        ] {
+            assert!(
+                super::link_template(
+                    &dist,
+                    &drive,
+                    &format!("drive_c/windows/a.dll\t{module}"),
+                    super::PrefixArch::Win64
+                )
+                .unwrap_err()
+                .contains("links.tsv")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // spec: WINE-SES-3, WINE-SYS-15
     #[test]
     fn user_temp_survives_partial_templates_and_existing_profiles() {
@@ -2238,7 +2457,7 @@ mod link_tests {
             debug: "",
             stdout: None,
         };
-        let (_, drive) = super::prefix(&config).unwrap();
+        let (_, drive, _) = super::prefix(&config).unwrap();
         assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
         assert!(drive.join("users/Player/Documents").is_dir());
         let system32 = drive.join("windows/system32");

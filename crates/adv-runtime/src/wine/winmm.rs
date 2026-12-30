@@ -115,7 +115,7 @@ pub(super) fn register(registry: &mut Registry) {
 }
 
 pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Result<(), String> {
-    let system = drive.join("windows/system32");
+    let system = adv_unix::builtin::system_directory(drive);
     let path = system.join(MODULE);
     let saved = system.join(ORIGINAL);
     if std::fs::symlink_metadata(&path)

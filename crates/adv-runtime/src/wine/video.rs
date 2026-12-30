@@ -226,7 +226,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             completed: super::frame_completed,
         },
     );
-    let directory = drive.join("windows/system32");
+    let directory = adv_unix::builtin::system_directory(drive);
     for &(module, original, exports) in MODULES {
         let path = directory.join(module);
         let retained = directory.join(original);

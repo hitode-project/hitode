@@ -33,6 +33,7 @@ adv-unix = { path = "../adv-unix" }
 [target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
 adv-wineserver = { path = "../adv-wineserver" }
 log.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 adv-device = { path = "../adv-device", features = ["test-support"] }
@@ -42,9 +43,6 @@ adv-unicorn = { path = "../adv-unicorn" }
 adv-samples = { path = "../adv-samples" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm"] }
 png = "0.17"
-
-[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dev-dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true

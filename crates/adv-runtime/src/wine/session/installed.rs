@@ -1,10 +1,12 @@
 //! Where setups put their programs: the folders the prefix's uninstall
 //! entries name, found on the host (WINE-SES-14). A setup told to install
 //! outside `C:\Program Files` leaves its game there, and its entry says where.
+use super::registry::{SOFTWARE_ROOT, WOW64_ROOT};
 use super::*;
 use adv_nt::registry::Client as RegistryClient;
+use std::collections::BTreeSet;
 
-const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+const UNINSTALL: &str = r"Microsoft\Windows\CurrentVersion\Uninstall";
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
 
@@ -22,22 +24,20 @@ pub(super) fn installed(
     config: &Config<'_>,
     options: &SessionOptions,
 ) -> Result<Vec<Installed>, String> {
-    let (prefix, _) = host.prefix(config)?;
-    let drive_c = files::drive_c(config, &prefix);
-    let chosen = options.install_dir.as_ref().map(|folder| {
-        let folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
-        adv_nt::file::volume::Install::chosen(folder, &drive_c)
-    });
     let entries = host.serve(config, |socket, shared, time| {
         let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
             .map_err(|e| format!("registry connection: {e}"))?;
         let mut client = RegistryClient::new(&mut connection, shared, time);
         let user = client.user_key().map_err(|e| format!("user key: {e:?}"))?;
         let mut entries = Vec::new();
-        for root in [
-            format!(r"\Registry\Machine\{UNINSTALL}"),
-            format!(r"{user}\{UNINSTALL}"),
-        ] {
+        let mut roots = vec![
+            format!(r"{SOFTWARE_ROOT}\{UNINSTALL}"),
+            format!(r"{user}\Software\{UNINSTALL}"),
+        ];
+        if prefix_arch(config.prefix)? == PrefixArch::Win64 {
+            roots.push(format!(r"{WOW64_ROOT}\{UNINSTALL}"));
+        }
+        for root in roots {
             // A prefix no setup has written to has no such key.
             let Ok(tree) = client.snapshot(&root) else {
                 continue;
@@ -64,15 +64,21 @@ pub(super) fn installed(
         }
         Ok(entries)
     })?;
-    let mut installed: Vec<Installed> = entries
+    let drive_c = files::drive_c(config, config.prefix);
+    let chosen = options.install_dir.as_ref().map(|folder| {
+        let folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        adv_nt::file::volume::Install::chosen(folder, &drive_c)
+    });
+    // A folder registered in both views may have other entries between them.
+    let mut seen = BTreeSet::new();
+    Ok(entries
         .into_iter()
         .filter_map(|(name, location)| {
             let folder = host_folder(&location, &drive_c, chosen.as_ref())?;
-            Some(Installed { name, folder })
+            seen.insert(folder.clone())
+                .then_some(Installed { name, folder })
         })
-        .collect();
-    installed.dedup_by(|a, b| a.folder == b.folder);
-    Ok(installed)
+        .collect())
 }
 
 fn utf16(bytes: &[u8]) -> String {
