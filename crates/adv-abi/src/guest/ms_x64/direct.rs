@@ -194,6 +194,10 @@ const fn function(call: Body64Fn, result: Option<Class>, parameters: &[Class]) -
 }
 
 /// The body for a function the C runtime, `ntdll` or `kernel32` exports.
+///
+/// Comparisons return -1, 0 or 1 as the x64 C runtimes do. The `strncmp` and
+/// `wcscmp` that `ntdll` itself exports return the difference of the units
+/// instead, so leave those two to the guest.
 pub fn lookup(export: &str) -> Option<DirectBody64> {
     Some(match export {
         // The x64 runtime's memcpy is its memmove, and callers rely on it.
@@ -201,6 +205,9 @@ pub fn lookup(export: &str) -> Option<DirectBody64> {
         "memset" => crt::MEMSET,
         "memcmp" => crt::MEMCMP,
         "memchr" => crt::MEMCHR,
+        "strcmp" => crt::STRCMP,
+        "strncmp" => crt::STRNCMP,
+        "wcscmp" => crt::WCSCMP,
         "strlen" => crt::STRLEN,
         "strchr" => crt::STRCHR,
         "wcslen" => crt::WCSLEN,
@@ -208,6 +215,12 @@ pub fn lookup(export: &str) -> Option<DirectBody64> {
         "TryEnterCriticalSection" | "RtlTryEnterCriticalSection" => sync::TRY_ENTER,
         "LeaveCriticalSection" | "RtlLeaveCriticalSection" => sync::LEAVE,
         "AcquireSRWLockExclusive" | "RtlAcquireSRWLockExclusive" => sync::ACQUIRE_EXCLUSIVE,
+        "AcquireSRWLockShared" | "RtlAcquireSRWLockShared" => sync::ACQUIRE_SHARED,
+        "TryAcquireSRWLockExclusive" | "RtlTryAcquireSRWLockExclusive" => {
+            sync::TRY_ACQUIRE_EXCLUSIVE
+        }
+        "TryAcquireSRWLockShared" | "RtlTryAcquireSRWLockShared" => sync::TRY_ACQUIRE_SHARED,
+        "ReleaseSRWLockShared" | "RtlReleaseSRWLockShared" => sync::RELEASE_SHARED,
         "ReleaseSRWLockExclusive" | "RtlReleaseSRWLockExclusive" => sync::RELEASE_EXCLUSIVE,
         _ => return None,
     })

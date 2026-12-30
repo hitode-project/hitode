@@ -220,6 +220,7 @@ fn empty_ranges_accept_any_pointer() {
         call("memset", pointer);
         call("memcmp", 0);
         call("memchr", 0);
+        call("strncmp", 0);
     }
 }
 
@@ -250,6 +251,14 @@ fn ranges_out_of_reach_stop_before_the_first_byte() {
         ("strlen", [END, 0, 0]),
         ("wcslen", [0; 3]),
         ("strchr", [0; 3]),
+        ("strcmp", [0, DATA, 0]),
+        ("strcmp", [DATA, 0, 0]),
+        ("strcmp", [DATA, odd, 0]),
+        ("strcmp", [DATA, u64::MAX, 0]),
+        ("strncmp", [DATA, 0, 1]),
+        ("strncmp", [END, DATA, 1]),
+        ("wcscmp", [DATA, 0, 0]),
+        ("wcscmp", [DATA, END - 1, 0]),
     ] {
         let result = guest.crt(export, arguments);
         assert_eq!(result, Err(Stop::Slow), "{export}{arguments:x?}");
@@ -365,6 +374,111 @@ fn wide_strings_count_units_even_across_a_page_boundary() {
         assert_eq!(guest.crt("wcslen", [start, 0, 0]), Ok(20));
     }
     assert_eq!(guest.crt("wcslen", [END - 1, 0, 0]), Err(Stop::Slow));
+}
+
+#[test]
+fn string_comparisons_order_unsigned_units_and_end_at_the_terminator() {
+    const LESS: u64 = 0xffff_ffff;
+    const RIGHT: u64 = DATA + 0x800;
+    let mut guest = Guest::new();
+    for (left, right, expected) in [
+        ("", "", 0),
+        ("hitode", "hitode", 0),
+        ("hitode", "hitodf", LESS),
+        ("b", "a", 1),
+        // The terminator sorts before everything.
+        ("hito", "hitode", LESS),
+        ("hitode", "hito", 1),
+        ("", "a", LESS),
+        // Whatever follows it does not count.
+        ("same\0a", "same\0b", 0),
+        // A signed character would sort before ASCII.
+        ("\u{e9}", "z", 1),
+    ] {
+        for wide in [false, true] {
+            guest.space.write(DATA, &[0; 0x1000]).unwrap();
+            for (at, text) in [(DATA + 1, left), (RIGHT, right)] {
+                for (index, unit) in text.chars().enumerate() {
+                    let index = index as u64;
+                    if wide {
+                        guest.put(at + 2 * index, unit as u16);
+                    } else {
+                        guest.put(at + index, unit as u8);
+                    }
+                }
+            }
+            let export = if wide { "wcscmp" } else { "strcmp" };
+            let result = guest.crt(export, [DATA + 1, RIGHT, 0]);
+            assert_eq!(result, Ok(expected), "{export}({left:?}, {right:?})");
+            if !wide {
+                let result = guest.crt("strncmp", [DATA + 1, RIGHT, u64::MAX]);
+                assert_eq!(result, Ok(expected), "strncmp({left:?}, {right:?})");
+            }
+        }
+    }
+    // Units compare whole, not by their first byte.
+    guest.put(DATA, [0x0100u16, 0]);
+    guest.put(RIGHT, [0x00ffu16, 0]);
+    assert_eq!(guest.crt("wcscmp", [DATA, RIGHT, 0]), Ok(1));
+
+    guest.put(DATA, *b"abcX");
+    guest.put(RIGHT, *b"abcY");
+    assert_eq!(guest.crt("strncmp", [DATA, RIGHT, 3]), Ok(0));
+    assert_eq!(guest.crt("strncmp", [DATA, RIGHT, 4]), Ok(LESS));
+    assert_eq!(guest.crt("strncmp", [RIGHT, DATA, BIG | 4]), Ok(1));
+}
+
+#[test]
+fn string_comparisons_cross_pages_and_read_none_past_the_deciding_one() {
+    let mut guest = Guest::new();
+    // Each side meets its page boundaries at another offset.
+    for (left, right) in [
+        (DATA + 0xff1, DATA + 0x1a03),
+        (DATA + 0x3, DATA + 0x1800),
+        (DATA + 0x800, DATA + 0x2000 - 1),
+    ] {
+        guest.space.write(DATA, &[0; 0x3000]).unwrap();
+        for at in [left, right] {
+            guest.space.write(at, &[0x41; 0x602]).unwrap();
+        }
+        for export in ["strcmp", "wcscmp"] {
+            assert_eq!(guest.crt(export, [left, right, 0]), Ok(0), "{left:#x}");
+        }
+        guest.put(right + 0x601, 0x42u8);
+        for export in ["strcmp", "wcscmp"] {
+            let result = guest.crt(export, [left, right, 0]);
+            assert_eq!(result, Ok(0xffff_ffff), "{export} {left:#x}");
+        }
+        assert_eq!(guest.crt("strncmp", [left, right, 0x601]), Ok(0));
+        assert_eq!(guest.crt("strncmp", [right, left, 0x602]), Ok(1));
+    }
+
+    // Unterminated text at the end of the mapping.
+    let access = |write| Permissions {
+        read: true,
+        write,
+        execute: false,
+    };
+    guest.space.protect(FIXED, PAGE, access(true)).unwrap();
+    guest.put(END - 4, *b"abcd");
+    guest.space.protect(FIXED, PAGE, access(false)).unwrap();
+    for (text, whole) in [
+        // A difference, or the end of the other string, decides in time.
+        (*b"abcX\0\0\0\0", Ok(1)),
+        (*b"abc\0\0\0\0\0", Ok(1)),
+        // The next byte is out of reach, and the function's own code faults.
+        (*b"abcd\0\0\0\0", Err(Stop::Slow)),
+        (*b"abcde\0\0\0", Err(Stop::Slow)),
+    ] {
+        guest.put(DATA, text);
+        let swapped = whole.map(|_| 0xffff_ffff);
+        for export in ["strcmp", "wcscmp"] {
+            assert_eq!(guest.crt(export, [END - 4, DATA, 0]), whole, "{export}");
+            assert_eq!(guest.crt(export, [DATA, END - 4, 0]), swapped, "{export}");
+        }
+        assert_eq!(guest.crt("strncmp", [END - 4, DATA, 5]), whole);
+        assert_eq!(guest.crt("strncmp", [END - 4, DATA, 3]), Ok(0));
+    }
 }
 
 const SECTION: u64 = DATA + 0x100;
@@ -494,6 +608,78 @@ fn slim_locks_complete_only_without_waiters() {
 }
 
 #[test]
+fn shared_slim_locks_count_their_owners() {
+    let mut guest = Guest::new();
+    // What a lock does not own, beside it or in its unused half, stays.
+    guest.put(DATA, [0u32, 0x5a5a_5a5a, 0xa5a5_a5a5]);
+    let mut call = |export, result: Option<u64>, state: u32| {
+        // Nobody can be waiting for a lock that says so itself.
+        let called = guest.call(export, &[DATA], Host::default());
+        if let Some(result) = result {
+            assert_eq!(called, Ok(result), "{export}");
+        } else {
+            assert!(called.is_ok(), "{export}");
+        }
+        let expected = [state, 0x5a5a_5a5a, 0xa5a5_a5a5];
+        assert_eq!(guest.get::<[u32; 3]>(DATA), expected, "{export}");
+    };
+    call("AcquireSRWLockShared", None, 0x1_0000);
+    call("TryAcquireSRWLockShared", Some(1), 0x2_0000);
+    call("RtlAcquireSRWLockShared", None, 0x3_0000);
+    call("ReleaseSRWLockShared", None, 0x2_0000);
+    call("RtlReleaseSRWLockShared", None, 0x1_0000);
+    call("ReleaseSRWLockShared", None, 0);
+    call("TryAcquireSRWLockExclusive", Some(1), 0x1_0001);
+
+    // Functions without a result leave RAX alone.
+    let rax = guest.state.regs[Gpr::Rax as usize];
+    guest.put(DATA, 0u32);
+    for export in ["AcquireSRWLockShared", "ReleaseSRWLockShared"] {
+        assert_eq!(guest.call(export, &[DATA], lone()), Ok(rax), "{export}");
+    }
+}
+
+#[test]
+fn a_contended_or_odd_slim_lock_goes_to_the_guest_untouched() {
+    let acquire = ["AcquireSRWLockShared", "TryAcquireSRWLockShared"];
+    let alone = ["AcquireSRWLockExclusive", "TryAcquireSRWLockExclusive"];
+    let release = ["ReleaseSRWLockShared"];
+    let mut guest = Guest::new();
+    let mut refused = |state: u32, exports: &[&str]| {
+        guest.put(DATA, state);
+        for name in exports {
+            for export in [name.to_string(), format!("Rtl{name}")] {
+                // `call` checks that no register or byte changed.
+                let result = guest.call(&export, &[DATA], lone());
+                assert_eq!(result, Err(Stop::Guest), "{export} {state:#x}");
+            }
+        }
+    };
+    // Held exclusively, without and with another thread waiting for that.
+    for state in [0x1_0001, 0x1_0003] {
+        refused(state, &acquire);
+        refused(state, &alone);
+        refused(state, &release);
+    }
+    // Shared while a thread waits: newcomers queue, and the last owner wakes it.
+    refused(0x1_0002, &acquire);
+    refused(0x1_0002, &alone);
+    refused(0x1_0002, &release);
+    // Shared, about to be taken, full, not held, and damaged.
+    refused(0x1_0000, &alone);
+    refused(2, &acquire);
+    refused(0xffff_0000, &acquire);
+    refused(0, &release);
+    refused(0x2_0001, &release);
+
+    // An owner that is not the last wakes nobody.
+    guest.put(DATA, 0x2_0002u32);
+    let released = guest.call("ReleaseSRWLockShared", &[DATA], Host::default());
+    assert!(released.is_ok());
+    assert_eq!(guest.get::<u32>(DATA), 0x1_0002);
+}
+
+#[test]
 fn locks_out_of_reach_stop() {
     let mut guest = Guest::new();
     for export in [
@@ -502,6 +688,10 @@ fn locks_out_of_reach_stop() {
         "LeaveCriticalSection",
         "AcquireSRWLockExclusive",
         "ReleaseSRWLockExclusive",
+        "TryAcquireSRWLockExclusive",
+        "AcquireSRWLockShared",
+        "TryAcquireSRWLockShared",
+        "ReleaseSRWLockShared",
     ] {
         // Null, past the end, wrapping, and noncanonical.
         for at in [0, END, u64::MAX - 3, 1 << 63] {
@@ -510,8 +700,15 @@ fn locks_out_of_reach_stop() {
         }
     }
     // A free lock on the read-only page cannot be taken.
-    let result = guest.call("AcquireSRWLockExclusive", &[FIXED], lone());
-    assert_eq!(result, Err(Stop::Slow));
+    for export in [
+        "AcquireSRWLockExclusive",
+        "TryAcquireSRWLockExclusive",
+        "AcquireSRWLockShared",
+        "TryAcquireSRWLockShared",
+    ] {
+        let result = guest.call(export, &[FIXED], lone());
+        assert_eq!(result, Err(Stop::Slow), "{export}");
+    }
     // Without a TEB nobody can own a section.
     section(&mut guest, -1, 0, 0);
     guest.state.gs_base = END;
@@ -521,6 +718,6 @@ fn locks_out_of_reach_stop() {
 
 #[test]
 fn unknown_exports_have_no_body() {
-    assert!(lookup("AcquireSRWLockShared").is_none());
+    assert!(lookup("SleepConditionVariableSRW").is_none());
     assert!(lookup("strcpy").is_none());
 }

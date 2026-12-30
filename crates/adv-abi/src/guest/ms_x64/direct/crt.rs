@@ -1,4 +1,6 @@
 //! Memory and string functions of the C runtime.
+use std::cmp::Ordering;
+
 use super::*;
 use Class::Integer;
 
@@ -13,6 +15,9 @@ pub(super) const MEMMOVE: DirectBody64 = function(memmove, Some(Integer), &[Inte
 pub(super) const MEMSET: DirectBody64 = function(memset, Some(Integer), &[Integer; 3]);
 pub(super) const MEMCMP: DirectBody64 = function(memcmp, Some(Integer), &[Integer; 3]);
 pub(super) const MEMCHR: DirectBody64 = function(memchr, Some(Integer), &[Integer; 3]);
+pub(super) const STRCMP: DirectBody64 = function(strcmp, Some(Integer), &[Integer; 2]);
+pub(super) const STRNCMP: DirectBody64 = function(strncmp, Some(Integer), &[Integer; 3]);
+pub(super) const WCSCMP: DirectBody64 = function(wcscmp, Some(Integer), &[Integer; 2]);
 pub(super) const STRLEN: DirectBody64 = function(strlen, Some(Integer), &[Integer]);
 pub(super) const STRCHR: DirectBody64 = function(strchr, Some(Integer), &[Integer; 2]);
 pub(super) const WCSLEN: DirectBody64 = function(wcslen, Some(Integer), &[Integer]);
@@ -68,31 +73,71 @@ fn memset(memory: &mut Memory64<'_>, [target, value, length, ..]: [u64; 7]) -> R
     Ok(target)
 }
 
-/// The first difference decides, so nothing on a later page is read.
-fn memcmp(memory: &mut Memory64<'_>, [left, right, length, ..]: [u64; 7]) -> Result<u64, Stop> {
-    let mut buffers = [[0; PIECE]; 2];
+/// Compare up to `length` units of two ranges, a piece at a time, until `decide`
+/// finds the order of one. The result is -1, 0 or 1, and nothing on a page past
+/// the deciding unit is read.
+fn compare<T: bytemuck::Pod>(
+    memory: &Memory64<'_>,
+    ranges: [u64; 2],
+    length: u64,
+    decide: impl Fn(&[T], &[T]) -> Option<Ordering>,
+) -> Result<u64, Stop> {
+    let size = size_of::<T>();
+    let mut buffers = [[T::zeroed(); PIECE]; 2];
     let mut done = 0;
     while done < length {
-        if done >= LONGEST {
+        let offset = done * size as u64;
+        if offset >= LONGEST {
             return Err(Stop::Slow);
         }
-        let at = [left, right].map(|start| start.checked_add(done));
+        let at = ranges.map(|start| start.checked_add(offset));
         let [Some(left), Some(right)] = at else {
             return Err(Stop::Slow);
         };
-        let count = (length - done)
-            .min(PIECE as u64)
-            .min(page_rest(left).min(page_rest(right)) as u64) as usize;
+        // A misaligned unit may lie across two pages.
+        let units = page_rest(left).min(page_rest(right)) / size;
+        let count = (length - done).min(units.clamp(1, PIECE) as u64) as usize;
         let [a, b] = &mut buffers;
-        memory.read(left, &mut a[..count])?;
-        memory.read(right, &mut b[..count])?;
-        let order = a[..count].cmp(&b[..count]) as i32;
-        if order != 0 {
-            return Ok(u64::from(order as u32));
+        let (a, b) = (&mut a[..count], &mut b[..count]);
+        memory.read(left, bytemuck::cast_slice_mut(a))?;
+        memory.read(right, bytemuck::cast_slice_mut(b))?;
+        if let Some(order) = decide(a, b) {
+            return Ok(u64::from(order as i32 as u32));
         }
         done += count as u64;
     }
     Ok(0)
+}
+
+fn memcmp(memory: &mut Memory64<'_>, [left, right, length, ..]: [u64; 7]) -> Result<u64, Stop> {
+    compare(memory, [left, right], length, |a: &[u8], b| {
+        Some(a.cmp(b)).filter(|order| order.is_ne())
+    })
+}
+
+/// [`compare`] for strings, which also ends at a terminator both have.
+fn compare_strings<T: bytemuck::Pod + Ord>(
+    memory: &Memory64<'_>,
+    strings: [u64; 2],
+    length: u64,
+) -> Result<u64, Stop> {
+    compare(memory, strings, length, |a: &[T], b| {
+        let mut pairs = a.iter().zip(b);
+        let (a, b) = pairs.find(|&(a, b)| a != b || *a == T::zeroed())?;
+        Some(a.cmp(b))
+    })
+}
+
+fn strcmp(memory: &mut Memory64<'_>, [left, right, ..]: [u64; 7]) -> Result<u64, Stop> {
+    compare_strings::<u8>(memory, [left, right], u64::MAX)
+}
+
+fn strncmp(memory: &mut Memory64<'_>, [left, right, length, ..]: [u64; 7]) -> Result<u64, Stop> {
+    compare_strings::<u8>(memory, [left, right], length)
+}
+
+fn wcscmp(memory: &mut Memory64<'_>, [left, right, ..]: [u64; 7]) -> Result<u64, Stop> {
+    compare_strings::<u16>(memory, [left, right], u64::MAX)
 }
 
 /// Byte offset of the first `N`-byte unit that `matches`, reading no page past

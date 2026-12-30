@@ -8,6 +8,7 @@ use crate::AbiKind;
 
 mod llp64;
 pub mod ms_x64;
+pub mod nt64;
 pub use llp64::{GuestPtr32, GuestPtr64, Handle64, Usize64};
 
 #[repr(transparent)]
