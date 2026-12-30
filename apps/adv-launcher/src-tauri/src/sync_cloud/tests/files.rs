@@ -1,5 +1,25 @@
 use super::*;
 
+// spec: HOST-SAVE-22
+#[test]
+fn unreadable_primary_credentials_leave_other_status_available() {
+    let d = TestCloudDevice::new("locked", "Host", "v902");
+    let data = &d.data_dir;
+    let a = d.root.join("primary");
+    let b = d.root.join("extra");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    configure_cloud(data, input(&a)).unwrap();
+    profiles::configure(data, None, input(&b)).unwrap();
+    fs::write(cloud_secrets_path(data), b"{").unwrap();
+    let status = get_cloud_status(data).unwrap();
+    assert!(status.enabled && status.error.is_some());
+    assert!(!status.has_passphrase && !status.has_password && !status.has_secret_key);
+    let extra = profiles::list(data).unwrap().pop().unwrap();
+    assert!(extra.error.is_none() && extra.status.has_passphrase);
+    assert_eq!(fs::read(cloud_secrets_path(data)).unwrap(), b"{");
+}
+
 pub(in crate::sync_cloud) fn input(root: &Path) -> CloudConfigureInput {
     CloudConfigureInput {
         enabled: true,

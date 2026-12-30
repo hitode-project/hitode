@@ -70,6 +70,9 @@ pub(super) trait RepositoryStore: Sync + Send {
     ) -> Result<ConditionalPut, String>;
     fn exists(&self, key: &str) -> Result<bool, String>;
     fn list_child_dirs(&self, dir_prefix: &str) -> Result<Vec<String>, String>;
+    fn list_idle(&self, prefix: &str, _reader: &prefetch::Reader) -> Result<Vec<String>, String> {
+        self.list_child_dirs(prefix)
+    }
     /// Read-only reachability and authentication probe (used by Test Connection).
     fn probe_auth_readonly(&self) -> Result<(), String>;
 }

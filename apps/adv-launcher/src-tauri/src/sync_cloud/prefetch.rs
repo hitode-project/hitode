@@ -30,13 +30,22 @@ impl Budget {
 
 // Bound ciphertext and metadata before decoding. Never hold a gameplay
 // lease over a network call. Stop between requests if activity starts.
-struct Reader {
+pub(super) struct Reader {
     inner: Box<dyn RepositoryStore>,
     dir: PathBuf,
     budget: Arc<Budget>,
 }
 
 impl Reader {
+    pub(super) fn page_limit(&self) -> Result<usize, String> {
+        self.check()?;
+        Ok(MAX_META_RESPONSE_BYTES.min(self.budget.remaining.load(Ordering::Relaxed)))
+    }
+
+    pub(super) fn charge(&self, bytes: usize) {
+        self.budget.remaining.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     fn check(&self) -> Result<(), String> {
         if !self.budget.available() || read_config(&self.dir).paused {
             return Err("idle transfer stopped".into());
@@ -55,13 +64,13 @@ impl RepositoryStore for Reader {
         let max = limit.min(left.load(Ordering::Relaxed));
         let object = self.inner.get(key, tag, max)?;
         if let ObjectGet::Found { bytes, .. } = &object {
-            left.fetch_sub(bytes.len(), Ordering::Relaxed);
+            self.charge(bytes.len());
         }
         Ok(object)
     }
     fn list_child_dirs(&self, prefix: &str) -> Result<Vec<String>, String> {
         self.check()?;
-        self.inner.list_child_dirs(prefix)
+        self.inner.list_idle(prefix, self)
     }
     fn put(&self, _: &str, _: &[u8], _: &str) -> Result<Option<String>, String> {
         Err("read only".into())
@@ -274,4 +283,34 @@ pub(crate) async fn save_sync_cloud_prefetch(app: tauri::AppHandle) -> Result<()
     tauri::async_runtime::spawn_blocking(move || prefetch_recent_games(&app))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+pub(super) const PAGE: &[u8] =
+    b"<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>";
+
+#[cfg(test)]
+pub(super) fn test_listing(store: S3Store, dir: PathBuf) {
+    let mut reader = Reader {
+        inner: Box::new(store),
+        dir,
+        budget: Arc::new(Budget {
+            activity: Activity::default(),
+            deadline: Instant::now() + TIME,
+            remaining: AtomicUsize::new(PAGE.len()),
+        }),
+    };
+    assert_eq!(
+        reader.list_child_dirs("devices/").unwrap_err(),
+        "idle transfer stopped"
+    );
+    assert_eq!(
+        reader.budget.remaining.swap(MAX_BYTES, Ordering::Relaxed),
+        0
+    );
+    let lease = reader.budget.activity.acquire().unwrap();
+    assert!(reader.inner.list_idle("devices/", &reader).is_err());
+    drop(lease);
+    Arc::get_mut(&mut reader.budget).unwrap().deadline = Instant::now();
+    assert!(reader.inner.list_idle("devices/", &reader).is_err());
 }

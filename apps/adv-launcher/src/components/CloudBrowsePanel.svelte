@@ -87,7 +87,7 @@
 
   async function pick() {
     await run(t("正在选择文件夹…"), async () => {
-      const folder = await call<string | null>("library_pick_folder", {}, null);
+      const folder = await call<string | null>("save_sync_pick_repository_folder", {}, null);
       if (folder) {
         path = folder;
         passphrase = "";

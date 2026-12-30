@@ -696,6 +696,7 @@ fn touch_cloud_synced(data_dir: &Path, destination: Option<&str>) {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudStatusView {
+    pub error: Option<String>,
     pub paused: bool,
     pub enabled: bool,
     pub backend: CloudBackendConfig,
@@ -713,13 +714,21 @@ pub struct CloudStatusView {
 pub fn get_cloud_status(data_dir: &Path) -> Result<CloudStatusView, String> {
     let _guard = lock_cloud_state();
     let cfg = load_cloud_config_unlocked(data_dir);
-    let (secrets, protection) = load_cloud_secrets_unlocked(data_dir)?;
-    let sec = secrets_for_backend(&cfg.backend, &secrets);
-    Ok(cloud_status(cfg, &sec, protection))
+    match load_cloud_secrets_unlocked(data_dir) {
+        Ok((secrets, protection)) => {
+            let sec = secrets_for_backend(&cfg.backend, &secrets);
+            Ok(cloud_status(cfg, &sec, protection))
+        }
+        Err(error) => Ok(CloudStatusView {
+            error: Some(error),
+            ..cloud_status(cfg, &CloudSecrets::default(), Protection::Empty)
+        }),
+    }
 }
 
 fn cloud_status(cfg: CloudConfig, sec: &CloudSecrets, protection: Protection) -> CloudStatusView {
     CloudStatusView {
+        error: None,
         enabled: cfg.enabled,
         paused: cfg.paused,
         plaintext_credentials: protection == Protection::Plaintext,
@@ -2068,6 +2077,66 @@ impl Drop for S3Store {
 }
 
 impl S3Store {
+    fn list_pages(
+        &self,
+        dir_prefix: &str,
+        idle: Option<&prefetch::Reader>,
+    ) -> Result<Vec<String>, String> {
+        let mut full_prefix = self.full_object_key(dir_prefix);
+        if !full_prefix.is_empty() && !full_prefix.ends_with('/') {
+            full_prefix.push('/');
+        }
+        let mut all_dirs = Vec::new();
+        let mut continuation: Option<String> = None;
+
+        for _ in 0..MAX_S3_LIST_PAGES {
+            let limit = idle.map_or(Ok(MAX_META_RESPONSE_BYTES), prefetch::Reader::page_limit)?;
+            let mut query: Vec<(&str, &str)> = vec![
+                ("delimiter", "/"),
+                ("list-type", "2"),
+                ("prefix", &full_prefix),
+            ];
+            if let Some(ref token) = continuation {
+                query.push(("continuation-token", token));
+            }
+            let resp = self.signed_send(Method::GET, "", &query, &[], Vec::new())?;
+            let status = resp.status().as_u16();
+            if status == 404 {
+                return Ok(Vec::new());
+            }
+            if matches!(status, 401 | 403) {
+                return Err(format!("S3 authentication failed (HTTP {status})"));
+            }
+            if status != 200 {
+                return Err(format!("S3 ListObjectsV2 failed (HTTP {status})"));
+            }
+            let result = read_bounded_bytes(resp, limit, "ListObjectsV2");
+            if let Some(reader) = idle {
+                reader.charge(result.as_ref().map_or(limit, Vec::len));
+            }
+            let xml_bytes = result?;
+            let xml = String::from_utf8_lossy(&xml_bytes);
+            all_dirs.extend(parse_s3_child_dirs(&xml, &full_prefix));
+
+            let truncated = extract_xml_tag_values(&xml, "IsTruncated")
+                .first()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if !truncated {
+                break;
+            }
+            let next_tok = extract_xml_tag_values(&xml, "NextContinuationToken")
+                .into_iter()
+                .next();
+            if next_tok.is_none() {
+                break;
+            }
+            continuation = next_tok;
+        }
+        all_dirs.sort();
+        all_dirs.dedup();
+        Ok(all_dirs)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: &str,
@@ -2307,55 +2376,12 @@ impl RepositoryStore for S3Store {
         }
     }
 
-    fn list_child_dirs(&self, dir_prefix: &str) -> Result<Vec<String>, String> {
-        let mut full_prefix = self.full_object_key(dir_prefix);
-        if !full_prefix.is_empty() && !full_prefix.ends_with('/') {
-            full_prefix.push('/');
-        }
-        let mut all_dirs = Vec::new();
-        let mut continuation: Option<String> = None;
+    fn list_child_dirs(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.list_pages(prefix, None)
+    }
 
-        for _ in 0..MAX_S3_LIST_PAGES {
-            let mut query: Vec<(&str, &str)> = vec![
-                ("delimiter", "/"),
-                ("list-type", "2"),
-                ("prefix", &full_prefix),
-            ];
-            if let Some(ref token) = continuation {
-                query.push(("continuation-token", token));
-            }
-            let resp = self.signed_send(Method::GET, "", &query, &[], Vec::new())?;
-            let status = resp.status().as_u16();
-            if status == 404 {
-                return Ok(Vec::new());
-            }
-            if matches!(status, 401 | 403) {
-                return Err(format!("S3 authentication failed (HTTP {status})"));
-            }
-            if status != 200 {
-                return Err(format!("S3 ListObjectsV2 failed (HTTP {status})"));
-            }
-            let xml_bytes = read_bounded_bytes(resp, MAX_META_RESPONSE_BYTES, "ListObjectsV2")?;
-            let xml = String::from_utf8_lossy(&xml_bytes);
-            all_dirs.extend(parse_s3_child_dirs(&xml, &full_prefix));
-
-            let truncated = extract_xml_tag_values(&xml, "IsTruncated")
-                .first()
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            if !truncated {
-                break;
-            }
-            let next_tok = extract_xml_tag_values(&xml, "NextContinuationToken")
-                .into_iter()
-                .next();
-            if next_tok.is_none() {
-                break;
-            }
-            continuation = next_tok;
-        }
-        all_dirs.sort();
-        all_dirs.dedup();
-        Ok(all_dirs)
+    fn list_idle(&self, prefix: &str, reader: &prefetch::Reader) -> Result<Vec<String>, String> {
+        self.list_pages(prefix, Some(reader))
     }
 
     fn probe_auth_readonly(&self) -> Result<(), String> {
@@ -3911,6 +3937,9 @@ mod tests {
                                             xml.into_bytes(),
                                         )
                                     }
+                                    (MockKind::S3, "GET") if query.contains("paged") => {
+                                        ("HTTP/1.1 200 OK", vec![], prefetch::PAGE.to_vec())
+                                    }
                                     (MockKind::S3, "GET") if query.contains("list-type=2") => {
                                         let mut pref = String::new();
                                         for pair in query.split('&') {
@@ -4309,6 +4338,28 @@ mod tests {
 
         // Restore repo.json and verify Device D decrypts with right passphrase and rejects wrong.
         let _ = dev_d;
+    }
+
+    // spec: HOST-SAVE-22
+    #[test]
+    fn idle_s3_listing_checks_each_page() {
+        let srv = MockHttpServer::start(MockKind::S3);
+        let store = S3Store::new(
+            &format!("http://127.0.0.1:{}", srv.port),
+            "auto",
+            "my-saves",
+            "paged",
+            "example",
+            "fixture",
+            true,
+            false,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let d = TestCloudDevice::new("paged", "Host", "v603");
+        prefetch::test_listing(store, d.data_dir.clone());
+        assert_eq!(srv.saw_auth_header.lock().unwrap().len(), 1);
     }
 
     // spec: HOST-SAVE-10

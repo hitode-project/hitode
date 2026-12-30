@@ -1,4 +1,13 @@
 use super::*;
+
+// spec: HOST-SAVE-10
+#[test]
+fn repository_picker_never_falls_back_to_imports() {
+    assert_eq!(direct_folder(false, None).unwrap(), None);
+    assert!(direct_folder(true, None).is_err());
+    let path = Some(PathBuf::from("repo"));
+    assert_eq!(direct_folder(true, path.clone()).unwrap(), path);
+}
 use crate::save_archive::{
     GroupHint, PortableRegValue, SnapshotFile, SnapshotGroup, SnapshotRegistryGroup, read_zip,
 };

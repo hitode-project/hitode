@@ -118,6 +118,7 @@ export type GameSyncInfoView = {
 };
 
 export type CloudStatusView = {
+  error?: string | null;
   paused: boolean;
   enabled: boolean;
   backend: CloudBackendConfig;

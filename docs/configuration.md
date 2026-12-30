@@ -83,7 +83,7 @@ then linked titles and executable names. Ambiguous matches are omitted.
 
 In **Saves & sync**, choose **Browse saves…** beside an active repository,
 or **Open repo folder with passphrase…** to read a downloaded copy. Select
-the folder containing `repo.json` and enter its passphrase (leave it blank
+a directly accessible folder containing `repo.json` and enter its passphrase (leave it blank
 for plaintext). Browsing uses saved credentials when available and does
 not save temporary passphrases. No library game is required. Export a
 plain ZIP with original files and any `registry.reg`, or a portable

@@ -8,6 +8,32 @@ use crate::save_sets::{self, BatchExport, BatchExportOutcome, CasStore, ExportOu
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Manager};
 
+#[cfg(any(mobile, test))]
+fn direct_folder(selected: bool, path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    match (selected, path) {
+        (false, _) => Ok(None),
+        (true, Some(path)) => Ok(Some(path)),
+        (true, None) => Err(
+            "Browsing requires direct file access. Choose a local folder accessible to Hitode."
+                .into(),
+        ),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn save_sync_pick_repository_folder(
+    app: AppHandle,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(desktop)]
+    return library::library_pick_folder(app).await;
+    #[cfg(mobile)]
+    {
+        use tauri_plugin_storage::StorageExt;
+        let folder = app.storage().pick_folder().await?;
+        direct_folder(folder.uri.is_some(), folder.path)
+    }
+}
+
 const MAX_DEVICES: usize = 256;
 const MAX_HEADS: usize = 4096;
 const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;

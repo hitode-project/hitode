@@ -52,7 +52,7 @@
     | { kind: "export"; id: string | null; title: string }
     | { kind: "import" };
 
-  const rows = $derived<Row[]>(cloudView?.enabled ? [{ id: null, status: cloudView }, ...repositories] : []);
+  const rows = $derived<Row[]>(cloudView?.enabled ? [{ id: null, status: cloudView, error: cloudView.error ?? null }, ...repositories] : []);
   const paused = $derived(cloudSync.health === "paused");
   let testing = $state<string | null | undefined>();
   let panel = $state.raw<Panel | null>(null);
