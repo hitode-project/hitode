@@ -53,6 +53,7 @@ use tauri::{AppHandle, Manager};
 
 #[cfg(windows)]
 use crate::saves::windows;
+pub(crate) mod batch;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -3505,6 +3506,17 @@ pub fn execute_import_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<ImportResult, String> {
+    let loaded = load_import_source(&req.paths, roots.codepage)?;
+    execute_loaded_import(game, req, roots, reg_io, loaded)
+}
+
+fn execute_loaded_import(
+    game: &LibraryGame,
+    req: &ExecuteImportRequest,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    loaded: crate::save_archive::LoadedImportSource,
+) -> Result<ImportResult, String> {
     if load_pending_tx(roots.data_dir, &game.id).is_some() {
         return Err("cannot import while a previous save transaction needs recovery".into());
     }
@@ -3521,7 +3533,6 @@ pub fn execute_import_core(
     let base_meta = load_set_meta(roots.data_dir, base_set_id)
         .ok_or_else(|| format!("save set not found: {base_set_id}"))?;
 
-    let loaded = load_import_source(&req.paths, roots.codepage)?;
     let override_target = match (&req.override_anchor, &req.override_path) {
         (Some(anchor), Some(path)) => {
             let clean = sanitize_rel_path(path)?;

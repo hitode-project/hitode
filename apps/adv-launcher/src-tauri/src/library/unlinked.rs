@@ -36,7 +36,7 @@ pub(super) fn validate(lib: &Library, folder: &Path, exe: &str) -> Reply<()> {
     Ok(())
 }
 
-fn normalized(s: &str) -> String {
+pub(crate) fn normalized(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)

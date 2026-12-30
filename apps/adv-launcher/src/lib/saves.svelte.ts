@@ -1076,6 +1076,43 @@ function pickFailed(error: unknown): never {
   throw String(error) === "folder_access_denied" ? t("系统未授予此文件夹的读取权限。") : error;
 }
 
+export interface BatchImportPreview {
+  items: {
+    path: string;
+    packageWorkKey: string | null;
+    packageGameTitle: string;
+    setName: string;
+    fileCount: number;
+    totalBytes: number;
+    matchedGameId: string | null;
+    confidence: "high" | "medium" | "unmatched";
+  }[];
+  failed: string[];
+}
+
+export interface BatchImportItem {
+  path: string;
+  gameId: string;
+  setName?: string | null;
+}
+
+export interface BatchImportOutcome {
+  imported: number;
+  failed: string[];
+}
+
+export function pickBatchImports() {
+  return call<string[]>("save_import_batch_pick", {}, []);
+}
+
+export function previewBatchImports(paths: string[]) {
+  return call<BatchImportPreview>("save_import_batch_preview", { paths }, { items: [], failed: [] });
+}
+
+export function executeBatchImports(items: BatchImportItem[]) {
+  return call<BatchImportOutcome>("save_import_batch_execute", { items }, { imported: 0, failed: [] });
+}
+
 export async function pickImportSources(folder: boolean): Promise<string[]> {
   if (!inTauri) {
     return [folder ? "/preview/all_cg_save" : "/preview/all_cg_save.zip"];

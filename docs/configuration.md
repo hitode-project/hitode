@@ -66,7 +66,9 @@ Snapshots include game data and registry. Automatic backups are on and retain
 five copies (choices 3, 5 or 10). Manual backups are separate.
 Local and repository exports use `.htsave.zip` for Hitode packages. Imports
 also accept `.htsave`. Local packages carry the effective sync key, including
-a manual override.
+a manual override. Batch import previews each package separately. An exact
+work key or a unique normalized title suggests a game for confirmation.
+Each confirmed package creates an inactive save set. Switch sets to use it.
 
 Sync uses a linked VNDB, Bangumi or NextMoe ID, an executable fingerprint
 or a manual work key. Existing fingerprint pairs keep working after linking.

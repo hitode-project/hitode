@@ -769,6 +769,8 @@ When a game moves below its drive root, the host MUST update the generated drive
 
 Manual deletion and retention MUST preserve both snapshots and their sets while a transaction is pending. An unreadable transaction MUST block launch, replacement and deletion for that game. A temporary selection MUST retain its return set.
 
+Manual batch imports MUST validate each package separately and create inactive sets only for confirmed targets. A unique normalized title may suggest a target in this preview only.
+
 ### HOST-SAVE-8 Cross-device save synchronization model
 
 **Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.

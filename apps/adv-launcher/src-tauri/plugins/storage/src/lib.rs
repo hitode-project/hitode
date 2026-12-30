@@ -146,6 +146,23 @@ impl<R: Runtime> Storage<R> {
         self.call("pickFile", json!({ "dest": dest })).await
     }
 
+    pub async fn pick_packages(&self, dest: &Path) -> Reply<Vec<PathBuf>> {
+        #[derive(Deserialize)]
+        struct Selection {
+            #[serde(default)]
+            paths: Vec<PathBuf>,
+        }
+        let picked: Selection = self
+            .call(
+                "pickFile",
+                json!({
+                    "dest": dest, "multiple": true, "extensions": ["htsave", "zip"]
+                }),
+            )
+            .await?;
+        Ok(picked.paths)
+    }
+
     /// One file whose extension is validated before copying when falling back
     /// from direct shared-storage access. `extensions` applies to direct paths
     /// (where sibling files are reachable) and `copy_extensions` to single-file copies.

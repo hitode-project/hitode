@@ -44,6 +44,14 @@ struct Copied: Encodable {
   let path: String
 }
 
+private struct FileOptions: Decodable {
+  let multiple: Bool?
+}
+
+private struct PickedFiles: Encodable {
+  let paths: [String]
+}
+
 struct PickArgs: Decodable {
   /// Where a copy of the picked folder goes; without it the folder is read in place.
   let dest: String?
@@ -78,7 +86,7 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   private let lock = NSLock()
   private var picking: (invoke: Invoke, dest: URL?)?
   private var exporting: (invoke: Invoke, args: ExportArgs)?
-  /// A single-file pick, told apart from folder picks by its controller.
+  /// A file pick, told apart from folder picks by its controller.
   private var pickingFile: (picker: UIDocumentPickerViewController, invoke: Invoke)?
   private let bookmarksKey = "hitode.storage.folders"
   private var bookmarks =
@@ -237,7 +245,7 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         } + [.propertyList, .xml, .data]
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
       picker.delegate = self
-      picker.allowsMultipleSelection = false
+      picker.allowsMultipleSelection = (try? invoke.parseArgs(FileOptions.self).multiple) ?? false
       self.pickingFile = (picker, invoke)
       presenter.present(picker, animated: true)
     }
@@ -310,7 +318,11 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   ) {
     if let file = pickingFile, file.picker === controller {
       pickingFile = nil
-      file.invoke.resolve(PickedFile(path: urls.first?.path))
+      if controller.allowsMultipleSelection {
+        file.invoke.resolve(PickedFiles(paths: urls.map(\.path)))
+      } else {
+        file.invoke.resolve(PickedFile(path: urls.first?.path))
+      }
       return
     }
     if let export = exporting {
@@ -353,7 +365,11 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
     if let file = pickingFile, file.picker === controller {
       pickingFile = nil
-      file.invoke.resolve(PickedFile(path: nil))
+      if controller.allowsMultipleSelection {
+        file.invoke.resolve(PickedFiles(paths: []))
+      } else {
+        file.invoke.resolve(PickedFile(path: nil))
+      }
       return
     }
     if let export = exporting {
