@@ -129,6 +129,12 @@ During play, a completed inward swipe from either side edge MUST dismiss the top
 
 Outside play, a left-edge swipe MUST return one layer when a destination exists. The game management sheet MUST support swiping its grabber down to dismiss one layer.
 
+### IOS-APP-8 Empty library transitions
+
+**Rule**: The placeholder cards MAY animate only on the first empty library mount and only outside a page transition. Returning to the empty library MUST show the cards in their resting positions.
+**Applies to**: iOS
+**Verification**: Test — the launcher motion test covers the animation conditions. The transition handoff also needs device review.
+
 ### IOS-APP-4 Game sessions
 
 **Rule**: The launcher MUST create and drive at most one session on the main thread, pausing on inactivity, audio interruption or overlay pause under AND-APP-15. During play, the app MUST disable idle sleep, hold landscape and hide the status bar. System edge gestures MUST require a confirming swipe, with home-indicator auto-hiding disabled so touches do not reveal it.
