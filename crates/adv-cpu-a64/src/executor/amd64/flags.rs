@@ -82,7 +82,9 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
             };
         }
         let defs = definitions(i);
-        plan[n].dead = defs != 0 && out & defs == 0;
+        let writes_memory =
+            i.op0_kind() == K::Memory && !matches!(i.mnemonic(), M::Cmp | M::Test | M::Lea);
+        plan[n].dead = defs != 0 && !writes_memory && out & defs == 0;
         let may_stop = i.op_kinds().any(|k| k == K::Memory) && i.mnemonic() != M::Lea
             || i.is_string_instruction()
             || matches!(

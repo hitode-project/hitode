@@ -1187,3 +1187,14 @@ fn memory_destination_fault_preserves_the_preceding_flags() {
         assert_eq!(e.interpreter_fallbacks(), 0);
     }
 }
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn self_modifying_memory_alu_preserves_flags() {
+    // add dword ptr [rip+0], 0x008ed00d rewrites the next `add eax, 1`
+    // (0xcc01c083) into three NOPs before `int3` (0xcc909090).
+    let code = [
+        0x81, 0x05, 0x00, 0x00, 0x00, 0x00, 0x0d, 0xd0, 0x8e, 0x00, 0x83, 0xc0, 0x01, 0xcc,
+    ];
+    workload(&code, |_| {}, &[]);
+}
