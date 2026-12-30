@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -16,12 +16,17 @@
     matchedGameId: string | null; matchedGameTitle: string | null;
   };
   type View = { repoId: string; encrypted: boolean; entries: Entry[]; failed: string[] };
-  let { target, busy = $bindable(), onclose }: {
-    target: { id: string | null; title: string; needsPassphrase: boolean } | null;
+  type Target = { id: string | null; title: string; needsPassphrase: boolean };
+  let { initial, targets, busy = $bindable(), onclose }: {
+    initial: Target | null;
+    targets: Target[];
     busy: boolean;
     onclose: () => void;
   } = $props();
 
+  let target = $state.raw(untrack(() => initial));
+  let request = 0;
+  let reading = $state(false);
   let picker = $state<HTMLButtonElement>();
   let path = $state("");
   let passphrase = $state("");
@@ -47,42 +52,66 @@
       : { kind: "directory", path, passphrase: passphrase || null };
   }
 
-  async function run(label: string, action: () => Promise<void>) {
+  async function run(label: string, action: (seq: number) => Promise<void>, browsing = false) {
     if (busy) return;
+    const seq = ++request;
+    reading = browsing;
     busy = true;
     progress = label;
     error = notice = "";
     try {
-      await action();
+      await action(seq);
     } catch (e) {
+      if (seq !== request) return;
       if (/passphrase/i.test(String(e))) {
         view = null;
         passphrase = "";
         error = t("请输入此仓库的正确加密口令。");
       } else error = String(e);
     } finally {
-      busy = false;
-      progress = "";
-      await tick();
-      if (!view) (target || path ? password : picker)?.focus();
+      if (seq === request) {
+        busy = reading = false;
+        progress = "";
+        await tick();
+        if (seq === request && !view) (target || path ? password : picker)?.focus();
+      }
     }
   }
 
-  async function load() {
-    view = await call<View>("save_sync_cloud_browse", { source: source() },
+  async function load(seq: number) {
+    const result = await call<View>("save_sync_cloud_browse", { source: source() },
       { repoId: "", encrypted: false, entries: [], failed: [] });
+    if (seq !== request) return;
+    view = result;
     if (!view.encrypted) passphrase = "";
     binding = null;
   }
 
   async function open() {
-    await run(t("正在读取存档列表…"), load);
-    search?.focus();
+    await run(t("正在读取存档列表…"), load, true);
+    if (!busy) search?.focus();
+  }
+
+  function reset() {
+    request++;
+    busy = reading = false;
+    view = binding = null;
+    progress = error = notice = passphrase = query = gameId = "";
+  }
+
+  async function switchTarget(next: Target) {
+    reset();
+    target = next;
+    if (!next.needsPassphrase) await open();
+    else {
+      await tick();
+      password?.focus();
+    }
   }
 
   onMount(() => {
     if (target && !target.needsPassphrase) void open();
-    return () => { passphrase = ""; };
+    return () => { request++; passphrase = ""; };
   });
 
   async function pick() {
@@ -118,9 +147,9 @@
   }
 
   function bindGame(entry: Entry) {
-    return run(t("正在读取存档列表…"), async () => {
+    return run(t("正在读取存档列表…"), async seq => {
       await setGameWorkKey(gameId, entry.workKey);
-      await load();
+      await load(seq);
       await tick();
       search?.focus();
     });
@@ -128,7 +157,15 @@
 </script>
 
 <CloudPanel title={target?.title ?? t("用密钥读取本地仓库…")} focus={target ? "input" : "button"}
-  {busy} error="" notice="" done={false} {onclose}>
+  busy={busy && !reading} error="" notice="" done={false} onclose={() => { reset(); onclose(); }}>
+  {#if target && targets.length > 1}
+    <select class="field" aria-label={t("存档仓库")} disabled={busy && !reading}
+      onchange={e => switchTarget(targets[e.currentTarget.selectedIndex]!)}>
+      {#each targets as option (option.id)}
+        <option selected={target.id === option.id}>{option.title}</option>
+      {/each}
+    </select>
+  {/if}
   {#if !view && !progress}
     <p>{target ? t("口令仅在此面板内使用。") : t("选择包含 repo.json 的仓库文件夹。未加密时请留空。口令仅在此面板内使用。")}</p>
     {#if !target}

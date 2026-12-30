@@ -2,6 +2,15 @@
  * protocol conversion or persistent cache. */
 export async function pairingQr(uri: string): Promise<string> {
   if (!scannedPairingLink(uri)) return "";
+  return localQr(uri);
+}
+
+export async function bundleQr(uri: string): Promise<string> {
+  if (uri.length > 2000 || !/^hitode-cloud:\/\/v2e?#[A-Za-z0-9_-]+$/.test(uri)) return "";
+  return localQr(uri);
+}
+
+async function localQr(uri: string) {
   const { default: qrCode } = await import("qrcode-generator");
   const code = qrCode(0, "M");
   code.addData(uri, "Byte");

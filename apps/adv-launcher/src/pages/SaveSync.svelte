@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { browseDefault } from "../lib/save-sync-health";
   import SharedLibrary from "../components/SharedLibrary.svelte";
   import LibraryGrants from "../components/LibraryGrants.svelte";
   import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
@@ -52,7 +53,10 @@
     | { kind: "export"; id: string | null; title: string }
     | { kind: "import" };
 
-  const rows = $derived<Row[]>(cloudView?.enabled ? [{ id: null, status: cloudView, error: cloudView.error ?? null }, ...repositories] : []);
+  const rows = $derived<Row[]>([
+    ...(cloudView?.enabled || cloudView?.error ? [{ id: null, status: cloudView, error: cloudView.error ?? null }] : []),
+    ...repositories,
+  ]);
   const paused = $derived(cloudSync.health === "paused");
   let testing = $state<string | null | undefined>();
   let panel = $state.raw<Panel | null>(null);
@@ -82,12 +86,17 @@
     }
   }
 
-  function browse(row: Row, opener: HTMLElement) {
-    const { id, status } = row;
-    openPanel({ kind: "browse", target: {
+  const browseTargets = $derived(rows.filter(r => r.status.enabled && !r.status.paused).map(browseTarget));
+
+  function browseTarget({ id, status }: Row) {
+    return {
       id, title: t("浏览存档…") + " — " + labelFor(status.backend),
       needsPassphrase: status.encrypt && !status.hasPassphrase,
-    } }, opener);
+    };
+  }
+
+  function browse(row: Row, opener: HTMLElement) {
+    openPanel({ kind: "browse", target: browseTarget(row) }, opener);
   }
 
   function setSchedule(launch: boolean, exit: boolean) {
@@ -201,7 +210,9 @@
       await tick();
       if (visit.browseCloud && repositoryHeading?.isConnected && !panel) {
         visit.browseCloud = false;
-        const row = rows.find(r => r.status.enabled && !r.status.paused);
+        if (rows.length > 1 && !cloudSync.probes.length) await cloudSync.probe(false);
+        if (panel || !repositoryHeading?.isConnected) return;
+        const row = browseDefault(rows, cloudSync.probes);
         if (row) browse(row, repositoryHeading);
         else openPanel({ kind: "browse", target: null }, repositoryHeading);
       }
@@ -457,7 +468,7 @@
             <div class="t two">
               <div class="sec-title-group">
                 {role}
-                {@render health(status.paused ? "paused" : checking ? "checking" : probe?.status ?? "unknown")}
+                {@render health(status.paused ? "paused" : row.error ? "auth_error" : checking ? "checking" : probe?.status ?? "unknown")}
               </div>
               <span class="location">{label}</span>
               <span class="meta">{status.lastSyncedAt ? t("最近同步 {0}", formatSaveTime(status.lastSyncedAt)) : t("尚未同步")}</span>
@@ -478,7 +489,7 @@
                 onclick={(e) => openPanel({ kind: "edit", id }, e.currentTarget)}>
                 {editing ? t("编辑中") : t("编辑")}
               </button>
-              {#if status.backend.kind === "webDav" || status.backend.kind === "s3"}
+              {#if status.backend.kind === "webDav" || status.backend.kind === "s3" || status.backend.kind === "smb"}
                 <button class="quiet" disabled={busy}
                   onclick={(e) => openPanel({ kind: "export", id, title: t("导出配置：{0} — {1}", role, label) }, e.currentTarget)}>
                   {t("导出配置…")}
@@ -514,7 +525,7 @@
                 peers={statusView.peers} bind:busy onclose={closePanel} />
             {/if}
           {:else if panel?.kind === "browse"}
-            <CloudBrowsePanel target={panel.target} bind:busy onclose={closePanel} />
+            <CloudBrowsePanel targets={browseTargets} initial={panel.target} bind:busy onclose={closePanel} />
           {:else if panel}
             <CloudTransferPanel target={panel.kind === "export" ? panel : null} bind:busy onclose={closePanel} />
           {/if}

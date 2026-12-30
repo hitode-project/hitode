@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   aggregateHealth,
+  browseDefault,
   cloudPrefetchDelay,
   choiceDelivered,
   classifyCloudErrorText,
@@ -182,4 +183,16 @@ test("foreground prefetch waits for idle and preserves the cooldown across resum
   ]) {
     assert.equal(cloudPrefetchDelay({ ...idle, ...blocked }, Infinity), null);
   }
+});
+
+// spec: HOST-SAVE-22
+test("a broken primary does not hide healthy recovery destinations", () => {
+  const status = { enabled: true, paused: false };
+  const primary = { id: null, status, error: "credentials" };
+  const other = { id: "extra", status, error: null };
+  const paused = { id: "paused", status: { ...status, paused: true }, error: null };
+  const probes = [{ id: "extra", status: "connected" as const, checkedAt: 1, error: null }];
+  assert.equal(browseDefault([primary, paused, other], []), other);
+  assert.equal(browseDefault([{ ...primary, error: null }, other], probes), other);
+  assert.equal(browseDefault([paused], probes), undefined);
 });

@@ -88,7 +88,7 @@
       autoSyncOnLaunch: cloudSync.status?.autoSyncOnLaunch ?? true,
       autoSyncOnExit: cloudSync.status?.autoSyncOnExit ?? true,
       ...repositorySecrets(backend, device.windowsNative, davPass, s3SecretKey),
-      passphrase: cloudPassphrase.trim() && cloudEncrypt ? cloudPassphrase : null,
+      passphrase: cloudEncrypt ? enteredPassphrase() : null,
       clearPassphrase: !cloudEncrypt,
     };
   }
@@ -160,12 +160,16 @@
     }
   }
 
+  function enteredPassphrase() {
+    return cloudPassphrase.trim() ? cloudPassphrase : null;
+  }
+
   async function copyPassphrase() {
     error = "";
     notice = "";
     try {
       const text =
-        cloudPassphrase.trim() ||
+        enteredPassphrase() ||
         revealedPassphrase ||
         (sameSavedCloudBackend && saved?.hasPassphrase ? await exportCloudPassphrase(id) : null);
       if (!text) return;

@@ -47,6 +47,16 @@ export type RepositoryProbe = {
   error: string | null;
 };
 
+/** Prefer a confirmed connection, then an untested destination over a known failure. */
+export function browseDefault<T extends { id: string | null; error?: string | null; status: { enabled: boolean; paused: boolean } }>(
+  rows: T[], probes: RepositoryProbe[],
+) {
+  const active = rows.filter(row => row.status.enabled && !row.status.paused);
+  const probe = (row: T) => probes.find(p => p.id === row.id);
+  return active.find(row => !row.error && probe(row)?.status === "connected")
+    ?? active.find(row => !row.error && !probe(row)) ?? active.find(row => !row.error) ?? active[0];
+}
+
 export function aggregateHealth(rows: RepositoryProbe[], count: number): CloudHealthStatus {
   if (rows.some((r) => r.status === "auth_error")) return "auth_error";
   if (rows.length !== count || !count) return "unknown";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pairingLink, pairingQr, scannedPairingLink } from "./pairing-qr.ts";
+import { bundleQr, pairingLink, pairingQr, scannedPairingLink } from "./pairing-qr.ts";
 
 // spec: HOST-SAVE-9
 test("pairing QR images are local and change with the single-use code", async () => {
@@ -33,5 +33,15 @@ test("camera and external links require an exact ASCII payload and preview the f
     uri.replace("2001", "例"), uri.replace("80&", "0&"), uri.replace("AAAA", "UAAA"),
     uri.replace("?h", "??h"), uri.replace("h=", "h=user@"), uri.replace("&k", "&p")]) {
     assert.equal(scannedPairingLink(bad), null);
+  }
+});
+
+// spec: HOST-SAVE-22
+test("repository QR accepts only bounded local transfer links", async () => {
+  const uri = "hitode-cloud://v2e#abcd-123_";
+  assert.match(await bundleQr(uri.padEnd(2000, "X")), /^data:image\/gif;base64,/);
+  assert.ok(await bundleQr(uri.replace("2e", "2")));
+  for (const bad of [uri.padEnd(2001, "X"), uri + "\n", uri + "例", "https://example.invalid", "hitode-cloud://v2#"]) {
+    assert.equal(await bundleQr(bad), "");
   }
 });

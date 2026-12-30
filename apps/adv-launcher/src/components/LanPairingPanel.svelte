@@ -42,6 +42,7 @@
   async function run(work: () => Promise<void>) {
     if (busy) return;
     busy = true;
+    lanSync.invalidateStatus();
     error = notice = "";
     try {
       await work();

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { bundleQr } from "../lib/pairing-qr";
   import CloudPanel from "./CloudPanel.svelte";
   import { t } from "../lib/i18n.svelte";
   import { cloudSync, exportCloudBundle, importCloudBundle } from "../lib/save-sync.svelte";
@@ -87,6 +88,9 @@
       </div>
     </div>
     {#if exportedBundle}
+      {#await bundleQr(exportedBundle).catch(() => "") then qr}
+        {#if qr}<img src={qr} alt={t("存档仓库配置二维码")} style="width: min(100%, 360px); align-self: center" />{/if}
+      {/await}
       <textarea
         class="field mono bundle-box"
         rows="3"

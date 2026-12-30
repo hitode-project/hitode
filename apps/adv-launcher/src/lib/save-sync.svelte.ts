@@ -817,7 +817,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
         : "";
     const nextPp = config.clearPassphrase
       ? ""
-      : (config.passphrase?.trim() || (same ? mockCloudSecrets.passphrase : ""));
+      : (config.passphrase || (same ? mockCloudSecrets.passphrase : ""));
     if (config.enabled && config.backend.kind !== "none" && config.encrypt && !nextPp) {
       throw new Error("encryption requires a non-empty passphrase");
     }
@@ -1171,8 +1171,16 @@ class LanSyncStore {
   #inFlightFull = false;
   #queuedFull = false;
 
+  #statusRequest = 0;
+
+  invalidateStatus() {
+    this.#statusRequest++;
+  }
+
   async refresh(): Promise<LanStatusView> {
+    const request = ++this.#statusRequest;
     const view = await getLanStatus();
+    if (request !== this.#statusRequest) return this.status ?? view;
     this.status = view;
     this.loaded = true;
     if (!view.enabled || view.peers.length === 0) {

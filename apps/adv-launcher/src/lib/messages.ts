@@ -1,5 +1,6 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "存档仓库配置二维码": ["Save repository configuration QR code", "セーブリポジトリ設定の QR コード"],
   "请先启用局域网同步。": ["Enable LAN sync to connect to a paired PC.", "ペアリング済みの PC に接続するには LAN 同期を有効にしてください。"],
   "从已配对电脑获取…": ["Get from a paired PC…", "ペアリング済みの PC から取得…"],
   "已配对电脑": ["Paired PCs", "ペアリング済みの PC"],
