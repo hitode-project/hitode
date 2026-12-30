@@ -163,7 +163,7 @@
   .list { max-height: min(48vh, 480px); overflow: auto; }
   .entry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--inline-gap); padding: var(--form-gap) 0; border-bottom: 1px solid var(--line); }
   .title { flex: 1 1 135px; overflow-wrap: anywhere; font-size: var(--text-lead); }
-  select { border: 1px solid var(--line); border-radius: 7px; color: inherit; background: transparent; font: inherit; padding: 7px; }
+  select { border: 1px solid var(--line); border-radius: var(--radius-control); color: inherit; background: transparent; font: inherit; padding: 7px; }
   option { color: CanvasText; background: Canvas; }
   .field { margin-block: var(--inline-gap); }
 </style>

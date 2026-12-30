@@ -70,7 +70,7 @@
     <SettingsSwitch touch={device.touch} label={t("同步游戏库与通用配置")} checked={portableSync.enabled}
       disabled={busy || !portableSync.ready} onchange={v => run(() => togglePortable(v))} />
   </div>
-  <div class="tools">
+  <div class="toolbar">
     <button class="secondary" disabled={busy || !portableSync.enabled}
       onclick={() => run(async () => report(await syncPortable()))}>{t("立即同步库与配置")}</button>
     <button class="quiet" disabled={busy} onclick={() => run(async () => {
@@ -99,10 +99,10 @@
 
 <style>
   section { display: grid; gap: 10px; }
-  .tools, .heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
-  .tools { justify-content: start; }
+  .toolbar, .heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .toolbar { justify-content: flex-start; }
   h2 { margin: 0; font-size: var(--text-body); font-weight: 500; }
-  p { margin: 0; color: var(--fg2); font-size: 13px; overflow-wrap: anywhere; white-space: pre-line; }
+  p { margin: 0; color: var(--fg2); font-size: var(--text-body); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
   [role="alert"] { color: var(--danger); }
-  button { min-height: 40px; white-space: normal; }
+  button { white-space: normal; max-width: 100%; }
 </style>

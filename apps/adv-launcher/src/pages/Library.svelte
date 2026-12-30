@@ -77,6 +77,7 @@
   /** The order shown while a card is dragged. */
   let preview = $state<string[] | null>(null);
   const items = $derived(library.visible(filter, query, preview));
+  const unlinkedCount = $derived(library.games.reduce((count, g) => count + (g.offline === "unlinked" ? 1 : 0), 0));
 
   const floating = $derived(appearance.floatingLibrary);
   const narrow = new MediaQuery("(max-width: 1100px)");
@@ -406,10 +407,11 @@
           {/if}
         </label>
         <div class="tools">
-          {#if library.games.some(g => g.offline === "unlinked")}
-            <button class="quiet" aria-label={t("扫描文件夹并关联游戏…")} title={t("扫描文件夹并关联游戏…")}
+          {#if unlinkedCount > 0}
+            <button class="pill unlinked-link" aria-label={t("扫描文件夹并关联游戏…")} title={t("扫描文件夹并关联游戏…")}
               onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}>
-              <Icon name="folder" size={18} />
+              <Icon name="folder" size={16} />
+              <span class="tabular">{unlinkedCount}</span>
             </button>
           {/if}
           {#if size.choices.length > 1}
@@ -626,6 +628,8 @@
     outline-offset: 2px;
   }
   .sort { position: relative; border-radius: 99px; padding-inline: 7px; }
+  .unlinked-link { border-radius: var(--radius-pill); padding-inline: 9px; color: var(--accent); font-weight: 500; }
+  .unlinked-link .tabular { font-variant-numeric: tabular-nums; }
   header :global(.add-game > .primary) {
     height: 36px;
     font-size: 13px;

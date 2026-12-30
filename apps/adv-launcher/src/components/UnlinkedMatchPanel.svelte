@@ -10,10 +10,19 @@
   let { busy = $bindable() }: { busy: boolean } = $props();
   let matches = $state.raw<UnlinkedMatch[]>([]);
   let checked = $state<boolean[]>([]);
+  let query = $state("");
   let opener = $state<HTMLButtonElement>();
   let status = $state("");
   let error = $state("");
   const selected = $derived(matches.filter((_, index) => checked[index]));
+  const visible = $derived.by(() => {
+    const needle = query.trim().toLowerCase();
+    return matches
+      .map((match, index) => ({ match, index }))
+      .filter(({ match }) => !needle ||
+        [match.gameTitle, match.folder, match.exe].some((text) => text.toLowerCase().includes(needle)));
+  });
+  const allVisibleChecked = $derived(visible.length > 0 && visible.every(({ index }) => checked[index]));
   const available = $derived(library.games.some(game => game.offline === "unlinked"));
 
   onMount(() => {
@@ -30,6 +39,7 @@
       const root = await libraryPickFolder();
       if (!root) return;
       status = t("正在扫描…");
+      query = "";
       matches = await matchUnlinked(root);
       checked = matches.map(match => match.confidence === "fingerprint");
       status = matches.length ? "" : t("未找到可关联的游戏。");
@@ -41,8 +51,15 @@
     }
   }
 
+  function toggleVisible(next: boolean) {
+    const copy = [...checked];
+    for (const { index } of visible) copy[index] = next;
+    checked = copy;
+  }
+
   async function close() {
     matches = [];
+    query = "";
     await tick();
     revealControl(opener);
   }
@@ -64,20 +81,42 @@
 </script>
 
 {#if available && !matches.length}
-  <button class="secondary" bind:this={opener} disabled={busy} onclick={scan}>{t("扫描文件夹并关联游戏…")}</button>
+  <div class="toolbar">
+    <button class="secondary" bind:this={opener} disabled={busy} onclick={scan}>{t("扫描文件夹并关联游戏…")}</button>
+  </div>
 {/if}
 {#if status}<p role="status">{status}</p>{/if}
 {#if matches.length}
   <CloudPanel title={t("扫描文件夹并关联游戏…")} focus="input" {busy} {error} notice="" done={false} onclose={close}>
-    {#each matches as match, i}
-      <label>
-        <input type="checkbox" bind:checked={checked[i]} disabled={busy} />
-        <span>{match.gameTitle} · {match.confidence === "fingerprint" ? t("指纹匹配") : match.confidence === "metadata" ? t("资料匹配") : t("标题匹配")}
-          {#if match.confidence !== "fingerprint"}· {t("疑似匹配，请确认")}{/if}
-          <bdi>{match.folder} · {match.exe}</bdi>
-        </span>
+    <div class="match-head">
+      <label class="sel-all">
+        <input type="checkbox" checked={allVisibleChecked} disabled={busy || !visible.length}
+          onchange={(e) => toggleVisible(e.currentTarget.checked)} />
+        <span>{selected.length ? t("已选 {0} 项", selected.length) : t("全选")}</span>
       </label>
-    {/each}
+      <span class="count tabular">{visible.length} / {matches.length}</span>
+    </div>
+    {#if matches.length > 8}
+      <input class="field" type="search" aria-label={t("搜索游戏")} placeholder={t("搜索游戏")}
+        bind:value={query} disabled={busy} />
+    {/if}
+    <div class="match-list">
+      {#each visible as { match, index } (index)}
+        <label class="match-row">
+          <input type="checkbox" bind:checked={checked[index]} disabled={busy} />
+          <span>
+            <span class="match-title">{match.gameTitle}</span>
+            <span class="match-meta">
+              {match.confidence === "fingerprint" ? t("指纹匹配") : match.confidence === "metadata" ? t("资料匹配") : t("标题匹配")}
+              {#if match.confidence !== "fingerprint"} · {t("疑似匹配，请确认")}{/if}
+            </span>
+            <bdi>{match.folder} · {match.exe}</bdi>
+          </span>
+        </label>
+      {:else}
+        <p>{t("没有匹配的游戏")}</p>
+      {/each}
+    </div>
     {#snippet actions()}
       <button class="primary" disabled={busy || !selected.length} onclick={link}>{t("关联所选游戏（{0}）", selected.length)}</button>
     {/snippet}
@@ -87,9 +126,19 @@
 {/if}
 
 <style>
-  label { display: flex; align-items: start; gap: 8px; font-size: 14px; }
-  bdi { display: block; color: var(--fg2); font-size: 12px; }
-  button { min-height: 42px; white-space: normal; }
-  p { font-size: 13px; overflow-wrap: anywhere; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
+  .match-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .sel-all { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-body); cursor: pointer; }
+  .count { font-size: var(--text-caption); color: var(--fg3); font-variant-numeric: tabular-nums; }
+  .match-list { display: grid; gap: 2px; max-height: 44vh; overflow: auto; overscroll-behavior: contain; padding-inline-end: 4px; }
+  .match-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); font-size: var(--text-lead); cursor: pointer; }
+  .match-row:first-child { border-top: none; }
+  .match-row input { flex: 0 0 auto; margin: 3px 0 0; }
+  .match-row > span { min-width: 0; display: grid; gap: 2px; }
+  .match-title { font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
+  .match-meta { font-size: var(--text-caption); color: var(--fg2); line-height: 1.35; }
+  bdi { display: block; color: var(--fg3); font-size: var(--text-caption); line-height: 1.35; overflow-wrap: anywhere; }
+  button { white-space: normal; max-width: 100%; }
+  p { margin: 0; font-size: var(--text-body); overflow-wrap: anywhere; }
   [role="alert"] { color: var(--danger); }
 </style>

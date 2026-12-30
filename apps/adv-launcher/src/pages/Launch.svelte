@@ -165,21 +165,27 @@
     justify-content: center;
     margin-top: 36px;
   }
-  /* The launch board's buttons are 40px tall. */
+  /* The launch board's buttons use shared pill tokens and wrap cleanly across locales. */
   .btn {
     box-sizing: border-box;
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    height: 40px;
-    border-radius: 20px;
-    font-size: 14px;
-    white-space: nowrap;
+    justify-content: center;
+    min-height: var(--action-height);
+    height: auto;
+    padding: 6px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-lead);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
+    max-width: 100%;
   }
   .btn.primary {
-    padding: 0 22px;
+    padding-inline: 22px;
   }
   .btn.quiet {
-    padding: 0 16px;
+    padding-inline: 16px;
   }
   .track {
     width: 240px;

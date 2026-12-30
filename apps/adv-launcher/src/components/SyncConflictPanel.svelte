@@ -330,18 +330,20 @@
   .btn {
     box-sizing: border-box;
     max-width: 100%;
-    min-height: 34px;
-    padding: 4px 14px;
-    border-radius: 17px;
-    font-size: 13px;
+    min-height: var(--action-height);
+    padding: 5px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
+    line-height: 1.25;
+    text-align: center;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     overflow-wrap: anywhere;
   }
   :global(:root[data-device="phone"]) .btn {
-    min-height: 44px;
-    border-radius: 22px;
-    font-size: 14px;
+    min-height: var(--action-height-lg);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-lead);
   }
 </style>

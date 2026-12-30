@@ -47,8 +47,8 @@
   :root[data-panels="cards"] .quiet:hover:not(:disabled) { --act-fill: 18%; }
 }
 /* `:where` keeps the rule no stronger than the ones below that refine it. */
-:root :is(.subpage, .game-sheet, .settings-groups, :where(section).list) :is(
-  .row, .row-acts, .toolbar, .batch-acts, .tx-acts, .tx-actions, .file-row, .shot-row, .cache-row, .summary, .item,
+:root :is(.subpage, .game-sheet, .settings-groups, :where(section).list, .empty, .launch) :is(
+  .row, .row-acts, .toolbar, .tools, .inline-form, .offer, .batch-acts, .tx-acts, .tx-actions, .file-row, .shot-row, .cache-row, .summary, .item,
   .fill, .fonts, .rw, .profile-actions, .profile-select-wrap, .actions, .acts, .link-row
 ) > .quiet {
   box-sizing: border-box;
@@ -57,10 +57,12 @@
   justify-content: center;
   height: auto;
   min-height: var(--action-height);
-  padding: 0 var(--action-padding);
+  padding: 5px var(--action-padding);
   border-radius: var(--radius-pill);
   font-size: var(--action-size);
   font-weight: 500;
+  line-height: 1.25;
+  text-align: center;
   background: color-mix(in srgb, var(--act-ink) var(--act-fill), transparent);
   color: var(--act-ink);
 }
@@ -68,31 +70,53 @@
   margin-inline-end: var(--outdent);
 }
 /* Beside a full-sized button. */
-:root :is(.subpage, .settings-groups) :is(.actions, .acts) > .quiet {
+:root :is(.subpage, .settings-groups, .launch) :is(.actions, .acts) > :is(.primary, .secondary, .quiet) {
   min-height: 38px;
-  padding-inline: 18px;
+  height: auto;
+  padding: 6px 16px;
+  border-radius: var(--radius-pill);
   font-size: var(--text-lead);
+  line-height: 1.25;
+  text-align: center;
+}
+:root[data-touch] :is(.subpage, .settings-groups, .launch) :is(.actions, .acts) > :is(.primary, .secondary, .quiet) {
+  min-height: 44px;
+}
+/* Toolbar controls share the same height and wrapping metrics. */
+:root :is(.subpage, .settings-groups) :is(.toolbar, .tools, .inline-form) > :is(.primary, .secondary, .quiet) {
+  min-height: var(--action-height);
+  height: auto;
+  padding: 5px var(--action-padding);
+  border-radius: var(--radius-pill);
+  font-size: var(--action-size);
+  line-height: 1.25;
+  text-align: center;
 }
 /* Several actions on one list entry. */
 :root :is(.subpage, .settings-groups) :is(.row-acts, .batch-acts, .tx-acts, .tx-actions) > :is(.quiet, .primary, .secondary) {
   height: auto;
   min-height: var(--action-height-sm);
-  padding: 0 var(--action-padding);
+  padding: 4px var(--action-padding);
   border-radius: var(--radius-pill);
   font-size: var(--text-caption);
+  line-height: 1.25;
+  text-align: center;
 }
 /* In the heading of a section. */
 :root :is(.subpage, .settings-groups) :is(.head-acts, .sec-head, .heading) > .quiet {
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   height: auto;
   min-height: var(--action-height-sm);
-  padding: 0 var(--action-padding);
+  padding: 4px var(--action-padding);
   border-radius: var(--radius-pill);
   color: var(--act-ink);
   font-size: var(--text-caption);
   font-weight: 500;
+  line-height: 1.25;
+  text-align: center;
 }
 /* Settings rows part by space; only lists of content draw lines. */
 :root[data-panels="cards"] .subpage .row { border-bottom: none; }

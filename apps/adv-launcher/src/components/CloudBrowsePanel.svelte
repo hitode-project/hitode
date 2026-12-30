@@ -37,6 +37,7 @@
   let passphrase = $state("");
   let view = $state.raw<View | null>(null);
   let query = $state("");
+  let unmatchedOnly = $state(false);
   let binding = $state.raw<Entry | null>(null);
   let gameId = $state("");
   let error = $state("");
@@ -44,11 +45,17 @@
   let progress = $state("");
   let search = $state<HTMLInputElement>();
   let password = $state<HTMLInputElement>();
+  const unmatchedCount = $derived((view?.entries ?? []).filter((e) => !e.matchedGameId).length);
+  const showUnmatchedFilter = $derived(unmatchedCount > 0 && unmatchedCount < (view?.entries.length ?? 0));
+  const sortedGames = $derived([...library.games].sort((a, b) => a.title.localeCompare(b.title)));
   const entries = $derived.by(() => {
     const needle = query.trim().toLowerCase();
-    return (view?.entries ?? []).filter(e => !needle ||
-      [e.matchedGameTitle, e.workTitle, e.workKey, e.setName, e.exeName, e.deviceName, ...e.locations]
-        .some(s => s?.toLowerCase().includes(needle)));
+    return (view?.entries ?? []).filter(e =>
+      (!unmatchedOnly || !e.matchedGameId) &&
+      (!needle ||
+        [e.matchedGameTitle, e.workTitle, e.workKey, e.setName, e.exeName, e.deviceName, ...e.locations]
+          .some(s => s?.toLowerCase().includes(needle))),
+    );
   });
 
   function source() {
@@ -106,6 +113,7 @@
     requests.invalidate();
     busy = reading = false;
     view = binding = null;
+    unmatchedOnly = false;
     progress = error = notice = passphrase = query = gameId = "";
   }
 
@@ -204,12 +212,12 @@
   {#if !view && !progress}
     <p>{target ? t("口令仅在此面板内使用。") : t("选择包含 repo.json 的仓库文件夹。未加密时请留空。口令仅在此面板内使用。")}</p>
     {#if !target}
-      <div class="tools">
+      <div class="toolbar">
         <button class="quiet" bind:this={picker} disabled={busy} onclick={pick}>{t("选择文件夹…")}</button>
         <bdi>{path}</bdi>
       </div>
     {/if}
-    <form class="tools" onsubmit={(event) => { event.preventDefault(); void open(); }}>
+    <form class="toolbar" onsubmit={(event) => { event.preventDefault(); void open(); }}>
       <input class="field" type="password" autocomplete="off" aria-label={t("加密口令")}
         placeholder={t("加密口令")} bind:this={password} bind:value={passphrase} disabled={busy} />
       <button class="primary" disabled={busy || (!target && !path)}>{t("读取存档列表")}</button>
@@ -219,11 +227,26 @@
   {#if error}<p role="alert">{error}</p>{/if}
   {#if view}
     <p>{t("ZIP 包含原始存档和可用的注册表文件。全部导出会为每个存档集保留最新版本。")}</p>
-    <div class="tools">
+    <div class="toolbar">
       <input class="field" type="search" placeholder={t("搜索游戏、设备或路径")} aria-label={t("搜索游戏、设备或路径")}
         bind:this={search} bind:value={query} />
       <button class="primary" disabled={busy || !view.entries.length} onclick={exportAll}>{t("全部导出为 ZIP…")}</button>
     </div>
+    {#if view.entries.length > 0}
+      <div class="browse-meta">
+        <span class="count tabular">{entries.length} / {view.entries.length}</span>
+        {#if showUnmatchedFilter}
+          <div class="row-acts">
+            <button class="quiet" class:active-filter={!unmatchedOnly} type="button" onclick={() => (unmatchedOnly = false)}>
+              {t("全部")}
+            </button>
+            <button class="quiet" class:active-filter={unmatchedOnly} type="button" onclick={() => (unmatchedOnly = true)}>
+              {t("未关联")} ({unmatchedCount})
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
     {#if view.failed.length}
       <details class="warning">
         <summary>{t("有 {0} 项无法读取", view.failed.length)}</summary>
@@ -244,7 +267,7 @@
             {#if title}<bdi>{entry.workKey}</bdi>{/if}
             {#each entry.locations as location}<div><bdi>{location}</bdi></div>{/each}
           </details>
-          <div class="tools">
+          <div class="row-acts">
             <button class="secondary" disabled={busy} onclick={() => exportSave(entry, true)}>{t("导出 ZIP")}</button>
             <button class="quiet" disabled={busy} onclick={() => exportSave(entry, false)}>{t("导出 .htsave")}</button>
             {#if entry.matchedGameId}
@@ -265,10 +288,10 @@
           </div>
           {#if binding === entry}
             <p>{t("绑定会更改本机游戏的同步标识。请确认是同一款游戏。")}</p>
-            <div class="tools">
+            <div class="toolbar">
               <select class="field" aria-label={t("绑定到本机游戏…")} bind:value={gameId} disabled={busy}>
                 <option value="" disabled>{t("选择本机游戏")}</option>
-                {#each library.games as game (game.id)}
+                {#each sortedGames as game (game.id)}
                   <option value={game.id}>{game.title}</option>
                 {/each}
               </select>
@@ -289,13 +312,18 @@
 </CloudPanel>
 
 <style>
-  .field.repository { flex: none; width: 100%; min-height: 42px; }
-  .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .field.repository { flex: none; width: 100%; min-height: max(36px, var(--control-height)); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .row-acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 2px; }
+  .browse-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .count { font-size: var(--text-caption); color: var(--fg3); font-variant-numeric: tabular-nums; }
+  .active-filter { --act-fill: 20%; font-weight: 600; }
   .field { flex: 1 1 13rem; min-width: 0; max-width: 100%; }
-  button { min-height: 40px; white-space: normal; }
-  .list { max-height: 52vh; overflow: auto; overscroll-behavior: contain; }
+  button { white-space: normal; max-width: 100%; }
+  .list { max-height: 52vh; overflow: auto; overscroll-behavior: contain; padding-inline-end: 4px; }
   article { display: grid; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); }
-  p, details, bdi { margin: 0; color: var(--fg2); font-size: 13px; }
+  article:first-child { border-top: none; }
+  p, details, bdi { margin: 0; color: var(--fg2); font-size: var(--text-body); line-height: 1.45; }
   summary { cursor: pointer; padding-block: 4px; }
   .warning, [role="alert"] { color: var(--danger); white-space: pre-wrap; max-height: 9rem; overflow: auto; }
 </style>

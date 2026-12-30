@@ -104,7 +104,7 @@
     font-weight: 500;
   }
   .status.failed { color: var(--fg); }
-  .secondary { height: auto; min-height: 32px; padding: 5px 12px; font-size: var(--text-body); }
+  .secondary { height: auto; min-height: var(--action-height); padding: 5px var(--action-padding); font-size: var(--text-body); }
   .quiet { color: var(--accent); }
   button:disabled { cursor: default; opacity: .6; }
 </style>

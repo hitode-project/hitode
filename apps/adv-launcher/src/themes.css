@@ -53,6 +53,7 @@
      and the ones nested under it. */
   --action-height: 32px;
   --action-height-sm: 30px;
+  --action-height-lg: 44px;
   --action-padding: 12px;
   --action-size: var(--text-body);
   /* How far a bare text button hangs out so that its label meets the edge. */

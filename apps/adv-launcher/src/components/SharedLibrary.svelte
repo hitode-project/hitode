@@ -161,5 +161,5 @@
   .title, .activity { font-size: 14px; overflow-wrap: anywhere; }
   .activity { padding: 8px 0; }
   progress { accent-color: var(--accent); width: 100%; height: 6px; }
-  .shared button { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+  .shared button { min-height: var(--action-height-lg); white-space: normal; overflow-wrap: anywhere; }
 </style>

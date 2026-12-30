@@ -13,7 +13,7 @@
     <AddGameButton />
     {#if device.saveSync}
       <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { onboarding: true })}>
-        {t("从手机或其他设备导回游戏库与配置")}
+        {t("从其他设备导入游戏库与配置")}
       </button>
       <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { importLibrary: true })}>
         {t("从备份文件导入游戏库…")}
@@ -34,7 +34,7 @@
     text-align: center;
     padding: 16px 24px calc(var(--safe-bottom) + clamp(16px, 8vh, 96px));
   }
-  .actions .quiet { min-height: 40px; white-space: normal; color: var(--accent); }
+  .actions .quiet { max-width: 100%; white-space: normal; }
   h2 {
     margin: 0;
     font-size: 24px;
@@ -45,7 +45,8 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
+    max-width: min(100%, 28rem);
     margin-top: 28px;
   }
 </style>

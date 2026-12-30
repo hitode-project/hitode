@@ -28,7 +28,7 @@ export const messages: Record<string, [string, string]> = {
   "{0} 个游戏（新增 {1} 个，已有 {2} 个）": ["{0} games ({1} new, {2} existing)", "ゲーム {0} 件（新規 {1} 件、登録済み {2} 件）"],
   "{0} 张封面 · {1} 项配置": ["{0} covers · {1} settings", "カバー {0} 枚・設定 {1} 件"],
   "含字幕设置": ["Includes subtitle settings", "字幕設定を含む"],
-  "从手机或其他设备导回游戏库与配置": ["Restore your library and settings from another device", "スマホなど別の端末からライブラリと設定を復元"],
+  "从其他设备导入游戏库与配置": ["Import library and settings from another device", "ほかの端末からライブラリと設定を読み込む"],
   "从备份文件导入游戏库…": ["Import library from a backup…", "バックアップからライブラリを読み込む…"],
   "未在本机": ["Not on this device", "この端末に未導入"],
   "尚未关联本机游戏文件夹": ["No local game folder linked yet", "この端末のゲームフォルダが未設定です"],

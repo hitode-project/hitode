@@ -479,11 +479,13 @@
                 })}>{t("撤回")}</button>
               </div>
             {:else if online && transferable.length}
-              <button class="quiet send" disabled={busy || !!recipient} onclick={e => {
-                sendButton = e.currentTarget;
-                selected = transferable.map(row => row.id);
-                recipient = peer.deviceId;
-              }}>{t("发送仓库配置与密钥…")}</button>
+              <div class="row-acts peer-acts">
+                <button class="quiet" disabled={busy || !!recipient} onclick={e => {
+                  sendButton = e.currentTarget;
+                  selected = transferable.map(row => row.id);
+                  recipient = peer.deviceId;
+                }}>{t("发送仓库配置与密钥…")}</button>
+              </div>
             {/if}
             {#if recipient === peer.deviceId}
               <CloudPanel title={t("发送给「{0}」", peer.deviceName)} focus="input" {busy} error={offerError} notice="" done={false} onclose={closeSend}>
@@ -525,9 +527,11 @@
             {:else if !device.windowsNative && peer.platform === "windows"}
               {#if online && lanSync.presence[peer.deviceId]?.hubAvailable && !hubs.has(peer.deviceId)}
                 {#if room}
-                  <button class="quiet" disabled={busy} onclick={(e) => openPanel({ kind: "add", hubPeer: peer.deviceId }, e.currentTarget)}>
-                    {t("添加为存档仓库…")}
-                  </button>
+                  <div class="row-acts peer-acts">
+                    <button class="quiet" disabled={busy} onclick={(e) => openPanel({ kind: "add", hubPeer: peer.deviceId }, e.currentTarget)}>
+                      {t("添加为存档仓库…")}
+                    </button>
+                  </div>
                 {:else}
                   <p class="hint">{t("仓库已满，请先移除一个仓库。")}</p>
                 {/if}
@@ -684,19 +688,23 @@
             {/if}
           </div>
           {#if expanded}
-            {#each cloudSync.pending as item (item.gameId)}
-              <div class="row repository-row">
-                <span class="t two">
-                  <span>{library.get(item.gameId)?.title ?? item.gameId}</span>
-                  <span class="meta">{item.reason === "conflict" ? t("有同步冲突") : item.reason === "auth" ? t("凭据异常") : item.reason === "offline" ? t("离线") : t("上传失败")}</span>
-                  {#if item.lastError}<span class="alert location">{item.lastError}</span>{/if}
-                </span>
-                {#if item.reason !== "conflict"}
-                  <button class="quiet" disabled={paused || busy || cloudSync.retrying} onclick={() => void cloudSync.retryPending(true, item.gameId)}>{t("重试")}</button>
-                {/if}
-                <button class="quiet" onclick={() => nav.go({ name: "game-saves", gameId: item.gameId })}>{t("管理存档")}</button>
-              </div>
-            {/each}
+            <div class="pending-list">
+              {#each cloudSync.pending as item (item.gameId)}
+                <div class="row repository-row">
+                  <span class="t two">
+                    <span>{library.get(item.gameId)?.title ?? item.gameId}</span>
+                    <span class="meta">{item.reason === "conflict" ? t("有同步冲突") : item.reason === "auth" ? t("凭据异常") : item.reason === "offline" ? t("离线") : t("上传失败")}</span>
+                    {#if item.lastError}<span class="alert location">{item.lastError}</span>{/if}
+                  </span>
+                  <div class="row-acts">
+                    {#if item.reason !== "conflict"}
+                      <button class="quiet" disabled={paused || busy || cloudSync.retrying} onclick={() => void cloudSync.retryPending(true, item.gameId)}>{t("重试")}</button>
+                    {/if}
+                    <button class="quiet" onclick={() => nav.go({ name: "game-saves", gameId: item.gameId })}>{t("管理存档")}</button>
+                  </div>
+                </div>
+              {/each}
+            </div>
           {/if}
         {/if}
       </section>
@@ -719,8 +727,10 @@
     display: flex;
     flex-direction: column;
   }
-  .repo-option { display: flex; align-items: start; gap: 8px; font-size: 13px; }
-  .send { min-height: 40px; white-space: normal; align-self: start; color: var(--accent); }
+  .repo-option { display: flex; align-items: flex-start; gap: 8px; font-size: var(--text-body); line-height: 1.4; cursor: pointer; }
+  .repo-option input { flex: 0 0 auto; margin: 2px 0 0; }
+  .peer-acts { padding: 4px 0 6px; }
+  .pending-list { max-height: 40vh; overflow: auto; overscroll-behavior: contain; padding-inline-end: 4px; }
   .sec-head {
     display: flex;
     align-items: center;
@@ -815,7 +825,7 @@
     flex-direction: column;
     gap: 12px;
   }
-  .pair-card .secondary { min-height: 44px; white-space: normal; }
+  .pair-card .secondary { min-height: var(--action-height-lg); white-space: normal; }
   .inline-form {
     flex: 1;
     display: flex;
@@ -859,13 +869,17 @@
   .quiet,
   .primary {
     box-sizing: border-box;
-    height: var(--action-height);
-    padding: 0 var(--action-padding);
+    min-height: var(--action-height);
+    height: auto;
+    padding: 5px var(--action-padding);
     border-radius: var(--radius-pill);
     font-size: var(--action-size);
+    line-height: 1.25;
+    text-align: center;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    white-space: nowrap;
+    white-space: normal;
+    max-width: 100%;
   }
 </style>

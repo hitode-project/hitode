@@ -115,9 +115,9 @@
 {/if}
 
 <style>
-  .offer { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px; background: var(--field); border-radius: 12px; }
-  .offer span { flex: 1 1 180px; }
-  button { min-height: 42px; white-space: normal; }
-  div { overflow-wrap: anywhere; font-size: 14px; }
+  .offer { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; background: var(--field); border-radius: var(--radius-control); }
+  .offer span { flex: 1 1 180px; line-height: 1.4; }
+  .offer button { min-height: var(--action-height); height: auto; padding: 5px var(--action-padding); font-size: var(--action-size); white-space: normal; }
+  div { overflow-wrap: anywhere; font-size: var(--text-lead); line-height: 1.45; }
   [role="alert"] { color: var(--danger); }
 </style>

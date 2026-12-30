@@ -28,14 +28,20 @@
   let status = $state("");
   let pendingTxs = $state<PendingTransaction[]>([]);
   let selected = $state<Record<string, boolean>>({});
+  let query = $state("");
   /// A destructive action waiting for the player's explicit confirmation.
   let pendingConfirm = $state<Confirmation | null>(null);
 
+  const visibleGames = $derived.by(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return saveOverview.games;
+    return saveOverview.games.filter((g) => gameTitle(g.gameId).toLowerCase().includes(needle));
+  });
   const selectedIds = $derived(
     saveOverview.games.filter((g) => selected[g.gameId]).map((g) => g.gameId),
   );
   const allSelected = $derived(
-    saveOverview.games.length > 0 && selectedIds.length === saveOverview.games.length,
+    visibleGames.length > 0 && visibleGames.every((g) => selected[g.gameId]),
   );
 
   async function refresh() {
@@ -55,8 +61,8 @@
   });
 
   function toggleAll(checked: boolean) {
-    const next: Record<string, boolean> = {};
-    for (const g of saveOverview.games) next[g.gameId] = checked;
+    const next: Record<string, boolean> = { ...selected };
+    for (const g of visibleGames) next[g.gameId] = checked;
     selected = next;
   }
 
@@ -220,15 +226,26 @@
     <p class="sub">{t("正在处理…")}</p>
   {:else}
     <div class="toolbar">
-      <label class="sel-all">
-        <input
-          type="checkbox"
-          checked={allSelected}
-          disabled={saveOverview.games.length === 0}
-          onchange={(e) => toggleAll(e.currentTarget.checked)}
-        />
-        <span>{selectedIds.length ? t("已选 {0} 项", selectedIds.length) : t("全选")}</span>
-      </label>
+      <div class="toolbar-lead">
+        <label class="sel-all">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            disabled={visibleGames.length === 0}
+            onchange={(e) => toggleAll(e.currentTarget.checked)}
+          />
+          <span>{selectedIds.length ? t("已选 {0} 项", selectedIds.length) : t("全选")}</span>
+        </label>
+        {#if saveOverview.games.length > 8}
+          <input
+            class="field filter-field"
+            type="search"
+            aria-label={t("搜索游戏")}
+            placeholder={t("搜索游戏")}
+            bind:value={query}
+          />
+        {/if}
+      </div>
       <div class="batch-acts">
         <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchBackup()}>
           {t("批量备份")}
@@ -251,20 +268,25 @@
     {#if preview}
       <CloudPanel title={t("批量导入 .htsave…")} focus="select, button" {busy} done={false}
         error="" notice="" onclose={closePreview}>
-        <span>{t("每个选中的存档包会新建一个存档集，不切换当前存档。")}</span>
-        {#each preview.items as item, i}
-          <label class="package">
-            <bdi>{item.path.split(/[\\/]/).pop()} · {item.packageGameTitle} · {item.setName}</bdi>
-            <span>{t("{0} 个文件", item.fileCount)} · {storageSize(item.totalBytes)} ·
-              {item.confidence === "high" ? t("作品标识匹配") : item.confidence === "medium" ? t("标题匹配") : t("无匹配")}</span>
-            <select class="field" disabled={busy} bind:value={targets[i]}>
-              <option value="">{t("跳过此文件")}</option>
-              {#each localGames as game (game.id)}
-                <option value={game.id}>{game.title} — {game.path}</option>
-              {/each}
-            </select>
-          </label>
-        {/each}
+        <div class="preview-head">
+          <span>{t("每个选中的存档包会新建一个存档集，不切换当前存档。")}</span>
+          <span class="sub tabular">{imports.length} / {preview.items.length}</span>
+        </div>
+        <div class="package-list">
+          {#each preview.items as item, i}
+            <label class="package">
+              <bdi>{item.path.split(/[\\/]/).pop()} · {item.packageGameTitle} · {item.setName}</bdi>
+              <span>{t("{0} 个文件", item.fileCount)} · {storageSize(item.totalBytes)} ·
+                {item.confidence === "high" ? t("作品标识匹配") : item.confidence === "medium" ? t("标题匹配") : t("无匹配")}</span>
+              <select class="field" disabled={busy} bind:value={targets[i]}>
+                <option value="">{t("跳过此文件")}</option>
+                {#each localGames as game (game.id)}
+                  <option value={game.id}>{game.title} — {game.path}</option>
+                {/each}
+              </select>
+            </label>
+          {/each}
+        </div>
         {#each preview.failed as failure}<span class="alert" role="alert">{failure}</span>{/each}
         {#snippet actions()}
           <button class="primary" disabled={busy || !imports.length} onclick={importPackages}>{t("导入所选项（{0}）", imports.length)}</button>
@@ -274,7 +296,7 @@
 
     <section class="sec full-width">
       <div class="rows item-grid">
-        {#each saveOverview.games as row (row.gameId)}
+        {#each visibleGames as row (row.gameId)}
           {@const game = library.get(row.gameId)}
           <div class="row">
             <label class="pick">
@@ -414,6 +436,9 @@
     gap: 6px;
   }
   .toolbar {
+    position: sticky;
+    top: 8px;
+    z-index: 2;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -421,16 +446,46 @@
     gap: 10px;
     padding-bottom: 12px;
     border-bottom: 1px solid var(--line);
-    font-size: 13px;
+    font-size: var(--text-body);
+  }
+  .toolbar-lead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+  .filter-field {
+    flex: 1 1 10rem;
+    max-width: 18rem;
   }
   .sel-all {
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    white-space: nowrap;
     cursor: pointer;
   }
-  .package { display: grid; gap: 6px; font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
-  .package select { min-width: 0; width: 100%; min-height: 40px; }
+  .preview-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--text-body);
+  }
+  .package-list {
+    display: grid;
+    gap: 4px;
+    max-height: 44vh;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding-inline-end: 4px;
+  }
+  .package { display: grid; gap: 6px; font-size: var(--text-body); border-top: 1px solid var(--line); padding: 10px 0; }
+  .package:first-child { border-top: none; padding-top: 2px; }
+  .package select { min-width: 0; width: 100%; min-height: max(36px, var(--control-height)); }
   .batch-acts {
     display: flex;
     flex-wrap: wrap;
@@ -505,21 +560,28 @@
   }
   .primary.sm,
   .secondary.sm {
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 15px;
-    font-size: 12px;
-    white-space: nowrap;
+    min-height: var(--action-height-sm);
+    height: auto;
+    padding: 4px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
   .quiet.sm {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12px;
-    white-space: nowrap;
+    min-height: var(--action-height-sm);
+    height: auto;
+    padding: 4px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
   .danger-text {
     color: var(--danger);

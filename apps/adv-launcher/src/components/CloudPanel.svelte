@@ -84,6 +84,5 @@
   .status {
     color: var(--fg2);
   }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
-  .actions :global(.primary) { min-height: 44px; padding-inline: 16px; border-radius: var(--radius-pill); }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 </style>

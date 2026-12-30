@@ -96,7 +96,7 @@
 
 <style>
   .offer .t { font-size: var(--text-body); overflow-wrap: anywhere; }
-  .offer .quiet { min-height: 44px; }
+  .offer .quiet { min-height: var(--action-height-lg); }
   .offer button:first-of-type { color: var(--accent); }
   .row {
     min-height: var(--row-height);
@@ -134,12 +134,16 @@
   .dot.muted { background: var(--fg3); opacity: 0.55; }
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
-    padding: 0 var(--action-padding);
-    display: flex;
+    min-height: var(--action-height);
+    height: auto;
+    padding: 5px var(--action-padding);
+    display: inline-flex;
     align-items: center;
+    justify-content: center;
     border-radius: var(--radius-pill);
     font-size: var(--action-size);
-    white-space: nowrap;
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
 </style>

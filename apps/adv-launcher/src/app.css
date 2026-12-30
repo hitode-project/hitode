@@ -171,22 +171,22 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 :root[data-touch][data-device="desktop"] .field input { font-size: 15px; }
 /* Immersive's actions are labeled rows that ImmersiveLibrary.svelte sizes: a
    fixed width would wrap each label one character per line. */
-:root[data-touch][data-device="desktop"] :is(.primary, .secondary):where(:not(.immersive > *)) { height: 44px; border-radius: 22px; }
+:root[data-touch][data-device="desktop"] :is(.primary, .secondary):where(:not(.immersive > *)) { min-height: 44px; height: auto; border-radius: var(--radius-pill); }
 :root[data-touch][data-device="desktop"] .ghost:where(:not(.immersive > *)) { width: 44px; height: 44px; border-radius: 22px; }
 :root[data-touch][data-device="desktop"] .immersive > .ghost { min-height: 44px; }
 :root[data-touch][data-device="desktop"] .quiet { padding: 10px 12px; font-size: 15px; }
 
-.primary { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 8px; height: 38px; padding: 0 18px; border-radius: 19px; background: var(--accent-fill); color: var(--on-accent); font-size: 14px; font-weight: 500; cursor: pointer; }
+.primary { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px; padding: 6px 18px; border-radius: var(--radius-pill); background: var(--accent-fill); color: var(--on-accent); font-size: var(--text-lead); font-weight: 500; line-height: 1.25; text-align: center; cursor: pointer; }
 .primary:hover { filter: brightness(1.08); }
 .primary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .primary[aria-disabled="true"], .primary:disabled { background: var(--field); color: var(--fg3); cursor: default; filter: none; }
-.secondary { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 8px; height: 38px; padding: 0 18px; border-radius: 19px; background: var(--field); color: var(--fg); font-size: 14px; cursor: pointer; }
+.secondary { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px; padding: 6px 18px; border-radius: var(--radius-pill); background: var(--field); color: var(--fg); font-size: var(--text-lead); font-weight: 500; line-height: 1.25; text-align: center; cursor: pointer; }
 .secondary:hover { background: var(--sel); }
 .secondary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ghost { all: unset; box-sizing: border-box; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 19px; background: var(--field); color: var(--fg2); cursor: pointer; }
 .ghost:hover { color: var(--fg); }
 .ghost:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.quiet { all: unset; padding: 6px 8px; border-radius: var(--radius-pill); font-size: 13px; color: var(--fg2); cursor: pointer; }
+.quiet { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 10px; border-radius: var(--radius-pill); font-size: var(--action-size); line-height: 1.25; text-align: center; color: var(--fg2); cursor: pointer; }
 .quiet:hover { background: var(--hover); color: var(--fg); }
 .quiet:focus-visible { outline: 2px solid var(--accent); }
 .link { all: unset; color: var(--fg2); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; cursor: pointer; }

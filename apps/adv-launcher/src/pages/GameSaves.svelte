@@ -1215,9 +1215,11 @@
   }
   .sec-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    column-gap: 10px;
+    row-gap: 6px;
     margin-bottom: 4px;
   }
   .head-left,
@@ -1236,16 +1238,12 @@
     justify-content: flex-end;
     margin-left: auto;
   }
-  @media (max-width: 340px) {
-    .sec-head {
-      flex-wrap: wrap;
-    }
-  }
   h2 {
     margin: 0;
     font-size: 12px;
     font-weight: 500;
     color: var(--fg3);
+    white-space: nowrap;
   }
   .link-btn {
     all: unset;
@@ -1455,25 +1453,32 @@
   }
   .primary.sm,
   .secondary.sm {
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 15px;
-    font-size: 12px;
-    white-space: nowrap;
+    min-height: var(--action-height-sm);
+    height: auto;
+    padding: 4px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
   .inline-row .primary.sm,
   .inline-row .quiet.sm {
-    height: 32px;
+    min-height: var(--action-height);
   }
   .quiet.sm {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
-    height: 28px;
-    padding: 0 9px;
-    font-size: 12px;
-    white-space: nowrap;
+    min-height: var(--action-height-sm);
+    height: auto;
+    padding: 4px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
   .icon-btn.sm {
     width: 28px;

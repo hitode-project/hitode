@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
   import type { LaunchFlow } from "../lib/launch.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -11,6 +12,10 @@
   const items = $derived(flow.profile ? reviewItems(flow.profile) : []);
   const unresolved = $derived(items.some(choice => choice.type === "location" && !choice.item.resolvedPath));
   let selected = $state<number[]>([]);
+
+  onMount(() => {
+    if (!cloudSync.enabled) void cloudSync.refresh();
+  });
 </script>
 
 <section aria-label={t("确认存档位置")}>
@@ -70,10 +75,12 @@
   h2 { font-size: 1.1rem; }
   p, small { color: var(--fg2); }
   p[role="alert"] { color: var(--danger); }
-  .choices { max-height: 32vh; overflow: auto; text-align: start; }
-  label { display: flex; gap: 12px; padding: 10px; align-items: center; border-bottom: 1px solid var(--line); cursor: pointer; }
-  small { display: block; }
-  bdi { white-space: pre-wrap; }
-  .btn { min-height: 40px; border-radius: var(--radius-pill); padding: 8px 16px; white-space: normal; }
-  .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
+  .choices { max-height: 32vh; overflow: auto; overscroll-behavior: contain; text-align: start; }
+  label { display: flex; gap: 12px; padding: 10px; align-items: flex-start; border-bottom: 1px solid var(--line); cursor: pointer; }
+  label input { flex: 0 0 auto; margin: 3px 0 0; }
+  label > span { min-width: 0; display: grid; gap: 2px; }
+  small { display: block; line-height: 1.4; }
+  bdi { white-space: pre-wrap; line-height: 1.4; }
+  .btn { white-space: normal; max-width: 100%; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 16px; }
 </style>

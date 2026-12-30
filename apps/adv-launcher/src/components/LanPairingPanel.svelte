@@ -469,9 +469,9 @@
     font-size: 12px;
     color: var(--fg3);
   }
-  .pair-acts .primary { min-height: 44px; }
+  .pair-acts .primary { min-height: var(--action-height-lg); }
   .scan-qr {
-    min-height: 44px;
+    min-height: var(--action-height-lg);
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -585,13 +585,16 @@
   .quiet,
   .primary {
     box-sizing: border-box;
-    height: var(--action-height);
-    padding: 0 var(--action-padding);
+    min-height: var(--action-height);
+    height: auto;
+    padding: 5px var(--action-padding);
     border-radius: var(--radius-pill);
     font-size: var(--action-size);
+    line-height: 1.25;
+    text-align: center;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    white-space: nowrap;
+    white-space: normal;
   }
 </style>
