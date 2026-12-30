@@ -91,6 +91,7 @@ fn d3d_stretch_formats(source: u32, destination: u32) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrontCall {
     GdiCreateCompatibleDc,
+    GdiGetDeviceCaps,
     GdiCreateDibSection,
     GdiBitBlt,
     GdiPatBlt,
@@ -363,6 +364,7 @@ pub enum FrontCall {
 
 pub const FRONT_CALLS: &[FrontCall] = &[
     FrontCall::GdiCreateCompatibleDc,
+    FrontCall::GdiGetDeviceCaps,
     FrontCall::GdiCreateDibSection,
     FrontCall::GdiBitBlt,
     FrontCall::GdiPatBlt,
@@ -2032,6 +2034,19 @@ impl Fronts {
     ) -> Result<u64, String> {
         match call {
             FrontCall::GdiCreateCompatibleDc => self.create_dc(memory, 0),
+            FrontCall::GdiGetDeviceCaps => Ok(if self.dcs.contains_key(&args[0]) {
+                match args[1] as i32 {
+                    8 | 118 => DESKTOP.0.into(),
+                    10 | 117 => DESKTOP.1.into(),
+                    12 => 32,
+                    14 => 1,
+                    88 | 90 => 96,
+                    116 => 60, // VREFRESH, as in EnumDisplaySettings
+                    _ => 1,
+                }
+            } else {
+                0
+            }),
             FrontCall::GdiCreateDibSection => self.create_dib(memory, args),
             FrontCall::GdiBitBlt => self.bit_blt(memory, args),
             FrontCall::GdiPatBlt => self.pat_blt(memory, args),

@@ -637,6 +637,19 @@ mod active_tests {
         .unwrap()
     }
 
+    // spec: PROC-CLOCK-6
+    #[test]
+    fn host_display_wait_does_not_require_or_affect_a_guest_context() {
+        let mut m = machine();
+        m.visit_context(None, |env| env.sys.keep_exact_deadline())
+            .unwrap();
+        let id = m.spawn("display", layout::PARK_ADDR, &[], 65536).unwrap();
+        assert!(!m.sys.context(id).exact_deadline);
+        m.visit_context(Some(id), |env| env.sys.keep_exact_deadline())
+            .unwrap();
+        assert!(m.sys.context(id).exact_deadline);
+    }
+
     fn wait_sys() -> Sys {
         Sys {
             clock: Clock::virtual_time(),

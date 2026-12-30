@@ -1360,8 +1360,11 @@ impl Sys {
     /// The current context's next timed wait follows a display, not the timer
     /// tick, so it keeps its exact deadline.
     pub fn keep_exact_deadline(&mut self) {
-        let current = self.current as usize;
-        self.contexts[current].exact_deadline = true;
+        // Host-only callers (such as the Win64 DXGI bridge) drive the wait
+        // themselves. There is no scheduler context to round its deadline.
+        if let Some(context) = self.contexts.get_mut(self.current as usize) {
+            context.exact_deadline = true;
+        }
     }
 
     fn register_waiter(&mut self, i: usize) {

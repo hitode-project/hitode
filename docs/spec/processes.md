@@ -155,6 +155,7 @@ Direct bodies that read the clock or find the message queue empty MUST record th
 ### PROC-CLOCK-6 Timer ticks
 
 **Rule**: In real time, timed waits and waitable timers MUST expire on the first whole guest millisecond at or after their deadline. Display-paced waits MUST keep exact deadlines. Polling rounds MUST end on the next whole millisecond unless they are timeless.
+Host-driven display waits with no guest context MUST leave the scheduler's deadline state unchanged.
 A round is timeless when every ready context's last interval was quiet and read no clock. It MUST wait only for a delivery or the next deadline.
 Clock reads are clock system calls and services, RDTSC, and loads from the constant addresses of the shared clock fields.
 **Verification**: Test

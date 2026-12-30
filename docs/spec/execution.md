@@ -401,6 +401,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 **Rule**: Win64 GDI, DirectDraw, Direct3D, DirectSound, DirectShow and input fronts MUST draw, mix and read input through the shared surface store and mixer. They MUST NOT add a second device stack. A bitmap selected into a memory DC MUST receive its drawing operations, and ordinary pixel copies MUST preserve the source-to-destination offset when clipped.
 The Win64 virtual desktop, work area, GDI device caps and DXGI output MUST agree on monitor dimensions independently of window resizing. A visible Win64 window with a window procedure MUST receive `WM_SIZE` with the dimensions returned by `GetClientRect` on first display and when those dimensions change. Moving the window alone MUST NOT repeat the notification. Raw keyboard make codes MUST exclude key message flags.
+`GetDeviceCaps` on a live display DC MUST report the current display mode's refresh rate for `VREFRESH`.
 On x64, both WNDCLASS and WNDCLASSEX MUST associate their window procedure with the class name at offset 64. Registration and creation MUST use the character encoding of the called API and support class atoms.
 
 The Win64 file playback front MUST use the shared DirectShow interface slots and scoped guest file lookup. A failed open MUST return an error. With media enabled, completion MUST wake guest waits without blocking the scheduler. Reading the queued event MUST leave the completion result available to WaitForCompletion.
@@ -447,7 +448,7 @@ paths.
 **Rule**: Wine64 MUST retain case-sensitive host spelling while matching Windows file names within the existing prefix and read-only distribution. Guest path components MUST NOT follow symbolic links or traverse outside the selected roots, including on relative opens through an existing directory handle. Unmapped drives and ambiguous case matches MUST fail rather than address unrelated host files.
 Synchronous directory queries MUST return bounded, filtered records from the same scoped descriptor. They MUST require listing access and preserve the cursor on failed output validation. Restart MUST rewind the listing while retaining the first mask. Only ordinary children are listed; dot entries, links and 8.3 aliases are excluded. Async callbacks and extended enumeration flags are unsupported.
 Basic and standard file information MUST come from the descriptor, not a new path lookup. Position information MUST report the live regular-file cursor. Name information MUST preserve the scoped name captured at open. Status blocks MUST report the actual bytes returned. Unsupported classes MUST NOT report success.
-Network-open and attribute-tag queries on existing scoped handles MUST require read-attributes access. Their fixed records MUST use descriptor metadata. Ordinary files and directories have no reparse tag.
+Network-open, attribute-tag and stat queries on existing scoped handles MUST require read-attributes access. Their fixed records MUST use descriptor metadata. Ordinary files and directories have no reparse tag. FileStatInformation MUST return a 72-byte record with the directory listing's file ID and only the read rights supported on the handle.
 Named attribute queries MUST use the same scoped resolution and return the complete fixed record from descriptor metadata. They MUST validate output before opening a path.
 Volume queries MUST use a scoped file or directory handle. Device and file-system attribute queries MUST reflect the virtual disk and its enforced read-only scope. They MUST NOT expose host labels, serial numbers or capacity.
 Setting the file position MUST require an authorized buffered synchronous regular-file handle with data access. Invalid offsets or buffers MUST leave the cursor and outputs untouched. A seek MUST NOT alter file contents or extent.
@@ -473,6 +474,7 @@ A worker MUST be able to wait on a timer opened by another thread in the same pr
 ### EXEC-AMD64-68 Win64 private data reservations
 
 **Rule**: A null-base Wine64 private reservation MUST occupy a disjoint range and commit backing pages only on demand. Commits and protection changes MUST preserve bytes, roll back failures, and accept standard read, write, and execute protections. Release and decommit MUST free only owned pages, with decommit keeping the reservation and recommit returning zeroed bytes.
+`ProcessThreadStackAllocation` for the current process with zero ZeroBits MUST return a disjoint private stack reservation in the 24-byte Win64 record. Invalid output buffers MUST NOT consume a reservation.
 **Verification**: Test
 
 ### EXEC-AMD64-67 Wine64 global atoms

@@ -4655,7 +4655,7 @@ impl Session {
                     args[2],
                 );
             }
-            "NtGdiGetDeviceCaps" => return Ok(device_cap(args[1] as i32)),
+            "NtGdiGetDeviceCaps" => FrontCall::GdiGetDeviceCaps,
             "NtGdiCreateDIBSection" => FrontCall::GdiCreateDibSection,
             "NtGdiBitBlt" => FrontCall::GdiBitBlt,
             "NtGdiPatBlt" => FrontCall::GdiPatBlt,
@@ -6185,6 +6185,8 @@ fn crt_bulk_export(dll: &str, name: &str) -> Option<bool> {
 fn front_export(dll: &str, name: &str) -> Option<FrontCall> {
     Some(match (dll, name) {
         ("gdi32.dll", "CreateCompatibleDC") => FrontCall::GdiCreateCompatibleDc,
+        // The native DC handles live in Fronts, outside Wine's GDI handle table.
+        ("gdi32.dll", "GetDeviceCaps") => FrontCall::GdiGetDeviceCaps,
         ("gdi32.dll", "CreateDIBSection") => FrontCall::GdiCreateDibSection,
         ("gdi32.dll", "BitBlt") => FrontCall::GdiBitBlt,
         ("gdi32.dll", "PatBlt") => FrontCall::GdiPatBlt,
@@ -7709,17 +7711,6 @@ fn write_icon_size(
     Ok(1)
 }
 
-fn device_cap(index: i32) -> u64 {
-    match index {
-        8 | 118 => DESKTOP.0.into(),
-        10 | 117 => DESKTOP.1.into(),
-        12 => 32,
-        14 => 1,
-        88 | 90 => 96,
-        _ => 1,
-    }
-}
-
 fn mem_err_addr(error: adv_cpu::amd64::MemoryError) -> u64 {
     match error {
         adv_cpu::amd64::MemoryError::NonCanonical(addr)
@@ -8549,6 +8540,34 @@ mod tests {
         assert_eq!(session.nt.local_event_signaled(orig_ev), None);
         assert_eq!(session.nt.local_event_signaled(dup_ev), Some(true));
         assert!(dup_th >= 0x6000_0000);
+    }
+
+    // spec: EXEC-AMD64-61
+    #[test]
+    fn display_dc_reports_the_current_mode_refresh_until_deleted() {
+        let (mut session, _, mode, _) = m2_fixture();
+        session
+            .memory
+            .write(mode + 68, &220u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            enum_display_settings(&mut session.memory, u32::MAX, mode).unwrap(),
+            1
+        );
+        let hz = read_u64(&session.memory, mode + 184).unwrap() as u32;
+        assert_eq!(hz, 60);
+        let fronts = session.fronts.as_mut().unwrap();
+        let mut call = |op, dc, index| {
+            fronts
+                .dispatch(op, &mut session.memory, &[dc, index, 0, 0, 0, 0, 0, 0])
+                .unwrap()
+        };
+        let dc = call(FrontCall::GdiCreateCompatibleDc, 0, 0);
+        let caps = front_export("gdi32.dll", "GetDeviceCaps").unwrap();
+        assert_eq!(call(caps, dc, 116), u64::from(hz));
+        assert_eq!(call(caps, dc, 8), u64::from(DESKTOP.0));
+        assert_eq!(call(FrontCall::GdiDeleteObject, dc, 0), 1);
+        assert_eq!(call(caps, dc, 116), 0);
     }
 
     // spec: EXEC-AMD64-74

@@ -493,6 +493,44 @@ impl DataReservations {
 }
 
 impl Nt {
+    /// ProcessThreadStackAllocation is the reservation step in Wine's
+    /// RtlCreateUserStack. Wine commits the usable range separately.
+    pub(super) fn reserve_thread_stack(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        process: u64,
+        info: u64,
+        length: u32,
+    ) -> u32 {
+        if process != u64::MAX {
+            return INVALID_HANDLE;
+        }
+        if length != 24 {
+            return adv_nt::status::INFO_LENGTH_MISMATCH;
+        }
+        let Some(output) = info.checked_add(16) else {
+            return ACCESS_VIOLATION;
+        };
+        if info == 0 || memory.check(output, 8, Access::Write).is_err() {
+            return ACCESS_VIOLATION;
+        }
+        let (Ok(size), Ok(zero_bits)) = (read_u64(memory, info), read_u64(memory, info + 8)) else {
+            return ACCESS_VIOLATION;
+        };
+        if zero_bits != 0 {
+            return INVALID_PARAMETER;
+        }
+        let (base, _) = match self.private_data.reserve(memory, size) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
+        if memory.write(output, &base.to_le_bytes()).is_err() {
+            self.private_data.0.remove(&base);
+            return ACCESS_VIOLATION;
+        }
+        SUCCESS
+    }
+
     pub(super) fn decommit_data(
         &mut self,
         memory: &mut GuestAddressSpace,
@@ -533,6 +571,54 @@ impl Nt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: EXEC-AMD64-68
+    #[test]
+    fn fiber_stacks_have_disjoint_reservations_and_release_their_committed_pages() {
+        let mut m = GuestAddressSpace::new(8);
+        let mut nt = Nt::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        let info = 0x2000;
+        m.map_zeroed(info, PAGE, RW).unwrap();
+        write_u64(&mut m, info, GRANULARITY).unwrap();
+        write_u64(&mut m, info + 16, 0x1234).unwrap();
+        assert_eq!(nt.reserve_thread_stack(&mut m, 0, info, 24), INVALID_HANDLE);
+        assert_eq!(
+            nt.reserve_thread_stack(&mut m, u64::MAX, info, 16),
+            adv_nt::status::INFO_LENGTH_MISMATCH
+        );
+        assert_eq!(
+            nt.reserve_thread_stack(&mut m, u64::MAX, info + PAGE - 16, 24),
+            ACCESS_VIOLATION
+        );
+        assert_eq!(read_u64(&m, info + 16).unwrap(), 0x1234);
+        assert_eq!(nt.reserve_thread_stack(&mut m, u64::MAX, info, 24), SUCCESS);
+        let first = read_u64(&m, info + 16).unwrap();
+        assert_eq!(first, START);
+        assert_eq!(m.page_permissions(first), None);
+        assert_eq!(nt.reserve_thread_stack(&mut m, u64::MAX, info, 24), SUCCESS);
+        let second = read_u64(&m, info + 16).unwrap();
+        assert!(second >= first + GRANULARITY);
+        let top = first + GRANULARITY;
+        write_u64(&mut m, info, top - PAGE).unwrap();
+        write_u64(&mut m, info + 8, PAGE).unwrap();
+        let args = [
+            u64::MAX,
+            info,
+            0,
+            info + 8,
+            u64::from(MEM_COMMIT),
+            u64::from(PAGE_READWRITE),
+            0,
+            0,
+        ];
+        assert_eq!(nt.allocate(&mut m, &args).unwrap(), SUCCESS);
+        write_u64(&mut m, top - 8, 1).unwrap();
+        nt.private_data
+            .release(&mut m, first, 0, MEM_RELEASE)
+            .unwrap();
+        assert_eq!(m.page_permissions(top - 8), None);
+        assert!(nt.private_data.contains(second));
+    }
 
     // spec: EXEC-AMD64-68
     #[test]

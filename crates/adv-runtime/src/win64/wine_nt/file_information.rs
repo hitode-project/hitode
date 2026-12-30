@@ -33,6 +33,7 @@ const POSITION: u32 = 14;
 const ALL: u32 = 18;
 const END_OF_FILE: u32 = 20;
 const DISPOSITION_EXTENDED: u32 = 64;
+const FILE_STAT_INFORMATION: u32 = 68;
 
 #[derive(Clone)]
 pub(super) struct OpenInformation {
@@ -774,6 +775,7 @@ fn information(
         STANDARD => 24,
         NAME | POSITION | FILE_ATTRIBUTE_TAG_INFORMATION => 8,
         FILE_NETWORK_OPEN_INFORMATION => 56,
+        FILE_STAT_INFORMATION => 72,
         // Requested access and options cannot stand in for the effective
         // access and mode, and this namespace has no virtual file IDs.
         ALL => return Err(status::NOT_IMPLEMENTED),
@@ -784,7 +786,10 @@ fn information(
     }
     if matches!(
         class,
-        BASIC | FILE_NETWORK_OPEN_INFORMATION | FILE_ATTRIBUTE_TAG_INFORMATION
+        BASIC
+            | FILE_NETWORK_OPEN_INFORMATION
+            | FILE_ATTRIBUTE_TAG_INFORMATION
+            | FILE_STAT_INFORMATION
     ) && !info.read_attributes_access()
     {
         return Err(ACCESS_DENIED);
@@ -795,6 +800,27 @@ fn information(
     }
     let bytes = match class {
         BASIC => descriptor_basic_information(&metadata).to_vec(),
+        FILE_STAT_INFORMATION => {
+            let basic = descriptor_basic_information(&metadata);
+            let standard = descriptor_standard_information(&metadata);
+            let mut bytes = vec![0; 72];
+            // Use the same file ID as directory queries. Scoped descriptors
+            // never follow reparse points, so the tag at offset 60 stays zero.
+            bytes[..8].copy_from_slice(&metadata.ino().to_le_bytes());
+            bytes[8..40].copy_from_slice(&basic[..32]);
+            bytes[40..56].copy_from_slice(&standard[..16]);
+            bytes[56..60].copy_from_slice(&basic[32..36]);
+            bytes[64..68].copy_from_slice(&standard[16..20]);
+            // Report only supported read rights on this handle.
+            const FILE_GENERIC_READ: u32 = 0x0012_0089;
+            let access = if info.desired_access & 0x9000_0000 != 0 {
+                FILE_GENERIC_READ
+            } else {
+                info.desired_access & FILE_GENERIC_READ
+            };
+            bytes[68..72].copy_from_slice(&access.to_le_bytes());
+            bytes
+        }
         FILE_NETWORK_OPEN_INFORMATION => descriptor_network_open_information(&metadata).to_vec(),
         FILE_ATTRIBUTE_TAG_INFORMATION => {
             // The scoped opener admits only ordinary files and directories.
@@ -1193,6 +1219,32 @@ mod tests {
 
     // spec: EXEC-AMD64-70
     #[test]
+    fn stat_information_uses_the_open_descriptor_for_resource_attributes() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("Resource.arc");
+        fs::write(&path, b"data").unwrap();
+        let handle = f.open(r"C:\Resources\Resource.arc", 0x0010_0080, 0);
+        let host = fs::metadata(&path).unwrap();
+        fs::rename(&path, f.dir.join("old.arc")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert_eq!(f.query(handle, 72, FILE_STAT_INFORMATION), status::SUCCESS);
+        assert_eq!(f.qword(IO + 8), 72);
+        assert_eq!(f.qword(RESULT), host.ino());
+        assert_eq!(f.qword(RESULT + 40), host.blocks() * 512);
+        assert_eq!(f.qword(RESULT + 48), 4);
+        assert_eq!(f.word(RESULT + 56), 0x20);
+        assert_eq!(f.word(RESULT + 60), 0);
+        assert_eq!(f.word(RESULT + 64), 1);
+        assert_eq!(f.word(RESULT + 68), 0x0010_0080);
+        let dir = f.open(r"C:\resources", READ, 0);
+        assert_eq!(f.query(dir, 72, FILE_STAT_INFORMATION), status::SUCCESS);
+        assert_eq!(f.get::<16>(RESULT + 40), [0; 16]);
+        assert_eq!(f.word(RESULT + 56), 0x10);
+        assert_eq!(f.word(RESULT + 68), 0x0012_0089);
+    }
+
+    // spec: EXEC-AMD64-70
+    #[test]
     fn the_name_is_captured_in_the_guest_namespace_not_reopened() {
         let mut f = Fixture::new();
         fs::write(f.dir.join("Mixé.ARC"), b"authorized").unwrap();
@@ -1370,7 +1422,7 @@ mod tests {
                 },
             )
             .unwrap();
-        for (class, size) in [(NETWORK, 56), (TAG, 8)] {
+        for (class, size) in [(NETWORK, 56), (TAG, 8), (FILE_STAT_INFORMATION, 72)] {
             for (handle, length, expected) in [
                 (file, size - 1, status::INFO_LENGTH_MISMATCH),
                 (data_only, size, ACCESS_DENIED),

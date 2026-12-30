@@ -701,6 +701,9 @@ impl Nt {
                 SyscallEffect::Status(self.dummy_handle(memory, args[3])?)
             }
             "NtOpenThreadTokenEx" => SyscallEffect::Status(self.dummy_handle(memory, args[4])?),
+            "NtSetInformationProcess" if args[1] as u32 == 41 => SyscallEffect::Status(
+                self.reserve_thread_stack(memory, args[0], args[2], args[3] as u32),
+            ),
             "NtSetInformationProcess" | "NtFlushInstructionCache" => {
                 SyscallEffect::Status(STATUS_SUCCESS)
             }
