@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run behavior scenarios and judge a head build by a base build.
 
-  run.py run  --adv-run BIN --wine DIST [--tree DIR] [--out FILE] [NAME ...]
-  run.py gate --base-tree DIR --base-bin BIN --head-tree DIR --head-bin BIN --wine DIST
+  run.py run  --adv-run BIN --wine DIST [--tree DIR] [--out FILE] [--profile PROFILE] [NAME ...]
+  run.py gate --base-tree DIR --base-bin BIN --head-tree DIR --head-bin BIN --wine DIST [--profile PROFILE]
 
 A scenario is a directory `tests/scenarios/NAME/` holding `scenario.json` and
 the guest C sources it builds (`Build:` lines, as in tools/wine/probes.py). The
@@ -18,6 +18,7 @@ file, so a change cannot loosen the gate that judges it.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -42,6 +43,66 @@ SCENARIOS = Path("tests/scenarios")
 STEADY_SLACK = (0.01, 0.05)
 COUNTER = re.compile(r"\b(\w+): (\d+)\b")
 EXIT_COUNTS = re.compile(r"\bexit_counts: \{([^}]*)\}")
+
+# Cross-generation ARM64 verification profiles (env variables match docs/configuration.md).
+ARMV8_BASELINE_FEATURES = "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc"
+DEFAULT_PROFILE = "native"
+PROFILE_ENV_KEYS = ("ADV_HOST_FEATURES", "ADV_A64_COMPACT_WINDOW")
+PROFILES: dict[str, dict[str, str]] = {
+    "native": {},
+    "armv8-baseline": {
+        "ADV_HOST_FEATURES": ARMV8_BASELINE_FEATURES,
+    },
+    "armv8-compact": {
+        "ADV_HOST_FEATURES": ARMV8_BASELINE_FEATURES,
+        "ADV_A64_COMPACT_WINDOW": "1",
+    },
+}
+
+
+def resolve_profile(name: str) -> str:
+    """Validate a named ARM64 verification profile."""
+    if name not in PROFILES:
+        valid = ", ".join(PROFILES)
+        raise ValueError(f"unknown profile {name!r}; expected one of: {valid}")
+    return name
+
+
+def build_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    profile: str | None = None,
+    jit_map_dir: Path | None = None,
+) -> dict[str, str]:
+    """Construct the subprocess environment for a scenario run.
+
+    When `profile` is given, profile-managed environment keys are reset before
+    applying the profile so inherited host overrides cannot leak across runs.
+    When `profile` is None, inherited environment variables stay untouched for
+    backward compatibility with manual environment overrides.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    env["ADV_AUDIO_MUTE_DEVICE"] = "1"
+    if jit_map_dir is not None:
+        env["ADV_JIT_MAP_DIR"] = str(jit_map_dir)
+    if profile is not None:
+        resolved = resolve_profile(profile)
+        for key in PROFILE_ENV_KEYS:
+            env.pop(key, None)
+        env.update(PROFILES[resolved])
+    return env
+
+
+def profile_report_tag(profile: str | None, env: Mapping[str, str]) -> dict[str, object]:
+    """Return report metadata tagging the active profile and its env overrides."""
+    active_env = {key: env[key] for key in PROFILE_ENV_KEYS if key in env}
+    if profile is not None:
+        name = resolve_profile(profile)
+    elif active_env:
+        name = "custom"
+    else:
+        name = DEFAULT_PROFILE
+    return {"profile": name, "profile_env": active_env}
 
 
 def load(tree: Path, gpu: bool = False) -> dict[str, dict]:
@@ -96,7 +157,13 @@ def counters(report: dict) -> dict[str, int]:
     return found
 
 
-def execute(scenario: dict, binary: Path, wine: Path, work: Path) -> dict:
+def execute(
+    scenario: dict,
+    binary: Path,
+    wine: Path,
+    work: Path,
+    profile: str | None = None,
+) -> dict:
     game = work / "game"
     game.mkdir(parents=True)
     build(scenario, game)
@@ -110,9 +177,12 @@ def execute(scenario: dict, binary: Path, wine: Path, work: Path) -> dict:
         "--data-dir", str(work / "data"), "--wine", str(wine), "--report", str(report),
         *scenario.get("args", []), "--exe", str(game / scenario["exe"]),
     ]
-    env = dict(os.environ, ADV_AUDIO_MUTE_DEVICE="1")
-    if steady:
-        env["ADV_JIT_MAP_DIR"] = str(work / "jit")
+    env = build_env(
+        os.environ,
+        profile=profile,
+        jit_map_dir=(work / "jit") if steady else None,
+    )
+    tag = profile_report_tag(profile, env)
     log = work / "log.txt"
     start = time.monotonic()
     with log.open("w") as sink:
@@ -141,15 +211,23 @@ def execute(scenario: dict, binary: Path, wine: Path, work: Path) -> dict:
         "outputs": outputs,
         "counters": counters(data),
         "log": log.read_text(errors="replace")[-2000:],
+        **tag,
     }
 
 
-def run_one(scenario: dict, binary: Path, wine: Path) -> dict:
+def run_one(
+    scenario: dict,
+    binary: Path,
+    wine: Path,
+    profile: str | None = None,
+) -> dict:
+    if profile is not None:
+        resolve_profile(profile)
     with tempfile.TemporaryDirectory(prefix="adv-scenario-") as scratch:
         directory = Path(scratch)
         steady = scenario.get("steady")
         try:
-            result = execute(scenario, binary, wine, directory)
+            result = execute(scenario, binary, wine, directory, profile=profile)
             if result["passed"] and steady:
                 counts, decisions = measure(directory / "jit", directory / "game" / scenario["exe"],
                                             probes.COMPILER, steady)
@@ -161,32 +239,44 @@ def run_one(scenario: dict, binary: Path, wine: Path) -> dict:
                 if decisions:
                     result["split_policy"] = decisions
         except RuntimeError as error:
+            tag = profile_report_tag(profile, build_env(os.environ, profile=profile))
             return {"passed": False, "exit": None, "stop": "error", "outputs": {},
-                    "counters": {}, "log": str(error)}
+                    "counters": {}, "log": str(error), **tag}
         result["levels"] = {n: result["counters"].get(n, 0) for n in scenario.get("levels", [])}
         result["min"] = {n: result["counters"].get(n, 0) for n in scenario.get("min", {})}
         return result
 
 
-def run_all(scenarios: dict[str, dict], binary: Path, wine: Path) -> dict[str, dict]:
-    return run_sets({"run": (scenarios, binary)}, wine)["run"]
+def run_all(
+    scenarios: dict[str, dict],
+    binary: Path,
+    wine: Path,
+    profile: str | None = None,
+) -> dict[str, dict]:
+    return run_sets({"run": (scenarios, binary)}, wine, profile=profile)["run"]
 
 
 def is_measured(scenario: dict) -> bool:
     return bool(scenario.get("steady") or scenario.get("levels") or scenario.get("min"))
 
 
-def run_sets(sets: dict[str, tuple[dict[str, dict], Path]], wine: Path) -> dict[str, dict[str, dict]]:
+def run_sets(
+    sets: dict[str, tuple[dict[str, dict], Path]],
+    wine: Path,
+    profile: str | None = None,
+) -> dict[str, dict[str, dict]]:
     """Run unmeasured scenarios concurrently and measured scenarios one at a time.
 
     Scenarios that gate steady rates or resource levels run serially so host CPU
     and memory contention between processes cannot perturb their counters.
     """
+    if profile is not None:
+        resolve_profile(profile)
     results: dict[str, dict[str, dict]] = {key: {} for key in sets}
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         futures = {
             key: {
-                name: pool.submit(run_one, scenario, binary, wine)
+                name: pool.submit(run_one, scenario, binary, wine, profile)
                 for name, scenario in scenarios.items()
                 if not is_measured(scenario)
             }
@@ -206,7 +296,7 @@ def run_sets(sets: dict[str, tuple[dict[str, dict], Path]], wine: Path) -> dict[
     for name in measured_names:
         for key, (scenarios, binary) in sets.items():
             if name in scenarios and is_measured(scenarios[name]):
-                results[key][name] = run_one(scenarios[name], binary, wine)
+                results[key][name] = run_one(scenarios[name], binary, wine, profile)
     return results
 
 
@@ -236,29 +326,35 @@ def check_floors(name: str, scenario: dict, res: dict, suffix: str = "") -> list
     return errors
 
 
-def judge(base: dict[str, dict], head: dict[str, dict], results: dict) -> list[str]:
+def judge(
+    base: dict[str, dict],
+    head: dict[str, dict],
+    results: dict,
+    profile: str | None = None,
+) -> list[str]:
     """Return the gate's failures. `results` holds five runs keyed
     base_on_base, base_on_head, changed_on_base, changed_on_head, changed_again."""
+    prefix = f"[{resolve_profile(profile)}] " if profile is not None else ""
     failures = []
     changed = {n: s for n, s in head.items() if n not in base or base[n]["digest"] != s["digest"]}
     claimed: set[str] = set()
     for name, scenario in changed.items():
         now, again, before = (results[k][name] for k in ("changed_on_head", "changed_again", "changed_on_base"))
         if not now["passed"]:
-            failures.append(f"{name}: fails on head (exit {now['exit']}, {now['stop']})")
+            failures.append(f"{prefix}{name}: fails on head (exit {now['exit']}, {now['stop']})")
             continue
         if now["outputs"] != again["outputs"]:
-            failures.append(f"{name}: outputs differ between two head runs")
+            failures.append(f"{prefix}{name}: outputs differ between two head runs")
             continue
         problems = []
-        problems.extend(check_floors(name, scenario, now))
-        problems.extend(check_floors(name, scenario, again, " on second head run"))
+        problems.extend(f"{prefix}{err}" for err in check_floors(name, scenario, now))
+        problems.extend(f"{prefix}{err}" for err in check_floors(name, scenario, again, " on second head run"))
         for kind, unit in (("steady", " per iteration"), ("levels", "")):
             for counter, first in now.get(kind, {}).items():
                 second = again.get(kind, {}).get(counter, 0)
                 if exceeds(first, second) or exceeds(second, first):
                     problems.append(
-                        f"{name}: {kind} {counter} differs between two head runs "
+                        f"{prefix}{name}: {kind} {counter} differs between two head runs "
                         f"({first:.3f} vs {second:.3f}{unit})"
                     )
         if problems:
@@ -269,19 +365,19 @@ def judge(base: dict[str, dict], head: dict[str, dict], results: dict) -> list[s
         old, new = results["base_on_base"][name], results["base_on_head"][name]
         mine = set(scenario["spec"]) & claimed
         if not old["passed"]:
-            failures.append(f"{name}: fails on base; fix the base before judging changes")
+            failures.append(f"{prefix}{name}: fails on base; fix the base before judging changes")
             continue
         if not new["passed"] and not mine:
-            failures.append(f"{name}: passed on base, fails on head (exit {new['exit']}, {new['stop']})")
+            failures.append(f"{prefix}{name}: passed on base, fails on head (exit {new['exit']}, {new['stop']})")
         elif new["outputs"] != old["outputs"] and not mine:
             keys = sorted(k for k in old["outputs"] if old["outputs"][k] != new["outputs"].get(k))
-            failures.append(f"{name}: outputs {keys} changed with no claiming scenario for {sorted(scenario['spec'])}")
-        failures.extend(check_floors(name, scenario, new))
+            failures.append(f"{prefix}{name}: outputs {keys} changed with no claiming scenario for {sorted(scenario['spec'])}")
+        failures.extend(f"{prefix}{err}" for err in check_floors(name, scenario, new))
         for kind, unit in (("steady", " per iteration"), ("levels", "")):
             for counter, value in new.get(kind, {}).items():
                 before = old.get(kind, {}).get(counter, 0)
                 if exceeds(before, value):
-                    failures.append(f"{name}: {kind} {counter} rose {before:.3f} -> {value:.3f}{unit}")
+                    failures.append(f"{prefix}{name}: {kind} {counter} rose {before:.3f} -> {value:.3f}{unit}")
     return failures
 
 
@@ -295,6 +391,9 @@ def unknown_specs(tree: Path, scenarios: dict[str, dict]) -> list[str]:
 
 
 def gate(args: argparse.Namespace) -> int:
+    profile = getattr(args, "profile", None)
+    if profile is not None:
+        resolve_profile(profile)
     base, head = load(args.base_tree, args.gpu), load(args.head_tree, args.gpu)
     if errors := unknown_specs(args.head_tree, head):
         for error in errors:
@@ -307,34 +406,42 @@ def gate(args: argparse.Namespace) -> int:
         "changed_on_head": (changed, args.head_bin),
         "changed_again": (changed, args.head_bin),
         "changed_on_base": (changed, args.base_bin),
-    }, args.wine)
+    }, args.wine, profile=profile)
     if args.out:
         args.out.write_text(json.dumps(results, indent=1, default=str))
-    failures = judge(base, head, results)
-    print(f"scenarios: {len(base)} base, {len(changed)} new or changed")
+    failures = judge(base, head, results, profile=profile)
+    suffix = f" [{profile}]" if profile is not None else ""
+    print(f"scenarios{suffix}: {len(base)} base, {len(changed)} new or changed")
     for failure in failures:
         print(f"FAIL  {failure}")
     if not failures:
-        print("ok    every base scenario holds on head")
+        print(f"ok    every base scenario holds on head{suffix}")
     return 1 if failures else 0
 
 
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    profile_help = "ARM64 verification profile (overrides ADV_HOST_FEATURES / ADV_A64_COMPACT_WINDOW)"
     one = commands.add_parser("run")
     one.add_argument("--adv-run", type=Path, required=True)
     one.add_argument("--wine", type=Path, required=True)
     one.add_argument("--tree", type=Path, default=Path("."))
     one.add_argument("--out", type=Path)
     one.add_argument("--gpu", action="store_true", help="also run scenarios that need a target GPU")
+    one.add_argument("--profile", choices=tuple(PROFILES), default=None, help=profile_help)
     one.add_argument("names", nargs="*")
     both = commands.add_parser("gate")
     for flag in ("--base-tree", "--base-bin", "--head-tree", "--head-bin", "--wine"):
         both.add_argument(flag, type=Path, required=True)
     both.add_argument("--out", type=Path)
     both.add_argument("--gpu", action="store_true", help="also judge scenarios that need a target GPU")
-    args = parser.parse_args(argv)
+    both.add_argument("--profile", choices=tuple(PROFILES), default=None, help=profile_help)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
     if shutil.which(probes.COMPILER) is None:
         sys.exit(f"{probes.COMPILER} is not on PATH (docs/building.md)")
     if args.command == "gate":
@@ -342,15 +449,16 @@ def main(argv: list[str]) -> int:
     scenarios = load(args.tree, args.gpu)
     if args.names:
         scenarios = {n: scenarios[n] for n in args.names}
-    results = run_all(scenarios, args.adv_run, args.wine)
+    results = run_all(scenarios, args.adv_run, args.wine, profile=args.profile)
     if args.out:
         args.out.write_text(json.dumps(results, indent=1))
     ok = True
+    suffix = f" [{args.profile}]" if args.profile is not None else ""
     for name, result in results.items():
         floor_errors = check_floors(name, scenarios[name], result) if result["passed"] else []
         passed = result["passed"] and not floor_errors
         ok = ok and passed
-        print(f"{'ok  ' if passed else 'FAIL'}  {name} (exit {result['exit']}, {result['stop']})")
+        print(f"{'ok  ' if passed else 'FAIL'}  {name}{suffix} (exit {result['exit']}, {result['stop']})")
         for error in floor_errors:
             print(f"FAIL  {error}")
     return 0 if ok else 1

@@ -1,7 +1,13 @@
 """The scenario gate's judgment, on recorded results."""
+import io
+import json
 import sys
+import tempfile
+import types
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run  # noqa: E402
@@ -264,6 +270,322 @@ class Work(unittest.TestCase):
     def test_resident_trips_prices_mixed_direct_and_backedge_entries(self):
         # 65 warmup calls (130) + 375 backedge calls (375) + 1000 direct calls (0).
         self.assertEqual(work.resident_trips(1440, 2, 1375, 505), 1000 * 2 + 375)
+
+
+class Profiles(unittest.TestCase):
+    def test_profile_env_construction_for_cross_gen_arm64_profiles(self):
+        base = {
+            "PATH": "/usr/bin",
+            "ADV_HOST_FEATURES": "-afp",
+            "ADV_A64_COMPACT_WINDOW": "tight",
+        }
+
+        native_env = run.build_env(base, profile="native")
+        self.assertEqual(native_env["PATH"], "/usr/bin")
+        self.assertEqual(native_env["ADV_AUDIO_MUTE_DEVICE"], "1")
+        self.assertNotIn("ADV_HOST_FEATURES", native_env)
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", native_env)
+
+        baseline_env = run.build_env(base, profile="armv8-baseline", jit_map_dir=Path("jit-out"))
+        self.assertEqual(
+            baseline_env["ADV_HOST_FEATURES"],
+            "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc",
+        )
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", baseline_env)
+        self.assertEqual(baseline_env["ADV_AUDIO_MUTE_DEVICE"], "1")
+        self.assertEqual(baseline_env["ADV_JIT_MAP_DIR"], "jit-out")
+
+        compact_env = run.build_env(base, profile="armv8-compact")
+        self.assertEqual(
+            compact_env["ADV_HOST_FEATURES"],
+            "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc",
+        )
+        self.assertEqual(compact_env["ADV_A64_COMPACT_WINDOW"], "1")
+        self.assertEqual(compact_env["ADV_AUDIO_MUTE_DEVICE"], "1")
+
+    def test_report_tagging_for_profiles_and_legacy_custom_env(self):
+        self.assertEqual(
+            run.profile_report_tag("native", run.build_env({}, profile="native")),
+            {"profile": "native", "profile_env": {}},
+        )
+        self.assertEqual(
+            run.profile_report_tag("armv8-baseline", run.build_env({}, profile="armv8-baseline")),
+            {
+                "profile": "armv8-baseline",
+                "profile_env": {"ADV_HOST_FEATURES": "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc"},
+            },
+        )
+        self.assertEqual(
+            run.profile_report_tag("armv8-compact", run.build_env({}, profile="armv8-compact")),
+            {
+                "profile": "armv8-compact",
+                "profile_env": {
+                    "ADV_HOST_FEATURES": "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc",
+                    "ADV_A64_COMPACT_WINDOW": "1",
+                },
+            },
+        )
+        # No --profile and clean host env tags as native with no overrides.
+        self.assertEqual(
+            run.profile_report_tag(None, run.build_env({}, profile=None)),
+            {"profile": "native", "profile_env": {}},
+        )
+        # Legacy manual env override without --profile stays preserved and tagged as custom.
+        legacy_env = run.build_env({"ADV_HOST_FEATURES": "-afp"}, profile=None)
+        self.assertEqual(legacy_env["ADV_HOST_FEATURES"], "-afp")
+        self.assertEqual(
+            run.profile_report_tag(None, legacy_env),
+            {"profile": "custom", "profile_env": {"ADV_HOST_FEATURES": "-afp"}},
+        )
+
+    def test_execute_and_run_one_pass_profile_env_and_tag_results(self):
+        seen_envs = []
+
+        class FakeProcess:
+            pid = 4242
+            returncode = 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, stdout, stderr, env):
+            seen_envs.append(dict(env))
+            report_path = Path(command[command.index("--report") + 1])
+            report_path.write_text(json.dumps({
+                "stop_reason": "guest_exit",
+                "guest_exit_code": 0,
+                "compilations": 4,
+            }))
+            return FakeProcess()
+
+        usage = types.SimpleNamespace(ru_maxrss=1024)
+        sample_scenario = {"spec": ["A64-ISA-4"], "exe": "demo.exe", "seconds": 5}
+        clean_env = {k: v for k, v in run.os.environ.items() if k not in run.PROFILE_ENV_KEYS}
+
+        # Isolate caller env (including ADV_HOST_FEATURES and ADV_A64_COMPACT_WINDOW)
+        # so native/profile assertions hold regardless of shell overrides.
+        with (
+            mock.patch.object(run, "build"),
+            mock.patch.object(run.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(run.os, "wait4", return_value=(4242, 0, usage)),
+            mock.patch.dict(run.os.environ, clean_env, clear=True),
+        ):
+            res_clean_default = run.run_one(sample_scenario, Path("adv-run"), Path("wine"))
+            res_compact = run.run_one(sample_scenario, Path("adv-run"), Path("wine"), profile="armv8-compact")
+
+        # Also verify explicit --profile native clears polluted caller overrides,
+        # while profile=None preserves caller-supplied legacy overrides.
+        polluted_env = {
+            **clean_env,
+            "ADV_HOST_FEATURES": "-afp",
+            "ADV_A64_COMPACT_WINDOW": "tight",
+        }
+        with (
+            mock.patch.object(run, "build"),
+            mock.patch.object(run.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(run.os, "wait4", return_value=(4242, 0, usage)),
+            mock.patch.dict(run.os.environ, polluted_env, clear=True),
+        ):
+            res_native = run.run_one(sample_scenario, Path("adv-run"), Path("wine"), profile="native")
+            # Backward-compatible 3-argument invocation without profile.
+            res_legacy = run.run_one(sample_scenario, Path("adv-run"), Path("wine"))
+
+        self.assertTrue(res_clean_default["passed"])
+        self.assertEqual(res_clean_default["profile"], "native")
+        self.assertEqual(res_clean_default["profile_env"], {})
+        self.assertNotIn("ADV_HOST_FEATURES", seen_envs[0])
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", seen_envs[0])
+
+        self.assertTrue(res_compact["passed"])
+        self.assertEqual(res_compact["profile"], "armv8-compact")
+        self.assertEqual(
+            res_compact["profile_env"],
+            {
+                "ADV_HOST_FEATURES": "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc",
+                "ADV_A64_COMPACT_WINDOW": "1",
+            },
+        )
+        self.assertEqual(seen_envs[1]["ADV_HOST_FEATURES"], "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc")
+        self.assertEqual(seen_envs[1]["ADV_A64_COMPACT_WINDOW"], "1")
+
+        self.assertTrue(res_native["passed"])
+        self.assertEqual(res_native["profile"], "native")
+        self.assertEqual(res_native["profile_env"], {})
+        self.assertNotIn("ADV_HOST_FEATURES", seen_envs[2])
+        self.assertNotIn("ADV_A64_COMPACT_WINDOW", seen_envs[2])
+
+        self.assertTrue(res_legacy["passed"])
+        self.assertEqual(res_legacy["profile"], "custom")
+        self.assertEqual(
+            res_legacy["profile_env"],
+            {"ADV_HOST_FEATURES": "-afp", "ADV_A64_COMPACT_WINDOW": "tight"},
+        )
+        self.assertEqual(seen_envs[3]["ADV_HOST_FEATURES"], "-afp")
+        self.assertEqual(seen_envs[3]["ADV_A64_COMPACT_WINDOW"], "tight")
+
+        # Build failures still carry profile metadata cleanly under isolated env.
+        with (
+            mock.patch.object(run, "build", side_effect=RuntimeError("compile failed")),
+            mock.patch.dict(run.os.environ, polluted_env, clear=True),
+        ):
+            err_res = run.run_one(sample_scenario, Path("adv-run"), Path("wine"), profile="armv8-baseline")
+        self.assertFalse(err_res["passed"])
+        self.assertEqual(err_res["stop"], "error")
+        self.assertEqual(err_res["profile"], "armv8-baseline")
+        self.assertEqual(
+            err_res["profile_env"],
+            {"ADV_HOST_FEATURES": "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc"},
+        )
+
+    def test_invalid_profile_is_rejected_in_api_and_cli(self):
+        for bad in ("", "armv9", "armv8", "NATIVE", "armv8-unknown"):
+            with self.assertRaises(ValueError) as ctx:
+                run.resolve_profile(bad)
+            self.assertIn("armv8-baseline", str(ctx.exception))
+            self.assertIn("armv8-compact", str(ctx.exception))
+            self.assertIn("native", str(ctx.exception))
+
+        with self.assertRaises(ValueError):
+            run.build_env({}, profile="bogus")
+        with self.assertRaises(ValueError):
+            run.run_one({"exe": "a.exe"}, Path("adv-run"), Path("wine"), profile="bogus")
+        with self.assertRaises(ValueError):
+            run.run_sets({}, Path("wine"), profile="bogus")
+        with self.assertRaises(ValueError):
+            run.judge({}, {}, {}, profile="bogus")
+
+        parser = run.build_parser()
+        for argv in (
+            ["run", "--adv-run", "bin", "--wine", "dist", "--profile", "bogus"],
+            [
+                "gate",
+                "--base-tree", "b", "--base-bin", "bb",
+                "--head-tree", "h", "--head-bin", "hb",
+                "--wine", "dist", "--profile", "bogus",
+            ],
+        ):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as exit_ctx:
+                parser.parse_args(argv)
+            self.assertEqual(exit_ctx.exception.code, 2)
+            self.assertIn("invalid choice: 'bogus'", stderr.getvalue())
+
+    def test_cli_backward_compatibility_and_profile_judge_tagging(self):
+        parser = run.build_parser()
+        legacy_run = parser.parse_args([
+            "run", "--adv-run", "bin", "--wine", "dist", "--tree", "t", "--out", "o.json", "--gpu", "s1", "s2",
+        ])
+        self.assertEqual(legacy_run.command, "run")
+        self.assertIsNone(legacy_run.profile)
+        self.assertTrue(legacy_run.gpu)
+        self.assertEqual(legacy_run.names, ["s1", "s2"])
+
+        profiled_run = parser.parse_args([
+            "run", "--adv-run", "bin", "--wine", "dist", "--profile", "armv8-baseline",
+        ])
+        self.assertEqual(profiled_run.profile, "armv8-baseline")
+
+        legacy_gate = parser.parse_args([
+            "gate",
+            "--base-tree", "b", "--base-bin", "bb",
+            "--head-tree", "h", "--head-bin", "hb",
+            "--wine", "dist",
+        ])
+        self.assertEqual(legacy_gate.command, "gate")
+        self.assertIsNone(legacy_gate.profile)
+
+        profiled_gate = parser.parse_args([
+            "gate",
+            "--base-tree", "b", "--base-bin", "bb",
+            "--head-tree", "h", "--head-bin", "hb",
+            "--wine", "dist", "--profile", "armv8-compact",
+        ])
+        self.assertEqual(profiled_gate.profile, "armv8-compact")
+
+        # Profiled judge prefixes failures cleanly while default judge preserves exact messages.
+        base = {"s": scenario(["A64-ISA-4"])}
+        untagged = run.judge(base, base, {
+            "base_on_base": {"s": result()},
+            "base_on_head": {"s": result(False)},
+            "changed_on_base": {},
+            "changed_on_head": {},
+            "changed_again": {},
+        })
+        self.assertTrue(untagged[0].startswith("s: passed on base"))
+        tagged = run.judge(base, base, {
+            "base_on_base": {"s": result()},
+            "base_on_head": {"s": result(False)},
+            "changed_on_base": {},
+            "changed_on_head": {},
+            "changed_again": {},
+        }, profile="armv8-compact")
+        self.assertTrue(tagged[0].startswith("[armv8-compact] s: passed on base"))
+
+        # End-to-end main("run", ... --out ...) writes tagged JSON cleanly.
+        with tempfile.TemporaryDirectory(prefix="adv-scenario-test-") as tmp:
+            out_path = Path(tmp) / "out.json"
+            fake_scenarios = {"s1": {"spec": ["A64-ISA-4"], "exe": "s1.exe"}}
+            fake_results = {
+                "s1": {
+                    "passed": True, "exit": 0, "stop": "guest_exit",
+                    "outputs": {}, "counters": {}, "levels": {}, "min": {},
+                    "profile": "armv8-baseline",
+                    "profile_env": {"ADV_HOST_FEATURES": "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc"},
+                },
+            }
+            stdout = io.StringIO()
+            with (
+                redirect_stdout(stdout),
+                mock.patch.object(run.shutil, "which", return_value="/usr/bin/gcc"),
+                mock.patch.object(run, "load", return_value=fake_scenarios),
+                mock.patch.object(run, "run_all", return_value=fake_results) as mock_run_all,
+            ):
+                rc = run.main([
+                    "run", "--adv-run", "bin", "--wine", "dist",
+                    "--profile", "armv8-baseline", "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("s1 [armv8-baseline]", stdout.getvalue())
+            mock_run_all.assert_called_once_with(
+                fake_scenarios, Path("bin"), Path("dist"), profile="armv8-baseline",
+            )
+            saved = json.loads(out_path.read_text())
+            self.assertEqual(saved["s1"]["profile"], "armv8-baseline")
+            self.assertEqual(
+                saved["s1"]["profile_env"],
+                {"ADV_HOST_FEATURES": "-afp,-flagm2,-flagm,-lse,-lse2,-rcpc"},
+            )
+
+            # End-to-end gate(...) threads profile through run_sets, output JSON, and summary.
+            gate_out = Path(tmp) / "gate.json"
+            base_s = {"s1": scenario(["A64-ISA-4"])}
+            gate_runs = {
+                "base_on_base": {"s1": {**result(), "profile": "armv8-compact", "profile_env": run.PROFILES["armv8-compact"]}},
+                "base_on_head": {"s1": {**result(), "profile": "armv8-compact", "profile_env": run.PROFILES["armv8-compact"]}},
+                "changed_on_head": {},
+                "changed_again": {},
+                "changed_on_base": {},
+            }
+            gate_args = parser.parse_args([
+                "gate",
+                "--base-tree", tmp, "--base-bin", "bb",
+                "--head-tree", tmp, "--head-bin", "hb",
+                "--wine", "dist", "--profile", "armv8-compact", "--out", str(gate_out),
+            ])
+            gate_stdout = io.StringIO()
+            with (
+                redirect_stdout(gate_stdout),
+                mock.patch.object(run, "load", return_value=base_s),
+                mock.patch.object(run, "unknown_specs", return_value=[]),
+                mock.patch.object(run, "run_sets", return_value=gate_runs) as mock_run_sets,
+            ):
+                gate_rc = run.gate(gate_args)
+            self.assertEqual(gate_rc, 0)
+            self.assertIn("scenarios [armv8-compact]", gate_stdout.getvalue())
+            self.assertIn("ok    every base scenario holds on head [armv8-compact]", gate_stdout.getvalue())
+            self.assertEqual(mock_run_sets.call_args.kwargs["profile"], "armv8-compact")
+            saved_gate = json.loads(gate_out.read_text())
+            self.assertEqual(saved_gate["base_on_head"]["s1"]["profile"], "armv8-compact")
 
 
 if __name__ == "__main__":
