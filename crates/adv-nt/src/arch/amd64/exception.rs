@@ -4,6 +4,12 @@
 
 use crate::context::amd64::{self as context, CONTEXT_ALL, CONTEXT_XSTATE, RSP, State};
 use crate::status::{INVALID_PARAMETER, STACK_OVERFLOW, Status};
+use crate::{
+    process::amd64::{Continuation, Thread64},
+    status::ACCESS_VIOLATION,
+};
+use adv_cpu::GuestVa;
+use adv_machine::amd64::{Amd64State, Fault, Machine64, MemoryError, PAGE, Stop64};
 use std::ops::Range;
 
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
@@ -13,18 +19,12 @@ pub const EXCEPTION_RECORD: usize = 0x4f0;
 pub const MACHINE_FRAME: usize = 0x590;
 pub const FRAME_SIZE: usize = 0x5c0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GuestAbi {
-    MsX64,
-    SysV64,
-}
+pub use adv_cpu::GuestAbi;
 
-impl GuestAbi {
-    pub const fn red_zone(self) -> u64 {
-        match self {
-            Self::MsX64 => 0,
-            Self::SysV64 => 128,
-        }
+fn red_zone(abi: GuestAbi) -> u64 {
+    match abi {
+        GuestAbi::MsX64 => 0,
+        GuestAbi::SysV64 => 128,
     }
 }
 
@@ -90,7 +90,7 @@ pub fn dispatch(
         .ok_or_else(|| fail(INVALID_PARAMETER))?;
     let original_rsp = state.regs[RSP];
     let rsp = original_rsp
-        .checked_sub(abi.red_zone() + u64::from(size))
+        .checked_sub(red_zone(abi) + u64::from(size))
         .map(|addr| addr & !63)
         .ok_or_else(|| fail(STACK_OVERFLOW))?;
     // NT-SYS-6: Never ask the VM to commit the permanent stack guard.
@@ -164,6 +164,211 @@ impl UnwindBuiltinDll {
         params[8..16].copy_from_slice(&self.dispatch.to_le_bytes());
         params[16..24].copy_from_slice(&self.context.to_le_bytes());
         params
+    }
+}
+
+impl Thread64 {
+    fn capture(&self, cpu: &Amd64State) -> State {
+        let mut x87 = self.x87.clone();
+        x87.regs = cpu.x87_regs;
+        x87.control = cpu.x87_control;
+        x87.status = cpu.x87_status;
+        x87.tag = cpu.x87_tag;
+        State {
+            regs: cpu.regs,
+            rip: cpu.rip,
+            eflags: cpu.rflags as u32,
+            cs: cpu.cs,
+            ss: cpu.ss,
+            segments: [cpu.ds, cpu.es, cpu.fs, cpu.gs],
+            debug: self.debug,
+            x87,
+            xmm: cpu.xmm,
+            mxcsr: cpu.mxcsr,
+        }
+    }
+
+    /// Consume CPU faults and guest breakpoints. Host calls, budget exits and
+    /// unsupported instructions stay visible to the execution owner.
+    pub fn deliver<C>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        dispatcher: GuestVa,
+        stop: Stop64,
+    ) -> Result<bool, Failure> {
+        let mut info = [0; 2];
+        let mut count = 0;
+        let code = match stop {
+            Stop64::Breakpoint => 0x8000_0003,
+            Stop64::Fault(Fault::DivideError) => 0xc000_0094,
+            Stop64::Fault(Fault::InvalidEncoding) => 0xc000_001d,
+            Stop64::Fault(Fault::SimdException) => 0xc000_02b4,
+            Stop64::Fault(
+                Fault::GeneralProtection | Fault::MisalignedSimd(_) | Fault::NonCanonicalTarget(_),
+            ) => {
+                info = [0, u64::MAX];
+                count = 2;
+                ACCESS_VIOLATION
+            }
+            Stop64::Fault(fault @ (Fault::Fetch(e) | Fault::Read(e) | Fault::Write(e))) => {
+                let address = match e {
+                    MemoryError::PermissionDenied { address, .. }
+                    | MemoryError::Unmapped(address)
+                    | MemoryError::NonCanonical(address) => address,
+                    _ => return Ok(false),
+                };
+                info = [
+                    match fault {
+                        Fault::Write(_) => 1,
+                        Fault::Fetch(_) => 8,
+                        _ => 0,
+                    },
+                    address,
+                ];
+                count = 2;
+                let fail = |status| Failure {
+                    status,
+                    exception: 0x8000_0001,
+                };
+                let page = GuestVa(address & !(PAGE - 1));
+                if page >= self.stack.bottom
+                    && page.0 == self.stack.limit.0 - PAGE
+                    && machine.vm.is_guard(page)
+                {
+                    self.grow(&mut machine.vm, page).map_err(fail)?;
+                    return Ok(true);
+                }
+                if machine
+                    .vm
+                    .take_guard(GuestVa(address))
+                    .map_err(|_| fail(ACCESS_VIOLATION))?
+                {
+                    0x8000_0001
+                } else {
+                    ACCESS_VIOLATION
+                }
+            }
+            _ => return Ok(false),
+        };
+        let state = self.capture(&machine.state);
+        let stack = Stack {
+            bottom: self.stack.bottom.0,
+            limit: self.stack.limit.0,
+            top: self.stack.top.0,
+        };
+        let record = Record {
+            code,
+            flags: 0,
+            nested: 0,
+            address: state.rip,
+            information: &info[..count],
+        };
+        let xstate = self.xstate.clone();
+        let frame = dispatch(
+            &state,
+            machine.abi,
+            dispatcher.0,
+            record,
+            &xstate,
+            stack,
+            |range| self.grow(&mut machine.vm, GuestVa(range.start)),
+        )?;
+        machine
+            .vm
+            .memory
+            .write(frame.rsp, &frame.bytes)
+            .map_err(|_| Failure {
+                status: ACCESS_VIOLATION,
+                exception: code,
+            })?;
+        self.frames.push(Continuation {
+            context: frame.rsp,
+            abi: machine.abi,
+            x87: frame.captured_x87,
+        });
+        machine.abi = GuestAbi::MsX64;
+        machine.state.regs[RSP] = frame.rsp;
+        machine.state.rip = frame.rip;
+        machine.state.rflags = u64::from(frame.eflags);
+        Ok(true)
+    }
+
+    /// NtContinue reads the edited guest CONTEXT, including any requested
+    /// extension, and publishes only a fully validated candidate.
+    pub fn nt_continue<C>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        address: GuestVa,
+    ) -> Result<(), Status> {
+        let mut bytes = vec![0; context::SIZE];
+        let read = |bytes: &mut [u8]| {
+            machine
+                .vm
+                .memory
+                .read(address.0, bytes)
+                .map_err(|_| ACCESS_VIOLATION)
+        };
+        read(&mut bytes)?;
+        let flags = u32::from_le_bytes(bytes[0x30..0x34].try_into().unwrap());
+        if flags & CONTEXT_XSTATE == CONTEXT_XSTATE {
+            bytes.resize(CONTEXT_EX + 32, 0);
+            read(&mut bytes)?;
+            let len = u32::from_le_bytes(bytes[CONTEXT_EX + 4..CONTEXT_EX + 8].try_into().unwrap())
+                as usize;
+            if !(CONTEXT_EX + 32..=FRAME_SIZE + 2176).contains(&len) {
+                return Err(INVALID_PARAMETER);
+            }
+            bytes.resize(len, 0);
+            read(&mut bytes)?;
+        }
+        let mut next = self.capture(&machine.state);
+        // Dispatch frames grow downwards. Restoring RSP above a frame
+        // leaves it and all inner dispatches, even for an edited copy.
+        // Returning to the frame itself still runs its Windows dispatcher.
+        let unwind = if flags & context::CONTEXT_CONTROL == context::CONTEXT_CONTROL {
+            let rsp = u64::from_le_bytes(bytes[0x98..0xa0].try_into().unwrap());
+            self.frames.iter().position(|frame| frame.context < rsp)
+        } else {
+            None
+        };
+        // A floating-point-only update can use a captured frame's full x87
+        // tags without leaving the current dispatcher.
+        let saved = if flags & context::CONTEXT_FLOATING_POINT == context::CONTEXT_FLOATING_POINT {
+            unwind
+                .map(|i| &self.frames[i])
+                .or_else(|| self.frames.iter().rfind(|frame| frame.context == address.0))
+                .map(|frame| &frame.x87)
+        } else {
+            None
+        };
+        let xs = context::decode(address.0, &bytes, saved, &mut next)?;
+        if next.segments.iter().any(|&s| s != 0 && s & 3 != 3)
+            || next.debug[..4].iter().any(|&a| a >> 47 != 0)
+            || next.debug[4..].iter().any(|&v| v > u64::from(u32::MAX))
+        {
+            return Err(INVALID_PARAMETER);
+        }
+        if let Some(xs) = xs {
+            self.xstate = xs.to_vec();
+        }
+        if let Some(i) = unwind {
+            machine.abi = self.frames[i].abi;
+            self.frames.truncate(i);
+        }
+        let cpu = &mut machine.state;
+        cpu.regs = next.regs;
+        cpu.rip = next.rip;
+        cpu.rflags = u64::from(next.eflags);
+        [cpu.ds, cpu.es, cpu.fs, cpu.gs] = next.segments;
+        cpu.xmm = next.xmm;
+        cpu.mxcsr = next.mxcsr;
+        cpu.x87_regs = next.x87.regs;
+        cpu.x87_tag = next.x87.tag;
+        cpu.x87_control = next.x87.control;
+        cpu.x87_status = next.x87.status;
+        self.x87 = next.x87;
+        self.debug = next.debug;
+        Ok(())
     }
 }
 

@@ -209,7 +209,7 @@ impl Install {
 
 /// A family shares its mount namespace and immutable file identities.
 #[derive(Clone, Default)]
-pub struct Mounts(Rc<Namespace>);
+pub struct Mounts(Rc<Namespace>, bool);
 #[derive(Default)]
 struct Namespace {
     registered: Cell<bool>,
@@ -270,20 +270,54 @@ impl Drop for Namespace {
         }
     }
 }
+
+/// Whole system32 subtrees shared by native and WoW64 processes.
+/// Within drivers, only the etc subdirectory is shared.
+pub const WOW64_SHARED_DIRECTORIES: &[&str] = &["spool", "catroot", "catroot2", "logfiles"];
+
+fn redirected_system(system: &str, suffix: &str) -> Option<&'static str> {
+    if system.eq_ignore_ascii_case("sysnative") {
+        return Some("system32");
+    }
+    if !system.eq_ignore_ascii_case("system32") {
+        return None;
+    }
+    let mut parts = suffix.split('\\').filter(|s| !s.is_empty());
+    let first = parts.next().unwrap_or_default();
+    if WOW64_SHARED_DIRECTORIES
+        .iter()
+        .any(|s| first.eq_ignore_ascii_case(s))
+        || (first.eq_ignore_ascii_case("drivers")
+            && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("etc")))
+    {
+        return None;
+    }
+    Some("syswow64")
+}
+
 impl Mounts {
     pub fn new(install: Option<Install>, root: Option<PathBuf>) -> Self {
-        Self(Rc::new(Namespace {
-            registered: Cell::new(false),
-            install,
-            game: None,
-            root,
-            volumes: RefCell::new(BTreeMap::new()),
-            removed: RefCell::new(Vec::new()),
-            identities: RefCell::new(HashMap::new()),
-            replaced: Vec::new(),
-            network: None,
-        }))
+        Self(
+            Rc::new(Namespace {
+                registered: Cell::new(false),
+                install,
+                game: None,
+                root,
+                volumes: RefCell::new(BTreeMap::new()),
+                removed: RefCell::new(Vec::new()),
+                identities: RefCell::new(HashMap::new()),
+                replaced: Vec::new(),
+                network: None,
+            }),
+            false,
+        )
     }
+    /// Only this process's handle is redirected. Other processes can share
+    /// the same mounts while opening native system32 files.
+    pub fn enable_wow64(&mut self) {
+        self.1 = true;
+    }
+
     /// Publish this namespace once, shared by wineboot, the game and its children.
     pub(crate) fn begin_registration(&self) -> bool {
         !self.0.registered.replace(true)
@@ -441,6 +475,19 @@ impl Mounts {
             return None;
         }
         let letter = drive.as_bytes()[0].to_ascii_uppercase() as char;
+        if self.1
+            && letter == 'C'
+            && let Some((windows, tail)) = rest.trim_start_matches('\\').split_once('\\')
+            && windows.eq_ignore_ascii_case("windows")
+        {
+            let (system, suffix) = tail.split_at(tail.find('\\').unwrap_or(tail.len()));
+            let target = redirected_system(system, suffix)?;
+            return Some(path::lookup_under(
+                devices.join("c:"),
+                &format!(r"windows\{target}{suffix}"),
+                false,
+            ));
+        }
         if let Some(game) = &self.0.game
             && letter == game.letter
         {
@@ -986,4 +1033,31 @@ mod tests {
         drop(mounts);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+// spec: WINE-SES-1
+#[test]
+fn wow64_system_directory_exclusions_match_whole_components() {
+    for path in [
+        r"\drivers\etc",
+        r"\DRIVERS\Etc\hosts",
+        r"\spool",
+        r"\catroot\file",
+        r"\catroot2",
+        r"\LogFiles\log",
+    ] {
+        assert_eq!(redirected_system("System32", path), None);
+    }
+    for path in [
+        r"\drivers\etcetera",
+        r"\spooler",
+        r"\catroot21",
+        r"\ntdll.dll",
+    ] {
+        assert_eq!(redirected_system("system32", path), Some("syswow64"));
+    }
+    assert_eq!(
+        redirected_system("SysNative", r"\ntdll.dll"),
+        Some("system32")
+    );
 }

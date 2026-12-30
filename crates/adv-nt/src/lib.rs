@@ -22,6 +22,7 @@ pub mod file;
 pub mod hotpatch;
 pub mod identity;
 pub mod image;
+pub use image::amd64 as image64;
 pub mod information;
 pub mod journal;
 pub mod kuser;

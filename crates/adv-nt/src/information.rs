@@ -21,6 +21,38 @@ const PROCESS_IMAGE_INFORMATION: u32 = 37;
 const PROCESS_THREAD_STACK_ALLOCATION: u32 = 41;
 const THREAD_WINE_NATIVE_THREAD_NAME: u32 = 1000;
 
+/// ProcessBasicInformation and ProcessWow64Information for an i386 caller.
+/// Wine registers a direct server connection as native, even for our initial
+/// i386 guest. For that guest use the initialized PEB from its machine.
+fn process_pebs(
+    wow64: bool,
+    current_peb: Option<u32>,
+    machine: u16,
+    native_peb: u64,
+) -> (u32, u32) {
+    if let Some(peb) = current_peb {
+        return (peb, if wow64 { peb } else { 0 });
+    }
+    if machine != server::MACHINE_I386 {
+        return (0, 0);
+    }
+    if wow64 && native_peb != 0 {
+        let peb = (native_peb + 0x1000) as u32;
+        (peb, peb)
+    } else {
+        (native_peb as u32, 0)
+    }
+}
+
+fn target_pebs(env: &Env<'_>, reply: &crate::protocol::GetProcessInfoReply) -> (u32, u32) {
+    process_pebs(
+        env.ext.try_get::<crate::process::Wow64>().is_some(),
+        (env.sys.pid == reply.pid).then_some(env.sys.peb),
+        reply.machine,
+        reply.peb,
+    )
+}
+
 /// NtQueryInformationProcess(process, class, *info, size, *result_size)
 pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[process, class, info, size, result_size] = args else {
@@ -157,7 +189,7 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             if class == 0 {
                 for (index, value) in [
                     reply.exit_code as u32,
-                    reply.peb as u32,
+                    target_pebs(env, &reply).0,
                     reply.affinity as u32 & PROCESSOR_MASK,
                     u32::from(reply.base_priority),
                     reply.pid,
@@ -181,15 +213,7 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if matches!(class, 7 | 12 | 21 | 22 | 26 | 31 | 34) && size != 4 {
             return Err(status::INFO_LENGTH_MISMATCH.into());
         }
-        if class == PROCESS_WOW64_INFORMATION && process != CURRENT_PROCESS {
-            // Every process of the family is 32-bit, as this one is.
-            let mut request = GetProcessInfoRequest {
-                handle: process,
-                ..Default::default()
-            };
-            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-            status::check(reply.header.error)?;
-        } else {
+        if class != PROCESS_WOW64_INFORMATION {
             current_process(env, process)?;
         }
         if class == 3 {
@@ -220,9 +244,25 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             return Ok(());
         }
         let bytes = match class {
-            // Nothing debugs a Hitode process, and an i386 process is
-            // native, not WoW64.
-            PROCESS_DEBUG_PORT | PROCESS_WOW64_INFORMATION => vec![0; 4],
+            PROCESS_DEBUG_PORT => vec![0; 4],
+            PROCESS_WOW64_INFORMATION => {
+                let peb = if process == CURRENT_PROCESS {
+                    if env.ext.try_get::<crate::process::Wow64>().is_some() {
+                        env.sys.peb
+                    } else {
+                        0
+                    }
+                } else {
+                    let mut request = GetProcessInfoRequest {
+                        handle: process,
+                        ..Default::default()
+                    };
+                    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+                    status::check(reply.header.error)?;
+                    target_pebs(env, &reply).1
+                };
+                peb.to_le_bytes().to_vec()
+            }
             21 => {
                 let mut request = GetProcessInfoRequest {
                     handle: process,
@@ -1080,4 +1120,19 @@ pub fn query_process64(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         status::check(result)
     })())
+}
+
+// spec: NT-PROC-2
+#[test]
+fn basic_and_wow64_queries_return_the_initialized_i386_peb() {
+    let x86 = server::MACHINE_I386;
+    let amd64 = crate::section::MACHINE_AMD64;
+    assert_eq!(process_pebs(false, None, x86, 0x70000), (0x70000, 0));
+    assert_eq!(process_pebs(true, None, x86, 0x70000), (0x71000, 0x71000));
+    assert_eq!(process_pebs(true, None, x86, 0), (0, 0));
+    assert_eq!(process_pebs(true, None, amd64, 0x1_0007_0000), (0, 0));
+    assert_eq!(
+        process_pebs(true, Some(0x71000), amd64, 0x70000),
+        (0x71000, 0x71000)
+    );
 }

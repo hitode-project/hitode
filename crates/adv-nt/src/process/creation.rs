@@ -16,6 +16,7 @@ pub struct Child {
     pub socket: UnixStream,
     pub image: String,
 }
+
 pub struct Children {
     pub pending: Vec<Child>,
     live: Rc<Cell<usize>>,
@@ -233,27 +234,39 @@ fn launch(
     let answer = server::request(env, &mut request, &[], &mut pe_info);
     server::close(env, mapping)?;
     status::check(answer?.0.header.error)?;
+    let machine = section::ImageInfo::parse(&pe_info).machine;
+    // Only i386 children have a scheduler. Refuse unsupported images before
+    // allocating a server process, passing descriptors or charging the quota.
+    match machine {
+        server::MACHINE_I386 => (),
+        section::MACHINE_AMD64 => return Err(status::NOT_SUPPORTED.into()),
+        _ => return Err(status::INVALID_IMAGE_FORMAT.into()),
+    }
     let image_info = section::image_information(&pe_info);
     let (startup, environment) = crate::params::serialize_startup(env, params, &image)?;
+    let attributes = |address| {
+        if address == 0 {
+            Ok(Attributes {
+                root: 0,
+                attributes: 0,
+                name: None,
+                security: vec![],
+            })
+        } else {
+            Attributes::read(env, address)
+        }
+    };
+    let process_attr = attributes(process_attr)?;
+    let thread_attr = attributes(thread_attr)?;
     let (socket, other) = UnixStream::pair().map_err(|_| status::NO_MEMORY)?;
     server::pass_fd(env, other.as_raw_fd())?;
-    let attr = if process_attr == 0 {
-        Attributes {
-            root: 0,
-            attributes: 0,
-            name: None,
-            security: vec![],
-        }
-    } else {
-        Attributes::read(env, process_attr)?
-    };
     let mut request = protocol::NewProcessRequest {
         token,
         parent_process: parent,
         flags,
         socket_fd: other.as_raw_fd(),
         access: process_access,
-        machine: server::MACHINE_I386,
+        machine,
         info_size: startup.len() as u32,
         ..Default::default()
     };
@@ -263,29 +276,30 @@ fn launch(
     let (process, _) = server::request(
         env,
         &mut request,
-        &[&attr.wire(), &startup, &environment],
+        &[&process_attr.wire(), &startup, &environment],
         &mut [],
     )?;
-    status::check(process.header.error)?;
-    let attr = if thread_attr == 0 {
-        Attributes {
-            root: 0,
-            attributes: 0,
-            name: None,
-            security: vec![],
-        }
-    } else {
-        Attributes::read(env, thread_attr)?
-    };
-    let mut request = protocol::NewThreadRequest {
-        process: process.handle,
-        access: thread_access,
-        flags: thread_flags,
-        request_fd: -1,
-        ..Default::default()
-    };
-    let (thread, _) = server::request(env, &mut request, &[&attr.wire()], &mut [])?;
-    status::check(thread.header.error)?;
+    let thread = status::check(process.header.error)
+        .and_then(|()| {
+            let mut request = protocol::NewThreadRequest {
+                process: process.handle,
+                access: thread_access,
+                flags: thread_flags,
+                request_fd: -1,
+                ..Default::default()
+            };
+            let (thread, _) = server::request(env, &mut request, &[&thread_attr.wire()], &mut [])?;
+            status::check(thread.header.error)?;
+            Ok(thread)
+        })
+        .inspect_err(|_| {
+            // Wine can allocate both handles even on a failed new_process reply.
+            for handle in [process.handle, process.info] {
+                if handle != 0 {
+                    let _ = server::close(env, handle);
+                }
+            }
+        })?;
     let children = env.ext.get_mut::<Children>();
     children.live.set(children.live.get() + 1);
     children.total.set(children.total.get() + 1);

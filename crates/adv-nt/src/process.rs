@@ -7,6 +7,8 @@
 //! `LdrInitializeThunk` with the CONTEXT that `NtContinue` later resumes at
 //! `RtlUserThreadStart`, as in Wine.
 
+#[path = "arch/amd64/process.rs"]
+pub mod amd64;
 mod creation;
 mod desktop_tls;
 pub use desktop_tls::init_desktop_tls;
@@ -33,6 +35,9 @@ use crate::server::{self, Connection, FirstThread, Link, Progress};
 use crate::{
     context, debug, dispatch, exception, image, kuser, nls, registry, status, system, win32k,
 };
+
+/// An i386 process with a paired native PEB on a Win64 server.
+pub(crate) struct Wow64;
 
 /// TEB.WOW32Reserved: stubs that cannot reach the dispatcher pointer call
 /// through this field.
@@ -462,6 +467,14 @@ pub fn start_connected<B: Backend>(
 ) -> Result<Process, Error> {
     let time = server::Time::now(&mut machine.sys.clock);
     machine.sys.pid = registered.pid;
+    let wow64 = registered.machines.first() == Some(&section::MACHINE_AMD64);
+    if wow64 {
+        machine.ext.insert(Wow64);
+        machine
+            .ext
+            .get_or_default::<file::volume::Mounts>()
+            .enable_wow64();
+    }
     let pe = Pe::parse(ntdll)?;
     let base = pe.image_base;
     let mut memory = Memory::default();
@@ -508,19 +521,21 @@ pub fn start_connected<B: Backend>(
     let image_hold = image_range
         .filter(|&(base, size)| machine.sys.vm.reserve_at(base, size))
         .map(|(base, _)| base);
+    // The server addresses the native PEB and derives PEB32 one page later.
+    let native_page = if wow64 { PAGE } else { 0 };
     let block = memory::allocate_committed(
         &mut machine.cpu,
         &mut machine.sys.vm,
         &mut memory,
-        BLOCK_SIZE,
+        BLOCK_SIZE + native_page,
     )
     .ok_or(Error::AddressSpace)?;
     // Zeroed, the debug channel table is empty and every channel is off.
-    let peb = block;
+    let peb = block + native_page;
     machine.sys.peb = peb;
     let app_name = startup.image.rsplit(['\\', '/']).next().unwrap_or_default();
     machine.cpu.write(
-        block + PAGE,
+        peb + PAGE,
         &debug::table(startup.debug, app_name, PAGE as usize),
     )?;
     let (major, minor, build) = startup.profile.windows.version();
@@ -749,7 +764,7 @@ pub fn start_connected<B: Backend>(
 
     let mut done = InitProcessDoneRequest {
         teb: u64::from(teb),
-        peb: u64::from(peb),
+        peb: u64::from(block),
         ..Default::default()
     };
     let (reply, _) =

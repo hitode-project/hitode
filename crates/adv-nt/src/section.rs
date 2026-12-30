@@ -39,7 +39,7 @@ const MAPPED_ALIGNMENT: Status = 0xc000_0220;
 /// Views of data sections start at multiples of this.
 const ALLOCATION_GRANULARITY: u32 = 0x1_0000;
 const MACHINE_I386: u16 = 0x014c;
-const MACHINE_AMD64: u16 = 0x8664;
+pub(crate) const MACHINE_AMD64: u16 = 0x8664;
 const MACHINE_ARM64: u16 = 0xaa64;
 const IMAGE_DYNAMICALLY_RELOCATED: u8 = 0x04;
 
@@ -61,7 +61,7 @@ pub struct ImageInfo {
 pub const PE_IMAGE_INFO_SIZE: usize = 96;
 
 impl ImageInfo {
-    fn parse(bytes: &[u8]) -> ImageInfo {
+    pub(crate) fn parse(bytes: &[u8]) -> ImageInfo {
         let u32_at =
             |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         let u16_at = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);

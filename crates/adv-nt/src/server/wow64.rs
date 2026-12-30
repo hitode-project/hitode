@@ -223,6 +223,111 @@ fn unified_prefix() {
     assert!(open(rt, &mut child, "Guest", 0));
     assert!(!open(rt, &mut child, "Native", 0));
     assert!(open(rt, &mut child, "Native", 0x100)); // KEY_WOW64_64KEY
-    drop((child, parent, runtime));
+    failed_child_creation_preserves_handles(&config.prefix, runtime, child, second.tid);
+    drop(parent);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+// Drive NtCreateUserProcess through the i386 client's actual server mapping.
+fn failed_child_creation_preserves_handles(
+    prefix: &Path,
+    runtime: Runtime,
+    conn: Connection,
+    tid: u32,
+) {
+    use crate::process::{Children, create_user_process};
+    use adv_cpu::backend::{GuestExt, Prot};
+    use adv_machine::{Machine, Outcome, layout::PARK_ADDR};
+
+    let mut pe = [0u8; 512];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3c] = 0x80;
+    pe[0x80..0x82].copy_from_slice(b"PE");
+    pe[0x84..0x86].copy_from_slice(&crate::section::MACHINE_AMD64.to_le_bytes());
+    pe[0x86] = 1;
+    pe[0x94] = 240;
+    pe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+    pe[0x98 + 32..0x98 + 36].copy_from_slice(&4096u32.to_le_bytes());
+    pe[0x98 + 56..0x98 + 60].copy_from_slice(&4096u32.to_le_bytes());
+    std::fs::write(prefix.join("drive_c/wide.exe"), pe).unwrap();
+    pe[0x84..0x86].copy_from_slice(&MACHINE_I386.to_le_bytes());
+    pe[0x94] = 224;
+    pe[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+    std::fs::write(prefix.join("drive_c/test.exe"), pe).unwrap();
+    let dosdevices = prefix.join("dosdevices");
+    std::fs::create_dir_all(&dosdevices).unwrap();
+    if !dosdevices.join("c:").exists() {
+        std::os::unix::fs::symlink("../drive_c", dosdevices.join("c:")).unwrap();
+    }
+    let mut machine = Machine::new(
+        adv_cpu::Cpu::new(PARK_ADDR, false).unwrap(),
+        crate::dispatch::Platform,
+        adv_machine::Clock::virtual_time(),
+    )
+    .unwrap();
+    let main = machine.spawn("main", PARK_ADDR, &[], 0x10000).unwrap();
+    machine.ext.insert(Link::new(
+        conn,
+        Box::new(runtime),
+        Time::default(),
+        main,
+        tid,
+        &mut machine.sys,
+    ));
+    machine.ext.insert(crate::file::Files { dosdevices });
+    machine.ext.insert(Children::default());
+    machine
+        .visit_context(Some(main), |env| {
+            let base = env.sys.vm.alloc(env.cpu, 4096, Prot::RW).unwrap();
+            let set_image = |env: &mut Env<'_>, path: &str| {
+                let path: Vec<_> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                env.cpu.write_u32(base + 0x38, path.len() as u32).unwrap();
+                env.cpu.write_u32(base + 0x3c, base + 1024).unwrap();
+                env.cpu.write(base + 1024, &path).unwrap();
+            };
+            set_image(env, r"C:\wide.exe");
+            let handles = |env: &mut Env<'_>| {
+                let (reply, _) = request(
+                    env,
+                    &mut GetSystemHandlesRequest::default(),
+                    &[],
+                    &mut [0; 4096],
+                )
+                .unwrap();
+                assert_eq!(reply.header.error, 0);
+                reply.count
+            };
+            let before = handles(env);
+            let mut args = [
+                base + 768,
+                base + 772,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                base,
+                0,
+                base + 776,
+            ];
+            for _ in 0..130 {
+                match create_user_process(env, &args) {
+                    Outcome::Return(code) => assert_eq!(code, crate::status::NOT_SUPPORTED),
+                    _ => panic!("unexpected child startup"),
+                }
+            }
+            // With inherited handles Wine retains the invalid console error
+            // even though it allocates both process and startup-info handles.
+            set_image(env, r"C:\test.exe");
+            env.cpu.write_u32(base + 0x10, 0x7fff_fffc).unwrap();
+            args[6] = 4; // PROCESS_CREATE_FLAGS_INHERIT_HANDLES
+            match create_user_process(env, &args) {
+                Outcome::Return(code) => assert_eq!(code, crate::status::INVALID_HANDLE),
+                _ => panic!("unexpected child startup"),
+            }
+            assert!(env.ext.get::<Children>().pending.is_empty());
+            assert_eq!(handles(env), before);
+        })
+        .unwrap();
 }
