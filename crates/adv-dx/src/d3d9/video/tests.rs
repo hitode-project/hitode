@@ -186,3 +186,49 @@ fn backgrounds_convert_from_studio_range_and_saturate() {
     assert_eq!(background(0, 0x8000, 0x8000), 0xff000000);
     assert_eq!(background(0xff00, 0x8000, 0x8000), 0xffffffff);
 }
+
+// spec: GFX-COPY-4, GFX-COPY-5, NAT-BODY-23
+#[test]
+fn planar_video_surfaces_preserve_their_planes_and_convert_for_the_processor() {
+    let mut f = Fixture::new();
+    let target = f.surface(4, 2, 22, 0);
+    // Two red pixels followed by two blue ones, with distinct U and V planes.
+    for (fourcc, chroma) in [
+        (*b"I420", [90, 240, 240, 110]),
+        (*b"IYUV", [90, 240, 240, 110]),
+        (*b"YV12", [240, 110, 90, 240]),
+        (*b"NV12", [90, 240, 240, 110]),
+    ] {
+        let format = u32::from_le_bytes(fourcc);
+        let desc = f.packet([4u32, 2, 0, format]);
+        assert!(supports_input(&env(&mut f.m), desc).is_some());
+        let source = f.surface(4, 2, format, 0);
+        let lock = f.lock(source, 0, 0);
+        assert_eq!(lock.Pitch, 4);
+        let mut bytes = [81, 81, 41, 41, 81, 81, 41, 41, 0, 0, 0, 0];
+        bytes[8..].copy_from_slice(&chroma);
+        f.m.cpu.write(lock.pBits, &bytes).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[source]);
+        let rect = [0, 0, 4, 2];
+        assert_eq!(
+            blit(
+                &mut f,
+                target,
+                params(rect, BLACK),
+                &[sample(source, rect, rect)]
+            ),
+            Some(0)
+        );
+        let image = f.image(target);
+        let pixels = f.pixels(&image);
+        for row in pixels.as_chunks::<16>().0 {
+            assert!(row[2] >= 253 && row[0] <= 2, "{fourcc:?} {row:?}");
+            assert!(row[8] >= 253 && row[10] <= 2, "{fourcc:?} {row:?}");
+        }
+        let lock = f.lock(source, 0, 0x10);
+        let mut returned = [0; 12];
+        f.m.cpu.read(lock.pBits, &mut returned).unwrap();
+        assert_eq!(returned, bytes);
+        f.okay("IDirect3DSurface9::UnlockRect", &[source]);
+    }
+}

@@ -23,19 +23,22 @@ mod evr;
 mod filter;
 mod graph;
 pub(crate) mod host;
+pub mod mf;
 pub use host::{
     DemuxFile, Host, MediaEntry, MediaTypes, Opened, Ranges, ReadFile, Sampled, WINE_EVR,
     WINE_QUARTZ,
 };
 mod sample;
 mod stream;
-mod task;
+pub(crate) mod task;
 pub(crate) use stream::convert_bgra;
 #[cfg(feature = "gpu")]
 pub(crate) use stream::presented_video;
 mod video;
 mod vmr;
 pub use video::{VideoProvider, VideoWindowGeometry, pump_video, set_video_provider};
+#[cfg(feature = "gpu")]
+pub(crate) use vmr::yuv420_to_bgra;
 
 /// Playback performed by the native graph, retained after graph release.
 #[derive(Default)]
@@ -1123,7 +1126,7 @@ pub(crate) fn read_wide(env: &Env<'_>, pointer: u32, max: usize) -> Vec<u16> {
 }
 
 /// Call method `slot` of any COM pointer, host or guest, through its vtable.
-pub(crate) fn guest_call(
+pub fn guest_call(
     env: &mut Env<'_>,
     this: u32,
     slot: u32,

@@ -383,6 +383,34 @@ pub(super) fn has_work(env: &mut Env<'_>, owner: Id) -> bool {
         || frame(env, owner).active.is_some()
         || restore_operation(env, owner).is_some())
 }
+/// The final recorded upload still owns a full, immutable copy of the target.
+/// Any intervening command or flush ends this opportunity.
+pub(super) fn pending_upload(
+    env: &Env<'_>,
+    owner: Id,
+    surface: Id,
+    level: Option<u32>,
+) -> Option<(adv_device::gpu::SharedRows, UploadKey)> {
+    let Payload::Device(d) = com(env).get_identity(&env.sys.objects, owner)? else {
+        return None;
+    };
+    if d.frame.active.is_some() || d.gpu_lost || env.ext.get::<State>().verify_frames {
+        return None;
+    }
+    let command = d.frame.core.commands.last()?.as_ref()?;
+    let Operation::Upload {
+        resource,
+        level: uploaded_level,
+        pixels: Pixels::Shared(rows, key),
+        ..
+    } = &*command.operation
+    else {
+        return None;
+    };
+    (key::content(env, *resource, *uploaded_level, 0) == key::content(env, surface, level, 0))
+        .then(|| (rows.clone(), *key))
+}
+
 /// Whether reading `surface` must first flush recorded work, which then
 /// executes only what that read depends on (GFX-REC-5).
 pub(super) fn observes(env: &mut Env<'_>, owner: Id, surface: Id) -> bool {

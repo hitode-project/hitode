@@ -66,9 +66,10 @@ pub(super) fn create_offscreen(
     if device(env, this.addr()).is_none() {
         return Outcome::Return(INVALID);
     }
-    if !matches!(pool, 0 | 2 | 3) || !format::cpu_surface(format) || !shared.is_null() {
-        let reason = if !format::cpu_surface(format) {
-            "pixel format is unsupported (supported: 21/22/23/26/28; DEFAULT: 21/22/23/26)"
+    let supported = format::cpu_surface(format) || (pool == 0 && format::planar_420(format));
+    if !matches!(pool, 0 | 2 | 3) || !supported || !shared.is_null() {
+        let reason = if !supported {
+            "pixel format is unsupported (supported: 21/22/23/26/28; DEFAULT: 21/22/23/26/I420/IYUV/YV12/NV12)"
         } else {
             "pool or shared-handle combination is unsupported (supported: DEFAULT/SYSTEMMEM/SCRATCH)"
         };
@@ -197,7 +198,9 @@ pub(super) fn lock_internal(
         return Outcome::Return(INVALID);
     };
     let back_buffer = lockable_back_buffer(env, this.addr(), r);
-    let offscreen_synced = default_offscreen(r) && r.storage != 0 && r.offscreen_shadow.is_some();
+    let offscreen_synced = default_offscreen(r)
+        && r.storage != 0
+        && (r.offscreen_shadow.is_some() || format::planar_420(r.desc.Format));
     let gpu_lock = back_buffer || r.lockable || (default_offscreen(r) && !offscreen_synced);
     // D3DLOCK_DISCARD is ignored on non-dynamic surfaces, matching Texture::LockRect.
     let flags = if r.desc.Usage & 0x200 == 0 {
@@ -701,6 +704,12 @@ fn lock_rectangle(
     })
 }
 fn locked_rect(r: &Resource, rectangle: Rect) -> D3DLOCKED_RECT {
+    if format::planar_420(r.desc.Format) {
+        return D3DLOCKED_RECT {
+            Pitch: r.desc.Width as i32,
+            pBits: r.storage + rectangle.y * r.desc.Width + rectangle.x,
+        };
+    }
     let pitch = format::pitch(r.desc.Format, r.desc.Width).unwrap();
     let bytes = format::bytes(r.desc.Format).unwrap();
     D3DLOCKED_RECT {
@@ -795,6 +804,39 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
     let width = r.desc.Width;
     let height = r.desc.Height;
     let storage_base = r.storage;
+    // Planar locks expose the original contiguous luma and chroma planes. Only the
+    // image sampled by StretchRect needs conversion to the GPU target format.
+    if format::planar_420(r.desc.Format) {
+        let planar = r.desc.Format;
+        let Some(target) =
+            surface.and_then(|sid| (provider.gpu_access)(env, sid, None, Access::Write))
+        else {
+            return Outcome::Return(INVALID);
+        };
+        let len = format::length(planar, width, height).unwrap() as usize;
+        let Some(bytes) = env.cpu.shared_bytes(storage_base, len) else {
+            return Outcome::Return(INVALID);
+        };
+        let Ok(pixels) = crate::dshow::yuv420_to_bgra(planar, width, height, bytes) else {
+            return Outcome::Return(INVALID);
+        };
+        let key = UploadKey::Admission(env.ext.get_mut::<State>().admit_upload());
+        return dispatch_uploads(
+            env,
+            id,
+            lock,
+            vec![Operation::Upload {
+                resource: id,
+                level: None,
+                rectangle: full(&target.image),
+                target,
+                pixels: Pixels::Host(Arc::new(pixels), key),
+                pitch: width * 4,
+                guest: None,
+            }],
+            None,
+        );
+    }
     let pitch = format::pitch(r.desc.Format, width).unwrap();
     let bytes_per_pixel = format::bytes(r.desc.Format).unwrap();
     let row = format::pitch(r.desc.Format, lock.rectangle.w).unwrap();
@@ -1038,17 +1080,6 @@ fn read_target(
     }) {
         return outcome;
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, source.addr()) {
-        recording::trace::readback(env, id);
-    }
-    if let Some(owner) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
-        && let Some(surface) = com(env).identity::<Payload>(&env.sys.objects, source.addr())
-        && recording::observes(env, owner, surface)
-    {
-        return recording::barrier(env, owner, recording::Reason::Readback, move |env| {
-            read_target(env, this, source, destination)
-        });
-    }
     let Some(owner) = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .filter(|_| device(env, this.addr()).is_some())
@@ -1084,22 +1115,49 @@ fn read_target(
     let Some(storage) = resources::storage(env, dst) else {
         return Outcome::Return(INVALID);
     };
-    let provider = env.ext.get::<State>().provider;
     let surface = src.surface;
+    let id = com(env)
+        .identity::<Payload>(&env.sys.objects, source.addr())
+        .unwrap();
+    recording::trace::readback(env, id);
+    if detach
+        && !crate::text::on(env)
+        && let Some((rows, _)) = recording::pending_upload(env, owner, id, None)
+        && rows.bytes().len() == length as usize
+        && let Some(dst) = env.cpu.writable_bytes(storage, length as usize)
+    {
+        if format::alpha_mode(format) == adv_device::gpu::AlphaMode::Opaque {
+            for (out, &[b, g, r, _]) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rows.bytes().as_chunks::<4>().0)
+            {
+                *out = [b, g, r, 255];
+            }
+        } else {
+            dst.copy_from_slice(rows.bytes());
+        }
+        recording::invalidate_readback_destination(env, owner, storage);
+        return Outcome::Return(0);
+    }
+    if recording::observes(env, owner, id) {
+        return recording::barrier(env, owner, recording::Reason::Readback, move |env| {
+            read_target(env, this, source, destination)
+        });
+    }
+    let provider = env.ext.get::<State>().provider;
     let Some(image) = surface
         .and_then(|id| (provider.gpu_access)(env, id, None, Access::Read))
         .map(|t| t.image)
     else {
         return Outcome::Return(INVALID);
     };
-    let source = com(env)
-        .identity::<Payload>(&env.sys.objects, source.addr())
-        .unwrap();
     enqueue_readback(
         env,
         owner,
         image,
-        Some(source),
+        Some(id),
         destination,
         storage,
         length,
