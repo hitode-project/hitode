@@ -1027,7 +1027,8 @@ fn report(
         codec.push_str(&format!(
             concat!(
                 ", \"mdct\": {{\"installed\": {}, \"native_calls\": {}, \"verify_calls\": {}, ",
-                "\"fallback_calls\": {}, \"last_rejection\": {}}}, ",
+                "\"fallback_calls\": {}, \"compared_floats\": {}, \"max_abs\": {}, ",
+                "\"relative_rms\": {}, \"last_rejection\": {}}}, ",
                 "\"theora\": {{\"installed\": {}, \"initialized\": {}, \"frames\": {}, \"native_frames\": {}, ",
                 "\"compared_bytes\": {}, \"different_bytes\": {}, \"state_mismatches\": {}, ",
                 "\"predicted\": {}, \"committed\": {}, \"mismatched\": {}, ",
@@ -1041,6 +1042,9 @@ fn report(
             kernels.native_calls,
             kernels.verify_calls,
             kernels.fallback_calls,
+            kernels.compared_floats,
+            kernels.max_abs,
+            kernels.relative_rms,
             kernels
                 .last_rejection
                 .as_deref()
