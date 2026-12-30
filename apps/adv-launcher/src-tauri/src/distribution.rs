@@ -229,13 +229,21 @@ impl Cache {
                     cache.deferred.insert((meta.dev(), meta.ino()), id);
                 }
                 Ok(meta)
-                    if meta.mode() & 0o777 != DEFERRED
+                    if meta.mode() & 0o400 != 0
                         && meta.len() == f.len as u64
                         && transfer(File::open(&path)?, io::sink(), &mut buf, f.len)? == f.hash =>
                 {
                     cache.ready[id] = true;
                     allocated[id] = meta.blocks() * 512;
+                    // A guest can mark a DLL read-only through a prefix link.
+                    // Keep its attributes and count it toward the cache size.
+                    if meta.mode() & 0o200 == 0 {
+                        wanted.insert(id);
+                    }
                 }
+                // Invalid read-only entries cannot be truncated. Recreate them
+                // before the server starts, after the single-link check above.
+                Ok(meta) if meta.mode() & 0o200 == 0 => fs::remove_file(&path)?,
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -702,10 +710,11 @@ mod tests {
         eprintln!("Wine cached preparation {:?}", start.elapsed());
         assert!(cache.ready[id]);
         cache.prepare(&cold.iter().copied().collect()).unwrap();
-        let full: u64 = FILES
+        let allocated: Vec<_> = FILES
             .iter()
             .map(|f| root.join(f.name).metadata().unwrap().blocks() * 512)
-            .sum();
+            .collect();
+        let full: u64 = allocated.iter().sum();
         eprintln!("Wine fully populated {full} allocated bytes");
         for &i in &cold {
             assert_eq!(
@@ -713,14 +722,35 @@ mod tests {
                 FILES[i].hash
             );
         }
+        // Make a file that would otherwise be reclaimed read-only, as a
+        // guest can do through the system32 link.
+        let wanted = cache.request(Some(game_key("test")), &[]);
+        cache.trim(&wanted, &allocated);
+        let protected = cold.iter().copied().find(|&i| !cache.ready[i]);
+        if let Some(i) = protected {
+            fs::set_permissions(root.join(FILES[i].name), Permissions::from_mode(0o400)).unwrap();
+        }
         drop(cache);
         // Simulate a write interrupted before the publication chmod.
         fs::set_permissions(&file, Permissions::from_mode(DEFERRED)).unwrap();
         fs::write(&file, b"partial").unwrap();
+        let damaged = root.join("lib/wine/i386-windows/ntdll.dll");
+        fs::write(&damaged, b"damaged").unwrap();
+        fs::set_permissions(&damaged, Permissions::from_mode(0o400)).unwrap();
         let cache = Cache::start(root, Some(game_key("test")), &[]).unwrap();
         verify_startup_modules(&cache);
+        assert_eq!(
+            digest(&fs::read(damaged).unwrap()),
+            FILES[cache.modules["ntdll.dll"]].hash
+        );
         assert_eq!(digest(&fs::read(&file).unwrap()), FILES[id].hash);
         assert!(cache.ready[id]);
+        if let Some(i) = protected {
+            let path = root.join(FILES[i].name);
+            assert!(cache.ready[i]);
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o400);
+            assert_eq!(digest(&fs::read(path).unwrap()), FILES[i].hash);
+        }
         if FILES.iter().map(|f| f.len).sum::<usize>() > 80 << 20 && logical < 70 << 20 {
             assert!(cold.iter().any(|&id| !cache.ready[id]));
         }
