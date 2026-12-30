@@ -43,6 +43,8 @@ pub(super) struct Lower<'a> {
     pub rip: u64,
     pub elide: bool,
     pub fp_armed: bool,
+    pub fp_bounds: bool,
+    pub fp_discards: Vec<(Label, Label)>,
     pub stack_offset: Option<i64>,
     pub dead_flags: bool,
     pub zero_upper: u16,

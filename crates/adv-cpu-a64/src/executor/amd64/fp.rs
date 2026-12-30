@@ -8,8 +8,9 @@ use super::{
 use crate::{
     asm::{Asm, Label},
     encode::{
-        self as a, Cond, Float, Reg,
+        self as a, Arr, Cond, Float, Logic, Reg, Same,
         Shift::Lsl,
+        ShiftImm,
         Size::{W, X},
         VReg, VSize,
     },
@@ -198,26 +199,92 @@ pub(super) fn restore(a: &mut Asm) {
     a.bind(clean);
 }
 
+const MIN: VReg = VReg::new(6);
+const LIMIT: VReg = VReg::new(7);
+
+// A left shift drops the sign. Adding one exponent unit then places
+// infinity/NaN, subnormals and the lowest output binade in [0, 3*unit).
+fn bounds(a: &mut Asm, double: bool, limit: u64) {
+    let arr = if double { Arr::D2 } else { Arr::S4 };
+    let unit = 1 << if double { 53 } else { 24 };
+    for (v, value) in [(MIN, unit), (LIMIT, limit * unit)] {
+        imm(a, r(3), value);
+        a.emit(a::vdup(arr, v, r(3)));
+    }
+}
+
+pub(super) fn binary(op: M) -> Option<bool> {
+    match op {
+        M::Addps | M::Subps | M::Mulps => Some(false),
+        M::Addpd | M::Subpd | M::Mulpd => Some(true),
+        _ => None,
+    }
+}
+
+pub(super) fn hoist_bounds(l: &mut Lower<'_>, insns: &[Instruction]) {
+    if l.features.contains(H::AFP) {
+        return;
+    }
+    let Some(double) = insns.iter().find_map(|i| binary(i.mnemonic())) else {
+        return;
+    };
+    // String comparisons also use v6/v7. Other packed checks can use
+    // different bounds, so only share constants in homogeneous units.
+    if insns.iter().all(|i| {
+        !matches!(
+            i.mnemonic(),
+            M::Pcmpestri | M::Pcmpestrm | M::Pcmpistri | M::Pcmpistrm
+        ) && (!needs_control(i) || binary(i.mnemonic()) == Some(double))
+    }) {
+        bounds(&mut l.a, double, 3);
+        l.fp_bounds = true;
+    }
+}
+
+fn exceptional(a: &mut Asm, v: VReg, double: bool, mask: VReg, input_only: bool) {
+    let arr = if double { Arr::D2 } else { Arr::S4 };
+    let shifted = VReg::new(4);
+    a.emit(a::vshift(ShiftImm::Shl, arr, shifted, v, 1));
+    let (limit, value) = if input_only {
+        (MIN, shifted)
+    } else {
+        a.emit(a::vsame(Same::Add, arr, mask, shifted, MIN));
+        (LIMIT, mask)
+    };
+    // CMHI followed by AND leaves zero for either sign of zero.
+    a.emit_all(&[
+        0x6e20_3400 | arr.log2() << 22 | value.number() << 16 | limit.number() << 5 | mask.number(),
+        a::vlogic(Logic::And, true, mask, mask, shifted),
+    ]);
+}
+
+fn check_mask(a: &mut Asm, mask: VReg, exact: Label) {
+    a.emit_all(&[a::umaxv(mask, mask), a::fmov_from_v(W, r(3), mask)]);
+    a.cbz(W, true, r(3), exact);
+}
+
 // Admit both signs of zero. Reject subnormals and infinity/NaN lanes. On output exclude the
 // smallest normal binade too, where tininess before rounding can differ.
 fn normal(a: &mut Asm, v: VReg, double: bool, packed: bool, output: bool, exact: Label) {
     let (log, shift, bits) = if double { (3, 52, 11) } else { (2, 23, 8) };
-    for lane in 0..if packed { 16 >> log } else { 1 } {
-        let zero = a.label();
-        let size = if double { X } else { W };
-        a.emit_all(&[
-            a::vumov(log, r(3), v, lane),
-            a::lsl_imm(size, r(4), r(3), 1),
-        ]);
-        a.cbz(size, false, r(4), zero);
-        a.emit_all(&[
-            a::ubfx(X, r(3), r(3), shift, bits),
-            a::sub_imm(W, r(3), r(3), 1 + u32::from(output), false),
-            a::cmp_imm(W, r(3), (1 << bits) - 3 - u32::from(output), false),
-        ]);
-        a.b_cond(Cond::Hi, exact);
-        a.bind(zero);
+    if packed {
+        let mask = VReg::new(3);
+        bounds(a, double, 2 + u64::from(output));
+        exceptional(a, v, double, mask, false);
+        check_mask(a, mask, exact);
+        return;
     }
+    let zero = a.label();
+    let size = if double { X } else { W };
+    a.emit_all(&[a::vumov(log, r(3), v, 0), a::lsl_imm(size, r(4), r(3), 1)]);
+    a.cbz(size, false, r(4), zero);
+    a.emit_all(&[
+        a::ubfx(X, r(3), r(3), shift, bits),
+        a::sub_imm(W, r(3), r(3), 1 + u32::from(output), false),
+        a::cmp_imm(W, r(3), (1 << bits) - 3 - u32::from(output), false),
+    ]);
+    a.b_cond(Cond::Hi, exact);
+    a.bind(zero);
 }
 
 impl Lower<'_> {
@@ -483,7 +550,8 @@ impl Lower<'_> {
             op,
             M::Minss | M::Minsd | M::Minps | M::Minpd | M::Maxss | M::Maxsd | M::Maxps | M::Maxpd
         );
-        if !afp || minmax {
+        let combined = !afp && binary(op).is_some();
+        if !afp && !combined || minmax {
             if !sqrt {
                 normal(a, dst, double, packed, false, exact);
             }
@@ -601,7 +669,21 @@ impl Lower<'_> {
                 });
             }
         }
-        if !afp {
+        if combined {
+            // A non-finite operand of ADD, SUB or MUL always produces a
+            // non-finite result. Only subnormal inputs need separate tests.
+            if !self.fp_bounds {
+                bounds(a, double, 3);
+            }
+            let tmp = VReg::new(3);
+            exceptional(a, dst, double, V0, true);
+            exceptional(a, src, double, tmp, true);
+            a.emit(a::vlogic(Logic::Orr, true, V0, V0, tmp));
+            exceptional(a, out, double, tmp, false);
+            a.emit(a::vlogic(Logic::Orr, true, V0, V0, tmp));
+            check_mask(a, V0, discard);
+            self.fp_discards.push((discard, exact));
+        } else if !afp {
             normal(a, out, double, packed, true, discard);
             let ready = a.label();
             a.b(ready);

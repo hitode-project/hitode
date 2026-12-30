@@ -24,6 +24,7 @@ pub(super) struct Access {
     address: Address,
     pub next: Option<u64>,
     pub restore_flags: bool,
+    pub locked: bool,
     checked: Label,
     done: Label,
     slow: Label,
@@ -80,6 +81,7 @@ impl Lower<'_> {
             write,
             next: None,
             restore_flags: false,
+            locked: false,
         });
     }
 
@@ -106,6 +108,7 @@ impl Lower<'_> {
             address: Address::Pointer,
             next: None,
             restore_flags: false,
+            locked: false,
             checked,
             done,
             slow: self.slow,
@@ -173,6 +176,7 @@ impl Lower<'_> {
             write,
             next: None,
             restore_flags: false,
+            locked: false,
         });
     }
 
@@ -188,14 +192,22 @@ impl Lower<'_> {
                 true,
             ));
         }
+        let hit = a.label();
         a.emit_all(&[
             a::ubfx(X, r(6), EA, 12, TLB_BITS),
-            a::add(X, PTR, PTR, r(6), Lsl, 4),
-            a::ldp(X, Index::Offset, r(6), PTR, PTR, 0),
+            a::add(X, PTR, PTR, r(6), Lsl, 5),
+            a::ldr(X, r(6), PTR, 0),
+            a::cmp(X, r(6), EA, Lsr, 12),
+        ]);
+        a.b_cond(Cond::Eq, hit);
+        a.emit_all(&[
+            a::add_imm(X, PTR, PTR, 16, false),
+            a::ldr(X, r(6), PTR, 0),
             a::cmp(X, r(6), EA, Lsr, 12),
         ]);
         a.b_cond(Cond::Ne, miss);
-        a.emit(a::add(X, PTR, PTR, EA, Lsl, 0));
+        a.bind(hit);
+        a.emit_all(&[a::ldr(X, PTR, PTR, 8), a::add(X, PTR, PTR, EA, Lsl, 0)]);
     }
 
     pub fn cold_memory(&mut self, exit: Label) {
@@ -237,7 +249,8 @@ impl Lower<'_> {
                 r(6),
                 u64::from(op.bytes)
                     | if op.write { 32 } else { 0 }
-                    | if op.next.is_some() { 64 } else { 0 },
+                    | if op.next.is_some() { 64 } else { 0 }
+                    | if op.locked { 128 } else { 0 },
             );
             a.emit(a::stp(X, Index::Pre, STACK, Reg::ZR, Reg::ZR, -16));
             a.bl(call);
@@ -278,7 +291,11 @@ unsafe extern "C" fn checked(run: *mut Runtime, addr: u64, op: usize) -> u64 {
         if op & 64 == 0 && memory.overlaps_code(addr, data.len()) {
             return 0;
         }
-        memory.write(addr, data)
+        if op & 128 != 0 {
+            memory.write_locked(addr, data)
+        } else {
+            memory.write(addr, data)
+        }
     } else {
         memory.read(addr, data)
     };

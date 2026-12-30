@@ -316,16 +316,28 @@ const INVALID: [u64; 2] = [u64::MAX, 0];
 
 #[repr(C)]
 pub struct NativeTlb {
-    pub read: [[u64; 2]; TLB_LEN],
-    pub write: [[u64; 2]; TLB_LEN],
+    pub read: [[[u64; 2]; 2]; TLB_LEN],
+    pub write: [[[u64; 2]; 2]; TLB_LEN],
 }
 
 impl NativeTlb {
+    // Most recently filled way first. Native hits never write the table,
+    // so parallel leases can share the same frozen sets.
+    fn fill(set: &mut [[u64; 2]; 2], slot: [u64; 2]) {
+        if set[0][0] != slot[0] {
+            set[1] = set[0];
+            set[0] = slot;
+        }
+    }
+
     fn invalidate(&mut self, vpn: u64) {
         let n = vpn as usize & (TLB_LEN - 1);
-        for slot in [&mut self.read[n], &mut self.write[n]] {
-            if slot[0] == vpn {
-                *slot = INVALID;
+        for set in [&mut self.read[n], &mut self.write[n]] {
+            if set[0][0] == vpn {
+                set[0] = set[1];
+                set[1] = INVALID;
+            } else if set[1][0] == vpn {
+                set[1] = INVALID;
             }
         }
     }
@@ -369,8 +381,8 @@ impl GuestAddressSpace {
             #[cfg(feature = "testing")]
             lease_page_checks: 0,
             tlb: Box::new(NativeTlb {
-                read: [INVALID; TLB_LEN],
-                write: [INVALID; TLB_LEN],
+                read: [[INVALID; 2]; TLB_LEN],
+                write: [[INVALID; 2]; TLB_LEN],
             }),
         }
     }
@@ -412,10 +424,10 @@ impl GuestAddressSpace {
         let read = page.permissions.read;
         let write = page.permissions.write && page.code_lines == 0;
         if read {
-            self.tlb.read[n] = slot;
+            NativeTlb::fill(&mut self.tlb.read[n], slot);
         }
         if write {
-            self.tlb.write[n] = slot;
+            NativeTlb::fill(&mut self.tlb.write[n], slot);
         }
     }
 
@@ -433,7 +445,7 @@ impl GuestAddressSpace {
         grants: &[(Range<u64>, Access)],
         run: impl FnOnce(usize, *const NativeTlb) -> T,
     ) -> Option<T> {
-        let mut slots = [u64::MAX; TLB_LEN];
+        let mut slots = [[u64::MAX; 2]; TLB_LEN];
         let mut sparse = false;
         for (range, access) in grants {
             let len = range.end.checked_sub(range.start)?;
@@ -457,11 +469,10 @@ impl GuestAddressSpace {
                     Bytes::Shared(..) => return None,
                     Bytes::Alias(_) => {}
                     Bytes::Private(_) => {
-                        let slot = &mut slots[vpn as usize & (TLB_LEN - 1)];
-                        if *slot != u64::MAX && *slot != vpn {
-                            return None;
+                        let set = &mut slots[vpn as usize & (TLB_LEN - 1)];
+                        if !set.contains(&vpn) {
+                            *set.iter_mut().find(|v| **v == u64::MAX)? = vpn;
                         }
-                        *slot = vpn;
                         sparse = true;
                     }
                 }
@@ -469,7 +480,7 @@ impl GuestAddressSpace {
         }
         // A refused lease must leave the serial path's hot TLB entries intact.
         if sparse {
-            for vpn in slots.into_iter().filter(|&vpn| vpn != u64::MAX) {
+            for vpn in slots.into_iter().flatten().filter(|&vpn| vpn != u64::MAX) {
                 self.fill_tlb(vpn << 12);
             }
         }
@@ -789,6 +800,25 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// The guest owner is the only writer. Publish an indivisible word
+    /// update to concurrent readers, retaining neighboring shared bytes.
+    pub fn write_locked(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        if !bytes.is_empty()
+            && bytes.len() <= 4 - (address as usize & 3)
+            && let Bytes::Shared(storage, base) = self.page_bytes_checked(address, Access::Write)?
+        {
+            let mut word = [0; 4];
+            word[..bytes.len()].copy_from_slice(bytes);
+            storage.update_word(*base + (address & PAGE_MASK) as usize, bytes.len(), |_| {
+                u32::from_le_bytes(word)
+            });
+            self.invalidate_code_range(address, bytes.len());
+            Ok(())
+        } else {
+            self.write(address, bytes)
+        }
+    }
+
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         self.check(address, bytes.len(), Access::Write)?;
         for (at, part) in spans(address, bytes.len()) {
@@ -935,6 +965,31 @@ mod tests {
         write: false,
         execute: false,
     };
+
+    // spec: A64-AMD64-2
+    #[test]
+    fn congruent_sparse_pages_keep_both_ways_until_revoked() {
+        let mut memory = GuestAddressSpace::new(2);
+        let other = BASE + PAGE * TLB_LEN as u64;
+        for address in [BASE, other] {
+            memory.map_zeroed(address, PAGE, RW).unwrap();
+        }
+        let n = (BASE >> 12) as usize & (TLB_LEN - 1);
+        let tags = |set: [[u64; 2]; 2]| set.map(|slot| slot[0]);
+        for address in [other, BASE, other] {
+            memory.fill_tlb(address);
+        }
+        assert_eq!(tags(memory.tlb.read[n]), [other >> 12, BASE >> 12]);
+        assert_eq!(tags(memory.tlb.write[n]), [other >> 12, BASE >> 12]);
+        memory.watch_code(BASE, 1);
+        assert_eq!(tags(memory.tlb.write[n]), [other >> 12, u64::MAX]);
+        memory.fill_tlb(BASE);
+        assert_eq!(tags(memory.tlb.read[n]), [BASE >> 12, other >> 12]);
+        memory.protect(other, PAGE, RO).unwrap();
+        assert_eq!(memory.tlb.write[n], [INVALID; 2]);
+        memory.unmap(BASE, PAGE).unwrap();
+        assert_eq!(memory.tlb.read[n], [INVALID; 2]);
+    }
 
     // spec: A64-MEM-11, A64-CTL-10
     #[cfg(unix)]

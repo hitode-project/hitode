@@ -65,6 +65,7 @@ pub(super) struct OffloadPlan {
     mapping: u64,
     delay: u16,
     skip: u16,
+    lease_refused: bool,
 }
 
 fn register(r: R) -> Option<usize> {
@@ -262,6 +263,7 @@ impl OffloadPlan {
             mapping: 0,
             delay: 0,
             skip: 0,
+            lease_refused: false,
         })
     }
 
@@ -396,11 +398,16 @@ impl OffloadPlan {
     fn backoff(&mut self, delay: u16) {
         self.delay = delay;
         self.skip = delay;
+        self.lease_refused = false;
+    }
+
+    pub fn lease_backoff(&self) -> bool {
+        self.lease_refused && self.skip != 0
     }
 
     pub fn run(
         &mut self,
-        root: usize,
+        (root, strip): (usize, Option<usize>),
         memory: &mut SparseMemory,
         state: &mut Amd64State,
         fuel: u64,
@@ -420,6 +427,9 @@ impl OffloadPlan {
         if iterations * self.count < MIN_OFFLOAD_WORK {
             return None;
         }
+        if !fp_state::sse_exceptions_masked(state.mxcsr) {
+            return None;
+        }
         let pool = pool.get_or_insert_with(Pool::new);
         let lanes = (pool.workers.len() + 1)
             .min((iterations / MIN_LANE_WORK.div_ceil(self.count)) as usize);
@@ -429,12 +439,21 @@ impl OffloadPlan {
         // Arm the delay before the fallible proof. A successful round
         // clears it, and a value exit defers the next attempt for longer.
         self.backoff((self.delay * 2).clamp(1, MAX_BACKOFF));
-        if !fp_state::sse_exceptions_masked(state.mxcsr) {
-            return None;
-        }
         let can_bail = self.fp && !features.contains(HostFeatures::AFP);
         let steps = self.strides(state, trips)?;
         let grants = self.grants(state, &steps, iterations, memory, can_bail)?;
+        let (root, lanes) = if let Some(offset) = strip
+            && memory.aperture().is_some_and(|w| {
+                grants.iter().all(|(span, _)| {
+                    w.offset(GuestVa(span.start), (span.end - span.start) as usize)
+                        .is_some()
+                })
+            }) {
+            // Direct streams need fewer workers to amortize the handoff.
+            (root + offset, lanes.min(4))
+        } else {
+            (root, lanes)
+        };
         // SAFETY: every access is covered, aligned, private and either read-only
         // or disjoint across iterations. The pool drains before releasing the
         // frozen mappings or letting the owner patch this unlinked root.
@@ -460,9 +479,11 @@ impl OffloadPlan {
                     }
                 };
                 pool.execute(lanes, chunk)
-            })?
+            })
         };
-        if let Some(last) = result {
+        // Only a refused lease also rules out the serial memory path.
+        self.lease_refused = result.is_none();
+        if let Some(last) = result? {
             self.backoff(0);
             *state = last;
             return Some(Outcome::Complete(iterations));
@@ -552,6 +573,20 @@ impl Chunk {
     }
 }
 
+// Consecutive split rounds are separated only by an owner poll and
+// the next grant. Briefly wait for the handoff before parking the thread.
+fn receive<T>(rx: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    for _ in 0..256 {
+        if let Ok(value) = rx.try_recv() {
+            return Ok(value);
+        }
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    }
+    rx.recv()
+}
+
 struct Worker {
     send: Option<SyncSender<Chunk>>,
     done: Receiver<Option<Amd64State>>,
@@ -565,7 +600,9 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("amd64-loop".into())
             .spawn(move || {
-                while let Ok(chunk) = jobs.recv() {
+                let _interactive =
+                    adv_sync::interactive::enter(adv_sync::interactive::Role::Computation);
+                while let Ok(chunk) = receive(&jobs) {
                     if reply.send(chunk.execute()).is_err() {
                         break;
                     }
@@ -625,7 +662,7 @@ impl Pool {
         let mut last = chunk(0).execute()?;
         while let Some((worker, rest)) = pending.0.split_first() {
             pending.0 = rest;
-            let mut next = worker.done.recv().unwrap()?;
+            let mut next = receive(&worker.done).unwrap()?;
             next.mxcsr |= last.mxcsr & 0x3f;
             last = next;
         }

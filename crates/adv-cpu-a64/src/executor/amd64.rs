@@ -33,6 +33,8 @@ mod shadow;
 mod store;
 #[cfg(native)]
 mod strings;
+#[cfg(native)]
+mod strip;
 #[cfg(all(native, test))]
 mod tests;
 #[cfg(native)]

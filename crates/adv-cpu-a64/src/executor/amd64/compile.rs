@@ -29,7 +29,7 @@ pub(super) struct Compiled {
     pub identity: (u64, u64),
     pub ticket: u64,
     pub unit: tier1::Unit,
-    pub plan: Option<Box<OffloadPlan>>,
+    pub plan: Option<OffloadPlan>,
 }
 
 pub(super) struct Compiler64 {
@@ -82,7 +82,7 @@ impl Compiler64 {
                             identity: job.identity,
                             ticket,
                             unit,
-                            plan: OffloadPlan::classify(&job.insns).map(Box::new),
+                            plan: OffloadPlan::classify(&job.insns),
                         };
                         if send.send(result).is_err() {
                             break;

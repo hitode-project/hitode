@@ -4,6 +4,7 @@ use super::abi::{NEXT, RSP, RUN, r};
 use crate::{
     asm::{Asm, Label},
     encode::{self as a, Cond, Shift::Lsl, Size::X},
+    translate::front::amd64::{Instruction, K, M, R, gpr, trace, width},
 };
 use adv_cpu_core::GuestVa;
 use std::{
@@ -101,34 +102,29 @@ impl Runtime {
 }
 
 const TOP: u32 = offset_of!(Runtime, top) as u32;
-const LIMIT: u32 = offset_of!(Runtime, limit) as u32;
 const LOW: u32 = offset_of!(Runtime, low) as u32;
-const HIGH: u32 = offset_of!(Runtime, high) as u32;
 const STRIDE: u32 = size_of::<ShadowReturn>() as u32;
 
 /// x0 holds the return RIP. RSP already names the committed guest slot.
 pub(super) fn push(a: &mut Asm, continuation: Label) {
     let skip = a.label();
     a.emit_all(&[
-        a::ldr(X, r(1), RUN, TOP),
-        a::ldr(X, r(2), RUN, LIMIT),
+        a::ldp(X, a::Index::Offset, r(1), r(2), RUN, TOP as i32),
         a::cmp(X, r(1), r(2), Lsl, 0),
     ]);
     a.b_cond(Cond::Hs, skip);
-    a.emit_all(&[a::ldr(X, r(2), RUN, LOW), a::cmp(X, RSP, r(2), Lsl, 0)]);
-    a.b_cond(Cond::Lo, skip);
     a.emit_all(&[
-        a::ldr(X, r(2), RUN, HIGH),
-        a::sub(X, r(3), r(2), RSP, Lsl, 0),
+        a::ldp(X, a::Index::Offset, r(2), r(3), RUN, LOW as i32),
         a::cmp(X, RSP, r(2), Lsl, 0),
+        a::ccmp(X, r(3), RSP, 0, Cond::Hs),
     ]);
-    a.b_cond(Cond::Hs, skip);
+    a.b_cond(Cond::Lo, skip);
+    a.emit(a::sub(X, r(3), r(3), RSP, Lsl, 0));
     a.emit(a::cmp_imm(X, r(3), 8, false));
     a.b_cond(Cond::Lo, skip);
     a.adr(r(2), continuation);
     a.emit_all(&[
-        a::add_imm(X, r(1), r(1), STRIDE, false),
-        a::stp(X, a::Index::Offset, r(2), r(0), r(1), 0),
+        a::stp(X, a::Index::Pre, r(2), r(0), r(1), STRIDE as i32),
         a::str(X, RSP, r(1), 16),
         a::str(X, r(1), RUN, TOP),
     ]);
@@ -142,13 +138,12 @@ pub(super) fn pop(a: &mut Asm, miss: Label) {
         a::ldp(X, a::Index::Offset, r(3), r(4), r(2), 0),
     ]);
     a.cbz(X, false, r(3), miss);
-    a.emit(a::eor(X, r(4), r(4), NEXT, Lsl, 0));
-    a.cbz(X, true, r(4), miss);
     a.emit_all(&[
-        a::ldr(X, r(4), r(2), 16),
-        a::eor(X, r(4), r(4), r(1), Lsl, 0),
+        a::ldr(X, r(0), r(2), 16),
+        a::cmp(X, r(4), NEXT, Lsl, 0),
+        a::ccmp(X, r(0), r(1), 0, Cond::Eq),
     ]);
-    a.cbz(X, true, r(4), miss);
+    a.b_cond(Cond::Ne, miss);
     a.emit_all(&[
         a::sub_imm(X, r(2), r(2), STRIDE, false),
         a::str(X, r(2), RUN, TOP),
@@ -156,7 +151,7 @@ pub(super) fn pop(a: &mut Asm, miss: Label) {
     ]);
 }
 
-pub(super) const SLOTS: usize = 1024;
+pub(super) const SLOTS: usize = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -177,4 +172,187 @@ pub(super) fn indirect(a: &mut Asm, miss: Label) {
     a.cbz(X, true, r(2), miss);
     a.cbz(X, false, r(3), miss);
     a.emit(a::br(r(3)));
+}
+
+/// A monomorphic counted call to a register-only leaf. Its only store is
+/// the return slot, so proving that slot private, readable, writable and
+/// disjoint from the target proves every paired RET for the whole slice.
+pub(super) struct CallLoop {
+    leaf: Vec<Instruction>,
+    dec: Instruction,
+    exit: u64,
+    counters: [usize; 3],
+}
+
+impl CallLoop {
+    pub fn discover(
+        memory: &mut adv_cpu_core::amd64::SparseMemory,
+        state: &adv_cpu_core::amd64::Amd64State,
+        call: &Instruction,
+        counters: impl FnOnce(u64, u64) -> Option<[usize; 3]>,
+    ) -> Option<Self> {
+        if call.mnemonic() != M::Call || memory.aperture().is_none() {
+            return None;
+        }
+        let source = match call.op0_kind() {
+            K::Register => call.op0_register(),
+            K::Memory
+                if call.memory_base().is_gpr64()
+                    && call.memory_index() == R::None
+                    && !matches!(call.memory_segment(), R::FS | R::GS) =>
+            {
+                call.memory_base()
+            }
+            _ => return None,
+        };
+        let base = state.regs[gpr(source).index];
+        let target = if call.op0_kind() == K::Memory {
+            let mut bytes = [0; 8];
+            memory
+                .read(base.wrapping_add(call.memory_displacement64()), &mut bytes)
+                .ok()?;
+            u64::from_le_bytes(bytes)
+        } else {
+            base
+        };
+        let tail = trace(memory, call.next_ip());
+        let [dec, jump] = tail.as_slice() else {
+            return None;
+        };
+        let ctr = dec.op0_register().full_register();
+        if dec.mnemonic() != M::Dec
+            || !ctr.is_gpr64()
+            || width(dec) < 32
+            || ctr == source
+            || ctr == R::RSP
+            || jump.mnemonic() != M::Jne
+            || jump.near_branch_target() != call.ip()
+        {
+            return None;
+        }
+        let counters = counters(target, call.next_ip())?;
+        let mut leaf = trace(memory, target);
+        let ret = leaf.pop()?;
+        if ret.mnemonic() != M::Ret || ret.op_count() != 0 || leaf.is_empty() {
+            return None;
+        }
+        for i in &leaf {
+            let dst = i.op0_register().full_register();
+            if !dst.is_gpr64()
+                || width(i) < 32
+                || [source, ctr, R::RSP].contains(&dst)
+                || !matches!(i.mnemonic(), M::Add | M::Sub | M::Inc | M::Dec)
+                || i.op_count() > 1 && matches!(i.op1_kind(), K::Memory | K::Register)
+            {
+                return None;
+            }
+        }
+        // Only the final carry survives the caller's decrement.
+        if let Some(n) = leaf
+            .iter()
+            .rposition(|i| matches!(i.mnemonic(), M::Add | M::Sub))
+            && leaf[n + 1..]
+                .iter()
+                .any(|i| i.op0_register().full_register() == leaf[n].op0_register().full_register())
+        {
+            return None;
+        }
+        Some(Self {
+            leaf,
+            dec: *dec,
+            exit: jump.next_ip(),
+            counters,
+        })
+    }
+
+    pub fn emit(&self, l: &mut super::lower::Lower<'_>, call: &Instruction, exit: Label) -> Label {
+        use super::abi::{BASE, EA, FUEL, PTR, imm, pinned};
+        use a::Size::W;
+        let fallback = l.a.label();
+        let count = self.leaf.len() as u32 + 4;
+        let size = if width(&self.dec) == 64 { X } else { W };
+        let ctr = pinned(gpr(self.dec.op0_register()).index);
+        l.a.emit(a::cmp_imm(X, FUEL, count, false));
+        l.a.b_cond(Cond::Lo, fallback);
+        l.a.cbz(size, false, ctr, fallback);
+        if call.op0_kind() == K::Memory {
+            l.address(call);
+            l.aperture(fallback);
+            // Both operands are eight bytes. Their starts must differ by
+            // at least eight in either direction, including across wrap.
+            l.a.emit_all(&[
+                a::sub(X, r(0), EA, RSP, Lsl, 0),
+                a::add_imm(X, r(0), r(0), 15, false),
+                a::cmp_imm(X, r(0), 14, false),
+            ]);
+            l.a.b_cond(Cond::Ls, fallback);
+            l.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+            l.access(a::ldr(X, NEXT, PTR, 0), 8);
+        } else {
+            l.read(gpr(call.op0_register()), NEXT);
+        }
+        imm(&mut l.a, r(0), self.leaf[0].ip());
+        l.a.emit(a::cmp(X, NEXT, r(0), Lsl, 0));
+        l.a.b_cond(Cond::Ne, fallback);
+        l.a.emit(a::subs_imm(X, EA, RSP, 8, false));
+        l.a.b_cond(Cond::Lo, fallback);
+        l.a.emit(a::tst_imm(X, EA, 7));
+        l.a.b_cond(Cond::Ne, fallback);
+        l.a.emit_all(&[
+            a::ldp(X, a::Index::Offset, r(1), r(2), RUN, LOW as i32),
+            a::cmp(X, EA, r(1), Lsl, 0),
+            a::ccmp(X, r(2), RSP, 0, Cond::Hs),
+        ]);
+        l.a.b_cond(Cond::Lo, fallback);
+        l.aperture(fallback);
+        imm(&mut l.a, r(0), call.next_ip());
+        l.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+        // A successful aligned store through the protected view also
+        // guarantees readability. A fault retries the ordinary CALL.
+        l.access(a::str(X, r(0), PTR, 0), 8);
+        imm(&mut l.a, r(0), u64::from(count));
+        l.a.emit_all(&[
+            a::mov(size, r(1), ctr),
+            a::udiv(X, NEXT, FUEL, r(0)),
+            a::cmp(X, NEXT, r(1), Lsl, 0),
+            a::csel(X, NEXT, NEXT, r(1), Cond::Lo),
+            a::msub(X, FUEL, NEXT, r(0), FUEL),
+            a::sub(size, ctr, ctr, NEXT, Lsl, 0),
+            a::ldr(X, r(1), RUN, offset_of!(Runtime, counters) as u32),
+            a::mvn(W, r(2), a::Reg::ZR),
+        ]);
+        for index in self.counters {
+            imm(&mut l.a, r(3), index as u64 * 4);
+            l.a.emit_all(&[
+                a::add(X, r(3), r(1), r(3), Lsl, 0),
+                a::ldr(W, r(4), r(3), 0),
+                a::add(X, r(4), r(4), NEXT, Lsl, 0),
+                a::cmp(X, r(4), r(2), Lsl, 0),
+                a::csel(W, r(4), r(4), r(2), Cond::Lo),
+                a::str(W, r(4), r(3), 0),
+            ]);
+        }
+        let head = l.a.label();
+        l.a.bind(head);
+        for op in &self.leaf {
+            l.fast_alu(op, false, false);
+        }
+        l.a.emit(a::subs_imm(X, NEXT, NEXT, 1, false));
+        l.a.b_cond(Cond::Ne, head);
+        if let Some(add) = self
+            .leaf
+            .iter()
+            .rev()
+            .find(|i| matches!(i.mnemonic(), M::Add | M::Sub))
+        {
+            l.materialize(add);
+        }
+        l.materialize(&self.dec);
+        imm(&mut l.a, NEXT, self.exit);
+        l.a.cbz(size, false, ctr, exit);
+        imm(&mut l.a, NEXT, call.ip());
+        l.a.b(exit);
+        l.a.bind(fallback);
+        fallback
+    }
 }

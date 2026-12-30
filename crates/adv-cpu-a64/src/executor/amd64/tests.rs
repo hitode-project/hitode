@@ -1826,3 +1826,614 @@ fn neon_rep_blocks_match_scalar_tails_overlap_direction_and_faults() {
         }
     }
 }
+
+// spec: A64F-FP-5
+#[test]
+fn packed_exponent_checks() {
+    for (double, op) in [(false, 0x58), (false, 0x59), (true, 0x58), (true, 0x59)] {
+        let bytes = [0x66, 0x0f, op, 0xc1, 0xcc];
+        for profile in profiles() {
+            let mut e = executor(&bytes[usize::from(!double)..]);
+            e.code.native.features = Some(profile);
+            let insns = crate::translate::front::amd64::trace(&mut e.memory, G);
+            let unit = super::tier1::compile(&insns, None, profile, false, 0, false);
+            let words = unit.offsets[1] - unit.offsets[0];
+            if profile == H::EMPTY {
+                assert!(words <= 18, "packed {double} {op:x}: {words}");
+            }
+            let (stride, sign, one, tiny, inf) = if double {
+                (
+                    8,
+                    1u64 << 63,
+                    1f64.to_bits(),
+                    1 << 52,
+                    f64::INFINITY.to_bits(),
+                )
+            } else {
+                (
+                    4,
+                    1 << 31,
+                    u64::from(1f32.to_bits()),
+                    1 << 23,
+                    u64::from(f32::INFINITY.to_bits()),
+                )
+            };
+            for mode in 0..16 {
+                for bits in [
+                    0,
+                    sign,
+                    1,
+                    tiny - 1,
+                    tiny,
+                    tiny + 1,
+                    inf,
+                    inf + 1,
+                    inf | sign,
+                    inf - 1,
+                ] {
+                    for lane in (0..16).step_by(stride) {
+                        e.state.rip = G;
+                        e.state.mxcsr = 0x1f80 | (mode & 7) << 13 | (mode >> 3) << 6;
+                        e.state.xmm[0] = [0; 16];
+                        e.state.xmm[0][lane..lane + stride]
+                            .copy_from_slice(&bits.to_le_bytes()[..stride]);
+                        for chunk in e.state.xmm[1].chunks_exact_mut(stride) {
+                            chunk.copy_from_slice(&one.to_le_bytes()[..stride]);
+                        }
+                        let mut expected = e.state.clone();
+                        expected.step(&mut e.memory).unwrap();
+                        let before = e.code.native.exact_values;
+                        assert_eq!(e.dispatch(1), None);
+                        assert_eq!(
+                            e.state, expected,
+                            "{profile} {double} {op:x} {lane} {mode} {bits:x}"
+                        );
+                        if bits & !sign == 0 {
+                            assert_eq!(before, e.code.native.exact_values);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const XADD: &[u8] = &[0xf0, 0x0f, 0xc1, 0x07, 0x48, 0xff, 0xc9, 0x75, 0xf7, 0xcc];
+
+const BENCH_ITERS: u64 = 10_000_000;
+
+fn measure_10m(
+    name: &str,
+    mut e: Amd64Executor,
+    reset: impl Fn(&mut SparseMemory),
+) -> Amd64Executor {
+    use adv_cpu_core::amd64::Backend64;
+    e.state.regs[1] = BENCH_ITERS;
+    let mut cpu = crate::amd64::Amd64Cpu::new(e.memory);
+    let mut times = Vec::new();
+    for frame in 0..70 {
+        cpu.executor.state = e.state.clone();
+        reset(&mut cpu.executor.memory);
+        let start = std::time::Instant::now();
+        let exit = cpu.run(None);
+        if frame >= 49 {
+            times.push(start.elapsed());
+        }
+        assert!(matches!(
+            exit,
+            Exit64::Fault(Fault64 {
+                kind: FaultKind64::Breakpoint,
+                ..
+            })
+        ));
+        assert_eq!(cpu.executor.state.regs[1], 0);
+    }
+    assert_eq!(cpu.interpreter_fallbacks(), 0);
+    assert_eq!(
+        cpu.executor.observed_entries()[0],
+        (GuestVa(G), 70 * BENCH_ITERS as u32)
+    );
+    times.sort_unstable();
+    eprintln!(
+        "{name} median {:?}, {} parallel iterations per run",
+        times[10],
+        cpu.offloaded_iterations() / 70
+    );
+    cpu.executor
+}
+
+// Independent vectors: load, multiply, add, store, advance both streams.
+const PACKED_MAP: &[u8] = &[
+    0x0f, 0x10, 6, 0x0f, 0x59, 0xc1, 0x0f, 0x58, 0xc2, 0x0f, 0x11, 7, 0x48, 0x83, 0xc6, 16, 0x48,
+    0x83, 0xc7, 16, 0x48, 0xff, 0xc9, 0x75, 0xe7, 0xcc,
+];
+
+// spec: A64F-FP-5, A64-AMD64-3
+#[test]
+fn serial_packed_map_checks_masks_and_keeps_sticky_flags() {
+    if !H::get().contains(H::AFP) {
+        return;
+    }
+    let mut e = stream_executor(PACKED_MAP, 1 << 20, 65);
+    let mut oracle = stream_executor(PACKED_MAP, 1 << 20, 65);
+    promote(&mut e, 8);
+    for masked in [true, false] {
+        for cpu in [&mut e, &mut oracle] {
+            cpu.state.rip = G;
+            cpu.state.regs[1] = 5;
+            cpu.state.regs[6] = DATA;
+            cpu.state.regs[7] = OUTPUT;
+            cpu.state.mxcsr = if masked { 0x5f80 } else { 0x1f00 };
+            cpu.state.xmm[1] = 1f32.to_le_bytes().repeat(4).try_into().unwrap();
+            cpu.state.xmm[2] = cpu.state.xmm[1];
+            cpu.memory
+                .write(DATA, &(f32::EPSILON / 2.).to_le_bytes())
+                .unwrap();
+        }
+        let checks = e.memory.lease_page_checks;
+        // Unmasked execution returns to the owner after the first MULPS.
+        compare_dispatch(&mut e, &mut oracle, 24, if masked { 24 } else { 2 });
+        assert_eq!(
+            e.memory.lease_page_checks - checks,
+            if masked { 2 } else { 0 }
+        );
+        let mut actual = [0; 48];
+        let mut expected = [0; 48];
+        e.memory.read(OUTPUT, &mut actual).unwrap();
+        oracle.memory.read(OUTPUT, &mut expected).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+// spec: A64F-FP-5, A64-AMD64-3, A64-AMD64-5
+#[test]
+#[ignore = "10M-iteration release benchmarks"]
+fn packed_fp_10m() {
+    // mulps xmm0,xmm1; addps xmm0,xmm2; dec rcx; jnz head
+    let serial = [
+        0x0f, 0x59, 0xc1, 0x0f, 0x58, 0xc2, 0x48, 0xff, 0xc9, 0x75, 0xf5, 0xcc,
+    ];
+    let lanes = |x: f32| -> [u8; 16] { x.to_le_bytes().repeat(4).try_into().unwrap() };
+    let scale = 0.999999f32;
+    let step = 0.1f32;
+    for (name, mul, add) in [("sse-fp-10M", 1., 1.), ("sse-fp-serial-10M", scale, step)] {
+        let mut e = executor(&serial);
+        e.state.xmm[1] = lanes(mul);
+        e.state.xmm[2] = lanes(add);
+        let e = measure_10m(name, e, |_| {});
+        let expected = (0..BENCH_ITERS).fold(0f32, |x, _| x * mul + add);
+        assert_eq!(e.state.xmm[0], lanes(expected));
+    }
+
+    let bytes = BENCH_ITERS * 16;
+    let mut e = stream_executor(PACKED_MAP, 1 << 29, 2 * bytes / 4096);
+    e.state.regs[7] = DATA + bytes;
+    e.state.xmm[1] = lanes(scale);
+    e.state.xmm[2] = lanes(step);
+    let inputs = (-640..640).map(|i| i as f32 / 7.);
+    let src: Vec<_> = inputs.clone().flat_map(f32::to_le_bytes).collect();
+    let dst: Vec<_> = inputs
+        .flat_map(|x| (x * scale + step).to_le_bytes())
+        .collect();
+    for offset in (0..bytes).step_by(src.len()) {
+        e.memory.write(DATA + offset, &src).unwrap();
+    }
+    let e = measure_10m("sse-fp-array-10M", e, |_| {});
+    let mut got = vec![0; dst.len()];
+    for offset in (0..bytes).step_by(dst.len()) {
+        e.memory.read(DATA + bytes + offset, &mut got).unwrap();
+        assert_eq!(got, dst);
+    }
+}
+
+fn check_xadd_code(e: &mut Amd64Executor, profile: H) {
+    let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+    for optimized in [false, true] {
+        let unit = super::tier1::compile(
+            &trace,
+            e.memory.aperture().map(Into::into),
+            profile,
+            optimized,
+            0,
+            false,
+        );
+        for word in unit.words {
+            // Load/store exclusive group (including CAS) and LSE atomic memory operations.
+            assert_ne!(word & 0x3f00_0000, 0x0800_0000);
+            assert_ne!(word & 0x3f20_0c00, 0x3820_0000);
+        }
+    }
+}
+
+// spec: A64-AMD64-3, A64-ISA-6
+#[test]
+#[ignore = "10M-iteration release benchmark"]
+fn private_xadd_10m() {
+    let mut e = executor(XADD);
+    check_xadd_code(&mut e, H::get());
+    e.state.regs[0] = 1;
+    e.state.regs[7] = DATA;
+    let e = measure_10m("lock-xadd-10M", e, |m| m.write(DATA, &[0; 4]).unwrap());
+    let (mut x, mut y) = (1u32, 0u32);
+    for _ in 0..BENCH_ITERS {
+        (x, y) = (y, x.wrapping_add(y));
+    }
+    let mut mem = [0; 4];
+    e.memory.read(DATA, &mut mem).unwrap();
+    assert_eq!(
+        (e.state.regs[0], u32::from_le_bytes(mem)),
+        (u64::from(x), y)
+    );
+}
+
+// spec: A64-AMD64-3, A64-ISA-6
+#[test]
+fn private_xadd_has_no_hardware_atomics() {
+    let code = XADD;
+    for profile in profiles() {
+        for shared in [false, true] {
+            let mut e = executor(code);
+            if shared {
+                e.memory.unmap(DATA, 4096).unwrap();
+                e.memory.map_shared(DATA, 4096, Prot::RW.into()).unwrap();
+            }
+            e.code.native.features = Some(profile);
+            check_xadd_code(&mut e, profile);
+            e.state.regs[7] = DATA;
+            e.state.regs[1] = 100;
+            e.state.regs[0] = u64::MAX;
+            let mut oracle = executor(code);
+            oracle.state = e.state.clone();
+            promote(&mut e, 3);
+            assert_eq!(e.dispatch(300), None);
+            for _ in 0..300 {
+                oracle.state.step(&mut oracle.memory).unwrap();
+            }
+            assert_eq!(e.state, oracle.state);
+            let mut expected = [0; 4];
+            let mut actual = [0; 4];
+            oracle.memory.read(DATA, &mut expected).unwrap();
+            e.memory.read(DATA, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+// spec: A64-AMD64-3
+#[test]
+fn loop_fault_recovers_carry_and_preserved_entry_flags() {
+    // mov eax,[rsi]; add rsi,4; dec rcx; jnz head
+    let code = [
+        0x8b, 6, 0x48, 0x83, 0xc6, 4, 0x48, 0xff, 0xc9, 0x75, 0xf5, 0xcc,
+    ];
+    let mut e = executor(&code);
+    e.state.regs[1] = 100;
+    e.state.regs[6] = DATA;
+    promote(&mut e, 4);
+    for completed in [0, 1, 3] {
+        e.state.rip = G;
+        e.state.rflags = 0xad7;
+        e.state.regs[6] = SP - completed * 4;
+        let mut expected = e.state.clone();
+        for _ in 0..completed * 4 {
+            expected.step(&mut e.memory).unwrap();
+        }
+        assert!(e.dispatch(100).is_some());
+        assert_eq!(e.state, expected);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn strip_exits_restore_pointers_and_flags() {
+    // mov eax,[rsi]; test eax,eax; jz exit; mov [rdi],eax
+    // add rsi,4; add rdi,4; dec ecx; jnz head
+    let code = [
+        0x8b, 6, 0x85, 0xc0, 0x74, 14, 0x89, 7, 0x48, 0x83, 0xc6, 4, 0x48, 0x83, 0xc7, 4, 0xff,
+        0xc9, 0x75, 0xec, 0xcc,
+    ];
+    let mut e = executor(&code);
+    e.state.regs[1] = 40;
+    e.state.regs[6] = DATA;
+    e.state.regs[7] = DATA + 4096;
+    e.memory.write(DATA, &[1; 160]).unwrap();
+    let initial = e.state.clone();
+    promote(&mut e, 8);
+    let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+    let unit = super::tier1::compile(
+        &trace,
+        e.memory.aperture().map(Into::into),
+        H::EMPTY,
+        true,
+        0,
+        false,
+    );
+    assert!(unit.strip.is_some());
+    for n in [0, 1, 7, 8, 39, 40] {
+        e.state = initial.clone();
+        e.state.rflags = 0xad7;
+        let mut oracle = executor(&code);
+        oracle.state = e.state.clone();
+        for cpu in [&mut e, &mut oracle] {
+            cpu.memory.write(DATA, &[1; 160]).unwrap();
+            cpu.memory.write(DATA + n * 4, &[0; 4]).unwrap();
+            cpu.memory.write(DATA + 4096, &[0; 160]).unwrap();
+        }
+        while oracle.state.rip != G + 20 {
+            oracle.state.step(&mut oracle.memory).unwrap();
+        }
+        assert_eq!(e.dispatch(320), None);
+        assert_eq!(e.state, oracle.state);
+        let mut actual = [0; 160];
+        let mut expected = [0; 160];
+        e.memory.read(DATA + 4096, &mut actual).unwrap();
+        oracle.memory.read(DATA + 4096, &mut expected).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+// spec: A64-AMD64-1, A64-AMD64-3
+#[test]
+fn indirect_leaf_checks_target_slot_and_fuel() {
+    for operand in [0x16, 0xd6] {
+        // nop; call [rsi] or rsi; dec rcx; jnz call; int3
+        // add edx,1; ret; sub edx,3; ret
+        let code = [
+            0x90, 0xff, operand, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xcc, 0x83, 0xc2, 1, 0xc3, 0x83,
+            0xea, 3, 0xc3,
+        ];
+        let mut e = executor(&code);
+        let mut oracle = executor(&code);
+        let redirect = |cpu: &mut Amd64Executor, target: u64| {
+            cpu.state.regs[6] = if operand == 0x16 { DATA } else { target };
+            cpu.memory.write(DATA, &target.to_le_bytes()).unwrap();
+        };
+        for cpu in [&mut e, &mut oracle] {
+            cpu.state.regs[1] = 9;
+            cpu.state.regs[2] = u32::MAX as u64 - 4;
+            redirect(cpu, G + 9);
+        }
+        for rip in [G + 9, G + 3, G + 1] {
+            assert_eq!(e.dispatch(32), None);
+            assert_eq!(e.state.rip, rip);
+        }
+        // Two spare instructions cannot enter another paired iteration.
+        assert_eq!(e.dispatch(22), None);
+        for _ in 0..26 {
+            oracle.state.step(&mut oracle.memory).unwrap();
+        }
+        assert_eq!(e.state, oracle.state);
+        assert_eq!(e.code.native.depth(), 0);
+        let mut slot = [0; 8];
+        e.memory.read(SP - 8, &mut slot).unwrap();
+        assert_eq!(u64::from_le_bytes(slot), G + 3);
+        for (at, n) in [(G + 1, 4), (G + 3, 5), (G + 9, 5)] {
+            assert!(e.observed_entries().contains(&(GuestVa(at), n)));
+        }
+        redirect(&mut e, G + 13);
+        assert_eq!(e.dispatch(32), None);
+        assert_eq!(e.state.rip, G + 13);
+        assert_eq!(e.code.native.depth(), 1);
+        assert_eq!(e.dispatch(2), None);
+        assert_eq!(e.state.rip, G + 3);
+        assert_eq!(e.code.native.depth(), 0);
+        redirect(&mut e, G + 9);
+        e.state.rip = G + 1;
+        e.memory
+            .protect(SP - 4096, 4096, Prot::READ.into())
+            .unwrap();
+        let before = e.state.clone();
+        assert!(e.dispatch(20).is_some());
+        assert_eq!(e.state, before);
+    }
+}
+
+fn compare_dispatch(e: &mut Amd64Executor, oracle: &mut Amd64Executor, fuel: u64, steps: u64) {
+    assert_eq!(e.dispatch(fuel), None);
+    for _ in 0..steps {
+        assert_eq!(
+            oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
+            None
+        );
+    }
+    assert_eq!(e.state, oracle.state);
+}
+
+// spec: A64-AMD64-3, A64-AMD64-5
+#[test]
+fn overlapping_copy_keeps_serial_strips_during_split_backoff() {
+    // mov eax,[rsi]; mov [rdi],eax; add rsi,4; add rdi,4; dec ecx; jnz head
+    let code = [
+        0x8b, 6, 0x89, 7, 0x48, 0x83, 0xc6, 4, 0x48, 0x83, 0xc7, 4, 0xff, 0xc9, 0x75, 0xf0, 0xcc,
+    ];
+    let mut e = stream_executor(&code, 1 << 20, 65);
+    let mut oracle = stream_executor(&code, 1 << 20, 65);
+    promote(&mut e, 6);
+    e.state = oracle.state.clone();
+    for cpu in [&mut e, &mut oracle] {
+        cpu.state.regs[7] = DATA + 4;
+        cpu.state.regs[1] = 4 * MAP_LEN;
+        cpu.memory.write(DATA, &42u32.to_le_bytes()).unwrap();
+    }
+    for _ in 0..4 {
+        let checks = e.memory.lease_page_checks;
+        compare_dispatch(&mut e, &mut oracle, 6 * MAP_LEN, 6 * MAP_LEN);
+        // The split rejects the dependence before leasing any page.
+        // Each serial strip leases 16 input pages and 17 output pages.
+        assert_eq!(e.memory.lease_page_checks - checks, 33);
+    }
+    assert_eq!(e.offloaded_loop_runs(), 0);
+    let mut got = vec![0; 65 * 4096];
+    let mut expected = got.clone();
+    e.memory.read(DATA, &mut got).unwrap();
+    oracle.memory.read(DATA, &mut expected).unwrap();
+    assert_eq!(got, expected);
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn strip_fuel_aperture_and_refused_output_page() {
+    let edge = G + (1 << 17);
+    let mut e = fill_executor(17, 1 << 17);
+    let mut oracle = stream_executor(FILL, 1 << 17, 17);
+    for cpu in [&mut e, &mut oracle] {
+        cpu.state.regs[1] = 8;
+        cpu.state.regs[7] = edge - 16;
+    }
+    // A partial budget, the last two aperture words, then sparse memory.
+    for (fuel, steps) in [(11, 8), (24, 8), (16, 16)] {
+        compare_dispatch(&mut e, &mut oracle, fuel, steps);
+    }
+    let mut actual = [0; 32];
+    let mut expected = [0; 32];
+    e.memory.read(edge - 16, &mut actual).unwrap();
+    oracle.memory.read(edge - 16, &mut expected).unwrap();
+    assert_eq!(actual, expected);
+
+    let page = edge - 4096;
+    for watched in [false, true] {
+        let mut e = fill_executor(17, 1 << 17);
+        let mut oracle = stream_executor(FILL, 1 << 17, 17);
+        for cpu in [&mut e, &mut oracle] {
+            cpu.state.regs[1] = 4;
+            cpu.state.regs[7] = page - 8;
+            if watched {
+                cpu.memory.watch_code(page, 4);
+            } else {
+                cpu.memory.protect(page, 4096, Prot::READ.into()).unwrap();
+            }
+        }
+        for _ in 0..8 {
+            oracle.state.step(&mut oracle.memory).unwrap();
+        }
+        let exit = oracle.tier0.step(&mut oracle.state, &mut oracle.memory);
+        let checks = e.memory.lease_page_checks;
+        assert_eq!(e.dispatch(16), exit);
+        assert_eq!(e.memory.lease_page_checks - checks, 2);
+        assert_eq!(e.state, oracle.state);
+        e.memory.read(page - 8, &mut actual).unwrap();
+        oracle.memory.read(page - 8, &mut expected).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+// spec: A64F-FP-5, A64-AMD64-3
+#[test]
+fn exact_simd_exit_recovers_deferred_loop_flags() {
+    // addps xmm0,[rsi]; add rsi,16; dec rcx; jnz head
+    let code = [
+        0x0f, 0x58, 6, 0x48, 0x83, 0xc6, 16, 0x48, 0xff, 0xc9, 0x75, 0xf4, 0xcc,
+    ];
+    let mut e = executor(&code);
+    e.code.native.features = Some(H::EMPTY);
+    e.state.regs[6] = DATA;
+    e.state.regs[1] = 33;
+    let initial = e.state.clone();
+    promote(&mut e, 4);
+    for completed in [0, 3] {
+        e.state = initial.clone();
+        e.state.rflags = 0xad7;
+        e.memory.write(DATA, &[0; 64]).unwrap();
+        e.memory
+            .write(DATA + 16 * completed, &1u32.to_le_bytes())
+            .unwrap();
+        let mut expected = e.state.clone();
+        for _ in 0..4 * completed + 1 {
+            expected.step(&mut e.memory).unwrap();
+        }
+        let exact = e.code.native.exact_values;
+        assert_eq!(e.dispatch(32), None);
+        assert_eq!(e.code.native.exact_values, exact + 1);
+        assert_eq!(e.state, expected);
+    }
+}
+
+// spec: A64F-FP-5, A64-ISA-4
+#[test]
+fn packed_subtraction_checks_special_sources_and_aliases() {
+    for double in [false, true] {
+        for operand in [0xc1, 0xc0, 0x06] {
+            // xmm1, xmm0, [rsi]
+            let code = [0x66, 0x0f, 0x5c, operand, 0xcc];
+            let mut e = executor(&code[usize::from(!double)..]);
+            e.code.native.features = Some(H::EMPTY);
+            e.state.regs[6] = DATA;
+            for bits in [1, 0x8000_0000u32, 0x7f80_0000, 0x7fc0_abcd] {
+                e.state.rip = G;
+                e.state.mxcsr = 0x1f80;
+                let mut src = [0; 16];
+                if double {
+                    e.state.xmm[0] = 1f64.to_le_bytes().repeat(2).try_into().unwrap();
+                    let bits = if bits == 1 {
+                        1
+                    } else {
+                        f64::from(f32::from_bits(bits)).to_bits()
+                    };
+                    src[8..].copy_from_slice(&bits.to_le_bytes());
+                } else {
+                    e.state.xmm[0] = 1f32.to_le_bytes().repeat(4).try_into().unwrap();
+                    src[12..].copy_from_slice(&bits.to_le_bytes());
+                }
+                if operand == 6 {
+                    e.memory.write(DATA, &src).unwrap();
+                } else {
+                    e.state.xmm[usize::from(operand == 0xc1)] = src;
+                }
+                let mut expected = e.state.clone();
+                expected.step(&mut e.memory).unwrap();
+                assert_eq!(e.dispatch(1), None);
+                assert_eq!(e.state, expected);
+            }
+        }
+    }
+}
+
+// spec: A64-AMD64-1, A64-CTL-10
+#[test]
+fn call_first_inlines_after_both_entries_and_rechecks_the_slot_leaf_and_tail() {
+    // call [rsi]; dec rcx; jnz head; int3; mov byte [rdi],0xcd
+    let code = [
+        0xff, 0x16, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xcc, 0xc6, 7, 0xcd,
+    ];
+    let leaf = G + 4096 + 16;
+    // Overwrite the target slot, the leaf immediate or the latch register.
+    for target in [SP - 8, leaf + 2, G + 4] {
+        let mut e = executor(&code);
+        let mut oracle = executor(&code);
+        for cpu in [&mut e, &mut oracle] {
+            cpu.state.regs[1] = 12;
+            cpu.state.regs[6] = DATA;
+            cpu.state.regs[7] = target;
+            cpu.state.regs[5] = 12;
+            cpu.memory.write(DATA, &leaf.to_le_bytes()).unwrap();
+            cpu.memory.write(leaf, &[0x83, 0xc2, 1, 0xc3]).unwrap();
+        }
+        // Install the call first. After its first return the next arrival
+        // must batch whole pairs, leaving two units of fuel unused.
+        for n in [1, 2, 2] {
+            compare_dispatch(&mut e, &mut oracle, n, n);
+        }
+        compare_dispatch(&mut e, &mut oracle, 12, 10);
+        assert_eq!(e.code.native.depth(), 0);
+        if target == SP - 8 {
+            for cpu in [&mut e, &mut oracle] {
+                cpu.state.regs[6] = SP - 8;
+                cpu.memory.write(SP - 8, &leaf.to_le_bytes()).unwrap();
+            }
+            // The next call must read the return RIP written by the first.
+            compare_dispatch(&mut e, &mut oracle, 6, 6);
+            assert_eq!(e.state.rip, G + 2);
+        } else {
+            e.state.rip = G + 8;
+            oracle.state.rip = G + 8;
+            compare_dispatch(&mut e, &mut oracle, 1, 1);
+            assert!(!e.code.native.ready(&e.memory, G));
+            e.state.rip = G;
+            oracle.state.rip = G;
+            for n in [1, 2, 2] {
+                compare_dispatch(&mut e, &mut oracle, n, n);
+            }
+            compare_dispatch(&mut e, &mut oracle, 12, 10);
+        }
+    }
+}

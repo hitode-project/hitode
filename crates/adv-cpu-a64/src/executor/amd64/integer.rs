@@ -1,5 +1,5 @@
 //! The memory commit precedes all register and flag effects of a locked op.
-//! The exclusive and LSE paths both leave the old memory value in x0.
+//! Private memory has a single writer. Shared pages use checked word atomics.
 use super::{
     abi::{EA, FLAGS, PTR, imm, pinned, r},
     lower::Lower,
@@ -12,7 +12,6 @@ use crate::{
     },
     translate::front::amd64::{Gpr, Instruction, K, M, gpr, width},
 };
-use adv_cpu_core::HostFeatures;
 
 pub(super) fn low(index: usize, bits: u32) -> Gpr {
     Gpr {
@@ -80,54 +79,10 @@ impl Lower<'_> {
         let op = i.mnemonic();
         let src = gpr(i.op1_register());
         self.address(i);
-        let checked = self.a.label();
-        let commit = self.a.label();
         self.read(src, r(1));
         if op == M::Cmpxchg {
             self.read(low(0, bits), r(3));
         }
-        if !self.elide && !self.proven(i, bytes) {
-            self.aperture(checked);
-        }
-        self.a.emit(a::add(X, PTR, super::abi::BASE, EA, Lsl, 0));
-        if bytes > 1 {
-            self.a.emit(a::and_imm(X, r(6), EA, (bytes - 1).into()));
-            self.a.cbz(X, true, r(6), checked);
-        }
-        let first = self.sites.len();
-        let fields = bytes.trailing_zeros() << 30 | PTR.number() << 5;
-        if self.features.contains(HostFeatures::LSE) {
-            let word = match op {
-                M::Cmpxchg => {
-                    self.a.emit(a::mov(X, r(0), r(3)));
-                    0x08e0_fc01
-                } // casal x0,x1
-                M::Xadd => 0x38e1_0000, // ldaddal x1,x0
-                _ => 0x38e1_8000,       // swpal x1,x0
-            };
-            self.access(fields | word, bytes);
-        } else {
-            let retry = self.a.label();
-            self.a.bind(retry);
-            self.access(fields | 0x085f_fc00, bytes); // ldaxr x0
-            match op {
-                M::Cmpxchg => self.a.emit_all(&[
-                    a::cmp(X, r(0), r(3), Lsl, 0),
-                    a::csel(X, r(2), r(1), r(0), Cond::Eq),
-                ]),
-                M::Xadd => self.a.emit(a::add(X, r(2), r(0), r(1), Lsl, 0)),
-                _ => self.a.emit(a::mov(X, r(2), r(1))),
-            }
-            self.access(fields | 0x0806_fc02, bytes); // stlxr w6,x2
-            self.a.cbz(W, true, r(6), retry);
-        }
-        for site in &mut self.sites[first..] {
-            site.checked = Some(checked);
-        }
-        self.a.b(commit);
-        self.a.bind(checked);
-        // A soft aperture page or unaligned access has no exclusive
-        // instruction. Complete the write cycle under the single owner.
         self.memory(r(0), bytes, false, self.proven(i, bytes));
         match op {
             M::Cmpxchg => self.a.emit_all(&[
@@ -138,7 +93,6 @@ impl Lower<'_> {
             _ => self.a.emit(a::mov(X, r(2), r(1))),
         }
         self.memory(r(2), bytes, true, self.proven(i, bytes));
-        self.a.bind(commit);
         if op == M::Cmpxchg {
             let equal = self.a.label();
             self.a.emit(a::cmp(X, r(0), r(3), Lsl, 0));

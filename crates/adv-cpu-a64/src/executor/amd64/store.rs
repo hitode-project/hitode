@@ -28,14 +28,20 @@ enum Promotion {
     None,
     Counting { hits: u8, insns: Vec<Instruction> },
     Pending(u64),
+    AwaitCall { leaf: u64, continuation: u64 },
+}
+
+struct Region {
+    root: usize,
+    strip: Option<super::strip::Strip>,
+    plan: Option<OffloadPlan>,
 }
 
 struct Entry {
     root: usize,
     counter: usize,
     body: usize,
-    region: Option<usize>,
-    plan: Option<Box<OffloadPlan>>,
+    region: Option<Box<Region>>,
     promotion: Promotion,
     count: u64,
     checked: bool,
@@ -195,8 +201,11 @@ impl Store {
             };
             cache.sync();
             entry.promotion = Promotion::None;
-            entry.region = Some(root);
-            entry.plan = result.plan;
+            entry.region = Some(Box::new(Region {
+                root,
+                strip: result.unit.strip,
+                plan: result.plan,
+            }));
             self.async_tier2_compilations += 1;
         }
     }
@@ -214,10 +223,11 @@ impl Store {
     fn place(
         &mut self,
         memory: &mut SparseMemory,
-        rip: u64,
+        state: &Amd64State,
         checked: bool,
         fuel: u64,
     ) -> Option<()> {
+        let rip = state.rip;
         let mut insns = trace(memory, rip);
         let prefix = insns.len() as u64 > fuel;
         insns.truncate(fuel as usize);
@@ -235,20 +245,40 @@ impl Store {
             .entries
             .get(&rip)
             .map_or(self.counters.len(), |e| e.counter);
-        let unit = tier1::compile(
+        let mut promotion = Promotion::None;
+        let calls = if !checked && !prefix && insns.len() == 1 {
+            super::shadow::CallLoop::discover(memory, state, &insns[0], |leaf, continuation| {
+                if let (Some(callee), Some(tail)) =
+                    (self.entries.get(&leaf), self.entries.get(&continuation))
+                {
+                    Some([counter, callee.counter, tail.counter])
+                } else {
+                    // Only the first placement can defer. A changed target on
+                    // the retry settles on an ordinary indirect call.
+                    if !self.entries.contains_key(&rip) {
+                        promotion = Promotion::AwaitCall { leaf, continuation };
+                    }
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let unit = tier1::compile_site(
             &insns,
             memory.aperture().map(Into::into),
             self.features.unwrap_or_else(HostFeatures::get),
             false,
             counter,
             checked || prefix,
+            calls,
         );
         let cache = self.cache.as_mut()?;
         let Some(root) = append(cache, &mut self.sites, &unit) else {
             self.clear();
-            self.place(memory, rip, checked, u64::MAX)?;
+            self.place(memory, state, checked, u64::MAX)?;
             if prefix {
-                self.place(memory, rip, true, fuel)?;
+                self.place(memory, state, true, fuel)?;
             }
             return Some(());
         };
@@ -275,11 +305,10 @@ impl Store {
             self.compiler = Compiler64::new().ok();
         }
         let count = insns.len() as u64;
-        let promotion = if candidate && self.compiler.is_some() {
-            Promotion::Counting { hits: 0, insns }
-        } else {
-            Promotion::None
-        };
+        if candidate && self.compiler.is_some() {
+            promotion = Promotion::Counting { hits: 0, insns };
+        }
+        let waiting = matches!(promotion, Promotion::AwaitCall { .. });
         if counter == self.counters.len() {
             self.counters.push(0);
         }
@@ -290,7 +319,6 @@ impl Store {
                 counter,
                 body,
                 region: None,
-                plan: None,
                 promotion,
                 count,
                 checked,
@@ -306,13 +334,17 @@ impl Store {
                 veneer: root + l.veneer,
                 call: l.call,
             };
-            if let Some(target) = self.entries.get(&l.target) {
+            // Keep the backedge with the owner until the call has its
+            // counters. The retry links both old and new arrivals.
+            if let Some(target) = self.entries.get(&l.target)
+                && !matches!(target.promotion, Promotion::AwaitCall { .. })
+            {
                 link(cache, patch, target.body)
             } else {
                 self.incoming.entry(l.target).or_default().push(patch)
             }
         }
-        if let Some(incoming) = self.incoming.remove(&rip) {
+        if !waiting && let Some(incoming) = self.incoming.remove(&rip) {
             for patch in incoming {
                 link(cache, patch, body)
             }
@@ -337,10 +369,19 @@ impl Store {
         }
         self.drain();
         let rip = state.rip;
-        if let Some(entry) = self.entries.get_mut(&rip)
-            && let (Some(root), Some(plan)) = (entry.region, &mut entry.plan)
+        let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
+        let Some(Entry {
+            region: Some(region),
+            counter,
+            ..
+        }) = self.entries.get_mut(&rip)
+        else {
+            return self.serial(memory, state, fuel);
+        };
+        let counter = *counter;
+        if let Some(plan) = &mut region.plan
             && let Some(outcome) = plan.run(
-                root,
+                (region.root, region.strip.as_ref().map(|s| s.offset)),
                 memory,
                 state,
                 limit.unwrap_or(u64::MAX),
@@ -352,8 +393,7 @@ impl Store {
                 Outcome::Complete(n) => {
                     self.offloaded_loop_runs += 1;
                     self.offloaded_iterations += n;
-                    self.counters[entry.counter] =
-                        self.counters[entry.counter].saturating_add(n as u32);
+                    self.counters[counter] = self.counters[counter].saturating_add(n as u32);
                 }
                 Outcome::Replay(round) => {
                     // A non-AFP value exit is possible only when no input
@@ -370,21 +410,32 @@ impl Store {
             }
             return Run::Complete;
         }
-        self.serial(
-            memory,
-            state,
-            limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE)),
-        )
+        if let Some(strip) = &region.strip
+            && !region.plan.as_ref().is_some_and(OffloadPlan::lease_backoff)
+            && let Some(iterations) = strip.run(region.root, memory, state, fuel)
+        {
+            self.counters[counter] =
+                self.counters[counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
+            return Run::Complete;
+        }
+        self.serial(memory, state, fuel)
     }
 
     fn serial(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
         let rip = state.rip;
-        if !self.entries.contains_key(&rip) && self.place(memory, rip, false, u64::MAX).is_none() {
+        let place = match self.entries.get(&rip).map(|entry| &entry.promotion) {
+            None => true,
+            Some(Promotion::AwaitCall { leaf, continuation }) => {
+                self.entries.contains_key(leaf) && self.entries.contains_key(continuation)
+            }
+            _ => false,
+        };
+        if place && self.place(memory, state, false, u64::MAX).is_none() {
             return Run::Interpret;
         }
         let prefix = fuel < self.entries[&rip].count;
         if prefix && !self.prefixes.contains_key(&(rip, fuel)) {
-            self.place(memory, rip, true, fuel)
+            self.place(memory, state, true, fuel)
                 .expect("existing executable prefix");
         }
         if self.fibers.is_empty() {
@@ -414,7 +465,7 @@ impl Store {
         let root = if prefix {
             self.prefixes[&(rip, fuel)]
         } else {
-            entry.region.unwrap_or(entry.root)
+            entry.region.as_ref().map_or(entry.root, |r| r.root)
         };
         // SAFETY: a synchronized root with the entry ABI emitted by abi::enter.
         // Store, lease, shadow slots and fault sites are pinned until return.
@@ -444,7 +495,7 @@ impl Store {
         fiber.finish(runtime);
         if result == abi::GUARD {
             if !self.entries[&state.rip].checked {
-                self.place(memory, state.rip, true, u64::MAX)
+                self.place(memory, state, true, u64::MAX)
                     .expect("guarded executable entry");
             }
             return if remaining == fuel {
@@ -453,7 +504,7 @@ impl Store {
                 Run::Complete
             };
         }
-        if entry.region == Some(root) {
+        if entry.region.as_ref().is_some_and(|r| r.root == root) {
             let iterations = (fuel - remaining) / entry.count;
             self.counters[entry.counter] =
                 self.counters[entry.counter].saturating_add(iterations.min(u32::MAX as u64) as u32);

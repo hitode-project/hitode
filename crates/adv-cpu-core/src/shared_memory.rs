@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 // accessors use aligned AtomicU32, even single-byte callbacks and edge stores:
 // overlapping mixed-width atomic reads/writes would be undefined behavior.
 // Edges extract bytes or update masked lanes with a word RMW, preserving their
-// neighbours. Four-byte relaxed loads support read-only mappings; no ordinary
+// neighbours. Release stores publish prior writes to an acquiring reader. No
 // Rust reference to shared bytes is formed. Guest machine code and external
 // mappings follow the OS shared-memory contract, outside Rust's access model.
 #[inline]
@@ -19,7 +19,7 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
     if edge != 0 && !out.is_empty() {
         let count = (4 - edge).min(out.len());
         // SAFETY: caller supplies the live, padded mapping described above.
-        let value = unsafe { (&*source.sub(edge).cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let value = unsafe { (&*source.sub(edge).cast::<AtomicU32>()).load(Ordering::Acquire) };
         copy_edge(value, edge, &mut out[..count]);
         source = unsafe { source.add(count) };
         out = &mut out[count..];
@@ -27,7 +27,7 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
     while out.len() >= 4 {
         // SAFETY: aligned shared word; caller output is ordinary, disjoint memory.
         unsafe {
-            let value = (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed);
+            let value = (&*source.cast::<AtomicU32>()).load(Ordering::Acquire);
             out.as_mut_ptr().cast::<u32>().write_unaligned(value);
             source = source.add(4);
         }
@@ -35,7 +35,7 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
     }
     if !out.is_empty() {
         // SAFETY: the final aligned word lies in the mapping's host-page padding.
-        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Acquire) };
         copy_edge(value, 0, out);
     }
 }
@@ -61,10 +61,10 @@ pub(crate) unsafe fn atomic_store(mut destination: *mut u8, mut input: &[u8]) {
         if count == 4 {
             atom.store(
                 u32::from_ne_bytes(input[..4].try_into().unwrap()),
-                Ordering::Relaxed,
+                Ordering::Release,
             );
         } else {
-            let _ = atom.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            let _ = atom.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 let mut bytes = old.to_ne_bytes();
                 bytes[edge..edge + count].copy_from_slice(&input[..count]);
                 Some(u32::from_ne_bytes(bytes))

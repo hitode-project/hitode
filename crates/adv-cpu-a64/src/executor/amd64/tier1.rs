@@ -27,6 +27,7 @@ pub(super) struct Link {
 
 pub(super) struct Unit {
     pub words: Vec<u32>,
+    pub strip: Option<super::strip::Strip>,
     #[cfg(test)]
     pub offsets: Vec<usize>,
     pub entry: usize,
@@ -167,6 +168,18 @@ pub(super) fn compile(
     counter: usize,
     checked: bool,
 ) -> Unit {
+    compile_site(insns, window, features, optimize, counter, checked, None)
+}
+
+pub(super) fn compile_site(
+    insns: &[Instruction],
+    window: Option<Window>,
+    features: adv_cpu_core::HostFeatures,
+    optimize: bool,
+    counter: usize,
+    checked: bool,
+    calls: Option<shadow::CallLoop>,
+) -> Unit {
     let mut proof = Proof::new(
         insns,
         window.is_some() && !checked && tier2::balanced_joins(insns),
@@ -187,13 +200,29 @@ pub(super) fn compile(
         rip: insns[0].ip(),
         elide: false,
         fp_armed: false,
+        fp_bounds: false,
+        fp_discards: vec![],
         stack_offset: None,
         dead_flags: false,
         zero_upper: 0,
         features,
     };
+    let mut recoveries = Vec::new();
+    if let Some(calls) = calls {
+        let fallback = calls.emit(&mut l, &insns[0], exit);
+        recoveries.resize(l.sites.len(), fallback);
+    }
     let (written, zero_upper) = gpr_facts(insns);
-    let demands = flags::analyze(insns, optimize);
+    let mut demands = flags::analyze(insns, optimize);
+    let deferred = if optimize {
+        flags::deferred_prefix(insns, &mut demands)
+    } else {
+        0
+    };
+    let remaining = offset_of!(shadow::Runtime, remaining) as u32;
+    if deferred != 0 {
+        l.a.emit(a::str(X, FUEL, RUN, remaining));
+    }
     let mut taken_flags = Vec::new();
     let latch = demands.last().unwrap();
     let lazy_latch = optimize
@@ -210,15 +239,15 @@ pub(super) fn compile(
     if insns.iter().any(super::fp::needs_control) {
         super::fp::preheader(&mut l.a, (!checked).then_some(slow));
         l.fp_armed = !checked;
+        super::fp::hoist_bounds(&mut l, insns);
     }
     let head = l.a.label();
     l.a.bind(head);
     if optimize {
-        l.a.emit(a::cmp_imm(X, FUEL, count, false));
-        l.a.b_cond(Cond::Lo, if lazy_latch { loop_stop } else { exhausted });
-    }
-    l.a.emit(a::sub_imm(X, FUEL, FUEL, count, false));
-    if !optimize {
+        l.a.emit(a::subs_imm(X, FUEL, FUEL, count, false));
+        l.a.b_cond(Cond::Lo, loop_stop);
+    } else {
+        l.a.emit(a::sub_imm(X, FUEL, FUEL, count, false));
         // One slot per guest entry, shared by linked arrivals and both tiers.
         // The owner freezes the table until all native code has returned.
         l.a.emit(a::ldr(
@@ -243,7 +272,6 @@ pub(super) fn compile(
     }
     let mut edges = Vec::new();
     let mut stops = vec![(slow, l.rip, abi::GUARD), (exhausted, l.rip, 0)];
-    let mut recoveries = Vec::new();
     let labels: Vec<_> = insns.iter().map(|_| l.a.label()).collect();
     #[cfg(test)]
     let mut offsets = Vec::new();
@@ -346,7 +374,7 @@ pub(super) fn compile(
                     l.a.b_cond(condition, dest);
                 }
                 if demand.fallthrough {
-                    l.materialize(&insns[n - 1], demands[n].zero_branch);
+                    l.recover(insns, n, demands[n]);
                 }
             }
             _ if let Some(cond) = demand.condition => {
@@ -365,7 +393,7 @@ pub(super) fn compile(
                     }
                 }
                 if demand.fallthrough {
-                    l.materialize(&insns[n - 1], demands[n].zero_branch);
+                    l.recover(insns, n, demands[n]);
                 }
             }
             _ if skip => {
@@ -528,6 +556,9 @@ pub(super) fn compile(
             }
             _ => l.scalar(i),
         }
+        if i.has_lock_prefix() || i.mnemonic() == M::Xchg && i.op0_kind() == K::Memory {
+            l.accesses.last_mut().unwrap().locked = true;
+        }
         recoveries.extend((sites..l.sites.len()).map(|_| l.slow));
     }
     #[cfg(test)]
@@ -547,7 +578,7 @@ pub(super) fn compile(
     for (cold, n, to) in taken_flags {
         l.a.bind(cold);
         if demands[n].taken {
-            l.materialize(&insns[n - 1], demands[n].zero_branch);
+            l.recover(insns, n, demands[n]);
         }
         if let Some(to) = to {
             l.a.b(to)
@@ -555,9 +586,13 @@ pub(super) fn compile(
             edge(&mut l.a, &mut edges, insns[n].near_branch_target(), false)
         }
     }
-    if lazy_latch {
+    if optimize {
         l.a.bind(loop_stop);
-        l.materialize(&insns[insns.len() - 2], latch.zero_branch);
+        // Refund the iteration that could not start.
+        l.a.emit(a::add_imm(X, FUEL, FUEL, count, false));
+        if lazy_latch {
+            l.recover(insns, insns.len() - 1, *latch);
+        }
         l.a.b(exhausted);
     }
     let mut links = vec![];
@@ -577,6 +612,19 @@ pub(super) fn compile(
     }
     for (label, rip, replay) in stops {
         l.a.bind(label);
+        if replay & (abi::REPLAY | abi::SIMD_VALUE) != 0
+            && insns[..deferred].iter().any(|i| i.ip() == rip)
+        {
+            let first = l.a.label();
+            l.a.emit_all(&[
+                a::ldr(X, r(3), RUN, remaining),
+                a::add_imm(X, r(4), FUEL, count, false),
+                a::cmp(X, r(3), r(4), Lsl, 0),
+            ]);
+            l.a.b_cond(Cond::Eq, first);
+            l.recover(insns, insns.len() - 1, *latch);
+            l.a.bind(first);
+        }
         imm(&mut l.a, NEXT, rip);
         if replay != 0 {
             imm(&mut l.a, r(0), replay);
@@ -584,6 +632,11 @@ pub(super) fn compile(
         } else {
             l.a.b(exit)
         }
+    }
+    for (discard, exact) in std::mem::take(&mut l.fp_discards) {
+        l.a.bind(discard);
+        l.a.emit(a::msr_fpsr(r(5)));
+        l.a.b(exact);
     }
     l.cold_memory(exit);
     for (site, label) in l.sites.iter_mut().zip(recoveries) {
@@ -606,7 +659,13 @@ pub(super) fn compile(
     ));
     super::fp::restore(&mut l.a);
     abi::leave(&mut l.a);
+    let strip = if optimize {
+        super::strip::Strip::compile(&mut l, insns)
+    } else {
+        None
+    };
     Unit {
+        strip,
         words: l.a.finish(),
         #[cfg(test)]
         offsets,

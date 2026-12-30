@@ -33,6 +33,7 @@ pub(super) struct Demand {
     pub condition: Option<Cond>,
     pub zero_branch: bool,
     pub taken: bool,
+    pub carry: Option<usize>,
     pub fallthrough: bool,
 }
 
@@ -135,6 +136,22 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
                 continue;
             }
         }
+        // A following INC/DEC consumes only CF from the previous sum.
+        // The producer can be inverted while its result is still live.
+        let carry = n.checked_sub(1).filter(|&prev| {
+            let add = &insns[prev];
+            matches!(i.mnemonic(), M::Inc | M::Dec)
+                && j.is_jcc_short_or_near()
+                && !target.contains(&Some(n))
+                && matches!(add.mnemonic(), M::Add | M::Sub)
+                && reversible(add)
+                && add.op0_register().full_register() != i.op0_register().full_register()
+        });
+        if let Some(prev) = carry {
+            plan[prev].dead = true;
+        }
+        let defs = if carry.is_some() { ALL } else { defs };
+        let fallthrough = live[n + 2] & defs != 0;
         let taken = j.is_jcc_short_or_near()
             && target[n + 1].is_none_or(|to| (to <= n && !optimize) || live[to] & defs != 0);
         let zero_branch = j.is_jcc_short_or_near()
@@ -152,11 +169,60 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
             condition: Some(c),
             zero_branch,
             taken,
+            carry,
             fallthrough,
             ..Demand::default()
         };
     }
     plan
+}
+
+fn reversible(i: &Instruction) -> bool {
+    i.op0_kind() == K::Register
+        && width(i) >= 32
+        && match i.mnemonic() {
+            M::Inc | M::Dec => true,
+            M::Add | M::Sub => !matches!(i.op1_kind(), K::Register | K::Memory),
+            _ => false,
+        }
+}
+
+/// A backedge may carry a recipe through faulting loads and FP operations
+/// until the next complete definition. No arrival may clobber its inputs.
+pub(super) fn deferred_prefix(insns: &[Instruction], plan: &mut [Demand]) -> usize {
+    let last = insns.len() - 1;
+    let branch = plan[last];
+    if branch.condition.is_none()
+        || !branch.taken
+        || !insns[last].is_jcc_short_or_near()
+        || !reversible(&insns[last - 1])
+    {
+        return 0;
+    }
+    let start = branch.carry.unwrap_or(last - 1);
+    let prefix = &insns[..start];
+    if prefix.iter().any(|i| {
+        i.rflags_read() & ALL != 0
+            || i.rflags_modified() & ALL != 0
+            || i.op0_kind() == K::Memory
+            || i.is_string_instruction()
+            || !matches!(
+                i.mnemonic(),
+                M::Mov | M::Movzx | M::Movsx | M::Movsxd | M::Nop
+            ) && adv_cpu_core::amd64::SimdValue::decode(i).is_none()
+    }) {
+        return 0;
+    }
+    let (written, _) = crate::translate::front::amd64::gpr_facts(prefix);
+    if insns[start..last]
+        .iter()
+        .any(|i| written & (1 << gpr(i.op0_register()).index) != 0)
+    {
+        return 0;
+    }
+    plan[last].taken = false;
+    plan[last].zero_branch = matches!(branch.condition, Some(Cond::Eq | Cond::Ne));
+    start
 }
 
 impl Lower<'_> {
@@ -171,7 +237,7 @@ impl Lower<'_> {
             return;
         }
         let z = if compare { Reg::ZR } else { x };
-        if save && !compare {
+        if save && !compare && !reversible(i) {
             self.a.emit(a::mov(size, r(0), x));
         }
         let sub = matches!(op, M::Sub | M::Dec | M::Cmp);
@@ -216,20 +282,17 @@ impl Lower<'_> {
         }
     }
 
-    pub fn materialize(&mut self, i: &Instruction, zero_branch: bool) {
+    pub fn recover(&mut self, insns: &[Instruction], n: usize, demand: Demand) {
+        if let Some(prev) = demand.carry {
+            self.materialize(&insns[prev]);
+        }
+        self.materialize(&insns[n - 1]);
+    }
+
+    pub fn materialize(&mut self, i: &Instruction) {
         self.dead_flags = false;
         if matches!(i.mnemonic(), M::Cmp | M::Test) {
             self.read(gpr(i.op0_register()), r(0));
-        } else if zero_branch {
-            // SUB/DEC kept no saved operand on the hot edge.
-            let size = if width(i) == 64 { X } else { W };
-            self.a.emit(a::add_imm(
-                size,
-                r(0),
-                abi::pinned(gpr(i.op0_register()).index),
-                1,
-                false,
-            ));
         }
         if matches!(i.mnemonic(), M::Inc | M::Dec) {
             imm(&mut self.a, r(1), 1);
@@ -237,6 +300,22 @@ impl Lower<'_> {
             self.a.emit(a::mov(X, r(1), r(0)));
         } else {
             self.source(i, 1, r(1));
+        }
+        if reversible(i) {
+            let size = if width(i) == 64 { X } else { W };
+            let adjust = if matches!(i.mnemonic(), M::Add | M::Inc) {
+                a::sub
+            } else {
+                a::add
+            };
+            self.a.emit(adjust(
+                size,
+                r(0),
+                abi::pinned(gpr(i.op0_register()).index),
+                r(1),
+                Lsl,
+                0,
+            ));
         }
         self.alu(i.mnemonic(), width(i));
     }
