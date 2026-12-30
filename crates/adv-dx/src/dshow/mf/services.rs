@@ -120,17 +120,14 @@ fn service(env: &mut Env<'_>, id: u32, graph: u32) -> u32 {
     let face = match service {
         evr::MR_VIDEO_RENDER_SERVICE | evr::MR_VIDEO_MIXER_SERVICE if graph != 0 => {
             return video::renderer(env, graph)
-                .map_or(UNSUPPORTED, |renderer| evr::get_service(env, renderer));
+                .map_or(E_NOINTERFACE, |renderer| evr::get_service(env, renderer));
         }
-        POLICY if audio() => VOLUME,
-        STREAM if audio() => CHANNELS,
+        POLICY if audio() && iid == INTERFACES[VOLUME].1 => VOLUME,
+        STREAM if audio() && iid == INTERFACES[CHANNELS].1 => CHANNELS,
         RATE_SERVICE if iid == INTERFACES[SUPPORT].1 => SUPPORT,
-        RATE_SERVICE => RATE,
-        _ => return UNSUPPORTED,
+        RATE_SERVICE if iid == INTERFACES[RATE].1 || iid == adv_os::com::IUNKNOWN => RATE,
+        _ => return E_NOINTERFACE,
     };
-    if iid != adv_os::com::IUNKNOWN && iid != INTERFACES[face].1 {
-        return E_NOINTERFACE;
-    }
     give(env, id, face, out)
 }
 
@@ -205,14 +202,18 @@ pub(super) fn call(env: &mut Env<'_>, id: u32, face: usize, slot: usize) -> Outc
     let hr = match face {
         SERVICE => service(env, id, graph),
         CLOCK => {
+            let phase = session(env, id).phase;
+            let no_time_source = matches!(phase, Phase::Empty | Phase::Ready);
             let now = env.sys.clock.now_us() as i64 * 10;
-            let time = if graph == 0 {
+            let time = if graph == 0 || matches!(phase, Phase::Stopped | Phase::Ended) {
                 0
             } else {
                 graph::stream_position(env, graph)
             };
             match slot {
-                3 => write_word(env, env.arg(1), 2),
+                3 if no_time_source => CLOCK_NO_TIME_SOURCE,
+                3 => write_word(env, env.arg(1), 0x0a),
+                4 if no_time_source => CLOCK_NO_TIME_SOURCE,
                 4 => {
                     if write_i64(env, env.arg(2), time) && write_i64(env, env.arg(3), now) {
                         S_OK
@@ -225,7 +226,7 @@ pub(super) fn call(env: &mut Env<'_>, id: u32, face: usize, slot: usize) -> Outc
                     write_word(env, env.arg(1), key)
                 }
                 6 => {
-                    let state = match session(env, id).phase {
+                    let state = match phase {
                         Phase::Running => 1,
                         Phase::Paused => 3,
                         Phase::Empty | Phase::Ready => 0,
@@ -233,11 +234,11 @@ pub(super) fn call(env: &mut Env<'_>, id: u32, face: usize, slot: usize) -> Outc
                     };
                     write_word(env, env.arg(2), state)
                 }
+                7 if no_time_source => CLOCK_NO_TIME_SOURCE,
                 7 => {
                     // MFCLOCK_PROPERTIES uses eight-byte alignment for QWORDs.
                     let mut props = [0u8; 48];
-                    props[..8].copy_from_slice(&10_000_000u64.to_le_bytes());
-                    props[24..28].copy_from_slice(&2u32.to_le_bytes());
+                    props[24..28].copy_from_slice(&1u32.to_le_bytes());
                     props[32..40].copy_from_slice(&10_000_000u64.to_le_bytes());
                     if env.cpu.write(env.arg(1), &props).is_ok() {
                         S_OK
@@ -245,6 +246,7 @@ pub(super) fn call(env: &mut Env<'_>, id: u32, face: usize, slot: usize) -> Outc
                         E_POINTER
                     }
                 }
+                10 if no_time_source => CLOCK_NO_TIME_SOURCE,
                 10 => {
                     if write_i64(env, env.arg(1), time) {
                         S_OK
@@ -277,7 +279,7 @@ pub(super) fn call(env: &mut Env<'_>, id: u32, face: usize, slot: usize) -> Outc
             if f32::from_bits(env.arg(2)) != 1.0 {
                 UNSUPPORTED_RATE
             } else {
-                events::post(env, id, events::Event::Simple(108));
+                events::post(env, id, events::Event::Rate(1.0f32.to_bits()));
                 S_OK
             }
         }
@@ -287,14 +289,25 @@ pub(super) fn call(env: &mut Env<'_>, id: u32, face: usize, slot: usize) -> Outc
             }
             write_word(env, env.arg(2), 1f32.to_bits())
         }
-        SUPPORT => {
+        SUPPORT if slot == 5 => {
             if env.arg(3) != 0 {
                 let _ = write_word(env, env.arg(3), 1f32.to_bits());
             }
-            if (slot == 5 && f32::from_bits(env.arg(2)) != 1.) || (slot != 5 && env.arg(1) != 0) {
-                UNSUPPORTED_RATE
-            } else {
+            if f32::from_bits(env.arg(2)) == 1.0 {
                 S_OK
+            } else if graph == 0 {
+                INVALID
+            } else {
+                UNSUPPORTED_RATE
+            }
+        }
+        SUPPORT => {
+            if env.arg(3) == 0 {
+                E_POINTER
+            } else if env.arg(1) != 0 {
+                REVERSE_UNSUPPORTED
+            } else {
+                write_word(env, env.arg(3), 1f32.to_bits())
             }
         }
         _ => E_NOTIMPL,

@@ -19,7 +19,7 @@ pub(in crate::dshow) fn ended(e: &mut Env<'_>) -> bool {
     assert_eq!(s.phase, Phase::Ended);
     assert_eq!(
         s.events,
-        [Event::Simple(211), Event::Simple(107), Event::Topology(400)]
+        [Event::Simple(211), Event::Topology(400), Event::Simple(107)]
     );
     true
 }
@@ -135,16 +135,24 @@ fn clock_commands_wait_behind_topology_and_shutdown_closes_admission() {
 
 // spec: MEDIA-MF-3
 #[test]
-fn session_identity_excludes_services_and_rate_service_accepts_iunknown() {
+fn session_identity_matches_windows_and_services_report_e_nointerface() {
     let mut m = fixture();
     let (key, iid, out) = (DATA + 64, DATA + 80, DATA + 96);
-    for &(_, value, _) in &INTERFACES[CLOCK..] {
+    for &(_, value, _) in &INTERFACES[CLOCK..RATE] {
         write_guid(&mut env(&mut m), iid, &value).unwrap();
         assert_eq!(
             handle(&mut m, "mf.dll", "IMFMediaSession::0", &[DATA, iid, out]),
             E_NOINTERFACE
         );
         assert_eq!(m.cpu.read_u32(out).unwrap(), 0);
+    }
+    for (face, &(_, value, _)) in [(RATE, &INTERFACES[RATE]), (SUPPORT, &INTERFACES[SUPPORT])] {
+        write_guid(&mut env(&mut m), iid, &value).unwrap();
+        assert_eq!(
+            handle(&mut m, "mf.dll", "IMFMediaSession::0", &[DATA, iid, out]),
+            S_OK
+        );
+        assert_eq!(m.cpu.read_u32(out).unwrap(), DATA + 4 * face as u32);
     }
     write_guid(&mut env(&mut m), key, &services::RATE_SERVICE).unwrap();
     let service = DATA + 4 * SERVICE as u32;
@@ -172,7 +180,46 @@ fn session_identity_excludes_services_and_rate_service_accepts_iunknown() {
             "IMFGetService::3",
             &[service, key, iid, out]
         ),
-        UNSUPPORTED
+        E_NOINTERFACE
     );
     assert_eq!(m.cpu.read_u32(out).unwrap(), 0);
+}
+
+// spec: MEDIA-MF-2, MEDIA-MF-3
+#[test]
+fn clock_and_command_errors_match_windows_11() {
+    let mut m = fixture();
+    let clock = DATA + 4 * CLOCK as u32;
+    let out = DATA + 128;
+    // Before the first Start, the presentation clock has no time source.
+    assert_eq!(
+        handle(&mut m, "mf.dll", "IMFPresentationClock::3", &[clock, out]),
+        CLOCK_NO_TIME_SOURCE
+    );
+    assert_eq!(
+        handle(&mut m, "mf.dll", "IMFPresentationClock::10", &[clock, out]),
+        CLOCK_NO_TIME_SOURCE
+    );
+    // Reverse rate support reports MF_E_REVERSE_UNSUPPORTED.
+    let support = DATA + 4 * SUPPORT as u32;
+    assert_eq!(
+        handle(&mut m, "mf.dll", "IMFRateSupport::3", &[support, 1, 0, out]),
+        REVERSE_UNSUPPORTED
+    );
+    // Pause before Running reports MF_E_SESSION_PAUSEWHILESTOPPED asynchronously.
+    let graph = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
+    {
+        let mut e = env(&mut m);
+        let s = session(&mut e, DATA);
+        s.graph = graph;
+        s.phase = Phase::Ready;
+        assert!(matches!(
+            transition(&mut e, DATA, Phase::Paused, None),
+            Outcome::Return(S_OK)
+        ));
+        assert_eq!(
+            session(&mut e, DATA).events,
+            [Event::Status(104, PAUSE_WHILE_STOPPED)]
+        );
+    }
 }

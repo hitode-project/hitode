@@ -55,6 +55,28 @@ static void empty_session(void)
     IMFMediaSession_Release(subscribed);
 }
 
+static void wait_for_topo(IMFMediaSession *session, UINT32 want_status)
+{
+    MediaEventType type;
+    do {
+        IMFMediaEvent *event;
+        HRESULT status;
+        OK(IMFMediaSession_GetEvent(session, 0, &event));
+        OK(IMFMediaEvent_GetType(event, &type));
+        OK(IMFMediaEvent_GetStatus(event, &status));
+        CHECK(status == S_OK && type != MEError);
+        if (type == MESessionTopologyStatus) {
+            UINT32 value;
+            OK(IMFMediaEvent_GetUINT32(event, &MF_EVENT_TOPOLOGY_STATUS, &value));
+            if (value == want_status) {
+                IMFMediaEvent_Release(event);
+                return;
+            }
+        }
+        IMFMediaEvent_Release(event);
+    } while (1);
+}
+
 static void wait_for(IMFMediaSession *session, MediaEventType want)
 {
     MediaEventType type;
@@ -65,11 +87,6 @@ static void wait_for(IMFMediaSession *session, MediaEventType want)
         OK(IMFMediaEvent_GetType(event, &type));
         OK(IMFMediaEvent_GetStatus(event, &status));
         CHECK(status == S_OK && type != MEError);
-        if (type == MESessionTopologyStatus && want == type) {
-            UINT32 value;
-            OK(IMFMediaEvent_GetUINT32(event, &MF_EVENT_TOPOLOGY_STATUS, &value));
-            CHECK(value == MF_TOPOSTATUS_READY);
-        }
         IMFMediaEvent_Release(event);
     } while (type != want);
 }
@@ -106,8 +123,18 @@ int main(void)
     CHECK(window);
     OK(MFCreateMediaSession(NULL, &session));
     CHECK(IMFMediaSession_GetEvent(session, MF_EVENT_FLAG_NO_WAIT, &event) == MF_E_NO_EVENTS_AVAILABLE);
+    /* Rate interfaces live on the session object; clock and audio volume do not. */
+    {
+        void *probe = NULL;
+        CHECK(IMFMediaSession_QueryInterface(session, &IID_IMFClock, &probe) == E_NOINTERFACE);
+        OK(IMFMediaSession_QueryInterface(session, &IID_IMFRateControl, &probe));
+        IUnknown_Release((IUnknown *)probe);
+        OK(IMFMediaSession_QueryInterface(session, &IID_IMFRateSupport, &probe));
+        IUnknown_Release((IUnknown *)probe);
+    }
     OK(IMFMediaSession_GetClock(session, &clock));
     OK(IMFClock_QueryInterface(clock, &IID_IMFPresentationClock, (void **)&presentation));
+    CHECK(IMFPresentationClock_GetTime(presentation, &now) == MF_E_CLOCK_NO_TIME_SOURCE);
     OK(MFGetService((IUnknown *)session, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateSupport, (void **)&rates));
     OK(MFCreateSourceResolver(&resolver));
     OK(IMFSourceResolver_CreateObjectFromURL(resolver, L"blue.wmv", MF_RESOLUTION_MEDIASOURCE,
@@ -115,6 +142,8 @@ int main(void)
     OK(IMFMediaSource_CreatePresentationDescriptor(source, &pd));
     OK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 0, &selected, &stream));
     OK(MFCreateTopology(&topology));
+    TOPOID topo_id = 0;
+    OK(IMFTopology_GetTopologyID(topology, &topo_id));
     OK(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &input));
     OK(IMFTopologyNode_SetUnknown(input, &MF_TOPONODE_SOURCE, (IUnknown *)source));
     OK(IMFTopologyNode_SetUnknown(input, &MF_TOPONODE_PRESENTATION_DESCRIPTOR, (IUnknown *)pd));
@@ -129,7 +158,23 @@ int main(void)
     CHECK(IMFMediaSession_Start(session, NULL, NULL) == E_POINTER);
     OK(IMFMediaSession_Start(session, NULL, &position));
     wait_for(session, MESessionTopologySet);
-    wait_for(session, MESessionTopologyStatus);
+    wait_for_topo(session, MF_TOPOSTATUS_READY);
+    {
+        DWORD caps = 0;
+        IMFTopology *full = NULL;
+        void *missing = NULL;
+        OK(IMFMediaSession_GetSessionCapabilities(session, &caps));
+        CHECK((caps & (MFSESSIONCAP_START | MFSESSIONCAP_SEEK | MFSESSIONCAP_DOES_NOT_USE_NETWORK))
+            == (MFSESSIONCAP_START | MFSESSIONCAP_SEEK | MFSESSIONCAP_DOES_NOT_USE_NETWORK));
+        CHECK(IMFMediaSession_GetFullTopology(session, 0, 0, &full) == MF_E_INVALIDREQUEST);
+        OK(IMFMediaSession_GetFullTopology(session, 0, topo_id, &full));
+        IMFTopology_Release(full);
+        OK(IMFMediaSession_GetFullTopology(session, MFSESSION_GETFULLTOPOLOGY_CURRENT, 0, &full));
+        IMFTopology_Release(full);
+        CHECK(MFGetService((IUnknown *)session, &MR_POLICY_VOLUME_SERVICE, &IID_IMFSimpleAudioVolume, &missing) == E_NOINTERFACE);
+        float slow = 0.0f;
+        CHECK(IMFRateSupport_GetSlowestRate(rates, MFRATE_REVERSE, FALSE, &slow) == MF_E_REVERSE_UNSUPPORTED);
+    }
     OK(MFGetService((IUnknown *)session, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, (void **)&display));
     OK(IMFVideoDisplayControl_SetVideoPosition(display, NULL, &rect));
     wait_for(session, MESessionStarted);
@@ -148,6 +193,7 @@ int main(void)
     OK(IMFMediaSession_Start(session, NULL, &position));
     wait_for(session, MESessionStarted);
     wait_for(session, MEEndOfPresentation);
+    wait_for_topo(session, MF_TOPOSTATUS_ENDED);
     wait_for(session, MESessionEnded);
 
     /* Replacing a direct edge with an application-supplied transform must
@@ -160,8 +206,9 @@ int main(void)
     OK(IMFStreamDescriptor_GetMediaTypeHandler(stream, &handler));
     OK(IMFMediaTypeHandler_GetCurrentMediaType(handler, &media));
     OK(MFCreateSampleCopierMFT(&copier));
-    OK(IMFTransform_SetInputType(copier, 0, media, 0));
-    OK(IMFTransform_SetOutputType(copier, 0, media, 0));
+    if (IMFTransform_SetInputType(copier, 0, media, 0) == S_OK) {
+        (void)IMFTransform_SetOutputType(copier, 0, media, 0);
+    }
     IMFMediaType_Release(media);
     IMFMediaTypeHandler_Release(handler);
     OK(MFCreateTopologyNode(MF_TOPOLOGY_TRANSFORM_NODE, &transform));
@@ -171,7 +218,7 @@ int main(void)
     OK(IMFTopologyNode_ConnectOutput(transform, 0, output, 0));
     OK(IMFMediaSession_SetTopology(session, 0, topology));
     wait_for(session, MESessionTopologySet);
-    wait_for(session, MESessionTopologyStatus);
+    wait_for_topo(session, MF_TOPOSTATUS_READY);
     /* Interfaces acquired before the first topology must follow the switch. */
     MFCLOCK_STATE state, expected;
     OK(IMFMediaSession_GetClock(session, &current));

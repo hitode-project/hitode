@@ -205,6 +205,7 @@ impl Scan {
             let s = session(env, self.id);
             let old = std::mem::take(&mut s.graph);
             let previous = std::mem::take(&mut s.topology);
+            s.topology_id = 0;
             s.delegate = delegate;
             let result = if old != 0 {
                 graph::release_method(env, old)
@@ -251,37 +252,53 @@ impl Scan {
                             let release = graph::release_method(env, graph);
                             return after(env, release, Box::new(move |env, _| self.delegate(env)));
                         }
-                        free(env, self.buffer);
                         if let Some(hwnd) = self.video
                             && let Some(filter) = video::renderer(env, graph)
                         {
                             evr::set_output_window(env, filter, hwnd);
                         }
-                        guest_call(env, self.topology, 1, vec![], move |env, _| {
-                            let s = session(env, self.id);
-                            let old = std::mem::replace(&mut s.graph, graph);
-                            let previous = std::mem::replace(&mut s.topology, self.topology);
-                            s.phase = Phase::Ready;
-                            let result = if old != 0 {
-                                graph::release_method(env, old)
-                            } else {
-                                Outcome::Return(0)
-                            };
-                            after(
-                                env,
-                                result,
-                                Box::new(move |env, _| {
-                                    events::post(env, self.id, events::Event::Simple(101));
-                                    events::post(env, self.id, events::Event::Topology(100));
-                                    if previous != 0 {
-                                        return guest_call(env, previous, 2, vec![], |_, _| {
-                                            Outcome::Return(S_OK)
-                                        });
-                                    }
-                                    Outcome::Return(S_OK)
-                                }),
-                            )
-                        })
+                        let b = self.buffer;
+                        let calls = VecDeque::from([
+                            Call(self.topology, 33, vec![b]),
+                            Call(self.topology, 1, vec![]),
+                        ]);
+                        chain(
+                            env,
+                            calls,
+                            vec![],
+                            Box::new(move |env, results| {
+                                let topo_id = if results[0] == S_OK {
+                                    read_i64(env, b).unwrap_or(0) as u64
+                                } else {
+                                    0
+                                };
+                                free(env, b);
+                                let s = session(env, self.id);
+                                let old = std::mem::replace(&mut s.graph, graph);
+                                let previous = std::mem::replace(&mut s.topology, self.topology);
+                                s.topology_id = topo_id;
+                                s.phase = Phase::Ready;
+                                let result = if old != 0 {
+                                    graph::release_method(env, old)
+                                } else {
+                                    Outcome::Return(0)
+                                };
+                                after(
+                                    env,
+                                    result,
+                                    Box::new(move |env, _| {
+                                        events::post(env, self.id, events::Event::Simple(101));
+                                        events::post(env, self.id, events::Event::Topology(100));
+                                        if previous != 0 {
+                                            return guest_call(env, previous, 2, vec![], |_, _| {
+                                                Outcome::Return(S_OK)
+                                            });
+                                        }
+                                        Outcome::Return(S_OK)
+                                    }),
+                                )
+                            }),
+                        )
                     }),
                 )
             }),

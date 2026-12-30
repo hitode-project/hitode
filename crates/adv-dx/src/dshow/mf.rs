@@ -16,7 +16,10 @@ pub struct Host {
 }
 const SHUTDOWN: u32 = 0xc00d3e85;
 const INVALID: u32 = 0xc00d36b2;
-const UNSUPPORTED: u32 = 0xc00d36ba;
+const UNSUPPORTED_TIME_FORMAT: u32 = 0xc00d36c5;
+const PAUSE_WHILE_STOPPED: u32 = 0xc00d36fc;
+const CLOCK_NO_TIME_SOURCE: u32 = 0xc00d9c41;
+const REVERSE_UNSUPPORTED: u32 = 0xc00d36d2;
 const SESSION: usize = 0;
 const SERVICE: usize = 1;
 const CLOCK: usize = 2;
@@ -159,6 +162,7 @@ struct Session {
     phase: Phase,
     graph: u32,
     topology: u32,
+    topology_id: u64,
     delegate: u32,
     queue: u32,
     wake: u32,
@@ -261,6 +265,7 @@ fn install(env: &mut Env<'_>, id: u32, queue: u32) {
             phase: Phase::Empty,
             graph: 0,
             topology: 0,
+            topology_id: 0,
             delegate: 0,
             queue,
             wake,
@@ -326,9 +331,11 @@ fn query(env: &mut Env<'_>, id: u32, face: usize) -> u32 {
     };
     let target = match (face, iid) {
         (_, iid) if iid == INTERFACES[face].1 => face,
-        (SESSION | SERVICE, adv_os::com::IUNKNOWN | EVENT_GENERATOR) => SESSION,
-        (SESSION | SERVICE, evr::IID_IMFGETSERVICE) => SERVICE,
-        (SERVICE, iid) if iid == INTERFACES[SESSION].1 => SESSION,
+        (SESSION | SERVICE | RATE | SUPPORT, adv_os::com::IUNKNOWN | EVENT_GENERATOR) => SESSION,
+        (SESSION | SERVICE | RATE | SUPPORT, evr::IID_IMFGETSERVICE) => SERVICE,
+        (SESSION | SERVICE | RATE | SUPPORT, iid) if iid == INTERFACES[SESSION].1 => SESSION,
+        (SESSION | SERVICE | RATE | SUPPORT, iid) if iid == INTERFACES[RATE].1 => RATE,
+        (SESSION | SERVICE | RATE | SUPPORT, iid) if iid == INTERFACES[SUPPORT].1 => SUPPORT,
         (CLOCK, BASE_CLOCK) => CLOCK,
         (_, adv_os::com::IUNKNOWN) => face,
         _ => return E_NOINTERFACE,
@@ -418,30 +425,46 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         }
         8 => enqueue(env, id, Command::Clear),
         9 => {
-            if args[0] != 0 && read_guid(env, args[0]) != Ok(GUID_NULL) {
-                return Outcome::Return(0xc00d36c5);
-            }
             if args[1] == 0 {
                 return Outcome::Return(E_POINTER);
             }
-            let start = match env.cpu.read_u16(args[1]) {
-                Ok(0) => None,
-                Ok(20) => match read_i64(env, args[1] + 8) {
-                    Some(t) if t >= 0 => Some(t),
-                    _ => return Outcome::Return(E_INVALIDARG),
-                },
-                _ => return Outcome::Return(E_INVALIDARG),
+            let bad_format = args[0] != 0 && read_guid(env, args[0]) != Ok(GUID_NULL);
+            let start = if bad_format {
+                Err(UNSUPPORTED_TIME_FORMAT)
+            } else {
+                match env.cpu.read_u16(args[1]) {
+                    Ok(0) => Ok(None),
+                    Ok(20) => match read_i64(env, args[1] + 8) {
+                        Some(t) if t >= 0 => Ok(Some(t)),
+                        _ => Err(E_INVALIDARG),
+                    },
+                    _ => Err(E_INVALIDARG),
+                }
             };
-            enqueue(env, id, Command::Change(Phase::Running, start))
+            match start {
+                Ok(pos) => enqueue(env, id, Command::Change(Phase::Running, pos)),
+                Err(hr) => enqueue(env, id, Command::StartError(hr)),
+            }
         }
         10 => enqueue(env, id, Command::Change(Phase::Paused, None)),
         11 => enqueue(env, id, Command::Change(Phase::Stopped, None)),
         12 => enqueue(env, id, Command::Change(Phase::Closed, None)),
         14 => Outcome::Return(give(env, id, CLOCK, args[0])),
-        15 => Outcome::Return(write_word(env, args[0], if graph == 0 { 0 } else { 7 })),
+        15 => {
+            let caps = if graph == 0 {
+                0
+            } else if session(env, id).phase == Phase::Running {
+                0x47
+            } else {
+                0x43
+            };
+            Outcome::Return(write_word(env, args[0], caps))
+        }
         16 => {
-            let topology = session(env, id).topology;
-            if topology == 0 {
+            let s = session(env, id);
+            let topology = s.topology;
+            let requested = u64::from(args[1]) | (u64::from(args[2]) << 32);
+            if topology == 0 || (args[0] & 1 == 0 && requested != s.topology_id) {
                 return Outcome::Return(INVALID);
             }
             let output = args[3];
@@ -457,6 +480,7 @@ enum Command {
     Set(u32, u32),
     Clear,
     Change(Phase, Option<i64>),
+    StartError(u32),
 }
 fn enqueue(env: &mut Env<'_>, id: u32, command: Command) -> Outcome {
     let s = session(env, id);
@@ -513,7 +537,26 @@ impl Command {
                 guest_call(env, delegate, slot, args, |_, hr| Outcome::Return(hr))
             }
             Self::Change(phase, start) => transition(env, id, phase, start),
+            Self::StartError(hr) => {
+                let status = if session(env, id).graph == 0 {
+                    INVALID
+                } else {
+                    hr
+                };
+                events::post(env, id, events::Event::Status(103, status));
+                Outcome::Return(S_OK)
+            }
         }
+    }
+}
+
+fn phase_event(next: Phase) -> u32 {
+    match next {
+        Phase::Running => 103,
+        Phase::Paused => 104,
+        Phase::Stopped => 105,
+        Phase::Closed => 106,
+        _ => unreachable!(),
     }
 }
 
@@ -525,11 +568,13 @@ fn transition(env: &mut Env<'_>, id: u32, next: Phase, start: Option<i64>) -> Ou
         events::post(env, id, events::Event::Simple(106));
         return Outcome::Return(S_OK);
     }
-    if graph == 0
-        || s.phase == Phase::Closed
-        || (next == Phase::Paused && s.phase != Phase::Running)
-    {
-        return Outcome::Return(INVALID);
+    if graph == 0 || s.phase == Phase::Closed {
+        events::post(env, id, events::Event::Status(phase_event(next), INVALID));
+        return Outcome::Return(S_OK);
+    }
+    if next == Phase::Paused && s.phase != Phase::Running {
+        events::post(env, id, events::Event::Status(104, PAUSE_WHILE_STOPPED));
+        return Outcome::Return(S_OK);
     }
     if let Some(t) = start.or_else(|| {
         (next == Phase::Running && matches!(s.phase, Phase::Stopped | Phase::Ended)).then_some(0)
@@ -539,7 +584,8 @@ fn transition(env: &mut Env<'_>, id: u32, next: Phase, start: Option<i64>) -> Ou
     }
     let then: Then = Box::new(move |env, results| {
         if let Some(&hr) = results.iter().find(|&&hr| (hr as i32) < 0) {
-            return Outcome::Return(hr);
+            events::post(env, id, events::Event::Status(phase_event(next), hr));
+            return Outcome::Return(S_OK);
         }
         let s = session(env, id);
         let starting = matches!(s.phase, Phase::Ready | Phase::Stopped | Phase::Ended);
@@ -590,6 +636,7 @@ fn shutdown_idle(env: &mut Env<'_>, id: u32) -> Outcome {
     let (wake, queue, delegate) = (s.wake, s.queue, s.delegate);
     let graph = std::mem::take(&mut s.graph);
     let topology = std::mem::take(&mut s.topology);
+    s.topology_id = 0;
     let pending = std::mem::take(&mut s.commands);
     env.sys.set_event(wake);
     let mut calls = VecDeque::from([Call(queue, 9, vec![])]);
@@ -654,8 +701,8 @@ pub(super) fn graph_event(env: &mut Env<'_>, id: u32, code: u32, hr: u32) {
         1 => {
             s.phase = Phase::Ended;
             events::post(env, id, events::Event::Simple(211));
-            events::post(env, id, events::Event::Simple(107));
             events::post(env, id, events::Event::Topology(400));
+            events::post(env, id, events::Event::Simple(107));
         }
         3 => {
             s.phase = Phase::Stopped;

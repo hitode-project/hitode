@@ -13,6 +13,8 @@ const STATUS: Iid = guid(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
     Simple(u32),
+    Status(u32, u32),
+    Rate(u32),
     Topology(u32),
     Error(u32),
 }
@@ -96,15 +98,22 @@ fn next(env: &mut Env<'_>, id: u32, buffer: u32) -> Outcome {
         );
     };
     env.sys.reset_event(idle);
-    let (kind, status, attribute) = match event {
-        Event::Simple(kind) => (kind, 0, None),
-        Event::Topology(value) => (111, 0, Some(value)),
-        Event::Error(hr) => (1, hr, None),
+    let (kind, status, attribute, rate) = match event {
+        Event::Simple(kind) => (kind, 0, None, None),
+        Event::Status(kind, hr) => (kind, hr, None, None),
+        Event::Rate(bits) => (108, 0, None, Some(bits)),
+        Event::Topology(value) => (111, 0, Some(value), None),
+        Event::Error(hr) => (1, hr, None, None),
     };
     let value = if matches!(kind, 101 | 111) {
         let _ = env.cpu.write(buffer + 36, &[0; 16]);
         let _ = env.cpu.write_u32(buffer + 36, 13); // VT_UNKNOWN
         let _ = env.cpu.write_u32(buffer + 44, topology);
+        buffer + 36
+    } else if let Some(bits) = rate {
+        let _ = env.cpu.write(buffer + 36, &[0; 16]);
+        let _ = env.cpu.write_u32(buffer + 36, 4); // VT_R4
+        let _ = env.cpu.write_u32(buffer + 44, bits);
         buffer + 36
     } else {
         0
