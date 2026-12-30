@@ -1,4 +1,6 @@
-//! Batch recovery treats each archive as a separate, inactive save set.
+//! Batch recovery applies packages directly to games with no local saves, and
+//! keeps packages for games with existing saves as separate inactive sets
+//! unless the player explicitly opts into overwriting with automatic backup.
 use super::*;
 use crate::{library::unlinked::normalized, save_archive::LoadedImportSource, save_sync};
 
@@ -30,8 +32,11 @@ pub(crate) struct BatchImportItem {
 }
 
 #[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct BatchImportOutcome {
     imported: usize,
+    applied: usize,
+    kept_as_set: usize,
     failed: Vec<String>,
 }
 
@@ -120,13 +125,56 @@ fn preview(data: &Path, games: &[LibraryGame], paths: Vec<PathBuf>) -> Reply<Bat
     Ok(result)
 }
 
+fn has_existing_saves(
+    game: &LibraryGame,
+    loaded: &LoadedImportSource,
+    roots: &HostRoots<'_>,
+) -> bool {
+    let work_key = crate::metadata::Key::of(game).map(crate::metadata::Key::into_string);
+    let profile = game_sets_path(roots.data_dir, &game.id)
+        .ok()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|raw| serde_json::from_slice::<GameSaveSets>(&raw).ok())
+        .and_then(|index| load_set_meta(roots.data_dir, &index.active_set_id))
+        .map(|meta| {
+            if meta.head_rev.is_some() {
+                return Err(());
+            }
+            Ok(meta.profile)
+        });
+    let profile = match profile {
+        Some(Err(())) => return true,
+        Some(Ok(profile)) => profile,
+        None => SaveProfile::default(),
+    };
+    build_import_plan(
+        loaded,
+        &PlanContext {
+            profile: &profile,
+            game_folder: roots.game_folder,
+            exe: roots.exe,
+            drive_c: roots.drive_c,
+            program_files: roots.program_files,
+            work_key: work_key.as_deref(),
+            codepage: roots.codepage,
+            override_target: None,
+            override_strip_prefix: None,
+        },
+    )
+    .is_ok_and(|plan| plan.entries.iter().any(|entry| entry.will_overwrite))
+}
+
 fn import_one(
     item: &BatchImportItem,
     game: &LibraryGame,
     roots: &HostRoots<'_>,
     reg: &dyn RegistryIo,
-) -> Reply<ImportResult> {
+    overwrite_existing: bool,
+    already_applied_game: bool,
+) -> Reply<(ImportResult, bool)> {
     let loaded = package(&item.path, game.codepage)?;
+    let existing = already_applied_game || has_existing_saves(game, &loaded, roots);
+    let apply_live = !already_applied_game && (!existing || overwrite_existing);
     let name = item
         .set_name
         .as_deref()
@@ -134,7 +182,7 @@ fn import_one(
     let request = ExecuteImportRequest {
         paths: vec![item.path.clone()],
         target_set_id: None,
-        create_new_set_name: Some(name.to_owned()),
+        create_new_set_name: (!apply_live).then(|| name.to_owned()),
         switch_to_new_set: false,
         revert_after_run: false,
         mode: ImportMode::Replace,
@@ -146,7 +194,8 @@ fn import_one(
         selected_reg_files: None,
         allow_empty_overwrite: false,
     };
-    execute_loaded_import(game, &request, roots, reg, loaded)
+    let result = execute_loaded_import(game, &request, roots, reg, loaded)?;
+    Ok((result, apply_live))
 }
 
 #[tauri::command]
@@ -196,22 +245,34 @@ pub(crate) async fn save_import_batch_preview(
 pub(crate) async fn save_import_batch_execute(
     app: AppHandle,
     items: Vec<BatchImportItem>,
+    overwrite_existing: Option<bool>,
 ) -> Reply<BatchImportOutcome> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let drive = drive_c_for(&app);
+    let overwrite = overwrite_existing.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
         let mut out = BatchImportOutcome::default();
+        let mut applied_games = BTreeSet::new();
         for item in items {
+            let already_applied = applied_games.contains(&item.game_id);
             let result = lookup_game(&app, &item.game_id).and_then(|game| {
                 let _guard = saves::lock_profiles();
                 let roots = build_roots(&data, &drive, &game);
                 with_registry_io(&app, &data, &game, |reg| {
-                    import_one(&item, &game, &roots, reg)
+                    import_one(&item, &game, &roots, reg, overwrite, already_applied)
                 })
             });
             match result {
-                Ok(_) => out.imported += 1,
+                Ok((_, true)) => {
+                    out.imported += 1;
+                    out.applied += 1;
+                    applied_games.insert(item.game_id);
+                }
+                Ok((_, false)) => {
+                    out.imported += 1;
+                    out.kept_as_set += 1;
+                }
                 Err(e) => out.failed.push(failure(&item.path, e)),
             }
         }
@@ -306,16 +367,64 @@ fn batch_packages_are_independent_and_stay_inactive() {
         game_id: game.id.clone(),
         set_name: Some("Restored".into()),
     };
+    // 1. Existing live save is preserved as an inactive set by default.
     let live = folder.join("savedata/slot.sav");
     fs::write(&live, b"live").unwrap();
-    let result = import_one(&item, &game, &roots, &NoopRegistryIo).unwrap();
+    let (result, applied) =
+        import_one(&item, &game, &roots, &NoopRegistryIo, false, false).unwrap();
+    assert!(!applied);
     assert!(!result.switched);
     assert_eq!(
         load_set_meta(&data, &result.set_id).unwrap().name,
         "Restored"
     );
-    assert_eq!(fs::read(live).unwrap(), b"live");
+    assert_eq!(fs::read(&live).unwrap(), b"live");
+
+    // 2. Explicit overwrite backs up previous live save first and applies in place.
+    let (overwritten, applied) =
+        import_one(&item, &game, &roots, &NoopRegistryIo, true, false).unwrap();
+    assert!(applied);
+    assert!(overwritten.backup_rev_id.is_some());
+    assert_eq!(fs::read(&live).unwrap(), b"fixture");
+
+    // 3. A second package for the same game in the same batch never clobbers the first.
+    let (_, applied_second) =
+        import_one(&item, &game, &roots, &NoopRegistryIo, true, true).unwrap();
+    assert!(!applied_second);
+
+    // 4. A fresh game with no local saves applies directly live even with overwrite_existing=false.
+    let fresh_folder = root.join("fresh_game");
+    fs::create_dir_all(fresh_folder.join("savedata")).unwrap();
+    let fresh_game = LibraryGame {
+        id: "fresh".into(),
+        title: "Fresh".into(),
+        codepage: 932,
+        folder: fresh_folder.clone(),
+        exe: "fresh.exe".into(),
+        ..Default::default()
+    };
+    let fresh_roots = build_roots(&data, &drive, &fresh_game);
+    let fresh_item = BatchImportItem {
+        path: item.path.clone(),
+        game_id: fresh_game.id.clone(),
+        set_name: Some("FromPhone".into()),
+    };
+    let (_, applied_fresh) = import_one(
+        &fresh_item,
+        &fresh_game,
+        &fresh_roots,
+        &NoopRegistryIo,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(applied_fresh);
+    assert_eq!(
+        fs::read(fresh_folder.join("savedata/slot.sav")).unwrap(),
+        b"fixture"
+    );
+
     fs::write(&item.path, b"changed").unwrap();
-    assert!(import_one(&item, &game, &roots, &NoopRegistryIo).is_err());
+    assert!(import_one(&item, &game, &roots, &NoopRegistryIo, false, false).is_err());
     fs::remove_dir_all(root).unwrap();
 }

@@ -108,6 +108,7 @@
 
   let preview = $state.raw<BatchImportPreview>();
   let targets = $state<string[]>([]);
+  let overwriteExisting = $state(false);
   let importButton = $state<HTMLButtonElement>();
   const localGames = $derived(library.games.filter(g => !g.setup && !g.offline));
   const imports = $derived((preview?.items ?? []).flatMap(({ path }, index) => {
@@ -119,6 +120,7 @@
     await run(async () => {
       const paths = await pickBatchImports();
       if (!paths.length) return;
+      overwriteExisting = false;
       preview = await previewBatchImports(paths);
       targets = preview.items.map(item => localGames.find(g => g.id === item.matchedGameId)?.id ?? "");
     });
@@ -127,6 +129,7 @@
   async function closePreview() {
     preview = undefined;
     targets = [];
+    overwriteExisting = false;
     await tick();
     revealControl(importButton);
   }
@@ -135,8 +138,14 @@
     if (!imports.length) return;
     let failed: string[] = [];
     await run(async () => {
-      const result = await executeBatchImports(imports);
-      status = t("已导入 {0} 个存档集", result.imported);
+      const result = await executeBatchImports(imports, overwriteExisting);
+      if (result.applied > 0 && result.keptAsSet > 0) {
+        status = t("已直接应用 {0} 个，另存为新存档集 {1} 个", result.applied, result.keptAsSet);
+      } else if (result.applied > 0) {
+        status = t("已导入并应用 {0} 个存档", result.applied);
+      } else {
+        status = t("已导入 {0} 个存档集", result.imported);
+      }
       failed = result.failed;
       preview = undefined;
     });
@@ -269,9 +278,13 @@
       <CloudPanel title={t("批量导入 .htsave…")} focus="select, button" {busy} done={false}
         error="" notice="" onclose={closePreview}>
         <div class="preview-head">
-          <span>{t("每个选中的存档包会新建一个存档集，不切换当前存档。")}</span>
+          <span>{t("本机尚无存档的游戏会直接生效；已有存档的游戏默认另存为新存档集。")}</span>
           <span class="sub tabular">{imports.length} / {preview.items.length}</span>
         </div>
+        <label class="overwrite-opt">
+          <input type="checkbox" disabled={busy} bind:checked={overwriteExisting} />
+          <span>{t("同时覆盖本机已有存档（覆盖前自动备份）")}</span>
+        </label>
         <div class="package-list">
           {#each preview.items as item, i}
             <label class="package">
@@ -474,6 +487,18 @@
     justify-content: space-between;
     gap: 8px;
     font-size: var(--text-body);
+  }
+  .overwrite-opt {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: var(--text-body);
+    line-height: 1.4;
+    cursor: pointer;
+  }
+  .overwrite-opt input {
+    flex: 0 0 auto;
+    margin: 2px 0 0;
   }
   .package-list {
     display: grid;

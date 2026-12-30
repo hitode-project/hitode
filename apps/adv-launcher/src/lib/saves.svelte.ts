@@ -1101,6 +1101,8 @@ export interface BatchImportItem {
 
 export interface BatchImportOutcome {
   imported: number;
+  applied: number;
+  keptAsSet: number;
   failed: string[];
 }
 
@@ -1112,8 +1114,12 @@ export function previewBatchImports(paths: string[]) {
   return call<BatchImportPreview>("save_import_batch_preview", { paths }, { items: [], failed: [] });
 }
 
-export function executeBatchImports(items: BatchImportItem[]) {
-  return call<BatchImportOutcome>("save_import_batch_execute", { items }, { imported: 0, failed: [] });
+export function executeBatchImports(items: BatchImportItem[], overwriteExisting = false) {
+  return call<BatchImportOutcome>(
+    "save_import_batch_execute",
+    { items, overwriteExisting },
+    { imported: 0, applied: 0, keptAsSet: 0, failed: [] },
+  );
 }
 
 export async function pickImportSources(folder: boolean): Promise<string[]> {

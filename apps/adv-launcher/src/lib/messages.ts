@@ -45,6 +45,19 @@ export const messages: Record<string, [string, string]> = {
   "批量导出 ZIP": ["Export selected as ZIP", "ZIP で一括書き出し"],
   "批量导出 .htsave": ["Export selected as .htsave", ".htsave で一括書き出し"],
   "批量导入 .htsave…": ["Import .htsave packages…", ".htsave を一括読み込み…"],
+  "本机尚无存档的游戏会直接生效；已有存档的游戏默认另存为新存档集。": [
+    "Games without local saves apply right away; games with existing saves are kept as new inactive sets.",
+    "ローカルセーブがないゲームにはそのまま適用され、既存セーブがあるゲームは新しいセーブセットとして保存されます。",
+  ],
+  "同时覆盖本机已有存档（覆盖前自动备份）": [
+    "Overwrite existing local saves (backed up automatically first)",
+    "既存のローカルセーブも上書きする（上書き前に自動バックアップ）",
+  ],
+  "已导入并应用 {0} 个存档": ["Imported and applied {0} saves", "{0} 件のセーブを読み込んで適用しました"],
+  "已直接应用 {0} 个，另存为新存档集 {1} 个": [
+    "Applied {0} directly and saved {1} as new save sets",
+    "{0} 件をそのまま適用し、{1} 件を新しいセーブセットとして保存しました",
+  ],
   "已导入 {0} 个存档集": ["Imported {0} save sets", "セーブセットを {0} 件読み込みました"],
   "每个选中的存档包会新建一个存档集，不切换当前存档。": ["Each selected package creates a new save set. Your active sets stay unchanged.", "選択したパッケージごとに新しいセーブセットを作成します。使用中のセットは切り替えません。"],
   "作品标识匹配": ["Work ID match", "作品 ID が一致"],
