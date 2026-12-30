@@ -94,6 +94,15 @@ impl<R: Runtime> Storage<R> {
         self.call("shareFile", json!({ "path": path })).await
     }
 
+    #[cfg(target_os = "ios")]
+    pub async fn share_temporary_file(&self, path: &Path) -> Reply<()> {
+        self.call(
+            "shareFile",
+            json!({ "path": path, "deleteAfterShare": true }),
+        )
+        .await
+    }
+
     pub async fn pick_folder(&self) -> Reply<Folder> {
         self.call("pickFolder", json!({})).await
     }

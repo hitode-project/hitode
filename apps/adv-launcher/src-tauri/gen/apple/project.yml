@@ -51,7 +51,7 @@ targets:
         # network games discover servers by `_smb._tcp`.
         NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp, _smb._tcp]
         NSFaceIDUsageDescription: Verify your identity before revealing, copying or exporting saved API keys.
-        NSLocalNetworkUsageDescription: Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.
+        NSLocalNetworkUsageDescription: Use the local network for JIT through a local loopback VPN, game save sync, games on your own server and translation services you configure.
         # A mouse reports its buttons and wheel instead of posing as a finger.
         UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarHidden: true
@@ -141,7 +141,7 @@ targets:
         CFBundleDisplayName: Hitode JIT
         CFBundleShortVersionString: 0.3.6
         CFBundleVersion: "0.3.6"
-        NSLocalNetworkUsageDescription: Connect to this device through LocalDevVPN to enable JIT.
+        NSLocalNetworkUsageDescription: Connect to this device through a local loopback VPN to enable JIT.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.ar.viewer
           NSExtensionPrincipalClass: HitodeJitRequestHandler

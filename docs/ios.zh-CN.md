@@ -16,7 +16,7 @@
 | 16.x 其余版本 | 用开发签名安装，按 [SideStore JIT 指南](https://docs.sidestore.io/docs/advanced/jit/) 配对后，在 SideStore 里选择 **Enable JIT**。 |
 | 17.0.1–17.3.1 | 用开发签名安装，由电脑上的 [SideJITServer](https://github.com/nythepegasus/SideJITServer) 启用 JIT。也可以通过 [LiveContainer](https://livecontainer.github.io/docs/guides/jit-support/) 调用该服务。 |
 
-如果[发布页](https://github.com/hitode-project/hitode/releases/latest)提供 `Hitode-<版本号>-ios-trollstore.ipa`，下载这个包。也可以按[构建文档](building.md#ios-launcher)在本地构建。该路径无需给 Hitode 导入配对文件，也无需 LocalDevVPN。
+如果[发布页](https://github.com/hitode-project/hitode/releases/latest)提供 `Hitode-<版本号>-ios-trollstore.ipa`，下载这个包。也可以按[构建文档](building.md#ios-launcher)在本地构建。该路径无需给 Hitode 导入配对文件，也无需本地回环 VPN。
 
 ## 安装（iOS / iPadOS 17.4 及以上）
 
@@ -73,7 +73,7 @@
      <img src="images/ios/livecontainer-jit-enabler.png" alt="LiveContainer 底部“设置”页的 JIT 一栏：“JIT启用工具”选为 StikDebug" width="320">
    - **方式三**：打开 SideStore，登录同一个 Apple ID，在"My Apps"里点"+"，选中 Hitode 的 IPA。完成后，桌面上会出现 Hitode 的图标。如果打开 Hitode 后提示“未开启内存扩展”，就改用 iloader 的“导入 IPA”安装 Hitode。
 
-   SideStore 的具体操作见 [SideStore 文档](https://docs.sidestore.io/)。方式二、方式三要通过 SideStore 安装一次，因为 SideStore 只能续签经它安装的 app。
+   第一次用 SideStore 安装或续签前，先按下文“一次性设置”第 1 步连好回环 VPN。SideStore 的具体操作见 [SideStore 文档](https://docs.sidestore.io/)。方式二、方式三要通过 SideStore 安装一次，因为 SideStore 只能续签经它安装的 app。
    由于近期 Apple 改变了认证方式，SideStore 登录可能出现报错。如果暂时登录不上，见下方 [SideStore 登录失败或续签出错](#sidestore-登录失败或续签出错)：方式三（以及方式二的 StikDebug）可以先用电脑上 iloader 的“导入 IPA”安装并续签；等 SideStore 能登录了，再在 SideStore 里安装一次交给它续签。
 
 <details>
@@ -89,18 +89,21 @@
 
 这一节只需要做一次。
 
-### 1. 安装 LocalDevVPN
+### 1. 准备本地回环 VPN
 
-从 App Store 安装 [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044)，打开它并连接。
+**推荐从 App Store 安装官方 [WireGuard](https://apps.apple.com/app/wireguard/id1441195209)**。它不占免费 Apple ID 的自签名额。方式一（LiveContainer）和方式三（直接安装）都能从 Hitode 设置里导出配置。Hitode 只让发往 `10.7.0.1` 的连接绕回本机，不需要外部 VPN 服务器。
 
-LocalDevVPN 只在手机内部建一条本地通道，不会把你的流量发到外部服务器，开着它也能正常上网。该 App 未在中国大陆区的 App Store 上架，请自备一个非中国大陆区的 Apple ID 用于下载或自签安装。
+- **用 SideStore 安装或续签时**，请先按 [SideStore 安装指南](https://docs.sidestore.io/docs/installation/prerequisites) 将 SideStore 的配置导入 WireGuard，打开 **SideStore** 隧道。在 [SideStore 0.7.0](https://docs.sidestore.io/docs/installation/install) 的 Settings → User Customizations 中打开 **EMProxy (WireGuard) Server**，按提示重启 SideStore。
+- **用 Hitode 自己开启 JIT 时**，切换到 **Hitode** 隧道（第 4 步导出）。两条隧道各用各的密钥和端口，不能混用。Hitode 的回环服务只在启用 JIT 期间运行。
+- **想用同一条隧道兼顾续签和 JIT**，可以在 Clash Mi 导入 [`loopback.yaml` 回环配置](https://iamgasgass.github.io/iLoaderX/loopback.html)并连接。已有 Stash、Egern 等工具的用户，也可以使用支持将 `10.7.0.1` 回环到本机的配置。这样就不用导入 WireGuard 配置或开启 EMProxy。方式二由 StikDebug 启用 JIT，请使用这类独立回环 VPN。
+- 下架前已经安装 LocalDevVPN 的用户可以继续使用。建议在“设置 → App → App Store”中关闭“卸载未使用的 App”，避免系统自动卸载。
 
 ### 2. 配置 LiveContainer 免 JIT 模式（方式一、方式二）
 
 LiveContainer 需要签名证书才能启动里面安装的 app（方式一关闭了“带 JIT 启动”，且 iOS 26 及以上所有方式都强制要求免 JIT 模式）。用 iloader 安装“LiveContainer + SideStore”后，证书在内置的 SideStore 里，需要手动导入到 LiveContainer：
 
 1. 打开 LiveContainer，点“应用”页左上角的 SideStore 图标打开内置 SideStore，到它的“设置”里登录同一个 Apple ID。
-2. 确认 LocalDevVPN 已连接，在 SideStore 的“My Apps”页点一次“Refresh All”。
+2. 确认已连接 SideStore 隧道或独立的本地回环 VPN，在 SideStore 的“My Apps”页点一次“Refresh All”。
 3. 退出 SideStore，回到 LiveContainer 底部的“设置”页，在“免JIT模式”一栏点“从SideStore导入证书”并确认。
 4. “导入证书”按钮变成“移除证书”就说明导入成功；也可以点“免JIT模式诊断”确认配置正常。详见 [LiveContainer + SideStore 文档](https://livecontainer.github.io/docs/installation/lc_sidestore)。
 
@@ -137,18 +140,19 @@ LiveContainer 需要签名证书才能启动里面安装的 app（方式一关�
 
 **方式一、方式三**：
 
-1. 确认 LocalDevVPN 已经连接。
-2. 打开 Hitode（方式一从 LiveContainer 里打开），在设置页的"JIT 加速"里点"启用 JIT"。
-   第一次开启时，Hitode 会自动下载开发者镜像（约 16 MB），然后依次显示连接设备、挂载镜像、准备 JIT 代码池等进度。iOS 27 每次重启都会换一个配对端口，重启后第一次开启时可能多显示几秒“正在查找设备的配对端口…”。
-3. 进度结束后，设置页的“JIT 加速”显示“已启用”。未启用时的 JIT 提示默认开启，可在游戏库顶部横幅点“不再提醒”关闭，也可在设置页的“JIT 提示”随时开关，同时控制游戏库横幅和启动游戏前的 JIT 提醒。
+1. 打开 Hitode（方式一从 LiveContainer 里打开），进入“设置 → JIT 加速”。可以先点“下载”获取开发者镜像（约 16 MB）。如果你用的是独立回环 VPN，直接连接它，跳到第 3 步。
+2. 点**导出 WireGuard 配置**，在分享面板中选择 WireGuard，导入 `Hitode.conf`。如果找不到 WireGuard，选“存储到‘文件’”，再到 WireGuard 点“+”从文件导入。按提示允许添加 VPN 配置，打开 **Hitode** 隧道。配置里有私钥，请勿发给他人，导入后删除另存的副本。
+3. 回到 Hitode，等待自动启用，或点“启用 JIT”。如果系统询问是否允许访问本地网络，请允许。
+   若未提前下载开发者镜像，Hitode 会自动下载，然后显示挂载镜像、准备 JIT 代码池等进度。iOS 27 每次重启都会换一个配对端口，重启后第一次开启时可能多显示几秒“正在查找设备的配对端口…”。
+4. 进度结束后，设置页的“JIT 加速”显示“已启用”。未启用时的 JIT 提示默认开启，可在游戏库顶部横幅点“不再提醒”关闭，也可在设置页的“JIT 提示”随时开关，同时控制游戏库横幅和启动游戏前的 JIT 提醒。
 
-以后每次打开 Hitode，只要 LocalDevVPN 开着，JIT 都会自动开启（"打开启动器时自动启用 JIT"默认打开）。
+“打开启动器时自动启用 JIT”默认开启。已启用 JIT 时，仍可在“本地回环 VPN”一行导出配置。导出会沿用原来的密钥。如果端口被占用，或者上次的端口冲突尚未解决，重新导出会自动换用空闲端口。删除 Hitode 或 LiveContainer 中的应用数据后，需要重新导出并替换 WireGuard 里的旧隧道。
 
 <img src="images/ios/settings-jit.png" alt="Hitode 设置页：JIT 加速显示已启用" width="320">
 
 **方式二**：
 
-1. 确认 LocalDevVPN 已经连接。
+1. 连接支持 StikDebug 的独立本地回环 VPN。
 2. 在 LiveContainer 里启动 Hitode。LiveContainer 会先打开 StikDebug 开启 JIT，再打开 Hitode。StikDebug 第一次使用时会自己下载开发者镜像。
 3. Hitode 设置页的"JIT 加速"显示"已启用"。以后每次从 LiveContainer 启动 Hitode，都会这样自动开启。
 
@@ -156,16 +160,16 @@ LiveContainer 需要签名证书才能启动里面安装的 app（方式一关�
 
 ## 每次游玩
 
-1. 打开 LocalDevVPN 并确认已连接。
+1. 在 WireGuard 中打开 **Hitode** 隧道，或连接独立的本地回环 VPN（方式二用后者）。
 2. 打开 Hitode，等 JIT 开启后再进游戏。方式一、方式二要从 LiveContainer 启动 Hitode。
    JIT 开启之前就启动的游戏，这一整局都会以解释模式运行，速度慢很多。
-3. 玩完之后可以关掉 LocalDevVPN，恢复你平时用的 VPN。iOS 同时只能开一个 VPN。
+3. JIT 显示“已启用”后就可以断开本地回环 VPN，切回平时用的 VPN。
 
 ### 每 7 天续签一次
 
 免费 Apple ID 签的 app 7 天后过期，过期后就无法打开。建议每隔几天手动续签或搭配快捷指令自动化续签：
 
-- **平时**：打开 SideStore 刷新。方式一刷新 LiveContainer，方式二刷新 LiveContainer 和 StikDebug，方式三刷新 Hitode。具体操作见 [SideStore 文档](https://docs.sidestore.io/)。
+- **平时**：在 WireGuard 切到 **SideStore** 隧道，打开 SideStore 刷新，下次玩之前再切回 **Hitode**。使用 Clash Mi 等独立回环 VPN 时无需切换。方式一刷新 LiveContainer，方式二刷新 LiveContainer 和 StikDebug，方式三刷新 Hitode。具体操作见 [SideStore 文档](https://docs.sidestore.io/)。
 - **SideStore 登录失败或已经过期时**：用电脑上的 iloader 重新安装一次。
 
 续签和重新安装时，**请一直使用同一个 Apple ID**。这样新安装的 app 会直接覆盖旧的，游戏和存档都会保留。方式一、方式二更新 Hitode 时，在 LiveContainer 里重新导入新版 IPA 即可。
@@ -226,13 +230,17 @@ Hitode 默认直接在原来的位置读取游戏文件夹，不会复制一份�
 
 你装的是分发签名的 Hitode，比如 ad-hoc、企业签或 TestFlight。请删掉它，按"安装"一节用开发签名重新安装。注意写在 C 盘的存档会一起删除，删除前先按"导入游戏"一节把它们复制出来。
 
-### 连不上 LocalDevVPN，请确认它已开启并显示已连接
+### 本地 WireGuard 端口可能已被占用。请点“导出 WireGuard 配置”更换端口，在 WireGuard 中删除旧的 Hitode 隧道，再导入新的 Hitode.conf
 
-打开 LocalDevVPN，确认状态是已连接，再回到 Hitode 重试。如果你同时开着别的 VPN，LocalDevVPN 会被挤掉。
+Hitode 无法使用原来的本地 UDP 端口，也没能通过其他回环 VPN 连接设备。在“设置 → JIT 加速”点“导出 WireGuard 配置”。即使占用端口的应用已经退出或 Hitode 已重启，这次导出也会换用空闲端口。请在 WireGuard 中删除旧的 **Hitode** 隧道，按“一次性设置”第 4 步导入新的 `Hitode.conf` 并连接。无需重新配对。使用其他回环 VPN 时，检查它能否把 `10.7.0.1` 的连接送回本机即可。
 
-### 设备上找不到配对服务，请确认已开启开发者模式，重新连接 LocalDevVPN 后再试
+### 无法连接 10.7.0.1，请检查本地回环 VPN 是否已连接
 
-LocalDevVPN 是通的，但手机上没有应答的配对服务。确认 设置 → 隐私与安全性 → 开发者模式 已打开，在 LocalDevVPN 里断开再连接，然后回到 Hitode 重试。仍然不行就重启手机。
+确认 WireGuard 选中的是 **Hitode** 隧道，断开后重新连接，再回到 Hitode 重试。删除重装过 Hitode 的话，按“一次性设置”第 4 步重新导出配置。使用其他 VPN 时，确认它能把 `10.7.0.1` 的连接送回本机，并且没有被别的 VPN 替换。
+
+### 设备上找不到配对服务，请确认已开启开发者模式，重新连接本地回环 VPN 后再试
+
+设备可以连接，但配对服务没有应答。确认“设置 → 隐私与安全性 → 开发者模式”已打开，重新连接本地回环 VPN，然后回到 Hitode 重试。仍然不行就重启手机。
 
 ### 这台设备不接受当前的配对文件，请用 iloader 重新生成 pairingFile.plist 并重新导入
 
@@ -279,7 +287,7 @@ LiveContainer 版本太旧，或者没有打开"启用应用辅助进程"。请�
 - [SideStore 文档](https://docs.sidestore.io/)：手机端续签工具。
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer)：不占 App ID 运行自签 app 的容器。
 - [StikDebug](https://github.com/StikDebug/StikDebug)：方式二用来开启 JIT。
-- [LocalDevVPN](https://github.com/jkcoxson/LocalDevVPN)：开启 JIT 所需的本地 VPN。
+- [WireGuard](https://apps.apple.com/app/wireguard/id1441195209)：导入 Hitode 或 SideStore 的本地回环配置。
 - [LocalSend](https://localsend.org/)：局域网传文件，用来传配对文件和游戏。
 - [Apple：信任开发者](https://support.apple.com/zh-cn/118254)
 - [Apple：打开开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)

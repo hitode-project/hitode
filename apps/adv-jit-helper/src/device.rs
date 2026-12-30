@@ -59,7 +59,7 @@ pub async fn enable(
 
 type Remote = RemotePairingClient<RpPairingSocket<TcpStream>>;
 
-/// This device as LocalDevVPN routes it, the only route here.
+/// This device as reached through the local loopback VPN.
 const DEVICE: &str = "10.7.0.1";
 
 /// Connecting and answering a handshake are local and take milliseconds.
@@ -84,8 +84,8 @@ impl Miss {
 
 /// Finds this device's RemotePairing service (IOS-JIT-2): the launcher's
 /// candidates first, then, as Henge does, every open port in the dynamic
-/// range. lockdownd always listens, so it tells whether LocalDevVPN routes
-/// at all; without a route the search fails at once.
+/// range. A failed lockdown connection tells us the device is unreachable,
+/// but cannot distinguish an inactive VPN from a broken route.
 async fn find_service(
     pairing: &RpPairingFile,
     candidates: &[u16],
@@ -100,7 +100,7 @@ async fn find_service(
         }
     }
     if let Err(why) = connect(crate::LOCKDOWN_PORT).await {
-        return Err(format!("LocalDevVPN unreachable: {why}; {}", misses.join("; ")).into());
+        return Err(format!("{DEVICE} unreachable: {why}; {}", misses.join("; ")).into());
     }
     progress("scanning");
     // Below the 256 descriptors iOS grants an extension by default.
@@ -142,7 +142,7 @@ async fn pair(pairing: &RpPairingFile, port: u16) -> std::result::Result<Remote,
 }
 
 /// The ports of `batch` that accept a connection. Closed ports answer at
-/// once through LocalDevVPN, so a batch takes milliseconds.
+/// once through the loopback VPN, so a batch takes milliseconds.
 async fn open_ports(batch: &[u16]) -> Vec<u16> {
     let mut probes = tokio::task::JoinSet::new();
     for &port in batch {
@@ -238,13 +238,15 @@ async fn mount_ddi(tunnel: &mut Tunnel, cryptex: bool, directory: &Path) -> Resu
     Ok(())
 }
 
-/// Connects to this device through LocalDevVPN, which is the only route here.
+/// RemotePairing has already established that the loopback route works.
 async fn connect_vpn(port: u16) -> Result<TcpStream> {
     match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((DEVICE, port))).await {
         Ok(Ok(socket)) => Ok(socket),
-        Ok(Err(error)) => Err(format!("LocalDevVPN unreachable: {error} (port {port})").into()),
+        Ok(Err(error)) => {
+            Err(format!("RemotePairing tunnel connection failed: {error} (port {port})").into())
+        }
         Err(_) => {
-            Err(format!("LocalDevVPN unreachable: connection timed out (port {port})").into())
+            Err(format!("RemotePairing tunnel connection failed: timed out (port {port})").into())
         }
     }
 }
@@ -285,7 +287,7 @@ pub fn ddi_present(cache: &Path, cryptex: bool) -> bool {
 }
 
 /// Downloads the missing files of the DDI set. It needs no tunnel, so users
-/// can fetch it before LocalDevVPN takes the VPN slot from their usual one.
+/// can fetch it before the loopback VPN takes the VPN slot from their usual one.
 pub async fn download_ddi(
     cache: &Path,
     cryptex: bool,
