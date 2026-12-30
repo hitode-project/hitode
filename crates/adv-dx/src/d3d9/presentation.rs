@@ -129,29 +129,95 @@ enum Transfer {
     Stretch { mapping: BlitMapping, visible: Rect },
 }
 
-fn dirty_region(env: &Env<'_>, dirty: GuestPtr<()>) -> Result<(), u32> {
+/// A structure a present takes by pointer. Which ones it reads depends on the
+/// swap effect.
+#[derive(Clone, Copy)]
+pub(super) enum Argument<T> {
+    At(GuestPtr<T>),
+    /// What an entry has read already.
+    Read(Option<T>),
+}
+
+impl<T> From<GuestPtr<T>> for Argument<T> {
+    fn from(pointer: GuestPtr<T>) -> Self {
+        Self::At(pointer)
+    }
+}
+
+impl<T: bytemuck::Pod> Argument<T> {
+    fn is_null(&self) -> bool {
+        match self {
+            Self::At(pointer) => pointer.is_null(),
+            Self::Read(value) => value.is_none(),
+        }
+    }
+    fn read(self, env: &Env<'_>) -> Result<Option<T>, u32> {
+        match self {
+            Self::At(pointer) if pointer.is_null() => Ok(None),
+            Self::At(pointer) => pointer.read(env.cpu).map(Some).map_err(|_| INVALID),
+            Self::Read(value) => Ok(value),
+        }
+    }
+}
+
+/// The parts of the image a present names.
+#[derive(Clone, Copy)]
+pub(super) struct Regions {
+    pub(super) source: Argument<RECT>,
+    pub(super) destination: Argument<RECT>,
+    /// The `RGNDATA` of what changed, already checked if read.
+    pub(super) dirty: Argument<()>,
+}
+
+impl Regions {
+    pub(super) fn at(
+        source: GuestPtr<RECT>,
+        destination: GuestPtr<RECT>,
+        dirty: GuestPtr<()>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            destination: destination.into(),
+            dirty: dirty.into(),
+        }
+    }
+}
+
+fn dirty_region(env: &Env<'_>, dirty: Argument<()>) -> Result<(), u32> {
+    let Argument::At(dirty) = dirty else {
+        return Ok(());
+    };
     if dirty.is_null() {
         return Ok(());
     }
-    let header = GuestPtr::<[u32; 8]>::new(dirty.addr())
+    let header = GuestPtr::<RegionHeader>::new(dirty.addr())
         .read(env.cpu)
         .map_err(|_| INVALID)?;
+    let length = region_length(header)?;
+    adv_abi::guest::check_range(env.cpu, dirty.addr(), length, Prot::READ).map_err(|_| INVALID)
+}
+
+/// `RGNDATAHEADER`, the same in 32- and 64-bit processes.
+pub(super) type RegionHeader = [u32; 8];
+
+/// The bytes of the `RGNDATA` that starts with `header`.
+pub(super) fn region_length(header: RegionHeader) -> Result<u32, u32> {
     let bytes = header[2].checked_mul(16).ok_or(INVALID)?;
     if header[0] != 32 || header[1] != 1 || (header[3] != 0 && header[3] < bytes) {
         return Err(INVALID);
     }
-    let length = 32u32.checked_add(bytes.max(header[3])).ok_or(INVALID)?;
-    adv_abi::guest::check_range(env.cpu, dirty.addr(), length, Prot::READ).map_err(|_| INVALID)
+    32u32.checked_add(bytes.max(header[3])).ok_or(INVALID)
 }
 
 pub(super) fn validate(
     env: &mut Env<'_>,
     parameters: D3DPRESENT_PARAMETERS,
-    source: GuestPtr<RECT>,
-    destination: GuestPtr<RECT>,
+    source: impl Into<Argument<RECT>>,
+    destination: impl Into<Argument<RECT>>,
     override_window: u32,
-    dirty: GuestPtr<()>,
+    dirty: impl Into<Argument<()>>,
 ) -> Result<Option<Copy>, u32> {
+    let (source, destination, dirty) = (source.into(), destination.into(), dirty.into());
     if parameters.SwapEffect != 3 {
         if !dirty.is_null() {
             return Err(INVALID);
@@ -163,16 +229,8 @@ pub(super) fn validate(
             return Ok(None);
         }
     }
-    let source = if source.is_null() {
-        None
-    } else {
-        Some(source.read(env.cpu).map_err(|_| INVALID)?)
-    };
-    let destination = if destination.is_null() {
-        None
-    } else {
-        Some(destination.read(env.cpu).map_err(|_| INVALID)?)
-    };
+    let source = source.read(env)?;
+    let destination = destination.read(env)?;
     dirty_region(env, dirty)?;
     let provider = env.ext.get::<State>().provider;
     let window = if override_window == 0 {

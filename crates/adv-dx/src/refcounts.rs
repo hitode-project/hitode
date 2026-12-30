@@ -6,7 +6,8 @@
 //! in RCX, find the counter address at `[rcx+8]`
 //! ([`adv_abi::com::InterfaceLayout::Win64`]) and return with a plain `ret`.
 //! They change only RAX, RDX and R8, so the host still finds `this` in RCX.
-use adv_abi::{GuestCode, Registry};
+//! [`binding64`] places them in a front's 64-bit vtables.
+use adv_abi::{GuestCode, Registry, com::InterfaceLayout};
 
 /// Where the x64 audio stubs find the machine-private word that marks a thread
 /// as using audio, as an offset from the GS base. The last pointer of the
@@ -66,7 +67,41 @@ pub(crate) fn install(registry: &mut Registry, module: &str) {
     }
 }
 
+/// How the 64-bit vtables of a front count references in guest code.
+#[derive(Clone, Copy, Debug)]
+pub struct Binding64 {
+    /// Where the stubs expect an interface's counter address.
+    pub layout: InterfaceLayout,
+    /// The code for the vtable slots of `AddRef` and `Release`.
+    pub slots: [(u16, &'static GuestCode); 2],
+}
+
+impl Binding64 {
+    const fn new(stubs: &'static Stubs) -> Self {
+        Self {
+            layout: InterfaceLayout::Win64,
+            // IUnknown opens every vtable.
+            slots: [(1, stubs.add_ref), (2, stubs.release)],
+        }
+    }
+}
+
+static BINDING64: Binding64 = Binding64::new(&X64);
+static AUDIO_BINDING64: Binding64 = Binding64::new(&X64_AUDIO);
+
+/// The binding for a front whose interfaces have a counter, which [`install`]
+/// gives the 32-bit stubs. The others keep the host's methods.
+pub fn binding64(module: &str) -> Option<&'static Binding64> {
+    match module {
+        "d3d9.dll" | "ddraw.dll" => Some(&BINDING64),
+        module if audio(module) => Some(&AUDIO_BINDING64),
+        _ => None,
+    }
+}
+
 /// The x64 stub for the COM method `name` of `module`, if it counts references.
+/// It serves any front, since it sends a call on an interface without a counter
+/// to the host. [`binding64`] says which fronts gain from it.
 pub fn win64(module: &str, name: &str) -> Option<&'static GuestCode> {
     if audio(module) { &X64_AUDIO } else { &X64 }.get(name)
 }

@@ -932,6 +932,17 @@ fn constants_set(
         }
         data
     };
+    change_constants(d, range, data, stage, kind);
+    0
+}
+/// Store the `data` of a [`constant_range`] in the device or its recording.
+pub(super) fn change_constants(
+    d: &mut Device,
+    range: std::ops::Range<usize>,
+    data: &[u8],
+    stage: Stage,
+    kind: ConstantKind,
+) {
     if let Some(recording) = d.recording.as_mut() {
         recording.mark_constants(stage, kind, range.clone());
         apply_constants(recording.shaders.constants_mut(stage), range, data, kind);
@@ -942,7 +953,6 @@ fn constants_set(
             hot.touch(13 + usize::from(stage == Stage::Pixel));
         }
     }
-    0
 }
 fn constants_get(
     env: &mut Env<'_>,

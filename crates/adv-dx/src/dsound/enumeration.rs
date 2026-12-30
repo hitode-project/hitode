@@ -173,7 +173,12 @@ pub(super) fn check_playback_device(env: &mut Env<'_>, address: u32) -> Result<(
     let Some(guid) = read_guid(env, address) else {
         return Err(INVALID);
     };
-    if guid == GUID_NULL || playback(&guid) {
+    check_guid(&guid)
+}
+
+/// [`check_playback_device`] for a GUID already read.
+pub(super) fn check_guid(guid: &[u8; 16]) -> Result<(), u32> {
+    if *guid == GUID_NULL || playback(guid) {
         Ok(())
     } else {
         Err(NO_DRIVER)

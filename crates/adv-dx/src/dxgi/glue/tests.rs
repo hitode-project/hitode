@@ -41,7 +41,10 @@ fn display(ext: &Ext, _: u32) -> Option<Display> {
     })
 }
 
-fn machine() -> Machine<JitCpu> {
+pub(super) fn machine() -> Machine<JitCpu> {
+    machine_with_limits(Default::default())
+}
+pub(super) fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<JitCpu> {
     let mut registry = Registry::default();
     register(&mut registry);
     registry.add("fixture", "exit", Conv::Stdcall { argc: 0 }, |_| {
@@ -64,6 +67,7 @@ fn machine() -> Machine<JitCpu> {
         Clock::virtual_time(),
     )
     .unwrap();
+    m.sys.objects = adv_machine::Objects::with_limits(limits);
     crate::test_support::install(&mut m);
     m.cpu.map(CODE, 4096, Prot::RX).unwrap();
     m.cpu.map(DATA, 4096, Prot::RW).unwrap();

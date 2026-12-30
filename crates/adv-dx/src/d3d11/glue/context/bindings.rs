@@ -526,6 +526,8 @@ pub fn set_stream_output(
 /// Clamp a resource's finest level, which only a clampable one honors.
 pub fn set_min_lod(env: &mut Env<'_>, context: u32, resource: u32, lod: f32) -> Result<(), Error> {
     use crate::d3d11::desc::Misc;
+    // Every child of the device would otherwise pass for one of its contexts.
+    state(env, context)?;
     if owned(env, context, resource)
         .and_then(Object::resource)
         .is_some_and(|resource| resource.misc().contains(Misc::RESOURCE_CLAMP))

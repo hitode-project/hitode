@@ -208,6 +208,39 @@ fn x64_counts_retry_when_another_thread_wins_the_exchange() {
     }
 }
 
+// spec: PROC-MACH-8
+#[test]
+fn bound_slots_count_through_a_64_bit_vtable() {
+    const VTABLE: GuestPtr64<u64> = GuestPtr64::new(0x7ff6_4321_0000);
+    for module in ["d3d9.dll", "ddraw.dll", "dsound.dll", "quartz.dll"] {
+        let binding = binding64(module).unwrap();
+        assert_eq!(binding.layout, InterfaceLayout::Win64);
+        for ((slot, stub), (name, exit)) in binding
+            .slots
+            .into_iter()
+            .zip([(ADD, Count(6)), (RELEASE, Count(4))])
+        {
+            assert!(std::ptr::eq(stub, win64(module, name).unwrap()));
+            let mut guest = Guest::new(module, name, 5);
+            let data = Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            };
+            let space = &mut guest.space;
+            space.map_zeroed(VTABLE.addr(), 0x1000, data).unwrap();
+            let entry = VTABLE.offset(slot.into()).unwrap();
+            entry.write(space, CODE).unwrap();
+            guest.state.rip = OBJECT.method(space, slot).unwrap();
+            assert_eq!(guest.run(), exit, "{module} {name}");
+        }
+    }
+    // Interfaces without a counter keep the host's methods.
+    for module in ["d3d11.dll", "dxgi.dll", "kernel32.dll"] {
+        assert!(binding64(module).is_none(), "{module}");
+    }
+}
+
 #[test]
 fn only_reference_methods_have_x64_stubs() {
     assert!(win64("dxgi.dll", "IDXGIFactory7::QueryInterface").is_none());

@@ -24,6 +24,7 @@ pub(super) use gpu::{BufferCaptures, ShaderVariants};
 #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
 pub use gpu::{capture_counters, frame_counters, traffic, variant_counters};
 mod linkage;
+pub(super) mod win64;
 
 const DLL: &str = "d3d11.dll";
 type Slot = (&'static str, adv_abi::Handler, ImplementationLevel);
@@ -219,6 +220,19 @@ fn alloc(env: &mut Env<'_>, face: &str) -> Result<u32, ObjectError> {
 fn free(env: &mut Env<'_>, pointer: u32) {
     let heaps = env.ext.get_mut::<adv_os::Heaps>();
     heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
+}
+
+/// Add the interface `name` to `object`, answering `iids`.
+fn attach_face(
+    env: &mut Env<'_>,
+    object: u32,
+    name: &str,
+    iids: &[Iid],
+) -> Result<(), ObjectError> {
+    let face = alloc(env, name)?;
+    table(env)
+        .register_faces(&mut env.sys.objects, object, face, iids)
+        .inspect_err(|_| free(env, face))
 }
 
 pub fn attach_resource(

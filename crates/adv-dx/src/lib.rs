@@ -24,6 +24,7 @@ pub mod xaudio2;
 pub mod argument;
 pub mod interop;
 pub mod refcounts;
+pub mod win64;
 
 #[cfg(test)]
 extern crate self as adv_dx;

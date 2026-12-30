@@ -15,7 +15,9 @@ mod capture;
 mod effects;
 mod enumeration;
 mod spatial;
+mod win64;
 use spatial::{Deferred, Listener, Source, Vector};
+pub(crate) use win64::lookup as win64;
 
 const INVALID: u32 = 0x80070057;
 /// The largest secondary buffer Windows accepts.
@@ -218,14 +220,27 @@ impl Default for Format {
 /// The WAVEFORMATEX at `pointer` as Windows keeps it: PCM-style formats
 /// without their extra bytes, WAVEFORMATEXTENSIBLE with them.
 fn described(cpu: &dyn Guest, pointer: u32) -> Result<Vec<u8>, CallError> {
-    check_range(cpu, pointer, 18, Prot::READ)?;
+    describe(argument(cpu, pointer))
+}
+
+/// Fills a buffer from the start of the structure at `pointer`.
+fn argument(cpu: &dyn Guest, pointer: u32) -> impl Fn(&mut [u8]) -> Result<(), CallError> {
+    move |bytes| {
+        check_range(cpu, pointer, bytes.len() as u32, Prot::READ)?;
+        Ok(cpu.read(pointer, bytes)?)
+    }
+}
+
+/// [`described`] over any way to `read` the start of the caller's format.
+fn describe(
+    mut read: impl FnMut(&mut [u8]) -> Result<(), CallError>,
+) -> Result<Vec<u8>, CallError> {
     let mut b = vec![0; 18];
-    cpu.read(pointer, &mut b)?;
+    read(&mut b)?;
     if b[..2] == [0xfe, 0xff] {
-        let extra = u32::from(u16::from_le_bytes([b[16], b[17]]));
-        check_range(cpu, pointer, 18 + extra, Prot::READ)?;
-        b.resize(18 + extra as usize, 0);
-        cpu.read(pointer, &mut b)?;
+        let extra = usize::from(u16::from_le_bytes([b[16], b[17]]));
+        b.resize(18 + extra, 0);
+        read(&mut b)?;
     } else {
         b[16..].fill(0);
     }
@@ -249,13 +264,19 @@ fn consistent(b: &[u8]) -> bool {
 /// description is invalid, and only a consistent one Windows cannot mix is a
 /// bad format.
 fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>, CallError> {
-    const PCM_SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
     if pointer == 0 {
         return Ok(Err(INVALID));
     }
-    check_range(cpu, pointer, 18, Prot::READ)?;
+    check_secondary(argument(cpu, pointer))
+}
+
+/// [`secondary_format`] over any way to `read` the start of a given format.
+fn check_secondary(
+    mut read: impl FnMut(&mut [u8]) -> Result<(), CallError>,
+) -> Result<Result<Format, u32>, CallError> {
+    const PCM_SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
     let mut b = [0; 18];
-    cpu.read(pointer, &mut b)?;
+    read(&mut b)?;
     let half = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let (tag, channels, bits, extra) = (half(0), half(2), half(14), half(16));
     if !matches!(tag, 1 | 3 | 0xfffe) {
@@ -268,9 +289,8 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
         if extra < 22 {
             return Ok(Err(INVALID));
         }
-        check_range(cpu, pointer, 40, Prot::READ)?;
         let mut x = [0; 40];
-        cpu.read(pointer, &mut x)?;
+        read(&mut x)?;
         let known = x[28..40] == PCM_SUBTYPE_TAIL && matches!(x[24..28], [1 | 3, 0, 0, 0]);
         if extra > 22 && !(known && extra == 40) {
             return Ok(Err(CONTROL_UNAVAILABLE));
@@ -279,16 +299,20 @@ fn secondary_format(cpu: &dyn Guest, pointer: u32) -> Result<Result<Format, u32>
             return Ok(Err(INVALID));
         }
     }
-    Ok(Format::read(cpu, pointer).map_err(|_| 0x88780064))
+    Ok(Format::parse(read).map_err(|_| 0x88780064))
 }
 impl Format {
     fn align(self) -> u32 {
         u32::from(self.channels) * u32::from(self.bits) / 8
     }
-    fn read(cpu: &dyn Guest, ptr: u32) -> Result<Self, String> {
+    fn read(cpu: &dyn Guest, ptr: u32) -> Result<Self, CallError> {
+        Self::parse(|bytes| Ok(cpu.read(ptr, bytes)?))
+    }
+    /// The format whose first bytes `read` provides, if the mixer has it.
+    fn parse(mut read: impl FnMut(&mut [u8]) -> Result<(), CallError>) -> Result<Self, CallError> {
         const SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
         let mut b = [0; 16];
-        cpu.read(ptr, &mut b).map_err(|e| e.to_string())?;
+        read(&mut b)?;
         let tag = u16::from_le_bytes(b[..2].try_into().unwrap());
         let channels = u16::from_le_bytes(b[2..4].try_into().unwrap());
         let rate = u32::from_le_bytes(b[4..8].try_into().unwrap());
@@ -296,7 +320,7 @@ impl Format {
         let bits = u16::from_le_bytes(b[14..16].try_into().unwrap());
         let (float, extensible) = if tag == 0xfffe {
             let mut ext = [0; 40];
-            cpu.read(ptr, &mut ext).map_err(|e| e.to_string())?;
+            read(&mut ext)?;
             let cb_size = u16::from_le_bytes(ext[16..18].try_into().unwrap());
             let valid_bits = u16::from_le_bytes(ext[18..20].try_into().unwrap());
             let channel_mask = u32::from_le_bytes(ext[20..24].try_into().unwrap());
@@ -395,6 +419,18 @@ struct Object {
     effect: Option<effects::Parameters>,
 }
 impl Object {
+    /// What a caller holding the interface `pointer` has.
+    fn role(&self, pointer: u32) -> Kind {
+        if pointer == self.notify {
+            Kind::Notify(self.pointer)
+        } else if pointer == self.spatial {
+            Kind::Spatial(self.pointer)
+        } else if pointer == self.properties {
+            Kind::Properties
+        } else {
+            self.kind
+        }
+    }
     fn new(kind: Kind, pointer: u32) -> Self {
         Self {
             kind,
@@ -1317,15 +1353,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
         return Ok(INVALID);
     };
-    let kind = if a == obj.notify {
-        Kind::Notify(obj.pointer)
-    } else if a == obj.spatial {
-        Kind::Spatial(obj.pointer)
-    } else if a == obj.properties {
-        Kind::Properties
-    } else {
-        obj.kind
-    };
+    let kind = obj.role(a);
     if name == "AddRef" {
         return Ok(com.add_ref::<Object>(&mut e.sys.objects, a).unwrap_or(0));
     }
@@ -1705,15 +1733,10 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     notify(e, ready)?;
     Ok(value)
 }
-/// A deferred change to a buffer's 3D parameters.
-type SourceUpdate = Box<dyn Fn(&mut Source)>;
-
 /// `IDirectSound3DListener` on a primary buffer and `IDirectSound3DBuffer`
 /// on a secondary one; `parent` is the buffer's own interface.
 fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallError> {
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
-    let float = |i: usize| f32::from_bits(args[i]);
-    let vector = |i: usize| Vector::from_words([args[i], args[i + 1], args[i + 2]]);
     let com = e.ext.get::<Sound>().com;
     let Some(id) = com.identity::<Object>(&e.sys.objects, parent) else {
         return Ok(INVALID);
@@ -1727,18 +1750,21 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
     if name.starts_with("Get") && (out == 0 || (name == "GetConeAngles" && args[2] == 0)) {
         return Ok(INVALID);
     }
-    // Setters end with the apply flag.
-    let apply = match name {
-        "SetOrientation" => Some(args[7]),
-        "SetPosition" | "SetVelocity" | "SetConeOrientation" => Some(args[4]),
-        "SetConeAngles" => Some(args[3]),
-        _ if name.starts_with("Set") => Some(args[2]),
-        _ => None,
-    };
-    if apply.is_some_and(|apply| apply > spatial::DEFERRED) {
+    if name.starts_with("Set") && name != "SetAllParameters" {
+        // Setters end with the apply flag.
+        let apply = match name {
+            "SetOrientation" => args[7],
+            "SetPosition" | "SetVelocity" | "SetConeOrientation" => args[4],
+            "SetConeAngles" => args[3],
+            _ => args[2],
+        };
+        let values = std::array::from_fn(|i| args[i + 1]);
+        return calls::set_spatial(e, name, parent, values, apply);
+    }
+    let apply = args[2];
+    if name == "SetAllParameters" && apply > spatial::DEFERRED {
         return Ok(INVALID);
     }
-    let apply = apply.unwrap_or(spatial::IMMEDIATE);
     let write_float = |cpu: &mut dyn Guest, value: f32| cpu.write_u32(out, value.to_bits());
     let valid_size = |cpu: &dyn Guest, at: u32| {
         at != 0
@@ -1749,9 +1775,6 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
 
     if primary {
         let listener = e.ext.get::<Sound>().listener.applied;
-        let changed = |e: &mut Env<'_>, change: &dyn Fn(&mut Listener)| {
-            calls::set_listener(e, apply, change);
-        };
         match name {
             "GetAllParameters" => {
                 if !valid_size(e.cpu, out) {
@@ -1778,39 +1801,7 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
                 let Some(new) = Listener::read(e.cpu, out)?.checked() else {
                     return Ok(INVALID);
                 };
-                changed(e, &|listener| *listener = new)
-            }
-            "SetDistanceFactor" => {
-                let factor = float(1);
-                if factor.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return Ok(INVALID);
-                }
-                changed(e, &|listener| listener.distance_factor = factor)
-            }
-            "SetDopplerFactor" | "SetRolloffFactor" => {
-                let factor = float(1);
-                if !(0.0..=10.0).contains(&factor) {
-                    return Ok(INVALID);
-                }
-                if name == "SetDopplerFactor" {
-                    changed(e, &|listener| listener.doppler_factor = factor)
-                } else {
-                    changed(e, &|listener| listener.rolloff_factor = factor)
-                }
-            }
-            "SetOrientation" => {
-                let Some((front, top)) = spatial::orientation(vector(1), vector(4)) else {
-                    return Ok(INVALID);
-                };
-                changed(e, &|listener| (listener.front, listener.top) = (front, top))
-            }
-            "SetPosition" => {
-                let position = vector(1);
-                changed(e, &|listener| listener.position = position)
-            }
-            "SetVelocity" => {
-                let velocity = vector(1);
-                changed(e, &|listener| listener.velocity = velocity)
+                calls::set_listener(e, apply, |listener| *listener = new)
             }
             "CommitDeferredSettings" => {
                 calls::commit_deferred(e);
@@ -1830,7 +1821,6 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
         .and_then(|buffer| buffer.spatial)
         .ok_or("3D control of a buffer without 3D processing")?;
     let current = source.applied;
-    let mut update: Option<SourceUpdate> = None;
     match name {
         "GetAllParameters" => {
             if !valid_size(e.cpu, out) {
@@ -1854,46 +1844,12 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
                 return Ok(INVALID);
             }
             let new = Source::read(e.cpu, out, current.frequency)?;
-            update = Some(Box::new(move |source| {
+            return Ok(calls::set_source(e, id, apply, |source| {
                 *source = Source {
                     frequency: source.frequency,
                     ..new
                 }
             }));
-        }
-        "SetConeAngles" => {
-            let (inside, outside) = (args[1], args[2]);
-            update = Some(Box::new(move |source| {
-                (source.inside_cone, source.outside_cone) = (inside, outside)
-            }));
-        }
-        "SetConeOrientation" => {
-            let cone = vector(1);
-            update = Some(Box::new(move |source| source.cone = cone));
-        }
-        "SetConeOutsideVolume" => {
-            let volume = args[1] as i32;
-            update = Some(Box::new(move |source| source.cone_outside_volume = volume));
-        }
-        "SetMaxDistance" => {
-            let distance = float(1);
-            update = Some(Box::new(move |source| source.max_distance = distance));
-        }
-        "SetMinDistance" => {
-            let distance = float(1);
-            update = Some(Box::new(move |source| source.min_distance = distance));
-        }
-        "SetMode" => {
-            let mode = args[1];
-            update = Some(Box::new(move |source| source.mode = mode));
-        }
-        "SetPosition" => {
-            let position = vector(1);
-            update = Some(Box::new(move |source| source.position = position));
-        }
-        "SetVelocity" => {
-            let velocity = vector(1);
-            update = Some(Box::new(move |source| source.velocity = velocity));
         }
         _ => {
             return Err(CallError::Fail(format!(
@@ -1901,11 +1857,9 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallErr
             )));
         }
     }
-    let Some(update) = update else {
-        return Ok(0);
-    };
-    Ok(calls::set_source(e, id, apply, update))
+    Ok(0)
 }
+
 /// The stereo gains and playback rate of `buf`: its 3D output, or its
 /// volume and pan when it has no 3D processing.
 fn mix(listener: &Listener, buf: &Buffer) -> ([f32; 2], u32) {
@@ -2108,7 +2062,7 @@ mod tests {
     const DATA: u32 = 0x500000;
     const STACK: u32 = 0x600000;
 
-    fn machine() -> Machine<JitCpu> {
+    pub(super) fn machine() -> Machine<JitCpu> {
         machine_with_limits(adv_machine::ObjectLimits::default())
     }
     fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<JitCpu> {

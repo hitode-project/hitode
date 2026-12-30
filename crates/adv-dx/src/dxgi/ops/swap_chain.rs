@@ -98,6 +98,57 @@ pub const WINDOWED: DXGI_SWAP_CHAIN_FULLSCREEN_DESC = DXGI_SWAP_CHAIN_FULLSCREEN
     Windowed: 1,
 };
 
+/// Create a chain from the description of the original interface, which
+/// states the window and fullscreen mode as well.
+pub fn create_legacy(
+    env: &mut Env<'_>,
+    factory: u32,
+    device: u32,
+    legacy: DXGI_SWAP_CHAIN_DESC,
+) -> Result<u32, Error> {
+    let modern = DXGI_SWAP_CHAIN_DESC1 {
+        Width: legacy.BufferDesc.Width,
+        Height: legacy.BufferDesc.Height,
+        Format: legacy.BufferDesc.Format,
+        SampleDesc: legacy.SampleDesc,
+        BufferUsage: legacy.BufferUsage,
+        BufferCount: legacy.BufferCount,
+        SwapEffect: legacy.SwapEffect,
+        Flags: legacy.Flags,
+        ..Default::default()
+    };
+    let fullscreen = DXGI_SWAP_CHAIN_FULLSCREEN_DESC {
+        RefreshRate: legacy.BufferDesc.RefreshRate,
+        ScanlineOrdering: legacy.BufferDesc.ScanlineOrdering,
+        Scaling: legacy.BufferDesc.Scaling,
+        Windowed: legacy.Windowed,
+    };
+    let window = Destination::Window(legacy.OutputWindow);
+    create(env, factory, device, window, modern, fullscreen)
+}
+
+/// The description [`create_legacy`] takes, as the chain stands.
+pub fn legacy_description(chain: &Chain) -> DXGI_SWAP_CHAIN_DESC {
+    let raw = chain.description.desc();
+    DXGI_SWAP_CHAIN_DESC {
+        BufferDesc: DXGI_MODE_DESC {
+            Width: raw.Width,
+            Height: raw.Height,
+            Format: raw.Format,
+            RefreshRate: chain.fullscreen.RefreshRate,
+            ScanlineOrdering: chain.fullscreen.ScanlineOrdering,
+            Scaling: chain.fullscreen.Scaling,
+        },
+        SampleDesc: raw.SampleDesc,
+        BufferUsage: raw.BufferUsage,
+        BufferCount: raw.BufferCount,
+        OutputWindow: chain.window,
+        Windowed: chain.fullscreen.Windowed,
+        SwapEffect: raw.SwapEffect,
+        Flags: raw.Flags,
+    }
+}
+
 pub enum Destination {
     Window(u32),
     Composition(u32),
@@ -124,26 +175,16 @@ pub fn create(
     }
     let description =
         Description::new(desc, window_state, backend.caps(env.ext)?, coverage(build))?;
-    let buffers = backend.create(env, device, description.desc())?;
+    check_factory(env, factory)?;
     backend.retain_device(env, device)?;
     let vtable = env.ext.get::<State>().swap_chain_vtable;
-    let waitable = if desc.Flags & 64 != 0 {
-        env.sys.objects.insert(adv_machine::Object::Timer {
-            manual_reset: false,
-            signaled: true,
-            deadline: None,
-            period_us: 0,
-        })
-    } else {
-        0
-    };
     let actual = description.desc();
     let chain = Chain {
         device,
-        buffers,
+        buffers: Vec::new(),
         description,
         window,
-        composition,
+        composition: composition.map(|_| 0),
         fullscreen: DXGI_SWAP_CHAIN_FULLSCREEN_DESC {
             Windowed: 1,
             ..fullscreen
@@ -159,7 +200,7 @@ pub fn create(
             ..Default::default()
         },
         source: [actual.Width, actual.Height],
-        waitable,
+        waitable: 0,
         latency: 1,
     };
     let base = [
@@ -168,31 +209,58 @@ pub fn create(
         IID_IDXGISWAPCHAIN1,
     ];
     let extended = (build >= 9600).then_some(IID_IDXGISWAPCHAIN2);
-    let pointer = super::create(
-        env,
-        vtable,
-        Kind::SwapChain(Box::new(chain)),
-        Some(factory),
-        base.into_iter().chain(extended),
-    )?;
-    if let Some(restrict) = composition.filter(|&restrict| restrict != 0) {
-        add_ref(env, restrict);
+    let kind = Kind::SwapChain(Box::new(chain));
+    let interfaces = base.into_iter().chain(extended);
+    let pointer = super::create(env, vtable, kind, Some(factory), interfaces)
+        .inspect_err(|_| backend.drop_device_ref(env, device))?;
+    // The chain owns each part as soon as there is one, so that giving it up
+    // gives up them all.
+    let filled = (|| {
+        if let Some(restrict) = composition.filter(|&restrict| restrict != 0) {
+            retain(env, restrict)?;
+            chain_mut(env, pointer)?.composition = composition;
+        }
+        chain_mut(env, pointer)?.buffers = backend.create(env, device, actual)?;
+        if desc.Flags & 64 != 0 {
+            let waitable = env.sys.objects.insert(adv_machine::Object::Timer {
+                manual_reset: false,
+                signaled: true,
+                deadline: None,
+                period_us: 0,
+            });
+            if waitable == 0 {
+                return Err(Error::OutOfMemory);
+            }
+            chain_mut(env, pointer)?.waitable = waitable;
+        }
+        if window != 0 {
+            let chains = &mut env.ext.get_mut::<State>().chains;
+            chains.entry(window).or_default().push(pointer);
+        }
+        if fullscreen.Windowed == 0 {
+            change_fullscreen(env, pointer, true, 0)?;
+        }
+        Ok(pointer)
+    })();
+    if filled.is_err() {
+        discard(env, pointer, device);
     }
-    if window != 0 {
-        env.ext
-            .get_mut::<State>()
-            .chains
-            .entry(window)
-            .or_default()
-            .push(pointer);
+    filled
+}
+
+/// Destroy a chain of `device` that no caller has seen. A failed creation has
+/// no guest call to make, so what the chain held is let go of here.
+fn discard(env: &mut Env<'_>, pointer: u32, device: u32) {
+    let backend = env.ext.get::<Services>().buffers;
+    let mut interfaces = Vec::new();
+    destroy(env, pointer, &mut interfaces);
+    for interface in interfaces {
+        if interface == device {
+            backend.drop_device_ref(env, device);
+        } else {
+            release(env, interface);
+        }
     }
-    if fullscreen.Windowed == 0
-        && let Err(error) = change_fullscreen(env, pointer, true, 0)
-    {
-        release(env, pointer);
-        return Err(error);
-    }
-    Ok(pointer)
 }
 
 pub fn chain<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Chain, Error> {
@@ -380,16 +448,21 @@ pub fn change_fullscreen(
                 Error::InvalidCall
             });
         }
-        claim_output(env, this, device, false)?;
+        if target != 0 {
+            retain(env, target)?;
+        }
+        if let Err(error) = claim_output(env, this, device, false) {
+            if target != 0 {
+                release(env, target);
+            }
+            return Err(error);
+        }
     } else {
         release_output(env, this, &mut Vec::new());
     }
     let state = chain_mut(env, this)?;
     state.fullscreen.Windowed = i32::from(!full);
     state.target = target;
-    if target != 0 {
-        add_ref(env, target);
-    }
     if old != 0 {
         release(env, old);
     }
@@ -405,7 +478,7 @@ pub fn fullscreen_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
         return services(env)?.output(env, device);
     }
     if pointer != 0 {
-        add_ref(env, pointer);
+        retain(env, pointer)?;
     }
     Ok(pointer)
 }
@@ -414,7 +487,7 @@ pub fn fullscreen_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
 pub fn restrict_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
     let pointer = chain(env, this)?.composition.unwrap_or(0);
     if pointer != 0 {
-        add_ref(env, pointer);
+        retain(env, pointer)?;
     }
     Ok(pointer)
 }

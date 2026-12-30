@@ -138,7 +138,7 @@ fn get_software(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::SetNPatchMode", level = implement)]
-fn set_npatch(env: &mut Env<'_>, this: GuestPtr<()>, segments: f32) -> u32 {
+pub(super) fn set_npatch(env: &mut Env<'_>, this: GuestPtr<()>, segments: f32) -> u32 {
     if device(env, this.addr()).is_none() {
         return INVALID;
     }

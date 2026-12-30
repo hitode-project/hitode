@@ -19,7 +19,10 @@ const OUT: u32 = DATA + 0x120;
 const LENGTH: u32 = DATA + 0x140;
 const RESULT: u32 = DATA + 0x180;
 
-fn machine() -> Machine<JitCpu> {
+pub(super) fn machine() -> Machine<JitCpu> {
+    machine_with_limits(Default::default())
+}
+pub(super) fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<JitCpu> {
     let mut registry = Registry::default();
     register_children(&mut registry);
     crate::dxgi::register(&mut registry);
@@ -105,6 +108,7 @@ fn machine() -> Machine<JitCpu> {
         Clock::virtual_time(),
     )
     .unwrap();
+    machine.sys.objects = adv_machine::Objects::with_limits(limits);
     crate::test_support::install(&mut machine);
     machine.cpu.map(CODE, 4096, Prot::RX).unwrap();
     machine.cpu.map(DATA, 4096, Prot::RW).unwrap();
@@ -381,6 +385,25 @@ fn forced_d3d9_refuses_all_d3d11_device_creation_exports() {
             assert_eq!(machine.cpu.read_u32(out).unwrap(), 0, "{name}");
         }
     }
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn a_device_without_its_swap_chain_leaves_nothing_behind() {
+    // Nothing here makes swap chains.
+    let mut machine = machine();
+    let name = "D3D11CreateDeviceAndSwapChain";
+    let entry = machine.resolve_import(DLL, name).unwrap();
+    let mut left = |sdk: u32| {
+        let before = machine.sys.objects.object_count();
+        let (desc, chain) = (DATA + 0x200, OUT + 4);
+        let arguments = [0, 1, 0, 0, 0, 0, sdk, desc, chain, OUT, LEVEL, CONTEXT];
+        assert_eq!(guest_call(&mut machine, entry, &arguments), 0x80070057);
+        machine.sys.objects.object_count() - before
+    };
+    // One refused for its version makes no device; only its thread remains.
+    let thread = left(6);
+    assert_eq!(left(7), thread);
 }
 
 // spec: GFX-CAP-4 GFX-DXGI-1

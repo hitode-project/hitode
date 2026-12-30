@@ -140,7 +140,7 @@ pub struct Resize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use crate::pacing::PresentQueue;
 use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};

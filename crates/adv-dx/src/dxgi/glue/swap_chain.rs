@@ -95,26 +95,8 @@ pub(super) fn create_legacy(
     desc: u32,
     output: u32,
 ) -> Result<(), Error> {
-    let legacy: DXGI_SWAP_CHAIN_DESC = read(env, desc)?;
-    let modern = DXGI_SWAP_CHAIN_DESC1 {
-        Width: legacy.BufferDesc.Width,
-        Height: legacy.BufferDesc.Height,
-        Format: legacy.BufferDesc.Format,
-        SampleDesc: legacy.SampleDesc,
-        BufferUsage: legacy.BufferUsage,
-        BufferCount: legacy.BufferCount,
-        SwapEffect: legacy.SwapEffect,
-        Flags: legacy.Flags,
-        ..Default::default()
-    };
-    let fullscreen = DXGI_SWAP_CHAIN_FULLSCREEN_DESC {
-        RefreshRate: legacy.BufferDesc.RefreshRate,
-        ScanlineOrdering: legacy.BufferDesc.ScanlineOrdering,
-        Scaling: legacy.BufferDesc.Scaling,
-        Windowed: legacy.Windowed,
-    };
-    let window = Destination::Window(legacy.OutputWindow);
-    let pointer = chains::create(env, factory, device, window, modern, fullscreen)?;
+    let desc = read(env, desc)?;
+    let pointer = chains::create_legacy(env, factory, device, desc)?;
     write(env, output, pointer)
 }
 
@@ -160,31 +142,7 @@ fn fullscreen(env: &mut Env<'_>) -> Outcome {
 
 fn description(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| {
-        let chain = chain(env, this)?;
-        let raw = chain.description.desc();
-        write(
-            env,
-            out,
-            DXGI_SWAP_CHAIN_DESC {
-                BufferDesc: DXGI_MODE_DESC {
-                    Width: raw.Width,
-                    Height: raw.Height,
-                    Format: raw.Format,
-                    RefreshRate: chain.fullscreen.RefreshRate,
-                    ScanlineOrdering: chain.fullscreen.ScanlineOrdering,
-                    Scaling: chain.fullscreen.Scaling,
-                },
-                SampleDesc: raw.SampleDesc,
-                BufferUsage: raw.BufferUsage,
-                BufferCount: raw.BufferCount,
-                OutputWindow: chain.window,
-                Windowed: chain.fullscreen.Windowed,
-                SwapEffect: raw.SwapEffect,
-                Flags: raw.Flags,
-            },
-        )
-    })
+    call(|| write(env, out, chains::legacy_description(chain(env, this)?)))
 }
 
 fn description1(env: &mut Env<'_>) -> Outcome {

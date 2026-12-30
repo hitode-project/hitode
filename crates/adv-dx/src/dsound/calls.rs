@@ -523,7 +523,7 @@ pub fn set_notifications(e: &mut Env<'_>, parent: u32, entries: Vec<(u32, u32)>,
     }
 }
 
-fn buffer_mut(com: Com, objects: &mut Objects, pointer: u32) -> &mut Buffer {
+pub(super) fn buffer_mut(com: Com, objects: &mut Objects, pointer: u32) -> &mut Buffer {
     com.get_mut::<Object>(objects, pointer)
         .unwrap()
         .buffer
@@ -1082,4 +1082,109 @@ pub fn set_source(
         spatialize(&s.audio, &s.listener.applied, buffer);
     }
     0
+}
+
+/// Answer a setter of the listener or the 3D buffer behind the 3D interface of
+/// buffer `parent`, when it takes its `values` rather than a structure.
+pub fn set_spatial(
+    e: &mut Env<'_>,
+    name: &str,
+    parent: u32,
+    values: [u32; 6],
+    apply: u32,
+) -> Result<u32, CallError> {
+    let com = e.ext.get::<Sound>().com;
+    let Some(id) = com.identity::<Object>(&e.sys.objects, parent) else {
+        return Ok(INVALID);
+    };
+    if apply > spatial::DEFERRED {
+        return Ok(INVALID);
+    }
+    let buffer = com
+        .get_identity(&e.sys.objects, id)
+        .and_then(|object| object.buffer.as_ref());
+    if buffer.is_some_and(|buffer| buffer.flags & 1 != 0) {
+        return set_listener_values(e, name, values, apply);
+    }
+    if buffer.is_none_or(|buffer| buffer.spatial.is_none()) {
+        return Err("3D control of a buffer without 3D processing".into());
+    }
+    set_source_values(e, id, name, values, apply)
+}
+
+fn set_listener_values(
+    e: &mut Env<'_>,
+    name: &str,
+    values: [u32; 6],
+    apply: u32,
+) -> Result<u32, CallError> {
+    let [x1, y1, z1, x2, y2, z2] = values;
+    let factor = f32::from_bits(x1);
+    let vector = Vector::from_words([x1, y1, z1]);
+    match name {
+        "SetDistanceFactor" => {
+            if factor.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                return Ok(INVALID);
+            }
+            set_listener(e, apply, |listener| listener.distance_factor = factor)
+        }
+        "SetDopplerFactor" | "SetRolloffFactor" => {
+            if !(0.0..=10.0).contains(&factor) {
+                return Ok(INVALID);
+            }
+            if name == "SetDopplerFactor" {
+                set_listener(e, apply, |listener| listener.doppler_factor = factor)
+            } else {
+                set_listener(e, apply, |listener| listener.rolloff_factor = factor)
+            }
+        }
+        "SetOrientation" => {
+            let top = Vector::from_words([x2, y2, z2]);
+            let Some((front, top)) = spatial::orientation(vector, top) else {
+                return Ok(INVALID);
+            };
+            set_listener(e, apply, |listener| {
+                (listener.front, listener.top) = (front, top)
+            })
+        }
+        "SetPosition" => set_listener(e, apply, |listener| listener.position = vector),
+        "SetVelocity" => set_listener(e, apply, |listener| listener.velocity = vector),
+        _ => {
+            return Err(CallError::Fail(format!(
+                "unimplemented audio method IDirectSound3DListener::{name}"
+            )));
+        }
+    }
+    Ok(0)
+}
+
+fn set_source_values(
+    e: &mut Env<'_>,
+    id: ComIdentity<Object>,
+    name: &str,
+    values: [u32; 6],
+    apply: u32,
+) -> Result<u32, CallError> {
+    let [first, second, third, ..] = values;
+    let distance = f32::from_bits(first);
+    let vector = Vector::from_words([first, second, third]);
+    Ok(match name {
+        "SetConeAngles" => set_source(e, id, apply, |source| {
+            (source.inside_cone, source.outside_cone) = (first, second)
+        }),
+        "SetConeOrientation" => set_source(e, id, apply, |source| source.cone = vector),
+        "SetConeOutsideVolume" => set_source(e, id, apply, |source| {
+            source.cone_outside_volume = first as i32
+        }),
+        "SetMaxDistance" => set_source(e, id, apply, |source| source.max_distance = distance),
+        "SetMinDistance" => set_source(e, id, apply, |source| source.min_distance = distance),
+        "SetMode" => set_source(e, id, apply, |source| source.mode = first),
+        "SetPosition" => set_source(e, id, apply, |source| source.position = vector),
+        "SetVelocity" => set_source(e, id, apply, |source| source.velocity = vector),
+        _ => {
+            return Err(CallError::Fail(format!(
+                "unimplemented audio method IDirectSound3DBuffer::{name}"
+            )));
+        }
+    })
 }

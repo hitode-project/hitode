@@ -59,6 +59,18 @@ fn set(shared: &Shared, this: u32, f: impl FnOnce(&mut HotDevice) -> Call) -> Ca
     })
 }
 
+/// Settle that a setter of device `this` can finish here, before its entry
+/// reads what the caller points to.
+pub(super) fn admit(shared: &Shared, this: u32) -> Result<(), Stop> {
+    read(shared, this, |hot| {
+        if hot.recording {
+            Err(Stop::Guest)
+        } else {
+            Ok(())
+        }
+    })
+}
+
 /// The first unavailable rejection of each option takes the full handler,
 /// which reports it; repeats return the code here.
 fn reject(hot: &mut HotDevice, option: [u32; 4], code: u32) -> Call {

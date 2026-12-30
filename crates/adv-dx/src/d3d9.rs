@@ -52,12 +52,16 @@ mod tests;
 mod unchanged;
 mod update_texture;
 mod video;
+mod win64;
+pub(crate) use direct::win64::lookup as win64_body;
 use direct::{HotDevice, SharedD3D9};
+use presentation::Regions;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 pub use video::process as video_process_blt;
+pub(crate) use win64::lookup as win64;
 
 const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;
@@ -2230,16 +2234,15 @@ fn present(
     override_window: Handle,
     dirty: GuestPtr<()>,
 ) -> Outcome {
-    present_with_flags(env, this, source, destination, override_window, dirty, 0)
+    let regions = Regions::at(source, destination, dirty);
+    present_with_flags(env, this, regions, override_window, 0)
 }
 
 fn present_with_flags(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    source: GuestPtr<RECT>,
-    destination: GuestPtr<RECT>,
+    regions: Regions,
     override_window: Handle,
-    dirty: GuestPtr<()>,
     flags: u32,
 ) -> Outcome {
     if device(env, this.addr()).is_none() {
@@ -2252,10 +2255,8 @@ fn present_with_flags(
         env,
         id,
         swapchain::SwapTarget::Implicit,
-        source,
-        destination,
+        regions,
         override_window,
-        dirty,
         flags,
     )
 }
@@ -2264,10 +2265,8 @@ fn present_chain(
     env: &mut Env<'_>,
     id: Id,
     target: swapchain::SwapTarget,
-    source: GuestPtr<RECT>,
-    destination: GuestPtr<RECT>,
+    regions: Regions,
     override_window: Handle,
-    dirty: GuestPtr<()>,
     flags: u32,
 ) -> Outcome {
     let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id) else {
@@ -2295,10 +2294,10 @@ fn present_chain(
     let copy = match presentation::validate(
         env,
         parameters,
-        source,
-        destination,
+        regions.source,
+        regions.destination,
         override_window.0,
-        dirty,
+        regions.dirty,
     ) {
         Ok(copy) => copy,
         Err(error) => return Outcome::Return(error),

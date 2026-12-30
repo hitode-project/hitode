@@ -19,6 +19,7 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 mod device;
+pub(super) mod win64;
 use device::{Bank, Done, MatrixOp};
 
 #[derive(Default)]
@@ -378,7 +379,16 @@ pub(super) fn body_services(
 }
 
 fn shared<M: Mem>(mem: &M) -> Result<&RefCell<SharedD3D9>, Stop> {
-    let ptr = mem.services().d3d9_state.cast::<RefCell<SharedD3D9>>();
+    // SAFETY: `mem.services()` carries live machine-owned pointers.
+    unsafe { state(mem.services()) }
+}
+
+/// The devices of the machine whose `services` these are.
+///
+/// # Safety
+/// `services` must be a live machine's, which must outlive the reference.
+unsafe fn state<'a>(services: body::Services) -> Result<&'a RefCell<SharedD3D9>, Stop> {
+    let ptr = services.d3d9_state.cast::<RefCell<SharedD3D9>>();
     if ptr.is_null() {
         return Err(Stop::Guest);
     }
@@ -389,12 +399,20 @@ fn shared<M: Mem>(mem: &M) -> Result<&RefCell<SharedD3D9>, Stop> {
 
 /// Answer a call, first reporting any state change as guest work.
 fn finish<M: Mem>(mem: &M, done: Result<Done, Stop>) -> Result<Ret, Stop> {
-    let done = done?;
+    // SAFETY: `mem.services()` carries live machine-owned pointers.
+    Ok(unsafe { report(mem.services(), done?) }.into())
+}
+
+/// The code of a finished call, whose state change is guest work.
+///
+/// # Safety
+/// `services` must be a live machine's.
+unsafe fn report(services: body::Services, done: Done) -> u32 {
     if done.changed {
-        // SAFETY: `mem.services()` carries live machine-owned pointers.
-        unsafe { adv_machine::service::work(mem.services()) };
+        // SAFETY: as this function requires.
+        unsafe { adv_machine::service::work(services) };
     }
-    Ok(done.code.into())
+    done.code
 }
 
 /// Store a getter's result at `at`.

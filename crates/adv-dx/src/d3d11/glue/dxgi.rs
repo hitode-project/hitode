@@ -115,9 +115,7 @@ pub(super) const KEYED_MUTEX: (&str, &[Slot]) = (
 
 pub(super) fn attach_resource_face(env: &mut Env<'_>, resource: u32) -> Result<(), ObjectError> {
     use super::super::desc::Misc;
-    let face = alloc(env, RESOURCE.0)?;
-    let table = table(env);
-    let description = table
+    let description = table(env)
         .get(&env.sys.objects, resource)
         .unwrap()
         .resource()
@@ -135,10 +133,9 @@ pub(super) fn attach_resource_face(env: &mut Env<'_>, resource: u32) -> Result<(
             IID_IDXGIDEVICESUBOBJECT,
         ]
     };
-    table.register_faces(&mut env.sys.objects, resource, face, iids);
+    attach_face(env, resource, RESOURCE.0, iids)?;
     if description.misc().contains(Misc::SHARED_KEYEDMUTEX) {
-        let face = alloc(env, KEYED_MUTEX.0)?;
-        table.register_faces(&mut env.sys.objects, resource, face, &[IID_IDXGIKEYEDMUTEX]);
+        attach_face(env, resource, KEYED_MUTEX.0, &[IID_IDXGIKEYEDMUTEX])?;
     }
     Ok(())
 }
@@ -226,12 +223,10 @@ pub(super) fn attach_device_face(
     device: u32,
     adapter: Adapter,
 ) -> Result<(), Error> {
-    let face = alloc(env, FACE.0)?;
-    let table = table(env);
-    table.register_faces(
-        &mut env.sys.objects,
+    attach_face(
+        env,
         device,
-        face,
+        FACE.0,
         &[
             IID_IDXGIOBJECT,
             IID_IDXGIDEVICE,
@@ -239,9 +234,9 @@ pub(super) fn attach_device_face(
             IID_IDXGIDEVICE2,
             IID_IDXGIDEVICE3,
         ],
-    );
+    )?;
     let pointer = dxgi::create_device_adapter(env, adapter)?;
-    let state = ops::object_mut(env, table, device)?
+    let state = ops::object_mut(env, table(env), device)?
         .device_state_mut()
         .unwrap();
     state.adapter = pointer;
@@ -636,8 +631,16 @@ impl dxgi::swap::Buffers for SwapBuffers {
         .map_err(|_| dxgi::Error::InvalidArgument)?;
         let mut result = Vec::new();
         for _ in 0..desc.BufferCount {
-            let pointer = match attach_resource(env, device, Resource::Texture(texture)) {
-                Ok(pointer) => pointer,
+            let buffer =
+                attach_resource(env, device, Resource::Texture(texture)).and_then(|pointer| {
+                    let table = table(env);
+                    let bound = table.retain_bound(&mut env.sys.objects, pointer);
+                    let released = table.release(&mut env.sys.objects, pointer);
+                    retire(env, released);
+                    bound.map(|()| pointer)
+                });
+            match buffer {
+                Ok(pointer) => result.push(pointer),
                 Err(error) => {
                     for pointer in result {
                         let released = table(env).release_bound(&mut env.sys.objects, pointer);
@@ -645,14 +648,7 @@ impl dxgi::swap::Buffers for SwapBuffers {
                     }
                     return Err(com_error(error));
                 }
-            };
-            let table = table(env);
-            table
-                .retain_bound(&mut env.sys.objects, pointer)
-                .map_err(com_error)?;
-            let released = table.release(&mut env.sys.objects, pointer);
-            retire(env, released);
-            result.push(pointer);
+            }
         }
         Ok(result)
     }
@@ -859,11 +855,10 @@ pub(super) const SURFACE: (&str, &[Slot]) = (
 );
 
 pub(super) fn attach_surface_face(env: &mut Env<'_>, resource: u32) -> Result<(), ObjectError> {
-    let face = alloc(env, SURFACE.0)?;
-    table(env).register_faces(
-        &mut env.sys.objects,
+    attach_face(
+        env,
         resource,
-        face,
+        SURFACE.0,
         &[
             IID_IDXGIOBJECT,
             IID_IDXGIDEVICESUBOBJECT,
@@ -871,8 +866,7 @@ pub(super) fn attach_surface_face(env: &mut Env<'_>, resource: u32) -> Result<()
             IID_IDXGISURFACE1,
             IID_IDXGISURFACE2,
         ],
-    );
-    Ok(())
+    )
 }
 
 fn surface_resource(env: &mut Env<'_>) -> Outcome {

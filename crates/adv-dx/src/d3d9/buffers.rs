@@ -538,7 +538,12 @@ pub(super) fn check_stream_freq(stream: u32, setting: u32) -> Result<bool, u32> 
     Ok(setting == 1 || setting & INDEXED_DATA != 0 || setting == INSTANCE_DATA | 1)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::SetStreamSourceFreq", level = implement)]
-fn set_stream_freq(env: &mut Env<'_>, this: GuestPtr<()>, stream: u32, setting: u32) -> u32 {
+pub(super) fn set_stream_freq(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    stream: u32,
+    setting: u32,
+) -> u32 {
     if device(env, this.addr()).is_none() {
         return INVALID;
     }
@@ -585,7 +590,7 @@ fn get_stream_freq(
     output.write(env.cpu, setting).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetIndices",level=state)]
-fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
+pub(super) fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
     set_indices_from(env, this, pointer, 0)
 }
 pub(super) fn set_indices_from(
@@ -746,7 +751,13 @@ fn submit(env: &mut Env<'_>, this: u32, draw: fixed::Draw, up: Option<bool>) -> 
     dispatch(env, id, Operation::Draw(draw))
 }
 #[win32(d3d9,name="IDirect3DDevice9::DrawPrimitive",level=implement)]
-fn draw(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, start: u32, count: u32) -> Outcome {
+pub(super) fn draw(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    kind: i32,
+    start: u32,
+    count: u32,
+) -> Outcome {
     if count == 0 {
         return Outcome::Return(
             fixed::empty_draw(env, this.addr(), kind).map_or_else(|e| e, |()| 0),

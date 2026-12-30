@@ -251,6 +251,12 @@ pub(super) fn window_occluded(env: &Env<'_>, hwnd: u32) -> bool {
             == Some(false)
 }
 
+/// Whether PresentEx takes no such flags. LINEAR_CONTENT has no effect without
+/// D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION.
+pub(super) fn refuses_present(flags: u32) -> bool {
+    flags & !(DONOTWAIT | 2 | DONOTFLIP) != 0
+}
+
 #[win32(d3d9,name="IDirect3DDevice9Ex::PresentEx",level=implement)]
 pub(super) fn present_ex(
     env: &mut Env<'_>,
@@ -261,11 +267,11 @@ pub(super) fn present_ex(
     dirty: GuestPtr<()>,
     flags: u32,
 ) -> Outcome {
-    // LINEAR_CONTENT has no effect without D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION.
-    if flags & !(DONOTWAIT | 2 | DONOTFLIP) != 0 {
+    if refuses_present(flags) {
         return Outcome::Return(INVALID);
     }
-    present_with_flags(env, this, source, destination, window, dirty, flags)
+    let regions = Regions::at(source, destination, dirty);
+    present_with_flags(env, this, regions, window, flags)
 }
 
 #[win32(d3d9,name="IDirect3DDevice9Ex::WaitForVBlank",level=implement)]

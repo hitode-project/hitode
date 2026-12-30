@@ -3,6 +3,7 @@
 //! I3DL2 reverb.
 use super::*;
 use adv_device::effects::{self as dsp, Chain, Effect};
+use std::iter::{RepeatN, repeat_n};
 use std::ops::RangeInclusive;
 
 /// Every effect interface has this method table.
@@ -575,6 +576,20 @@ pub(super) fn acquire(
     if (count == 0) != (results == 0) {
         return Ok(INVALID);
     }
+    let (hr, places) = claim(e, pointer, hardware, count);
+    for (index, place) in places.enumerate() {
+        e.cpu.write_u32(results + index as u32 * 4, place)?;
+    }
+    Ok(hr)
+}
+
+/// [`acquire`]'s result, and where each effect the caller asks of runs.
+pub(super) fn claim(
+    e: &mut Env<'_>,
+    pointer: u32,
+    hardware: bool,
+    count: u32,
+) -> (u32, RepeatN<u32>) {
     let com = e.ext.get::<Sound>().com;
     let buffer = com
         .get_mut::<Object>(&mut e.sys.objects, pointer)
@@ -593,12 +608,10 @@ pub(super) fn acquire(
     } else {
         SOFTWARE
     };
-    for index in 0..count.min(effects) {
-        e.cpu.write_u32(results + index * 4, code)?;
-    }
-    Ok(match (deferred, valid) {
+    let hr = match (deferred, valid) {
         (false, _) => INVALID_CALL,
         (true, false) => INVALID,
         (true, true) => 0,
-    })
+    };
+    (hr, repeat_n(code, count.min(effects) as usize))
 }

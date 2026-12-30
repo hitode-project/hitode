@@ -8,7 +8,7 @@ use super::{
     desc::{PipelineState, Resource, Shader, TextureKind, View, ViewKind},
     state::ContextState,
 };
-use adv_abi::com::{Com, Destroyed, Iid, QueryError};
+use adv_abi::com::{Com, ComIdentity, Destroyed, Iid, QueryError};
 use adv_abi::gfx_iids::*;
 use adv_machine::Objects;
 use std::{collections::BTreeMap, sync::Arc};
@@ -695,14 +695,32 @@ impl Table {
         )
     }
 
+    /// Make `face` answer `interfaces` of an object, which owns it from then on.
+    /// One the object had no room for stays the caller's.
     pub(super) fn register_faces(
         self,
         objects: &mut Objects,
         pointer: u32,
         face: u32,
         interfaces: &[Iid],
-    ) {
+    ) -> Result<(), Error> {
         let identity = self.com.identity::<Object>(objects, pointer).unwrap();
+        let (&first, rest) = interfaces.split_first().unwrap();
+        if !self.com.register_interface(objects, identity, first, face) {
+            return Err(Error::Exhausted);
+        }
+        self.name_face(objects, identity, face, rest);
+        Ok(())
+    }
+
+    /// Answer more interfaces at a `face` the object has, which takes no room.
+    fn name_face(
+        self,
+        objects: &mut Objects,
+        identity: ComIdentity<Object>,
+        face: u32,
+        interfaces: &[Iid],
+    ) {
         for &iid in interfaces {
             assert!(self.com.register_interface(objects, identity, iid, face));
         }
@@ -743,19 +761,22 @@ impl Table {
         result
     }
 
+    /// [`Self::register_faces`] for a D3D10 face, which keeps its own count.
     pub(super) fn register_separate_face(
         self,
         objects: &mut Objects,
         pointer: u32,
         face: u32,
         interfaces: &[Iid],
-    ) {
+    ) -> Result<(), Error> {
         let identity = self.com.identity::<Object>(objects, pointer).unwrap();
-        assert!(
-            self.com
-                .register_separate(objects, identity, interfaces[0], face)
-        );
-        self.register_faces(objects, pointer, face, &interfaces[1..]);
+        let (&first, rest) = interfaces.split_first().unwrap();
+        if !self.com.register_separate(objects, identity, first, face) {
+            return Err(Error::Exhausted);
+        }
+        self.name_face(objects, identity, face, rest);
+        self.get_mut(objects, pointer).unwrap().d3d10_face = face;
+        Ok(())
     }
 
     pub fn attach_shader(

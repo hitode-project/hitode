@@ -3,7 +3,7 @@
 //! (`DDERR_INVALIDPARAMS`, `DSERR_INVALIDPARAM`) instead of faulting, so a
 //! front reports such a fault as that error, not as a failed run.
 
-use adv_cpu::backend::MemFault;
+use adv_cpu::{amd64::MemoryError, backend::MemFault};
 use adv_device::surface::SurfaceMemory;
 use adv_machine::{Env, Outcome};
 use std::borrow::Cow;
@@ -34,6 +34,12 @@ impl From<&str> for CallError {
 impl From<MemFault> for CallError {
     fn from(fault: MemFault) -> Self {
         Self::Argument(fault.to_string())
+    }
+}
+
+impl From<MemoryError> for CallError {
+    fn from(fault: MemoryError) -> Self {
+        Self::Argument(format!("{fault:?}"))
     }
 }
 

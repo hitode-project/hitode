@@ -15,6 +15,7 @@ use context::deferred::{create_deferred, create_state};
 use std::sync::Arc;
 
 mod calls;
+pub(super) mod win64;
 use calls::{Created, Source};
 pub(super) use calls::{report, state};
 
@@ -288,10 +289,17 @@ fn input_layout(env: &mut Env<'_>) -> Outcome {
 }
 
 pub(super) fn semantic_name(env: &Env<'_>, pointer: u32) -> Result<Vec<u8>, Error> {
+    terminated(|offset| {
+        let address = pointer.checked_add(offset).ok_or(Error::InvalidArgument)?;
+        read(env, address)
+    })
+}
+
+/// A name of at most 255 bytes, reading none past its terminator.
+fn terminated(mut byte: impl FnMut(u32) -> Result<u8, Error>) -> Result<Vec<u8>, Error> {
     let mut name = Vec::new();
     for offset in 0..256 {
-        let address = pointer.checked_add(offset).ok_or(Error::InvalidArgument)?;
-        let byte: u8 = read(env, address)?;
+        let byte = byte(offset)?;
         if byte == 0 {
             return Ok(name);
         }

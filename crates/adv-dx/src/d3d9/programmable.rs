@@ -110,14 +110,14 @@ fn set_clip_plane(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, plane: Gues
     let Ok(values) = GuestPtr::<[f32; 4]>::new(plane.addr()).read(env.cpu) else {
         return INVALID;
     };
+    change_clip_plane(env, this.addr(), index, values)
+}
+/// Set plane `index`, which must be below six.
+pub(super) fn change_clip_plane(env: &mut Env<'_>, this: u32, index: u32, values: [f32; 4]) -> u32 {
     if values.iter().any(|v| !v.is_finite()) {
         return INVALID;
     }
-    fixed::update_fixed(
-        env,
-        this.addr(),
-        Ok(Setting::ClipPlane(index as usize, values)),
-    )
+    fixed::update_fixed(env, this, Ok(Setting::ClipPlane(index as usize, values)))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetClipPlane",level=implement)]
 fn get_clip_plane(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, plane: GuestPtr<f32>) -> u32 {

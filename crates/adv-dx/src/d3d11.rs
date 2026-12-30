@@ -12,6 +12,7 @@ pub mod recording;
 mod resource;
 pub mod state;
 
+pub(crate) use glue::win64::lookup as win64;
 pub use glue::{
     attach_pipeline, attach_resource, attach_view, configure_devices, install_children,
     register_children,

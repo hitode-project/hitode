@@ -395,10 +395,13 @@ fn set_viewport(env: &mut Env<'_>, this: GuestPtr<()>, viewport: GuestPtr<D3DVIE
     let Ok(v) = viewport.read(env.cpu) else {
         return INVALID;
     };
-    let Ok(size) = super::targets::primary_size(env, this.addr()) else {
+    change_viewport(env, this.addr(), v)
+}
+pub(super) fn change_viewport(env: &mut Env<'_>, this: u32, viewport: D3DVIEWPORT9) -> u32 {
+    let Ok(size) = super::targets::primary_size(env, this) else {
         return INVALID;
     };
-    update_fixed(env, this.addr(), state_map::viewport(v, size))
+    update_fixed(env, this, state_map::viewport(viewport, size))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetViewport",level=implement)]
 fn get_viewport(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DVIEWPORT9>) -> u32 {
@@ -416,7 +419,10 @@ fn set_scissor(env: &mut Env<'_>, this: GuestPtr<()>, rect: GuestPtr<RECT>) -> u
     let Ok(rect) = rect.read(env.cpu) else {
         return INVALID;
     };
-    update_fixed(env, this.addr(), state_map::scissor(rect))
+    change_scissor(env, this.addr(), rect)
+}
+pub(super) fn change_scissor(env: &mut Env<'_>, this: u32, rect: RECT) -> u32 {
+    update_fixed(env, this, state_map::scissor(rect))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetScissorRect",level=implement)]
 fn get_scissor(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<RECT>) -> u32 {
@@ -442,10 +448,20 @@ fn set_transform(
     let Ok(matrix) = matrix.read(env.cpu) else {
         return INVALID;
     };
+    change_transform(env, this.addr(), Setting::Transform, slot, matrix)
+}
+/// Set or multiply transform `slot`, as `setting` says.
+pub(super) fn change_transform(
+    env: &mut Env<'_>,
+    this: u32,
+    setting: fn(core_fixed::Transform, [f32; 16]) -> Setting,
+    slot: core_fixed::Transform,
+    matrix: [f32; 16],
+) -> u32 {
     if matrix.iter().any(|v| !v.is_finite()) {
         return INVALID;
     }
-    update_fixed(env, this.addr(), Ok(Setting::Transform(slot, matrix)))
+    update_fixed(env, this, Ok(setting(slot, matrix)))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetTransform",level=implement)]
 fn get_transform(
@@ -473,25 +489,24 @@ fn multiply_transform(
     kind: i32,
     matrix: GuestPtr<[f32; 16]>,
 ) -> u32 {
-    let Some(slot) = transform_slot(kind) else {
+    let slot = match multiplied_slot(env, kind) {
+        Ok(slot) => slot,
+        Err(code) => return code,
+    };
+    let Ok(matrix) = matrix.read(env.cpu) else {
+        return INVALID;
+    };
+    change_transform(env, this.addr(), Setting::MultiplyTransform, slot, matrix)
+}
+pub(super) fn multiplied_slot(env: &mut Env<'_>, kind: i32) -> Result<core_fixed::Transform, u32> {
+    transform_slot(kind).ok_or_else(|| {
         adv_abi::warn_unavailable(
             env,
             "IDirect3DDevice9::MultiplyTransform",
             "unsupported transform slot",
         );
-        return UNAVAILABLE;
-    };
-    let Ok(matrix) = matrix.read(env.cpu) else {
-        return INVALID;
-    };
-    if matrix.iter().any(|v| !v.is_finite()) {
-        return INVALID;
-    }
-    update_fixed(
-        env,
-        this.addr(),
-        Ok(Setting::MultiplyTransform(slot, matrix)),
-    )
+        UNAVAILABLE
+    })
 }
 /// Draw-bound buffers supply every declared input stream. UP callers still
 /// supply only their explicit stream-zero pointer through prepare_checked.

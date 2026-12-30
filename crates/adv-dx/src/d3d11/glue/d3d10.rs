@@ -179,18 +179,20 @@ pub(super) const FACES: &[(&str, &[Slot])] = &[
 ];
 
 pub(super) fn attach_device(env: &mut Env<'_>, device: u32) -> Result<(), ObjectError> {
-    let face = alloc(env, DEVICE)?;
-    table(env).register_separate_face(
-        &mut env.sys.objects,
-        device,
-        face,
-        &[IID_ID3D10DEVICE, IID_ID3D10DEVICE1],
-    );
+    attach_separate(env, device, DEVICE, &[IID_ID3D10DEVICE, IID_ID3D10DEVICE1])
+}
+
+/// Add the D3D10 interface `name` to `object`, answering `iids`.
+fn attach_separate(
+    env: &mut Env<'_>,
+    object: u32,
+    name: &str,
+    iids: &[Iid],
+) -> Result<(), ObjectError> {
+    let face = alloc(env, name)?;
     table(env)
-        .get_mut(&mut env.sys.objects, device)
-        .unwrap()
-        .d3d10_face = face;
-    Ok(())
+        .register_separate_face(&mut env.sys.objects, object, face, iids)
+        .inspect_err(|_| free(env, face))
 }
 
 pub(super) fn attach_child(env: &mut Env<'_>, pointer: u32) -> Result<(), ObjectError> {
@@ -272,19 +274,8 @@ pub(super) fn attach_child(env: &mut Env<'_>, pointer: u32) -> Result<(), Object
     } else {
         return Ok(());
     };
-    let face = alloc(env, name)?;
-    table.register_separate_face(&mut env.sys.objects, pointer, face, interfaces);
-    table.register_faces(
-        &mut env.sys.objects,
-        pointer,
-        face,
-        &[IID_ID3D10DEVICECHILD],
-    );
-    table
-        .get_mut(&mut env.sys.objects, pointer)
-        .unwrap()
-        .d3d10_face = face;
-    Ok(())
+    let interfaces = [interfaces, &[IID_ID3D10DEVICECHILD]].concat();
+    attach_separate(env, pointer, name, &interfaces)
 }
 
 fn arguments(env: &Env<'_>) -> Vec<u32> {

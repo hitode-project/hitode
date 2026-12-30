@@ -12,6 +12,7 @@ use std::ops::Range;
 
 pub(super) mod bindings;
 pub(in crate::d3d11) mod deferred;
+pub(super) mod win64;
 use deferred::{execute_list, finish_list, get_context_flags, get_type, swap_state};
 
 macro_rules! methods {

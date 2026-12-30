@@ -82,7 +82,27 @@ pub(super) fn create_factory(
     )
 }
 
+/// Create an object that holds a reference to `parent`. Nothing is left behind
+/// if that, or the object itself, cannot be had.
 pub(super) fn create(
+    env: &mut Env<'_>,
+    vtable: u32,
+    kind: Kind,
+    parent: Option<u32>,
+    interfaces: impl IntoIterator<Item = Iid>,
+) -> Result<u32, Error> {
+    if let Some(parent) = parent {
+        retain(env, parent)?;
+    }
+    let created = publish(env, vtable, kind, parent, interfaces);
+    if let (Err(_), Some(parent)) = (&created, parent) {
+        release(env, parent);
+    }
+    created
+}
+
+/// [`create`], taking over a reference to `parent` on success.
+fn publish(
     env: &mut Env<'_>,
     vtable: u32,
     kind: Kind,
@@ -112,12 +132,6 @@ pub(super) fn create(
     for iid in interfaces {
         assert!(com.register_interface(&mut env.sys.objects, identity, iid, pointer));
     }
-    if let Some(parent) = parent {
-        assert!(
-            com.add_ref::<Object>(&mut env.sys.objects, parent)
-                .is_some()
-        );
-    }
     Ok(pointer)
 }
 
@@ -132,6 +146,16 @@ pub(super) fn object<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Object, Erro
         .com
         .get(&env.sys.objects, this)
         .ok_or(Error::InvalidCall)
+}
+
+/// Settle that `this` is a factory, which becomes the parent of what it makes.
+pub(super) fn check_factory(env: &Env<'_>, this: u32) -> Result<(), Error> {
+    match object(env, this)?.kind {
+        Kind::Factory(_) => Ok(()),
+        Kind::Adapter(_) | Kind::Output | Kind::SwapChain(_) | Kind::Duplication(_) => {
+            Err(Error::InvalidCall)
+        }
+    }
 }
 
 pub(super) fn object_mut<'a>(env: &'a mut Env<'_>, this: u32) -> Result<&'a mut Object, Error> {
@@ -161,6 +185,15 @@ pub(super) fn add_ref(env: &mut Env<'_>, this: u32) -> u32 {
         .com
         .add_ref::<Object>(&mut env.sys.objects, this)
         .unwrap_or(0)
+}
+
+/// Take a reference that something will keep, unless `this` has no more to give.
+pub(super) fn retain(env: &mut Env<'_>, this: u32) -> Result<(), Error> {
+    object(env, this)?;
+    match add_ref(env, this) {
+        0 => Err(Error::OutOfMemory),
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn release(env: &mut Env<'_>, this: u32) -> Outcome {
@@ -301,9 +334,7 @@ pub(super) fn enum_adapter(
     factory: u32,
     adapter: Adapter,
 ) -> Result<u32, Error> {
-    if !matches!(object(env, factory)?.kind, Kind::Factory(_)) {
-        return Err(Error::InvalidCall);
-    }
+    check_factory(env, factory)?;
     let vtable = env.ext.get::<State>().adapter_vtable;
     create(
         env,

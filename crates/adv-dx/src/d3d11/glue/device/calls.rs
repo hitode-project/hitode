@@ -97,10 +97,14 @@ pub fn create(env: &mut Env<'_>, selection: Selection, flags: u32) -> Result<Cre
     }
 }
 
-/// Release a reference its caller never received.
+/// Release a reference its caller never received. No guest code has reached
+/// what dies with it, so the one interface that can hold, a device's adapter,
+/// is released here and not by a guest call.
 pub fn drop_reference(env: &mut Env<'_>, pointer: u32) {
     let released = table(env).release(&mut env.sys.objects, pointer);
-    retire(env, released);
+    for adapter in reclaim(env, released) {
+        crate::dxgi::release_device_adapter(env, adapter);
+    }
 }
 
 fn attach_context(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Error> {
@@ -110,7 +114,10 @@ fn attach_context(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Err
         free(env, context);
         return Err(error.into());
     }
-    table.retain_bound(&mut env.sys.objects, context)?;
+    if let Err(error) = table.retain_bound(&mut env.sys.objects, context) {
+        drop_reference(env, context);
+        return Err(error.into());
+    }
     let state = ops::object_mut(env, table, device)?
         .device_state_mut()
         .unwrap();
@@ -121,19 +128,16 @@ fn attach_context(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Err
 
 fn attach_multithread(env: &mut Env<'_>, device: u32, flags: u32) -> Result<(), Error> {
     use adv_abi::gfx_iids::{IID_ID3D10MULTITHREAD, IID_ID3D11MULTITHREAD};
-    let face = alloc(env, MULTITHREAD.0)?;
-    let table = table(env);
-    table.register_faces(
-        &mut env.sys.objects,
-        device,
-        face,
-        &[IID_ID3D11MULTITHREAD, IID_ID3D10MULTITHREAD],
-    );
+    let iids = [IID_ID3D11MULTITHREAD, IID_ID3D10MULTITHREAD];
+    attach_face(env, device, MULTITHREAD.0, &iids)?;
     let handle = env.sys.objects.insert(adv_machine::Object::Mutex {
         owner: None,
         recursion: 0,
     });
-    let state = table
+    if handle == 0 {
+        return Err(ObjectError::Exhausted.into());
+    }
+    let state = table(env)
         .get_mut(&mut env.sys.objects, device)
         .unwrap()
         .device_state_mut()

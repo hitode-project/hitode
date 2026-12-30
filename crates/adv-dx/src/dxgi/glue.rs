@@ -25,6 +25,7 @@ macro_rules! vtable {
 mod exports;
 pub(super) mod output;
 mod swap_chain;
+pub(super) mod win64;
 
 const FACTORY: &[Slot] = vtable!("IDXGIFactory7",
     QueryInterface => query Implement,
@@ -227,6 +228,11 @@ pub fn create_device_adapter(env: &mut Env<'_>, adapter: Adapter) -> Result<u32,
     let result = ops::enum_adapter(env, factory, adapter);
     ops::release(env, factory);
     result
+}
+
+/// Give back a [`create_device_adapter`] that guest code never reached.
+pub(crate) fn release_device_adapter(env: &mut Env<'_>, adapter: u32) {
+    ops::release(env, adapter);
 }
 
 fn call(f: impl FnOnce() -> Result<(), Error>) -> Outcome {

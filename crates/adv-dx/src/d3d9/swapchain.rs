@@ -201,7 +201,7 @@ unknown!(
     "IDirect3DSwapChain9::AddRef",
     "IDirect3DSwapChain9::Release"
 );
-fn resolve(env: &Env<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
+pub(super) fn resolve(env: &Env<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
     match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer)? {
         (_, Payload::SwapChain(SwapChain::Implicit(owner))) => Some((*owner, SwapTarget::Implicit)),
         (id, Payload::SwapChain(SwapChain::Additional(chain))) => {
@@ -446,6 +446,17 @@ pub(super) fn chain_present(
     dirty: GuestPtr<()>,
     flags: u32,
 ) -> Outcome {
+    let regions = Regions::at(source, destination, dirty);
+    present_regions(env, this, regions, window, flags)
+}
+
+pub(super) fn present_regions(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    regions: Regions,
+    window: Handle,
+    flags: u32,
+) -> Outcome {
     let Some((owner, target)) = resolve(env, this.addr()) else {
         return Outcome::Return(INVALID);
     };
@@ -463,16 +474,7 @@ pub(super) fn chain_present(
     if flags & !accepted != 0 {
         return Outcome::Return(INVALID);
     }
-    present_chain(
-        env,
-        owner,
-        target,
-        source,
-        destination,
-        window,
-        dirty,
-        flags,
-    )
+    present_chain(env, owner, target, regions, window, flags)
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetBackBuffer", level = implement)]
 fn back_buffer(
