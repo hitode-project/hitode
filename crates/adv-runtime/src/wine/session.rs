@@ -66,10 +66,13 @@ use std::time::{Duration, Instant};
 use adv_abi::Registry;
 use adv_cpu::{Cpu, backend::Guest};
 use adv_device::surface::SurfaceStore;
+use adv_machine::amd64::{Machine64, Placement, Stop64};
 use adv_machine::{HostFn, Machine, RunResult, SliceResult, layout::PARK_ADDR};
+use adv_nt::process::amd64::{Process64, Thread64};
 use adv_nt::server::{Connection, Progress, Time};
 use adv_nt::{params::Startup, process};
 use adv_sync::WakeEvent;
+use adv_unix::{Elf64Session, elf64_session::Elf64Thread};
 use adv_wineserver::{Clock, PrefixArch, Server, State};
 
 /// What a session starts.
@@ -169,6 +172,149 @@ pub enum Stop {
     /// The time given to the run passed.
     Paused,
     Failed(String),
+}
+
+/// A native PE32+ entry, with the process and its first thread registered
+/// on the unified server. Unix objects are loaded before installing FS.
+pub struct Session64 {
+    pub machine: Machine64,
+    pub process: Process64,
+    pub thread: Thread64,
+    pub elf: Elf64Session,
+    pub tls: Elf64Thread,
+    shared_data: adv_nt::kuser::SharedData64,
+    exit: adv_cpu::GuestVa,
+    dispatcher: adv_cpu::GuestVa,
+    finished: Option<u32>,
+    connection: Connection,
+    lease: host::Lease,
+    clock: adv_machine::Clock,
+}
+
+enum FrameExit64 {
+    Returned,
+    Terminated(u32),
+    Paused,
+}
+
+impl Session64 {
+    fn refresh_time(&mut self) -> Result<(), String> {
+        self.shared_data
+            .refresh(&mut self.machine.vm, Time::now(&mut self.clock))
+            .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.machine
+            .execution_budget()
+            .and_then(|budget| Instant::now().checked_add(budget))
+    }
+
+    /// Entry and TLS callbacks share the same fault, syscall and retry path.
+    fn run_frame(&mut self, deadline: Option<Instant>) -> Result<FrameExit64, String> {
+        use adv_nt::dispatch::amd64::{self, Action};
+        let budget = self.machine.execution_budget();
+        loop {
+            self.refresh_time()?;
+            // Even a guest polling the shared page without a syscall must
+            // observe advancing time (WINE-TIME-1).
+            let quantum = adv_machine::scheduling::DEFAULT_QUANTUM;
+            let remaining =
+                deadline.map_or(quantum, |end| end.saturating_duration_since(Instant::now()));
+            self.machine
+                .set_execution_budget(Some(remaining.min(quantum)));
+            let stop = self.machine.run_until_exit();
+            self.machine.set_execution_budget(budget);
+            match stop {
+                Stop64::HostCall(0) if self.machine.state.rip == self.exit.0 + 1 => {
+                    return Ok(FrameExit64::Returned);
+                }
+                Stop64::Budget if deadline.is_some_and(|end| Instant::now() >= end) => {
+                    return Ok(FrameExit64::Paused);
+                }
+                Stop64::Budget => continue,
+                Stop64::Syscall(number) => {
+                    self.refresh_time()?;
+                    let client = amd64::Client {
+                        connection: &mut self.connection,
+                        progress: &mut self.lease.0,
+                        time: Time::now(&mut self.clock),
+                    };
+                    match amd64::syscall(
+                        &mut self.machine,
+                        &mut self.process,
+                        &mut self.thread,
+                        number,
+                        client,
+                    )
+                    .map_err(|error| {
+                        format!("AMD64 stopped at {:#x}: {error}", self.machine.state.rip)
+                    })? {
+                        Action::Resume => continue,
+                        Action::Terminate(code) => {
+                            self.finished = Some(code);
+                            return Ok(FrameExit64::Terminated(code));
+                        }
+                    }
+                }
+                _ => {
+                    if self
+                        .thread
+                        .deliver(&mut self.machine, self.dispatcher, stop)
+                        .map_err(|failure| {
+                            format!(
+                                "AMD64 exception {:#x}: {:#x}",
+                                failure.exception, failure.status
+                            )
+                        })?
+                    {
+                        continue;
+                    }
+                }
+            }
+            return Err(format!(
+                "AMD64 stopped at {:#x}: {stop:?}",
+                self.machine.state.rip
+            ));
+        }
+    }
+
+    fn terminate(&mut self, code: u32) -> Result<(), String> {
+        let mut request = adv_nt::protocol::TerminateProcessRequest {
+            handle: u32::MAX,
+            exit_code: code as i32,
+            ..Default::default()
+        };
+        let (reply, _) = self
+            .connection
+            .request(
+                &mut self.lease.0,
+                Time::now(&mut self.clock),
+                &mut request,
+                &[],
+                &mut [],
+            )
+            .map_err(|e| e.to_string())?;
+        if reply.header.error != 0 {
+            return Err(format!("terminate_process: {:#x}", reply.header.error));
+        }
+        self.finished = Some(code);
+        Ok(())
+    }
+
+    pub fn run(&mut self) -> Stop {
+        if let Some(code) = self.finished {
+            return Stop::Exited(code);
+        }
+        let code = match self.run_frame(self.deadline()) {
+            Ok(FrameExit64::Returned) => self.machine.state.regs[0] as u32,
+            Ok(FrameExit64::Terminated(code)) => return Stop::Exited(code),
+            Ok(FrameExit64::Paused) => return Stop::Paused,
+            Err(error) => return Stop::Failed(error),
+        };
+        self.terminate(code)
+            .map_or_else(Stop::Failed, |()| Stop::Exited(code))
+    }
 }
 
 /// Host observations of the session's execution and idle waits.
@@ -582,7 +728,10 @@ struct PrefixLock {
     _process: std::sync::MutexGuard<'static, ()>,
 }
 
-fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf, PrefixLock), String> {
+fn prefix(
+    config: &Config<'_>,
+    owns_server: bool,
+) -> Result<(PathBuf, PathBuf, PrefixLock), String> {
     let prefix = config.prefix.to_owned();
     let drive = config
         .drive
@@ -595,11 +744,27 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf, PrefixLock), String>
         ));
     }
     let process = PREFIX_ACCESS.lock().map_err(|e| e.to_string())?;
+    // A different host may have started the server while we waited. Keep
+    // the exclusion check and all prefix mutations under the same lock.
+    if !owns_server && adv_wineserver::started() {
+        return Err(adv_wineserver::Error::AlreadyStarted.to_string());
+    }
     std::fs::create_dir_all(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
     let directory = std::fs::File::open(&prefix).map_err(|e| e.to_string())?;
     directory
         .try_lock()
         .map_err(|e| format!("{}: {e}", prefix.display()))?;
+    // Hold Wine's first byte through provisioning. Closing any descriptor
+    // for this file would drop our process's server lock, so never open it
+    // for an existing binding. The directory stays locked through startup.
+    let _server = if owns_server {
+        None
+    } else {
+        Some(
+            migration::server_lock(&prefix, &directory)
+                .map_err(|e| format!("{}: Wine server lock: {e}", prefix.display()))?,
+        )
+    };
     let lock = PrefixLock {
         _directory: directory,
         _process: process,
@@ -2457,7 +2622,7 @@ mod link_tests {
             debug: "",
             stdout: None,
         };
-        let (_, drive, _) = super::prefix(&config).unwrap();
+        let (_, drive, _) = super::prefix(&config, false).unwrap();
         assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
         assert!(drive.join("users/Player/Documents").is_dir());
         let system32 = drive.join("windows/system32");
@@ -2476,12 +2641,12 @@ mod link_tests {
             std::fs::remove_file(&dxgi).unwrap();
         }
         std::os::unix::fs::symlink(root.join("removed-bundle/dxgi.dll"), &dxgi).unwrap();
-        super::prefix(&config).unwrap();
+        super::prefix(&config, false).unwrap();
         check_dxgi();
 
         if !cfg!(feature = "gpu") {
             std::fs::write(&dxgi, b"native").unwrap();
-            super::prefix(&config).unwrap();
+            super::prefix(&config, false).unwrap();
             assert_eq!(std::fs::read(&dxgi).unwrap(), b"native");
         }
 

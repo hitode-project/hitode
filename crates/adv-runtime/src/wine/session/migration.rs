@@ -181,6 +181,10 @@ fn offline_lock(prefix: &Path) -> io::Result<(File, File)> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(prefix)?;
     directory.try_lock()?;
+    Ok((server_lock(prefix, &directory)?, directory))
+}
+
+pub(super) fn server_lock(prefix: &Path, directory: &File) -> io::Result<File> {
     let meta = directory.metadata()?;
     let server = prefix.join("server");
     let instance = server.join(format!("server-{:x}-{:x}", meta.dev(), meta.ino()));
@@ -209,7 +213,7 @@ fn offline_lock(prefix: &Path) -> io::Result<(File, File)> {
     if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETLK, &range) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((lock, directory))
+    Ok(lock)
 }
 
 fn swap(original: &Path, stage: &Path) -> io::Result<()> {

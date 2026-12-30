@@ -1115,7 +1115,7 @@ mod tests {
         drop(shared);
         // Exercise the host registry APIs against the already connected server.
         host.finish_boot();
-        for folder in ["Native", "Guest"] {
+        for folder in ["Native", "Guest", "Icon", "Remove"] {
             fs::create_dir_all(drive.join("Apps").join(folder)).unwrap();
         }
         let file = root.join("installed.reg");
@@ -1128,16 +1128,22 @@ mod tests {
 "InstallLocation"="C:\\Apps\\Guest"
 [HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Shared]
 "InstallLocation"="C:\\Apps\\Native"
+[HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Icon]
+"DisplayIcon"="C:\\Apps\\Icon\\app.exe,0"
+[HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Remove]
+"UninstallString"="C:\\Apps\\Remove\\remove.exe /quiet"
+[HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\System]
+"InstallLocation"="C:\\Windows"
 "#,
         )
         .unwrap();
         let report = host.import_registry(&config, &file).unwrap();
-        assert_eq!((report.entries, report.normalized_wow64), (3, 0));
+        assert_eq!((report.entries, report.normalized_wow64), (6, 0));
         let apps = host.installed(&config, &SessionOptions::default()).unwrap();
         let folders = drive.canonicalize().unwrap().join("Apps");
         assert_eq!(
             apps,
-            ["Native", "Guest"].map(|name| Installed {
+            ["Native", "Guest", "Icon", "Remove"].map(|name| Installed {
                 name: name.to_owned(),
                 folder: folders.join(name)
             })
@@ -1169,6 +1175,18 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // A save set can own both views of the same vendor key.
+        let both = [r"HKLM\Software\Studio".to_owned(), keys[0].clone()];
+        let mut pair = saved.clone();
+        let mut native = saved[&keys[0]].clone();
+        native.get_mut("").unwrap()[0].data = 99u32.to_le_bytes().to_vec();
+        pair.insert(both[0].clone(), native);
+        host.restore_registry_trees(&config, &both, &pair).unwrap();
+        assert_eq!(host.export_registry_trees(&config, &both).unwrap(), pair);
+        host.restore_registry_trees(&config, &keys, &BTreeMap::new())
+            .unwrap();
+        pair.remove(&keys[0]);
+        assert_eq!(host.export_registry_trees(&config, &both).unwrap(), pair);
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

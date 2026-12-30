@@ -32,7 +32,7 @@ impl Host {
         {
             Ok((config.prefix.to_owned(), drive, None))
         } else {
-            let (prefix, prepared, lock) = prefix(config)?;
+            let (prefix, prepared, lock) = prefix(config, self.binding.is_some())?;
             if let Some(binding) = &mut self.binding {
                 binding.drive = drive;
             }
@@ -56,6 +56,156 @@ impl Host {
         prepare: impl FnOnce(&mut Machine<Cpu>) -> Result<(), String>,
     ) -> Result<Session, String> {
         Session::start_on(self, config, wake, options, prepare)
+    }
+
+    /// Start a native AMD64 process on a unified installation. The prepare
+    /// hook can load ELF64 dependencies and bind the mapped entry's imports.
+    pub fn start_amd64(
+        &mut self,
+        config: &Config<'_>,
+        prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
+    ) -> Result<Session64, String> {
+        use adv_cpu::GuestVa;
+        use adv_nt::image64::Images64;
+        use adv_pe::{ExportTarget, Pe64Image};
+
+        self.check(config)?;
+        if dist_arch(config.dist) != PrefixArch::Win64 {
+            return Err("AMD64 requires both x86_64-windows and i386-windows Wine modules".into());
+        }
+        let exe = config.exe.ok_or("missing AMD64 executable")?;
+        let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let image = Pe64Image::parse(&bytes).map_err(|e| e.to_string())?;
+        if image.is_dll() || image.headers().entry_rva == 0 {
+            return Err("expected a PE32+ executable with an entry point".into());
+        }
+        let base = GuestVa(image.preferred_image_base());
+        // Only committed pages consume backing. Keep the direct view bounded
+        // around the image, with other allocations using the sparse table.
+        let mut machine = Machine64::with_aperture(1 << 20, base, 1 << 28)
+            .map_err(|e| format!("AMD64 aperture: {e:?}"))?;
+        let mut images = Images64::default();
+        let view = images
+            .map(&mut machine.vm, &image, Placement::Fixed(base))
+            .map_err(|e| e.to_string())?;
+        if !machine
+            .vm
+            .memory
+            .page_permissions(view.entry.0)
+            .is_some_and(|p| p.execute)
+        {
+            return Err("PE32+ entry is not executable".into());
+        }
+        let callbacks = view
+            .tls
+            .map(|tls| image.tls_callbacks_at(&tls, base.0))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let path = config.dist.join(MODULES64).join("ntdll.dll");
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let ntdll = Pe64Image::parse(&bytes).map_err(|e| format!("AMD64 ntdll: {e}"))?;
+        if !ntdll.is_dll() {
+            return Err("expected an AMD64 ntdll DLL".into());
+        }
+        let dispatcher = ntdll
+            .exports()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find_map(|export| match (export.name.as_deref(), export.target) {
+                (Some("KiUserExceptionDispatcher"), ExportTarget::Rva(rva)) => Some(rva),
+                _ => None,
+            })
+            .ok_or("AMD64 ntdll has no KiUserExceptionDispatcher")?;
+        let native = images
+            .map(
+                &mut machine.vm,
+                &ntdll,
+                Placement::Hint(GuestVa(ntdll.preferred_image_base())),
+            )
+            .map_err(|e| format!("AMD64 ntdll: {e}"))?;
+        let dispatcher = GuestVa(native.base.0 + u64::from(dispatcher));
+        if !machine
+            .vm
+            .memory
+            .page_permissions(dispatcher.0)
+            .is_some_and(|p| p.execute)
+        {
+            return Err("KiUserExceptionDispatcher is not executable".into());
+        }
+        let (prefix, drive, lock) = self.prefix(config)?;
+        if prefix_arch(&prefix)? != PrefixArch::Win64 {
+            return Err("AMD64 requires a #arch=win64 prefix".into());
+        }
+        let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
+        let shared_data =
+            adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
+                .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))?;
+        let (mut connection, first) =
+            Connection::connect(&socket, &mut lease.0, Time::now(&mut clock))
+                .map_err(|e| e.to_string())?;
+        let process = Process64::new_in_session(
+            &mut machine.vm,
+            images,
+            base,
+            first.pid,
+            false,
+            first.session_id,
+        )
+        .map_err(|e| format!("PEB64: {e:#x}"))?;
+        let mut elf = Elf64Session::default();
+        prepare(&mut machine, &mut elf)?;
+        let exit = machine
+            .vm
+            .install_thunks(&[0])
+            .map_err(|e| format!("AMD64 exit: {e:?}"))?;
+        let thread = process
+            .start_thread(&mut machine, first.tid, exit)
+            .map_err(|e| format!("TEB64: {e:?}"))?;
+        let tls = elf
+            .init_thread(&mut machine)
+            .map_err(|e| format!("ELF64 TLS: {e:?}"))?;
+        let mut done = adv_nt::protocol::InitProcessDoneRequest {
+            teb: thread.teb.0,
+            peb: process.peb.0,
+            ..Default::default()
+        };
+        let (reply, _) = connection
+            .request(&mut lease.0, Time::now(&mut clock), &mut done, &[], &mut [])
+            .map_err(|e| e.to_string())?;
+        if reply.header.error != 0 {
+            return Err(format!("init_process_done: {:#x}", reply.header.error));
+        }
+        let mut session = Session64 {
+            machine,
+            process,
+            thread,
+            elf,
+            tls,
+            shared_data,
+            exit,
+            dispatcher,
+            finished: None,
+            connection,
+            lease,
+            clock,
+        };
+        let deadline = session.deadline();
+        for callback in callbacks {
+            let entry = session.machine.state.clone();
+            session.machine.state.rip = callback;
+            session.machine.state.regs[1] = base.0;
+            session.machine.state.regs[2] = 1; // DLL_PROCESS_ATTACH
+            session.machine.state.regs[8] = 0;
+            match session.run_frame(deadline)? {
+                FrameExit64::Returned => session.machine.state = entry,
+                FrameExit64::Terminated(_) => break,
+                FrameExit64::Paused => {
+                    return Err("PE32+ TLS callback exceeded its time budget".into());
+                }
+            }
+        }
+        Ok(session)
     }
 
     /// Imports a `.reg` file into this host's Wine prefix (WINE-SES-11).
@@ -227,12 +377,24 @@ impl Host {
     ) -> Result<R, String> {
         self.check(config)?;
         let (prefix, drive, lock) = self.prefix(config)?;
+        let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
+        work(&socket, &mut lease.0, Time::now(&mut clock))
+    }
+
+    fn boot_server(
+        &mut self,
+        config: &Config<'_>,
+        prefix: &Path,
+        drive: &Path,
+        lock: Option<PrefixLock>,
+    ) -> Result<(Lease, PathBuf, adv_machine::Clock), String> {
         let wake = WakeEvent::new().map_err(|e| e.to_string())?;
         let mut clock = adv_machine::Clock::real();
         let mounts = adv_nt::file::volume::Mounts::default();
-        let mut shared = self.connect(config, &mut clock, &wake, mounts.clone(), lock)?;
-        let _lease = Lease(shared.clone());
-        let socket = shared
+        let shared = self.connect(config, &mut clock, &wake, mounts.clone(), lock)?;
+        let lease = Lease(shared);
+        let socket = lease
+            .0
             .driver
             .borrow()
             .server
@@ -247,18 +409,18 @@ impl Host {
             let audio = adv_device::AudioControl::new(true);
             self.boot(
                 config,
-                &prefix,
-                &drive,
+                prefix,
+                drive,
                 &socket,
                 &mut clock,
                 &wake,
-                &shared,
+                &lease.0,
                 &mounts,
                 (&ntdll, &apisets),
                 &audio,
             )?;
         }
-        work(&socket, &mut shared, Time::now(&mut clock))
+        Ok((lease, socket, clock))
     }
 
     pub(super) fn check(&self, config: &Config<'_>) -> Result<(), String> {

@@ -456,7 +456,24 @@ mod offline {
         assert_eq!(fs::read_to_string(prefix.join("system.reg")).unwrap(), old);
         assert!(!drive.join("windows/syswow64").exists());
         fs::create_dir_all(dist.join("share/wine/nls")).unwrap();
-        let backup = migrate_prefix_to_win64(&prefix, &dist).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        migrate_prefix_to_win64(&prefix, &dist)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut winners = results.into_iter().filter_map(Result::ok);
+        let backup = winners.next().unwrap();
+        assert!(winners.next().is_none());
         for hive in HIVES {
             let mut expected = old.replace("win32", "win64");
             if hive == "system.reg" {
@@ -491,4 +508,766 @@ mod offline {
         assert_eq!(fs::read(backup.join(save)).unwrap(), b"save");
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+// ET_DYN with a constructor, a two-register SysV aggregate and variant-II TLS.
+fn unix_object() -> Vec<u8> {
+    let mut bytes = vec![0; 0x1200];
+    let mut put = |at: usize, data: &[u8]| bytes[at..at + data.len()].copy_from_slice(data);
+    put(0, b"\x7fELF\x02\x01\x01");
+    put(16, &[3, 0, 62, 0, 1, 0, 0, 0]);
+    put(32, &64u64.to_le_bytes());
+    put(52, &[64, 0, 56, 0, 4, 0]);
+    for (i, (kind, flags, at, size, mem, align)) in [
+        (1u32, 5u32, 0u64, 0x400u64, 4096u64, 4096u64),
+        (1, 6, 0x1000, 512, 4096, 4096),
+        (2, 4, 0x180, 32, 32, 8),
+        (7, 4, 0x1100, 8, 64, 16),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ph = 64 + i * 56;
+        put(ph, &kind.to_le_bytes());
+        put(ph + 4, &flags.to_le_bytes());
+        put(
+            ph + 8,
+            [at, at, 0, size, mem, align]
+                .map(u64::to_le_bytes)
+                .as_flattened(),
+        );
+    }
+    put(0x180, [12u64, 0x200].map(u64::to_le_bytes).as_flattened());
+    // Increment the module counter and return.
+    put(0x200, &[0xff, 5, 0xfa, 0x0d, 0, 0, 0xc3]);
+    // Return (RDI + FS:[-64], RSI + constructor counter).
+    put(
+        0x220,
+        &[
+            0x48, 0x89, 0xf8, 0x64, 0x48, 0x03, 0x04, 0x25, 0xc0, 0xff, 0xff, 0xff, 0x48, 0x89,
+            0xf2, 0x48, 0x03, 0x15, 0xca, 0x0d, 0, 0, 0xc3,
+        ],
+    );
+    put(0x1100, &23u64.to_le_bytes());
+    bytes
+}
+
+// spec: NT-PROC-2, NT-PROC-4, NT-SYS-7, WINE-UNIX-1, WINE-THR-5
+#[test]
+fn parked_dispatch_survives_repeated_native_and_unix_thread_retirement() {
+    use adv_unix::Elf64Session;
+    let file = executable();
+    let image = Pe64Image::parse(&file).unwrap();
+    let mut m = Machine64::with_aperture(32, GuestVa(BASE), 1 << 20).unwrap();
+    let mut images = Images64::default();
+    images
+        .map(&mut m.vm, &image, Placement::Fixed(GuestVa(BASE)))
+        .unwrap();
+    let mut elf = Elf64Session::default();
+    let unix = elf
+        .load(
+            &mut m,
+            "pair.so",
+            &unix_object(),
+            Placement::Fixed(GuestVa(BASE + 0x10000)),
+            |_| None,
+        )
+        .unwrap();
+    assert_eq!(word(&m, unix.0 + 0x1000), 1);
+    let process = Process64::new(&mut m.vm, images, GuestVa(BASE), 42, true).unwrap();
+    let exit = m.vm.install_thunks(&[55]).unwrap();
+    let initial = m.vm.reservation_count();
+    let mut active = process.start_thread(&mut m, 10, exit).unwrap();
+    let main_tls = elf.init_thread(&mut m).unwrap();
+    m.abi = GuestAbi::SysV64;
+    m.state.x87_fip = BASE + 0x1012;
+    m.state.x87_fdp = BASE + 0x3040;
+    let dispatcher = GuestVa(BASE + 0x1040);
+    active
+        .deliver(&mut m, dispatcher, Stop64::Breakpoint)
+        .unwrap();
+    let outer = GuestVa(m.state.regs[RSP]);
+    let saved = m.state.capture_architecture();
+    let baseline = m.vm.reservation_count();
+    for tid in 11..139 {
+        let mut parked = process.create_thread(&mut m.vm, tid, exit).unwrap();
+        let tls = elf.init_context(&mut m.vm, &mut parked).unwrap();
+        assert!(elf.init_context(&mut m.vm, &mut parked).is_err());
+        assert_eq!(m.state.capture_architecture(), saved);
+        m.switch(&mut active, &mut parked).unwrap();
+        // Probe a page and synchronize both TEB stack limits. A failed
+        // publication must leave the guard in place and the CPU unchanged.
+        let guard = GuestVa(active.stack.limit.0 - 4096);
+        let error = m.vm.memory.write(guard.0, &[1]).unwrap_err();
+        let probe = Stop64::Fault(Fault::Write(error));
+        let companion = active.teb32.unwrap();
+        m.vm.protect(companion, 4096, adv_machine::amd64::RX)
+            .unwrap();
+        let before = m.state.clone();
+        assert_eq!(
+            active
+                .deliver(&mut m, dispatcher, probe)
+                .unwrap_err()
+                .status,
+            status::ACCESS_VIOLATION
+        );
+        assert_eq!(m.state, before);
+        assert!(m.vm.is_guard(guard));
+        m.vm.protect(companion, 4096, adv_machine::amd64::RW)
+            .unwrap();
+        assert!(active.deliver(&mut m, dispatcher, probe).unwrap());
+        assert_eq!(word(&m, active.teb.0 + 16), guard.0);
+        assert_eq!(word(&m, companion.0 + 8) as u32, guard.0 as u32);
+        let teb = active.teb.0;
+        let teb32 = active.teb32.unwrap().0;
+        assert_eq!(m.state.gs_base, teb);
+        assert_eq!(word(&m, teb + 0x60), process.peb.0);
+        assert_eq!(word(&m, teb + 0x48), u64::from(tid));
+        assert_eq!(
+            word(&m, teb32 + 0x30) as u32,
+            process.peb32.unwrap().0 as u32
+        );
+        assert_eq!(word(&m, teb32 + 0x20), (u64::from(tid) << 32) | 42);
+        assert_eq!(word(&m, teb + 0x180c) as u32, 0x2000);
+        assert_eq!(word(&m, teb32 + 0xfdc) as i32, -0x2000);
+        let block = word(&m, word(&m, teb + 0x58));
+        assert_eq!(word(&m, block), u64::from_le_bytes(*b"data\0\0\0\0"));
+        m.vm.memory.write(block, &[9]).unwrap();
+        let fs = tls.fs.0;
+        assert_eq!(m.state.fs_base, fs);
+        assert_eq!(word(&m, word(&m, fs + 8) + 16), fs - 64);
+        assert_eq!(word(&m, fs - 64), 23);
+        m.vm.memory.write(fs - 64, &[7]).unwrap();
+        let fault = m.run_until_exit();
+        assert!(matches!(fault, Stop64::Fault(Fault::Read(_))));
+        active.deliver(&mut m, dispatcher, fault).unwrap();
+        assert_eq!(m.run_until_exit(), Stop64::Syscall(7));
+        let address = GuestVa(m.state.regs[10]);
+        active.nt_continue(&mut m, address).unwrap();
+        assert_eq!(m.run_until_exit(), Stop64::HostCall(55));
+        assert_eq!(m.state.regs[0], 42);
+        m.switch(&mut active, &mut parked).unwrap();
+        assert_eq!(m.state.capture_architecture(), saved);
+        tls.retire(&mut m).unwrap();
+        parked.thread.retire(&mut m).unwrap();
+        assert_eq!(m.vm.reservation_count(), baseline);
+        assert_eq!(word(&m, main_tls.fs.0 - 64), 23);
+        for at in [teb, teb32, block, fs] {
+            assert!(m.vm.memory.page_permissions(at).is_none());
+        }
+    }
+    m.state.x87_fip = 0;
+    m.state.x87_fdp = 0;
+    active.nt_continue(&mut m, outer).unwrap();
+    assert_eq!(
+        (m.state.x87_fip, m.state.x87_fdp),
+        (BASE + 0x1012, BASE + 0x3040)
+    );
+    assert_eq!(m.abi, GuestAbi::SysV64);
+    main_tls.retire(&mut m).unwrap();
+    active.retire(&mut m).unwrap();
+    assert_eq!(m.vm.reservation_count(), initial);
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+mod launch {
+    use super::*;
+    use adv_runtime::wine::session::{Config, Host, Stop};
+    use adv_unix::sysv64::{Call, Class, Eightbyte};
+    use std::time::{Duration, Instant};
+    use std::{fs, os::unix::fs::symlink};
+
+    #[allow(dead_code)]
+    mod wine {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../adv-nt/tests/common/wine.rs"
+        ));
+    }
+
+    fn service(name: &str) -> u32 {
+        adv_nt::syscalls::SYSCALLS
+            .iter()
+            .position(|&(service, _)| service == name)
+            .unwrap() as u32
+    }
+
+    fn native_ntdll() -> Vec<u8> {
+        let mut file = executable();
+        file[0x96..0x98].copy_from_slice(&0x2002u16.to_le_bytes());
+        file[0xb0..0xb8].copy_from_slice(&(PREFERRED + 0x1000_0000).to_le_bytes());
+        let tls = 0x98 + 112 + dir::TLS * 8;
+        file[tls..tls + 8].fill(0);
+        let exports = 0x98 + 112 + dir::EXPORT * 8;
+        file[exports..exports + 8]
+            .copy_from_slice([0x3100u32, 0x80].map(u32::to_le_bytes).as_flattened());
+        file[0x510..0x528].copy_from_slice(
+            [1u32, 1, 1, 0x3130, 0x3134, 0x3138]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        file[0x530..0x538]
+            .copy_from_slice([0x1040u32, 0x3140].map(u32::to_le_bytes).as_flattened());
+        let name = b"KiUserExceptionDispatcher\0";
+        file[0x540..0x540 + name.len()].copy_from_slice(name);
+        file[0x24d..0x251].copy_from_slice(&service("NtContinue").to_le_bytes());
+        file[0x251..0x264].copy_from_slice(&[
+            0xba, 0, 1, 0, 0, // mov edx, 100h (DL is zero, non-alertable)
+            0xf6, 4, 0x25, 8, 3, 0xfe, 0x7f, 1, // test byte ptr [7ffe0308h], 1
+            0x75, 2, 0x0f, 5, 0x0f, 0x0b, // jne ud2 / syscall / ud2
+        ]);
+        file
+    }
+
+    // Issue the native services from guest code, including the fifth and
+    // sixth arguments above the four home slots. Store every returned status.
+    fn vm_program() -> Vec<u8> {
+        use iced_x86::code_asm::*;
+        let mut file = executable();
+        let mut a = CodeAssembler::new(64).unwrap();
+        let call = |a: &mut CodeAssembler, name: &str, slot: i32| {
+            a.mov(r10, u64::MAX).unwrap();
+            a.mov(eax, service(name)).unwrap();
+            a.syscall().unwrap();
+            a.mov(dword_ptr(rbx + slot), eax).unwrap();
+        };
+        a.sub(rsp, 56).unwrap();
+        a.mov(rbx, PREFERRED + 0x3100).unwrap();
+        a.mov(qword_ptr(rbx + 8), 4097i32).unwrap();
+        a.mov(rdx, rbx).unwrap();
+        a.xor(r8d, r8d).unwrap();
+        a.lea(r9, ptr(rbx + 8)).unwrap();
+        a.mov(
+            qword_ptr(rsp + 40),
+            (memory::MEM_RESERVE | memory::MEM_COMMIT) as i32,
+        )
+        .unwrap();
+        a.mov(qword_ptr(rsp + 48), memory::PAGE_READWRITE as i32)
+            .unwrap();
+        call(&mut a, "NtAllocateVirtualMemory", 0x60);
+        a.mov(rdx, rbx).unwrap();
+        a.lea(r8, ptr(rbx + 8)).unwrap();
+        a.mov(r9d, memory::PAGE_READONLY).unwrap();
+        a.lea(rax, ptr(rbx + 16)).unwrap();
+        a.mov(qword_ptr(rsp + 40), rax).unwrap();
+        call(&mut a, "NtProtectVirtualMemory", 0x64);
+        a.mov(rdx, qword_ptr(rbx)).unwrap();
+        a.xor(r8d, r8d).unwrap();
+        a.lea(r9, ptr(rbx + 32)).unwrap();
+        a.mov(qword_ptr(rsp + 40), 48i32).unwrap();
+        a.lea(rax, ptr(rbx + 24)).unwrap();
+        a.mov(qword_ptr(rsp + 48), rax).unwrap();
+        call(&mut a, "NtQueryVirtualMemory", 0x68);
+        a.mov(rdx, rbx).unwrap();
+        a.lea(r8, ptr(rbx + 8)).unwrap();
+        a.mov(r9d, memory::MEM_RELEASE).unwrap();
+        call(&mut a, "NtFreeVirtualMemory", 0x6c);
+        a.mov(edx, 1u32).unwrap();
+        call(&mut a, "NtContinue", 0x70);
+        a.mov(edx, 73u32).unwrap();
+        call(&mut a, "NtTerminateProcess", 0x74);
+        a.int3().unwrap();
+        let code = a.assemble(PREFERRED + 0x1000).unwrap();
+        file[0x200..0x200 + code.len()].copy_from_slice(&code);
+        file
+    }
+
+    fn query_loop() -> Vec<u8> {
+        use iced_x86::code_asm::*;
+        let mut file = executable();
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut retry = a.create_label();
+        let mut poll = a.create_label();
+        a.mov(eax, dword_ptr(0x7ffe_0320u64)).unwrap();
+        a.set_label(&mut poll).unwrap();
+        a.cmp(eax, dword_ptr(0x7ffe_0320u64)).unwrap();
+        a.je(poll).unwrap();
+        a.mov(r10, u64::MAX).unwrap();
+        a.mov(r8d, u32::MAX).unwrap(); // Invalid information class, no output buffer.
+        a.set_label(&mut retry).unwrap();
+        a.mov(eax, service("NtQueryVirtualMemory")).unwrap();
+        a.syscall().unwrap();
+        a.dec(edi).unwrap();
+        a.jnz(retry).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(PREFERRED + 0x1000).unwrap();
+        file[0x200..0x200 + code.len()].copy_from_slice(&code);
+        file
+    }
+
+    // spec: WINE-SES-1, WINE-SES-3, WINE-SES-6, WINE-UNIX-1, WINE-SYS-9, WINE-TIME-1, NT-SYS-2, NT-SYS-7
+    #[test]
+    fn unified_native_entry_with_live_elf() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "launch::native_server", "--ignored"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "runs in a second process while the first has a live Wine server"]
+    fn foreign_prefix() {
+        let root = std::env::current_dir().unwrap();
+        let config = Config {
+            dist: &root.join("dist"),
+            prefix: &root.join("prefix"),
+            drive: Some(&root.join("other-drive")),
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&root.join("entry.exe")),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let result = Host::default().start_amd64(&config, |_, _| unreachable!());
+        assert!(matches!(result, Err(message) if message.contains("Wine server lock")));
+    }
+
+    #[test]
+    #[ignore = "one Wine server per process"]
+    fn native_server() {
+        let root = std::env::temp_dir().join(format!("adv-native-{}", std::process::id()));
+        let dist = root.join("dist");
+        let prefix = root.join("prefix");
+        let template = dist.join("share/hitode/prefix");
+        let exe = root.join("entry.exe");
+        let config = Config {
+            dist: &dist,
+            prefix: &prefix,
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        assert!(host.start_amd64(&config, |_, _| unreachable!()).is_err());
+        // Boot the installed i386 Wine in a private unified distribution.
+        let real = wine::dist();
+        let native = dist.join("lib/wine/x86_64-windows");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("ntdll.dll"), native_ntdll()).unwrap();
+        fs::create_dir_all(&template).unwrap();
+        for path in [
+            "lib/wine/i386-windows",
+            "lib/wine/i386-unix",
+            "share/wine",
+            "share/hitode/identity",
+            "share/hitode/prefix/drive_c",
+        ] {
+            symlink(real.join(path), dist.join(path)).unwrap();
+        }
+        let actual = real.join("share/hitode/prefix");
+        for hive in ["system.reg", "user.reg", "userdef.reg"] {
+            fs::copy(actual.join(hive), template.join(hive)).unwrap();
+        }
+        let win32 = "WINE REGISTRY Version 2\n\n#arch=win32\n";
+        let mut links = fs::read_to_string(actual.join("links.tsv")).unwrap();
+        links.push_str(concat!(
+            "drive_c/windows/system32/sub/legacy.dll\tntdll.dll\n",
+            "drive_c/bin/native.dll\tx86_64-windows/ntdll.dll\n",
+            "drive_c/bin/guest.dll\ti386-windows/ntdll.dll\n",
+        ));
+        fs::write(template.join("links.tsv"), links).unwrap();
+        let mut file = executable();
+        // The TLS callback seeds the exit code. The entry reads it through GS and PEB64.
+        file[0x418..0x420].copy_from_slice(&(PREFERRED + 0x3068).to_le_bytes());
+        file[0x468..0x470].copy_from_slice(&(PREFERRED + 0x1080).to_le_bytes());
+        // Each guest entry touches the next guard then faults on a null load.
+        // KiUserExceptionDispatcher skips the load with an edited NtContinue.
+        file[0x280..0x297].copy_from_slice(&[
+            0xc6, 0x84, 0x24, 0x00, 0xf0, 0xff, 0xff, 1, 0x31, 0xc0, 0x8b, 0, 0xc7, 0x81, 0x60,
+            0x30, 0, 0, 42, 0, 0, 0, 0xc3,
+        ]);
+        file[0x200..0x220].copy_from_slice(&[
+            0xc6, 0x84, 0x24, 0x00, 0xe0, 0xff, 0xff, 2, 0x31, 0xc0, 0x8b, 0, 0x65, 0x48, 0x8b, 4,
+            0x25, 0x60, 0, 0, 0, 0x48, 0x8b, 0x40, 0x10, 0x8b, 0x80, 0x60, 0x30, 0, 0, 0xc3,
+        ]);
+        // Windows aggregate callee copies [RDX] to [RCX] and returns RCX.
+        file[0x2a0..0x2b2].copy_from_slice(&[
+            0x48, 0x8b, 2, 0x48, 0x89, 1, 0x48, 0x8b, 0x42, 8, 0x48, 0x89, 0x41, 8, 0x48, 0x89,
+            0xc8, 0xc3,
+        ]);
+        fs::write(&exe, file).unwrap();
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(prefix.join("system.reg"), win32).unwrap();
+        assert!(host.start_amd64(&config, |_, _| unreachable!()).is_err());
+        assert_eq!(
+            fs::read_to_string(prefix.join("system.reg")).unwrap(),
+            win32
+        );
+        fs::remove_file(prefix.join("system.reg")).unwrap();
+        let unix = GuestVa(PREFERRED + 0x10000);
+        let mut session = host
+            .start_amd64(&config, |m, elf| {
+                elf.load(m, "pair.so", &unix_object(), Placement::Fixed(unix), |_| {
+                    None
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(host.start_amd64(&config, |_, _| unreachable!()).is_err());
+        let live_drive = prefix.join("dosdevices/c:");
+        let before = fs::read_link(&live_drive).unwrap();
+        let other_drive = root.join("other-drive");
+        let other = Config {
+            drive: Some(&other_drive),
+            ..config
+        };
+        let result = Host::default().start_amd64(&other, |_, _| unreachable!());
+        assert!(matches!(result, Err(message) if message.contains("already ran")));
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&root)
+                .args(["--exact", "launch::foreign_prefix", "--ignored"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read_link(&live_drive).unwrap(), before);
+        assert!(!other_drive.exists());
+        for hive in ["system.reg", "user.reg", "userdef.reg"] {
+            assert!(
+                fs::read_to_string(prefix.join(hive))
+                    .unwrap()
+                    .contains("#arch=win64")
+            );
+        }
+        for (name, arch) in [
+            ("bin/native.dll", "x86_64-windows"),
+            ("bin/guest.dll", "i386-windows"),
+            ("windows/system32/sub/legacy.dll", "x86_64-windows"),
+            ("windows/syswow64/sub/legacy.dll", "i386-windows"),
+        ] {
+            assert_eq!(
+                fs::canonicalize(prefix.join("drive_c").join(name)).unwrap(),
+                fs::canonicalize(dist.join("lib/wine").join(arch).join("ntdll.dll")).unwrap()
+            );
+        }
+
+        let m = &mut session.machine;
+        let shared = u64::from(adv_nt::kuser::ADDRESS);
+        assert_eq!(word(m, shared + 0x308), 0);
+        assert_eq!(word(m, shared + 0x26c), 10);
+        assert_eq!(word(m, shared + 0x26a) as u16, 9);
+        assert_eq!(word(m, shared + 0x300), adv_machine::clock::QPC_FREQ);
+        assert_ne!(word(m, shared + 0x14), 0);
+        assert!(m.vm.memory.write(shared + 0x308, &[1]).is_err());
+        assert_eq!(
+            session
+                .process
+                .nt_protect_virtual_memory(&mut m.vm, shared, 1, memory::PAGE_READWRITE),
+            Err(status::INVALID_PAGE_PROTECTION)
+        );
+        let aperture = m.vm.memory.aperture().unwrap();
+        assert!(aperture.offset(GuestVa(m.state.rip), 20).is_some());
+        assert!(aperture.offset(unix, 8192).is_some());
+        let original = m.state.clone();
+        let gate = m.vm.install_thunks(&[71]).unwrap();
+        let pair = Class::Aggregate {
+            size: 16,
+            alignment: 8,
+            eightbytes: &[Eightbyte::Integer, Eightbyte::Integer],
+        };
+        let out = PREFERRED + 0x3100;
+        let input = PREFERRED + 0x3120;
+        m.vm.memory
+            .write(input, [19u64, 6].map(u64::to_le_bytes).as_flattened())
+            .unwrap();
+        m.state.regs[1] = out;
+        m.state.regs[2] = input;
+        let call = Call::enter_with_result(m, GuestVa(unix.0 + 0x220), gate, &[pair], false, pair)
+            .unwrap();
+        assert_eq!(m.run_until_exit(), Stop64::HostCall(71));
+        call.finish(m).unwrap();
+        assert_eq!((word(m, out), word(m, out + 8)), (42, 7));
+        assert_eq!(m.state.regs[0], out);
+        m.state = original.clone();
+        m.abi = GuestAbi::SysV64;
+        m.state.regs[7] = 11;
+        m.state.regs[6] = 17;
+        let call =
+            Call::enter_with_result(m, GuestVa(PREFERRED + 0x10a0), gate, &[pair], false, pair)
+                .unwrap();
+        assert_eq!(m.run_until_exit(), Stop64::HostCall(71));
+        call.finish(m).unwrap();
+        assert_eq!((m.state.regs[0], m.state.regs[2]), (11, 17));
+        m.state = original;
+        let stack = session.thread.stack;
+        assert_eq!(stack.top.0 - stack.limit.0, 2 * 4096);
+        let frame = (m.state.regs[RSP] - exception::FRAME_SIZE as u64) & !63;
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(42)), "{stop:?}");
+        assert_eq!(
+            word(&session.machine, frame + exception::MACHINE_FRAME as u64),
+            PREFERRED + 0x100a
+        );
+        assert_eq!(session.thread.stack.limit.0, stack.top.0 - 3 * 4096);
+        assert_eq!(
+            word(&session.machine, session.thread.teb.0 + 16),
+            session.thread.stack.limit.0
+        );
+        assert!(matches!(session.run(), Stop::Exited(42)));
+        drop(session);
+
+        fs::write(&exe, vm_program()).unwrap();
+        let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+        let count = session.machine.vm.reservation_count();
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(73)), "{stop:?}");
+        assert_eq!(session.machine.vm.reservation_count(), count);
+        let data = PREFERRED + 0x3100;
+        assert_eq!(
+            word(&session.machine, data + 0x10),
+            u64::from(memory::PAGE_READWRITE)
+        );
+        assert_eq!(word(&session.machine, data + 0x18), 48);
+        assert_eq!(
+            word(&session.machine, data + 0x20),
+            word(&session.machine, data)
+        );
+        assert_eq!(word(&session.machine, data + 0x38), 8192);
+        assert_eq!(
+            word(&session.machine, data + 0x44) as u32,
+            memory::PAGE_READONLY
+        );
+        assert_eq!(word(&session.machine, data + 0x60), 0);
+        assert_eq!(word(&session.machine, data + 0x68), 0);
+        assert_eq!(
+            word(&session.machine, data + 0x70),
+            u64::from(status::NOT_SUPPORTED)
+        );
+        drop(session);
+
+        fs::write(&exe, query_loop()).unwrap();
+        let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+        let budget = Duration::from_millis(30);
+        session.machine.set_execution_budget(Some(budget));
+        session.machine.state.regs[7] = 100_000;
+        let start = Instant::now();
+        assert!(matches!(session.run(), Stop::Paused));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!((1..100_000).contains(&session.machine.state.regs[7]));
+        assert_eq!(session.machine.execution_budget(), Some(budget));
+        session.machine.state.regs[7] = 1;
+        assert!(matches!(
+            session.run(),
+            Stop::Exited(status::INVALID_INFO_CLASS)
+        ));
+        drop(session);
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+// spec: NT-SYS-1, NT-SYS-2
+#[test]
+fn nt_operations_respect_sparse_holes_guard_ranges_and_target_identity() {
+    use adv_machine::amd64::{GRANULE, PAGE, USER_END};
+    use memory::{
+        MEM_COMMIT, MEM_RESERVE, MEM_TOP_DOWN, PAGE_GUARD_READWRITE, PAGE_READONLY, PAGE_READWRITE,
+    };
+    let mut m = Machine64::new(8);
+    let mut images = Images64::default();
+    let file = executable();
+    let image = Pe64Image::parse(&file).unwrap();
+    let base = GuestVa(0x6000_0000);
+    images
+        .map(&mut m.vm, &image, Placement::Fixed(base))
+        .unwrap();
+    let mut p = Process64::new(&mut m.vm, images, base, 11, true).unwrap();
+    assert_eq!(word(&m, p.peb32.unwrap().0 + 8), base.0);
+    let vm = &mut m.vm;
+    assert_eq!(
+        p.nt_query_virtual_memory(vm, USER_END),
+        Err(status::INVALID_PARAMETER)
+    );
+    assert_eq!(
+        p.nt_query_virtual_memory(&Machine64::new(1).vm, base.0),
+        Err(status::INVALID_HANDLE)
+    );
+    let reserve = MEM_RESERVE | MEM_TOP_DOWN;
+    let alloc = p
+        .nt_allocate_virtual_memory(vm, 0, GRANULE - 1, 0x1_0000_0000, reserve, PAGE_READWRITE)
+        .unwrap();
+    assert_eq!(alloc.end, 2 << 32);
+    let at = alloc.start;
+    assert_eq!(
+        p.nt_allocate_virtual_memory(vm, 0, GRANULE, 1, reserve, PAGE_READWRITE)
+            .unwrap()
+            .end,
+        1 << 31
+    );
+    assert_eq!(
+        p.nt_allocate_virtual_memory(vm, 0, GRANULE, 22, reserve, PAGE_READWRITE),
+        Err(0xc000_00f1)
+    );
+    assert_eq!(
+        p.nt_allocate_virtual_memory(vm, 0, GRANULE, 0x1ffff, reserve, PAGE_READWRITE),
+        Err(status::NO_MEMORY)
+    );
+    assert_eq!(
+        p.nt_allocate_virtual_memory(vm, at + 1, 1, 0, MEM_RESERVE, PAGE_READONLY),
+        Err(status::CONFLICTING_ADDRESSES)
+    );
+    p.nt_allocate_virtual_memory(vm, at + 1, PAGE, 0, MEM_COMMIT, PAGE_READWRITE)
+        .unwrap();
+    vm.memory.write(at, &[37]).unwrap();
+    let before = p.nt_query_virtual_memory(vm, at + 1).unwrap();
+    assert_eq!(before.size, 2 * PAGE);
+    assert_eq!(before.encode()[24..32], (2 * PAGE).to_le_bytes());
+    assert_eq!(
+        p.nt_protect_virtual_memory(vm, at + PAGE, PAGE + 1, PAGE_READONLY),
+        Err(status::NOT_COMMITTED)
+    );
+    assert_eq!(p.nt_query_virtual_memory(vm, at).unwrap(), before);
+    assert_eq!(
+        p.nt_protect_virtual_memory(vm, at + PAGE - 1, 2, PAGE_GUARD_READWRITE),
+        Ok((at..at + 2 * PAGE, PAGE_READWRITE))
+    );
+    assert_eq!(
+        p.nt_query_virtual_memory(vm, at).unwrap().protection,
+        PAGE_GUARD_READWRITE
+    );
+    assert!(vm.take_guard(GuestVa(at)).unwrap());
+    let mut data = [0];
+    vm.memory.read(at, &mut data).unwrap();
+    assert_eq!(data, [37]);
+    assert_eq!(p.nt_query_virtual_memory(vm, at).unwrap().size, PAGE);
+    assert!(vm.is_guard(GuestVa(at + PAGE)));
+    assert_eq!(
+        p.nt_protect_virtual_memory(vm, u64::MAX, 2, PAGE_READONLY),
+        Err(status::INVALID_PARAMETER)
+    );
+    assert_eq!(
+        p.nt_unmap_view_of_section(vm, GuestVa(at + 1)),
+        Err(status::NOT_MAPPED_VIEW)
+    );
+    let count = vm.reservation_count();
+    assert_eq!(
+        p.nt_allocate_virtual_memory(vm, 0, 4 * PAGE, 0, reserve | MEM_COMMIT, PAGE_READWRITE),
+        Err(status::NO_MEMORY)
+    );
+    assert_eq!(vm.reservation_count(), count);
+    p.release_private(vm, GuestVa(at)).unwrap();
+    assert!(!vm.is_guard(GuestVa(at + PAGE)));
+    assert_eq!(
+        p.nt_query_virtual_memory(vm, at).unwrap().allocation_base,
+        GuestVa(0)
+    );
+    p.nt_unmap_view_of_section(vm, GuestVa(base.0 + 0x2000))
+        .unwrap();
+    assert!(p.images.lookup(GuestVa(base.0 + 0x1000)).is_none());
+    assert!(vm.memory.page_permissions(base.0).is_none());
+    assert_eq!(
+        p.nt_unmap_view_of_section(vm, base),
+        Err(status::NOT_MAPPED_VIEW)
+    );
+}
+
+// spec: NT-SYS-1, NT-PROC-4
+#[test]
+fn failed_shared_image_mapping_releases_private_and_provider_pages() {
+    use adv_machine::amd64::{MemoryError, PAGE, RW};
+    let mut file = executable();
+    let section = 0x98 + 240 + 40;
+    let tls = 0x98 + 112 + dir::TLS * 8;
+    file[tls..tls + 8].fill(0);
+    file[section + 36..section + 40].copy_from_slice(&0xd000_0040u32.to_le_bytes());
+    file[section + 8..section + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+    file[0x98 + 56..0x98 + 60].copy_from_slice(&0x5000u32.to_le_bytes());
+    let image = Pe64Image::parse(&file).unwrap();
+    let mut images = Images64::default();
+    let mut m = Machine64::with_aperture(4, GuestVa(PREFERRED), 1 << 20).unwrap();
+    let placement = Placement::Fixed(GuestVa(PREFERRED));
+    assert!(matches!(
+        images.map(&mut m.vm, &image, placement),
+        Err(adv_nt::image64::Error::MissingSharedBacking)
+    ));
+    assert_eq!(m.vm.reservation_count(), 0);
+    for fail in [true, false] {
+        let result = images.map_with_shared(&mut m.vm, &image, placement, |memory, at, section| {
+            assert_eq!(
+                (section.rva, section.offset, section.size),
+                (0x3000, 0, 8192)
+            );
+            assert_eq!(section.protection, memory::PAGE_READWRITE);
+            memory.map_zeroed(at.0, PAGE, RW)?;
+            if fail {
+                return Err(MemoryError::HostMapping);
+            }
+            memory.map_zeroed(at.0 + PAGE, PAGE, RW)?;
+            memory.write(at.0, &37u64.to_le_bytes())
+        });
+        if fail {
+            assert!(result.is_err());
+            assert_eq!(m.vm.reservation_count(), 0);
+            assert!(images.view(GuestVa(PREFERRED)).is_none());
+            for page in 0..5 {
+                assert!(
+                    m.vm.memory
+                        .page_permissions(PREFERRED + page * PAGE)
+                        .is_none()
+                );
+            }
+        } else {
+            assert_eq!(
+                result.unwrap().protection(GuestVa(PREFERRED + 0x3000)),
+                Some(memory::PAGE_READWRITE)
+            );
+            assert_eq!(word(&m, PREFERRED + 0x3000), 37);
+            images
+                .unmap(&mut m.vm, GuestVa(PREFERRED + 0x4001))
+                .unwrap();
+            assert_eq!(m.vm.reservation_count(), 0);
+        }
+    }
+}
+
+// spec: WINE-SYS-3
+#[test]
+fn packed_shared_offsets_follow_header_order_even_for_reversed_rvas() {
+    use adv_machine::amd64::{PAGE, Permissions, RW};
+    let mut file = executable();
+    let headers = 0x98 + 240;
+    let tls = 0x98 + 112 + dir::TLS * 8;
+    file[tls..tls + 8].fill(0);
+    for (i, flags) in [0xf000_0020u32, 0xd000_0040].into_iter().enumerate() {
+        let at = headers + i * 40 + 36;
+        file[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+    }
+    file[headers..headers + 80].rotate_left(40);
+    let image = Pe64Image::parse(&file).unwrap();
+    let mut images = Images64::default();
+    let mut m = Machine64::new(3);
+    let view = images
+        .map_with_shared(
+            &mut m.vm,
+            &image,
+            Placement::Fixed(GuestVa(PREFERRED)),
+            |memory, at, section| {
+                let perm = Permissions {
+                    execute: section.protection == memory::PAGE_EXECUTE_READWRITE,
+                    ..RW
+                };
+                memory.map_zeroed(at.0, PAGE, perm)?;
+                let value = [42u64, 97][(section.offset / PAGE) as usize];
+                memory.write(at.0, &value.to_le_bytes())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        view.protection(GuestVa(PREFERRED + 0x1000)),
+        Some(memory::PAGE_EXECUTE_READWRITE)
+    );
+    assert_eq!(word(&m, PREFERRED + 0x1000), 97);
+    assert_eq!(word(&m, PREFERRED + 0x3000), 42);
 }
