@@ -29,6 +29,10 @@ impl Amd64Cpu {
         }
     }
 
+    pub fn interpreter_fallbacks(&self) -> u64 {
+        self.executor.interpreter_fallbacks()
+    }
+
     #[cfg(unix)]
     pub fn with_aperture(
         max_pages: usize,
@@ -137,8 +141,7 @@ impl Backend64 for Amd64Cpu {
             if self.host_interrupt_pending() {
                 return Exit64::Interrupted { rip };
             }
-            // A cold instruction or REP element remains a distinct boundary.
-            // A linked native run yields after at most 256 instructions.
+            // Each REP element consumes one unit of the native slice.
             let Some(exit) = self.executor.run_chunk(256) else {
                 continue;
             };

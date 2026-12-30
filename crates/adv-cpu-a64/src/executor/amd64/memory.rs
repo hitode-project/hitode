@@ -1,0 +1,347 @@
+//! The aperture path joins sparse TLB hits at the same load/store. Only
+//! collisions, split operands and soft pages call the checked memory owner.
+use super::{
+    abi::{BASE, EA, PTR, RUN, STACK, imm, r},
+    fault::Address,
+    lower::Lower,
+    shadow::Runtime,
+};
+use crate::{
+    asm::{Asm, Label},
+    encode::{
+        self as a, Cond, Index, Reg,
+        Shift::{Lsl, Lsr},
+        Size::X,
+        VReg,
+        VSize::Q,
+    },
+};
+use adv_cpu_core::amd64::{NativeTlb, TLB_BITS};
+use std::mem::offset_of;
+
+pub(super) struct Access {
+    sparse: Option<Label>,
+    address: Address,
+    pub next: Option<u64>,
+    pub restore_flags: bool,
+    checked: Label,
+    done: Label,
+    slow: Label,
+    word: u32,
+    bytes: u32,
+    write: bool,
+}
+
+impl Lower<'_> {
+    fn crossing(&mut self, width: u32, miss: Label) {
+        if width > 1 {
+            self.a.emit_all(&[
+                a::and_imm(X, r(6), EA, 4095),
+                a::add_imm(X, r(6), r(6), width - 1, false),
+            ]);
+            self.a.tbz(true, r(6), 12, miss);
+        }
+    }
+
+    pub fn aperture(&mut self, miss: Label) {
+        let Some(w) = self.window else {
+            self.a.b(miss);
+            return;
+        };
+        let off = if w.guest_base().0 != 0 {
+            imm(&mut self.a, r(6), w.guest_base().0);
+            self.a.emit(a::sub(X, r(6), EA, r(6), Lsl, 0));
+            r(6)
+        } else {
+            EA
+        };
+        self.a
+            .emit(a::lsr_imm(X, r(6), off, w.width().trailing_zeros()));
+        self.a.cbz(X, true, r(6), miss);
+    }
+
+    // Split and soft pairs commit just the first guest access, then
+    // dispatch the second RIP with its own permission and fuel boundary.
+    pub fn pair_access(&mut self, word: u32, first: Reg, write: bool, done: Label) {
+        let checked = self.a.label();
+        self.crossing(16, checked);
+        self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+        self.access(word, 16);
+        self.sites.last_mut().unwrap().checked = Some(checked);
+        let single = if write { a::str } else { a::ldr };
+        self.accesses.push(Access {
+            sparse: None,
+            address: Address::Pointer,
+            checked,
+            done,
+            slow: self.slow,
+            word: single(X, first, PTR, 0),
+            bytes: 8,
+            write,
+            next: None,
+            restore_flags: false,
+        });
+    }
+
+    pub fn transfer(&mut self, word: u32, bytes: u32, write: bool, proven: bool) {
+        let sparse = (!proven && !self.elide).then(|| self.a.label());
+        let checked = self.a.label();
+        let done = self.a.label();
+        if let Some(sparse) = sparse {
+            self.aperture(sparse);
+        }
+        if write
+            && !self
+                .stack_offset
+                .is_some_and(|d| bytes <= 8 && d % i64::from(bytes) == 0)
+        {
+            self.crossing(bytes, checked);
+        }
+        self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+        self.access(word, bytes);
+        self.sites.last_mut().unwrap().checked = Some(checked);
+        self.a.bind(done);
+        self.accesses.push(Access {
+            sparse,
+            address: Address::Pointer,
+            next: None,
+            restore_flags: false,
+            checked,
+            done,
+            slow: self.slow,
+            word,
+            bytes,
+            write,
+        });
+    }
+
+    pub fn frame(&mut self, reg: Reg, bytes: u32, write: bool) -> bool {
+        let Some(d) = self.stack_offset else {
+            return false;
+        };
+        if !matches!(bytes, 4 | 8) || d % i64::from(bytes) != 0 {
+            return false;
+        }
+        let size = if bytes == 8 { X } else { a::Size::W };
+        let op = if write { a::str } else { a::ldr };
+        let word = if (0..4096 * i64::from(bytes)).contains(&d) {
+            op(size, reg, STACK, d as u32)
+        } else if (-256..0).contains(&d) {
+            let op = if write { a::stur } else { a::ldur };
+            op(size, reg, STACK, d as i32)
+        } else {
+            return false;
+        };
+        self.direct_access(word, op(size, reg, PTR, 0), bytes, write, Address::Stack(d));
+        true
+    }
+
+    pub fn indexed_load(&mut self, dst: Reg, index: Reg, bytes: u32) {
+        let size = if bytes == 8 { X } else { a::Size::W };
+        self.direct_access(
+            a::with_x_index(a::ldr_reg(size, dst, BASE, index, false)),
+            a::ldr(size, dst, PTR, 0),
+            bytes,
+            false,
+            Address::Indexed(index),
+        );
+    }
+
+    fn direct_access(
+        &mut self,
+        word: u32,
+        checked_word: u32,
+        bytes: u32,
+        write: bool,
+        address: Address,
+    ) {
+        let checked = self.a.label();
+        let done = self.a.label();
+        self.access(word, bytes);
+        let site = self.sites.last_mut().unwrap();
+        site.checked = Some(checked);
+        site.address = address;
+        self.a.bind(done);
+        self.accesses.push(Access {
+            sparse: None,
+            checked,
+            done,
+            address,
+            slow: self.slow,
+            word: checked_word,
+            bytes,
+            write,
+            next: None,
+            restore_flags: false,
+        });
+    }
+
+    pub fn cold_memory(&mut self, exit: Label) {
+        if self.accesses.is_empty() {
+            return;
+        }
+        let call = self.a.label();
+        for op in std::mem::take(&mut self.accesses) {
+            if let Some(sparse) = op.sparse {
+                self.a.bind(sparse);
+                self.crossing(op.bytes, op.checked);
+                let a = &mut self.a;
+                a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
+                if op.write {
+                    a.emit(a::add_imm(
+                        X,
+                        PTR,
+                        PTR,
+                        (offset_of!(NativeTlb, write) >> 12) as u32,
+                        true,
+                    ));
+                }
+                a.emit_all(&[
+                    a::ubfx(X, r(6), EA, 12, TLB_BITS),
+                    a::add(X, PTR, PTR, r(6), Lsl, 4),
+                    a::ldp(X, Index::Offset, r(6), PTR, PTR, 0),
+                    a::cmp(X, r(6), EA, Lsr, 12),
+                ]);
+                a.b_cond(Cond::Ne, op.checked);
+                a.emit_all(&[a::add(X, PTR, PTR, EA, Lsl, 0), op.word]);
+                a.b(op.done);
+            }
+            let a = &mut self.a;
+            a.bind(op.checked);
+            match op.address {
+                Address::Pointer => {}
+                Address::Indexed(index) => a.emit(a::mov(X, EA, index)),
+                Address::Stack(d) => {
+                    a.emit(a::sub(X, EA, STACK, BASE, Lsl, 0));
+                    imm(a, r(6), d as u64);
+                    a.emit(a::add(X, EA, EA, r(6), Lsl, 0));
+                }
+            }
+            a.emit(a::add_imm(
+                X,
+                PTR,
+                RUN,
+                offset_of!(Runtime, bytes) as u32,
+                false,
+            ));
+            if op.write {
+                a.emit(op.word);
+            }
+            imm(
+                a,
+                r(6),
+                u64::from(op.bytes)
+                    | if op.write { 32 } else { 0 }
+                    | if op.next.is_some() { 64 } else { 0 },
+            );
+            a.emit(a::stp(X, Index::Pre, STACK, Reg::ZR, Reg::ZR, -16));
+            a.bl(call);
+            a.emit(a::ldp(X, Index::Post, STACK, Reg::ZR, Reg::ZR, 16));
+            if op.restore_flags {
+                let accepted = a.label();
+                a.cbz(X, true, r(6), accepted);
+                a.emit(a::mov(X, super::abi::FLAGS, r(5)));
+                a.b(op.slow);
+                a.bind(accepted);
+            } else {
+                a.cbz(X, false, r(6), op.slow);
+            }
+            if let Some(next) = op.next {
+                a.tbz(false, r(6), 1, op.done);
+                imm(a, super::abi::NEXT, next);
+                a.b(exit);
+                continue;
+            }
+            if !op.write {
+                a.emit(op.word);
+            }
+            a.b(op.done);
+        }
+        self.a.bind(call);
+        checked_call(&mut self.a);
+    }
+}
+
+unsafe extern "C" fn checked(run: *mut Runtime, addr: u64, op: usize) -> u64 {
+    // SAFETY: enter_native lends the owner exclusively to this invocation.
+    let run = unsafe { &mut *run };
+    let memory = unsafe { &mut *run.memory };
+    let data = &mut run.bytes[..op & 31];
+    let generation = memory.code_generation();
+    let result = if op & 32 != 0 {
+        // A code write must return to dispatch before the next instruction.
+        if op & 64 == 0 && memory.overlaps_code(addr, data.len()) {
+            return 0;
+        }
+        memory.write(addr, data)
+    } else {
+        memory.read(addr, data)
+    };
+    if result.is_err() {
+        return 0;
+    }
+    memory.fill_tlb(addr);
+    if memory.code_generation() == generation {
+        1
+    } else {
+        2
+    }
+}
+
+fn checked_call(a: &mut Asm) {
+    let sp = Reg::ZR;
+    // x6 carries the descriptor and result. x18 is never touched.
+    for n in (0..18).step_by(2) {
+        a.emit(a::stp(X, Index::Pre, r(n), r(n + 1), sp, -16));
+    }
+    for n in (0..8).chain(16..32).step_by(2) {
+        a.emit(a::stp_v(
+            Q,
+            Index::Pre,
+            VReg::new(n),
+            VReg::new(n + 1),
+            sp,
+            -32,
+        ));
+    }
+    a.emit_all(&[
+        a::mrs_fpsr(r(3)),
+        a::mrs_fpcr(r(4)),
+        a::stp(X, Index::Pre, r(3), r(4), sp, -16),
+        a::stp(X, Index::Pre, Reg::LR, Reg::ZR, sp, -16),
+        a::msr_fpcr(Reg::ZR),
+        a::mov(X, r(0), RUN),
+        a::mov(X, r(1), EA),
+        a::mov(X, r(2), r(6)),
+    ]);
+    imm(a, r(3), checked as *const () as usize as u64);
+    a.emit_all(&[
+        a::blr(r(3)),
+        a::mov(X, r(6), r(0)),
+        a::ldp(X, Index::Post, Reg::LR, Reg::ZR, sp, 16),
+        a::ldp(X, Index::Post, r(3), r(4), sp, 16),
+        a::msr_fpcr(r(4)),
+        a::msr_fpsr(r(3)),
+    ]);
+    for n in (0..8).chain(16..32).rev().filter(|n| n % 2 == 0) {
+        a.emit(a::ldp_v(
+            Q,
+            Index::Post,
+            VReg::new(n),
+            VReg::new(n + 1),
+            sp,
+            32,
+        ));
+    }
+    for n in (0..18).step_by(2).rev() {
+        a.emit(a::ldp(
+            X,
+            Index::Post,
+            if n == 6 { Reg::ZR } else { r(n) },
+            r(n + 1),
+            sp,
+            16,
+        ));
+    }
+    a.emit(a::ret(Reg::LR));
+}

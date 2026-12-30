@@ -1,8 +1,7 @@
-//! A long-mode superblock has one entry, one linear path and side exits.
-//! Every taken edge re-enters through the target's entry guards.
+//! Long-mode superblocks have one guarded entry, forward joins and side exits.
 use adv_cpu_core::amd64::{SparseMemory, check_target};
 pub(crate) use iced_x86::{
-    Code, ConditionCode, Instruction, Mnemonic as M, OpKind as K, Register as R,
+    Code, ConditionCode, Instruction, Mnemonic as M, OpKind as K, Register as R, RflagsBits,
 };
 use iced_x86::{Decoder, DecoderOptions};
 
@@ -41,10 +40,30 @@ pub(crate) fn width(i: &Instruction) -> u32 {
 }
 
 fn supported(i: &Instruction) -> bool {
-    if i.has_lock_prefix()
-        && !matches!(i.mnemonic(), M::Cmpxchg | M::Xchg | M::Xadd | M::Cmpxchg16b)
-    {
-        return false;
+    if i.is_string_instruction() {
+        return matches!(
+            i.mnemonic(),
+            M::Movsb
+                | M::Movsw
+                | M::Movsd
+                | M::Movsq
+                | M::Lodsb
+                | M::Lodsw
+                | M::Lodsd
+                | M::Lodsq
+                | M::Cmpsb
+                | M::Cmpsw
+                | M::Cmpsd
+                | M::Cmpsq
+                | M::Scasb
+                | M::Scasw
+                | M::Scasd
+                | M::Scasq
+                | M::Stosb
+                | M::Stosw
+                | M::Stosd
+                | M::Stosq
+        );
     }
     let scalar = (0..i.op_count()).all(|n| match i.op_kind(n) {
         K::Register => i.op_register(n).is_gpr(),
@@ -62,22 +81,90 @@ fn supported(i: &Instruction) -> bool {
         ),
     });
     match i.mnemonic() {
-        M::Nop | M::Endbr64 => true,
+        M::Nop
+        | M::Endbr64
+        | M::Endbr32
+        | M::Pause
+        | M::Lfence
+        | M::Sfence
+        | M::Mfence
+        | M::Prefetcht0
+        | M::Prefetcht1
+        | M::Prefetcht2
+        | M::Prefetchnta
+        | M::Prefetchw => true,
+        M::Cld
+        | M::Std
+        | M::Stc
+        | M::Clc
+        | M::Cmc
+        | M::Lahf
+        | M::Sahf
+        | M::Pushf
+        | M::Popf
+        | M::Pushfq
+        | M::Popfq
+        | M::Cbw
+        | M::Cwde
+        | M::Cdqe
+        | M::Cwd => true,
+        M::Leave => i.code() == Code::Leaveq,
+        M::Movsxd => i.code() == Code::Movsxd_r64_rm32,
+        M::Movnti
+        | M::Movsx
+        | M::Movzx
+        | M::Neg
+        | M::Not
+        | M::Bswap
+        | M::Bt
+        | M::Bts
+        | M::Btr
+        | M::Btc
+        | M::Bsf
+        | M::Bsr
+        | M::Tzcnt
+        | M::Lzcnt
+        | M::Popcnt
+        | M::Shld
+        | M::Shrd => scalar,
+        _ if i.condition_code() != ConditionCode::None
+            && i.op_count() == 1
+            && scalar
+            && width(i) == 8 =>
+        {
+            true
+        }
         M::Call | M::Jmp => {
-            i.op0_kind() == K::NearBranch64 && check_target(i.near_branch_target()).is_ok()
+            matches!(i.code(), Code::Call_rm64 | Code::Jmp_rm64)
+                || i.op0_kind() == K::NearBranch64 && check_target(i.near_branch_target()).is_ok()
         }
         M::Ret => matches!(i.code(), Code::Retnq | Code::Retnq_imm16),
         M::Push | M::Pop => matches!(
             i.code(),
-            Code::Push_r64 | Code::Pop_r64 | Code::Pushq_imm8 | Code::Pushq_imm32
+            Code::Push_r64
+                | Code::Pop_r64
+                | Code::Push_rm64
+                | Code::Pop_rm64
+                | Code::Pushq_imm8
+                | Code::Pushq_imm32
         ),
         M::Lea => true,
         M::Mov => scalar,
-        M::Cmpxchg16b => true,
-        M::Xadd | M::Xchg | M::Cmpxchg => {
-            scalar && i.op0_kind() == K::Memory && i.op1_kind() == K::Register
-        }
-        M::Shl | M::Shr | M::Sar | M::Rol | M::Ror => scalar && i.op0_kind() == K::Register,
+        M::Cmpxchg8b | M::Cmpxchg16b => true,
+        M::Xadd | M::Xchg | M::Cmpxchg => scalar && i.op1_kind() == K::Register,
+        M::Crc32
+        | M::Bextr
+        | M::Andn
+        | M::Blsi
+        | M::Blsmsk
+        | M::Blsr
+        | M::Rcl
+        | M::Rcr
+        | M::Shl
+        | M::Shr
+        | M::Sar
+        | M::Rol
+        | M::Ror => scalar,
         M::Mul | M::Imul | M::Div | M::Idiv => scalar,
         M::Cqo | M::Cdq => true,
         _ if adv_cpu_core::amd64::SimdValue::decode(i).is_some() => true,
@@ -91,7 +178,7 @@ fn supported(i: &Instruction) -> bool {
         | M::Cmp
         | M::Test
         | M::Inc
-        | M::Dec => scalar && i.op0_kind() == K::Register,
+        | M::Dec => scalar,
         _ if i.is_jcc_short_or_near() => check_target(i.near_branch_target()).is_ok(),
         _ => {
             i.condition_code() != ConditionCode::None
@@ -112,13 +199,26 @@ pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
         }) else {
             break;
         };
-        if i.is_invalid() || !supported(&i) {
+        let legacy = !supported(&i);
+        if i.is_invalid() || legacy && !adv_cpu_core::amd64::LegacyValue::supports(&i) {
+            break;
+        }
+        if i.is_string_instruction() && !insns.is_empty() {
             break;
         }
         memory.watch_code(rip, i.len());
         rip = i.next_ip();
         insns.push(i);
-        if matches!(i.mnemonic(), M::Jmp | M::Call | M::Ret)
+        let forward_join = i.mnemonic() == M::Jmp
+            && i.op0_kind() == K::NearBranch64
+            && i.near_branch_target() > rip
+            && insns
+                .iter()
+                .any(|j| j.is_jcc_short_or_near() && j.near_branch_target() == rip);
+        if legacy
+            || i.is_string_instruction()
+            || matches!(i.mnemonic(), M::Popf | M::Popfq | M::Ldmxcsr)
+            || matches!(i.mnemonic(), M::Jmp | M::Call | M::Ret) && !forward_join
             || (i.is_jcc_short_or_near() && i.near_branch_target() <= i.ip())
         {
             break;

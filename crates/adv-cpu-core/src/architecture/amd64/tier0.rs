@@ -86,6 +86,7 @@ pub struct Tier0 {
     owner: u64,
     entries: FxHashMap<u64, Entry>,
     fault_address: Option<GuestVa>,
+    ordinary_steps: u64,
     #[cfg(test)]
     hits: usize,
 }
@@ -124,7 +125,12 @@ impl Tier0 {
         Ok(entry)
     }
 
-    /// The native owner translates only after a matching executable visit.
+    /// Completed instruction or REP steps outside system and debug boundaries.
+    pub fn ordinary_steps(&self) -> u64 {
+        self.ordinary_steps
+    }
+
+    /// Whether this executable entry is still in the decode cache.
     pub fn visited(&self, rip: u64, space: &SparseMemory) -> bool {
         self.owner == space.id()
             && self
@@ -226,6 +232,9 @@ impl Tier0 {
                 .and_then(|index| state.address(&entry.insn, index as u32, true).ok())
                 .map(GuestVa);
             return Some(self.fault(rip, error, operand));
+        }
+        if !tf && !matches!(entry.insn.mnemonic(), Mnemonic::Cpuid | Mnemonic::Rdtsc) {
+            self.ordinary_steps += 1;
         }
         tf.then_some(Exit64::Fault(Fault64 {
             rip: GuestVa(state.rip),

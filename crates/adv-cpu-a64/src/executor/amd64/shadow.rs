@@ -1,6 +1,6 @@
 //! The bottom entry is permanently empty. A miss never pops a prediction.
 use super::ShadowReturn;
-use super::abi::{RSP, RUN, r};
+use super::abi::{NEXT, RSP, RUN, r};
 use crate::{
     asm::{Asm, Label},
     encode::{self as a, Cond, Shift::Lsl, Size::X},
@@ -37,7 +37,9 @@ impl Fiber {
 
     pub fn begin(
         &mut self,
-        mxcsr: u32,
+        state: &adv_cpu_core::amd64::Amd64State,
+        ibt: *const Target,
+        tlb: *const adv_cpu_core::amd64::NativeTlb,
         features: adv_cpu_core::HostFeatures,
         counters: *mut u32,
     ) -> Runtime {
@@ -48,7 +50,14 @@ impl Fiber {
             low: self.bounds.start,
             high: self.bounds.end,
             counters,
-            fp: super::fp::Control::new(mxcsr, features),
+            fp: super::fp::Control::new(state.mxcsr, features),
+            gs_base: state.gs_base,
+            fs_base: state.fs_base,
+            ibt,
+            tlb,
+            memory: std::ptr::null_mut(),
+            bytes: [0; 16],
+            remaining: 0,
         }
     }
     pub fn finish(&mut self, runtime: Runtime) {
@@ -64,7 +73,14 @@ pub(super) struct Runtime {
     low: u64,
     high: u64,
     pub counters: *mut u32,
+    pub tlb: *const adv_cpu_core::amd64::NativeTlb,
+    pub memory: *mut adv_cpu_core::amd64::SparseMemory,
+    pub bytes: [u8; 16],
+    pub remaining: u64,
     pub fp: super::fp::Control,
+    pub gs_base: u64,
+    pub fs_base: u64,
+    ibt: *const Target,
 }
 const TOP: u32 = offset_of!(Runtime, top) as u32;
 const LIMIT: u32 = offset_of!(Runtime, limit) as u32;
@@ -101,14 +117,14 @@ pub(super) fn push(a: &mut Asm, continuation: Label) {
     a.bind(skip);
 }
 
-/// x8 holds the checked return RIP, x1 the pre-pop RSP.
+/// x5 holds the checked return RIP, x1 the pre-pop RSP.
 pub(super) fn pop(a: &mut Asm, miss: Label) {
     a.emit_all(&[
         a::ldr(X, r(2), RUN, TOP),
         a::ldp(X, a::Index::Offset, r(3), r(4), r(2), 0),
     ]);
     a.cbz(X, false, r(3), miss);
-    a.emit(a::eor(X, r(4), r(4), r(8), Lsl, 0));
+    a.emit(a::eor(X, r(4), r(4), NEXT, Lsl, 0));
     a.cbz(X, true, r(4), miss);
     a.emit_all(&[
         a::ldr(X, r(4), r(2), 16),
@@ -120,4 +136,27 @@ pub(super) fn pop(a: &mut Asm, miss: Label) {
         a::str(X, r(2), RUN, TOP),
         a::ret(r(3)),
     ]);
+}
+
+pub(super) const SLOTS: usize = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Target {
+    pub rip: u64,
+    pub body: usize,
+}
+
+/// A zero body is an empty slot, including at guest RIP zero.
+pub(super) fn indirect(a: &mut Asm, miss: Label) {
+    a.emit_all(&[
+        a::ldr(X, r(1), RUN, offset_of!(Runtime, ibt) as u32),
+        a::and_imm(X, r(2), NEXT, (SLOTS - 1) as u64),
+        a::add(X, r(1), r(1), r(2), Lsl, 4),
+        a::ldp(X, a::Index::Offset, r(2), r(3), r(1), 0),
+        a::eor(X, r(2), NEXT, r(2), Lsl, 0),
+    ]);
+    a.cbz(X, true, r(2), miss);
+    a.cbz(X, false, r(3), miss);
+    a.emit(a::br(r(3)));
 }

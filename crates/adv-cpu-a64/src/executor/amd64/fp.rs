@@ -1,7 +1,7 @@
 //! SSE arithmetic accumulates masked exceptions in FPSR. A value exit first
 //! restores the host environment, then executes the predecoded SIMD operation.
 use super::{
-    abi::{EA, FLAGS, PTR, RUN, STATE, imm, r},
+    abi::{EA, FLAGS, PTR, RUN, imm, r, xmm},
     lower::Lower,
     shadow::Runtime,
 };
@@ -34,12 +34,14 @@ pub(super) struct Control {
     host_fpcr: u32,
     host_fpsr: u32,
     guest_fpsr: u32,
+    mxcsr: u32,
 }
 
 impl Control {
     pub fn new(mxcsr: u32, features: H) -> Self {
         let afp = features.contains(H::AFP);
         Self {
+            mxcsr,
             allowed: u32::from(fp_state::sse_exceptions_masked(mxcsr)),
             desired: if afp {
                 fp_state::fpcr_from_mxcsr(mxcsr)
@@ -54,7 +56,7 @@ impl Control {
 
     pub fn fold(&self, state: &mut Amd64State) {
         let f = self.guest_fpsr;
-        state.mxcsr |= (f & 1) | ((f & 0x1e) << 1) | ((f >> 6) & 2);
+        state.mxcsr = self.mxcsr | (f & 1) | ((f & 0x1e) << 1) | ((f >> 6) & 2);
     }
 }
 
@@ -65,12 +67,99 @@ const FPCR: u32 = offset_of!(Runtime, fp.host_fpcr) as u32;
 const FPSR: u32 = offset_of!(Runtime, fp.host_fpsr) as u32;
 const GUEST: u32 = offset_of!(Runtime, fp.guest_fpsr) as u32;
 
-pub(super) fn preheader(a: &mut Asm) {
-    let skip = a.label();
-    a.emit(a::ldr(W, r(4), RUN, ALLOWED));
-    a.cbz(W, false, r(4), skip);
+pub(super) fn needs_control(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        M::Addss
+            | M::Addsd
+            | M::Addps
+            | M::Addpd
+            | M::Subss
+            | M::Subsd
+            | M::Subps
+            | M::Subpd
+            | M::Mulss
+            | M::Mulsd
+            | M::Mulps
+            | M::Mulpd
+            | M::Divss
+            | M::Divsd
+            | M::Divps
+            | M::Divpd
+            | M::Sqrtss
+            | M::Sqrtsd
+            | M::Sqrtps
+            | M::Sqrtpd
+            | M::Maxss
+            | M::Maxsd
+            | M::Maxps
+            | M::Maxpd
+            | M::Minss
+            | M::Minsd
+            | M::Minps
+            | M::Minpd
+            | M::Cmpss
+            | M::Cmpsd
+            | M::Cmpps
+            | M::Cmppd
+            | M::Comiss
+            | M::Comisd
+            | M::Ucomiss
+            | M::Ucomisd
+            | M::Dpps
+            | M::Dppd
+            | M::Haddps
+            | M::Haddpd
+            | M::Hsubps
+            | M::Hsubpd
+            | M::Rcpss
+            | M::Rcpps
+            | M::Rsqrtss
+            | M::Rsqrtps
+            | M::Roundss
+            | M::Roundsd
+            | M::Roundps
+            | M::Roundpd
+            | M::Cvtss2si
+            | M::Cvttss2si
+            | M::Cvtsd2si
+            | M::Cvttsd2si
+            | M::Cvtsi2ss
+            | M::Cvtsi2sd
+            | M::Cvtss2sd
+            | M::Cvtsd2ss
+            | M::Cvtps2pd
+            | M::Cvtpd2ps
+            | M::Cvtdq2ps
+            | M::Cvtps2dq
+            | M::Cvttps2dq
+            | M::Cvtpd2dq
+            | M::Cvttpd2dq
+            | M::Cvtdq2pd
+            | M::Paddsb
+            | M::Paddsw
+            | M::Paddusb
+            | M::Paddusw
+            | M::Psubsb
+            | M::Psubsw
+            | M::Psubusb
+            | M::Psubusw
+            | M::Packsswb
+            | M::Packuswb
+            | M::Packssdw
+            | M::Packusdw
+            | M::Phaddsw
+            | M::Phsubsw
+            | M::Pmaddubsw
+    ) && !i.is_string_instruction()
+}
+
+pub(super) fn preheader(a: &mut Asm, unmasked: Option<Label>) {
+    if let Some(stop) = unmasked {
+        a.emit(a::ldr(W, r(4), RUN, ALLOWED));
+        a.cbz(W, false, r(4), stop);
+    }
     arm(a);
-    a.bind(skip);
 }
 
 fn arm(a: &mut Asm) {
@@ -109,57 +198,94 @@ pub(super) fn restore(a: &mut Asm) {
     a.bind(clean);
 }
 
-fn xmm(n: usize) -> u32 {
-    offset_of!(Amd64State, xmm) as u32 + n as u32 * 16
-}
-
-// Exclude zero/subnormal and infinity/NaN lanes. On output exclude the
+// Admit both signs of zero. Reject subnormals and infinity/NaN lanes. On output exclude the
 // smallest normal binade too, where tininess before rounding can differ.
 fn normal(a: &mut Asm, v: VReg, double: bool, packed: bool, output: bool, exact: Label) {
     let (log, shift, bits) = if double { (3, 52, 11) } else { (2, 23, 8) };
     for lane in 0..if packed { 16 >> log } else { 1 } {
+        let zero = a.label();
+        let size = if double { X } else { W };
         a.emit_all(&[
             a::vumov(log, r(3), v, lane),
+            a::lsl_imm(size, r(4), r(3), 1),
+        ]);
+        a.cbz(size, false, r(4), zero);
+        a.emit_all(&[
             a::ubfx(X, r(3), r(3), shift, bits),
             a::sub_imm(W, r(3), r(3), 1 + u32::from(output), false),
             a::cmp_imm(W, r(3), (1 << bits) - 3 - u32::from(output), false),
         ]);
         a.b_cond(Cond::Hi, exact);
+        a.bind(zero);
     }
 }
 
 impl Lower<'_> {
-    fn vector_source(&mut self, i: &Instruction, bytes: u32, aligned: bool) {
+    pub fn mxcsr(&mut self, i: &Instruction) {
+        let offset = offset_of!(Runtime, fp.mxcsr) as u32;
+        let inactive = self.a.label();
+        self.address(i);
+        if i.mnemonic() == M::Ldmxcsr {
+            self.memory(r(0), 4, false, self.proven(i, 4));
+            self.a.emit(a::lsr_imm(W, r(1), r(0), 16));
+            self.a.cbz(W, true, r(1), self.slow);
+            self.a
+                .emit_all(&[a::str(W, r(0), RUN, offset), a::ldr(W, r(1), RUN, ACTIVE)]);
+            self.a.cbz(W, false, r(1), inactive);
+            self.a.emit(a::msr_fpsr(Reg::ZR));
+            self.a.bind(inactive);
+        } else {
+            self.a
+                .emit_all(&[a::ldr(W, r(0), RUN, offset), a::ldr(W, r(1), RUN, ACTIVE)]);
+            self.a.cbz(W, false, r(1), inactive);
+            self.a.emit_all(&[
+                a::mrs_fpsr(r(1)),
+                a::and_imm(W, r(2), r(1), 0x1e),
+                a::orr(W, r(0), r(0), r(2), Lsl, 1),
+                a::and_imm(W, r(2), r(1), 1),
+                a::orr(W, r(0), r(0), r(2), Lsl, 0),
+                a::ubfx(W, r(2), r(1), 7, 1),
+                a::orr(W, r(0), r(0), r(2), Lsl, 1),
+            ]);
+            self.a.bind(inactive);
+            self.memory(r(0), 4, true, self.proven(i, 4));
+            self.accesses.last_mut().unwrap().next = Some(i.next_ip());
+        }
+    }
+
+    pub fn vector_source(&mut self, i: &Instruction, bytes: u32, aligned: bool) -> VReg {
         if i.op1_kind() == K::Memory {
             self.address(i);
             if aligned {
                 self.a.emit(a::and_imm(X, r(6), EA, 15));
                 self.a.cbz(X, true, r(6), self.slow);
             }
-            self.guard(bytes, false, self.proven(i, bytes));
+
             let size = match bytes {
-                4 => VSize::S,
-                8 => VSize::D,
-                _ => VSize::Q,
+                2 => a::VMem::H,
+                4 => a::VMem::S,
+                8 => a::VMem::D,
+                _ => a::VMem::Q,
             };
-            self.access(a::ldr_v(size, V1, PTR, 0), bytes);
+            self.transfer(
+                a::vldr(size, V1, PTR, 0),
+                bytes,
+                false,
+                self.proven(i, bytes),
+            );
+            V1
         } else {
-            self.a.emit(a::ldr_v(
-                VSize::Q,
-                V1,
-                STATE,
-                xmm(i.op1_register().number()),
-            ));
+            xmm(i.op1_register().number())
         }
     }
 
-    fn compare(&mut self, double: bool, signal: bool) {
+    fn compare(&mut self, dst: VReg, src: VReg, double: bool, signal: bool) {
         let a = &mut self.a;
         a.emit(match (double, signal) {
-            (true, true) => a::fcmpe(V0, V1),
-            (false, true) => a::fcmpes(V0, V1),
-            (true, false) => a::fcmp(V0, V1),
-            (false, false) => a::fcmps(V0, V1),
+            (true, true) => a::fcmpe(dst, src),
+            (false, true) => a::fcmpes(dst, src),
+            (true, false) => a::fcmp(dst, src),
+            (false, false) => a::fcmps(dst, src),
         });
         if self.features.contains(H::FLAGM2) {
             // AXFLAG packs unordered as C=0,Z=1. XAFLAG recovers its
@@ -192,38 +318,67 @@ impl Lower<'_> {
     pub fn simd(&mut self, i: &Instruction, exact: Label) {
         let op = i.mnemonic();
         let dst = xmm(i.op0_register().number());
+        if self.packed(i) {
+            return;
+        }
         if matches!(
             op,
-            M::Movups | M::Movupd | M::Movdqu | M::Movaps | M::Movapd | M::Movdqa
+            M::Movups
+                | M::Movupd
+                | M::Movdqu
+                | M::Movaps
+                | M::Movapd
+                | M::Movdqa
+                | M::Movntps
+                | M::Movntpd
+                | M::Movntdq
+                | M::Movntdqa
         ) {
-            let aligned = matches!(op, M::Movaps | M::Movapd | M::Movdqa);
+            let aligned = matches!(
+                op,
+                M::Movaps
+                    | M::Movapd
+                    | M::Movdqa
+                    | M::Movntps
+                    | M::Movntpd
+                    | M::Movntdq
+                    | M::Movntdqa
+            );
             if i.op0_kind() == K::Memory {
                 self.address(i);
                 if aligned {
                     self.a.emit(a::and_imm(X, r(6), EA, 15));
                     self.a.cbz(X, true, r(6), self.slow);
                 }
-                self.guard(16, true, self.proven(i, 16));
-                self.a.emit(a::ldr_v(
-                    VSize::Q,
-                    V1,
-                    STATE,
-                    xmm(i.op1_register().number()),
-                ));
-                self.access(a::str_v(VSize::Q, V1, PTR, 0), 16);
+
+                self.transfer(
+                    a::str_v(VSize::Q, xmm(i.op1_register().number()), PTR, 0),
+                    16,
+                    true,
+                    self.proven(i, 16),
+                );
+                self.accesses.last_mut().unwrap().next = Some(i.next_ip());
             } else {
-                self.vector_source(i, 16, aligned);
-                self.a.emit(a::str_v(VSize::Q, V1, STATE, dst));
+                let src = self.vector_source(i, 16, aligned);
+                self.a.emit(a::vmov(true, dst, src));
             }
             return;
         }
         if op == M::Pcmpgtq {
-            self.vector_source(i, 16, true);
-            self.a.emit_all(&[
-                a::ldr_v(VSize::Q, V0, STATE, dst),
-                0x4ee1_3400, // cmgt v0.2d,v0.2d,v1.2d
-                a::str_v(VSize::Q, V0, STATE, dst),
-            ]);
+            let src = self.vector_source(i, 16, true);
+            self.a
+                .emit(0x4ee0_3400 | src.number() << 16 | dst.number() << 5 | dst.number());
+            return;
+        }
+        if !needs_control(i) {
+            self.a.b(exact);
+            return;
+        }
+        if !self.fp_armed {
+            self.a.emit(a::ldr(W, r(4), RUN, ALLOWED));
+            self.a.cbz(W, false, r(4), exact);
+        }
+        if self.convert(i, dst, exact) {
             return;
         }
         let afp = self.features.contains(H::AFP);
@@ -237,6 +392,22 @@ impl Lower<'_> {
                 | M::Mulpd
                 | M::Divps
                 | M::Divpd
+                | M::Sqrtps
+                | M::Sqrtpd
+                | M::Minps
+                | M::Minpd
+                | M::Maxps
+                | M::Maxpd
+                | M::Cmpps
+                | M::Cmppd
+                | M::Haddps
+                | M::Haddpd
+                | M::Hsubps
+                | M::Hsubpd
+                | M::Dpps
+                | M::Dppd
+                | M::Roundps
+                | M::Roundpd
                 | M::Rcpps
                 | M::Rsqrtps
         );
@@ -250,29 +421,22 @@ impl Lower<'_> {
                 | M::Mulpd
                 | M::Divsd
                 | M::Divpd
+                | M::Sqrtsd
+                | M::Sqrtpd
+                | M::Minsd
+                | M::Minpd
+                | M::Maxsd
+                | M::Maxpd
+                | M::Cmpsd
+                | M::Cmppd
+                | M::Haddpd
+                | M::Hsubpd
+                | M::Dppd
+                | M::Roundsd
+                | M::Roundpd
                 | M::Comisd
                 | M::Ucomisd
-                | M::Cvtsd2si
-                | M::Cvttsd2si
         );
-        let arithmetic = match op {
-            M::Addss | M::Addsd | M::Addps | M::Addpd => Some(Float::Fadd),
-            M::Subss | M::Subsd | M::Subps | M::Subpd => Some(Float::Fsub),
-            M::Mulss | M::Mulsd | M::Mulps | M::Mulpd => Some(Float::Fmul),
-            M::Divss | M::Divsd | M::Divps | M::Divpd => Some(Float::Fdiv),
-            _ => None,
-        };
-        let compare = matches!(op, M::Comiss | M::Ucomiss | M::Comisd | M::Ucomisd);
-        let estimate = matches!(op, M::Rcpps | M::Rcpss | M::Rsqrtps | M::Rsqrtss)
-            && afp
-            && self.features.contains(H::RPRES);
-        let convert = matches!(op, M::Cvtss2si | M::Cvttss2si | M::Cvtsd2si | M::Cvttsd2si)
-            && afp
-            && self.features.contains(H::FRINTTS);
-        if arithmetic.is_none() && !compare && !estimate && !convert {
-            self.a.b(exact);
-            return;
-        }
         let bytes = if packed {
             16
         } else if double {
@@ -280,76 +444,332 @@ impl Lower<'_> {
         } else {
             4
         };
-        self.vector_source(i, bytes, packed);
+        let src = self.vector_source(i, bytes, packed);
         let a = &mut self.a;
-        a.emit(a::ldr(W, r(4), RUN, ALLOWED));
-        a.cbz(W, false, r(4), exact);
-        if !self.fp_armed {
-            arm(a);
-        }
-        if convert {
-            let dst = gpr(i.op0_register());
-            let truncate = matches!(op, M::Cvttss2si | M::Cvttsd2si);
-            // FP-to-integer conversion never sets DE. Leave denormal inputs
-            // to the exact value operation.
-            normal(a, V1, double, false, false, exact);
-            a.emit(a::sfrint_ts(dst.bits == 64, double, truncate, V2, V1));
-            let cvt = if double {
-                a::fcvt_int_mode
+        if matches!(op, M::Rcpps | M::Rcpss | M::Rsqrtps | M::Rsqrtss) {
+            if afp && self.features.contains(H::RPRES) {
+                let root = matches!(op, M::Rsqrtps | M::Rsqrtss);
+                if packed {
+                    a.emit(a::vfrecpe(root, true, false, dst, src));
+                } else {
+                    a.emit_all(&[a::sfrecpe(root, false, V2, src), a::vins(2, dst, 0, V2, 0)]);
+                }
             } else {
-                a::fcvt_int_s_mode
-            };
-            a.emit(cvt(if dst.bits == 64 { X } else { W }, 3, r(2), V2));
-            self.write(dst, r(2));
+                a.b(exact);
+            }
             return;
         }
-        if estimate {
-            let root = matches!(op, M::Rsqrtps | M::Rsqrtss);
-            a.emit(if packed {
-                a::vfrecpe(root, true, false, V2, V1)
+        if matches!(op, M::Roundss | M::Roundsd | M::Roundps | M::Roundpd) {
+            normal(a, src, double, packed, false, exact);
+            let control = i.immediate8();
+            if control & 4 == 0 {
+                let rc = [0, 2, 1, 3][(control & 3) as usize];
+                a.emit_all(&[
+                    a::mrs_fpcr(r(4)),
+                    a::movz(W, r(3), rc, 0),
+                    a::bfi(X, r(4), r(3), 22, 2),
+                    a::msr_fpcr(r(4)),
+                ]);
+            }
+            a.emit(round(packed, double, control & 8 != 0, V2, src));
+            if control & 4 == 0 {
+                a.emit_all(&[a::ldr(W, r(4), RUN, DESIRED), a::msr_fpcr(r(4))]);
+            }
+            commit(a, dst, V2, double, packed);
+            return;
+        }
+        let sqrt = matches!(op, M::Sqrtss | M::Sqrtsd | M::Sqrtps | M::Sqrtpd);
+        let minmax = matches!(
+            op,
+            M::Minss | M::Minsd | M::Minps | M::Minpd | M::Maxss | M::Maxsd | M::Maxps | M::Maxpd
+        );
+        if !afp || minmax {
+            if !sqrt {
+                normal(a, dst, double, packed, false, exact);
+            }
+            normal(a, src, double, packed, false, exact);
+        }
+        if matches!(op, M::Comiss | M::Ucomiss | M::Comisd | M::Ucomisd) {
+            self.compare(dst, src, double, matches!(op, M::Comiss | M::Comisd));
+            return;
+        }
+        if matches!(op, M::Cmpss | M::Cmpsd | M::Cmpps | M::Cmppd) {
+            let pred = i.immediate8() & 7;
+            match pred & 3 {
+                0 => a.emit(a::vcompare(Float::Fcmeq, !packed, double, V2, dst, src)),
+                1 => a.emit(a::vcompare(Float::Fcmgt, !packed, double, V2, src, dst)),
+                2 => a.emit(a::vcompare(Float::Fcmge, !packed, double, V2, src, dst)),
+                _ => a.emit_all(&[
+                    a::vcompare(Float::Fcmeq, !packed, double, V2, dst, dst),
+                    a::vcompare(Float::Fcmeq, !packed, double, V0, src, src),
+                    a::vlogic(a::Logic::And, true, V2, V2, V0),
+                ]),
+            }
+            if matches!(pred, 3..=6) {
+                a.emit(a::vnot(true, V2, V2));
+            }
+            commit(a, dst, V2, double, packed);
+            return;
+        }
+        if minmax {
+            // Select the second operand on equal signed zeros.
+            let (left, right) = if matches!(op, M::Maxss | M::Maxsd | M::Maxps | M::Maxpd) {
+                (dst, src)
             } else {
-                a::sfrecpe(root, false, V2, V1)
-            });
-        } else {
-            a.emit(a::ldr_v(VSize::Q, V0, STATE, dst));
-            if !afp {
-                normal(a, V0, double, packed, false, exact);
-                normal(a, V1, double, packed, false, exact);
-                a.emit(a::mrs_fpsr(r(5)));
+                (src, dst)
+            };
+            a.emit_all(&[
+                a::vcompare(Float::Fcmgt, !packed, double, V2, left, right),
+                a::vlogic(a::Logic::Bsl, true, V2, dst, src),
+            ]);
+            commit(a, dst, V2, double, packed);
+            return;
+        }
+        let out = if packed && afp { dst } else { V2 };
+        if !afp {
+            a.emit(a::mrs_fpsr(r(5)));
+        }
+        let discard = a.label();
+        match op {
+            M::Sqrtss | M::Sqrtsd | M::Sqrtps | M::Sqrtpd => {
+                a.emit(a::fsqrt(!packed, double, out, src))
             }
-            if compare {
-                self.compare(double, matches!(op, M::Comiss | M::Comisd));
-                return;
+            M::Haddps | M::Haddpd => a.emit(a::vfaddp(double, out, dst, src)),
+            M::Hsubps | M::Hsubpd => {
+                let arr = if double { a::Arr::D2 } else { a::Arr::S4 };
+                a.emit_all(&[
+                    a::vpermute(a::Permute::Uzp1, arr, V0, dst, src),
+                    a::vpermute(a::Permute::Uzp2, arr, V2, dst, src),
+                    if double {
+                        a::vfloat_2d(Float::Fsub, out, V0, V2)
+                    } else {
+                        a::vfloat(Float::Fsub, true, out, V0, V2)
+                    },
+                ]);
             }
-            let op = arithmetic.unwrap();
-            a.emit(match (packed, double) {
-                (true, true) => a::vfloat_2d(op, V2, V0, V1),
-                (true, false) => a::vfloat(op, true, V2, V0, V1),
-                (false, true) => a::dfloat(op, V2, V0, V1),
-                (false, false) => a::sfloat(op, V2, V0, V1),
-            });
-            if !afp {
-                let discard = a.label();
-                let commit = a.label();
-                normal(a, V2, double, packed, true, discard);
-                a.b(commit);
-                a.bind(discard);
-                a.emit(a::msr_fpsr(r(5)));
-                a.b(exact);
-                a.bind(commit);
+            M::Dpps | M::Dppd => {
+                let mask = i.immediate8();
+                let log = if double { 3 } else { 2 };
+                let lanes = 16 >> log;
+                let (x, y) = if mask >> 4 & ((1 << lanes) - 1) == (1 << lanes) - 1 {
+                    (dst, src)
+                } else {
+                    a.emit_all(&[a::vmov(true, V0, dst), a::vmov(true, V2, src)]);
+                    for lane in 0..lanes {
+                        if mask & (16 << lane) == 0 {
+                            a.emit_all(&[
+                                a::vins_general(log, V0, lane, Reg::ZR),
+                                a::vins_general(log, V2, lane, Reg::ZR),
+                            ]);
+                        }
+                    }
+                    (V0, V2)
+                };
+                a.emit(if double {
+                    a::vfloat_2d(Float::Fmul, V2, x, y)
+                } else {
+                    a::vfloat(Float::Fmul, true, V2, x, y)
+                });
+                for _ in 0..if double { 1 } else { 2 } {
+                    if !afp {
+                        normal(a, V2, double, true, true, discard);
+                    }
+                    a.emit(a::vfaddp(double, V2, V2, V2));
+                }
+                if out != V2 {
+                    a.emit(a::vmov(true, out, V2));
+                }
+                for lane in 0..lanes {
+                    if mask & (1 << lane) == 0 {
+                        a.emit(a::vins_general(log, out, lane, Reg::ZR));
+                    }
+                }
+            }
+            _ => {
+                let f = match op {
+                    M::Addss | M::Addsd | M::Addps | M::Addpd => Float::Fadd,
+                    M::Subss | M::Subsd | M::Subps | M::Subpd => Float::Fsub,
+                    M::Mulss | M::Mulsd | M::Mulps | M::Mulpd => Float::Fmul,
+                    M::Divss | M::Divsd | M::Divps | M::Divpd => Float::Fdiv,
+                    _ => unreachable!(),
+                };
+                a.emit(match (packed, double) {
+                    (true, true) => a::vfloat_2d(f, out, dst, src),
+                    (true, false) => a::vfloat(f, true, out, dst, src),
+                    (false, true) => a::dfloat(f, out, dst, src),
+                    (false, false) => a::sfloat(f, out, dst, src),
+                });
             }
         }
-        a.emit(a::str_v(
-            if packed {
-                VSize::Q
-            } else if double {
-                VSize::D
-            } else {
-                VSize::S
-            },
-            V2,
-            STATE,
-            dst,
-        ));
+        if !afp {
+            normal(a, out, double, packed, true, discard);
+            let ready = a.label();
+            a.b(ready);
+            a.bind(discard);
+            a.emit(a::msr_fpsr(r(5)));
+            a.b(exact);
+            a.bind(ready);
+        }
+        commit(a, dst, out, double, packed);
     }
+
+    fn convert(&mut self, i: &Instruction, dst: VReg, exact: Label) -> bool {
+        let op = i.mnemonic();
+        match op {
+            M::Cvtsi2ss | M::Cvtsi2sd => {
+                self.source(i, 1, r(0));
+                let double = op == M::Cvtsi2sd;
+                let size = if i.op1_register().is_gpr64()
+                    || i.op1_kind() == K::Memory && i.memory_size().size() == 8
+                {
+                    X
+                } else {
+                    W
+                };
+                let emit = if double { a::scvtf } else { a::scvtf_s };
+                self.a.emit(emit(size, V2, r(0)));
+                commit(&mut self.a, dst, V2, double, false);
+            }
+            M::Cvtdq2ps | M::Cvtdq2pd => {
+                let double = op == M::Cvtdq2pd;
+                let src = self.vector_source(i, if double { 8 } else { 16 }, !double);
+                if double {
+                    self.a
+                        .emit_all(&[a::vsxtl_2d(V2, src), a::vfromint_2d(dst, V2)]);
+                } else {
+                    self.a.emit(a::vfromint(dst, src));
+                }
+            }
+            M::Cvtss2sd | M::Cvtsd2ss | M::Cvtps2pd | M::Cvtpd2ps => {
+                let double = matches!(op, M::Cvtsd2ss | M::Cvtpd2ps);
+                let packed = matches!(op, M::Cvtps2pd | M::Cvtpd2ps);
+                let bytes = match op {
+                    M::Cvtss2sd => 4,
+                    M::Cvtpd2ps => 16,
+                    _ => 8,
+                };
+                let src = self.vector_source(i, bytes, bytes == 16);
+                let a = &mut self.a;
+                let check = !self.features.contains(H::AFP);
+                if check {
+                    normal(a, src, double, packed, false, exact);
+                    if double {
+                        a.emit(a::mrs_fpsr(r(5)));
+                    }
+                }
+                a.emit(match op {
+                    M::Cvtss2sd => a::unary(a::Unary::Widen, V2, src),
+                    M::Cvtsd2ss => a::unary(a::Unary::Narrow, V2, src),
+                    M::Cvtps2pd => a::vwiden(V2, src),
+                    _ => a::vnarrow_f(V2, src),
+                });
+                if check && double {
+                    let discard = a.label();
+                    let ready = a.label();
+                    normal(a, V2, false, packed, true, discard);
+                    a.b(ready);
+                    a.bind(discard);
+                    a.emit(a::msr_fpsr(r(5)));
+                    a.b(exact);
+                    a.bind(ready);
+                }
+                commit(a, dst, V2, !double, packed);
+            }
+            M::Cvtps2dq
+            | M::Cvttps2dq
+            | M::Cvtpd2dq
+            | M::Cvttpd2dq
+            | M::Cvtss2si
+            | M::Cvttss2si
+            | M::Cvtsd2si
+            | M::Cvttsd2si => {
+                let double = matches!(op, M::Cvtsd2si | M::Cvttsd2si | M::Cvtpd2dq | M::Cvttpd2dq);
+                let trunc = matches!(
+                    op,
+                    M::Cvttss2si | M::Cvttsd2si | M::Cvttps2dq | M::Cvttpd2dq
+                );
+                let packed = i.op0_register().is_xmm();
+                let wide = i.op0_register().is_gpr64();
+                let src = self.vector_source(
+                    i,
+                    if packed {
+                        16
+                    } else if double {
+                        8
+                    } else {
+                        4
+                    },
+                    packed,
+                );
+                let a = &mut self.a;
+                normal(a, src, double, packed, false, exact);
+                let rounded = if self.features.contains(H::FRINTTS) {
+                    a.emit(if packed {
+                        a::vfrint32(true, double, trunc, V2, src)
+                    } else {
+                        a::sfrint_ts(wide, double, trunc, V2, src)
+                    });
+                    V2
+                } else {
+                    // ARM's saturating FCVT returns a different indefinite
+                    // integer. Keep any borderline exponent on the exact path.
+                    let (log, bits, shift, bias) = if double {
+                        (3, 11, 52, 1023)
+                    } else {
+                        (2, 8, 23, 127)
+                    };
+                    for n in 0..if packed { 16 >> log } else { 1 } {
+                        a.emit_all(&[
+                            a::vumov(log, r(3), src, n),
+                            a::ubfx(X, r(3), r(3), shift, bits),
+                            a::cmp_imm(W, r(3), bias + if wide { 62 } else { 30 }, false),
+                        ]);
+                        a.b_cond(Cond::Hs, exact);
+                    }
+                    if trunc {
+                        src
+                    } else {
+                        a.emit(round(packed, double, false, V2, src));
+                        V2
+                    }
+                };
+                if packed {
+                    if double {
+                        a.emit_all(&[a::vfcvtzs_2d(V2, rounded), a::vxtn_2s(dst, V2)]);
+                    } else {
+                        a.emit(a::vtoint(true, true, dst, rounded));
+                    }
+                } else {
+                    let cvt = if double {
+                        a::fcvt_int_mode
+                    } else {
+                        a::fcvt_int_s_mode
+                    };
+                    a.emit(cvt(if wide { X } else { W }, 3, r(2), rounded));
+                    self.write(gpr(i.op0_register()), r(2));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn commit(a: &mut Asm, dst: VReg, src: VReg, double: bool, packed: bool) {
+    if !packed {
+        a.emit(a::vins(if double { 3 } else { 2 }, dst, 0, src, 0));
+    } else if dst != src {
+        a.emit(a::vmov(true, dst, src));
+    }
+}
+
+// FRINTI suppresses inexact, FRINTX records it. Both use FPCR.RMode.
+fn round(packed: bool, double: bool, suppress: bool, d: VReg, s: VReg) -> u32 {
+    let base = match (packed, suppress) {
+        (true, true) => 0x6ea1_9800,
+        (true, false) => 0x6e21_9800,
+        (false, true) => 0x1e27_c000,
+        (false, false) => 0x1e27_4000,
+    };
+    base | u32::from(double) << 22 | s.number() << 5 | d.number()
 }

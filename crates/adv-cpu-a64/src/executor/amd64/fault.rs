@@ -1,33 +1,28 @@
-//! Each guest access targets scratch registers. Committed cold registers and
-//! XMMs are already canonical. The landing pad spills HOT and FLAGS according
-//! to the fixed native ABI, then the owner retries at the exact guest RIP.
-use super::abi::{EA, PTR, RUN};
+//! Landing pads publish the resident register file at the faulting guest RIP.
+use super::abi::{BASE, PTR, RUN, STACK};
 use adv_cpu_core::execution_abi::HostContextSnapshot;
 use std::cell::Cell;
 
 #[derive(Clone, Copy)]
-pub(super) struct Site {
-    pub offset: usize,
-    pub rip: u64,
-    pub width: u32,
-    pub resume: usize,
-    /// Plain MOV stores have no other effect and can complete through the
-    /// checked owner using the staged x1 value from the signal snapshot.
-    pub store_next: Option<u64>,
+pub(super) enum Address {
+    Pointer,
+    Stack(i64),
+    Indexed(crate::encode::Reg),
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Refusal {
-    pub site: Site,
-    pub linear: u64,
-    pub value: u64,
+pub(super) struct Site {
+    pub offset: usize,
+    pub width: u32,
+    pub resume: usize,
+    pub checked: Option<crate::asm::Label>,
+    pub address: Address,
 }
 
 pub(super) struct Active<'a> {
     pub base: usize,
     pub sites: &'a [Site],
     pub runtime: usize,
-    pub fault: Cell<Option<Refusal>>,
 }
 
 thread_local! {
@@ -49,7 +44,7 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
     ACTIVE
         .try_with(|slot| {
             // SAFETY: installed for a synchronous native call with immutable code
-            // and sorted sites. Only this interrupted thread writes the fault cell.
+            // and sorted sites.
             let Some(active) = (unsafe { slot.get().as_ref() }) else {
                 return 0;
             };
@@ -63,16 +58,18 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
                 return 0;
             };
             let site = active.sites[n];
-            let start = snapshot.gpr[PTR.number() as usize];
+            let start = match site.address {
+                Address::Stack(delta) => {
+                    snapshot.gpr[STACK.number() as usize].wrapping_add_signed(delta)
+                }
+                Address::Indexed(index) => snapshot.gpr[BASE.number() as usize]
+                    .wrapping_add(snapshot.gpr[index.number() as usize]),
+                Address::Pointer => snapshot.gpr[PTR.number() as usize],
+            };
             let delta = address.wrapping_sub(start as usize);
             if delta >= site.width as usize {
                 return 0;
             }
-            active.fault.set(Some(Refusal {
-                site,
-                linear: snapshot.gpr[EA.number() as usize],
-                value: snapshot.gpr[1],
-            }));
             active.base + site.resume
         })
         .unwrap_or(0)

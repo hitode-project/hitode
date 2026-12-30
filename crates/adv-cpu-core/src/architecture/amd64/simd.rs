@@ -77,6 +77,10 @@ pub(super) enum HalfMoveOp {
 #[derive(Clone, Copy)]
 pub(super) enum Op {
     MaskMove,
+    Duplicate {
+        width: usize,
+        high: bool,
+    },
     MoveDword,
     MoveQword,
     MoveScalar {
@@ -160,6 +164,18 @@ impl Op {
     pub(super) fn decode(code: Code) -> Option<Self> {
         Some(match code {
             Code::Maskmovdqu_rDI_xmm_xmm => Self::MaskMove,
+            Code::Movddup_xmm_xmmm64 => Self::Duplicate {
+                width: 8,
+                high: false,
+            },
+            Code::Movsldup_xmm_xmmm128 => Self::Duplicate {
+                width: 4,
+                high: false,
+            },
+            Code::Movshdup_xmm_xmmm128 => Self::Duplicate {
+                width: 4,
+                high: true,
+            },
             Code::Movd_xmm_rm32 | Code::Movd_rm32_xmm => Self::MoveDword,
             Code::Movq_xmm_rm64
             | Code::Movq_rm64_xmm
@@ -842,6 +858,21 @@ impl Op {
                     space
                         .write(base.wrapping_add(i as u64), &data[i..=i])
                         .map_err(ScalarStepError::Write)?;
+                }
+                Ok(())
+            }
+            Self::Duplicate { width, high } => {
+                let input = read(
+                    state,
+                    insn,
+                    if width == 8 { 8 } else { 16 },
+                    width == 4,
+                    space.as_deref(),
+                )?;
+                let dst = xmm(insn.op0_register()).ok_or(unsupported)?;
+                for (n, lane) in state.xmm[dst].chunks_exact_mut(width).enumerate() {
+                    let offset = (n & !1 | usize::from(high)) * width;
+                    lane.copy_from_slice(&input[offset..offset + width]);
                 }
                 Ok(())
             }

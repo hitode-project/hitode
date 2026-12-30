@@ -12,15 +12,23 @@ mod abi;
 #[cfg(native)]
 mod fault;
 #[cfg(native)]
+mod flags;
+#[cfg(native)]
 mod fp;
 #[cfg(native)]
 mod integer;
 #[cfg(native)]
 mod lower;
 #[cfg(native)]
+mod memory;
+#[cfg(native)]
+mod packed;
+#[cfg(native)]
 mod shadow;
 #[cfg(native)]
 mod store;
+#[cfg(native)]
+mod strings;
 #[cfg(all(native, test))]
 mod tests;
 #[cfg(native)]
@@ -102,7 +110,7 @@ impl Amd64Executor {
     }
 
     /// Predecode only executable bytes in the current address space. The
-    /// first actual dispatch can translate the validated entry immediately.
+    /// first actual dispatch still owns the entry hit.
     pub fn warm_entries(&mut self, entries: &[GuestVa]) -> usize {
         entries
             .iter()
@@ -149,17 +157,24 @@ impl Amd64Executor {
         self.run_chunk(1)
     }
 
+    /// Ordinary steps delegated to Tier 0 by the native dispatcher.
+    pub fn interpreter_fallbacks(&self) -> u64 {
+        if cfg!(native) {
+            self.tier0.ordinary_steps()
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn run_chunk(&mut self, _fuel: u64) -> Option<Exit64> {
         #[cfg(native)]
         {
-            if self.code.native.ready(&self.memory, self.state.rip)
-                || self.tier0.visited(self.state.rip, &self.memory)
-            {
-                return self.dispatch(_fuel);
-            }
-            self.code.native.completed = false;
+            self.dispatch(_fuel)
         }
-        self.tier0.step(&mut self.state, &mut self.memory)
+        #[cfg(not(native))]
+        {
+            self.tier0.step(&mut self.state, &mut self.memory)
+        }
     }
 
     pub fn fault_address(&self) -> Option<GuestVa> {

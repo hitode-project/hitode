@@ -308,6 +308,29 @@ fn line_mask(offset: usize, len: usize) -> u64 {
     }
 }
 
+/// The full 52-bit VPN leaves an impossible tag for an empty slot.
+/// The second word is the private page pointer minus its guest address.
+pub const TLB_BITS: u32 = 8;
+const TLB_LEN: usize = 1 << TLB_BITS;
+const INVALID: [u64; 2] = [u64::MAX, 0];
+
+#[repr(C)]
+pub struct NativeTlb {
+    pub read: [[u64; 2]; TLB_LEN],
+    pub write: [[u64; 2]; TLB_LEN],
+}
+
+impl NativeTlb {
+    fn invalidate(&mut self, vpn: u64) {
+        let n = vpn as usize & (TLB_LEN - 1);
+        for slot in [&mut self.read[n], &mut self.write[n]] {
+            if slot[0] == vpn {
+                *slot = INVALID;
+            }
+        }
+    }
+}
+
 /// A sparse two-level page table. A 1 MiB leaf is allocated only when
 /// mapped, independently of address width and of the native aperture.
 pub struct GuestAddressSpace {
@@ -321,6 +344,7 @@ pub struct GuestAddressSpace {
     code_generation: u64,
     version: u64,
     dirty_code_pages: FxHashSet<u64>,
+    tlb: Box<NativeTlb>,
 }
 
 fn slot(address: u64) -> usize {
@@ -340,6 +364,10 @@ impl GuestAddressSpace {
             code_generation: 0,
             version: 0,
             dirty_code_pages: FxHashSet::default(),
+            tlb: Box::new(NativeTlb {
+                read: [INVALID; TLB_LEN],
+                write: [INVALID; TLB_LEN],
+            }),
         }
     }
 
@@ -360,12 +388,40 @@ impl GuestAddressSpace {
         self.aperture.as_ref()
     }
 
+    /// Only private sparse pages can be addressed through this table.
+    /// The exclusive native invocation bounds every cached access.
+    pub fn native_tlb(&self) -> *const NativeTlb {
+        &*self.tlb
+    }
+
+    pub fn fill_tlb(&mut self, address: u64) {
+        let vpn = address >> 12;
+        let n = vpn as usize & (TLB_LEN - 1);
+        let page = self.page_mut(address);
+        let Bytes::Private(data) = &mut page.bytes else {
+            return;
+        };
+        let slot = [
+            vpn,
+            (data.as_mut_ptr() as u64).wrapping_sub(address & !PAGE_MASK),
+        ];
+        let read = page.permissions.read;
+        let write = page.permissions.write && page.code_lines == 0;
+        if read {
+            self.tlb.read[n] = slot;
+        }
+        if write {
+            self.tlb.write[n] = slot;
+        }
+    }
+
     /// Enter translated code with the protected view. The checked write
     /// alias and its lifetime never leave the page store.
     ///
     /// # Safety
-    /// The entry must obey the native AMD64 execution ABI, stay within the
-    /// guarded view, and retain neither mapping nor argument pointers.
+    /// The entry must obey the native AMD64 execution ABI. Direct accesses
+    /// require a guarded aperture address or a matching, permission-specific
+    /// single-page TLB entry. No pointer may escape this invocation.
     #[cfg(unix)]
     pub unsafe fn enter_native(
         &mut self,
@@ -374,6 +430,7 @@ impl GuestAddressSpace {
             *mut std::ffi::c_void,
             usize,
             u64,
+            *mut Self,
         ) -> u64,
         state: &mut super::Amd64State,
         runtime: *mut std::ffi::c_void,
@@ -381,7 +438,7 @@ impl GuestAddressSpace {
     ) -> u64 {
         let base = self.aperture.as_ref().map_or(0, NativeAperture::host_base);
         // SAFETY: the owner holds exclusive access for this invocation.
-        unsafe { entry(state, runtime, base, fuel) }
+        unsafe { entry(state, runtime, base, fuel, self) }
     }
 
     fn page(&self, address: u64) -> Option<&Page> {
@@ -414,6 +471,18 @@ impl GuestAddressSpace {
         self.page(address).map(|page| page.code_lines)
     }
 
+    /// A native store with further architectural effects must leave the
+    /// current generation before committing a write to a watched line.
+    pub fn overlaps_code(&self, address: u64, len: usize) -> bool {
+        len != 0
+            && last_address(address, len as u64).is_ok()
+            && spans(address, len).any(|(at, part)| {
+                self.code_lines(at).is_some_and(|mask| {
+                    mask & line_mask((at & PAGE_MASK) as usize, part.len()) != 0
+                })
+            })
+    }
+
     pub fn page_permissions(&self, address: u64) -> Option<Permissions> {
         self.page(address).map(|page| page.permissions)
     }
@@ -438,6 +507,7 @@ impl GuestAddressSpace {
                     .expect("write-protect watched code");
             }
             deps.push((base, page.version));
+            self.tlb.invalidate(base >> 12);
             self.page_mut(base).code_lines |= line_mask((at & PAGE_MASK) as usize, part.len());
         }
         deps
@@ -579,6 +649,7 @@ impl GuestAddressSpace {
                 code_lines: 0,
             });
             self.mapped += 1;
+            self.fill_tlb(base);
         }
         self.mapping_generation += 1;
         Ok(storage)
@@ -603,6 +674,7 @@ impl GuestAddressSpace {
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
         for base in self.mapped_range(address, len)? {
+            self.tlb.invalidate(base >> 12);
             let watched = self.page(base).unwrap().code_lines != 0;
             #[cfg(unix)]
             if self.page(base).unwrap().bytes.direct()
@@ -621,6 +693,7 @@ impl GuestAddressSpace {
 
     pub fn unmap(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
         for base in self.mapped_range(address, len)? {
+            self.tlb.invalidate(base >> 12);
             #[cfg(unix)]
             if self.page(base).unwrap().bytes.direct()
                 && let Some(window) = &mut self.aperture

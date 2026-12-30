@@ -16,7 +16,9 @@ mod tier0;
 pub use backend::*;
 #[cfg(unix)]
 pub use memory::NativeAperture;
-pub use memory::{Access, GuestAddressSpace, MemoryError, PAGE_SIZE, Permissions};
+pub use memory::{
+    Access, GuestAddressSpace, MemoryError, NativeTlb, PAGE_SIZE, Permissions, TLB_BITS,
+};
 use tier0::Operation;
 pub use tier0::Tier0;
 pub use {GuestAddressSpace as SparseMemory, ScalarState as Amd64State};
@@ -85,6 +87,72 @@ impl SimdValue {
     ) -> Result<(), ScalarStepError> {
         self.op.execute(state, &self.insn, Some(space))?;
         state.rip = self.insn.next_ip();
+        Ok(())
+    }
+}
+
+/// Legacy state operations that require the canonical x87 or selector
+/// image. The native owner supplies the watched opcode bytes for FOP.
+pub enum LegacyValue {
+    X87(Instruction, crate::floating::ValueInstruction, Option<u16>),
+    Fx(Instruction),
+    Segment(Instruction),
+    Emms(u64),
+}
+
+impl LegacyValue {
+    pub fn supports(i: &Instruction) -> bool {
+        matches!(
+            i.mnemonic(),
+            Mnemonic::Emms
+                | Mnemonic::Fxsave
+                | Mnemonic::Fxsave64
+                | Mnemonic::Fxrstor
+                | Mnemonic::Fxrstor64
+        ) || (i.mnemonic() == Mnemonic::Mov
+            && (is_segment(i.op0_register()) || is_segment(i.op1_register())))
+            || crate::floating::ValueInstruction::amd64_x87(i).is_some()
+    }
+
+    pub fn decode(i: &Instruction, bytes: &[u8]) -> Option<Self> {
+        Some(match i.mnemonic() {
+            Mnemonic::Emms => Self::Emms(i.next_ip()),
+            Mnemonic::Fxsave | Mnemonic::Fxsave64 | Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => {
+                Self::Fx(*i)
+            }
+            Mnemonic::Mov if is_segment(i.op0_register()) || is_segment(i.op1_register()) => {
+                Self::Segment(*i)
+            }
+            _ => {
+                if let Operation::X87(value, fop) = Operation::decode(i, bytes) {
+                    Self::X87(*i, value, fop)
+                } else {
+                    return None;
+                }
+            }
+        })
+    }
+
+    pub fn execute(
+        &self,
+        state: &mut Amd64State,
+        space: &mut SparseMemory,
+    ) -> Result<(), ScalarStepError> {
+        match self {
+            Self::X87(i, value, fop) => {
+                state.execute_x87(i, *value, *fop, Some(space))?;
+            }
+            Self::Fx(i) => {
+                state.execute_fx(i, Some(space))?;
+            }
+            Self::Segment(i) => {
+                state.execute_sreg_mov(i, Some(space))?;
+            }
+            Self::Emms(next) => {
+                state.x87_tag = 0xffff;
+                state.rip = *next;
+            }
+        }
         Ok(())
     }
 }

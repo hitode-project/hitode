@@ -1,7 +1,7 @@
 //! Fixed-register lowering. No architectural destination is changed until
 //! every faulting input and the complete store have been accepted.
 use super::{
-    abi::{self, BASE, EA, FLAGS, G, OFF, PTR, STATE, imm, r},
+    abi::{self, EA, FLAGS, PTR, RUN, imm, r},
     fault::Site,
 };
 use crate::{
@@ -13,13 +13,14 @@ use crate::{
     },
     translate::front::amd64::{ConditionCode, Gpr, Instruction, K, M, R, addr32, gpr, width},
 };
-use adv_cpu_core::amd64::{Amd64State, NativeAperture};
+use adv_cpu_core::amd64::NativeAperture;
 use std::mem::offset_of;
 
 pub(super) struct Lower<'a> {
     pub a: Asm,
     pub window: Option<&'a NativeAperture>,
     pub sites: Vec<Site>,
+    pub accesses: Vec<super::memory::Access>,
     pub slow: Label,
     pub rip: u64,
     pub elide: bool,
@@ -31,10 +32,7 @@ pub(super) struct Lower<'a> {
 
 impl Lower<'_> {
     pub fn read(&mut self, reg: Gpr, to: Reg) {
-        let source = abi::pinned(reg.index).unwrap_or_else(|| {
-            self.a.emit(a::ldr(X, to, STATE, reg.index as u32 * 8));
-            to
-        });
+        let source = abi::pinned(reg.index);
         if reg.bits < 32 {
             self.a.emit(a::ubfx(X, to, source, reg.shift, reg.bits))
         } else if source != to || reg.bits == 32 {
@@ -44,27 +42,16 @@ impl Lower<'_> {
     }
 
     pub fn write(&mut self, reg: Gpr, from: Reg) {
-        let pinned = abi::pinned(reg.index);
-        let dst = pinned.unwrap_or(r(7));
+        let dst = abi::pinned(reg.index);
         if reg.bits < 32 {
-            if pinned.is_none() {
-                self.a.emit(a::ldr(X, dst, STATE, reg.index as u32 * 8))
-            }
             self.a.emit(a::bfi(X, dst, from, reg.shift, reg.bits))
-        } else {
+        } else if dst != from || reg.bits == 32 {
             self.a
                 .emit(a::mov(if reg.bits == 32 { W } else { X }, dst, from))
-        }
-        if pinned.is_none() {
-            self.a.emit(a::str(X, dst, STATE, reg.index as u32 * 8))
         }
     }
 
     pub fn address(&mut self, i: &Instruction) {
-        if let Some(delta) = self.stack_offset {
-            super::tier2::folded_address(self, delta);
-            return;
-        }
         let size = if addr32(i) { W } else { X };
         let base = i.memory_base();
         let disp = i.memory_displacement64();
@@ -75,31 +62,37 @@ impl Lower<'_> {
                 if size == W { disp as u32 as u64 } else { disp },
             )
         } else {
-            self.read(gpr(base), EA);
-            if disp != 0 {
+            let src = abi::pinned(gpr(base).index);
+            if let Some((v, shift)) = super::flags::immediate((disp as i64).unsigned_abs()) {
+                let f = if (disp as i64) < 0 {
+                    a::sub_imm
+                } else {
+                    a::add_imm
+                };
+                self.a.emit(f(size, EA, src, v, shift));
+            } else {
                 imm(&mut self.a, r(6), disp);
-                self.a.emit(a::add(size, EA, EA, r(6), Lsl, 0));
+                self.a.emit(a::add(size, EA, src, r(6), Lsl, 0));
             }
         }
         if i.memory_index() != R::None {
-            self.read(gpr(i.memory_index()), r(6));
             self.a.emit(a::add(
                 size,
                 EA,
                 EA,
-                r(6),
+                abi::pinned(gpr(i.memory_index()).index),
                 Lsl,
                 i.memory_index_scale().trailing_zeros(),
             ));
         }
         if i.mnemonic() != M::Lea && matches!(i.memory_segment(), R::FS | R::GS) {
             let field = if i.memory_segment() == R::FS {
-                offset_of!(Amd64State, fs_base)
+                offset_of!(super::shadow::Runtime, fs_base)
             } else {
-                offset_of!(Amd64State, gs_base)
+                offset_of!(super::shadow::Runtime, gs_base)
             };
             self.a.emit_all(&[
-                a::ldr(X, r(6), STATE, field as u32),
+                a::ldr(X, r(6), RUN, field as u32),
                 a::add(X, EA, EA, r(6), Lsl, 0),
             ]);
         }
@@ -128,49 +121,19 @@ impl Lower<'_> {
         addr32(i) && covers(0, u32::MAX.into())
     }
 
-    /// Subtraction in X width rejects both below-base and above-window EAs.
-    /// The guard leaves NZCV alone. Stores crossing a guest page replay
-    /// through the page owner before *either* page is modified.
-    pub fn guard(&mut self, bytes: u32, write: bool, proven: bool) {
-        let Some(window) = self.window else {
-            self.a.b(self.slow);
-            return;
-        };
-        let offset = if window.guest_base().0 != 0 {
-            self.a.emit(a::sub(X, OFF, EA, G, Lsl, 0));
-            OFF
-        } else {
-            EA
-        };
-        if !proven && !self.elide {
-            self.a
-                .emit(a::lsr_imm(X, r(6), offset, window.width().trailing_zeros()));
-            self.a.cbz(X, true, r(6), self.slow);
-        }
-        if write && bytes > 1 {
-            self.a.emit_all(&[
-                a::and_imm(X, r(6), offset, 4095),
-                a::add_imm(X, r(6), r(6), bytes - 1, false),
-                a::lsr_imm(X, r(6), r(6), 12),
-            ]);
-            self.a.cbz(X, true, r(6), self.slow);
-        }
-        self.a.emit(a::add(X, PTR, BASE, offset, Lsl, 0));
-    }
-
     pub fn access(&mut self, word: u32, width: u32) {
         self.sites.push(Site {
             offset: self.a.offset(),
-            rip: self.rip,
+
             width,
             resume: 0,
-            store_next: None,
+            checked: None,
+            address: super::fault::Address::Pointer,
         });
         self.a.emit(word)
     }
 
     pub fn memory(&mut self, reg: Reg, bytes: u32, write: bool, proven: bool) {
-        self.guard(bytes, write, proven);
         let word = match (write, bytes) {
             (true, 1) => a::strb(reg, PTR, 0),
             (false, 1) => a::ldrb(reg, PTR, 0),
@@ -182,25 +145,7 @@ impl Lower<'_> {
             (false, 8) => a::ldr(X, reg, PTR, 0),
             _ => unreachable!(),
         };
-        if !write && self.features.contains(adv_cpu_core::HostFeatures::RCPC) {
-            // LDAPR has a natural alignment requirement. Preserve unaligned MOV.
-            let ordinary = self.a.label();
-            let done = self.a.label();
-            if bytes > 1 {
-                self.a.emit(a::and_imm(X, r(6), EA, u64::from(bytes - 1)));
-                self.a.cbz(X, true, r(6), ordinary);
-            }
-            self.access(
-                0x38bf_c000 | bytes.trailing_zeros() << 30 | PTR.number() << 5 | reg.number(),
-                bytes,
-            );
-            self.a.b(done);
-            self.a.bind(ordinary);
-            self.access(word, bytes);
-            self.a.bind(done);
-        } else {
-            self.access(word, bytes);
-        }
+        self.transfer(word, bytes, write, proven);
     }
 
     pub fn source(&mut self, i: &Instruction, n: u32, to: Reg) {
@@ -253,8 +198,72 @@ impl Lower<'_> {
         }
     }
 
+    pub fn stage_flags(&mut self, i: &Instruction) {
+        if i.op0_kind() == K::Memory {
+            self.a.emit(a::mov(X, r(5), FLAGS));
+        }
+    }
+
+    pub fn commit_result(&mut self, i: &Instruction) {
+        if i.op0_kind() != K::Memory {
+            self.write(gpr(i.op0_register()), r(2));
+            return;
+        }
+        // The load has succeeded, but a read-only destination can still
+        // reject the store. Only the refusal edge needs the old flags.
+        self.memory(r(2), width(i) / 8, true, self.proven(i, width(i) / 8));
+        let access = self.accesses.last_mut().unwrap();
+        access.next = Some(i.next_ip());
+        access.restore_flags = true;
+    }
+
     pub fn scalar(&mut self, i: &Instruction) {
-        if matches!(i.mnemonic(), M::Nop | M::Endbr64) {
+        if matches!(
+            i.mnemonic(),
+            M::Nop
+                | M::Endbr64
+                | M::Endbr32
+                | M::Pause
+                | M::Lfence
+                | M::Sfence
+                | M::Mfence
+                | M::Prefetcht0
+                | M::Prefetcht1
+                | M::Prefetcht2
+                | M::Prefetchnta
+                | M::Prefetchw
+        ) {
+            return;
+        }
+        if matches!(i.mnemonic(), M::Mov | M::Movnti) && width(i) >= 32 {
+            let bytes = width(i) / 8;
+            if i.op0_kind() == K::Memory {
+                let src = if i.op1_kind() == K::Register {
+                    abi::pinned(gpr(i.op1_register()).index)
+                } else {
+                    self.source(i, 1, r(1));
+                    r(1)
+                };
+                if !self.frame(src, bytes, true) {
+                    self.address(i);
+                    self.memory(src, bytes, true, self.proven(i, bytes));
+                }
+                self.accesses.last_mut().unwrap().next = Some(i.next_ip());
+            } else {
+                let dst = abi::pinned(gpr(i.op0_register()).index);
+                if i.op1_kind() == K::Memory
+                    && self.elide
+                    && i.memory_base().is_gpr64()
+                    && i.memory_index() == R::None
+                    && i.memory_displacement64() == 0
+                    && !matches!(i.memory_segment(), R::FS | R::GS)
+                    && self.stack_offset.is_none()
+                {
+                    self.indexed_load(dst, abi::pinned(gpr(i.memory_base()).index), bytes);
+                } else if i.op1_kind() != K::Memory || !self.frame(dst, bytes, false) {
+                    self.source(i, 1, dst);
+                }
+            }
             return;
         }
         if i.mnemonic() == M::Lea {
@@ -262,37 +271,87 @@ impl Lower<'_> {
             self.write(gpr(i.op0_register()), EA);
             return;
         }
-        if matches!(i.mnemonic(), M::Inc | M::Dec) {
-            imm(&mut self.a, r(1), 1)
-        } else {
-            self.source(i, 1, r(1))
-        }
         let bits = width(i);
-        if i.op0_kind() == K::Memory {
-            self.address(i);
-            self.memory(r(1), bits / 8, true, self.proven(i, bits / 8));
-            self.sites.last_mut().unwrap().store_next = Some(i.next_ip());
+        let op = i.mnemonic();
+        if matches!(op, M::Movzx | M::Movsx | M::Movsxd) {
+            self.source(i, 1, r(1));
+            if op != M::Movzx {
+                let from = if i.op1_kind() == K::Memory {
+                    i.memory_size().size() as u32 * 8
+                } else {
+                    gpr(i.op1_register()).bits
+                };
+                self.a.emit(a::sbfx(X, r(1), r(1), 0, from));
+            }
+            self.write(gpr(i.op0_register()), r(1));
             return;
         }
-        let dst = gpr(i.op0_register());
-        if i.mnemonic() == M::Mov {
-            self.write(dst, r(1));
+        if op == M::Mov || (i.condition_code() != ConditionCode::None && i.op_count() == 1) {
+            if op == M::Mov {
+                self.source(i, 1, r(1));
+            } else {
+                let c = self.condition(i.condition_code());
+                self.a.emit(a::cset(W, r(1), c));
+            }
+            if i.op0_kind() == K::Memory {
+                self.address(i);
+                self.memory(r(1), bits / 8, true, self.proven(i, bits / 8));
+                self.accesses.last_mut().unwrap().next = Some(i.next_ip());
+            } else {
+                self.write(gpr(i.op0_register()), r(1));
+            }
             return;
         }
-        self.read(dst, r(0));
-        if i.condition_code() != ConditionCode::None {
-            let cond = self.condition(i.condition_code());
-            self.a.emit(a::csel(X, r(2), r(1), r(0), cond));
+        let immediate = if bits >= 32 && matches!(op, M::Inc | M::Dec) {
+            Some((1, false))
+        } else if bits >= 32
+            && matches!(op, M::Add | M::Sub | M::Cmp)
+            && !matches!(i.op1_kind(), K::Register | K::Memory)
+        {
+            super::flags::immediate(i.immediate(1))
         } else {
-            self.alu(i.mnemonic(), bits);
+            None
+        };
+        if immediate.is_none() {
+            if i.op_count() > 1 {
+                self.source(i, 1, r(1));
+            } else if matches!(op, M::Inc | M::Dec) {
+                imm(&mut self.a, r(1), 1);
+            }
         }
-        if !matches!(i.mnemonic(), M::Cmp | M::Test) {
-            self.write(dst, r(2))
+        self.source(i, 0, r(0));
+        let store = !matches!(op, M::Cmp | M::Test);
+        if store {
+            self.stage_flags(i);
+        }
+        match op {
+            M::Neg => {
+                self.a
+                    .emit_all(&[a::mov(X, r(1), r(0)), a::mov(X, r(0), Reg::ZR)]);
+                self.alu(M::Sub, bits);
+            }
+            M::Not => self.a.emit(a::mvn(X, r(2), r(0))),
+            M::Bswap if bits == 16 => imm(&mut self.a, r(2), 0),
+            M::Bswap => self
+                .a
+                .emit(a::rev(if bits == 64 { X } else { W }, r(2), r(0))),
+            _ if i.condition_code() != ConditionCode::None => {
+                let c = self.condition(i.condition_code());
+                self.a.emit(a::csel(X, r(2), r(1), r(0), c));
+            }
+            _ => self.alu_operand(op, bits, immediate),
+        }
+        if store {
+            self.commit_result(i);
         }
     }
 
     /// Inputs x0,x1, result x2. AF is undefined for logic and stays intact.
     pub fn alu(&mut self, op: M, bits: u32) {
+        self.alu_operand(op, bits, None)
+    }
+
+    fn alu_operand(&mut self, op: M, bits: u32, immediate: Option<(u32, bool)>) {
         let size = if bits == 64 { X } else { W };
         let sub = matches!(op, M::Sub | M::Sbb | M::Cmp | M::Dec);
         let logic = matches!(op, M::And | M::Or | M::Xor | M::Test);
@@ -301,7 +360,10 @@ impl Lower<'_> {
         let z = r(2);
         let flagm = self.features.contains(adv_cpu_core::HostFeatures::FLAGM);
         let a = &mut self.a;
-        if matches!(op, M::Adc | M::Sbb) {
+        if let Some((v, shift)) = immediate {
+            let emit = if sub { a::subs_imm } else { a::adds_imm };
+            a.emit(emit(size, z, x, v, shift));
+        } else if matches!(op, M::Adc | M::Sbb) {
             if flagm {
                 a.emit(a::rmif(FLAGS, 63, 2));
                 if sub {
@@ -347,7 +409,9 @@ impl Lower<'_> {
                 }
                 a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
             }
-            a.emit(a::eor(X, r(3), x, y, Lsl, 0));
+            if immediate.is_none() {
+                a.emit(a::eor(X, r(3), x, y, Lsl, 0));
+            }
             if bits < 32 {
                 a.emit(a::eor(X, r(4), x, z, Lsl, 0));
                 let emit = if sub { a::and } else { a::bic };
@@ -358,12 +422,22 @@ impl Lower<'_> {
             } else {
                 a.emit(a::cset(W, r(4), Cond::Vs))
             }
-            a.emit_all(&[
-                a::bfi(X, FLAGS, r(4), 11, 1),
-                a::eor(W, r(3), r(3), z, Lsl, 0),
-                a::lsr_imm(W, r(3), r(3), 4),
-                a::bfi(X, FLAGS, r(3), 4, 1),
-            ]);
+            a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
+            // AF = bit 4 of (left ^ right ^ result).
+            a.emit(a::eor(
+                W,
+                r(3),
+                if immediate.is_some() { x } else { r(3) },
+                z,
+                Lsl,
+                0,
+            ));
+            if let Some((v, false)) = immediate
+                && v & 16 != 0
+            {
+                a.emit(a::eor_imm(W, r(3), r(3), 16));
+            }
+            a.emit_all(&[a::lsr_imm(W, r(3), r(3), 4), a::bfi(X, FLAGS, r(3), 4, 1)]);
         }
         self.result_flags(bits);
     }
