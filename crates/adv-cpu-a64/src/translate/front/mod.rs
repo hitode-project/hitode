@@ -5,6 +5,7 @@
 //! snapshots. Tier-1 lowering takes its checked sites and helper indices
 //! separately, so a rebuild can reuse the layout and its watches.
 
+pub(crate) mod amd64;
 pub(crate) mod decode;
 pub(crate) mod flags;
 mod foresee;

@@ -13,6 +13,7 @@ use crate::translate::front::decode::{self, Cc, EBP, ESI, ESP, Mem, Part, Src};
 use crate::translate::front::trace::{Edge, Mode, Next};
 use crate::translate::opt::computation::Proof;
 
+pub(crate) mod amd64;
 mod cells;
 pub(crate) mod facts;
 mod frame;

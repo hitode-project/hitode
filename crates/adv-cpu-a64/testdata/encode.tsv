@@ -160,6 +160,7 @@ cb30c211	sub x17, x16, w16, sxtw
 0f135528	shl v8.4h, v9.4h, #3
 4f7f5610	shl v16.2d, v16.2d, #63
 6f200420	ushr v0.4s, v1.4s, #32
+6f191631	usra v17.8h, v17.8h, #7
 4f1f0420	sshr v0.8h, v1.8h, #1
 0f108408	shrn v8.4h, v0.4s, #16
 4f108430	shrn2 v16.8h, v1.4s, #16
@@ -383,3 +384,4 @@ d500403f	xaflag
 4e61d820	scvtf v0.2d, v1.2d
 4cdf2010	ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64
 4c9f2034	st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64
+0e616820	fcvtn v0.2s, v1.2d

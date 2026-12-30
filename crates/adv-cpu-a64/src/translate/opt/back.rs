@@ -4,6 +4,7 @@
 //! Floating point runs under the canonical FPCR and validates by value
 //! (A64-OPT-4).
 mod alloc;
+pub(crate) mod amd64;
 mod batch;
 
 use super::computation::rows::Domain;
@@ -3726,6 +3727,7 @@ impl<'a> Emitter<'a> {
             Op::ScopeWritten(mask) => {
                 crate::translate::lower::access::scope_written(&mut self.asm, RT, T, U, mask)
             }
+            Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } => unreachable!("AMD64-only charge"),
             Op::Validate => {}
             Op::Test { .. }
             | Op::Int(..)

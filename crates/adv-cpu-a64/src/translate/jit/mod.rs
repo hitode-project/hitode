@@ -38,6 +38,7 @@
 //! values in d8-d15 and XMM values in v16-v23, with v0-v6 as scratch.
 //! An x87 run keeps its stack values in v24-v31.
 
+pub(crate) mod amd64;
 mod body;
 mod channels;
 mod flags;
@@ -533,7 +534,7 @@ pub(crate) fn lower_unit(
     .lower_form(unit, eip, false);
 }
 
-#[cfg(native)]
+#[cfg(any(native, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_tier1(
     code: &mut Code,
@@ -559,6 +560,7 @@ pub(crate) fn lower_tier1(
         facts,
         tier1: true,
         arrivals,
+        #[cfg(native)]
         computation_facts: None,
     }
     .lower_form(unit, eip, false);

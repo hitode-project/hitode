@@ -1,16 +1,18 @@
 //! PE32 image writing and parsing: headers, sections, base relocations, imports, delay imports, TLS,
-//! exports, and the resource tree.
+//! exports, and the resource tree. [Pe64Headers] reads AMD64 PE32+ image metadata without mapping it.
 //!
 //! [`Pe::parse`] builds the image as the Windows loader would lay it out in memory
 //! (headers + section raw data at their RVAs, zero-filled to `SizeOfImage`), and all
 //! directory parsing reads from that mapped buffer by RVA. The loader then relocates and
 //! binds the same buffer. A zeroed guest mapping needs only the initialized pages.
 
+mod pe64;
 mod resource;
 pub mod write;
 
 use thiserror::Error;
 
+pub use pe64::{Pe64Fixup, Pe64Headers, Pe64Image, Pe64Region, Pe64RuntimeFunction, Pe64Tls};
 pub use resource::{ResId, ResourceData, ResourceDir, ResourceEntry, ResourceLeaf, ResourceNode};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -19,6 +21,8 @@ pub enum PeError {
     NotPe,
     #[error("not an x86 PE32 image (machine {0:#x})")]
     NotI386(u16),
+    #[error("not an AMD64 PE32+ image (machine {0:#x})")]
+    NotAmd64(u16),
     #[error("truncated or out-of-image read at rva {rva:#x} (+{len:#x})")]
     OutOfImage { rva: u32, len: u32 },
     #[error("malformed: {0}")]
@@ -309,6 +313,92 @@ fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
         .map_err(|_| PeError::Malformed("PE allocation failed".into()))
 }
 
+struct CoffHeader {
+    nt_headers: u32,
+    machine: u16,
+    nsections: usize,
+    timestamp: u32,
+    characteristics: u16,
+    optional_start: usize,
+    optional_size: usize,
+}
+
+impl CoffHeader {
+    fn parse(file: &[u8]) -> Result<Self> {
+        if file.get(0..2) != Some(b"MZ") {
+            return Err(PeError::NotPe);
+        }
+        let nt_headers = le32(file, 0x3c).map_err(|_| PeError::NotPe)?;
+        let nt = nt_headers as usize;
+        let optional_start = nt.checked_add(24).ok_or(PeError::NotPe)?;
+        let header = file.get(nt..optional_start).ok_or(PeError::NotPe)?;
+        if &header[..4] != b"PE\0\0" {
+            return Err(PeError::NotPe);
+        }
+        Ok(Self {
+            nt_headers,
+            machine: le16(header, 4)?,
+            nsections: le16(header, 6)? as usize,
+            timestamp: le32(header, 8)?,
+            characteristics: le16(header, 22)?,
+            optional_start,
+            optional_size: le16(header, 20)? as usize,
+        })
+    }
+
+    fn optional_end(&self) -> Result<usize> {
+        self.optional_start
+            .checked_add(self.optional_size)
+            .ok_or_else(|| PeError::Malformed("optional header range overflows".into()))
+    }
+
+    fn section_table_end(&self, start: usize) -> Result<usize> {
+        self.nsections
+            .checked_mul(40)
+            .and_then(|size| start.checked_add(size))
+            .ok_or_else(|| PeError::Malformed("section table range overflows".into()))
+    }
+
+    fn sections(&self, file: &[u8], start: usize) -> Result<Vec<Section>> {
+        let end = self.section_table_end(start)?;
+        let table = if self.nsections == 0 {
+            &[][..]
+        } else {
+            file.get(start..end)
+                .ok_or_else(|| PeError::Malformed("section table truncated".into()))?
+        };
+        let mut sections = Vec::new();
+        reserve(&mut sections, self.nsections)?;
+        for s in table.as_chunks::<40>().0 {
+            let raw_name = &s[..8];
+            let name_len = raw_name.iter().position(|&c| c == 0).unwrap_or(8);
+            sections.push(Section {
+                name: String::from_utf8_lossy(&raw_name[..name_len]).into_owned(),
+                virtual_size: le32(s, 8)?,
+                virtual_address: le32(s, 12)?,
+                raw_size: le32(s, 16)?,
+                raw_offset: le32(s, 20)?,
+                characteristics: le32(s, 36)?,
+            });
+        }
+        Ok(sections)
+    }
+}
+
+fn parse_dirs(bytes: &[u8], advertised: u32) -> Result<[DataDir; 16]> {
+    let mut dirs = [DataDir::default(); 16];
+    for (dir, entry) in dirs
+        .iter_mut()
+        .zip(bytes.as_chunks::<8>().0.iter().take(advertised as usize))
+    {
+        *dir = DataDir {
+            rva: le32(entry, 0)?,
+            size: le32(entry, 4)?,
+        };
+    }
+    Ok(dirs)
+}
+
 impl Pe {
     /// Parse headers and lay out the full image.
     pub fn parse(file: &[u8]) -> Result<Pe> {
@@ -320,47 +410,26 @@ impl Pe {
     /// Parse headers and the section table only; `image` stays empty, so the directory
     /// accessors are unavailable. Cheap even for PAL.dll's 60+ MB SizeOfImage.
     pub fn parse_headers(file: &[u8]) -> Result<Pe> {
-        if file.get(0..2) != Some(b"MZ") {
-            return Err(PeError::NotPe);
+        let header = CoffHeader::parse(file)?;
+        if header.machine != 0x14c {
+            return Err(PeError::NotI386(header.machine));
         }
-        let nt = le32(file, 0x3c).map_err(|_| PeError::NotPe)? as usize;
-        let nt_end = nt.checked_add(24).ok_or(PeError::NotPe)?;
-        let header = file.get(nt..nt_end).ok_or(PeError::NotPe)?;
-        if &header[..4] != b"PE\0\0" {
-            return Err(PeError::NotPe);
-        }
-        let machine = le16(header, 4)?;
-        if machine != 0x14c {
-            return Err(PeError::NotI386(machine));
-        }
-        let nsections = le16(header, 6)? as usize;
-        let timestamp = le32(header, 8)?;
-        let opt_size = le16(header, 20)? as usize;
-        let characteristics = le16(header, 22)?;
-        let opt_end = nt_end
-            .checked_add(opt_size)
-            .ok_or_else(|| PeError::Malformed("optional header range overflows".into()))?;
+        let opt_end = header.optional_end()?;
         let oh = file
-            .get(nt_end..)
+            .get(header.optional_start..)
             .filter(|header| header.len() >= 96)
             .ok_or_else(|| PeError::Malformed("optional header truncated".into()))?;
         if le16(oh, 0)? != 0x10b {
             return Err(PeError::Malformed("optional header is not PE32".into()));
         }
-        // Windows clamps the advertised count to complete entries in the header.
-        let available_dirs = opt_size.saturating_sub(96).min(oh.len() - 96) / 8;
-        let ndirs = (le32(oh, 92)? as usize).min(available_dirs).min(16);
-        let mut dirs = [DataDir::default(); 16];
-        for (i, d) in dirs.iter_mut().enumerate().take(ndirs) {
-            *d = DataDir {
-                rva: le32(oh, 96 + 8 * i)?,
-                size: le32(oh, 100 + 8 * i)?,
-            };
-        }
+        // Preserve the Win32 loader's tolerance for a short declared optional header.
+        // Fixed fields are physically present, but directories must fit the declared size.
+        let directory_end = header.optional_size.clamp(96, oh.len());
+        let dirs = parse_dirs(&oh[96..directory_end], le32(oh, 92)?)?;
         let mut pe = Pe {
-            machine,
-            characteristics,
-            timestamp,
+            machine: header.machine,
+            characteristics: header.characteristics,
+            timestamp: header.timestamp,
             entry_rva: le32(oh, 16)?,
             image_base: le32(oh, 28)?,
             section_alignment: le32(oh, 32)?,
@@ -373,7 +442,7 @@ impl Pe {
             stack_commit: le32(oh, 76)?,
             heap_reserve: le32(oh, 80)?,
             heap_commit: le32(oh, 84)?,
-            nt_headers: nt as u32,
+            nt_headers: header.nt_headers,
             dirs,
             sections: Vec::new(),
             image: Vec::new().into(),
@@ -387,29 +456,7 @@ impl Pe {
 
         // Unused directories and advisory sizes do not prevent image mapping.
         // Each consumer checks the actual records it dereferences instead.
-        let sections_end = nsections
-            .checked_mul(40)
-            .and_then(|size| opt_end.checked_add(size))
-            .ok_or_else(|| PeError::Malformed("section table range overflows".into()))?;
-        let sections = if nsections == 0 {
-            &[][..]
-        } else {
-            file.get(opt_end..sections_end)
-                .ok_or_else(|| PeError::Malformed("section table truncated".into()))?
-        };
-        reserve(&mut pe.sections, nsections)?;
-        for s in sections.as_chunks::<40>().0.iter() {
-            let raw_name = &s[..8];
-            let name_len = raw_name.iter().position(|&c| c == 0).unwrap_or(8);
-            pe.sections.push(Section {
-                name: String::from_utf8_lossy(&raw_name[..name_len]).into_owned(),
-                virtual_size: le32(s, 8)?,
-                virtual_address: le32(s, 12)?,
-                raw_size: le32(s, 16)?,
-                raw_offset: le32(s, 20)?,
-                characteristics: le32(s, 36)?,
-            });
-        }
+        pe.sections = header.sections(file, opt_end)?;
 
         Ok(pe)
     }

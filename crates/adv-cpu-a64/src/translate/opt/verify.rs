@@ -74,14 +74,28 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
             }
         })
     };
-    let mut activated = vec![false; func.records.len()];
+    let mut activated = vec![
+        false;
+        if func.guest_mode == adv_cpu_core::GuestMode::Amd64 {
+            func.amd64_records.len()
+        } else {
+            func.records.len()
+        }
+    ];
     let mut activate = |id: RecordId, at: Position, complete: bool| {
-        let record = &func.records[id.0 as usize];
         let seen = std::mem::replace(&mut activated[id.0 as usize], true);
-        if seen
-            || complete && !record.complete(func.kept)
-            || !record.uses().all(|v| available(v, at))
-        {
+        let ok = if func.guest_mode == adv_cpu_core::GuestMode::Amd64 {
+            let record = &func.amd64_records[id.0 as usize];
+            !seen
+                && (!complete || record.complete(func.kept_gpr, func.kept_xmm))
+                && record.uses().all(|v| available(v, at))
+        } else {
+            let record = &func.records[id.0 as usize];
+            !seen
+                && (!complete || record.complete(func.kept))
+                && record.uses().all(|v| available(v, at))
+        };
+        if !ok {
             return Err(Error::Record(id));
         }
         Ok(())
@@ -93,7 +107,10 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
     }
     let mut register_only = vec![false; func.types.len()];
     for (&p, source) in blocks[0].params.iter().zip(&func.entry) {
-        register_only[p.0 as usize] = matches!(source, Source::Reg(_) | Source::FsBase);
+        register_only[p.0 as usize] = matches!(
+            source,
+            Source::Reg(_) | Source::Reg64(_) | Source::FsBase | Source::GsBase
+        );
     }
     if !func.domain_guards.is_empty()
         && blocks
@@ -143,6 +160,11 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
                     {
                         return Err(Error::Shape(Block(b as u32)));
                     }
+                }
+                Op::Amd64ExitIf { pc, .. } => {
+                    let id = func.amd64_fault_records[&pc];
+                    activate(id, (b, i + 1), true)?;
+                    seen_entry_effect = true;
                 }
                 Op::Store { after, .. } => {
                     if b == 0 {
@@ -196,7 +218,12 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
                 let Some(head) = blocks[target.block.0 as usize].head else {
                     return Err(Error::Shape(target.block));
                 };
-                if target.charge > 0 && func.records[head.record.0 as usize].eflags.is_none() {
+                let missing_flags = if func.guest_mode == adv_cpu_core::GuestMode::Amd64 {
+                    func.amd64_records[head.record.0 as usize].rflags.is_none()
+                } else {
+                    func.records[head.record.0 as usize].eflags.is_none()
+                };
+                if target.charge > 0 && missing_flags {
                     return Err(Error::Record(head.record));
                 }
             }
@@ -211,6 +238,8 @@ fn typed(func: &Func, op: &Op) -> bool {
     let int = |v: Value| matches!(func.ty(v), Type::I32 | Type::I64);
     match *op {
         Op::Int(_, a, b) => int(a) && func.ty(a) == func.ty(b),
+        Op::IntUnary(crate::translate::opt::ir::IntUnary::ZeroExtend32, a)
+        | Op::IntUnary(crate::translate::opt::ir::IntUnary::SignExtend32, a) => is(a, Type::I64),
         Op::IntUnary(_, a) | Op::FromInt(a) => int(a),
         Op::Snapshot(v) => is(v, Type::I32),
         Op::Div {
@@ -242,6 +271,14 @@ fn typed(func: &Func, op: &Op) -> bool {
             ok_operands && prior.is_none_or(|p| is(p, Type::Flags))
         }
         Op::Test { flags, .. } => is(flags, Type::Flags),
+        Op::Amd64ExitIf { flags, pc, .. } => {
+            func.guest_mode == adv_cpu_core::GuestMode::Amd64
+                && is(flags, Type::Flags)
+                && func.amd64_fault_records.contains_key(&pc)
+        }
+        Op::Amd64RefundIf { cond, count } => {
+            func.guest_mode == adv_cpu_core::GuestMode::Amd64 && count != 0 && is(cond, Type::I32)
+        }
         Op::Select { cond, a, b } => is(cond, Type::I32) && func.ty(a) == func.ty(b),
         Op::Fused(fused) => match fused {
             Fused::Shifted { a, b, .. } => int(a) && func.ty(a) == func.ty(b),
@@ -291,12 +328,16 @@ fn typed(func: &Func, op: &Op) -> bool {
         | Op::SseSqrt { a, .. }
         | Op::SseConvert { a, .. } => is(a, Type::V128),
         Op::FpValidate { values, .. } => values.into_iter().flatten().all(|v| is(v, Type::F64)),
-        Op::Load { addr, .. }
-        | Op::Store { addr, .. }
-        | Op::Host(addr)
-        | Op::Aligned { addr, .. }
-        | Op::Private { addr, .. }
-        | Op::Expect { value: addr, .. } => is(addr, Type::I32),
+        Op::Load { addr, .. } | Op::Store { addr, .. } | Op::Aligned { addr, .. } => {
+            if func.guest_mode == adv_cpu_core::GuestMode::Amd64 {
+                is(addr, Type::I64)
+            } else {
+                is(addr, Type::I32)
+            }
+        }
+        Op::Host(addr) | Op::Private { addr, .. } | Op::Expect { value: addr, .. } => {
+            is(addr, Type::I32)
+        }
         Op::FrameLoad { ty, base, .. } => (int_ty(ty) || ty == Type::F64) && is(base, Type::I64),
         Op::FrameStore { base, value, .. } => {
             (int(value) || is(value, Type::F64)) && is(base, Type::I64)

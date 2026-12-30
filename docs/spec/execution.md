@@ -76,6 +76,180 @@ This is the behavior of processors that report FDP_EXCPTN_ONLY. Translated forms
 
 A product that rounds up to the smallest normal number therefore raises underflow only when it is tiny by that measure.
 
+## AMD64 scalar step
+
+### EXEC-AMD64-1 Move and effective address
+
+**Rule**: AMD64 scalar MOV and LEA MUST preserve flags and unaffected register bits. A 32-bit destination MUST zero its upper half. RIP-relative LEA MUST use the full next RIP under 64-bit addressing.
+**Verification**: Test
+
+### EXEC-AMD64-2 Uncommitted steps
+
+**Rule**: An incomplete, invalid or unsupported AMD64 scalar instruction MUST leave registers, flags and RIP unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-3 Sparse guest pages
+
+**Rule**: AMD64 page operations MUST check the complete aligned canonical range before changing mappings or permissions. Mappings MUST respect page limits and reject overlap, and failed reads or writes MUST preserve the destination. In-place updates MUST require read and write permissions and exclude every watched page.
+**Verification**: Test
+
+### EXEC-AMD64-4 Short executable fetch
+
+**Rule**: The AMD64 step MUST fetch only from executable pages. A complete instruction MUST NOT fault for bytes after its end. An inaccessible required byte MUST leave all scalar state unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-5 Scalar data operands
+
+**Rule**: AMD64 scalar memory instructions MUST use checked guest data permissions. An inaccessible operand MUST NOT change the guest destination, flags or RIP. The AMD64 scalar step MUST reject invalid or unsupported LOCK-prefixed operations before accessing operands.
+**Verification**: Test
+
+### EXEC-AMD64-6 Scalar arithmetic flags
+
+**Rule**: AMD64 ADD, SUB, AND, XOR, CMP and 64-bit ROL MUST set defined flags at the operand width. Two-register IMUL MUST truncate the product and set CF and OF when the signed product cannot fit the destination. Undefined flags MUST retain their previous values.
+**Verification**: Test
+
+### EXEC-AMD64-7 Near scalar transfers
+
+**Rule**: AMD64 near CALL and RET MUST store or load a full 64-bit return address. A failed stack access or noncanonical taken target MUST preserve RIP and RSP. A reported return MUST distinguish a committed RET from a branch.
+**Verification**: Test
+
+### EXEC-AMD64-8 Scalar 64-bit stack frames
+
+**Rule**: AMD64 register PUSH and POP and LEAVE MUST use checked 64-bit stack accesses before committing state. PUSH RSP MUST store the original RSP, and POP RSP MUST retain the popped value.
+**Verification**: Test
+
+### EXEC-AMD64-9 Indirect near transfers
+
+**Rule**: AMD64 indirect CALL and JMP MUST read a full-width guest target before changing RIP or RSP. A CALL target read MUST use the pre-push registers. A committed transfer MUST check execute permission only when fetching the target.
+**Verification**: Test
+
+### EXEC-AMD64-10 Legacy SSE moves
+
+**Rule**: Legacy AMD64 MOVAPS MUST use 16-byte aligned guest memory operands. MOVQ to an XMM register MUST clear its upper 64 bits. A failed move MUST leave the destination and RIP unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-11 Scalar double arithmetic
+
+**Rule**: AMD64 scalar double arithmetic MUST preserve the upper 64 bits of its register destination. Rounding and exceptions MUST use MXCSR. An unmasked arithmetic exception MUST commit only its MXCSR flags, not the destination or RIP.
+**Verification**: Test
+
+### EXEC-AMD64-12 Signed dword promotion
+
+**Rule**: MOVSXD r64 MUST sign-extend the low 32 register bits or the addressed dword into its 64-bit destination. MOVSXD r64 MUST preserve guest flags.
+**Verification**: Test
+
+### EXEC-AMD64-13 Register less-than results
+
+**Rule**: Register SETL MUST write 1 when SF and OF differ and 0 otherwise. Register SETB MUST write 1 when CF is set and 0 otherwise. Both forms MUST preserve flags and unaffected register bits.
+**Verification**: Test
+
+### EXEC-AMD64-14 Register bit test
+
+**Rule**: Register TEST MUST set defined flags from the operand-width bitwise AND. Register TEST MUST preserve both operands and undefined flags.
+**Verification**: Test
+
+### EXEC-AMD64-15 Multibyte alignment NOPs
+
+**Rule**: AMD64 NOP r/m16 and r/m32 MUST advance RIP by their decoded length. These forms MUST NOT access the encoded operand or change other guest state. `ENDBR64` and `ENDBR32` MUST likewise advance RIP and leave other guest state unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-16 Register dword conditional selection
+
+**Rule**: Register dword CMOVLE MUST select its source when ZF is set or SF differs from OF. Register dword CMOVNS MUST select its source when SF is clear. Both MUST preserve flags and clear the upper destination half even when retaining the destination dword.
+**Verification**: Test
+
+### EXEC-AMD64-18 Adjacent reserved stack page
+
+**Rule**: A completed step moving RSP from the committed stack into the adjacent lower reserved page MUST commit only that page. The new page MUST be zeroed, readable, writable and nonexecutable. A failed step MUST NOT grow the stack.
+**Verification**: Test
+
+### EXEC-AMD64-20 Extended AMD64 integer and condition set
+
+**Rule**: Extended AMD64 integer arithmetic, unary, shift, rotate, extension, `BSWAP` and `XCHG` instructions MUST match architectural width and flag rules. Full `Jcc`, `SETcc`, `CMOVcc`, `TEST` and `IMUL` forms MUST check memory operands, and `INC` and `DEC` MUST preserve CF. `RCL`, `RCR`, `SHLD` and `SHRD` MUST apply the architectural count mask and defined flags.
+**Verification**: Test
+
+### EXEC-AMD64-21 Extended AMD64 SSE moves, arithmetic, comparisons and conversions
+
+**Rule**: AMD64 `MOVUPS`, `MOVUPD`, `MOVDQU`, `MOVAPD`, `MOVDQA`, `MOVD`, `MOVSS`, `MOVSD` and 128-bit bitwise SSE ops MUST obey alignment and zeroing rules. Scalar `CVT` MUST honor MXCSR rounding and preserve upper lanes. Narrowing packed `CVT` MUST clear the high 64 bits, `LDMXCSR` MUST reject reserved bits above 15, and `STMXCSR` MUST store MXCSR.
+
+`MASKMOVDQU` MUST write only the bytes selected by the high bits of the mask to the implicit destination, leaving the index unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-77 Legacy SSE comparison masks
+
+**Rule**: `CMPPS`, `CMPPD`, `CMPSS` and `CMPSD` MUST write all-ones or all-zero masks according to the low three predicate bits. Scalar forms MUST preserve the upper lanes. Signaling NaNs MUST raise invalid for every predicate, and quiet NaNs MUST raise invalid for predicates 1, 2, 5 and 6.
+**Verification**: Test
+
+### EXEC-AMD64-22 GS segment base and minimal Win64 TEB/PEB
+
+**Rule**: AMD64 `GS`-prefixed memory accesses MUST add `gs_base` when nonzero and reject `GS` when zero, while `LEA` MUST ignore segment bases. The console loader MUST map a Win64 TEB and PEB, bind `gs_base` to the TEB, and update TEB StackLimit on stack growth.
+**Verification**: Test
+
+### EXEC-AMD64-23 Stack immediates, divide/multiply, bit ops and string ops
+
+**Rule**: AMD64 immediate/memory `PUSH`, memory `POP`, `RET imm16`, single-operand `MUL`/`IMUL`/`DIV`/`IDIV`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, flag control and `MOVS`/`STOS`/`CMPS`/`SCAS` MUST match architectural width and flag rules. `DIV` and `IDIV` MUST report divide errors without committing state, and repeated string ops MUST advance one element per step. `PUSHFQ`, `POPFQ`, `LAHF`, `SAHF` and `LODS` MUST match architectural rules, with user-mode `POPFQ` leaving `IF` unchanged and writing `AC` and `ID`.
+**Verification**: Test
+
+### EXEC-AMD64-24 Packed SSE2 integer, shuffle, mask, shift and float ops
+
+**Rule**: AMD64 packed SSE2 integer arithmetic, comparisons, bitmasks, shuffles, unpacks, shifts, half-lane moves and packed float ops MUST require 16-byte alignment on 128-bit memory operands. Packed float ops MUST honor MXCSR across all lanes and MUST NOT commit destination bytes on unmasked exceptions. `PEXTRW`, `PINSRW` and `PMINSW` MUST extract, insert and take signed word minima.
+
+`PAVGB` and `PAVGW` MUST round unsigned lane averages upward without overflow.
+**Verification**: Test
+
+### EXEC-AMD64-26 Explicit native console
+
+**Rule**: The AMD64 native console MUST share the interpreter loader and executor, require an explicit backend, bind imports, and run TLS callbacks. An admitted instruction MUST execute natively from executable guest bytes, while a declined instruction or unsupported call MUST run one interpreter step. It MUST separately count native register, vector, control, `CPUID` and `RDTSC` steps, plus checked guest reads and writes, excluding a checked plain root return.
+**Verification**: Test
+
+### EXEC-AMD64-33 AMD64 LOCK-prefixed atomics and memory fences
+
+**Rule**: AMD64 `LOCK`-prefixed memory ALU, unary, bit-modify, `XCHG`, `XADD`, `CMPXCHG`, `CMPXCHG8B` and `CMPXCHG16B` instructions MUST check read and write permissions before committing state. `CMPXCHG16B` MUST require 16-byte alignment, and `PAUSE`, `MFENCE`, `LFENCE` and `SFENCE` MUST advance RIP without modifying operands or flags.
+**Verification**: Test
+
+### EXEC-AMD64-54 AMD64 CPUID and RDTSC
+
+**Rule**: AMD64 `CPUID` MUST write the virtual long-mode profile into `EAX`, `EBX`, `ECX` and `EDX` and MUST clear the upper 32 bits of those registers. The profile MUST advertise only complete AMD64 sets and MUST NOT report MMX, SSE3, AVX, XSAVE, `SYSCALL` or `RDTSCP`. AMD64 `RDTSC` MUST report monotonic 1 GHz elapsed real time in `EDX:EAX`, zero-extend those registers, and leave flags unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-79 AMD64 SSSE3, SSE4 and bit-count forms
+
+**Rule**: AMD64 MUST execute complete SSSE3, the listed SSE4.1/SSE4.2 packed forms, `CRC32`, and `POPCNT`/`LZCNT` with Intel SDM lane and flag semantics. Declined AArch64 JIT forms MUST fall back to the interpreter. Win32 Tier-1 results MUST stay unchanged.
+**Verification**: Test
+
+### EXEC-AMD64-62 AMD64 x87 stack, control word and FXSAVE
+
+**Rule**: AMD64 `FNSTCW`, `FSTCW`, `FLDCW`, `FNCLEX` and `FNINIT` MUST save, load or reset the x87 control and status words. `FXSAVE` and `FXRSTOR` MUST keep MXCSR and XMM registers in the 512-byte image. `FNINIT` MUST set the control word to `0x037F`.
+
+Supported x87 arithmetic and memory forms MUST use the full AMD64 effective address and preserve the stack on a failed store. The FXSAVE image MUST preserve register values and the abridged tag word.
+**Verification**: Test
+
+### EXEC-AMD64-63 AMD64 segment selector moves
+
+**Rule**: AMD64 `MOV` to or from `CS`, `DS`, `ES`, `FS`, `GS` or `SS` MUST transfer the 16-bit selector. A 32-bit or 64-bit destination MUST zero-extend that selector. Win64 state MUST start with `CS` `0x33`, `FS` `0x53` and `DS`, `ES`, `SS` and `GS` `0x2B`.
+**Verification**: Test
+
+### EXEC-AMD64-72 Continuous AMD64 block JIT and shared SSA tier
+
+**Rule**: AMD64 JIT MUST run validated blocks natively and promote hot blocks via `translate::opt`. Writes, permission changes, and `FreeLibrary` MUST invalidate affected blocks. Instruction budgets and per-instruction fallback MUST preserve `EXEC-AMD64-26`, `ScalarState`, and `RegisterJit`.
+
+Budget and fault exits MUST expose the last retired flags, including carry preserved by INC and DEC. Conditional exits sharing a publication sequence MUST keep independently patchable targets. Branches reusing host flags MUST match interpreter decisions and guest flags, including parity and carry. A memory conditional move MUST preserve the condition for later consumers. Borrowed register saves and restores MUST address the same slots beyond the pair displacement limit.
+
+Prefetch hints MUST NOT fault on the hinted address. Non-temporal stores MUST preserve write checks and the alignment requirements of their scalar or vector forms.
+**Verification**: Test — `adv-cpu-a64 --test amd64_differential`, `adv-runtime --lib -- win64::tests::jit_`
+
+The console `--instruction-limit` flag defaults to `1000000` and rejects `0`. Declined instructions fall back individually without disabling compiled execution.
+
+### EXEC-AMD64-83 Persistent AMD64 disk code cache
+
+**Rule**: The AMD64 block engine MAY reload unlinked translated blocks from `{data_dir}/artifacts/amd64-code/v3`. A disk key MUST include the entry RIP, guest span bytes, and a codegen fingerprint. That fingerprint MUST cover `Amd64Runtime` layout, the AMD64 CPUID feature mask, format version, and codegen epoch.
+
+A load MUST verify a payload SHA-256 over words and metadata. It MUST rewrite each stored `block_id` before install. It MUST delete the artifact when fingerprint, checksum, span, or rewrite checks fail. A load MUST reject span bytes that differ from guest memory. `--no-code-cache` MUST skip disk load and store.
+
+Host trampoline addresses, address-space IDs, page versions, and Tier-2 blend summaries MUST NOT be persisted. Disk-cached blocks install with `blend: None` and re-qualify for Tier-2 blending on hot re-execution.
+**Applies to**: AArch64
+**Verification**: Test
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

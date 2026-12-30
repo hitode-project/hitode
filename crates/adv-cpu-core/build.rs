@@ -1,13 +1,15 @@
 //! Portable exact guest floating-point arithmetic and POSIX fault probes.
 
 fn main() {
-    cc::Build::new()
-        .file("src/fault_recovery/posix.c")
-        .file("src/fault_recovery/probe.S")
-        .opt_level(3)
-        .compile("adv_posix_fault");
-    println!("cargo:rerun-if-changed=src/fault_recovery/posix.c");
-    println!("cargo:rerun-if-changed=src/fault_recovery/probe.S");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        cc::Build::new()
+            .file("src/fault_recovery/posix.c")
+            .file("src/fault_recovery/probe.S")
+            .opt_level(3)
+            .compile("adv_posix_fault");
+        println!("cargo:rerun-if-changed=src/fault_recovery/posix.c");
+        println!("cargo:rerun-if-changed=src/fault_recovery/probe.S");
+    }
     let mut build = cc::Build::new();
     build
         .include("softfloat/include")

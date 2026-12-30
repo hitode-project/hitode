@@ -1,6 +1,6 @@
 [package]
 name = "adv-pe"
-description = "PE32 image parsing: sections, relocations, imports, delay imports, TLS, resources"
+description = "PE32 image parsing and AMD64 PE32+ header metadata"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

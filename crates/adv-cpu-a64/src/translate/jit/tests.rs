@@ -1,14 +1,15 @@
 //! Execute whole generated units, including entry/exit flag mapping, on any host.
 use super::*;
 use crate::emulator::{CODE as HOST_CODE, Emulator};
+#[cfg(native)]
+use crate::native::compile::lower_computation;
 use crate::native::compile::{Workspace, translate};
 use crate::runtime;
 use crate::translate::front::decode::Op;
 use crate::translate::front::forms::Integer;
 use crate::translate::lower::stubs;
 use crate::translate::opt;
-#[cfg(native)]
-use crate::{native::compile::lower_computation, translate::opt::computation};
+use crate::translate::opt::computation;
 use adv_cpu_core::{CpuState, Memory, X87State, interpreter::Interpreter};
 use iced_x86::code_asm::*;
 use std::mem::{offset_of, size_of};

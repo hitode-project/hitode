@@ -1,7 +1,10 @@
-//! Engine-neutral x86-32 execution core: architectural state, guest memory,
+//! Engine-neutral execution core: x86-32 architectural state, guest memory,
 //! the interpreter, exact floating point and the guest CPU interface
 //! ([`backend`]) the machine layer drives. Engines build on these modules;
 //! the hidden ones are engine-facing, not part of the host contract.
+//! The independent AMD64 scalar step is not a guest launcher.
+#[doc(hidden)]
+pub mod amd64;
 #[doc(hidden)]
 pub mod architecture;
 pub mod backend;
@@ -18,11 +21,14 @@ pub mod engine;
 pub mod execution_abi;
 #[doc(hidden)]
 pub mod fault_recipe;
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
+#[cfg(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 pub mod fault_recovery;
 #[doc(hidden)]
@@ -55,7 +61,10 @@ pub mod trap;
 #[doc(hidden)]
 pub mod virtual_memory;
 
-pub use architecture::{ArchitecturalState, StateError};
+pub use architecture::{
+    AddressWidth, ArchitecturalState, GuestCpuState, GuestMode, OperandWidth, RegisterWidth,
+    StateError,
+};
 pub use cliffs::{Cliffs, Count as CliffCount, InterpreterReason, X87Cliff};
 pub use code_image::AotImage;
 pub use cpu_profile::{

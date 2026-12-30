@@ -27,6 +27,7 @@ Instruction-level contracts are in [a64.md](a64.md). The shared execution contra
 | `native::offload` | `native::store`, `native::plan`, `runtime`, `translate::opt` |
 | `native::run`, `executor` | every row above |
 | `cpu` | `executor` |
+| `amd64_jit` | `asm`, `cache`, `encode`, `policy`, `runtime`, `translate::front`, `translate::jit`, `translate::opt` |
 
 Every module MAY use `policy` and MAY use `jit_map` behind its enable switch. Only `translate::front` MAY use `iced_x86`. Only `executor` and `native::offload` MAY use `adv_cpu_core::interpreter`.
 
@@ -72,7 +73,7 @@ Range guards over page facts use the Memory permission tables and stay outside t
 
 ### A64A-ROLE-5 Code store
 
-**Rule**: `native::store` MUST key owner code by entry EIP and fact key. It MUST be the only module that places, links, versions, watches and drops code. Resident forms and Tier-1 versions at an entry MUST share one chain.
+**Rule**: `native::store` MUST key owner code by entry EIP and fact key. It MUST be the only module that places, links, versions, watches and drops i386 translated units. Resident forms and Tier-1 versions at an entry MUST share one chain.
 **Applies to**: AArch64
 **Verification**: Test
 **Basis**: A64-OPT-11
@@ -205,3 +206,145 @@ The countdown uses a literal address or a fixed runtime slot, followed by a load
 
 Closing an execution owner MUST discard queued compilation and wait for any
 compilation already in flight to finish.
+
+## AMD64 unified translation
+
+### A64A-AMD64-1 Dual-frontend unified pipeline
+
+**Rule**: x86-32 and AMD64 front ends MUST keep their own semantics and memory models. Both share `translate::opt`, register allocation, `asm`/`encode`, and `cache`. AMD64 changes MUST NOT alter Win32 Tier-1 translated words or Win32's 4 GiB window.
+**Applies to**: AArch64
+**Verification**: Test — `translate::jit::tests::translation_words_match_baseline`, `amd64_differential`
+
+- `adv_cpu_core::architecture` defines `GuestMode`, `AddressWidth`, and `OperandWidth`. Shared code distinguishes guest address, operand, register, and IR widths without widening Win32 hot paths.
+- `translate::front::amd64::block` decodes validated AMD64 basic blocks with control-flow boundaries and RIP-relative addressing. It enforces page boundaries, length limits, and precise `FallbackReason` exits.
+- `translate::jit::amd64` emits continuous AArch64 code for Tier-1 AMD64 blocks over `translate::lower::amd64` and sparse 64-bit Software TLB checks. High canonical addresses such as `0x1_4000_0000` and `0x7fff_1000_1000` remain supported. Slow-path helpers preserve `x16`/`x17` across read-modify-write sequences.
+- The AMD64 SSA front end can join a short forward branch and its loop latch. The skipped arm MUST have only non-faulting register effects. Whole-register selects preserve skipped partial writes. The entry charges the longest path and the branch refunds skipped instructions before subsequent faults. Watches cover both paths. Loops reading prior arithmetic flags carry them through the loop header.
+- Up to three consecutive AMD64 vector blocks ending in conditional branches may share one SSA region. Each internal taken edge MUST publish the state after that branch and refund the entire unexecuted suffix before linking. The fallthrough path keeps SSA values live across the branch. Code watches MUST cover every block. A final backedge may close the loop only when all internal taken edges exit the region.
+- Hot AMD64 blocks promote into `translate::opt` (`front::amd64`, `alloc`, `back::amd64`). AMD64 skips Win32-only record reads and aliases `Low32`/`ZeroExtend32(Int32)` via `alias_root`. Software TLB slow paths preserve resident `XMM0..15` (`v0..v15`). Hot loops emit compact countdown-checked backedges with exact RFLAGS recovery.
+- `amd64_jit` keys cached blocks by `(rip, guest_mode, address_space_id, page_versions, config)`. It links direct, conditional, and indirect edges and unlinks on invalidation. Page versions and `invalidate_range` handle SMC and permission changes. Declined instructions fall back to the interpreter per step without demoting execution.
+
+## AMD64 instruction selection
+
+### A64A-AMD64-7 AMD64 native scaled address arithmetic
+
+**Rule**: Native LEA MUST accept a 32-bit or 64-bit destination, canonical addressing, and a GS prefix. A completed step MUST change only the destination and RIP as the scalar interpreter does. The step MUST NOT access guest memory or change guest state on decline.
+**Applies to**: AArch64
+**Verification**: Test
+
+### A64A-AMD64-8 AMD64 native immediate register writes
+
+**Rule**: Native MOV r64, imm64 MUST write all 64 immediate bits and leave flags and other registers unchanged. The native step MUST NOT accept a stack destination. Its temporary leaf MUST NOT overwrite any existing LEA leaf.
+**Applies to**: AArch64
+**Verification**: Test
+
+### A64A-AMD64-9 AMD64 native register addition
+
+**Rule**: Canonical 64-bit ADC and INC MUST use non-stack registers, and ADD MUST use non-stack operands except a sign-extended immediate to RSP. ADD and ADC MUST update the six arithmetic flags from the generated sum. INC MUST apply those flags except CF, which MUST stay unchanged.
+**Verification**: Test
+
+### A64A-AMD64-10 AMD64 native register subtraction
+
+**Rule**: Canonical 64-bit SBB, DEC and NEG MUST use non-stack registers, and SUB MUST use non-stack operands except a sign-extended immediate from RSP. SUB and SBB MUST update the six flags from the generated difference, and DEC MUST preserve CF. NEG MUST subtract the operand from zero and write the full destination.
+**Verification**: Test
+
+### A64A-AMD64-11 AMD64 native register comparison
+
+**Rule**: Canonical 64-bit CMP MUST update the six subtraction flags from a register or sign-extended immediate. The comparison MUST NOT write the destination register. Memory, stack and redundant-prefix forms MUST decline.
+**Verification**: Test
+
+### A64A-AMD64-12 AMD64 native flag-condition bytes
+
+**Rule**: Canonical low-byte SETcc MUST read each needed guest flag in generated code, including forms that require REX. Compound conditions MUST combine those bits in the native step. Register forms MAY change only the low byte and RIP, and memory forms MUST follow A64A-AMD64-15.
+**Verification**: Test
+
+### A64A-AMD64-13 AMD64 native direct flag branches
+
+**Rule**: Prefix-free rel8 and rel32 branches MUST read each needed guest flag in generated code. Compound predicates MUST combine those bits in the native step. These branches MUST leave registers and flags unchanged, check a taken target, and fall through to the next RIP.
+**Verification**: Test
+
+### A64A-AMD64-14 AMD64 native condition moves
+
+**Rule**: Canonical register CMOVcc at 32 or 64 bits MUST combine generated flag bits in the native step. A false 64-bit move MUST keep all 64 bits, and every 32-bit destination MUST be zero-extended. Stack forms MUST decline, and memory forms MUST follow A64A-AMD64-15.
+**Verification**: Test
+
+### A64A-AMD64-15 AMD64 checked qword transfers
+
+**Rule**: Canonical checked memory forms MUST compute a wrapping address in generated code, including GS, CALL, PUSH, POP, MUL, DIV, XADD, CMPXCHG, CMPXCHG8B and `LODS`. These forms MUST cover 8-bit through 64-bit widths where the opcode encodes them. The runtime MUST finish each checked access before RIP, flags or a destination change.
+**Verification**: Test
+
+### A64A-AMD64-16 AMD64 native single-precision register moves
+
+**Rule**: Legacy register MOVSS encoded with F3 0F 10 and any required register extension MUST insert the source low 32 bits in generated code. It MUST preserve the destination high 96 bits, flags, and MXCSR without evaluating the floating-point value. Alternate opcodes and memory operands MUST remain outside this slice.
+**Verification**: Test
+
+### A64A-AMD64-17 AMD64 native register logic
+
+**Rule**: Canonical 64-bit TEST and XOR MUST accept a register or sign-extended immediate and use generated logic. They MUST clear CF and OF, set SF, ZF and PF, and preserve undefined AF. TEST MUST leave the destination unchanged, while XOR MUST write the full result.
+**Verification**: Test
+
+### A64A-AMD64-18 AMD64 native direct relative jumps
+**Rule**: Prefix-free JMP rel8 and rel32 MUST add the displacement to the next RIP in generated code. A register or memory JMP MUST use the operand value and pass the shared taken-target check. Every JMP MUST leave registers and flags unchanged and MUST NOT branch to a guest address on the host.
+**Verification**: Test
+
+### A64A-AMD64-19 AMD64 native 32-bit register addition
+**Rule**: Canonical 32-bit ADD, ADC and INC MUST use non-stack registers and zero-extend the destination. The six arithmetic flags MUST use only the low 32 bits. INC MUST preserve CF, and immediate sources MAY be a sign-extended imm8 or an imm32.
+**Verification**: Test
+
+### A64A-AMD64-20 AMD64 native 32-bit register subtraction and comparison
+**Rule**: Canonical 32-bit SUB, SBB, CMP, DEC and NEG MUST use generated subtraction or the matching immediate form. The six flags MUST use only the low 32 bits, and DEC MUST preserve CF. SUB, SBB, DEC and NEG MUST zero-extend the destination, while CMP MUST NOT write it.
+**Verification**: Test
+
+### A64A-AMD64-22 AMD64 native packed register logic
+**Rule**: The canonical legacy forms below MUST compute both XMM lanes natively and retire once. They MUST preserve all other XMM registers, general registers, flags and MXCSR. Memory, MMX, VEX and EVEX forms MUST remain outside this slice.
+**Verification**: Test
+
+| Bitwise result | XMM register forms |
+| --- | --- |
+| `old_destination ^ source` | PXOR, XORPS, XORPD |
+| `old_destination & source` | PAND, ANDPS, ANDPD |
+| `old_destination \| source` | POR, ORPS, ORPD |
+| `source & !old_destination` | PANDN, ANDNPS, ANDNPD |
+
+### A64A-AMD64-23 AMD64 native 32-bit register logic
+**Rule**: Canonical 32-bit TEST, XOR, AND, OR and NOT MUST use generated logic and accept a register or immediate source. Logic MUST clear CF and OF, set SF, ZF and PF from the low result and preserve AF. NOT MUST leave flags unchanged, and every write MUST zero-extend the destination.
+**Verification**: Test
+
+### A64A-AMD64-26 AMD64 native 64-bit register AND and OR
+**Rule**: Canonical 64-bit AND, OR and NOT without RSP MUST execute generated logic and write the full destination. AND and OR MUST clear CF and OF, derive SF, ZF and PF, and preserve AF. NOT MUST leave every flag unchanged.
+**Verification**: Test
+
+### A64A-AMD64-27 AMD64 native register copies
+**Rule**: Canonical register MOV with opcode 89 MUST use non-stack registers at 32 bits and zero-extend. The 64-bit form MUST copy all bits between non-stack registers or between RBP and RSP. Only the destination and RIP MAY change.
+**Verification**: Test
+
+### A64A-AMD64-28 AMD64 checked register stack moves
+**Rule**: Canonical register or memory PUSH and POP, immediate PUSH, `PUSHFQ`, `POPFQ` and LEAVE MUST compute the stack address in generated code. The runtime MUST complete each checked access before updating RSP, RBP, RIP or a destination. Generated code MUST NOT dereference guest stack data.
+**Verification**: Test
+
+### A64A-AMD64-29 AMD64 native byte-to-dword zero extension
+**Rule**: Canonical register MOVZX, MOVSX and MOVSXD MUST extend a non-stack source in generated code. A 32-bit destination MUST be zero-extended, and a 64-bit destination MUST keep the extended value. High-byte and 16-bit destinations MUST decline, and memory sources MUST follow A64A-AMD64-15.
+**Verification**: Test
+
+### A64A-AMD64-30 AMD64 checked direct calls and plain returns
+**Rule**: A prefix-free direct, register or memory CALL MUST check the target before the runtime writes the return address. A prefix-free RET, including RET imm16, MUST read and validate the target before changing RSP and RIP. Generated code MUST NOT access guest stack data or branch to a guest address.
+**Verification**: Test
+
+### A64A-AMD64-31 AMD64 native CPUID and RDTSC
+
+**Rule**: Prefix-free CPUID, RDTSC, CLC, STC, CMC, CLD, STD, `LAHF` and `SAHF` MUST commit the scalar result as native steps. NOP, `ENDBR64`, `ENDBR32`, PAUSE and the three fence encodings MUST advance RIP and leave other guest state unchanged. Prefixed CPUID and RDTSC MUST decline without changing guest state.
+**Verification**: Test
+
+### A64A-AMD64-32 AMD64 native 32-bit immediate register writes
+
+**Rule**: Canonical `MOV r32, imm32` MUST zero-extend the immediate into a non-stack destination and leave flags and other registers unchanged. Memory, 16-bit, and `C7` encodings MUST NOT execute on this native step.
+**Verification**: Test
+
+### A64A-AMD64-33 AMD64 native shifts and rotates
+
+**Rule**: Canonical SHL, SHR, SAR, ROL, ROR, `RCL`, `RCR`, `SHLD` and `SHRD` MUST use a count of 1, CL or imm8 on register destinations. A masked zero count MUST leave flags unchanged and MUST still zero-extend a 32-bit register destination. A nonzero count MUST update the defined flags and MUST preserve OF unless the masked count is 1.
+**Verification**: Test
+
+### A64A-AMD64-34 AMD64 native multiply, exchange and conversion
+
+**Rule**: Canonical register IMUL, XCHG, BSWAP, conversions, bit tests, bit scans, MUL, one-operand IMUL, DIV, IDIV, XADD and CMPXCHG MUST match the scalar step. Two-operand and three-operand IMUL MUST write the low product and set CF and OF only when the signed product does not fit. A bit test MUST update CF, and a zero bit scan MUST set ZF and leave the destination.
+**Verification**: Test

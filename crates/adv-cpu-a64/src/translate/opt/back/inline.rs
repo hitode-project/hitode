@@ -242,6 +242,9 @@ impl Emitter<'_> {
                         .emit_all(&[ldrh(out, CPU, runtime::X87_STATUS), ubfx(W, out, out, 9, 1)]);
                     Host::Register(out)
                 }
+                Source::Reg64(_) | Source::GsBase => {
+                    unreachable!("AMD64 source in Win32 inline path")
+                }
             };
             self.copy(dst, src, ty);
         }

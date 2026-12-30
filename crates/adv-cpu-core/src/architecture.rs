@@ -105,6 +105,238 @@ impl CpuState {
     }
 }
 
+/// Guest ISA execution mode shared across frontends, IR and backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GuestMode {
+    #[default]
+    X86,
+    Amd64,
+}
+
+impl GuestMode {
+    pub const fn address_width(self) -> AddressWidth {
+        match self {
+            Self::X86 => AddressWidth::Bits32,
+            Self::Amd64 => AddressWidth::Bits64,
+        }
+    }
+
+    pub const fn register_width(self) -> RegisterWidth {
+        match self {
+            Self::X86 => RegisterWidth::Bits32,
+            Self::Amd64 => RegisterWidth::Bits64,
+        }
+    }
+
+    pub const fn gpr_count(self) -> usize {
+        match self {
+            Self::X86 => 8,
+            Self::Amd64 => 16,
+        }
+    }
+
+    pub const fn xmm_count(self) -> usize {
+        match self {
+            Self::X86 => 8,
+            Self::Amd64 => 16,
+        }
+    }
+}
+
+/// Guest linear address width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AddressWidth {
+    Bits32,
+    Bits64,
+}
+
+impl AddressWidth {
+    pub const fn bytes(self) -> u8 {
+        match self {
+            Self::Bits32 => 4,
+            Self::Bits64 => 8,
+        }
+    }
+
+    pub const fn bits(self) -> u16 {
+        match self {
+            Self::Bits32 => 32,
+            Self::Bits64 => 64,
+        }
+    }
+
+    pub const fn mask(self) -> u64 {
+        match self {
+            Self::Bits32 => u32::MAX as u64,
+            Self::Bits64 => u64::MAX,
+        }
+    }
+}
+
+/// Guest instruction operand width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OperandWidth {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+impl OperandWidth {
+    pub const fn bytes(self) -> u8 {
+        match self {
+            Self::Bits8 => 1,
+            Self::Bits16 => 2,
+            Self::Bits32 => 4,
+            Self::Bits64 => 8,
+        }
+    }
+
+    pub const fn bits(self) -> u16 {
+        match self {
+            Self::Bits8 => 8,
+            Self::Bits16 => 16,
+            Self::Bits32 => 32,
+            Self::Bits64 => 64,
+        }
+    }
+
+    pub const fn from_bytes(bytes: u8) -> Option<Self> {
+        match bytes {
+            1 => Some(Self::Bits8),
+            2 => Some(Self::Bits16),
+            4 => Some(Self::Bits32),
+            8 => Some(Self::Bits64),
+            _ => None,
+        }
+    }
+}
+
+/// Guest general-purpose register width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegisterWidth {
+    Bits32,
+    Bits64,
+}
+
+impl RegisterWidth {
+    pub const fn bytes(self) -> u8 {
+        match self {
+            Self::Bits32 => 4,
+            Self::Bits64 => 8,
+        }
+    }
+
+    pub const fn bits(self) -> u16 {
+        match self {
+            Self::Bits32 => 32,
+            Self::Bits64 => 64,
+        }
+    }
+}
+
+/// Static-dispatch view over architectural guest register state.
+/// Win32 hot paths use concrete `CpuState` directly rather than trait objects.
+pub trait GuestCpuState {
+    const MODE: GuestMode;
+    const GPR_COUNT: usize;
+    const XMM_COUNT: usize;
+
+    fn pc(&self) -> u64;
+    fn set_pc(&mut self, pc: u64);
+    fn sp(&self) -> u64;
+    fn flags(&self) -> u64;
+    fn set_flags(&mut self, flags: u64);
+    fn gpr(&self, index: usize) -> u64;
+    fn set_gpr(&mut self, index: usize, value: u64);
+    fn xmm_bytes(&self, index: usize) -> [u8; 16];
+    fn set_xmm_bytes(&mut self, index: usize, value: [u8; 16]);
+}
+
+impl GuestCpuState for CpuState {
+    const MODE: GuestMode = GuestMode::X86;
+    const GPR_COUNT: usize = 8;
+    const XMM_COUNT: usize = 8;
+
+    fn pc(&self) -> u64 {
+        u64::from(self.eip)
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.eip = pc as u32;
+    }
+
+    fn sp(&self) -> u64 {
+        u64::from(self.regs[4])
+    }
+
+    fn flags(&self) -> u64 {
+        u64::from(self.eflags)
+    }
+
+    fn set_flags(&mut self, flags: u64) {
+        self.eflags = flags as u32;
+    }
+
+    fn gpr(&self, index: usize) -> u64 {
+        u64::from(self.regs[index])
+    }
+
+    fn set_gpr(&mut self, index: usize, value: u64) {
+        self.regs[index] = value as u32;
+    }
+
+    fn xmm_bytes(&self, index: usize) -> [u8; 16] {
+        self.xmm[index]
+    }
+
+    fn set_xmm_bytes(&mut self, index: usize, value: [u8; 16]) {
+        self.xmm[index] = value;
+    }
+}
+
+impl GuestCpuState for crate::amd64::ScalarState {
+    const MODE: GuestMode = GuestMode::Amd64;
+    const GPR_COUNT: usize = 16;
+    const XMM_COUNT: usize = 16;
+
+    fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.rip = pc;
+    }
+
+    fn sp(&self) -> u64 {
+        self.regs[4]
+    }
+
+    fn flags(&self) -> u64 {
+        self.rflags
+    }
+
+    fn set_flags(&mut self, flags: u64) {
+        self.rflags = flags;
+    }
+
+    fn gpr(&self, index: usize) -> u64 {
+        self.regs[index]
+    }
+
+    fn set_gpr(&mut self, index: usize, value: u64) {
+        self.regs[index] = value;
+    }
+
+    fn xmm_bytes(&self, index: usize) -> [u8; 16] {
+        self.xmm[index]
+    }
+
+    fn set_xmm_bytes(&mut self, index: usize, value: [u8; 16]) {
+        self.xmm[index] = value;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +444,46 @@ mod tests {
         let snapshot = cpu.capture_architecture();
         cpu.restore_architecture(&snapshot).unwrap();
         assert_eq!(cpu.capture_architecture(), snapshot);
+    }
+
+    #[test]
+    fn guest_mode_widths_and_cpu_state_trait_match_architectures() {
+        assert_eq!(GuestMode::X86.address_width(), AddressWidth::Bits32);
+        assert_eq!(GuestMode::X86.register_width(), RegisterWidth::Bits32);
+        assert_eq!(GuestMode::X86.gpr_count(), 8);
+        assert_eq!(GuestMode::X86.xmm_count(), 8);
+        assert_eq!(GuestMode::Amd64.address_width(), AddressWidth::Bits64);
+        assert_eq!(GuestMode::Amd64.register_width(), RegisterWidth::Bits64);
+        assert_eq!(GuestMode::Amd64.gpr_count(), 16);
+        assert_eq!(GuestMode::Amd64.xmm_count(), 16);
+        assert_eq!(AddressWidth::Bits32.mask(), u32::MAX as u64);
+        assert_eq!(AddressWidth::Bits64.mask(), u64::MAX);
+        assert_eq!(OperandWidth::from_bytes(1), Some(OperandWidth::Bits8));
+        assert_eq!(OperandWidth::from_bytes(2), Some(OperandWidth::Bits16));
+        assert_eq!(OperandWidth::from_bytes(4), Some(OperandWidth::Bits32));
+        assert_eq!(OperandWidth::from_bytes(8), Some(OperandWidth::Bits64));
+        assert_eq!(OperandWidth::from_bytes(3), None);
+
+        let mut x86 = CpuState::default();
+        assert_eq!(CpuState::MODE, GuestMode::X86);
+        x86.set_pc(0x1_0000_1234);
+        assert_eq!(x86.pc(), 0x1234);
+        x86.set_gpr(0, 0x2_0000_abcd);
+        assert_eq!(x86.gpr(0), 0xabcd);
+        x86.set_flags(0x246);
+        assert_eq!(x86.flags(), 0x246);
+        let vec = [0x11u8; 16];
+        x86.set_xmm_bytes(7, vec);
+        assert_eq!(x86.xmm_bytes(7), vec);
+
+        let mut x64 = crate::amd64::ScalarState::new(0x1_4000_1000);
+        assert_eq!(crate::amd64::ScalarState::MODE, GuestMode::Amd64);
+        assert_eq!(x64.pc(), 0x1_4000_1000);
+        x64.set_gpr(15, 0xdead_beef_cafe_babe);
+        assert_eq!(x64.gpr(15), 0xdead_beef_cafe_babe);
+        x64.set_flags(0x206);
+        assert_eq!(x64.flags(), 0x206);
+        x64.set_xmm_bytes(15, vec);
+        assert_eq!(x64.xmm_bytes(15), vec);
     }
 }

@@ -41,6 +41,8 @@ pub struct Asm {
     fixups: Vec<(usize, Label, Fixup)>,
     bit_tests: usize,
     wide_bit_tests: Vec<bool>,
+    /// Word indices of `block_id` immediates recorded during AMD64 emission.
+    id_sites: Vec<u32>,
 }
 
 impl Asm {
@@ -158,6 +160,15 @@ impl Asm {
         &mut self.words
     }
 
+    /// Record the next emitted word as a rewrite site for a compiled `block_id`.
+    pub fn record_id_site(&mut self) {
+        self.id_sites.push(self.words.len() as u32);
+    }
+
+    pub fn id_sites(&self) -> &[u32] {
+        &self.id_sites
+    }
+
     /// Empties the buffer and forgets every label, keeping the memory.
     pub fn reset(&mut self) {
         self.wide_bit_tests.clear();
@@ -170,6 +181,7 @@ impl Asm {
         self.words.clear();
         self.labels.clear();
         self.fixups.clear();
+        self.id_sites.clear();
     }
 }
 

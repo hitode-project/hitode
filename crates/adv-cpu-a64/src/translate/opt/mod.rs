@@ -127,6 +127,9 @@ pub(crate) fn admit_into(
             Source::Frame { offset, width } => {
                 u128::from(frame(esp.wrapping_add_signed(offset), width))
             }
+            Source::Reg64(_) | Source::GsBase => {
+                unreachable!("AMD64 source in x86 admission")
+            }
         };
         out.push(cell);
     }

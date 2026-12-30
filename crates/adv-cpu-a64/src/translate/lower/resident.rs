@@ -81,3 +81,22 @@ impl Counter {
 mod entry;
 #[cfg(native)]
 pub(crate) use entry::*;
+
+/// Interpreter hosts still type-check the translator. Native builds export
+/// the real split sensor from `entry`.
+#[cfg(not(native))]
+#[derive(Clone, Copy)]
+pub(crate) struct SplitPoint {
+    pub sensor: usize,
+    pub threshold: usize,
+    pub leave: usize,
+}
+
+#[cfg(not(native))]
+pub(crate) fn split_sensor(
+    _asm: &mut crate::asm::Asm,
+    _count: crate::encode::Reg,
+    _threshold: crate::asm::Label,
+    _accepted: crate::asm::Label,
+) {
+}

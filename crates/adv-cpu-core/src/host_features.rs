@@ -318,7 +318,10 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android", target_os = "macos")
+    ))]
     #[test]
     fn agrees_with_rust_runtime_detection() {
         let features = HostFeatures::detected();

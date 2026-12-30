@@ -11,6 +11,7 @@ use crate::runtime::{self, Exit};
 use flags::{Carry, Operand, Overflow, Recipe, Sense};
 
 pub(crate) mod access;
+pub(crate) mod amd64;
 pub(crate) mod body;
 pub(crate) mod flags;
 pub(super) mod fp_class;

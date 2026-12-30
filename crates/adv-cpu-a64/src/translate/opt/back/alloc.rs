@@ -12,6 +12,7 @@ use super::{
     D, E, End, F, Func, Host, Op, RecordId, Reg, T, Type, VReg, Value, VecOp, W, X, int_immediate,
     loops,
 };
+use crate::translate::opt::ir::IntUnary;
 use std::collections::BTreeSet;
 
 pub(super) struct Allocation {
@@ -40,9 +41,71 @@ pub(super) fn allocate(
             || (inline || !batches.is_empty()) && r <= 5
             || resident && matches!(r, 27 | 30)
     };
+    let vectors = if inline { E.number() as u8 } else { 29 };
+    allocate_with(func, &reserved, vectors, inline, resident, batches, &[])
+}
+
+/// Register-allocate an AMD64 SSA `Func` over the 16 resident GPR slots
+/// (`x6..=x13`, `x19..=x26`) and vector registers `v0..=v15`, `v20..=v28`,
+/// reserving `x0..=x5`, `x14..=x18`, `x27..=x30`, `v16..=v19`, and `v29..=v31`.
+pub(crate) fn allocate_amd64(func: &Func) -> Allocation {
+    let reserved = |r| matches!(r, 0..=5 | 14..=18 | 27..=30);
+    let mut pre_hints: Vec<(usize, Host)> = Vec::new();
+    for (&p, &src) in func.blocks[0].params.iter().zip(&func.entry) {
+        match src {
+            super::super::ir::Source::Reg64(i) if i < 16 => {
+                pre_hints.push((
+                    p.0 as usize,
+                    Host::Register(crate::translate::lower::amd64::abi::gpr_reg(i)),
+                ));
+            }
+            super::super::ir::Source::Xmm(i) if i < 16 => {
+                pre_hints.push((p.0 as usize, Host::Vector(VReg::new(i))));
+            }
+            _ => {}
+        }
+    }
+    // Linked AMD64 blocks pass architectural values in fixed registers.
+    // Prefer producing exit values directly there when the register is
+    // free. Entry identities keep first choice and loops retain their
+    // backedge preferences. Fault snapshots do not constrain this hint.
+    if func.amd64_backedge_record.is_none() {
+        use crate::translate::lower::amd64::abi::{gpr_reg, xmm_reg};
+        use crate::translate::opt::recovery::Location;
+        for block in &func.blocks {
+            let End::Exit(id) = block.end else { continue };
+            let record = &func.amd64_records[id.0 as usize];
+            for (i, loc) in record.regs.iter().enumerate() {
+                if let Some(Location::At(v)) = loc
+                    && func.kept_gpr & (1 << i) == 0
+                {
+                    pre_hints.push((v.0 as usize, Host::Register(gpr_reg(i as u8))));
+                }
+            }
+            for (i, loc) in record.xmm.iter().enumerate() {
+                if let Some(Location::At(v)) = loc
+                    && func.kept_xmm & (1 << i) == 0
+                {
+                    pre_hints.push((v.0 as usize, Host::Vector(xmm_reg(i as u8))));
+                }
+            }
+        }
+    }
+    allocate_with(func, &reserved, 29, false, false, &[], &pre_hints)
+}
+
+fn allocate_with(
+    func: &Func,
+    reserved: &dyn Fn(u8) -> bool,
+    mut vectors: u8,
+    _inline: bool,
+    resident: bool,
+    batches: &[loops::Batch],
+    pre_hints: &[(usize, Host)],
+) -> Allocation {
+    let is_amd64 = func.guest_mode == adv_cpu_core::GuestMode::Amd64;
     let n = func.types.len();
     let mut operations = vec![None; n];
-    let mut vectors = if inline { E.number() as u8 } else { 29 };
     if !batches.is_empty() {
         vectors = vectors.min(16);
     }
@@ -50,26 +113,47 @@ pub(super) fn allocate(
     let mut hints = vec![Vec::new(); n];
     for data in &func.blocks {
         for &(result, op) in &data.insts {
-            match op {
-                Op::SseInput { packed: true, .. }
-                | Op::SsePackedFp { .. }
-                | Op::SseMinMax { .. }
-                | Op::SseSqrt { .. }
-                | Op::SseConvert { .. } => vectors = vectors.min(F.number() as u8),
-                Op::FpValidate { .. } | Op::X87Arith { .. } | Op::X87RoundC1 { .. } => {
-                    vectors = vectors.min(E.number() as u8);
+            if !is_amd64 {
+                match op {
+                    Op::SseInput { packed: true, .. }
+                    | Op::SsePackedFp { .. }
+                    | Op::SseMinMax { .. }
+                    | Op::SseSqrt { .. }
+                    | Op::SseConvert { .. } => vectors = vectors.min(F.number() as u8),
+                    Op::FpValidate { .. } | Op::X87Arith { .. } | Op::X87RoundC1 { .. } => {
+                        vectors = vectors.min(E.number() as u8);
+                    }
+                    Op::Vec(VecOp::LessF64, ..)
+                    | Op::SsePackedToInt { .. }
+                    | Op::VecDeintLoad { .. } => {
+                        vectors = vectors.min(D.number() as u8);
+                    }
+                    _ => {}
                 }
-                Op::Vec(VecOp::LessF64, ..)
-                | Op::SsePackedToInt { .. }
-                | Op::VecDeintLoad { .. } => {
-                    vectors = vectors.min(D.number() as u8);
-                }
-                _ => {}
             }
             if let Some(v) = result {
                 operations[v.0 as usize] = Some(op);
                 if let Op::Constant(_, bits) = op {
                     constants[v.0 as usize] = Some(bits);
+                }
+                if is_amd64 {
+                    match op {
+                        Op::IntUnary(
+                            IntUnary::Low32 | IntUnary::ZeroExtend32 | IntUnary::Widen,
+                            a,
+                        )
+                        | Op::Int(_, a, _)
+                        | Op::Vec(_, a, _)
+                        | Op::VecUnary(_, a)
+                        | Op::VecFp { a, .. }
+                        | Op::SseConvert { a, .. }
+                        | Op::SseMinMax { a, .. }
+                        | Op::SseSqrt { a, .. } => {
+                            hints[v.0 as usize].push(a);
+                            hints[a.0 as usize].push(v);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -152,8 +236,10 @@ pub(super) fn allocate(
                 }
             }
         };
-        for v in func.records[region.0 as usize].uses() {
-            read(v, position, false, false);
+        if !is_amd64 {
+            for v in func.records[region.0 as usize].uses() {
+                read(v, position, false, false);
+            }
         }
         if let Some(batch) = batches
             .iter()
@@ -193,15 +279,38 @@ pub(super) fn allocate(
                 }
             }
             if op.can_fail() {
-                let record = match op {
-                    Op::FrameDisjoint { record, .. } => *record,
-                    _ => region,
+                let record = if is_amd64 {
+                    match op {
+                        Op::Load { pc, .. }
+                        | Op::Store { pc, .. }
+                        | Op::Amd64ExitIf { pc, .. }
+                        | Op::Aligned { pc, .. } => {
+                            func.amd64_fault_records.get(pc).copied().unwrap_or(region)
+                        }
+                        _ => region,
+                    }
+                } else {
+                    match op {
+                        Op::FrameDisjoint { record, .. } => *record,
+                        _ => region,
+                    }
                 };
-                for v in func.records[record.0 as usize].uses() {
-                    read(v, position + 1, false, false);
+                if is_amd64 {
+                    for v in func.amd64_records[record.0 as usize].uses() {
+                        read(v, position + 1, false, false);
+                    }
+                } else {
+                    for v in func.records[record.0 as usize].uses() {
+                        read(v, position + 1, false, false);
+                    }
                 }
             }
             if let Op::Store { after, .. } = op {
+                if is_amd64 {
+                    for v in func.amd64_records[after.0 as usize].uses() {
+                        read(v, position + 1, false, false);
+                    }
+                }
                 region = *after;
             }
             // Definitions are added below, after collecting the block's uses.
@@ -214,6 +323,14 @@ pub(super) fn allocate(
             for &v in &target.args {
                 read(v, position, true, false);
             }
+            if is_amd64
+                && target.charge > 0
+                && let Some(rec) = func.amd64_backedge_record
+            {
+                for v in func.amd64_records[rec.0 as usize].uses() {
+                    read(v, position, false, false);
+                }
+            }
         }
         match data.end {
             End::Branch { cond, .. } => {
@@ -223,8 +340,14 @@ pub(super) fn allocate(
                 }
             }
             End::Exit(id) => {
-                for v in func.records[id.0 as usize].uses() {
-                    read(v, position, false, false);
+                if is_amd64 {
+                    for v in func.amd64_records[id.0 as usize].uses() {
+                        read(v, position, false, false);
+                    }
+                } else {
+                    for v in func.records[id.0 as usize].uses() {
+                        read(v, position, false, false);
+                    }
                 }
             }
             _ => {}
@@ -278,13 +401,15 @@ pub(super) fn allocate(
     order.sort_by_key(|&i| starts[i]);
     // Registers held until an end, and spill cells free from an end on.
     let mut active: Vec<(usize, Host, usize)> = Vec::new();
+    let mut aliased = vec![false; n];
+    let mut alias_root: Vec<usize> = (0..n).collect();
     let mut cells: Vec<(usize, u32)> = Vec::new();
     let mut locations = vec![Host::Constant(0); n];
     let mut flag_defs = Vec::new();
     let mut slots = 0;
     let mut spills = 0usize;
     let mut vector_spills = 0usize;
-    let mut spill = |i: usize, cells: &mut Vec<(usize, u32)>| {
+    let mut spill = |i: usize, val_end: usize, cells: &mut Vec<(usize, u32)>| {
         let cell = match cells.iter().position(|&(end, _)| end < starts[i]) {
             Some(k) => cells.swap_remove(k).1,
             None => {
@@ -292,13 +417,40 @@ pub(super) fn allocate(
                 slots - 1
             }
         };
-        cells.push((ends[i], cell));
+        cells.push((val_end, cell));
         Host::Spill(cell, func.types[i])
     };
+    // x14 already holds entry RFLAGS and is reserved until publication.
+    // Keeping the incoming flags there leaves a general register available
+    // for values needed by memory recovery records.
+    let entry_flags = if is_amd64 {
+        func.blocks[0]
+            .params
+            .iter()
+            .zip(&func.entry)
+            .find_map(|(v, src)| {
+                matches!(src, super::super::ir::Source::Eflags).then_some(v.0 as usize)
+            })
+    } else {
+        None
+    };
+    let mut writable_gprs = 0u32;
+    if is_amd64 {
+        for i in 0..16 {
+            if func.kept_gpr & (1 << i) == 0 {
+                let reg = crate::translate::lower::amd64::abi::gpr_reg(i);
+                writable_gprs |= 1 << reg.number();
+            }
+        }
+    }
     for i in order {
+        if entry_flags == Some(i) {
+            locations[i] = Host::Register(crate::translate::lower::amd64::abi::RFLAGS_REG);
+            continue;
+        }
         active.retain(|&(end, ..)| end >= starts[i]);
         if matches!(operations[i], Some(Op::Snapshot(_))) {
-            locations[i] = spill(i, &mut cells);
+            locations[i] = spill(i, ends[i], &mut cells);
             continue;
         }
         if matches!(operations[i], Some(Op::Flags { .. })) {
@@ -312,28 +464,98 @@ pub(super) fn allocate(
             locations[i] = Host::Constant(bits);
             continue;
         }
+        if is_amd64 {
+            let alias_src = match operations[i] {
+                Some(Op::IntUnary(IntUnary::Low32, src)) if func.types[i] == Type::I32 => Some(src),
+                Some(Op::IntUnary(IntUnary::ZeroExtend32 | IntUnary::Widen, src))
+                    if func.types[src.0 as usize] == Type::I32
+                        && matches!(operations[src.0 as usize], Some(Op::Int(..))) =>
+                {
+                    Some(src)
+                }
+                _ => None,
+            };
+            if let Some(src) = alias_src
+                && let Host::Register(r) = locations[src.0 as usize]
+                && !reserved(r.number() as u8)
+                && let Some(pos) = active
+                    .iter()
+                    .position(|&(_, held, _)| held == Host::Register(r))
+                && alias_root[active[pos].2] == alias_root[src.0 as usize]
+            {
+                let holder = active[pos].2;
+                let new_end = active[pos].0.max(ends[i]);
+                active[pos].0 = new_end;
+                ends[holder] = ends[holder].max(new_end);
+                aliased[holder] = true;
+                alias_root[i] = alias_root[src.0 as usize];
+                locations[i] = Host::Register(r);
+                continue;
+            }
+        }
         let vector = matches!(func.types[i], Type::F64 | Type::V128);
         let class = |loc: Host| matches!(loc, Host::Vector(_)) == vector;
-        let preferences = hints[i]
-            .iter()
-            .filter_map(|v| match locations[v.0 as usize] {
+        let pre_pref = pre_hints.iter().filter_map(|&(idx, h)| {
+            if idx != i {
+                return None;
+            }
+            match h {
                 Host::Register(r) if !vector => Some(r.number() as u8),
                 Host::Vector(r) if vector => Some(r.number() as u8),
                 _ => None,
-            });
-        let free = preferences
-            .chain(0..if vector { vectors } else { 31 })
-            .find_map(|reg| {
-                if !vector && reserved(reg) {
+            }
+        });
+        let preferred_entry = pre_pref.clone().next();
+        let preferences =
+            pre_pref.chain(
+                hints[i]
+                    .iter()
+                    .filter_map(|v| match locations[v.0 as usize] {
+                        Host::Register(r) if !vector => Some(r.number() as u8),
+                        Host::Vector(r) if vector => Some(r.number() as u8),
+                        _ => None,
+                    }),
+            );
+        let try_reg = |reg: u8| -> Option<Host> {
+            if vector {
+                if is_amd64 && matches!(reg, 16..=19 | 29..=31) {
                     return None;
                 }
-                let loc = if vector {
-                    Host::Vector(VReg::new(reg))
-                } else {
-                    Host::Register(Reg::new(reg))
-                };
-                (!active.iter().any(|&(_, held, _)| held == loc)).then_some(loc)
-            });
+                if reg >= vectors {
+                    return None;
+                }
+            } else if reserved(reg) {
+                return None;
+            }
+            let loc = if vector {
+                Host::Vector(VReg::new(reg))
+            } else {
+                Host::Register(Reg::new(reg))
+            };
+            (!active.iter().any(|&(_, held, _)| held == loc)).then_some(loc)
+        };
+        let free = if vector && is_amd64 {
+            // Prefer hinted architectural regs first; otherwise use scratch v20..=v28
+            // before touching non-kept or kept architectural XMMs (v0..=v15).
+            preferences
+                .filter(|&r| Some(r) == preferred_entry || r >= 16 || func.kept_xmm & (1 << r) == 0)
+                .chain(20..29u8)
+                .chain((0..16u8).filter(|&r| (func.kept_xmm >> r) & 1 == 0))
+                .chain((0..16u8).filter(|&r| (func.kept_xmm >> r) & 1 != 0))
+                .find_map(try_reg)
+        } else if is_amd64 {
+            // A register the block writes needs no callee save. Only an
+            // identity entry hint can use a kept register for free.
+            preferences
+                .filter(|&r| Some(r) == preferred_entry || writable_gprs & (1 << r) != 0)
+                .chain((0..31u8).filter(|&r| writable_gprs & (1 << r) != 0))
+                .chain(0..31u8)
+                .find_map(try_reg)
+        } else {
+            preferences
+                .chain(0..if vector { vectors } else { 31 })
+                .find_map(try_reg)
+        };
         if let Some(loc) = free {
             locations[i] = loc;
             active.push((ends[i], loc, i));
@@ -344,20 +566,20 @@ pub(super) fn allocate(
         let victim = active
             .iter()
             .enumerate()
-            .filter(|&(_, &(_, held, _))| class(held))
+            .filter(|&(_, &(_, held, h))| class(held) && !aliased[h])
             .min_by_key(|&(_, &(end, _, held))| (weight[held], std::cmp::Reverse(end)))
             .map(|(k, _)| k);
         match victim {
             Some(k) if (weight[active[k].2], ends[i]) < (weight[i], active[k].0) => {
                 let (_, loc, held) = active.swap_remove(k);
-                locations[held] = spill(held, &mut cells);
+                locations[held] = spill(held, ends[held], &mut cells);
                 spills += 1;
                 vector_spills += usize::from(vector);
                 locations[i] = loc;
                 active.push((ends[i], loc, i));
             }
             _ => {
-                locations[i] = spill(i, &mut cells);
+                locations[i] = spill(i, ends[i], &mut cells);
                 spills += 1;
                 vector_spills += usize::from(vector);
             }

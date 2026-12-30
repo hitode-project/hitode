@@ -5,6 +5,7 @@
 //! NDK clang vectors (`tools/cpu/a64_vectors.py`), and translated code runs
 //! under Unicorn arm64 in host tests, so most work needs no device.
 
+pub mod amd64_jit;
 pub mod asm;
 #[cfg(native)]
 mod cache;

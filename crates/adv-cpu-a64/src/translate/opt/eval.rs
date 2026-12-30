@@ -117,14 +117,19 @@ fn step(
                 IntUnary::Neg => narrow(x.wrapping_neg()),
                 IntUnary::ZeroExtend8 => u128::from(x as u8),
                 IntUnary::ZeroExtend16 => u128::from(x as u16),
+                IntUnary::SignExtend8 if wide(a) => u128::from(x as i8 as i64 as u64),
                 IntUnary::SignExtend8 => narrow(x as i8 as u64),
+                IntUnary::SignExtend16 if wide(a) => u128::from(x as i16 as i64 as u64),
                 IntUnary::SignExtend16 => narrow(x as i16 as u64),
-                IntUnary::Low32 | IntUnary::Widen => narrow(x),
+                IntUnary::Low32 | IntUnary::Widen | IntUnary::ZeroExtend32 => narrow(x),
                 IntUnary::High32 => narrow(x >> 32),
+                IntUnary::ByteSwap if wide(a) => u128::from(x.swap_bytes()),
                 IntUnary::ByteSwap => u128::from((x as u32).swap_bytes()),
                 IntUnary::ReverseBits => u128::from((x as u32).reverse_bits()),
                 IntUnary::LeadingZeros => u128::from((x as u32).leading_zeros()),
-                IntUnary::SignWiden => u128::from(x as u32 as i32 as i64 as u64),
+                IntUnary::SignWiden | IntUnary::SignExtend32 => {
+                    u128::from(x as u32 as i32 as i64 as u64)
+                }
             }
         }
         Op::Div {
@@ -159,12 +164,13 @@ fn step(
             a,
             b,
             prior,
-        } => u128::from(flags(
+        } => u128::from(flags_for_mode(
             kind,
             width,
             get(a),
             get(b),
             prior.map_or(0, |p| get(p) as u32),
+            func.guest_mode == adv_cpu_core::GuestMode::Amd64,
         )?),
         Op::Test { flags, cond } => u128::from(integer::condition_true(cond, get(flags) as u32)),
         Op::Select { cond, a, b } => get(if get(cond) != 0 { a } else { b }),
@@ -1276,6 +1282,7 @@ fn step(
             }
             0
         }
+        Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } => unreachable!("Win32 evaluator"),
         Op::Validate | Op::ScopeWritten(_) => 0,
     })
 }
@@ -1321,6 +1328,20 @@ fn int(op: IntOp, a: u64, b: u64, wide: bool) -> u128 {
 }
 
 pub(super) fn flags(kind: FlagKind, width: u8, a: u128, b: u128, prior: u32) -> Option<u32> {
+    flags_for_mode(kind, width, a, b, prior, false)
+}
+
+pub(crate) fn flags_for_mode(
+    kind: FlagKind,
+    width: u8,
+    a: u128,
+    b: u128,
+    prior: u32,
+    amd64: bool,
+) -> Option<u32> {
+    if width == 8 && !kind.floating() && kind != FlagKind::Sahf {
+        return Some(flags_64(kind, a as u64, b as u64, prior));
+    }
     let (x, y) = (a as u32, b as u32);
     let mut out = prior;
     match kind {
@@ -1331,7 +1352,11 @@ pub(super) fn flags(kind: FlagKind, width: u8, a: u128, b: u128, prior: u32) -> 
             integer::arithmetic(&mut out, x, y, carry, width, subtract);
         }
         FlagKind::Logic => {
+            let af = out & integer::AF;
             integer::binary(&mut out, M::Or, x, 0, width);
+            if amd64 {
+                out = (out & !integer::AF) | af;
+            }
         }
         FlagKind::Increment => {
             integer::unary(&mut out, M::Inc, x, width);
@@ -1434,6 +1459,152 @@ pub(super) fn flags(kind: FlagKind, width: u8, a: u128, b: u128, prior: u32) -> 
         }
     }
     Some(out)
+}
+
+fn flags_64(kind: FlagKind, a: u64, b: u64, prior: u32) -> u32 {
+    use adv_cpu_core::integer::{AF, SF};
+    let parity = |v: u64| {
+        if (v as u8).count_ones().is_multiple_of(2) {
+            PF
+        } else {
+            0
+        }
+    };
+    let zf = |v: u64| if v == 0 { ZF } else { 0 };
+    let sf = |v: u64| if (v as i64) < 0 { SF } else { 0 };
+    let mut out = prior;
+    match kind {
+        FlagKind::Add | FlagKind::AddCarry | FlagKind::Sub | FlagKind::SubBorrow => {
+            let carry_in = u64::from(
+                matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) && (prior & CF != 0),
+            );
+            let subtract = matches!(kind, FlagKind::Sub | FlagKind::SubBorrow);
+            let (res, cf, of, af) = if subtract {
+                let wide = u128::from(a)
+                    .wrapping_sub(u128::from(b))
+                    .wrapping_sub(u128::from(carry_in));
+                let res = wide as u64;
+                let cf = (wide >> 64) != 0;
+                let of = (((a ^ b) & (a ^ res)) >> 63) != 0;
+                let af = ((a ^ b ^ res) & 0x10) != 0;
+                (res, cf, of, af)
+            } else {
+                let wide = u128::from(a) + u128::from(b) + u128::from(carry_in);
+                let res = wide as u64;
+                let cf = (wide >> 64) != 0;
+                let of = ((!(a ^ b) & (a ^ res)) >> 63) != 0;
+                let af = ((a ^ b ^ res) & 0x10) != 0;
+                (res, cf, of, af)
+            };
+            out = (out & !(CF | PF | AF | ZF | SF | OF))
+                | if cf { CF } else { 0 }
+                | parity(res)
+                | if af { AF } else { 0 }
+                | zf(res)
+                | sf(res)
+                | if of { OF } else { 0 };
+        }
+        FlagKind::Logic => {
+            // AMD64 preserves AF on logical ops (matching ScalarState::step).
+            out = (out & !(CF | PF | ZF | SF | OF)) | parity(a) | zf(a) | sf(a);
+        }
+        FlagKind::Increment => {
+            let res = a.wrapping_add(1);
+            let of = a == i64::MAX as u64;
+            let af = (a & 0xf) == 0xf;
+            out = (out & !(PF | AF | ZF | SF | OF))
+                | parity(res)
+                | if af { AF } else { 0 }
+                | zf(res)
+                | sf(res)
+                | if of { OF } else { 0 };
+        }
+        FlagKind::Decrement => {
+            let res = a.wrapping_sub(1);
+            let of = a == i64::MIN as u64;
+            let af = (a & 0xf) == 0;
+            out = (out & !(PF | AF | ZF | SF | OF))
+                | parity(res)
+                | if af { AF } else { 0 }
+                | zf(res)
+                | sf(res)
+                | if of { OF } else { 0 };
+        }
+        FlagKind::Negate => {
+            let res = a.wrapping_neg();
+            let cf = a != 0;
+            let of = a == i64::MIN as u64;
+            let af = (a & 0xf) != 0;
+            out = (out & !(CF | PF | AF | ZF | SF | OF))
+                | if cf { CF } else { 0 }
+                | parity(res)
+                | if af { AF } else { 0 }
+                | zf(res)
+                | sf(res)
+                | if of { OF } else { 0 };
+        }
+        FlagKind::Shl | FlagKind::Shr | FlagKind::Sar => {
+            let count = (b & 63) as u32;
+            if count != 0 {
+                let (res, cf, of) = match kind {
+                    FlagKind::Shl => {
+                        let res = a << count;
+                        let cf = ((a >> (64 - count)) & 1) != 0;
+                        let of = (((res >> 63) ^ u64::from(cf)) & 1) != 0;
+                        (res, cf, if count == 1 { Some(of) } else { None })
+                    }
+                    FlagKind::Shr => {
+                        let res = a >> count;
+                        let cf = ((a >> (count - 1)) & 1) != 0;
+                        let of = (a >> 63) != 0;
+                        (res, cf, if count == 1 { Some(of) } else { None })
+                    }
+                    FlagKind::Sar => {
+                        let res = ((a as i64) >> count) as u64;
+                        let cf = (((a as i64) >> (count - 1)) & 1) != 0;
+                        (res, cf, if count == 1 { Some(false) } else { None })
+                    }
+                    _ => unreachable!(),
+                };
+                out = (out & !(CF | PF | ZF | SF))
+                    | if cf { CF } else { 0 }
+                    | parity(res)
+                    | zf(res)
+                    | sf(res);
+                if let Some(of) = of {
+                    out = (out & !OF) | if of { OF } else { 0 };
+                }
+            }
+        }
+        FlagKind::CarryBit => out = (out & !CF) | ((a as u32) & 1),
+        FlagKind::MulUnsigned => {
+            out = (out & !(CF | OF)) | if a != 0 { CF | OF } else { 0 };
+        }
+        FlagKind::MulSigned => {
+            let product = i128::from(a as i64) * i128::from(b as i64);
+            let overflow = product != i128::from(product as i64);
+            out = (out & !(CF | OF)) | if overflow { CF | OF } else { 0 };
+        }
+        FlagKind::Rol | FlagKind::Ror => {
+            let count = (b & 63) as u32;
+            if count != 0 {
+                let left = kind == FlagKind::Rol;
+                let carry = (a >> if left { 0 } else { 63 }) & 1;
+                out = (out & !CF) | (carry as u32);
+                if count == 1 {
+                    let overflow = (a >> 63) ^ if left { carry } else { (a >> 62) & 1 };
+                    out = (out & !OF) | ((overflow as u32) << 11);
+                }
+            }
+        }
+        FlagKind::Sahf
+        | FlagKind::UnorderedCompare
+        | FlagKind::OrderedCompare
+        | FlagKind::X87CompareFold
+        | FlagKind::DoubleShift => {}
+        FlagKind::Zero => out = (out & !ZF) | zf(a),
+    }
+    out
 }
 
 fn signaling(x: f64) -> bool {

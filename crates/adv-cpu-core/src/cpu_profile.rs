@@ -175,3 +175,33 @@ pub fn cpuid(leaf: u32, _subleaf: u32) -> [u32; 4] {
         _ => [0; 4],
     }
 }
+
+/// CPUID result for the AMD64 scalar interpreter and native console, in EAX, EBX,
+/// ECX, EDX order. Reported features match implemented paths only: one logical
+/// processor, FPU, TSC, CX8, CMOV, FXSR, SSE, SSE2, SSSE3, SSE4.1, SSE4.2,
+/// POPCNT, LZCNT, NX and long mode. MMX, AVX, XSAVE, SYSCALL and RDTSCP stay
+/// clear because those paths are absent or incomplete. SSE3 stays clear: only
+/// horizontal add/sub forms exist so far.
+pub fn cpuid_amd64(leaf: u32, _subleaf: u32) -> [u32; 4] {
+    let vendor = PROCESSOR_IDENTITY.vendor.as_bytes();
+    match leaf {
+        0 => [
+            1,
+            u32::from_le_bytes(vendor[0..4].try_into().unwrap()),
+            u32::from_le_bytes(vendor[8..12].try_into().unwrap()),
+            u32::from_le_bytes(vendor[4..8].try_into().unwrap()),
+        ],
+        1 => [
+            PROCESSOR_IDENTITY.signature,
+            1 << 16,
+            // ECX: SSSE3, SSE4.1, SSE4.2, POPCNT
+            (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23),
+            // EDX: FPU, TSC, CX8, CMOV, FXSR, SSE, SSE2
+            (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 24) | (1 << 25) | (1 << 26),
+        ],
+        0x8000_0000 => [0x8000_0001, 0, 0, 0],
+        // ECX: LZCNT (ABM); EDX: NX, LM
+        0x8000_0001 => [0, 0, 1 << 5, (1 << 20) | (1 << 29)],
+        _ => [0; 4],
+    }
+}

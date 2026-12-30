@@ -112,6 +112,9 @@ fn params(func: &Func, at: &CpuState, memory: &mut Memory) -> Vec<u128> {
                     .unwrap();
                 u128::from_le_bytes(bytes)
             }
+            Source::Reg64(_) | Source::GsBase => {
+                unreachable!("AMD64 source in Win32 test")
+            }
         })
         .collect()
 }

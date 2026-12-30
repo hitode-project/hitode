@@ -157,6 +157,63 @@ fn entry_register(func: &Func, register: u8) -> Option<Value> {
     Some(func.blocks[0].params[i])
 }
 
+/// Run the shared SSA optimization pipeline on an AMD64 `Func`: constant
+/// folding/propagation, copy propagation, CSE, dead-code elimination,
+/// loop-invariant pure hoisting into Block 0 preheader, and reachable pruning.
+pub(crate) fn run_amd64(func: &mut Func) {
+    let settle = |func: &mut Func| loop {
+        let mut changed = propagate(func);
+        changed |= reachable(func);
+        if !changed {
+            break;
+        }
+    };
+    settle(func);
+    if hoist_amd64_pure(func) {
+        settle(func);
+    }
+    dead(func);
+    settle(func);
+    dead(func);
+}
+
+/// Hoist pure instructions in a self-loop (`Block(1)`) whose operands are all
+/// defined outside the loop (`Block(0)`) into the `Block(0)` preheader.
+fn hoist_amd64_pure(func: &mut Func) -> bool {
+    if func.blocks.len() < 2 || func.blocks[1].head.is_none() {
+        return false;
+    }
+    let mut in_preheader = std::collections::BTreeSet::new();
+    for &p in &func.blocks[0].params {
+        in_preheader.insert(p);
+    }
+    for &(r, _) in &func.blocks[0].insts {
+        if let Some(v) = r {
+            in_preheader.insert(v);
+        }
+    }
+    let mut hoisted = Vec::new();
+    let mut kept = Vec::with_capacity(func.blocks[1].insts.len());
+    for (r, op) in std::mem::take(&mut func.blocks[1].insts) {
+        let can_hoist = op.pure()
+            && !matches!(op, Op::Flags { .. } | Op::Test { .. })
+            && r.is_some()
+            && op.uses().all(|u| in_preheader.contains(&u));
+        if can_hoist {
+            if let Some(v) = r {
+                in_preheader.insert(v);
+            }
+            hoisted.push((r, op));
+        } else {
+            kept.push((r, op));
+        }
+    }
+    let changed = !hoisted.is_empty();
+    func.blocks[0].insts.extend(hoisted);
+    func.blocks[1].insts = kept;
+    changed
+}
+
 fn map_op(op: &mut Op, aliases: &[Value]) {
     let f = |v: &mut Value| *v = resolve(*v, aliases);
     match op {
@@ -211,6 +268,8 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::Private { addr: a, .. }
         | Op::FrameLoad { base: a, .. }
         | Op::X87Load { bits: a, .. }
+        | Op::Amd64ExitIf { flags: a, .. }
+        | Op::Amd64RefundIf { cond: a, .. }
         | Op::Test { flags: a, .. } => f(a),
         Op::Int(_, a, b)
         | Op::Fp(_, a, b, _)
@@ -285,6 +344,36 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
 
 fn map_record(record: &mut IrRecord, aliases: &[Value]) {
     substitute(record, |v| resolve(v, aliases));
+}
+
+fn map_amd64_record(
+    record: &mut crate::translate::opt::recovery::Amd64IrRecord,
+    aliases: &[Value],
+) {
+    let f = |v: &mut Value| *v = resolve(*v, aliases);
+    for loc in record
+        .regs
+        .iter_mut()
+        .chain([&mut record.rflags])
+        .chain(record.xmm.iter_mut())
+        .flatten()
+    {
+        match loc {
+            Location::At(v)
+            | Location::Recipe(Recipe::Eflags(v))
+            | Location::Recipe(Recipe::VecLane { vec: v, .. }) => f(v),
+            Location::Recipe(Recipe::C1 { a, b, .. } | Recipe::C1Vec { a, b, .. }) => {
+                f(a);
+                f(b);
+            }
+            Location::Recipe(Recipe::C1Fma { a, b, c, .. }) => {
+                f(a);
+                f(b);
+                f(c);
+            }
+            Location::Constant(_) => {}
+        }
+    }
 }
 
 fn substitute(record: &mut IrRecord, map: impl Fn(Value) -> Value) {
@@ -580,6 +669,7 @@ fn propagate(func: &mut Func) -> bool {
             }
         }
     }
+    let is_amd64 = func.guest_mode == adv_cpu_core::GuestMode::Amd64;
     for (block_index, block) in func.blocks.iter_mut().enumerate() {
         let mut numbered: Vec<(Op, Value)> = Vec::new();
         for (result, op) in &mut block.insts {
@@ -599,7 +689,12 @@ fn propagate(func: &mut Func) -> bool {
                 *op = Op::Int(kind, b, a);
                 changed = true;
             }
-            if let Some(v) = identity(*op, &defs, &func.types) {
+            if let Some(v) = identity(
+                *op,
+                &defs,
+                &func.types,
+                func.guest_mode == adv_cpu_core::GuestMode::Amd64,
+            ) {
                 let v = resolve(v, &alias);
                 if r != v {
                     alias[r.0 as usize] = v;
@@ -611,7 +706,7 @@ fn propagate(func: &mut Func) -> bool {
                 *op = widened;
                 changed = true;
             }
-            if let Some(bits) = fold(*op, &defs, &func.types) {
+            if let Some(bits) = fold(*op, &defs, &func.types, is_amd64) {
                 let constant = Op::Constant(func.types[r.0 as usize], bits);
                 if *op != constant {
                     *op = constant;
@@ -620,7 +715,8 @@ fn propagate(func: &mut Func) -> bool {
             }
             defs[r.0 as usize] = Some(*op);
             if op.pure()
-                || block_index == 0
+                || !is_amd64
+                    && block_index == 0
                     && matches!(
                         op,
                         Op::Load {
@@ -716,6 +812,9 @@ fn propagate(func: &mut Func) -> bool {
     for record in &mut func.records {
         map_record(record, &alias);
     }
+    for record in &mut func.amd64_records {
+        map_amd64_record(record, &alias);
+    }
     changed
 }
 
@@ -745,7 +844,7 @@ pub(in crate::translate::opt) fn significant(defs: &[Option<Op>], v: Value, dept
         }) => u32::from(width) * 8,
         Some(Op::IntUnary(IntUnary::ZeroExtend8, _)) => 8,
         Some(Op::IntUnary(IntUnary::ZeroExtend16, _)) => 16,
-        Some(Op::IntUnary(IntUnary::Widen, a)) => bits(a).min(32),
+        Some(Op::IntUnary(IntUnary::Widen | IntUnary::ZeroExtend32, a)) => bits(a).min(32),
         Some(Op::Int(IntOp::And, a, b)) => bits(a).min(bits(b)),
         Some(Op::Int(IntOp::Or | IntOp::Xor, a, b)) => bits(a).max(bits(b)),
         Some(Op::Int(IntOp::Shr, a, b)) => match constant(defs, b) {
@@ -756,7 +855,7 @@ pub(in crate::translate::opt) fn significant(defs: &[Option<Op>], v: Value, dept
     }
 }
 
-fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
+fn identity(op: Op, defs: &[Option<Op>], types: &[Type], amd64: bool) -> Option<Value> {
     // A mask or zero extension that keeps every bit its operand may set.
     let keeps = |a: Value, mask: u128| {
         let bits = significant(defs, a, 8);
@@ -814,6 +913,48 @@ fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
             ) =>
         {
             Some(a)
+        }
+        Op::IntUnary(IntUnary::ZeroExtend32, a) if keeps(a, u128::from(u32::MAX)) => Some(a),
+        Op::IntUnary(IntUnary::ZeroExtend32, a)
+            if amd64
+                && types[a.0 as usize] == Type::I64
+                && matches!(
+                    defs[a.0 as usize],
+                    Some(Op::IntUnary(
+                        IntUnary::ZeroExtend32
+                            | IntUnary::Widen
+                            | IntUnary::ZeroExtend8
+                            | IntUnary::ZeroExtend16,
+                        _
+                    ))
+                ) =>
+        {
+            Some(a)
+        }
+        Op::IntUnary(IntUnary::Low32, a)
+            if amd64
+                && matches!(
+                    defs[a.0 as usize],
+                    Some(Op::IntUnary(IntUnary::ZeroExtend32, x))
+                        if types[x.0 as usize] == Type::I32
+                ) =>
+        {
+            match defs[a.0 as usize] {
+                Some(Op::IntUnary(IntUnary::ZeroExtend32, x)) => Some(x),
+                _ => None,
+            }
+        }
+        Op::IntUnary(IntUnary::Low32, a)
+            if matches!(
+                defs[a.0 as usize],
+                Some(Op::IntUnary(IntUnary::Widen | IntUnary::SignWiden, x))
+                    if types[x.0 as usize] == Type::I32
+            ) =>
+        {
+            match defs[a.0 as usize] {
+                Some(Op::IntUnary(IntUnary::Widen | IntUnary::SignWiden, x)) => Some(x),
+                _ => None,
+            }
         }
         Op::Int(
             IntOp::Add | IntOp::Sub | IntOp::Or | IntOp::Xor | IntOp::Shl | IntOp::Shr | IntOp::Sar,
@@ -875,7 +1016,7 @@ fn sign_widened(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Op> {
     widened(a, b).or_else(|| widened(b, a))
 }
 
-fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
+fn fold(op: Op, defs: &[Option<Op>], types: &[Type], amd64: bool) -> Option<u128> {
     let c = |v| constant(defs, v);
     let truncate = |v: u128, ty| {
         v & match ty {
@@ -888,28 +1029,44 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
         Op::Bits { to, value } => truncate(c(value)?, to),
         Op::IntUnary(op, v) => {
             let x = c(v)?;
+            let in_ty = types[v.0 as usize];
             truncate(
                 match op {
                     IntUnary::Not => !x,
                     IntUnary::Neg => 0u128.wrapping_sub(x),
                     IntUnary::ZeroExtend8 => x & 255,
                     IntUnary::ZeroExtend16 => x & 65535,
+                    IntUnary::SignExtend8 if in_ty == Type::I64 => {
+                        u128::from(x as u8 as i8 as i64 as u64)
+                    }
                     IntUnary::SignExtend8 => x as u8 as i8 as i32 as u32 as u128,
+                    IntUnary::SignExtend16 if in_ty == Type::I64 => {
+                        u128::from(x as u16 as i16 as i64 as u64)
+                    }
                     IntUnary::SignExtend16 => x as u16 as i16 as i32 as u32 as u128,
                     IntUnary::Low32 => x & u128::from(u32::MAX),
                     IntUnary::High32 => x >> 32,
-                    IntUnary::Widen => x & u128::from(u32::MAX),
+                    IntUnary::Widen | IntUnary::ZeroExtend32 => x & u128::from(u32::MAX),
+                    IntUnary::ByteSwap if in_ty == Type::I64 => u128::from((x as u64).swap_bytes()),
                     IntUnary::ByteSwap => u128::from((x as u32).swap_bytes()),
                     IntUnary::ReverseBits => u128::from((x as u32).reverse_bits()),
                     IntUnary::LeadingZeros => u128::from((x as u32).leading_zeros()),
-                    IntUnary::SignWiden => u128::from(x as u32 as i32 as i64 as u64),
+                    IntUnary::SignWiden | IntUnary::SignExtend32 => {
+                        u128::from(x as u32 as i32 as i64 as u64)
+                    }
                 },
                 if matches!(op, IntUnary::Low32 | IntUnary::High32) {
                     Type::I32
-                } else if matches!(op, IntUnary::Widen | IntUnary::SignWiden) {
+                } else if matches!(
+                    op,
+                    IntUnary::Widen
+                        | IntUnary::SignWiden
+                        | IntUnary::ZeroExtend32
+                        | IntUnary::SignExtend32
+                ) {
                     Type::I64
                 } else {
-                    types[v.0 as usize]
+                    in_ty
                 },
             )
         }
@@ -973,9 +1130,10 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
                 flags_constant(
                     kind,
                     width,
-                    c(a)? as u32,
-                    c(b)? as u32,
+                    c(a)?,
+                    c(b)?,
                     prior.and_then(c).unwrap_or(0) as u32,
+                    amd64,
                 )?
             };
             u128::from(integer::condition_true(cond, bits))
@@ -991,13 +1149,7 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
                 Some(p) => c(p)? as u32,
                 None => 0,
             };
-            u128::from(flags_constant(
-                kind,
-                width,
-                c(a)? as u32,
-                c(b)? as u32,
-                prior,
-            )?)
+            u128::from(flags_constant(kind, width, c(a)?, c(b)?, prior, amd64)?)
         }
         Op::Div {
             signed,
@@ -1038,7 +1190,34 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
     })
 }
 
-fn flags_constant(kind: FlagKind, width: u8, x: u32, y: u32, mut out: u32) -> Option<u32> {
+fn flags_constant(
+    kind: FlagKind,
+    width: u8,
+    x: u128,
+    y: u128,
+    mut out: u32,
+    amd64: bool,
+) -> Option<u32> {
+    if amd64 || width == 8 {
+        return match kind {
+            FlagKind::Add
+            | FlagKind::AddCarry
+            | FlagKind::Sub
+            | FlagKind::SubBorrow
+            | FlagKind::Logic
+            | FlagKind::Increment
+            | FlagKind::Decrement
+            | FlagKind::Negate
+            | FlagKind::Shl
+            | FlagKind::Shr
+            | FlagKind::Sar
+            | FlagKind::MulSigned => {
+                super::super::eval::flags_for_mode(kind, width, x, y, out, amd64)
+            }
+            _ => None,
+        };
+    }
+    let (x, y) = (x as u32, y as u32);
     match kind {
         FlagKind::Add | FlagKind::AddCarry | FlagKind::Sub | FlagKind::SubBorrow => {
             let carry = u32::from(
@@ -1135,11 +1314,18 @@ fn reachable(func: &mut Func) -> bool {
 }
 
 fn dead(func: &mut Func) {
+    let is_amd64 = func.guest_mode == adv_cpu_core::GuestMode::Amd64;
     let mut live = vec![false; func.types.len()];
     for block in &func.blocks {
         if let Some(head) = block.head {
-            for v in func.records[head.record.0 as usize].uses() {
-                live[v.0 as usize] = true;
+            if is_amd64 {
+                for v in func.amd64_records[head.record.0 as usize].uses() {
+                    live[v.0 as usize] = true;
+                }
+            } else {
+                for v in func.records[head.record.0 as usize].uses() {
+                    live[v.0 as usize] = true;
+                }
             }
         }
         for (_, op) in &block.insts {
@@ -1149,19 +1335,43 @@ fn dead(func: &mut Func) {
                 }
             }
             if let Op::Store { after, .. } = op {
-                for v in func.records[after.0 as usize].uses() {
-                    live[v.0 as usize] = true;
+                if is_amd64 {
+                    for v in func.amd64_records[after.0 as usize].uses() {
+                        live[v.0 as usize] = true;
+                    }
+                } else {
+                    for v in func.records[after.0 as usize].uses() {
+                        live[v.0 as usize] = true;
+                    }
                 }
             }
         }
         match block.end {
             End::Branch { cond, .. } => live[cond.0 as usize] = true,
             End::Exit(r) => {
-                for v in func.records[r.0 as usize].uses() {
-                    live[v.0 as usize] = true;
+                if is_amd64 {
+                    for v in func.amd64_records[r.0 as usize].uses() {
+                        live[v.0 as usize] = true;
+                    }
+                } else {
+                    for v in func.records[r.0 as usize].uses() {
+                        live[v.0 as usize] = true;
+                    }
                 }
             }
             _ => {}
+        }
+    }
+    if is_amd64 {
+        for &rec in func.amd64_fault_records.values() {
+            for v in func.amd64_records[rec.0 as usize].uses() {
+                live[v.0 as usize] = true;
+            }
+        }
+        if let Some(rec) = func.amd64_backedge_record {
+            for v in func.amd64_records[rec.0 as usize].uses() {
+                live[v.0 as usize] = true;
+            }
         }
     }
     loop {

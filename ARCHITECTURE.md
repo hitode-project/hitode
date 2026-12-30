@@ -3,7 +3,7 @@
 Hitode runs x86-32 Windows games on AArch64 macOS, iOS/iPadOS and Android.
 Wine supplies Windows userland. Hitode runs guest code, provides the NT
 platform and connects devices to the host. Windows is the reference for
-compatibility. x64 guests and OpenGL are out of scope.
+compatibility. OpenGL is out of scope. The experimental AMD64 CLI runs separately from the supported x86-32 player.
 
 ## Code map
 
@@ -99,6 +99,7 @@ fast path must check that its binding still holds.
 
 | Modules | Responsible for | Not responsible for |
 |---|---|---|
+| [`amd64_jit`](crates/adv-cpu-a64/src/amd64_jit/mod.rs) | AMD64 translation, block linking and code cache | Wine services |
 | [`translate` module](crates/adv-cpu-a64/src/translate/mod.rs) | Translation modules and public exports | |
 | [`translate::front` module](crates/adv-cpu-a64/src/translate/front/mod.rs) | Decodes guest code and prepares immutable units with traces, switch tables and instruction access summaries (A64A-ROLE-2) | Host code emission |
 | [`translate::lower` module](crates/adv-cpu-a64/src/translate/lower/mod.rs) | Shared AArch64 emission for checked access, direct body calls, entry and exit, link slots, and fault sites (A64A-ROLE-4) | Register allocation |
@@ -122,6 +123,7 @@ fast path must check that its binding still holds.
 
 | Modules | Responsible for | Not responsible for |
 |---|---|---|
+| [`amd64`](crates/adv-cpu-core/src/amd64.rs) | AMD64 registers, decoding and scalar execution | Wine services |
 | [`backend`](crates/adv-cpu-core/src/backend/mod.rs) | The guest CPU interface the machine drives: `Backend::run`, `TrapHandler` and its body and service hooks | Scheduling; anything about Win32 |
 | [`quick`](crates/adv-cpu-core/src/quick.rs) | Common instruction decoding and the fetch window used by first visits and the AArch64 front end | Executing decoded instructions |
 | [`interpreter`](crates/adv-cpu-core/src/interpreter.rs) | Tier 0: predecoded integer execution with restartable faults, also the oracle for differential tests | x87 and SSE arithmetic |

@@ -290,6 +290,110 @@ impl<L: Copy> Record<L> {
 /// A record over IR values, as the front end builds it.
 pub(crate) type IrRecord = Record<Value>;
 
+/// Exact AMD64 guest state at a region start or exit boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Amd64Record<L> {
+    pub rip: u64,
+    pub inst_idx: u32,
+    pub refund: u32,
+    pub regs: [Option<Location<L>>; 16],
+    pub rflags: Option<Location<L>>,
+    pub xmm: [Option<Location<L>>; 16],
+}
+
+impl<L: Copy> Amd64Record<L> {
+    pub(crate) fn uses(&self) -> impl Iterator<Item = L> + '_ {
+        self.regs
+            .iter()
+            .chain([&self.rflags])
+            .chain(&self.xmm)
+            .flatten()
+            .flat_map(|location| match *location {
+                Location::Constant(_) => [None, None, None],
+                Location::At(at) | Location::Recipe(Recipe::Eflags(at)) => [Some(at), None, None],
+                Location::Recipe(Recipe::C1 { a, b, .. } | Recipe::C1Vec { a, b, .. }) => {
+                    [Some(a), Some(b), None]
+                }
+                Location::Recipe(Recipe::C1Fma { a, b, c, .. }) => [Some(a), Some(b), Some(c)],
+                Location::Recipe(Recipe::VecLane { vec, .. }) => [Some(vec), None, None],
+            })
+            .flatten()
+    }
+
+    pub(crate) fn complete(&self, kept_gpr: u16, kept_xmm: u16) -> bool {
+        let gpr_ok = self
+            .regs
+            .iter()
+            .enumerate()
+            .all(|(i, loc)| loc.is_some() || (kept_gpr >> i) & 1 != 0);
+        let xmm_ok = self
+            .xmm
+            .iter()
+            .enumerate()
+            .all(|(i, loc)| loc.is_some() || (kept_xmm >> i) & 1 != 0);
+        gpr_ok && xmm_ok && self.rflags.is_some()
+    }
+}
+
+pub(crate) type Amd64IrRecord = Amd64Record<Value>;
+
+pub(crate) fn lower_amd64_record(record: &Amd64IrRecord, locations: &[Host]) -> Amd64Record<Host> {
+    let loc = |location: Location<Value>| match location {
+        Location::Constant(bits) => Location::Constant(bits),
+        Location::At(v) => Location::At(locations[v.0 as usize]),
+        Location::Recipe(Recipe::Eflags(v)) => {
+            Location::Recipe(Recipe::Eflags(locations[v.0 as usize]))
+        }
+        Location::Recipe(Recipe::C1 { op, a, b, single }) => Location::Recipe(Recipe::C1 {
+            op,
+            single,
+            a: locations[a.0 as usize],
+            b: locations[b.0 as usize],
+        }),
+        Location::Recipe(Recipe::C1Fma {
+            op,
+            a,
+            b,
+            c,
+            single,
+        }) => Location::Recipe(Recipe::C1Fma {
+            op,
+            single,
+            a: locations[a.0 as usize],
+            b: locations[b.0 as usize],
+            c: locations[c.0 as usize],
+        }),
+        Location::Recipe(Recipe::VecLane { vec, lane, double }) => {
+            Location::Recipe(Recipe::VecLane {
+                vec: locations[vec.0 as usize],
+                lane,
+                double,
+            })
+        }
+        Location::Recipe(Recipe::C1Vec {
+            op,
+            a,
+            b,
+            lane,
+            single,
+        }) => Location::Recipe(Recipe::C1Vec {
+            op,
+            a: locations[a.0 as usize],
+            b: locations[b.0 as usize],
+            lane,
+            single,
+        }),
+    };
+    Amd64Record {
+        rip: record.rip,
+        inst_idx: record.inst_idx,
+        refund: record.refund,
+        regs: record.regs.map(|l| l.map(loc)),
+        rflags: record.rflags.map(loc),
+        xmm: record.xmm.map(|l| l.map(loc)),
+    }
+}
+
 /// A stable location in an optimized form. Spill cells are 16 bytes each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Host {
@@ -409,7 +513,24 @@ impl Locations<'_> {
     }
 }
 
-fn compute_flags(kind: super::ir::FlagKind, width: u8, a: u128, b: u128, prior: u32) -> u32 {
+pub(crate) fn compute_flags(
+    kind: super::ir::FlagKind,
+    width: u8,
+    a: u128,
+    b: u128,
+    prior: u32,
+) -> u32 {
+    compute_flags_for_mode(kind, width, a, b, prior, width == 8)
+}
+
+pub(crate) fn compute_flags_for_mode(
+    kind: super::ir::FlagKind,
+    width: u8,
+    a: u128,
+    b: u128,
+    prior: u32,
+    amd64: bool,
+) -> u32 {
     use adv_cpu_core::integer::{AF, CF, OF, PF, SF, ZF};
     if kind == super::ir::FlagKind::Sahf {
         let ah = a as u32 & 0xff;
@@ -442,7 +563,7 @@ fn compute_flags(kind: super::ir::FlagKind, width: u8, a: u128, b: u128, prior: 
             prior & !(ZF | PF | CF | OF | SF | AF) | set
         }
     } else {
-        super::eval::flags(kind, width, a, b, prior).unwrap()
+        super::eval::flags_for_mode(kind, width, a, b, prior, amd64).unwrap()
     }
 }
 
@@ -709,7 +830,7 @@ pub(crate) fn leaves_of(
             leaves_of(
                 b,
                 defs,
-                width == 4
+                (width == 4 || width == 8)
                     && matches!(kind, super::ir::FlagKind::Add | super::ir::FlagKind::Sub)
                     && encodable,
                 out,
