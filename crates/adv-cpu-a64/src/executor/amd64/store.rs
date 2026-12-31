@@ -211,7 +211,7 @@ impl Store {
             })
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, grow: bool) {
         self.entries.clear();
         self.pages.clear();
         self.callers.clear();
@@ -227,7 +227,10 @@ impl Store {
             *f = Fiber::new(f.bounds.clone())
         }
         if let Some(cache) = &mut self.cache {
-            cache.truncate(0)
+            let target = cache.len().saturating_mul(2);
+            if !grow || cache.relocate(target).is_none() {
+                cache.truncate(0);
+            }
         }
         self.kernels.clear();
     }
@@ -308,7 +311,7 @@ impl Store {
             }
             let cache = self.cache.as_mut().unwrap();
             let Some(root) = append(cache, &mut self.sites, &self.soft, &result.unit) else {
-                self.clear();
+                self.clear(true);
                 continue;
             };
             // The owner tries a kernel, a split or a strip at every arrival.
@@ -362,6 +365,11 @@ impl Store {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_mut(&mut self) -> Option<&mut CodeCache> {
+        self.cache.as_mut()
     }
 
     fn place(
@@ -427,7 +435,7 @@ impl Store {
         });
         let cache = self.cache.as_mut()?;
         let Some(root) = append(cache, &mut self.sites, &self.soft, &unit) else {
-            self.clear();
+            self.clear(true);
             self.place(memory, state, checked, u64::MAX)?;
             if prefix {
                 self.place(memory, state, true, fuel)?;
@@ -534,7 +542,7 @@ impl Store {
         }
         let key = (memory.id(), memory.code_generation());
         if self.identity.0 != key.0 {
-            self.clear();
+            self.clear(false);
         } else if self.identity.1 != key.1 {
             self.invalidate(memory);
         }

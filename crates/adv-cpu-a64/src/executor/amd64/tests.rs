@@ -3438,3 +3438,62 @@ fn promoted_mmx_conversion_loop_matches_the_interpreter() {
         &[],
     );
 }
+
+// spec: A64-CTL-13, A64-AMD64-1, A64-MEM-5
+#[test]
+fn overflow_relocates_a_blocked_amd64_cache_and_preserves_fault_recovery() {
+    let mut e = executor(&[
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1
+        0x48, 0x8b, 0x19, // mov rbx, [rcx]
+        0x90, // nop
+    ]);
+    e.state.regs[1] = DATA;
+    e.memory.write(DATA, &0x1234_5678u64.to_le_bytes()).unwrap();
+    assert_eq!(e.dispatch(1), None);
+    assert!(e.code.native.completed);
+    assert_eq!(e.state.regs[0], 1);
+
+    let initial_len = e.code.native.cache_mut().unwrap().len();
+    let initial_base = e.code.native.cache_mut().unwrap().base();
+    // Block in-place growth with an adjacent pool lease, mirroring a long-lived
+    // sibling process occupying the next slot in the shared prepared pool.
+    let _blocker = crate::cache::CodeCache::with_limit(initial_len, initial_len, initial_len)
+        .expect("adjacent pool lease");
+
+    // Exhaust the current lease so the next placement must roll over.
+    {
+        let cache = e.code.native.cache_mut().unwrap();
+        let remaining_words = cache.len().saturating_sub(cache.used()) / 4;
+        if remaining_words > 16 {
+            let filler = vec![0xd503_201fu32; remaining_words - 16];
+            assert!(cache.append(&filler).is_some());
+        }
+    }
+
+    // Placing at a fresh RIP overflows the pinned lease and must relocate to a
+    // strictly larger range rather than looping inside the original slot.
+    assert_eq!(e.dispatch(2), None);
+    assert!(e.code.native.completed);
+    assert_eq!(e.state.regs[7], 0);
+    assert_eq!(e.state.regs[3], 0x1234_5678);
+    let relocated_len = e.code.native.cache_mut().unwrap().len();
+    let relocated_base = e.code.native.cache_mut().unwrap().base();
+    assert!(
+        relocated_len > initial_len,
+        "expected relocated cache to grow beyond {initial_len}, got {relocated_len}"
+    );
+    assert_ne!(relocated_base, initial_base);
+
+    // Verify fault recovery still maps sites against the relocated cache base.
+    e.state.rip = G + 4;
+    e.state.regs[1] = SP;
+    let exit = e.dispatch(1);
+    assert_eq!(
+        exit,
+        Some(Exit64::Fault(Fault64 {
+            rip: GuestVa(G + 4),
+            kind: FaultKind64::Read(GuestVa(SP)),
+        }))
+    );
+    assert_eq!(e.interpreter_fallbacks(), 0);
+}
