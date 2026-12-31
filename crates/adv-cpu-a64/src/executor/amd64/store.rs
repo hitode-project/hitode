@@ -276,6 +276,13 @@ impl Store {
                 continue;
             };
             cache.sync();
+            crate::jit_map::record64(
+                root,
+                &result.unit.words,
+                result.rip,
+                entry.count as u32,
+                "a64-opt",
+            );
             entry.promotion = Promotion::None;
             entry.region = Some(Box::new(Region {
                 root,
@@ -467,6 +474,7 @@ impl Store {
             }
         }
         cache.sync();
+        crate::jit_map::record64(root, &unit.words, rip, count as u32, "a64");
         Some(())
     }
 
