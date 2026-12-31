@@ -569,6 +569,74 @@ impl GuestAddressSpace {
         run: impl FnOnce(usize, *const NativeTlb) -> T,
     ) -> Option<T> {
         let mut slots = None;
+        self.check_grants(grants, |vpn, bytes| match bytes {
+            Bytes::Shared(..) | Bytes::Copy(..) | Bytes::Device(..) => None,
+            Bytes::Alias(_) => Some(()),
+            Bytes::Private(_) => {
+                let sets = slots.get_or_insert([[u64::MAX; 2]; TLB_LEN]);
+                let set = &mut sets[vpn as usize & (TLB_LEN - 1)];
+                if !set.contains(&vpn) {
+                    *set.iter_mut().find(|v| **v == u64::MAX)? = vpn;
+                }
+                Some(())
+            }
+        })?;
+        let mut base = 0;
+        if let Some(window) = &self.aperture {
+            if !grants
+                .iter()
+                .all(|(span, access)| window.host_allows(span, *access))
+            {
+                return None;
+            }
+            base = window.host_base();
+        }
+        // A refused lease must leave the serial path's hot TLB entries intact.
+        if let Some(slots) = slots {
+            for vpn in slots.into_iter().flatten().filter(|&vpn| vpn != u64::MAX) {
+                self.fill_tlb(vpn << 12);
+            }
+        }
+        Some(run(base, self.native_tlb()))
+    }
+
+    /// Lend the direct view alone to a private native loop, which reaches
+    /// every granted byte by adding `run`'s argument to its guest address.
+    /// This refuses a grant that leaves the aperture or names a page without
+    /// private storage in it. Like [`Self::with_native_lease`], it has no
+    /// fault recovery.
+    ///
+    /// # Safety
+    /// All accesses must stay within the supplied grants and finish before
+    /// `run` returns (including on unwind). No pointer may escape the lease.
+    #[cfg(unix)]
+    pub unsafe fn with_direct_lease<T>(
+        &mut self,
+        grants: &[(Range<u64>, Access)],
+        run: impl FnOnce(usize) -> T,
+    ) -> Option<T> {
+        self.check_grants(grants, |_, bytes| bytes.direct().then_some(()))?;
+        let window = self.aperture.as_ref()?;
+        for (span, access) in grants {
+            let len = usize::try_from(span.end - span.start).ok()?;
+            window.offset(GuestVa(span.start), len)?;
+            if !window.host_allows(span, *access) {
+                return None;
+            }
+        }
+        Some(run(window
+            .host_base()
+            .wrapping_sub(window.guest.0 as usize)))
+    }
+
+    /// Whether every page of the grants has the permission, no watched code
+    /// under a write, and storage that `backing` accepts.
+    #[cfg(unix)]
+    fn check_grants(
+        &mut self,
+        grants: &[(Range<u64>, Access)],
+        mut backing: impl FnMut(u64, &Bytes) -> Option<()>,
+    ) -> Option<()> {
         for (range, access) in grants {
             let len = range.end.checked_sub(range.start)?;
             if len == 0 || *access == Access::Execute {
@@ -595,36 +663,10 @@ impl GuestAddressSpace {
                 {
                     return None;
                 }
-                match page.bytes {
-                    Bytes::Shared(..) | Bytes::Copy(..) | Bytes::Device(..) => return None,
-                    Bytes::Alias(_) => {}
-                    Bytes::Private(_) => {
-                        let sets = slots.get_or_insert([[u64::MAX; 2]; TLB_LEN]);
-                        let set = &mut sets[vpn as usize & (TLB_LEN - 1)];
-                        if !set.contains(&vpn) {
-                            *set.iter_mut().find(|v| **v == u64::MAX)? = vpn;
-                        }
-                    }
-                }
+                backing(vpn, &page.bytes)?;
             }
         }
-        let mut base = 0;
-        if let Some(window) = &self.aperture {
-            if !grants
-                .iter()
-                .all(|(span, access)| window.host_allows(span, *access))
-            {
-                return None;
-            }
-            base = window.host_base();
-        }
-        // A refused lease must leave the serial path's hot TLB entries intact.
-        if let Some(slots) = slots {
-            for vpn in slots.into_iter().flatten().filter(|&vpn| vpn != u64::MAX) {
-                self.fill_tlb(vpn << 12);
-            }
-        }
-        Some(run(base, self.native_tlb()))
+        Some(())
     }
 
     /// Enter translated code with the protected view. A soft page can
@@ -1992,6 +2034,86 @@ mod tests {
         }
         m.unmap(start, len).unwrap();
         assert!(m.aperture().unwrap().chunks.is_empty());
+    }
+
+    // spec: A64-AMD64-2, A64-AMD64-3
+    #[cfg(unix)]
+    #[test]
+    fn direct_leases_admit_only_private_pages_of_the_aperture() {
+        // Whole host granules, so no neighbour restricts another page.
+        let host = crate::virtual_memory::host_page_size().unwrap() as u64;
+        let guest = 0x3_0000_0000;
+        let end = guest + 4 * CHUNK as u64;
+        let mut memory = GuestAddressSpace::with_aperture(64, GuestVa(guest), 4 * CHUNK).unwrap();
+        let direct = |memory: &mut GuestAddressSpace, span: Range<u64>, access| {
+            let start = span.start;
+            // SAFETY: the closure reads one granted byte.
+            unsafe {
+                memory.with_direct_lease(&[(span, access)], |base| {
+                    *(base.wrapping_add(start as usize) as *const u8)
+                })
+            }
+        };
+        memory.map_zeroed(guest, 2 * host, RW).unwrap();
+        memory.write(guest + host - 1, &[7]).unwrap();
+        let span = guest + host - 1..guest + host + 1;
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(direct(&mut memory, span.clone(), access), Some(7));
+        }
+        assert_eq!(direct(&mut memory, span.clone(), Access::Execute), None);
+        assert_eq!(direct(&mut memory, guest..guest, Access::Read), None);
+        memory.watch_code(guest + host, 1);
+        assert_eq!(direct(&mut memory, span.clone(), Access::Read), Some(7));
+        assert_eq!(direct(&mut memory, span.clone(), Access::Write), None);
+        memory.clear_code_watches();
+        assert_eq!(direct(&mut memory, span.clone(), Access::Write), Some(7));
+        memory.protect(guest + host, host, RO).unwrap();
+        assert_eq!(direct(&mut memory, span.clone(), Access::Read), Some(7));
+        assert_eq!(direct(&mut memory, span.clone(), Access::Write), None);
+        memory.unmap(guest + host, host).unwrap();
+        assert_eq!(direct(&mut memory, span, Access::Read), None);
+
+        // Pages past the view have private storage that only the TLB reaches.
+        memory.map_zeroed(end - host, 2 * host, RW).unwrap();
+        let outside = end..end + 1;
+        assert!(matches!(
+            memory.page_mut(outside.start).bytes,
+            Bytes::Private(_)
+        ));
+        assert_eq!(direct(&mut memory, end - 1..end, Access::Read), Some(0));
+        assert_eq!(direct(&mut memory, end - 1..end + 1, Access::Read), None);
+        assert_eq!(direct(&mut memory, outside.clone(), Access::Read), None);
+        // SAFETY: the closure does not access any memory.
+        let sparse = unsafe { memory.with_native_lease(&[(outside, Access::Read)], |_, _| ()) };
+        assert_eq!(sparse, Some(()));
+
+        // Storage with other owners is refused inside the view as well, here
+        // in a chunk that has no direct page.
+        let at = |n: u64| guest + CHUNK as u64 + n * host;
+        let (_, storage) = file_storage("direct", true);
+        memory.map_shared(at(0), host, RW).unwrap();
+        memory.map_copy_on_write(at(1), PAGE, RW, storage).unwrap();
+        let mut device = vec![0u64; PAGE_SIZE / 8].into_boxed_slice();
+        let bytes = NonNull::slice_from_raw_parts(
+            NonNull::new(device.as_mut_ptr()).unwrap().cast::<u8>(),
+            PAGE_SIZE,
+        );
+        // SAFETY: the device's memory outlives the space and is not borrowed.
+        unsafe { memory.map_device(at(2), RW, bytes, Box::new(())) }.unwrap();
+        assert!(matches!(memory.page_mut(at(0)).bytes, Bytes::Shared(..)));
+        assert!(matches!(memory.page_mut(at(1)).bytes, Bytes::Copy(..)));
+        assert!(matches!(memory.page_mut(at(2)).bytes, Bytes::Device(..)));
+        for n in 0..3 {
+            for access in [Access::Read, Access::Write] {
+                assert_eq!(direct(&mut memory, at(n)..at(n) + 1, access), None);
+            }
+        }
+        drop(memory);
+        drop(device);
+
+        let mut sparse = GuestAddressSpace::new(1);
+        sparse.map_zeroed(BASE, PAGE, RW).unwrap();
+        assert_eq!(direct(&mut sparse, BASE..BASE + 1, Access::Read), None);
     }
 
     // spec: A64-AMD64-2

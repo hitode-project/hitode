@@ -113,7 +113,8 @@ pub(super) fn publish_flags(a: &mut Asm, to: Reg) {
     ]);
 }
 
-pub(super) fn enter(a: &mut Asm, guest: u64) {
+/// Save the registers that the host's callers keep.
+fn save_host(a: &mut Asm) {
     for n in (19..=29).step_by(2) {
         a.emit(a::stp(X, Index::Pre, r(n), r(n + 1), SP, -16));
     }
@@ -127,6 +128,60 @@ pub(super) fn enter(a: &mut Asm, guest: u64) {
             -16,
         ));
     }
+}
+
+fn restore_host(a: &mut Asm) {
+    for n in KEPT.step_by(2).rev() {
+        a.emit(a::ldp_v(
+            D,
+            Index::Post,
+            VReg::new(n),
+            VReg::new(n + 1),
+            SP,
+            16,
+        ));
+    }
+    for n in (19..=29).step_by(2).rev() {
+        a.emit(a::ldp(X, Index::Post, r(n), r(n + 1), SP, 16));
+    }
+}
+
+/// Start `f(state, runtime, base, fuel) -> leave` around a body that owns the
+/// registers itself (`translate::opt::back::amd64`). `base` plus a guest
+/// address is its host address.
+pub(super) fn enter_private(a: &mut Asm) {
+    save_host(a);
+    a.emit_all(&[
+        a::mov(X, r(28), r(0)),
+        a::mov(X, RUN, r(1)),
+        a::mov(X, BASE, r(2)),
+        a::mov(X, FUEL, r(3)),
+    ]);
+}
+
+/// Return the body's x0, with its fuel in the runtime.
+pub(super) fn leave_private(a: &mut Asm) {
+    let remaining = offset_of!(super::shadow::Runtime, remaining) as u32;
+    a.emit(a::str(X, FUEL, RUN, remaining));
+    restore_host(a);
+    a.emit(a::ret(Reg::LR));
+}
+
+/// Between linked bodies, move the guest registers to the state and leave
+/// its address in x6. The owner's registers stay.
+fn publish_linked(a: &mut Asm) {
+    a.emit(a::ldr(X, STATE, SP, 0));
+    transfer(a, false);
+}
+
+/// Undo [`publish_linked`] with the state as it is now.
+fn reload_linked(a: &mut Asm) {
+    a.emit(a::ldr(X, STATE, SP, 0));
+    transfer(a, true);
+}
+
+pub(super) fn enter(a: &mut Asm, guest: u64) {
+    save_host(a);
     a.emit_all(&[
         a::stp(X, Index::Pre, r(0), Reg::ZR, SP, -16),
         a::mov(X, STATE, r(0)),
@@ -150,8 +205,7 @@ pub(super) fn enter(a: &mut Asm, guest: u64) {
 pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
     // The registers of the first three guest integers survive the call.
     let (fpcr, fpsr, fuel) = (pinned(0), pinned(1), pinned(2));
-    a.emit(a::ldr(X, STATE, SP, 0));
-    transfer(a, false);
+    publish_linked(a);
     a.emit_all(&[
         a::mrs_fpcr(fpcr),
         a::mrs_fpsr(fpsr),
@@ -169,27 +223,14 @@ pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
         a::msr_fpsr(fpsr),
         a::mov(X, FUEL, r(0)),
         a::cmp(X, FUEL, fuel, Lsl, 0),
-        a::ldr(X, STATE, SP, 0),
     ]);
-    transfer(a, true);
+    reload_linked(a);
 }
 
 pub(super) fn leave(a: &mut Asm) {
     a.emit(a::ldp(X, Index::Post, STATE, Reg::ZR, SP, 16));
     transfer(a, false);
     a.emit(a::str(X, NEXT, STATE, RIP));
-    for n in KEPT.step_by(2).rev() {
-        a.emit(a::ldp_v(
-            D,
-            Index::Post,
-            VReg::new(n),
-            VReg::new(n + 1),
-            SP,
-            16,
-        ));
-    }
-    for n in (19..=29).step_by(2).rev() {
-        a.emit(a::ldp(X, Index::Post, r(n), r(n + 1), SP, 16));
-    }
+    restore_host(a);
     a.emit(a::ret(Reg::LR));
 }

@@ -1086,38 +1086,11 @@ fn emit<'a>(
                 };
 
             // Fuse consecutive `Op::VecDeintLoad` for channels 0..channels into one `LD2`/`LD3`/`LD4`.
-            if let Op::VecDeintLoad {
-                addr,
-                channels,
-                channel: 0,
-                double,
-                pc,
-            } = op
-            {
-                let k = usize::from(channels);
-                if i + k <= data.insts.len()
-                    && (0..k).all(|ch| {
-                        matches!(
-                            data.insts[i + ch].1,
-                            Op::VecDeintLoad {
-                                addr: a2,
-                                channels: c2,
-                                channel: ch2,
-                                double: d2,
-                                ..
-                            } if a2 == addr
-                                && c2 == channels
-                                && usize::from(ch2) == ch
-                                && d2 == double
-                        )
-                    })
-                {
-                    let outs: Vec<Option<Value>> = (0..k).map(|ch| data.insts[i + ch].0).collect();
-                    e.emit_deint_load_group(addr, channels, double, pc, &outs);
-                    region_has_load = true;
-                    i += k;
-                    continue;
-                }
+            let group = e.deint_group(&data.insts[i..]);
+            if group != 0 {
+                region_has_load = true;
+                i += group;
+                continue;
             }
 
             // Pair adjacent unchecked non-compact window loads/stores into `LDP`/`STP`
@@ -1512,6 +1485,8 @@ struct Emitter<'a> {
     defs: Vec<Option<Op>>,
     flags: Vec<FlagRecipe>,
     sites: Vec<(usize, Site)>,
+    /// The accesses of an AMD64 form and the regions that contain them.
+    wide_sites: Vec<(usize, RecordId)>,
     marks: Vec<Mark>,
     region: RecordId,
     checkpoints: Vec<(Label, RecordId, Label)>,
@@ -1619,6 +1594,7 @@ impl<'a> Emitter<'a> {
                 &allocation.locations,
             ),
             sites: Vec::new(),
+            wide_sites: Vec::new(),
             marks: Vec::new(),
             region: RecordId(0),
             checkpoints: Vec::new(),
@@ -1667,7 +1643,11 @@ impl<'a> Emitter<'a> {
     }
 
     fn data_view(&self) -> Reg {
-        if self.resident { WINDOW } else { ALIAS }
+        if self.resident || self.func.arch == Arch::Amd64 {
+            WINDOW
+        } else {
+            ALIAS
+        }
     }
 
     fn normal_exit(&mut self, record: RecordId, leave: Leave) -> Label {
@@ -1762,7 +1742,11 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The profiler's map names the code of i386 forms only.
     fn mark(&mut self, part: Part, pc: u64) {
+        if self.func.arch == Arch::Amd64 {
+            return;
+        }
         self.marks.push(Mark {
             offset: self.asm.offset() as u32,
             eip: pc32(pc),
@@ -2640,6 +2624,10 @@ impl<'a> Emitter<'a> {
     }
 
     fn site_with_pair(&mut self, checked: bool, pair_second: Option<(u64, i32)>) {
+        if self.func.arch == Arch::Amd64 {
+            self.wide_sites.push((self.asm.offset(), self.region));
+            return;
+        }
         let record = &self.func.records[self.region.0 as usize];
         self.sites.push((
             self.asm.offset(),
@@ -3995,6 +3983,44 @@ impl<'a> Emitter<'a> {
         self.asm.emit(unary(op, q, a));
     }
 
+    /// Emits the channels that start `insts` as one load, and returns how
+    /// many there are.
+    fn deint_group(&mut self, insts: &[(Option<Value>, Op)]) -> usize {
+        let Some(&(
+            _,
+            Op::VecDeintLoad {
+                addr,
+                channels,
+                channel: 0,
+                double,
+                pc,
+            },
+        )) = insts.first()
+        else {
+            return 0;
+        };
+        let k = usize::from(channels);
+        let whole = insts.len() >= k
+            && insts[..k].iter().enumerate().all(|(ch, &(_, op))| {
+                matches!(
+                    op,
+                    Op::VecDeintLoad {
+                        addr: a2,
+                        channels: c2,
+                        channel: ch2,
+                        double: d2,
+                        ..
+                    } if a2 == addr && c2 == channels && usize::from(ch2) == ch && d2 == double
+                )
+            });
+        if !whole {
+            return 0;
+        }
+        let outs: Vec<Option<Value>> = insts[..k].iter().map(|&(out, _)| out).collect();
+        self.emit_deint_load_group(addr, channels, double, pc, &outs);
+        k
+    }
+
     fn emit_deint_load_group(
         &mut self,
         addr: Value,
@@ -4006,7 +4032,7 @@ impl<'a> Emitter<'a> {
         self.guest_eip = pc;
         let addr_r = self.gp(addr, U);
         let base = self.data_view();
-        self.asm.emit(add_ext(X, T, base, addr_r, Extend::Uxtw, 0));
+        self.host_address(T, base, addr_r);
         let arr = if double { Arr::D2 } else { Arr::S4 };
         self.site(false);
         self.asm
@@ -4087,7 +4113,7 @@ impl<'a> Emitter<'a> {
             }
             self.guest_eip = pc1;
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(ldp(size, Index::Offset, r1, r2, U, disp));
             Some(2)
@@ -4106,7 +4132,7 @@ impl<'a> Emitter<'a> {
             }
             self.guest_eip = pc1;
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(ldp_v(vsize, Index::Offset, r1, r2, U, disp));
             Some(2)
@@ -4186,7 +4212,7 @@ impl<'a> Emitter<'a> {
             self.commit_sse_fpsr();
             self.guest_eip = pc1;
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(stp(size, Index::Offset, r1, r2, U, disp));
             self.region = after2;
@@ -4204,7 +4230,7 @@ impl<'a> Emitter<'a> {
             let r1 = self.vr(val1, A);
             let r2 = self.vr(val2, B);
             let br = self.gp(base_val, U);
-            self.asm.emit(add_ext(X, U, base, br, Extend::Uxtw, 0));
+            self.host_address(U, base, br);
             self.site_with_pair(false, pair_second);
             self.asm.emit(stp_v(vsize, Index::Offset, r1, r2, U, disp));
             self.region = after2;

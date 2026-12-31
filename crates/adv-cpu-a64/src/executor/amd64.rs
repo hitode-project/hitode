@@ -37,6 +37,9 @@ mod offload;
 mod packed;
 #[cfg(native)]
 mod shadow;
+#[cfg(native)]
+#[cfg_attr(not(test), allow(dead_code))]
+mod ssa;
 #[cfg(all(native, test))]
 mod ssa_tests;
 #[cfg(native)]
