@@ -381,8 +381,6 @@ jobs:
     timeout-minutes: 90
     env:
       RUST_TARGET: x86_64-pc-windows-msvc
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'
     steps:
       - *checkout-tag
       - name: Check the tag against the workspace version
