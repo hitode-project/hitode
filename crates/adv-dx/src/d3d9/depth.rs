@@ -134,7 +134,7 @@ pub(super) fn create(
         return UNAVAILABLE;
     }
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let (pointer, _) = match make(env, device, width, height, format, Kind::Surface) {
         Ok(value) => value,
@@ -153,7 +153,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) 
     };
     let old = d.depth_stencil;
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let new = if pointer.is_null() {
         None
@@ -164,7 +164,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) 
         if r.device != owner || r.kind != Kind::Surface || r.depth.is_none() {
             return INVALID;
         }
-        com(env).identity::<Payload>(&env.sys.objects, pointer.addr())
+        com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
     };
     if old == new {
         return 0;

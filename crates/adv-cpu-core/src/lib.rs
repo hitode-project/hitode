@@ -36,6 +36,7 @@ pub mod integer;
 pub mod interpreter;
 #[doc(hidden)]
 pub mod memory;
+pub mod memory_access;
 pub mod native_region;
 #[doc(hidden)]
 pub mod perf_map;
@@ -69,6 +70,7 @@ pub mod spin;
 pub use engine::{Engine, EngineCounters, EngineOptions, ProfileSample};
 pub use host_features::HostFeatures;
 pub use memory::{EXEC, Memory, PAGE_SIZE, READ, WRITE};
+pub use memory_access::{Guest32, GuestMem, GuestMemExt, MemFault64};
 pub use state::{IndirectBranch, IndirectBranchKind, X87Pairs, X87Register, X87State};
 pub use timestamp::TSC_FREQ;
 pub use trap::ExecutionTrap;

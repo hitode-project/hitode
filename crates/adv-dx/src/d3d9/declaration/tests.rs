@@ -145,7 +145,7 @@ fn binding_replaces_the_fvf_and_set_fvf_releases_the_declaration() {
     assert_eq!(create(&mut env, this, GuestPtr::new(input), output), 0);
     let declaration = output.read(env.cpu).unwrap();
     let decl = com(&env)
-        .identity::<Payload>(&env.sys.objects, declaration)
+        .identity::<Payload>(&env.sys.objects, declaration.into())
         .unwrap();
     assert_eq!(fixed::set_fvf(&mut env, this, 0x144), 0);
     assert_eq!(set(&mut env, this, GuestPtr::new(declaration)), 0);

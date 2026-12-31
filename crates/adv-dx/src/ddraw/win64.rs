@@ -155,7 +155,7 @@ fn is_old(call: &mut Call<'_>, arguments: &[u64]) -> bool {
     let draw = &env.ext.get::<State>().draw;
     let object = draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, pointer));
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, pointer.into()));
     object.is_some_and(|object| object.version(pointer) < 4)
 }
 
@@ -254,7 +254,7 @@ fn locked(env: &Env<'_>, this: u32) -> Option<(u32, Loan)> {
     let row = surface.format.row_bytes(area.w);
     let loan = Loan {
         owner: SURFACES,
-        at: surface.row(area.x, area.y),
+        at: surface.row(area.x, area.y) as u32,
         length: area.h.checked_sub(1)? * surface.pitch + row,
         read: true,
         written: !readonly,
@@ -272,7 +272,7 @@ fn forget_unused(env: &mut Env<'_>) {
     let store = env.ext.get::<SurfaceStore>();
     let ids = env.ext.get::<State>().draw.surface_objects.keys();
     for surface in ids.filter_map(|&id| store.get(id)) {
-        let start = surface.row(0, 0);
+        let start = surface.row(0, 0) as u32;
         let area = start..=start.saturating_add(surface.pitch * surface.height);
         if surface.locked.is_some() {
             locked.push(area.clone());

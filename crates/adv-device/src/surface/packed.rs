@@ -52,11 +52,13 @@ impl Surface {
     }
     fn narrow_base(&self) -> Result<GuestAddr, String> {
         if self.pixels == 0 {
-            return Err("surface has no 32-bit pixel address".into());
+            return Err("surface has no pixel address".into());
         }
         let bytes = u64::from(self.pitch) * u64::from(self.height);
-        range32(address_from_u32(self.pixels), bytes)?;
-        Ok(address_from_u32(self.pixels))
+        self.pixels
+            .checked_add(bytes)
+            .ok_or_else(|| "surface pixel range overflows 64-bit guest space".to_string())?;
+        Ok(self.pixels)
     }
     pub fn read_pixels<'a>(
         &self,

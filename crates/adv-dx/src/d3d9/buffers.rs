@@ -117,25 +117,25 @@ unknown!(
     "IDirect3DIndexBuffer9::Release"
 );
 pub(super) fn buffer<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Buffer> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::Buffer(buffer) => Some(buffer),
         _ => None,
     }
 }
 /// End a lock whose caller never got its address.
 pub(super) fn drop_lock(env: &mut Env<'_>, pointer: u32) {
-    if let Some(Payload::Buffer(buffer)) = com(env).get_mut(&mut env.sys.objects, pointer) {
+    if let Some(Payload::Buffer(buffer)) = com(env).get_mut(&mut env.sys.objects, pointer.into()) {
         buffer.locks = buffer.locks.saturating_sub(1);
     }
 }
 pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let buffer = buffer(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 1).then_some(buffer.device)
 }
 pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let buffer = buffer(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 0).then_some(buffer.device)
 }
 pub(super) fn destroy(env: &mut Env<'_>, buffer: Buffer) {
@@ -172,7 +172,7 @@ fn create(
         return INVALID;
     }
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this)
+        .identity::<Payload>(&env.sys.objects, this.into())
         .filter(|_| super::device(env, this).is_some())
     else {
         return INVALID;
@@ -357,7 +357,8 @@ fn lock(
     }
     // Storage is guest memory, not a host slice. Draw snapshots have already
     // consumed earlier data, so DISCARD/NOOVERWRITE never race the GPU reader.
-    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this) else {
+    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+    else {
         return INVALID;
     };
     b.locks = locks;
@@ -366,7 +367,8 @@ fn lock(
     0
 }
 fn unlock(env: &mut Env<'_>, this: u32, kind: Kind) -> u32 {
-    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this) else {
+    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+    else {
         return INVALID;
     };
     if b.kind != kind {
@@ -422,12 +424,13 @@ pub(super) fn set_stream(
         return INVALID;
     };
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let new = if pointer.is_null() {
         None
     } else {
-        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr()) else {
+        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
+        else {
             return INVALID;
         };
         Some(new)
@@ -565,7 +568,8 @@ pub(super) fn set_stream_freq(
         }
         Ok(true) => {}
     }
-    let Some(Payload::Device(d)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Device(d)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     else {
         return INVALID;
     };
@@ -613,12 +617,13 @@ pub(super) fn set_indices_from(
         (hot.buffers.indices, hot.buffers.base_vertex)
     };
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let new = if pointer.is_null() {
         None
     } else {
-        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr()) else {
+        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
+        else {
             return INVALID;
         };
         Some(new)
@@ -749,7 +754,7 @@ pub(super) fn release_up_bindings(env: &mut Env<'_>, stream: Option<Id>, indices
 
 fn submit(env: &mut Env<'_>, this: u32, draw: fixed::Draw, up: Option<bool>) -> Outcome {
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this)
+        .identity::<Payload>(&env.sys.objects, this.into())
         .unwrap();
     if let Some(indexed) = up {
         clear_up_bindings(env, this, indexed);

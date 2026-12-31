@@ -18,7 +18,7 @@ fn unavailable_device(
     let Some(object) = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|object| matches!(object.kind, Kind::Device))
     else {
         return Outcome::Return(INVALID);
@@ -72,7 +72,7 @@ fn get_surface_from_dc(
     let Some(object) = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|object| matches!(object.kind, Kind::Device))
     else {
         return Outcome::Return(INVALID);
@@ -152,7 +152,7 @@ fn clipper_get_clip_list(
     let Some(object) = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
     else {
         return Outcome::Return(INVALID);
     };
@@ -265,7 +265,7 @@ fn clipper_is_clip_list_changed(
         .get::<State>()
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .is_some_and(|object| matches!(object.kind, Kind::Clipper));
     if !is_clipper || changed.addr() == 0 {
         return Outcome::Return(INVALID);
@@ -379,7 +379,7 @@ fn enum_surfaces(
     let draw = &env.ext.get::<State>().draw;
     let Some(object) = draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|object| matches!(object.kind, Kind::Device))
     else {
         return Outcome::Return(INVALID);
@@ -536,7 +536,7 @@ fn next_enumerated_surface(
         let pointer = value.pointer(version);
         let desc = state.draw.describe(store, sid, length, 0);
         if com
-            .add_ref::<ComState>(&mut env.sys.objects, pointer)
+            .add_ref::<ComState>(&mut env.sys.objects, pointer.into())
             .is_none()
         {
             return Outcome::Return(0x8007000e);
@@ -659,7 +659,7 @@ fn enum_attached_surfaces(
     };
     let (Some(sid), Some(object)) = (
         draw.surface_id(&env.sys.objects, this.addr()),
-        com.get::<ComState>(&env.sys.objects, this.addr()),
+        com.get::<ComState>(&env.sys.objects, this.addr().into()),
     ) else {
         return Outcome::Return(INVALID);
     };

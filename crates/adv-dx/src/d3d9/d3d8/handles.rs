@@ -57,7 +57,7 @@ pub(in crate::d3d9) fn release(env: &mut Env<'_>, handles: Handles) {
     }
     ids.extend(handles.pixel.into_values().map(|(id, _)| id));
     for token in handles.blocks {
-        ids.extend(com(env).identity::<Payload>(&env.sys.objects, token));
+        ids.extend(com(env).identity::<Payload>(&env.sys.objects, token.into()));
     }
     for id in ids {
         discard(env, id);
@@ -68,7 +68,7 @@ pub(super) fn release_blocks(env: &mut Env<'_>, this: GuestPtr<()>) {
         return;
     };
     for token in blocks {
-        if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token) {
+        if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token.into()) {
             discard(env, id);
         }
     }
@@ -81,7 +81,7 @@ fn discard(env: &mut Env<'_>, id: Id) {
 /// Trade the public reference a Direct3D 9 creation returned for an
 /// internal one, which holds no reference on the device.
 fn internalize(env: &mut Env<'_>, pointer: u32) -> Option<Id> {
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     if !com(env).retain_internal(&mut env.sys.objects, id) {
         super::super::release(env, pointer);
         return None;
@@ -493,7 +493,7 @@ fn delete_block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> u32 {
     if !handles(env, this).is_some_and(|h| h.blocks.remove(&token)) {
         return INVALID;
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token) {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token.into()) {
         discard(env, id);
     }
     0

@@ -20,7 +20,7 @@ impl Provider {
     }
 
     pub fn identity(&self, objects: &Objects, vf: u32) -> Option<Identity<StreamSlot>> {
-        objects.lookup_alias(self.namespace?, vf)
+        objects.lookup_alias(self.namespace?, u64::from(vf))
     }
 
     pub fn insert(&mut self, objects: &mut Objects, vf: u32, stream: Stream) -> bool {
@@ -30,7 +30,7 @@ impl Provider {
         self.namespace.is_some_and(|ns| {
             objects.insert_host_at(
                 ns,
-                vf,
+                u64::from(vf),
                 StreamSlot {
                     stream: Some(stream),
                 },
@@ -72,7 +72,7 @@ impl Provider {
         // An empty slot is exclusively borrowed by synchronous host work. It
         // must not be removed, nor have its resource budget lent to another open.
         self.get(objects, vf)?;
-        let object = objects.close_alias(self.namespace?, vf)??;
+        let object = objects.close_alias(self.namespace?, u64::from(vf))??;
         let Object::Host(value) = object else {
             unreachable!("typed codec alias must name a host slot")
         };

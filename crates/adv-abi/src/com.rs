@@ -49,9 +49,9 @@ pub type ComIdentity<T> = Identity<ComObject<T>>;
 /// Typed payload and interface metadata stored in `adv_machine::Objects`.
 pub struct ComObject<T: Any> {
     value: T,
-    canonical: u32,
-    interfaces: BTreeMap<Iid, u32>,
-    aliases: BTreeSet<u32>,
+    canonical: u64,
+    interfaces: BTreeMap<Iid, u64>,
+    aliases: BTreeSet<u64>,
     /// Device bindings retain storage without changing observable COM counts.
     internal: u32,
     /// Once queried, the observable interface set must remain static.
@@ -60,7 +60,7 @@ pub struct ComObject<T: Any> {
     guest: Option<GuestCounter>,
     /// Separately counted interface pointers. Every other alias shares the
     /// object's count.
-    separate: BTreeMap<u32, Count>,
+    separate: BTreeMap<u64, Count>,
 }
 
 /// One separately counted interface: a host count until guest counting.
@@ -104,7 +104,7 @@ impl<T: Any> ComObject<T> {
 /// these guest pointers with the allocator which originally created them.
 pub struct Destroyed<T> {
     pub value: T,
-    pub interfaces: Vec<u32>,
+    pub interfaces: Vec<u64>,
 }
 
 pub struct Released<T> {
@@ -143,7 +143,7 @@ impl Com {
     pub fn create<T: Any>(
         &self,
         objects: &mut Objects,
-        pointer: u32,
+        pointer: u64,
         iid: Iid,
         value: T,
     ) -> Option<ComIdentity<T>> {
@@ -156,7 +156,7 @@ impl Com {
         &self,
         objects: &mut Objects,
         layout: InterfaceLayout,
-        pointer: u32,
+        pointer: u64,
         iid: Iid,
         value: T,
     ) -> Option<ComIdentity<T>> {
@@ -182,12 +182,12 @@ impl Com {
         Some(id)
     }
 
-    pub fn identity<T: Any>(&self, objects: &Objects, pointer: u32) -> Option<ComIdentity<T>> {
+    pub fn identity<T: Any>(&self, objects: &Objects, pointer: u64) -> Option<ComIdentity<T>> {
         objects.lookup_alias(self.namespace, pointer)
     }
 
     /// Borrow the canonical guest interface without acquiring a COM reference.
-    pub fn canonical<T: Any>(&self, objects: &Objects, id: ComIdentity<T>) -> Option<u32> {
+    pub fn canonical<T: Any>(&self, objects: &Objects, id: ComIdentity<T>) -> Option<u64> {
         Some(self.object(objects, id)?.canonical)
     }
 
@@ -202,7 +202,7 @@ impl Com {
             .then_some(object)
     }
 
-    pub fn get<'a, T: Any>(&self, objects: &'a Objects, pointer: u32) -> Option<&'a T> {
+    pub fn get<'a, T: Any>(&self, objects: &'a Objects, pointer: u64) -> Option<&'a T> {
         let (_, object) = objects.resolve_alias::<ComObject<T>>(self.namespace, pointer)?;
         Some(&object.value)
     }
@@ -210,13 +210,13 @@ impl Com {
     pub fn resolve_alias<'a, T: Any>(
         &self,
         objects: &'a Objects,
-        pointer: u32,
+        pointer: u64,
     ) -> Option<(ComIdentity<T>, &'a T)> {
         let (id, object) = objects.resolve_alias::<ComObject<T>>(self.namespace, pointer)?;
         Some((id, &object.value))
     }
 
-    pub fn get_mut<'a, T: Any>(&self, objects: &'a mut Objects, pointer: u32) -> Option<&'a mut T> {
+    pub fn get_mut<'a, T: Any>(&self, objects: &'a mut Objects, pointer: u64) -> Option<&'a mut T> {
         let id = self.identity::<T>(objects, pointer)?;
         Some(&mut objects.owned_mut(id)?.value)
     }
@@ -245,7 +245,7 @@ impl Com {
         objects: &mut Objects,
         id: ComIdentity<T>,
         iid: Iid,
-        pointer: u32,
+        pointer: u64,
     ) -> bool {
         let Some(object) = self.object(objects, id) else {
             return false;
@@ -284,7 +284,7 @@ impl Com {
         objects: &mut Objects,
         id: ComIdentity<T>,
         iid: Iid,
-        pointer: u32,
+        pointer: u64,
     ) -> bool {
         let Some(object) = self.object(objects, id) else {
             return false;
@@ -422,9 +422,9 @@ impl Com {
     pub fn resolve_interface<T: Any>(
         &self,
         objects: &mut Objects,
-        pointer: u32,
+        pointer: u64,
         iid: Iid,
-    ) -> Result<u32, QueryError> {
+    ) -> Result<u64, QueryError> {
         let id = self
             .identity::<T>(objects, pointer)
             .ok_or(QueryError::InvalidObject)?;
@@ -446,9 +446,9 @@ impl Com {
     pub fn query<T: Any>(
         &self,
         objects: &mut Objects,
-        pointer: u32,
+        pointer: u64,
         iid: Iid,
-    ) -> Result<u32, QueryError> {
+    ) -> Result<u64, QueryError> {
         let target = self.resolve_interface::<T>(objects, pointer, iid)?;
         self.add_ref::<T>(objects, target)
             .ok_or(QueryError::ReferenceLimit)?;
@@ -456,7 +456,7 @@ impl Com {
     }
 
     /// Retain the count `pointer` belongs to and return that count.
-    pub fn add_ref<T: Any>(&self, objects: &mut Objects, pointer: u32) -> Option<u32> {
+    pub fn add_ref<T: Any>(&self, objects: &mut Objects, pointer: u64) -> Option<u32> {
         let id = self.identity::<T>(objects, pointer)?;
         let Some(count) = self.object(objects, id)?.separate.get(&pointer) else {
             return self.add_ref_identity(objects, id);
@@ -493,7 +493,7 @@ impl Com {
     }
 
     /// Release the count `pointer` belongs to. `references` is that count.
-    pub fn release<T: Any>(&self, objects: &mut Objects, pointer: u32) -> Option<Released<T>> {
+    pub fn release<T: Any>(&self, objects: &mut Objects, pointer: u64) -> Option<Released<T>> {
         let id = self.identity::<T>(objects, pointer)?;
         let total = self.references(objects, id)?;
         let Some(count) = self.object(objects, id)?.separate.get(&pointer) else {

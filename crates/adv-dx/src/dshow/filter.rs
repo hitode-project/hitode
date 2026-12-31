@@ -205,12 +205,12 @@ pub(super) fn create_filter(
     };
     let com = state(env).com;
     let result = match if super::vmr::supports(env, base, iid) {
-        com.query::<Obj>(&mut env.sys.objects, base, iid)
+        com.query::<Obj>(&mut env.sys.objects, base.into(), iid)
     } else {
         Err(adv_os::com::QueryError::NoInterface)
     } {
         Ok(pointer) => {
-            let _ = env.cpu.write_u32(output, pointer);
+            let _ = env.cpu.write_u32(output, pointer as u32);
             S_OK
         }
         Err(_) => E_NOINTERFACE,
@@ -410,7 +410,7 @@ pub(super) fn new_pin(
     );
     retain_internal(env, pin);
     let com = state(env).com;
-    let _ = com.release::<Obj>(&mut env.sys.objects, pin);
+    let _ = com.release::<Obj>(&mut env.sys.objects, pin.into());
     // Guest AddRef/Release use the same counter as the owning filter.
     let counter = env.cpu.read_u32(filter + 4).unwrap_or(0);
     for &face in &faces {

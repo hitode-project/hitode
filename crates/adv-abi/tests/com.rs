@@ -445,10 +445,10 @@ mod interface_headers {
                 [0, 1, 2].map(|i| interface(&mut m, layout, DATA + i * size));
             let objects = &mut m.sys.objects;
             let id = com
-                .create_with_layout(objects, layout, first, A, 7u32)
+                .create_with_layout(objects, layout, first.into(), A, 7u32)
                 .unwrap();
-            assert!(com.register_interface(objects, id, B, second));
-            assert!(com.register_separate(objects, id, C, separate));
+            assert!(com.register_interface(objects, id, B, second.into()));
+            assert!(com.register_separate(objects, id, C, separate.into()));
             assert!(com.enable_guest(&mut env(&mut m), id));
 
             for at in [first, second, separate] {
@@ -466,12 +466,15 @@ mod interface_headers {
             assert_eq!(m.cpu.read_u32(shared).unwrap(), 1);
             m.cpu.write_u32(shared, 2).unwrap();
             assert_eq!(
-                com.release::<u32>(&mut m.sys.objects, second)
+                com.release::<u32>(&mut m.sys.objects, second.into())
                     .unwrap()
                     .references,
                 1
             );
-            assert_eq!(com.add_ref::<u32>(&mut m.sys.objects, separate), Some(1));
+            assert_eq!(
+                com.add_ref::<u32>(&mut m.sys.objects, separate.into()),
+                Some(1)
+            );
             assert_eq!(m.cpu.read_u32(shared).unwrap(), 1);
         }
     }
@@ -517,9 +520,9 @@ mod interface_headers {
             let last = DATA + PAGE - 8;
             m.cpu.write(last, &VTABLE.to_le_bytes()).unwrap();
             let id = com
-                .create_with_layout(&mut m.sys.objects, layout, first, A, 7u32)
+                .create_with_layout(&mut m.sys.objects, layout, first.into(), A, 7u32)
                 .unwrap();
-            assert!(com.register_interface(&mut m.sys.objects, id, B, last));
+            assert!(com.register_interface(&mut m.sys.objects, id, B, last.into()));
             assert_eq!(com.enable_guest(&mut env(&mut m), id), enabled);
             let field = pointer(&m, layout, first + layout.counter_offset());
             assert_eq!(field != 0, enabled);
@@ -536,10 +539,10 @@ mod interface_headers {
             let parent_at = interface(&mut m, layout, DATA);
             let child_at = interface(&mut m, layout, DATA + layout.header_size());
             let parent = com
-                .create_with_layout(&mut m.sys.objects, layout, parent_at, A, 1u32)
+                .create_with_layout(&mut m.sys.objects, layout, parent_at.into(), A, 1u32)
                 .unwrap();
             let child = com
-                .create_with_layout(&mut m.sys.objects, layout, child_at, B, 2u32)
+                .create_with_layout(&mut m.sys.objects, layout, child_at.into(), B, 2u32)
                 .unwrap();
             assert!(com.enable_guest(&mut env(&mut m), parent));
             com.alias_guest(&mut env(&mut m), child, parent);
@@ -575,11 +578,11 @@ mod interface_headers {
     }
 
     #[test]
-    fn headers_must_end_below_4_gib() {
-        for (layout, last) in LAYOUTS.into_iter().zip([0xffff_fff8, 0xffff_fff0]) {
+    fn headers_must_fit_their_architecture_address_space() {
+        for (layout, last) in LAYOUTS.into_iter().zip([0xffff_fff8u64, u64::MAX - 15]) {
             let mut objects = adv_machine::Objects::default();
             let com = Com::new(&mut objects).unwrap();
-            let past = last + layout.pointer_size();
+            let past = last + u64::from(layout.pointer_size());
             let created = com.create_with_layout(&mut objects, layout, past, A, 7u32);
             assert!(created.is_none(), "{layout:?}");
             let id = com
@@ -589,22 +592,33 @@ mod interface_headers {
             assert!(!com.register_separate(&mut objects, id, C, past));
             assert_eq!(com.identity::<u32>(&objects, past), None);
         }
+        // Win64 headers above 4 GiB are admitted directly.
+        let mut objects = adv_machine::Objects::default();
+        let com = Com::new(&mut objects).unwrap();
+        let high = 0x1_0000_2000u64;
+        let id = com
+            .create_with_layout(&mut objects, InterfaceLayout::Win64, high, A, 9u32)
+            .unwrap();
+        assert_eq!(com.canonical(&objects, id), Some(high));
+        assert_eq!(com.get::<u32>(&objects, high), Some(&9));
     }
 
     #[test]
     fn wide_headers_have_a_key_only_when_the_object_table_admits_them() {
-        for (address, key) in [
-            (0x1000, Some(0x1000)),
-            (0xffff_fff0, Some(0xffff_fff0)),
-            (0, None),
-            (0x1004, None),
-            (0xffff_fff8, None),
-            // The low half of an address is not its key.
-            (0x1_0000_1000, None),
+        for (address, key32, key64) in [
+            (0x1000, Some(0x1000), Some(0x1000)),
+            (0xffff_fff0, Some(0xffff_fff0), Some(0xffff_fff0)),
+            (0, None, None),
+            (0x1004, None, None),
+            (0xffff_fff8, None, Some(0xffff_fff8)),
+            // The low half of an address is not its 32-bit key, while key64 admits it.
+            (0x1_0000_1000, None, Some(0x1_0000_1000)),
+            (u64::MAX - 7, None, None),
         ] {
             let interface = GuestPtr64::<Header64>::new(address);
-            assert_eq!(interface.key(), key, "{address:#x}");
-            if let Some(key) = key {
+            assert_eq!(interface.key(), key32, "{address:#x}");
+            assert_eq!(interface.key64(), key64, "{address:#x}");
+            if let Some(key) = key64 {
                 let mut objects = adv_machine::Objects::default();
                 let com = Com::new(&mut objects).unwrap();
                 let layout = InterfaceLayout::Win64;
@@ -660,5 +674,44 @@ mod interface_headers {
             interface.method(&space, 1),
             Err(MemoryError::AddressOverflow)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pure64_com_guest_counters_live_above_4_gib_without_win32_machine() {
+        use adv_cpu::GuestMemExt;
+        use adv_machine::{Clock, GuestVm, Services, amd64::Vm64};
+
+        let mut vm = Vm64::new(GuestAddressSpace::new(64));
+        let mut services = Services::new(Clock::virtual_time());
+        let com = Com::new(&mut services.objects).unwrap();
+
+        let header = vm.alloc_storage(16, 8).unwrap();
+        assert!(header >> 32 != 0);
+        vm.mem_mut().write_u64(header, VTABLE).unwrap();
+
+        let id = com
+            .create_with_layout(
+                &mut services.objects,
+                InterfaceLayout::Win64,
+                header,
+                A,
+                77u32,
+            )
+            .unwrap();
+        assert!(com.enable_guest_in(&mut vm, &mut services, id));
+
+        let counter_addr = vm.mem().read_u64(header + 8).unwrap();
+        assert!(counter_addr >> 32 != 0);
+        assert_eq!(vm.mem().read_u32(counter_addr).unwrap(), 1);
+        vm.mem_mut().write_u32(counter_addr, 3).unwrap();
+        assert_eq!(com.references(&services.objects, id), Some(3));
+        assert_eq!(
+            com.release::<u32>(&mut services.objects, header)
+                .unwrap()
+                .references,
+            2
+        );
+        assert_eq!(vm.mem().read_u32(counter_addr).unwrap(), 2);
     }
 }

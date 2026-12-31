@@ -207,13 +207,13 @@ pub(crate) fn surface(surface: &Surface) -> Store {
     let (bits, stride) = if surface.bottom_up {
         let last = surface
             .pixels
-            .wrapping_add((rows.max(1) - 1) as u32 * surface.pitch);
+            .wrapping_add(((rows.max(1) - 1) as u32 * surface.pitch).into());
         (last, -pitch)
     } else {
         (surface.pixels, pitch)
     };
     Store::Memory(Plane {
-        bits,
+        bits: bits as u32,
         stride,
         bpp: match surface.format {
             PixelFormat::Indexed4 => 4,

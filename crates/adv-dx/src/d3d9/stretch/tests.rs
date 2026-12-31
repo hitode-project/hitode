@@ -259,7 +259,7 @@ impl Fixture {
     pub(in crate::d3d9) fn pixels(&mut self, image: &Image) -> Vec<u8> {
         let mut e = env(&mut self.m);
         let owner = com(&e)
-            .identity::<Payload>(&e.sys.objects, self.device)
+            .identity::<Payload>(&e.sys.objects, self.device.into())
             .unwrap();
         let outcome = recording::barrier(&mut e, owner, recording::Reason::Readback, |_| {
             Outcome::Return(0)

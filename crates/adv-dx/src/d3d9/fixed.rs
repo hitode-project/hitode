@@ -193,7 +193,8 @@ pub(super) fn register(registry: &mut Registry) {
     }
 }
 pub(super) fn update_fixed(env: &mut Env<'_>, pointer: u32, setting: Result<Setting, u32>) -> u32 {
-    let Some(Payload::Device(d)) = com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)
+    let Some(Payload::Device(d)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, pointer.into())
     else {
         return INVALID;
     };
@@ -243,14 +244,14 @@ pub(super) fn set_fvf(env: &mut Env<'_>, this: GuestPtr<()>, fvf: u32) -> u32 {
     };
     let set_raw = |env: &mut Env<'_>, force: bool| {
         if let Some(Payload::Device(d)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
         {
             apply_fixed(d, Setting::Fvf(fvf), force);
         }
     };
     set_raw(env, false);
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     if let Some(code) = super::shaders::stateblocks::record_declaration(env, device, None) {
         if code == 0 {

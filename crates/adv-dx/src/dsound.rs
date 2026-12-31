@@ -748,7 +748,10 @@ impl Sound {
     }
 
     fn buffer<'a>(&self, objects: &'a Objects, pointer: u32) -> Option<&'a Buffer> {
-        self.com.get::<Object>(objects, pointer)?.buffer.as_ref()
+        self.com
+            .get::<Object>(objects, pointer.into())?
+            .buffer
+            .as_ref()
     }
 
     fn buffers<'a>(&'a self, objects: &'a Objects) -> impl Iterator<Item = &'a Buffer> {
@@ -1052,11 +1055,12 @@ fn activate_object(e: &mut Env<'_>, kind: Kind, iid: [u8; 16], output: u32) -> O
     // The requested interface takes the creation reference, so IUnknown
     // starts with its own count of one.
     let com = e.ext.get::<Sound>().com;
-    let target = com.query::<Object>(&mut e.sys.objects, ptr, iid);
+    let target = com.query::<Object>(&mut e.sys.objects, ptr.into(), iid);
     release(e, ptr);
     let Ok(target) = target else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
+    let target = target as u32;
     if let Err(error) = e.cpu.write_u32(output, target) {
         release(e, target);
         return Outcome::Fail(error.to_string());
@@ -1099,7 +1103,7 @@ fn notify(e: &mut Env<'_>, handles: Vec<u32>) -> Result<(), String> {
 }
 fn release(e: &mut Env<'_>, ptr: u32) -> u32 {
     let s = e.ext.get_mut::<Sound>();
-    let Some(released) = s.com.release::<Object>(&mut e.sys.objects, ptr) else {
+    let Some(released) = s.com.release::<Object>(&mut e.sys.objects, ptr.into()) else {
         return 0;
     };
     let Some(destroyed) = released.destroyed else {
@@ -1113,7 +1117,7 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     let primary = destroyed.value.primary;
     if primary != 0 {
         let com = e.ext.get::<Sound>().com;
-        if let Some(id) = com.identity::<Object>(&e.sys.objects, primary)
+        if let Some(id) = com.identity::<Object>(&e.sys.objects, primary.into())
             && let Some(Some(ended)) = com.release_internal(&mut e.sys.objects, id)
         {
             retire(e, ended);
@@ -1137,9 +1141,9 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     }
     // Retire later allocations first so failed creation restores the free-list head.
     let mut interfaces = destroyed.interfaces;
-    interfaces.sort_by_key(|pointer| *pointer == destroyed.value.pointer);
+    interfaces.sort_by_key(|pointer| *pointer == u64::from(destroyed.value.pointer));
     for pointer in interfaces {
-        free(e, pointer);
+        free(e, pointer as u32);
     }
 }
 /// An interface pointer whose method table is `INTERFACES[table]`.
@@ -1233,7 +1237,7 @@ fn object(
     };
     let Some(id) = com.create(
         &mut e.sys.objects,
-        ptr,
+        ptr.into(),
         iid,
         Object {
             notify,
@@ -1249,7 +1253,7 @@ fn object(
         return Ok(None);
     };
     if let Some(iid8) = iid8
-        && !com.register_interface(&mut e.sys.objects, id, iid8, ptr)
+        && !com.register_interface(&mut e.sys.objects, id, iid8, ptr.into())
     {
         for &(alias, _) in &aliases {
             free(e, alias);
@@ -1258,7 +1262,7 @@ fn object(
         return Ok(None);
     }
     for (at, &(alias, iid)) in aliases.iter().enumerate() {
-        if !com.register_separate(&mut e.sys.objects, id, iid, alias) {
+        if !com.register_separate(&mut e.sys.objects, id, iid, alias.into()) {
             // Registered aliases are released with the owner. A failed
             // registration leaves the remaining allocations outside the table
             // and the unpublished owner holds one ref.
@@ -1355,7 +1359,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         return Ok(hr);
     }
     let com = e.ext.get::<Sound>().com;
-    let Some(obj) = com.get::<Object>(&e.sys.objects, a) else {
+    let Some(obj) = com.get::<Object>(&e.sys.objects, a.into()) else {
         if name == "CreateSoundBuffer" {
             count_create_failure(e, CreateFailure::InvalidObject);
         }
@@ -1363,7 +1367,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     };
     let kind = obj.role(a);
     if name == "AddRef" {
-        return Ok(com.add_ref::<Object>(&mut e.sys.objects, a).unwrap_or(0));
+        return Ok(com
+            .add_ref::<Object>(&mut e.sys.objects, a.into())
+            .unwrap_or(0));
     }
     if name == "Release" {
         return Ok(release(e, a));
@@ -1372,8 +1378,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         e.cpu.write_u32(c, 0)?;
         let mut iid = [0; 16];
         e.cpu.read(b, &mut iid)?;
-        let ptr = match com.query::<Object>(&mut e.sys.objects, a, iid) {
-            Ok(ptr) => ptr,
+        let ptr = match com.query::<Object>(&mut e.sys.objects, a.into(), iid) {
+            Ok(ptr) => ptr as u32,
             Err(QueryError::NoInterface) => return Ok(NO_INTERFACE),
             Err(QueryError::ReferenceLimit) => return Ok(OUT_OF_MEMORY),
             Err(QueryError::InvalidObject) => return Ok(INVALID),
@@ -1399,7 +1405,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             if let Err(hr) = enumeration::check_playback_device(e, b) {
                 return Ok(hr);
             }
-            com.get_mut::<Object>(&mut e.sys.objects, a).unwrap().kind = Kind::Device {
+            com.get_mut::<Object>(&mut e.sys.objects, a.into())
+                .unwrap()
+                .kind = Kind::Device {
                 initialized: true,
                 version8,
             };
@@ -1473,7 +1481,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     described(e.cpu, fp)?
                 };
                 let level = com
-                    .get::<Object>(&e.sys.objects, a)
+                    .get::<Object>(&e.sys.objects, a.into())
                     .map_or(NORMAL, |o| o.level);
                 let len = match calls::buffer_length(e, version8, flags, len, &format) {
                     Ok(len) => len,
@@ -1527,7 +1535,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             }
             "SetSpeakerConfig" => Ok(if b & 0xff == 4 { 0 } else { UNSUPPORTED }),
             "Compact" => Ok(
-                if com.get::<Object>(&e.sys.objects, a).unwrap().level == NORMAL {
+                if com.get::<Object>(&e.sys.objects, a.into()).unwrap().level == NORMAL {
                     PRIORITY_NEEDED
                 } else {
                     0
@@ -1604,7 +1612,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     }
     let s = e.ext.get_mut::<Sound>();
     let buf = com
-        .get_mut::<Object>(&mut e.sys.objects, a)
+        .get_mut::<Object>(&mut e.sys.objects, a.into())
         .unwrap()
         .buffer
         .as_mut()
@@ -1746,7 +1754,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
 fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallError> {
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
     let com = e.ext.get::<Sound>().com;
-    let Some(id) = com.identity::<Object>(&e.sys.objects, parent) else {
+    let Some(id) = com.identity::<Object>(&e.sys.objects, parent.into()) else {
         return Ok(INVALID);
     };
     let primary = com
@@ -2935,7 +2943,8 @@ mod tests {
         m.cpu.read_u32(DATA + 132).unwrap()
     }
     fn advance(m: &mut Machine<JitCpu>, us: u64) {
-        m.sys.clock.advance_to(m.sys.clock.now_us() + us);
+        let now = m.sys.clock.now_us();
+        m.sys.clock.advance_to(now + us);
     }
 
     // spec: DEV-AUDIO-1, GFX-PACE-1
@@ -3792,7 +3801,7 @@ mod tests {
             m.ext
                 .get::<Sound>()
                 .com
-                .get::<Object>(&m.sys.objects, voice)
+                .get::<Object>(&m.sys.objects, voice.into())
                 .is_none()
         );
         assert!(
@@ -3841,7 +3850,7 @@ mod tests {
         let sound = m.ext.get::<Sound>();
         sound
             .com
-            .get_mut::<Object>(&mut m.sys.objects, b)
+            .get_mut::<Object>(&mut m.sys.objects, b.into())
             .unwrap()
             .buffer
             .as_mut()

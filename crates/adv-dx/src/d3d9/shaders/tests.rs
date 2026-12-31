@@ -57,7 +57,7 @@ fn bound_shader_can_retain_zero_public_object_and_get_function_is_bounded() {
     let (device, id, _, _) = super::super::tests::setup(&mut env);
     let pointer = shader_object(&mut env, device, VS, Stage::Vertex);
     let shader_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     assert_eq!(env.ext.get::<State>().shader_stats.vertex[4], 1);
     assert_eq!(
@@ -265,7 +265,7 @@ fn custom_stateblock_records_without_mutating_device_and_capture_keeps_subset() 
     let this = GuestPtr::new(device);
     let pointer = shader_object(&mut env, device, VS, Stage::Vertex);
     let shader_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     let input = GuestPtr::<u8>::new(alloc(&mut env, 32).unwrap());
     let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
@@ -358,7 +358,7 @@ fn reset_clears_shader_bindings_constants_and_recording_but_keeps_public_program
     let this = GuestPtr::new(device);
     let pointer = shader_object(&mut env, device, VS, Stage::Vertex);
     let shader_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(pointer)), 0);
     let input = GuestPtr::<u8>::new(alloc(&mut env, 16).unwrap());
@@ -468,9 +468,9 @@ fn typed_recording_keeps_buffers_alive_and_restores_fixed_sampler_and_bump_state
         ),
         0
     );
-    let buffer = output.read(env.cpu).unwrap();
+    let buffer: u32 = output.read(env.cpu).unwrap();
     let buffer_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, buffer)
+        .identity::<Payload>(&env.sys.objects, buffer.into())
         .unwrap();
     assert_eq!(stateblocks::begin(&mut env, GuestPtr::new(device)), 0);
     for (name, args) in [
@@ -660,13 +660,13 @@ fn failed_block_retain_rolls_back_partial_ownership_and_unchanged_capture_reuses
     let this = GuestPtr::new(device);
     let vertex = shader_object(&mut env, device, VS, Stage::Vertex);
     let vertex_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, vertex)
+        .identity::<Payload>(&env.sys.objects, vertex.into())
         .unwrap();
     assert_eq!(set_vertex(&mut env, this, GuestPtr::new(vertex)), 0);
     assert_eq!(release(&mut env, vertex), 0);
     let pixel = shader_object(&mut env, device, PS, Stage::Pixel);
     let pixel_id = com(&env)
-        .identity::<Payload>(&env.sys.objects, pixel)
+        .identity::<Payload>(&env.sys.objects, pixel.into())
         .unwrap();
     assert_eq!(set_pixel(&mut env, this, GuestPtr::new(pixel)), 0);
     let output = GuestPtr::new(alloc(&mut env, 4).unwrap());

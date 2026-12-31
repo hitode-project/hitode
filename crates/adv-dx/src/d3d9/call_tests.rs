@@ -698,7 +698,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
             thunk: 0,
         };
         let d = device(&env_now, this).unwrap();
-        let id_of = |ptr: u32| com(&env_now).identity::<Payload>(&env_now.sys.objects, ptr);
+        let id_of = |ptr: u32| com(&env_now).identity::<Payload>(&env_now.sys.objects, ptr.into());
         let hot = d.hot.borrow();
         assert_eq!(hot.shaders.vertex, id_of(vs));
         assert_eq!(hot.shaders.pixel, id_of(ps));
@@ -792,7 +792,9 @@ fn shared_bindings_transfer_repeated_slots_and_defer_final_release() {
     f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, out]);
     let block = f.m.cpu.read_u32(out).unwrap();
     let com = f.m.ext.get::<State>().com;
-    let id = com.identity::<Payload>(&f.m.sys.objects, tex).unwrap();
+    let id = com
+        .identity::<Payload>(&f.m.sys.objects, tex.into())
+        .unwrap();
     let counter = f.m.cpu.read_u32(tex + 4).unwrap();
     let limit = f.m.cpu.read_u32(counter + 4).unwrap();
     let invoke = |f: &mut Fixture, body: Body, a, b, c| {
@@ -833,7 +835,7 @@ fn shared_bindings_transfer_repeated_slots_and_defer_final_release() {
     );
     assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(1));
     f.okay("IDirect3DDevice9::SetTexture", &[d, 3, 0]);
-    assert_eq!(com.identity::<Payload>(&f.m.sys.objects, tex), None);
+    assert_eq!(com.identity::<Payload>(&f.m.sys.objects, tex.into()), None);
     assert_eq!(
         invoke(&mut f, direct::SET_TEXTURE, d, 0, tex),
         Err(Stop::Guest)

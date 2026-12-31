@@ -125,7 +125,7 @@ fn copy_body(
     scaler: Scaler,
 ) -> Outcome {
     let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| device(env, this.addr()).is_some())
     else {
         return Outcome::Return(INVALID);
@@ -219,10 +219,10 @@ fn copy_body(
         );
     }
     let source_id = com(env)
-        .identity::<Payload>(&env.sys.objects, source.addr())
+        .identity::<Payload>(&env.sys.objects, source.addr().into())
         .unwrap();
     let destination_id = com(env)
-        .identity::<Payload>(&env.sys.objects, destination.addr())
+        .identity::<Payload>(&env.sys.objects, destination.addr().into())
         .unwrap();
     if dst.container.is_some() && dst.desc.Usage & 1 == 0 {
         return unavailable(env, "texture destinations require render-target usage");
@@ -297,7 +297,7 @@ fn update_surface_body(
 ) -> Outcome {
     let prepared = (|| {
         let owner = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr())
+            .identity::<Payload>(&env.sys.objects, this.addr().into())
             .filter(|_| device(env, this.addr()).is_some())
             .ok_or(INVALID)?;
         let src = resources::resource(env, source.addr()).ok_or(INVALID)?;
@@ -363,7 +363,7 @@ fn update_surface_body(
             Some(container) => (container, Some(dst.level)),
             None => (
                 com(env)
-                    .identity::<Payload>(&env.sys.objects, destination.addr())
+                    .identity::<Payload>(&env.sys.objects, destination.addr().into())
                     .ok_or(INVALID)?,
                 None,
             ),
@@ -528,7 +528,7 @@ pub(super) fn fill(
     color: u32,
 ) -> Outcome {
     let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| device(env, this.addr()).is_some())
     else {
         return Outcome::Return(INVALID);
@@ -571,7 +571,7 @@ pub(super) fn fill(
         Some(container) => (container, Some(r.level)),
         None => (
             com(env)
-                .identity::<Payload>(&env.sys.objects, surface.addr())
+                .identity::<Payload>(&env.sys.objects, surface.addr().into())
                 .unwrap(),
             None,
         ),

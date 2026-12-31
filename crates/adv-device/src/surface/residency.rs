@@ -154,20 +154,8 @@ type LegacyImage = Image;
 #[cfg(not(feature = "gpu"))]
 type LegacyImage = ();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BackingAddr {
-    /// Storage fits inside the 32-bit guest window: `layout.pixels` is the
-    /// single source of truth, so direct 32-bit mutations to `layout.pixels`
-    /// stay authoritative and can never desync.
-    Narrow,
-    /// Storage starts at or crosses `2^32`: `layout.pixels` stays `0` so legacy
-    /// 32-bit pixel helpers reject it instead of aliasing low guest memory.
-    Wide(GuestAddr),
-}
-
 pub(super) struct Entry {
     pub(super) layout: Surface,
-    backing: BackingAddr,
     /// True when the current CPU storage came from `Surfaces::arena` rather
     /// than caller-owned external memory passed to `rebind` or `import_guest`.
     pub(super) arena_owned: bool,
@@ -180,20 +168,9 @@ pub(super) struct Entry {
 
 impl Entry {
     pub(super) fn software(pixels_addr: GuestAddr, mut layout: Surface, arena_owned: bool) -> Self {
-        let byte_len = u64::from(layout.pitch) * u64::from(layout.height);
-        let backing = match super::range32(pixels_addr, byte_len) {
-            Ok(addr32) => {
-                layout.pixels = addr32;
-                BackingAddr::Narrow
-            }
-            Err(_) => {
-                layout.pixels = 0;
-                BackingAddr::Wide(pixels_addr)
-            }
-        };
+        layout.pixels = pixels_addr;
         Self {
             layout,
-            backing,
             arena_owned,
             residency: Residency::cpu(),
             #[cfg(feature = "gpu")]
@@ -208,7 +185,6 @@ impl Entry {
         let depth = target.depth().cloned();
         Self {
             layout,
-            backing: BackingAddr::Narrow,
             arena_owned: false,
             residency: Residency::native(target.image),
             packed_color: [0; 4],
@@ -217,30 +193,17 @@ impl Entry {
     }
 
     pub(super) fn pixels_addr(&self) -> GuestAddr {
-        match self.backing {
-            BackingAddr::Narrow => super::address_from_u32(self.layout.pixels),
-            BackingAddr::Wide(addr) => addr,
-        }
+        self.layout.pixels
     }
 
-    pub(super) fn set_pixels(&mut self, pixels_addr: GuestAddr, byte_len: u64, arena_owned: bool) {
+    pub(super) fn set_pixels(&mut self, pixels_addr: GuestAddr, _byte_len: u64, arena_owned: bool) {
         self.arena_owned = arena_owned;
-        match super::range32(pixels_addr, byte_len) {
-            Ok(addr32) => {
-                self.layout.pixels = addr32;
-                self.backing = BackingAddr::Narrow;
-            }
-            Err(_) => {
-                self.layout.pixels = 0;
-                self.backing = BackingAddr::Wide(pixels_addr);
-            }
-        }
+        self.layout.pixels = pixels_addr;
     }
 
     #[cfg(feature = "gpu")]
     pub(super) fn clear_pixels(&mut self) {
         self.layout.pixels = 0;
-        self.backing = BackingAddr::Narrow;
         self.arena_owned = false;
     }
 
@@ -293,7 +256,6 @@ impl<P: Presenter> Surfaces<P> {
             let mut first = self.surfaces.remove(&pair[0]).unwrap();
             let second = self.surfaces.get_mut(&pair[1]).unwrap();
             std::mem::swap(&mut first.layout.pixels, &mut second.layout.pixels);
-            std::mem::swap(&mut first.backing, &mut second.backing);
             std::mem::swap(&mut first.arena_owned, &mut second.arena_owned);
             std::mem::swap(&mut first.residency, &mut second.residency);
             #[cfg(feature = "gpu")]

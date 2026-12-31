@@ -898,7 +898,8 @@ fn scan_line_guest_vtable_reports_progress_blank_and_invalid_outputs() {
                     Outcome::ExitThread(0)
                 });
                 let (mut m, this) = setup(jit, legacy, registry);
-                m.sys.clock.advance_to(m.sys.clock.now_us() + time);
+                let now = m.sys.clock.now_us();
+                m.sys.clock.advance_to(now + time);
                 let done = m.resolve_import("test", "done").unwrap();
                 let table = m.cpu.read_u32(this).unwrap();
                 let method = m.cpu.read_u32(table + 16 * 4).unwrap();
@@ -949,12 +950,12 @@ fn scan_line_polling_progresses_and_checks_device_state() {
     assert_eq!(query(&mut m, 0), 0x88760082);
     assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), 0xdeadbeef);
     let com = m.ext.get::<front::State>().draw.com.unwrap();
-    com.get_mut::<ComState>(&mut m.sys.objects, this)
+    com.get_mut::<ComState>(&mut m.sys.objects, this.into())
         .unwrap()
         .initialized = false;
     assert_eq!(query(&mut m, this), 0x800401f0);
     assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), 0xdeadbeef);
-    com.get_mut::<ComState>(&mut m.sys.objects, this)
+    com.get_mut::<ComState>(&mut m.sys.objects, this.into())
         .unwrap()
         .initialized = true;
     assert_eq!(query(&mut m, this), 0);
@@ -964,7 +965,8 @@ fn scan_line_polling_progresses_and_checks_device_state() {
     }
     assert!(m.cpu.read_u32(DATA + 32).unwrap() > first);
     m.ext.get_mut::<SurfaceStore>().height = 480;
-    m.sys.clock.advance_to(m.sys.clock.epoch_us + 8_333);
+    let epoch = m.sys.clock.epoch_us;
+    m.sys.clock.advance_to(epoch + 8_333);
     assert_eq!(query(&mut m, this), 0);
     assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), 240);
 }
@@ -1135,10 +1137,12 @@ fn timing_memory_and_caps_match_virtual_display_profile() {
         _ => panic!("synchronous authored call"),
     };
     assert_eq!(vblank(&mut m, 0), 0x80070057);
-    m.sys.clock.advance_to(m.sys.clock.epoch_us + 8_333);
+    let epoch = m.sys.clock.epoch_us;
+    m.sys.clock.advance_to(epoch + 8_333);
     assert_eq!(vblank(&mut m, DATA + 16), 0);
     assert_eq!(m.cpu.read_u32(DATA + 16).unwrap(), 0);
-    m.sys.clock.advance_to(m.sys.clock.epoch_us + 16_650);
+    let epoch = m.sys.clock.epoch_us;
+    m.sys.clock.advance_to(epoch + 16_650);
     assert_eq!(vblank(&mut m, DATA + 16), 0);
     assert_eq!(m.cpu.read_u32(DATA + 16).unwrap(), 1);
     m.ext.get_mut::<front::State>().provider.vsync = |_| {

@@ -123,7 +123,7 @@ pub(super) fn create_offscreen(
         return Outcome::Return(OUT_OF_MEMORY);
     };
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let Some((pointer, _)) = resources::make(
         env,
@@ -225,7 +225,7 @@ pub(super) fn lock_internal(
         return Outcome::Return(INVALID);
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let selected = Lock {
         rectangle,
@@ -659,7 +659,7 @@ pub(super) fn lockable_back_buffer(env: &Env<'_>, pointer: u32, r: &Resource) ->
     }
     match r.back_buffer {
         Some(resources::BackBuffer::Implicit) => {
-            let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+            let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer.into()) else {
                 return false;
             };
             matches!(com(env).get_identity(&env.sys.objects, r.device),
@@ -743,7 +743,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
         return Outcome::Return(INVALID);
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     if r.desc.Pool >= 2 || lock.flags & 0x10 != 0 {
         if lock.flags & 0x10 != 0
@@ -1038,11 +1038,11 @@ fn read_target(
     }) {
         return outcome;
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, source.addr()) {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, source.addr().into()) {
         recording::trace::readback(env, id);
     }
-    if let Some(owner) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
-        && let Some(surface) = com(env).identity::<Payload>(&env.sys.objects, source.addr())
+    if let Some(owner) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
+        && let Some(surface) = com(env).identity::<Payload>(&env.sys.objects, source.addr().into())
         && recording::observes(env, owner, surface)
     {
         return recording::barrier(env, owner, recording::Reason::Readback, move |env| {
@@ -1050,7 +1050,7 @@ fn read_target(
         });
     }
     let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| device(env, this.addr()).is_some())
     else {
         return Outcome::Return(INVALID);
@@ -1093,7 +1093,7 @@ fn read_target(
         return Outcome::Return(INVALID);
     };
     let source = com(env)
-        .identity::<Payload>(&env.sys.objects, source.addr())
+        .identity::<Payload>(&env.sys.objects, source.addr().into())
         .unwrap();
     enqueue_readback(
         env,
@@ -1129,7 +1129,7 @@ fn enqueue_readback(
     }
     let pointer = destination.addr();
     let destination = com(env)
-        .identity::<Payload>(&env.sys.objects, destination.addr())
+        .identity::<Payload>(&env.sys.objects, destination.addr().into())
         .unwrap();
     let destination = resources::binding_owner(env, destination);
     let event = match retain_transfer(env, owner, destination) {
@@ -1174,7 +1174,7 @@ pub(super) fn settle(
     if state.transfers.iter().all(|t| !t.detached) {
         return None;
     }
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     let id = resources::binding_owner(env, id);
     let event = env
         .ext
@@ -1557,7 +1557,7 @@ pub(super) fn front(
         return Outcome::Return(INVALID);
     }
     let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| device(env, this.addr()).is_some())
     else {
         return Outcome::Return(INVALID);

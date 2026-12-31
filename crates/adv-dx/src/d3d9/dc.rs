@@ -34,7 +34,7 @@ pub(super) fn register(registry: &mut Registry) {
 pub(super) fn leased(env: &Env<'_>, r: &Resource) -> bool {
     let owner = r
         .container
-        .or_else(|| com(env).identity::<Payload>(&env.sys.objects, r.pointer));
+        .or_else(|| com(env).identity::<Payload>(&env.sys.objects, r.pointer.into()));
     owner.is_some_and(|owner| env.ext.get::<State>().dcs.iter().any(|l| l.owner == owner))
 }
 
@@ -67,7 +67,7 @@ fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> Outcome 
         return Outcome::Return(INVALID);
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let owner = resources::binding_owner(env, id);
     if let Some(Payload::Resource(parent)) = com(env).get_identity(&env.sys.objects, owner)

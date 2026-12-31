@@ -502,7 +502,9 @@ fn an_output_that_cannot_be_returned_is_not_retained() {
 
 fn references(env: &Env<'_>, this: u32) -> u32 {
     let com = env.ext.get::<State>().com;
-    let identity = com.identity::<Object>(&env.sys.objects, this).unwrap();
+    let identity = com
+        .identity::<Object>(&env.sys.objects, this.into())
+        .unwrap();
     com.references(&env.sys.objects, identity).unwrap()
 }
 

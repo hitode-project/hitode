@@ -21,11 +21,11 @@ fn handler(env: &mut Env<'_>) -> Outcome {
     let pointer = env.arg(0);
     if env.sys.thunks.get(env.thunk).name.ends_with("::AddRef") {
         Outcome::Return(
-            com.add_ref::<u32>(&mut env.sys.objects, pointer)
+            com.add_ref::<u32>(&mut env.sys.objects, pointer.into())
                 .unwrap_or(0),
         )
     } else {
-        let Some(result) = com.release::<u32>(&mut env.sys.objects, pointer) else {
+        let Some(result) = com.release::<u32>(&mut env.sys.objects, pointer.into()) else {
             return Outcome::Return(0);
         };
         if result.destroyed.is_some() {
@@ -74,8 +74,10 @@ fn run(
     let context = m.spawn("reference caller", CODE, &[], 65536).unwrap();
     m.sys.current = context;
     let com = Com::new(&mut m.sys.objects).unwrap();
-    let id = com.create(&mut m.sys.objects, DATA, [1; 16], 7u32).unwrap();
-    assert!(com.register_interface(&mut m.sys.objects, id, [2; 16], DATA + 16));
+    let id = com
+        .create(&mut m.sys.objects, DATA.into(), [1; 16], 7u32)
+        .unwrap();
+    assert!(com.register_interface(&mut m.sys.objects, id, [2; 16], (DATA + 16).into()));
     m.ext.insert(State { com, destroyed: 0 });
     if guest {
         let mut env = Env {
@@ -88,12 +90,13 @@ fn run(
         assert!(com.enable_guest(&mut env, id));
     }
     assert_eq!(
-        com.query::<u32>(&mut m.sys.objects, DATA, [2; 16]).unwrap(),
-        DATA + 16
+        com.query::<u32>(&mut m.sys.objects, DATA.into(), [2; 16])
+            .unwrap(),
+        u64::from(DATA + 16)
     );
     assert_eq!(com.references(&m.sys.objects, id), Some(2));
     assert_eq!(
-        com.release::<u32>(&mut m.sys.objects, DATA + 16)
+        com.release::<u32>(&mut m.sys.objects, (DATA + 16).into())
             .unwrap()
             .references,
         1
@@ -154,7 +157,7 @@ fn run(
     } else {
         assert_eq!(m.ext.get::<State>().destroyed, 1);
     }
-    assert!(com.get::<u32>(&m.sys.objects, DATA).is_none());
+    assert!(com.get::<u32>(&m.sys.objects, DATA.into()).is_none());
     if guest && ["dsound.dll", "quartz.dll"].contains(&module) {
         assert!(m.sys.audio_called_after(context, u64::MAX));
     }
@@ -211,7 +214,9 @@ fn shared_public_count_limits_refuse_extra_owners_and_aliases_without_mutation()
     m.cpu.map(DATA, 4096, Prot::RW).unwrap();
     let context = m.spawn("count limit", PARK_ADDR, &[], 65536).unwrap();
     let com = Com::new(&mut m.sys.objects).unwrap();
-    let id = com.create(&mut m.sys.objects, DATA, [1; 16], 7u32).unwrap();
+    let id = com
+        .create(&mut m.sys.objects, DATA.into(), [1; 16], 7u32)
+        .unwrap();
     let mut env = Env {
         context,
         cpu: &mut m.cpu,
@@ -224,13 +229,13 @@ fn shared_public_count_limits_refuse_extra_owners_and_aliases_without_mutation()
     let limit = m.cpu.read_u32(address + 4).unwrap();
     m.cpu.write_u32(address, limit).unwrap();
     let owners = m.sys.objects.strong_count(id);
-    assert_eq!(com.add_ref::<u32>(&mut m.sys.objects, DATA), None);
+    assert_eq!(com.add_ref::<u32>(&mut m.sys.objects, DATA.into()), None);
     assert!(!com.retain_internal(&mut m.sys.objects, id));
-    assert!(!com.register_interface(&mut m.sys.objects, id, [2; 16], DATA + 16));
+    assert!(!com.register_interface(&mut m.sys.objects, id, [2; 16], (DATA + 16).into()));
     assert_eq!(com.references(&m.sys.objects, id), Some(limit));
     assert_eq!(m.sys.objects.strong_count(id), owners);
     assert_eq!(
-        com.release::<u32>(&mut m.sys.objects, DATA)
+        com.release::<u32>(&mut m.sys.objects, DATA.into())
             .unwrap()
             .references,
         limit - 1
@@ -238,7 +243,7 @@ fn shared_public_count_limits_refuse_extra_owners_and_aliases_without_mutation()
     assert_eq!(m.cpu.read_u32(address).unwrap(), limit - 1);
     m.cpu.write_u32(address, 1).unwrap();
     assert_eq!(
-        com.release::<u32>(&mut m.sys.objects, DATA)
+        com.release::<u32>(&mut m.sys.objects, DATA.into())
             .unwrap()
             .destroyed
             .unwrap()

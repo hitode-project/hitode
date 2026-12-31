@@ -76,7 +76,7 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
         match method {
             "CreatePalette" => {
                 memory.arg_put_u32(args[3], 0)?;
-                if !matches!(com.get::<ComState>(objects, args[0]), Some(owner) if matches!(owner.kind, Kind::Device) && owner.initialized)
+                if !matches!(com.get::<ComState>(objects, args[0].into()), Some(owner) if matches!(owner.kind, Kind::Device) && owner.initialized)
                 {
                     return Ok(INVALID);
                 }
@@ -94,7 +94,7 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                     entries,
                 };
                 let pointer = draw.alloc_interface(store, draw.palette_table, memory)?;
-                if com.create(objects, pointer, IID, palette).is_none() {
+                if com.create(objects, pointer.into(), IID, palette).is_none() {
                     draw.free_interface(store, pointer);
                     return Ok(OUT_OF_MEMORY);
                 }
@@ -109,7 +109,7 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                 if palette == 0 {
                     return Ok(0x8876023c);
                 }
-                com.add_ref::<Palette>(objects, palette);
+                com.add_ref::<Palette>(objects, palette.into());
             }
             "SetPalette" => {
                 let Some(sid) = draw.surface_id(objects, args[0]) else {
@@ -122,7 +122,7 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                 let colors = if pointer == 0 {
                     vec![[0, 0, 0, 255]; 256]
                 } else {
-                    let Some(palette) = com.get::<Palette>(objects, pointer) else {
+                    let Some(palette) = com.get::<Palette>(objects, pointer.into()) else {
                         return Ok(INVALID);
                     };
                     convert(&palette.entries)
@@ -131,7 +131,7 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                 let previous = if pointer == 0 {
                     draw.surface_palettes.remove(&sid)
                 } else {
-                    com.add_ref::<Palette>(objects, pointer);
+                    com.add_ref::<Palette>(objects, pointer.into());
                     draw.surface_palettes.insert(sid, pointer)
                 };
                 if let Some(previous) = previous {
@@ -159,17 +159,17 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
             0 => {
                 memory.arg_put_u32(args[2], 0)?;
                 let iid = memory.arg_read(args[1], 16)?.as_ref().try_into().unwrap();
-                match com.query::<Palette>(objects, this, iid) {
-                    Ok(pointer) => memory.arg_put_u32(args[2], pointer)?,
+                match com.query::<Palette>(objects, this.into(), iid) {
+                    Ok(pointer) => memory.arg_put_u32(args[2], pointer as u32)?,
                     Err(QueryError::NoInterface) => return Ok(0x80004002),
                     Err(QueryError::ReferenceLimit) => return Ok(OUT_OF_MEMORY),
                     Err(QueryError::InvalidObject) => return Ok(INVALID),
                 }
             }
-            1 => return Ok(com.add_ref::<Palette>(objects, this).unwrap_or(0)),
+            1 => return Ok(com.add_ref::<Palette>(objects, this.into()).unwrap_or(0)),
             2 => return Ok(release(draw, objects, store, this)),
             3..=6 => {
-                let Some(palette) = com.get_mut::<Palette>(objects, this) else {
+                let Some(palette) = com.get_mut::<Palette>(objects, this.into()) else {
                     return Ok(INVALID);
                 };
                 match slot {
@@ -232,7 +232,7 @@ pub(in crate::ddraw) fn release(
 ) -> u32 {
     let released = draw
         .com
-        .and_then(|com| com.release::<Palette>(objects, pointer));
+        .and_then(|com| com.release::<Palette>(objects, pointer.into()));
     let Some(released) = released else {
         return 0;
     };

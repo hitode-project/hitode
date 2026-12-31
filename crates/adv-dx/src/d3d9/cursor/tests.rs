@@ -63,7 +63,7 @@ fn system_memory_cursor_request_fails_without_retaining_or_discarding_pixels() {
     );
     let surface = env.cpu.read_u32(output).unwrap();
     let identity = com(&env)
-        .identity::<Payload>(&env.sys.objects, surface)
+        .identity::<Payload>(&env.sys.objects, surface.into())
         .unwrap();
     assert_eq!(env.sys.objects.object_count(), before + 1);
     assert_eq!(
@@ -144,7 +144,7 @@ fn cursor_validates_interface_owner_dimensions_format_and_hotspot() {
     };
     let (pointer, owner, surface, id) = super::super::tests::setup(&mut env);
     let factory = device(&env, pointer).unwrap().factory;
-    let factory_pointer = com(&env).canonical(&env.sys.objects, factory).unwrap();
+    let factory_pointer = com(&env).canonical(&env.sys.objects, factory).unwrap() as u32;
     if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
         r.desc.Format = 21;
         r.desc.Width = 32;

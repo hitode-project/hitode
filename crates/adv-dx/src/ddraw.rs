@@ -959,7 +959,9 @@ impl DirectDraw {
             && let Some(value) = com.get_identity(objects, identity)
         {
             let pointer = value.pointer(version);
-            return Ok(com.add_ref::<ComState>(objects, pointer).map(|_| pointer));
+            return Ok(com
+                .add_ref::<ComState>(objects, pointer.into())
+                .map(|_| pointer));
         }
         let vtable = if matches!(kind, Kind::Clipper) {
             if let Some(table) = self.clipper_vtable {
@@ -1060,7 +1062,7 @@ impl DirectDraw {
             d3d_device_faces: [0; 2],
             versions: layouts.iter().map(|&(v, _, p)| (v, p)).collect(),
         };
-        let Some(identity) = com.create(objects, canonical, initial_iid, value) else {
+        let Some(identity) = com.create(objects, canonical.into(), initial_iid, value) else {
             for p in pointers {
                 self.free_interface(surfaces, p);
             }
@@ -1069,7 +1071,7 @@ impl DirectDraw {
         if !layouts
             .into_iter()
             .filter(|&(_, _, p)| p != canonical)
-            .all(|(_, iid, p)| com.register_separate(objects, identity, iid, p))
+            .all(|(_, iid, p)| com.register_separate(objects, identity, iid, p.into()))
         {
             com.release_identity(objects, identity);
             for p in pointers {
@@ -1138,15 +1140,16 @@ impl DirectDraw {
             return Ok(0x8007000e);
         };
         let com = self.com.unwrap();
-        com.get_mut::<ComState>(objects, pointer)
+        com.get_mut::<ComState>(objects, pointer.into())
             .unwrap()
             .initialized = false;
         // The requested version takes the creation reference.
-        let target = com.query::<ComState>(objects, pointer, iid);
+        let target = com.query::<ComState>(objects, pointer.into(), iid);
         self.release_com(objects, surfaces, pointer);
         let Ok(target) = target else {
             return Ok(0x8007000e);
         };
+        let target = target as u32;
         if let Err(error) = m.arg_put_u32(output, target) {
             self.release_com(objects, surfaces, target);
             return Err(error);
@@ -1173,7 +1176,7 @@ impl DirectDraw {
     }
 
     fn surface_id(&self, objects: &Objects, object: u32) -> Option<u32> {
-        match self.com?.get::<ComState>(objects, object)?.kind {
+        match self.com?.get::<ComState>(objects, object.into())?.kind {
             Kind::Surface(id) => Some(id),
             Kind::Device | Kind::Clipper => None,
         }
@@ -1188,11 +1191,12 @@ impl DirectDraw {
         let Some(com) = self.com else {
             return 0;
         };
-        let identity = com.identity::<ComState>(objects, pointer);
-        let Some(released) = com.release::<ComState>(objects, pointer) else {
+        let identity = com.identity::<ComState>(objects, pointer.into());
+        let Some(released) = com.release::<ComState>(objects, pointer.into()) else {
             return 0;
         };
         if let Some(destroyed) = released.destroyed {
+            let interfaces32: Vec<u32> = destroyed.interfaces.iter().map(|&p| p as u32).collect();
             #[cfg(feature = "gpu")]
             if self.d3d.is_some() && matches!(destroyed.value.kind, Kind::Surface(_)) {
                 d3d::release_surface(
@@ -1200,10 +1204,10 @@ impl DirectDraw {
                     objects,
                     surfaces,
                     destroyed.value.d3d_device_faces,
-                    &destroyed.interfaces,
+                    &interfaces32,
                 );
             }
-            for pointer in destroyed.interfaces {
+            for pointer in interfaces32 {
                 self.free_interface(surfaces, pointer);
                 self.clipper_windows.remove(&pointer);
                 self.clipper_origins.remove(&pointer);
@@ -1522,7 +1526,7 @@ impl DirectDraw {
         let Some(com) = self.com else {
             return Ok(INVALID);
         };
-        let Some(object) = com.get::<ComState>(objects, a[0]) else {
+        let Some(object) = com.get::<ComState>(objects, a[0].into()) else {
             return Ok(INVALID);
         };
         let kind = object.kind;
@@ -1547,7 +1551,9 @@ impl DirectDraw {
                 } else if a[1] != 0 {
                     UNSUPPORTED
                 } else {
-                    com.get_mut::<ComState>(objects, a[0]).unwrap().initialized = true;
+                    com.get_mut::<ComState>(objects, a[0].into())
+                        .unwrap()
+                        .initialized = true;
                     0
                 }
             }
@@ -1564,9 +1570,9 @@ impl DirectDraw {
                         Err(hr) => Ok(hr),
                     };
                 }
-                match com.query::<ComState>(objects, a[0], iid) {
+                match com.query::<ComState>(objects, a[0].into(), iid) {
                     Ok(pointer) => {
-                        m.arg_put_u32(a[2], pointer)?;
+                        m.arg_put_u32(a[2], pointer as u32)?;
                         0
                     }
                     Err(QueryError::NoInterface) => 0x80004002,
@@ -1574,7 +1580,7 @@ impl DirectDraw {
                     Err(QueryError::InvalidObject) => INVALID,
                 }
             }
-            api::ADDREF => com.add_ref::<ComState>(objects, a[0]).unwrap_or(0),
+            api::ADDREF => com.add_ref::<ComState>(objects, a[0].into()).unwrap_or(0),
             api::RELEASE => self.release_com(objects, surfaces, a[0]),
             api::COOPERATIVE => {
                 if !matches!(kind, Kind::Device) {
@@ -1586,7 +1592,9 @@ impl DirectDraw {
                     if a[1] == 0 {
                         return Ok(INVALID);
                     }
-                    com.get_mut::<ComState>(objects, a[0]).unwrap().focus_window = a[1];
+                    com.get_mut::<ComState>(objects, a[0].into())
+                        .unwrap()
+                        .focus_window = a[1];
                     0
                 } else if a[2] & 0x11 == 0x11
                     // DDSCL_NORMAL, alone or with DDSCL_FULLSCREEN, ALLOWREBOOT,
@@ -1595,7 +1603,7 @@ impl DirectDraw {
                         && a[2] & !(8 | 1 | 2 | 4 | 0x400 | 0x800 | 0x1000) == 0)
                 {
                     let exclusive = a[2] & 0x11 == 0x11;
-                    let device_state = com.get_mut::<ComState>(objects, a[0]).unwrap();
+                    let device_state = com.get_mut::<ComState>(objects, a[0].into()).unwrap();
                     device_state.focus_window = a[1];
                     // DDSCL_NOWINDOWCHANGES leaves placement to the application.
                     device_state.mode_window =
@@ -1794,7 +1802,7 @@ impl DirectDraw {
                 };
                 // Nobody has a reference that cannot be handed out.
                 m.arg_put_u32(a[1], 0)?;
-                com.add_ref::<ComState>(objects, clipper);
+                com.add_ref::<ComState>(objects, clipper.into());
                 m.arg_put_u32(a[1], clipper)?;
                 0
             }
@@ -1804,12 +1812,12 @@ impl DirectDraw {
                 };
                 if a[1] != 0
                     && !com
-                        .get::<ComState>(objects, a[1])
+                        .get::<ComState>(objects, a[1].into())
                         .is_some_and(|o| matches!(o.kind, Kind::Clipper))
                 {
                     return Ok(INVALID);
                 }
-                if a[1] != 0 && com.add_ref::<ComState>(objects, a[1]).is_none() {
+                if a[1] != 0 && com.add_ref::<ComState>(objects, a[1].into()).is_none() {
                     return Ok(0x8007000e);
                 }
                 if let Some(old) = self.surface_clippers.remove(&sid) {
@@ -1852,7 +1860,7 @@ impl DirectDraw {
                         display.requested = mode;
                         front::modes::set_current(surfaces, mode);
                         if requested_changed {
-                            com.get_mut::<ComState>(objects, a[0])
+                            com.get_mut::<ComState>(objects, a[0].into())
                                 .unwrap()
                                 .changed_exclusive_mode = true;
                         }
@@ -2023,7 +2031,7 @@ impl DirectDraw {
                     primary
                 } else if d.flags & DDSD_LPSURFACE != 0 {
                     let memory = adv_device::surface::Surface {
-                        pixels: d.memory,
+                        pixels: u64::from(d.memory),
                         width: d.width,
                         height: d.height,
                         pitch: d.pitch,
@@ -2068,11 +2076,11 @@ impl DirectDraw {
                 }
                 // Surfaces from DirectDraw4 and 7 keep their creator alive.
                 if version >= 4 {
-                    if com.add_ref::<ComState>(objects, a[0]).is_none() {
+                    if com.add_ref::<ComState>(objects, a[0].into()).is_none() {
                         self.release_com(objects, surfaces, p);
                         return Ok(0x8007000e);
                     }
-                    com.get_mut::<ComState>(objects, p).unwrap().creator = a[0];
+                    com.get_mut::<ComState>(objects, p.into()).unwrap().creator = a[0];
                 }
                 let built = self.build_chain(
                     objects,
@@ -2130,7 +2138,7 @@ impl DirectDraw {
                 };
                 let p = surfaces
                     .cpu_access(sid, rect, access, m)?
-                    .row(rect.x, rect.y);
+                    .row(rect.x, rect.y) as u32;
                 m.arg_write(a[2], &self.describe(surfaces, sid, len, p))?;
                 surfaces.get_mut(sid).unwrap().locked = Some((rect, readonly));
                 surfaces.stats.locks += 1;
@@ -2144,7 +2152,7 @@ impl DirectDraw {
                     return Ok(NOT_LOCKED);
                 };
                 if a[1] != 0
-                    && a[1] != surfaces[sid].row(locked.x, locked.y)
+                    && u64::from(a[1]) != surfaces[sid].row(locked.x, locked.y)
                     && rect(surfaces, sid, a[1], m).ok() != Some(locked)
                 {
                     return Ok(INVALID);
@@ -2275,7 +2283,7 @@ impl DirectDraw {
                 };
                 match com.query::<ComState>(objects, canonical, iid) {
                     Ok(pointer) => {
-                        m.arg_put_u32(a[1], pointer)?;
+                        m.arg_put_u32(a[1], pointer as u32)?;
                         0
                     }
                     Err(QueryError::ReferenceLimit) => 0x8007000e,
@@ -2491,7 +2499,7 @@ impl DirectDraw {
                         CANNOT_ATTACH
                     });
                 }
-                if com.add_ref::<ComState>(objects, a[1]).is_none() {
+                if com.add_ref::<ComState>(objects, a[1].into()).is_none() {
                     return Ok(0x8007000e);
                 }
                 self.attachments.entry(sid).or_default().push((child, a[1]));
@@ -2861,11 +2869,13 @@ impl DirectDraw {
                     return Ok(0x8007000e);
                 };
                 if version >= 4 {
-                    if com.add_ref::<ComState>(objects, a[0]).is_none() {
+                    if com.add_ref::<ComState>(objects, a[0].into()).is_none() {
                         self.release_com(objects, surfaces, dup);
                         return Ok(0x8007000e);
                     }
-                    com.get_mut::<ComState>(objects, dup).unwrap().creator = a[0];
+                    com.get_mut::<ComState>(objects, dup.into())
+                        .unwrap()
+                        .creator = a[0];
                 }
                 m.arg_put_u32(a[2], dup)?;
                 0

@@ -590,11 +590,11 @@ impl Table {
     }
 
     pub fn get(self, objects: &Objects, pointer: u32) -> Option<&Object> {
-        self.com.get(objects, pointer)
+        self.com.get(objects, pointer.into())
     }
 
     pub fn get_mut(self, objects: &mut Objects, pointer: u32) -> Option<&mut Object> {
-        self.com.get_mut(objects, pointer)
+        self.com.get_mut(objects, pointer.into())
     }
 
     pub fn attach_device(
@@ -730,9 +730,15 @@ impl Table {
         face: u32,
         interfaces: &[Iid],
     ) -> Result<(), Error> {
-        let identity = self.com.identity::<Object>(objects, pointer).unwrap();
+        let identity = self
+            .com
+            .identity::<Object>(objects, pointer.into())
+            .unwrap();
         let (&first, rest) = interfaces.split_first().unwrap();
-        if !self.com.register_interface(objects, identity, first, face) {
+        if !self
+            .com
+            .register_interface(objects, identity, first, face.into())
+        {
             return Err(Error::Exhausted);
         }
         self.name_face(objects, identity, face, rest);
@@ -748,7 +754,10 @@ impl Table {
         interfaces: &[Iid],
     ) {
         for &iid in interfaces {
-            assert!(self.com.register_interface(objects, identity, iid, face));
+            assert!(
+                self.com
+                    .register_interface(objects, identity, iid, face.into())
+            );
         }
     }
 
@@ -795,9 +804,15 @@ impl Table {
         face: u32,
         interfaces: &[Iid],
     ) -> Result<(), Error> {
-        let identity = self.com.identity::<Object>(objects, pointer).unwrap();
+        let identity = self
+            .com
+            .identity::<Object>(objects, pointer.into())
+            .unwrap();
         let (&first, rest) = interfaces.split_first().unwrap();
-        if !self.com.register_separate(objects, identity, first, face) {
+        if !self
+            .com
+            .register_separate(objects, identity, first, face.into())
+        {
             return Err(Error::Exhausted);
         }
         self.name_face(objects, identity, face, rest);
@@ -883,7 +898,10 @@ impl Table {
             return Err(Error::InvalidObject);
         }
         let device = object.device;
-        let identity = self.com.identity::<Object>(objects, resource).unwrap();
+        let identity = self
+            .com
+            .identity::<Object>(objects, resource.into())
+            .unwrap();
         if !self.com.retain_internal(objects, identity) {
             return Err(Error::Exhausted);
         }
@@ -960,7 +978,7 @@ impl Table {
         if device != 0 {
             self.device(objects, device)?;
             self.com
-                .add_ref::<Object>(objects, device)
+                .add_ref::<Object>(objects, device.into())
                 .ok_or(Error::Exhausted)?;
         }
         let (iid, bases) = kind.interfaces();
@@ -970,36 +988,39 @@ impl Table {
             private: BTreeMap::new(),
             d3d10_face: 0,
         };
-        let Some(identity) = self.com.create(objects, pointer, iid, object) else {
+        let Some(identity) = self.com.create(objects, pointer.into(), iid, object) else {
             if device != 0 {
-                self.com.release::<Object>(objects, device);
+                self.com.release::<Object>(objects, device.into());
             }
             return Err(Error::Exhausted);
         };
         for &iid in bases {
-            assert!(self.com.register_interface(objects, identity, iid, pointer));
+            assert!(
+                self.com
+                    .register_interface(objects, identity, iid, pointer.into())
+            );
         }
         Ok(())
     }
 
     pub fn query(self, objects: &mut Objects, pointer: u32, iid: Iid) -> Result<u32, Error> {
-        let interface = self
-            .com
-            .resolve_interface::<Object>(objects, pointer, iid)?;
+        let interface =
+            self.com
+                .resolve_interface::<Object>(objects, pointer.into(), iid)? as u32;
         self.add_ref(objects, interface)?;
         Ok(interface)
     }
 
     pub(super) fn key(self, objects: &Objects, pointer: u32) -> Option<(u64, u64)> {
         self.com
-            .identity::<Object>(objects, pointer)
+            .identity::<Object>(objects, pointer.into())
             .map(|identity| identity.key())
     }
 
     pub(super) fn allocation_key(self, objects: &Objects, pointer: u32) -> Option<(u64, u64)> {
         #[cfg(feature = "gpu")]
         {
-            let (identity, object) = self.com.resolve_alias::<Object>(objects, pointer)?;
+            let (identity, object) = self.com.resolve_alias::<Object>(objects, pointer.into())?;
             Some(
                 object
                     .shared()
@@ -1012,18 +1033,25 @@ impl Table {
 
     pub(super) fn canonical(self, objects: &Objects, pointer: u32) -> Option<u32> {
         self.com
-            .canonical(objects, self.com.identity::<Object>(objects, pointer)?)
+            .canonical(
+                objects,
+                self.com.identity::<Object>(objects, pointer.into())?,
+            )
+            .map(|p| p as u32)
     }
 
     #[cfg(feature = "gpu")]
     pub(super) fn buffer_referenced(self, objects: &Objects, pointer: u32) -> bool {
-        let identity = self.com.identity::<Object>(objects, pointer).unwrap();
+        let identity = self
+            .com
+            .identity::<Object>(objects, pointer.into())
+            .unwrap();
         self.com.references(objects, identity) != Some(0)
             || self.com.internal_references(objects, identity) != Some(1)
     }
 
     pub fn references(self, objects: &Objects, pointer: u32) -> Option<u32> {
-        let identity = self.com.identity::<Object>(objects, pointer)?;
+        let identity = self.com.identity::<Object>(objects, pointer.into())?;
         self.com.references(objects, identity)
     }
 
@@ -1033,14 +1061,14 @@ impl Table {
         let first = device != 0 && self.references(objects, pointer) == Some(0);
         if first {
             self.com
-                .add_ref::<Object>(objects, device)
+                .add_ref::<Object>(objects, device.into())
                 .ok_or(Error::Exhausted)?;
         }
-        match self.com.add_ref::<Object>(objects, pointer) {
+        match self.com.add_ref::<Object>(objects, pointer.into()) {
             Some(references) => Ok(references),
             None => {
                 if first {
-                    self.com.release::<Object>(objects, device);
+                    self.com.release::<Object>(objects, device.into());
                 }
                 Err(Error::Exhausted)
             }
@@ -1050,7 +1078,7 @@ impl Table {
     pub fn retain_bound(self, objects: &mut Objects, pointer: u32) -> Result<(), Error> {
         let identity = self
             .com
-            .identity::<Object>(objects, pointer)
+            .identity::<Object>(objects, pointer.into())
             .ok_or(Error::InvalidObject)?;
         self.com
             .retain_internal(objects, identity)
@@ -1083,7 +1111,7 @@ impl Table {
         let device = object.device;
         let last = device != 0 && self.references(objects, pointer) == Some(1);
         let key = self.key(objects, pointer).unwrap();
-        let Some(released) = self.com.release::<Object>(objects, pointer) else {
+        let Some(released) = self.com.release::<Object>(objects, pointer.into()) else {
             return 0;
         };
         if let Some(destroyed) = released.destroyed {
@@ -1096,7 +1124,10 @@ impl Table {
     }
 
     fn release_internal(self, objects: &mut Objects, pointer: u32, result: &mut Release) {
-        let identity = self.com.identity::<Object>(objects, pointer).unwrap();
+        let identity = self
+            .com
+            .identity::<Object>(objects, pointer.into())
+            .unwrap();
         let key = identity.key();
         if let Some(Some(destroyed)) = self.com.release_internal(objects, identity) {
             self.destroy(objects, key, destroyed, result);
@@ -1129,7 +1160,7 @@ impl Table {
             let mut keyed = shared.keyed.lock().unwrap();
             if keyed
                 .owner
-                .is_some_and(|owner| destroyed.interfaces.contains(&owner))
+                .is_some_and(|owner| destroyed.interfaces.contains(&u64::from(owner)))
             {
                 keyed.owner = None;
                 keyed.abandoned = true;
@@ -1144,15 +1175,16 @@ impl Table {
             private,
             ..
         } = destroyed.value;
+        let interfaces32: Vec<u32> = destroyed.interfaces.into_iter().map(|p| p as u32).collect();
         #[cfg(feature = "gpu")]
         if matches!(&kind, Kind::Shader { .. })
             && let Some(owner) = self
                 .get_mut(objects, device)
                 .and_then(Object::device_state_mut)
         {
-            owner.variants.get_mut().release(&destroyed.interfaces);
+            owner.variants.get_mut().release(&interfaces32);
         }
-        result.allocations.extend(destroyed.interfaces);
+        result.allocations.extend(interfaces32);
         result
             .private_interfaces
             .extend(private.into_values().filter_map(|value| match value {

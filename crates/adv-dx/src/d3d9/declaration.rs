@@ -40,19 +40,19 @@ unknown!(
     "IDirect3DVertexDeclaration9::Release"
 );
 pub(super) fn declaration<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Declaration> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::Declaration(declaration) => Some(declaration),
         _ => None,
     }
 }
 pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let device = declaration(env, pointer)?.device;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 1).then_some(device)
 }
 pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let device = declaration(env, pointer)?.device;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 0).then_some(device)
 }
 pub(super) fn end(element: &[u8; 8]) -> bool {
@@ -189,7 +189,7 @@ pub(super) fn create(
         return INVALID;
     }
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| super::device(env, this.addr()).is_some())
     else {
         return INVALID;
@@ -337,7 +337,7 @@ pub(super) fn bind(env: &mut Env<'_>, device: Id, new: Option<Id>) -> u32 {
 #[win32(d3d9,name="IDirect3DDevice9::SetVertexDeclaration",level=state)]
 pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| super::device(env, this.addr()).is_some())
     else {
         return INVALID;
@@ -348,7 +348,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) 
         if declaration(env, pointer.addr()).is_none_or(|d| d.device != device) {
             return INVALID;
         }
-        com(env).identity::<Payload>(&env.sys.objects, pointer.addr())
+        com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
     };
     bind(env, device, new)
 }
@@ -461,14 +461,14 @@ fn implicit(env: &mut Env<'_>, device: Id, fvf: u32) -> Option<u32> {
     // holds its device only while the application holds the object.
     if !com(env).retain_internal(&mut env.sys.objects, id) {
         if let Some(dead) = com(env)
-            .release::<Payload>(&mut env.sys.objects, pointer)
+            .release::<Payload>(&mut env.sys.objects, pointer.into())
             .and_then(|released| released.destroyed)
         {
             super::destroy(env, dead);
         }
         return None;
     }
-    let _ = com(env).release::<Payload>(&mut env.sys.objects, pointer);
+    let _ = com(env).release::<Payload>(&mut env.sys.objects, pointer.into());
     let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) else {
         return None;
     };
@@ -502,7 +502,8 @@ pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) 
         }
         None if fvf == 0 => return 0,
         None => {
-            let Some(device) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
+            let Some(device) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
+            else {
                 return INVALID;
             };
             let Some(pointer) = implicit(env, device, fvf) else {

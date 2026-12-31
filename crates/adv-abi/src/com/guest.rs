@@ -3,7 +3,9 @@
 use super::*;
 use crate::guest::GuestPtr64;
 use adv_cpu::amd64::{GuestAddressSpace, MemoryError};
-use adv_cpu::backend::{Guest, MemFault, Prot};
+use adv_cpu::backend::Prot;
+use adv_cpu::{Guest32, GuestMem, MemFault64};
+use adv_machine::{GuestVm, Services};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -12,9 +14,6 @@ pub use adv_machine::GuestWord as GuestReferences;
 /// How an object lays out its guest interfaces and their vtables. Each interface
 /// starts with its vtable pointer, followed by the address of its shared
 /// reference counter; both fields and every vtable slot are one pointer wide.
-///
-/// Interface pointers are `u32` keys in either layout, so 64-bit headers must
-/// lie below 4 GiB for now, although their vtables may lie anywhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InterfaceLayout {
     #[default]
@@ -42,24 +41,35 @@ impl InterfaceLayout {
         slot as u32 * self.pointer_size()
     }
     /// Whether an interface may live at `pointer`: non-null, pointer-aligned,
-    /// and with its whole header below 4 GiB. Field addresses of an admitted
-    /// interface therefore never wrap.
-    pub(super) const fn admits(self, pointer: u32) -> bool {
-        pointer != 0
-            && pointer & (self.pointer_size() - 1) == 0
-            && pointer.checked_add(self.header_size() - 1).is_some()
+    /// and with its whole header fitting its architecture's address space.
+    pub(super) const fn admits(self, pointer: u64) -> bool {
+        if pointer == 0 || pointer & (self.pointer_size() as u64 - 1) != 0 {
+            return false;
+        }
+        let Some(last) = pointer.checked_add(self.header_size() as u64 - 1) else {
+            return false;
+        };
+        match self {
+            Self::Win32 => last <= u32::MAX as u64,
+            Self::Win64 => true,
+        }
     }
-    /// Counters live below 4 GiB, so a 64-bit field holds a zero-extended address.
     fn write_counter(
         self,
-        cpu: &mut dyn Guest,
-        interface: u32,
-        counter: u32,
-    ) -> Result<(), MemFault> {
-        let field = interface + self.counter_offset();
+        mem: &mut dyn GuestMem,
+        interface: u64,
+        counter: u64,
+    ) -> Result<(), MemFault64> {
+        let field = interface + u64::from(self.counter_offset());
         match self {
-            Self::Win32 => cpu.write(field, &counter.to_le_bytes()),
-            Self::Win64 => cpu.write(field, &u64::from(counter).to_le_bytes()),
+            Self::Win32 => {
+                let counter32 = u32::try_from(counter).map_err(|_| MemFault64 {
+                    addr: field,
+                    len: 4,
+                })?;
+                mem.write(field, &counter32.to_le_bytes())
+            }
+            Self::Win64 => mem.write(field, &counter.to_le_bytes()),
         }
     }
 }
@@ -81,11 +91,23 @@ const _: () = {
 };
 
 impl GuestPtr64<Header64> {
-    /// The key [`Com`] knows this interface by, if a whole aligned header at
-    /// this address lies below 4 GiB.
+    /// The 32-bit key [`Com`] knows this interface by when its whole aligned
+    /// header lies below 4 GiB.
     pub fn key(self) -> Option<u32> {
         let key = self.narrow()?.addr();
-        InterfaceLayout::Win64.admits(key).then_some(key)
+        (key != 0
+            && key & 7 == 0
+            && key
+                .checked_add(InterfaceLayout::Win64.header_size() - 1)
+                .is_some())
+        .then_some(key)
+    }
+
+    /// The full 64-bit key [`Com`] knows this interface by, for any non-null
+    /// 8-byte aligned header that does not wrap 64-bit address space.
+    pub fn key64(self) -> Option<u64> {
+        let addr = self.addr();
+        InterfaceLayout::Win64.admits(addr).then_some(addr)
     }
 
     /// The code address of method `slot`. An interface the guest implements
@@ -199,41 +221,64 @@ impl Com {
         id: ComIdentity<T>,
         parent: ComIdentity<T>,
     ) {
+        let mut mem = Guest32::new(env.cpu);
+        self.alias_guest_in(&mut mem, &env.sys.objects, id, parent);
+    }
+
+    /// Architecture-neutral [`Self::alias_guest`].
+    pub fn alias_guest_in<T: Any>(
+        &self,
+        mem: &mut dyn GuestMem,
+        objects: &Objects,
+        id: ComIdentity<T>,
+        parent: ComIdentity<T>,
+    ) {
         let Some(address) = self
-            .object(&env.sys.objects, parent)
+            .object(objects, parent)
             .and_then(|o| o.guest.as_ref())
             .map(|c| c.address)
         else {
             return;
         };
-        let object = self.object(&env.sys.objects, id).unwrap();
+        let object = self.object(objects, id).unwrap();
         let layout = object.layout;
         let pointers: Vec<_> = object.aliases.iter().copied().collect();
         for pointer in pointers {
-            let _ = layout.write_counter(env.cpu, pointer, address);
+            let _ = layout.write_counter(mem, pointer, address);
         }
     }
+
     /// Interfaces reserve a zeroed second field for their shared counter address
     /// ([`InterfaceLayout`]). Unsupported CPU backends keep ordinary vtable
     /// handlers via that zero field.
     pub fn enable_guest<T: Any>(&self, env: &mut Env<'_>, id: ComIdentity<T>) -> bool {
-        let Some(object) = self.object(&env.sys.objects, id) else {
+        env.with_service_env(|senv| self.enable_guest_in(senv.vm, senv.services, id))
+    }
+
+    /// Architecture-neutral [`Self::enable_guest`].
+    pub fn enable_guest_in<T: Any>(
+        &self,
+        vm: &mut dyn GuestVm,
+        services: &mut Services,
+        id: ComIdentity<T>,
+    ) -> bool {
+        let Some(object) = self.object(&services.objects, id) else {
             return false;
         };
         if object.guest.is_some() {
             return true;
         }
-        if self.references(&env.sys.objects, id) != Some(1)
-            || env.sys.objects.reference_limit() != u32::MAX
+        if self.references(&services.objects, id) != Some(1)
+            || services.objects.reference_limit() != u32::MAX
         {
             return false;
         }
         let pointers: Vec<_> = object.aliases.iter().copied().collect();
         let layout = object.layout;
-        if pointers.iter().any(|p| {
-            !env.cpu.accessible(
-                p + layout.counter_offset(),
-                layout.pointer_size(),
+        if pointers.iter().any(|&p| {
+            !vm.mem().accessible(
+                p + u64::from(layout.counter_offset()),
+                layout.pointer_size() as usize,
                 Prot::WRITE,
             )
         }) {
@@ -243,14 +288,15 @@ impl Com {
         let separate: Vec<_> = object.separate.keys().copied().collect();
         let mut counters = Vec::new();
         for _ in 0..=separate.len() {
-            let Some(counter) = env.sys.guest_words.allocate(env.cpu, &mut env.sys.vm) else {
+            let Some(counter) = services.guest_words.allocate_in(vm) else {
                 return false;
             };
             counter.set_limit(limit);
             counters.push(counter);
         }
         let shared = counters.pop().unwrap();
-        shared.store(self.shared(&env.sys.objects, id).unwrap());
+        shared.store(self.shared(&services.objects, id).unwrap());
+        let mem = vm.mem_mut();
         for pointer in pointers {
             let address = separate
                 .iter()
@@ -258,10 +304,10 @@ impl Com {
                 .map_or(shared.address, |at| counters[at].address);
             // All complete ranges were checked before any publication.
             layout
-                .write_counter(env.cpu, pointer, address)
+                .write_counter(mem, pointer, address)
                 .expect("validated COM header");
         }
-        let object = env.sys.objects.owned_mut(id).unwrap();
+        let object = services.objects.owned_mut(id).unwrap();
         for (count, counter) in object.separate.values_mut().zip(counters) {
             counter.store(count.host);
             count.guest = Some(counter);

@@ -52,7 +52,7 @@ fn rebinds(env: &Env<'_>, name: &str) -> Option<bool> {
             let slot = programmable::sampler_slot(arg(1)?)?;
             let pointer = arg(2)?;
             // Binding a managed or dynamic texture uploads its dirty or cold levels.
-            if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer)
+            if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer.into())
                 && resources::resource(env, pointer).is_some_and(|r| {
                     r.kind == resources::Kind::Texture
                         && ((r.desc.Pool == 1 && residency::cold(env, pointer))
@@ -73,7 +73,7 @@ fn rebinds(env: &Env<'_>, name: &str) -> Option<bool> {
     let new = match pointer {
         0 => None,
         // Invalid incoming objects cannot replace any binding.
-        pointer => Some(com(env).identity::<Payload>(&env.sys.objects, pointer)?),
+        pointer => Some(com(env).identity::<Payload>(&env.sys.objects, pointer.into())?),
     };
     if old != new {
         return Some(false);

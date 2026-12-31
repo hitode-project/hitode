@@ -309,7 +309,8 @@ fn set_constants(
         call.read_bytes(at, data).map_err(|_| INVALID)?;
         let env = &mut call.env();
         let com = com(env);
-        let Some(Payload::Device(d)) = com.get_mut::<Payload>(&mut env.sys.objects, this.0) else {
+        let Some(Payload::Device(d)) = com.get_mut::<Payload>(&mut env.sys.objects, this.0.into())
+        else {
             return Err(INVALID);
         };
         shaders::change_constants(d, range, data, stage, kind);

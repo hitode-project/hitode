@@ -65,11 +65,11 @@ pub fn refuse_flags(e: &mut Env<'_>, flags: u32) -> Option<u32> {
 pub fn existing_primary(e: &mut Env<'_>, device: u32) -> Result<u32, u32> {
     let com = e.ext.get::<Sound>().com;
     let existing = com
-        .get::<Object>(&e.sys.objects, device)
+        .get::<Object>(&e.sys.objects, device.into())
         .map_or(0, |o| o.primary);
     if existing != 0
         && com
-            .add_ref::<Object>(&mut e.sys.objects, existing)
+            .add_ref::<Object>(&mut e.sys.objects, existing.into())
             .is_none()
     {
         count_create_failure(e, CreateFailure::ComAllocation);
@@ -283,7 +283,7 @@ pub fn create_buffer(
             read_alias: region.read_alias,
         }
     });
-    let id = com.identity::<Object>(&e.sys.objects, ptr).unwrap();
+    let id = com.identity::<Object>(&e.sys.objects, ptr.into()).unwrap();
     com.get_identity_mut(&mut e.sys.objects, id).unwrap().buffer = Some(Buffer {
         audio_id,
         voice,
@@ -321,7 +321,7 @@ pub fn create_buffer(
             release(e, ptr);
             return Ok(Err(OUT_OF_MEMORY));
         }
-        com.get_mut::<Object>(&mut e.sys.objects, device)
+        com.get_mut::<Object>(&mut e.sys.objects, device.into())
             .unwrap()
             .primary = ptr;
     }
@@ -331,7 +331,7 @@ pub fn create_buffer(
 /// Create a buffer sharing the samples of `original`.
 pub fn duplicate_buffer(e: &mut Env<'_>, original: u32) -> Result<Result<u32, u32>, CallError> {
     let com = e.ext.get::<Sound>().com;
-    let Some(orig_id) = com.identity::<Object>(&e.sys.objects, original) else {
+    let Some(orig_id) = com.identity::<Object>(&e.sys.objects, original.into()) else {
         return Ok(Err(INVALID));
     };
     let (
@@ -444,7 +444,7 @@ pub fn duplicate_buffer(e: &mut Env<'_>, original: u32) -> Result<Result<u32, u3
         record.live_buffers += 1;
     }
     dup_buffer.voice = Some(voice);
-    let id = com.identity::<Object>(&e.sys.objects, ptr).unwrap();
+    let id = com.identity::<Object>(&e.sys.objects, ptr.into()).unwrap();
     com.get_identity_mut(&mut e.sys.objects, id).unwrap().buffer = Some(dup_buffer);
     s.buffer_ids.insert(audio_id, id);
     Ok(Ok(ptr))
@@ -475,11 +475,13 @@ pub fn set_level(e: &mut Env<'_>, device: u32, level: u32) -> u32 {
         return INVALID;
     }
     let com = e.ext.get::<Sound>().com;
-    let state = com.get_mut::<Object>(&mut e.sys.objects, device).unwrap();
+    let state = com
+        .get_mut::<Object>(&mut e.sys.objects, device.into())
+        .unwrap();
     state.level = level;
     let primary = state.primary;
     if let Some(buffer) = com
-        .get_mut::<Object>(&mut e.sys.objects, primary)
+        .get_mut::<Object>(&mut e.sys.objects, primary.into())
         .and_then(|o| o.buffer.as_mut())
     {
         buffer.level = level;
@@ -524,7 +526,7 @@ pub fn set_notifications(e: &mut Env<'_>, parent: u32, entries: Vec<(u32, u32)>,
 }
 
 pub(super) fn buffer_mut(com: Com, objects: &mut Objects, pointer: u32) -> &mut Buffer {
-    com.get_mut::<Object>(objects, pointer)
+    com.get_mut::<Object>(objects, pointer.into())
         .unwrap()
         .buffer
         .as_mut()
@@ -1102,7 +1104,7 @@ pub fn set_spatial(
     apply: u32,
 ) -> Result<u32, CallError> {
     let com = e.ext.get::<Sound>().com;
-    let Some(id) = com.identity::<Object>(&e.sys.objects, parent) else {
+    let Some(id) = com.identity::<Object>(&e.sys.objects, parent.into()) else {
         return Ok(INVALID);
     };
     if apply > spatial::DEFERRED {

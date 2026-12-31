@@ -49,6 +49,7 @@ pub struct Vm64 {
     next_id: u64,
     guards: BTreeMap<u64, Permissions>,
     pub(super) thunks: super::ThunkTable64,
+    pub(crate) slab: crate::guest_vm::Slab64,
 }
 
 fn pages(at: GuestVa, size: u64) -> Result<Range<u64>, MemoryError> {
@@ -78,6 +79,7 @@ impl Vm64 {
             next_id: 0,
             guards: BTreeMap::new(),
             thunks: super::ThunkTable64::default(),
+            slab: crate::guest_vm::Slab64::default(),
         }
     }
 

@@ -1794,7 +1794,7 @@ impl Recording {
 #[cfg(test)]
 pub(super) fn command_keys(env: &mut Env<'_>, pointer: u32) -> Vec<u128> {
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     let commands = std::mem::take(&mut frame(env, owner).core.commands);
     let mut keys = Vec::new();

@@ -114,7 +114,7 @@ impl State {
     }
 
     fn device(&self, objects: &Objects, pointer: u32) -> Option<u32> {
-        let object = self.draw.com?.get::<ComState>(objects, pointer)?;
+        let object = self.draw.com?.get::<ComState>(objects, pointer.into())?;
         matches!(object.kind, Kind::Device).then_some(object.modern)
     }
 }
@@ -324,7 +324,10 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
                     // A window-backed primary still uses screen coordinates
                     // when the application has not attached a clipper.
                     let owner = state.draw.primary_owner?;
-                    let device = state.draw.com?.get::<ComState>(&env.sys.objects, owner)?;
+                    let device = state
+                        .draw
+                        .com?
+                        .get::<ComState>(&env.sys.objects, owner.into())?;
                     device.windowed.then_some((device.focus_window, None))
                 })
         }
@@ -428,7 +431,7 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         && matches!(result, Ok(0))
         && let Some(place) = state.set_window_rect
         && let Some(com) = state.draw.com
-        && let Some(device) = com.get::<ComState>(&env.sys.objects, words[0])
+        && let Some(device) = com.get::<ComState>(&env.sys.objects, words[0].into())
         && state.draw.exclusive_owner == Some(device.device_id)
         && let Some(hwnd) = device.mode_window
     {
@@ -729,7 +732,7 @@ fn validate_device(env: &Env<'_>, this: u32) -> Result<(), u32> {
         .draw
         .com
         .as_ref()
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.into()))
         .filter(|object| matches!(object.kind, Kind::Device))
     else {
         return Err(0x88760082); // DDERR_INVALIDOBJECT
@@ -1075,7 +1078,7 @@ fn get_device_identifier(
     let Some(object) = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
     else {
         return Outcome::Return(INVALID);
     };
@@ -1116,7 +1119,7 @@ fn get_fourcc_codes(
     let device = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|object| matches!(object.kind, Kind::Device));
     if device.is_none() || count.addr() == 0 {
         return Outcome::Return(INVALID);
@@ -1131,7 +1134,7 @@ fn dc_surface(env: &Env<'_>, sid: u32) -> DcSurface {
     let surface = &env.ext.get::<SurfaceStore>()[sid];
     DcSurface {
         surface: Some(sid),
-        pixels: surface.pixels,
+        pixels: surface.pixels as u32,
         width: surface.width,
         height: surface.height,
         pitch: surface.pitch,

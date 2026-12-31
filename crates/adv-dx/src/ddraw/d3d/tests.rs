@@ -1233,7 +1233,10 @@ fn fixed_vertex_lighting_matches_windows_and_the_scalar_stage() {
         assert_eq!(settle_tie(pixel, expected), expected);
     }
     let draw = &f.machine.ext.get::<front::State>().draw;
-    let Some(Object::Device(device)) = draw.com.unwrap().get::<Object>(&f.machine.sys.objects, dev)
+    let Some(Object::Device(device)) = draw
+        .com
+        .unwrap()
+        .get::<Object>(&f.machine.sys.objects, dev.into())
     else {
         panic!()
     };

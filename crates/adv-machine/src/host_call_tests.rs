@@ -213,9 +213,10 @@ fn direct_calls_reach_host_services_and_frame_budget() {
             .contains("\"fixture.dll\",\"leaf\",1,")
     );
     // Close the API row through the usual frame accounting boundary.
+    let total = machine.sys.stats.total;
     let budget = machine.sys.stats.frame_budget.as_mut().unwrap();
     budget.mark_frame(1);
-    budget.finish(machine.sys.stats.total, None);
+    budget.finish(total, None);
     assert!(budget.json().contains("\"api\":\"fixture.dll!leaf\""));
 }
 

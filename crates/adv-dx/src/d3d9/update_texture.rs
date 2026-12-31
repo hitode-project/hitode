@@ -64,7 +64,7 @@ pub(super) fn reserved(env: &Env<'_>, resource: &Resource) -> bool {
     };
     let owner = resource
         .container
-        .or_else(|| com(env).identity::<Payload>(&env.sys.objects, resource.pointer));
+        .or_else(|| com(env).identity::<Payload>(&env.sys.objects, resource.pointer.into()));
     owner.is_some_and(|owner| {
         transfers
             .active
@@ -81,12 +81,12 @@ fn update(
     destination: GuestPtr<()>,
 ) -> Outcome {
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| super::device(env, this.addr()).is_some())
     else {
         return Outcome::Return(INVALID);
     };
-    if let Some(dst_id) = com(env).identity::<Payload>(&env.sys.objects, destination.addr())
+    if let Some(dst_id) = com(env).identity::<Payload>(&env.sys.objects, destination.addr().into())
         && resources::resource(env, destination.addr()).is_some_and(|dst| {
             dst.device == device
                 && dst.desc.Pool == 0
@@ -152,10 +152,10 @@ fn prepare(
     scratch: &mut Scratch,
 ) -> Result<Option<Transfer>, u32> {
     let namespace = com(env);
-    let Some(Payload::Resource(src)) = namespace.get(&env.sys.objects, source) else {
+    let Some(Payload::Resource(src)) = namespace.get(&env.sys.objects, source.into()) else {
         return Err(INVALID);
     };
-    let Some(Payload::Resource(dst)) = namespace.get(&env.sys.objects, destination) else {
+    let Some(Payload::Resource(dst)) = namespace.get(&env.sys.objects, destination.into()) else {
         return Err(INVALID);
     };
     if src.kind != Kind::Texture
@@ -266,10 +266,10 @@ fn prepare(
         context: 0,
         device,
         source: com(env)
-            .identity::<Payload>(&env.sys.objects, src.pointer)
+            .identity::<Payload>(&env.sys.objects, src.pointer.into())
             .ok_or(INVALID)?,
         destination: com(env)
-            .identity::<Payload>(&env.sys.objects, dst.pointer)
+            .identity::<Payload>(&env.sys.objects, dst.pointer.into())
             .ok_or(INVALID)?,
         source_dirty: src.levels.iter().map(|l| l.dirty).collect(),
         destination_dirty: dst.levels.iter().map(|l| l.dirty).collect(),

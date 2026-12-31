@@ -53,7 +53,7 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
         return INVALID;
     };
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let bound: Vec<_> = {
         let hot = d.hot.borrow();
@@ -215,7 +215,7 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
         }
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, pointer)
+        .identity::<Payload>(&env.sys.objects, pointer.into())
         .unwrap();
     let format = r.desc.Format;
     let count = r.levels.len() as u32;

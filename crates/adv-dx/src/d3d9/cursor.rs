@@ -19,7 +19,7 @@ fn properties(
         return INVALID;
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let Some(resource) = resources::resource(env, bitmap.addr()) else {
         return INVALID;

@@ -717,7 +717,7 @@ impl Calls<'_> {
                 let Some(com) = self.draw.com else {
                     return Ok(INVALID);
                 };
-                let Some(value) = com.get_mut::<Object>(self.objects, this) else {
+                let Some(value) = com.get_mut::<Object>(self.objects, this.into()) else {
                     return Ok(INVALID);
                 };
                 let words: &mut [u32] = match value {
@@ -775,7 +775,7 @@ impl Calls<'_> {
             return Ok(INVALID);
         };
         if !com
-            .get::<crate::ddraw::ComState>(self.objects, parent)
+            .get::<crate::ddraw::ComState>(self.objects, parent.into())
             .is_some_and(|object| matches!(object.kind, crate::ddraw::Kind::Device))
         {
             return Ok(INVALID);
@@ -1035,7 +1035,7 @@ impl Calls<'_> {
             return Ok(INVALID);
         };
         if !com
-            .get::<crate::ddraw::ComState>(self.objects, args[0])
+            .get::<crate::ddraw::ComState>(self.objects, args[0].into())
             .is_some_and(|object| matches!(object.kind, crate::ddraw::Kind::Device))
         {
             return Ok(INVALID);
@@ -1100,13 +1100,13 @@ impl Calls<'_> {
         };
         let material = matches!(face, Face::Material1 | Face::Material2 | Face::Material3);
         let pointer = if material {
-            com.identity::<Object>(self.objects, this)
+            com.identity::<Object>(self.objects, this.into())
                 .and_then(|id| com.canonical(self.objects, id))
         } else {
-            com.identity::<crate::ddraw::ComState>(self.objects, this)
+            com.identity::<crate::ddraw::ComState>(self.objects, this.into())
                 .and_then(|id| com.canonical(self.objects, id))
         };
-        let Some(pointer) = pointer else {
+        let Some(pointer) = pointer.map(|p| p as u32) else {
             return Ok(INVALID);
         };
         let Some(device) = super::device_mut(self.draw, self.objects, args[1]) else {

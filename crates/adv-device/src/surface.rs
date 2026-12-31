@@ -791,7 +791,7 @@ fn damage_since(history: &DamageHistory, since: u64, serial: u64, full: Rect) ->
 #[derive(Clone)]
 pub struct Surface {
     /// Guest address of the first stored row.
-    pub pixels: u32,
+    pub pixels: GuestAddr,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
@@ -1440,14 +1440,8 @@ impl Surface {
             h: self.height,
         }
     }
-    pub fn row(&self, x: u32, y: u32) -> u32 {
-        self.pixels
-            + (if self.bottom_up {
-                self.height - 1 - y
-            } else {
-                y
-            }) * self.pitch
-            + self.format.byte_offset(x)
+    pub fn row(&self, x: u32, y: u32) -> GuestAddr {
+        self.row_at(self.pixels, x, y)
     }
     /// Guest address of `(x, y)` relative to an architecture-width base `pixels`.
     pub fn row_at(&self, pixels: GuestAddr, x: u32, y: u32) -> GuestAddr {
@@ -2554,7 +2548,7 @@ impl<P: Presenter> Surfaces<P> {
         }
         Ok(())
     }
-    /// Register existing writable 32-bit guest pixels without copying or clearing them.
+    /// Register existing writable guest pixels without copying or clearing them.
     /// The caller keeps that memory alive until it deletes the surface. Imported
     /// memory must lie outside the arena, so deletion never transfers it there.
     pub fn import_guest(
@@ -2562,12 +2556,7 @@ impl<P: Presenter> Surfaces<P> {
         surface: Surface,
         m: &mut dyn SurfaceMemory,
     ) -> Result<u32, String> {
-        let bytes = surface
-            .pitch
-            .checked_mul(surface.height)
-            .ok_or("surface overflow")?;
-        let pixels = address_from_u32(surface.pixels);
-        range32(pixels, u64::from(bytes))?;
+        let pixels = surface.pixels;
         self.import_guest_wide(pixels, surface, m)
     }
     /// Register existing writable architecture-width guest pixels without copying or clearing them.
@@ -3638,9 +3627,8 @@ impl<P: Presenter> Surfaces<P> {
             .checked_mul(u64::from(source.pitch))
             .and_then(|offset| offset.checked_add(u64::from(row_bytes)))
             .ok_or("invalid external surface layout")?;
-        let base = address_from_u32(source.pixels);
-        range32(base, extent)?;
-        self.blit_from_wide(base, source, sr, dst, dr, options, m)
+        range32(source.pixels, extent)?;
+        self.blit_from_wide(source.pixels, source, sr, dst, dr, options, m)
     }
 
     /// Borrow external architecture-width pixels for this operation only.
@@ -4261,27 +4249,40 @@ mod arena_wide_tests {
             .create(4, 2, false, PixelFormat::Bgra32, &mut wide_mem)
             .unwrap();
         assert_eq!(crossing.pixels_addr(id), Some(0xffff_fff0));
-        assert_eq!(crossing[id].pixels, 0);
+        assert_eq!(crossing[id].pixels, 0xffff_fff0);
         assert!(crossing.pixels_addr32(id).is_err());
         let mut scratch = Vec::new();
-        assert!(crossing[id].read_pixels(&narrow, 0, 0, 1).is_err());
+        // Row 1 starts at 0x1_0000_0000: narrow memory rejects it while wide memory serves it.
+        assert!(crossing[id].read_pixels(&narrow, 0, 1, 1).is_err());
         assert!(
             crossing[id]
-                .read_pixels_into(&narrow, 0, 0, 1, &mut scratch)
+                .read_pixels_into(&narrow, 0, 1, 1, &mut scratch)
                 .is_err()
         );
         assert!(
             crossing[id]
-                .write_pixels(&mut narrow, 0, 0, &[1, 2, 3, 4])
+                .write_pixels(&mut narrow, 0, 1, &[1, 2, 3, 4])
                 .is_err()
         );
         assert!(
             crossing[id]
-                .write_pixels_with_scratch(&mut narrow, 0, 0, &[1, 2, 3, 4], &mut scratch)
+                .write_pixels_with_scratch(&mut narrow, 0, 1, &[1, 2, 3, 4], &mut scratch)
                 .is_err()
+        );
+        // Wide memory can read and write rows straddling 2^32.
+        crossing[id]
+            .write_pixels(&mut wide_mem, 0, 1, &[9, 8, 7, 6])
+            .unwrap();
+        assert_eq!(
+            crossing[id]
+                .read_pixels(&wide_mem, 0, 1, 1)
+                .unwrap()
+                .as_ref(),
+            &[9, 8, 7, 6]
         );
 
-        // 32-bit rebind, import_guest, and blit_from reject layouts crossing 2^32.
+        // 32-bit rebind rejects ranges crossing 2^32, and narrow memory rejects
+        // import_guest / blit_from crossing 2^32.
         let mut store = SurfaceStore::new(2, 2, 0x1000, 0x1000, Snapshot::default()).unwrap();
         let dst = store
             .create(2, 2, false, PixelFormat::Bgra32, &mut narrow)
@@ -4302,7 +4303,11 @@ mod arena_wide_tests {
             format: PixelFormat::Bgra32,
             palette: None,
         };
-        assert!(store.import_guest(bad_surface.clone(), &mut vmem).is_err());
+        assert!(
+            store
+                .import_guest(bad_surface.clone(), &mut narrow)
+                .is_err()
+        );
         assert!(
             store
                 .blit_from(
@@ -4321,7 +4326,7 @@ mod arena_wide_tests {
                         h: 1
                     },
                     BlitOptions::default(),
-                    &mut vmem,
+                    &mut narrow,
                 )
                 .is_err()
         );

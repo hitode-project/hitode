@@ -1509,6 +1509,163 @@ impl GuestAddressSpace {
         }
         Fetch { buf, len, stopped }
     }
+
+    /// Whether `[address, address + len)` is mapped and satisfies every requested
+    /// permission bit in `prot`.
+    pub fn accessible(&self, address: u64, len: usize, prot: crate::backend::Prot) -> bool {
+        if len == 0 {
+            return canonical(address).is_ok();
+        }
+        let Ok(last) = last_address(address, len as u64) else {
+            return false;
+        };
+        let need_r = prot.contains(crate::backend::Prot::READ);
+        let need_w = prot.contains(crate::backend::Prot::WRITE);
+        let need_x = prot.contains(crate::backend::Prot::EXEC);
+        let mut at = address;
+        loop {
+            let chunk = at & !CHUNK_MASK;
+            let Some(leaf) = self.leaves.get(&chunk) else {
+                return false;
+            };
+            let chunk_last = (chunk | CHUNK_MASK).min(last);
+            loop {
+                let Some(page) = leaf[slot(at)].as_ref() else {
+                    return false;
+                };
+                if (need_r && !page.permissions.read)
+                    || (need_w && !page.permissions.write)
+                    || (need_x && !page.permissions.execute)
+                {
+                    return false;
+                }
+                let page_last = at | PAGE_MASK;
+                if page_last >= chunk_last {
+                    if chunk_last >= last {
+                        return true;
+                    }
+                    at = chunk_last + 1;
+                    break;
+                }
+                at = page_last + 1;
+            }
+        }
+    }
+
+    /// Zero-copy read borrow of contiguous ordinary guest bytes. Returns `None`
+    /// for shared pages, unreadable pages, or spans crossing non-contiguous
+    /// backing allocations (such as a 1 MiB aperture chunk boundary).
+    pub fn shared_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return canonical(address).ok().map(|()| &[][..]);
+        }
+        let last = last_address(address, len as u64).ok()?;
+        let chunk = address & !CHUNK_MASK;
+        if (last & !CHUNK_MASK) != chunk {
+            return None;
+        }
+        let leaf = self.leaves.get(&chunk)?;
+        let first_idx = slot(address);
+        let last_idx = slot(last);
+        let offset = (address & PAGE_MASK) as usize;
+        let first_page = leaf[first_idx].as_ref()?;
+        if !first_page.permissions.read {
+            return None;
+        }
+        if first_idx == last_idx {
+            return match &first_page.bytes {
+                Bytes::Private(page) => Some(&page[offset..offset + len]),
+                Bytes::Shared(..) => None,
+                #[cfg(unix)]
+                // SAFETY: committed Alias page is live for `&self` and non-shared.
+                Bytes::Alias(ptr) => {
+                    Some(unsafe { std::slice::from_raw_parts(ptr.as_ptr().add(offset), len) })
+                }
+            };
+        }
+        #[cfg(unix)]
+        if let Bytes::Alias(first_ptr) = first_page.bytes {
+            let base_ptr = first_ptr.as_ptr() as usize;
+            for idx in (first_idx + 1)..=last_idx {
+                let page = leaf[idx].as_ref()?;
+                if !page.permissions.read {
+                    return None;
+                }
+                let Bytes::Alias(ptr) = page.bytes else {
+                    return None;
+                };
+                if ptr.as_ptr() as usize != base_ptr + (idx - first_idx) * PAGE_SIZE {
+                    return None;
+                }
+            }
+            // SAFETY: every page in `first_idx..=last_idx` is a live readable
+            // contiguous Alias inside the same NativeChunk allocation.
+            return Some(unsafe {
+                std::slice::from_raw_parts(first_ptr.as_ptr().add(offset), len)
+            });
+        }
+        None
+    }
+
+    /// Zero-copy mutable borrow of contiguous ordinary, writable, non-code-watched
+    /// guest bytes. Callers fall back to [`Self::write`] when this returns `None`.
+    pub fn writable_bytes(&mut self, address: u64, len: usize) -> Option<&mut [u8]> {
+        if len == 0 {
+            return canonical(address).ok().map(|()| &mut [][..]);
+        }
+        let last = last_address(address, len as u64).ok()?;
+        let chunk = address & !CHUNK_MASK;
+        if (last & !CHUNK_MASK) != chunk {
+            return None;
+        }
+        let leaf = self.leaves.get_mut(&chunk)?;
+        let first_idx = slot(address);
+        let last_idx = slot(last);
+        let offset = (address & PAGE_MASK) as usize;
+        if first_idx == last_idx {
+            let first_page = leaf[first_idx].as_mut()?;
+            if !first_page.permissions.write || first_page.code_lines != 0 {
+                return None;
+            }
+            return match &mut first_page.bytes {
+                Bytes::Private(page) => Some(&mut page[offset..offset + len]),
+                Bytes::Shared(..) => None,
+                #[cfg(unix)]
+                // SAFETY: exclusive `&mut self` owns this unwatched writable Alias page.
+                Bytes::Alias(ptr) => {
+                    Some(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().add(offset), len) })
+                }
+            };
+        }
+        #[cfg(unix)]
+        {
+            let first_page = leaf[first_idx].as_ref()?;
+            if !first_page.permissions.write || first_page.code_lines != 0 {
+                return None;
+            }
+            if let Bytes::Alias(first_ptr) = first_page.bytes {
+                let base_ptr = first_ptr.as_ptr() as usize;
+                for idx in (first_idx + 1)..=last_idx {
+                    let page = leaf[idx].as_ref()?;
+                    if !page.permissions.write || page.code_lines != 0 {
+                        return None;
+                    }
+                    let Bytes::Alias(ptr) = page.bytes else {
+                        return None;
+                    };
+                    if ptr.as_ptr() as usize != base_ptr + (idx - first_idx) * PAGE_SIZE {
+                        return None;
+                    }
+                }
+                // SAFETY: exclusive `&mut self` owns every page in `first_idx..=last_idx`,
+                // all are unwatched writable contiguous Alias pages in one NativeChunk.
+                return Some(unsafe {
+                    std::slice::from_raw_parts_mut(first_ptr.as_ptr().add(offset), len)
+                });
+            }
+        }
+        None
+    }
 }
 
 pub(super) struct Fetch {

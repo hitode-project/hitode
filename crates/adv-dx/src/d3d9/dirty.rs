@@ -91,7 +91,8 @@ fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outc
     }
     let pool = r.desc.Pool;
     let owner = r.device;
-    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Resource(r)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     else {
         return Outcome::Return(INVALID);
     };
@@ -102,7 +103,7 @@ fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outc
             None => level.mark_all(),
         }
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) {
         resources::invalidate_hot_texture(env, id);
         if pool < 2 {
             mark_pending(env, owner, id);
@@ -112,7 +113,7 @@ fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outc
 }
 
 pub(super) fn flush(env: &mut Env<'_>, pointer: u32) -> Outcome {
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer.into()) else {
         return Outcome::Return(INVALID);
     };
     next(env, id)
@@ -126,7 +127,8 @@ pub(super) fn flush_if_container(
     let Some(container) = resources::container_pointer(env, surface_ptr) else {
         return then(env);
     };
-    let Some(container_id) = com(env).identity::<Payload>(&env.sys.objects, container) else {
+    let Some(container_id) = com(env).identity::<Payload>(&env.sys.objects, container.into())
+    else {
         return then(env);
     };
     let should_flush = resources::resource(env, container)

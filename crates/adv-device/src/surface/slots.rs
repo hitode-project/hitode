@@ -231,7 +231,7 @@ mod tests {
             bytes: vec![9; (s.pitch * s.height) as usize],
             reads: Mutex::new(Vec::new()),
         };
-        let mut slots = Slots::new(&device, &s, address_from_u32(s.pixels)).unwrap();
+        let mut slots = Slots::new(&device, &s, s.pixels).unwrap();
         for entry in &slots.entries {
             unsafe { entry.buffer.mapped().unwrap().as_mut() }.fill(0xa5);
         }
@@ -254,7 +254,7 @@ mod tests {
                     &gate,
                     || {},
                     &s,
-                    address_from_u32(s.pixels),
+                    s.pixels,
                     &memory,
                     super::region((s.width, s.height), rect),
                     frame == 3,
@@ -278,7 +278,7 @@ mod tests {
                     *reads,
                     cells
                         .into_iter()
-                        .flat_map(|x| [(s.row(x, 0), 24), (s.row(x, 1), 24)])
+                        .flat_map(|x| [(s.row(x, 0) as u32, 24), (s.row(x, 1) as u32, 24)])
                         .collect::<Vec<_>>()
                 );
                 assert_eq!(ids[frame as usize], ids[frame as usize - 3]);
@@ -304,14 +304,14 @@ mod tests {
         };
         let (producer, _consumer) = stream::channel(device.ring(4096).unwrap());
         let gate = producer.gate();
-        let mut slots = Slots::new(&device, &s, address_from_u32(s.pixels)).unwrap();
+        let mut slots = Slots::new(&device, &s, s.pixels).unwrap();
         for serial in 0..3 {
             let (_, base) = slots
                 .publish(
                     &gate,
                     || {},
                     &s,
-                    address_from_u32(s.pixels),
+                    s.pixels,
                     &memory,
                     Region::empty((s.width, s.height)),
                     serial == 0,
@@ -332,7 +332,7 @@ mod tests {
                 &gate,
                 || {},
                 &s,
-                address_from_u32(s.pixels),
+                s.pixels,
                 &memory,
                 Region::empty((s.width, s.height)),
                 false,
@@ -357,7 +357,7 @@ mod tests {
             bytes: vec![0; (s.pitch * s.height) as usize],
             reads: Mutex::new(Vec::new()),
         };
-        let mut slots = Slots::new(&device, &s, address_from_u32(s.pixels)).unwrap();
+        let mut slots = Slots::new(&device, &s, s.pixels).unwrap();
         let (producer, consumer) = stream::channel(device.ring(4096).unwrap());
         let gate = producer.gate();
         let mut held = Vec::new();
@@ -367,7 +367,7 @@ mod tests {
                     &gate,
                     || {},
                     &s,
-                    address_from_u32(s.pixels),
+                    s.pixels,
                     &memory,
                     Region::whole((s.width, s.height)),
                     false,
@@ -387,7 +387,7 @@ mod tests {
                         flushes_thread.fetch_add(1, Ordering::Relaxed);
                     },
                     &s,
-                    address_from_u32(s.pixels),
+                    s.pixels,
                     &memory,
                     Region::whole((s.width, s.height)),
                     false,
@@ -414,7 +414,7 @@ mod tests {
             bytes: vec![0; (s.pitch * s.height) as usize],
             reads: Mutex::new(Vec::new()),
         };
-        let mut slots = Slots::new(&device, &s, address_from_u32(s.pixels)).unwrap();
+        let mut slots = Slots::new(&device, &s, s.pixels).unwrap();
         let (producer, consumer) = stream::channel(device.ring(4096).unwrap());
         let gate = producer.gate();
         let mut held = Vec::new();
@@ -424,7 +424,7 @@ mod tests {
                     &gate,
                     || {},
                     &s,
-                    address_from_u32(s.pixels),
+                    s.pixels,
                     &memory,
                     Region::whole((s.width, s.height)),
                     false,
@@ -439,7 +439,7 @@ mod tests {
                     &gate,
                     || {},
                     &s,
-                    address_from_u32(s.pixels),
+                    s.pixels,
                     &memory,
                     Region::whole((s.width, s.height)),
                     false,
@@ -461,7 +461,7 @@ mod tests {
         ] {
             let mut s = surface(PixelFormat::Bgra32, width, height, 0);
             s.pitch = pitch;
-            assert!(Slots::new(&device, &s, address_from_u32(s.pixels)).is_err());
+            assert!(Slots::new(&device, &s, s.pixels).is_err());
         }
     }
 }

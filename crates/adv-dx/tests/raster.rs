@@ -42,7 +42,11 @@ fn write_only_surface_locks_pair_with_unlock_and_preserve_readonly_versioning() 
     let mut f = Fixture::new();
     let (surface, pixels, _) = f.surface(8, 8, PixelFormat::Bgra32, false);
     let sid = (0..32)
-        .find(|&id| f.surfaces.get(id).is_some_and(|s| s.pixels == pixels))
+        .find(|&id| {
+            f.surfaces
+                .get(id)
+                .is_some_and(|s| s.pixels == u64::from(pixels))
+        })
         .unwrap();
     let before = f.surfaces[sid].version;
     f.memory.put_u32(64, 124).unwrap();
@@ -345,16 +349,20 @@ fn releasing_an_odd_flipped_chain_returns_the_whole_gdi_backing() {
         let address = f.locked(back).2;
         let primary = f.surfaces.primary_id().unwrap();
         let second = (0..32)
-            .find(|&id| f.surfaces.get(id).is_some_and(|s| s.pixels == address))
+            .find(|&id| {
+                f.surfaces
+                    .get(id)
+                    .is_some_and(|s| s.pixels == u64::from(address))
+            })
             .unwrap();
         let gdi = f.surfaces[primary].pixels;
         assert_eq!(f.dd(dd::FLIP, &[front, 0, 1]), 0);
-        assert_eq!(f.surfaces[primary].pixels, address);
+        assert_eq!(f.surfaces[primary].pixels, u64::from(address));
         assert_eq!(f.surfaces[second].pixels, gdi);
 
         // Distinct contents, with the flipped-in ones current only on the GPU.
         let len = (f.surfaces[primary].pitch * f.surfaces[primary].height) as usize;
-        f.memory.write(gdi, &vec![0x11; len]).unwrap();
+        f.memory.write_wide(gdi, &vec![0x11; len]).unwrap();
         f.memory.write(address, &vec![0x22; len]).unwrap();
         #[cfg(feature = "gpu")]
         {
@@ -396,7 +404,7 @@ fn releasing_an_odd_flipped_chain_returns_the_whole_gdi_backing() {
                 .cpu_access(id, whole, Access::Read, &mut f.memory)
                 .unwrap()
                 .pixels;
-            assert_eq!(*f.memory.read(pixels, len).unwrap(), vec![value; len]);
+            assert_eq!(*f.memory.read_wide(pixels, len).unwrap(), vec![value; len]);
         }
         if hold_back {
             assert_eq!(f.dd(dd::RELEASE, &[back]), 0);

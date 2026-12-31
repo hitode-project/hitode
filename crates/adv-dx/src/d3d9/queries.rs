@@ -21,7 +21,7 @@ pub(super) struct Query {
     value: u64,
 }
 fn query_object<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Query> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::Query(q) => Some(q),
         _ => None,
     }
@@ -76,7 +76,7 @@ fn create(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, output: GuestPtr<u32
         return 0;
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     if com(env)
         .add_ref_identity(&mut env.sys.objects, owner)
@@ -157,7 +157,8 @@ fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
         12 => 1_000_000_000,
         _ => unreachable!(),
     };
-    let Some(Payload::Query(q)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Query(q)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     else {
         unreachable!()
     };
@@ -239,7 +240,7 @@ fn get_data(
             Err(_) => return DEVICE_LOST,
         }
         if let Some(Payload::Query(q)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
         {
             q.submission = None;
         }

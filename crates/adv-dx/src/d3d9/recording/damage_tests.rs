@@ -934,7 +934,9 @@ fn sampled_target_changes_damage_the_consuming_draw_and_copy_clips_keep_offsets(
     let owner = id(&mut f);
     let resource = {
         let e = env(&mut f);
-        com(&e).identity::<Payload>(&e.sys.objects, source).unwrap()
+        com(&e)
+            .identity::<Payload>(&e.sys.objects, source.into())
+            .unwrap()
     };
     let target = f.target(source);
     let mut keys = Vec::new();
@@ -1428,7 +1430,7 @@ fn intermittent_uploads_keep_texture_and_depth_composition_local() {
                     let owner = id(f);
                     let e = env(f);
                     let resource = com(&e)
-                        .identity::<Payload>(&e.sys.objects, texture)
+                        .identity::<Payload>(&e.sys.objects, texture.into())
                         .unwrap();
                     let bytes = color.repeat((rectangle.w * rectangle.h) as usize);
                     let key = hash(&bytes) as u64;
@@ -1510,7 +1512,7 @@ fn repeated_full_upload_keeps_cursor_damage_local() {
         let owner = id(f);
         let e = env(f);
         let resource = com(&e)
-            .identity::<Payload>(&e.sys.objects, texture)
+            .identity::<Payload>(&e.sys.objects, texture.into())
             .unwrap();
         let state = f.m.ext.get_mut::<State>();
         let (pixels, pitch) = format::snapshot(
@@ -2039,7 +2041,9 @@ fn verification_busy_readback_retains_the_presented_allocation() {
 fn sample_binding(f: &mut Fixture, surface: Option<u32>) {
     let resource = surface.map(|s| {
         let e = env(f);
-        com(&e).identity::<Payload>(&e.sys.objects, s).unwrap()
+        com(&e)
+            .identity::<Payload>(&e.sys.objects, s.into())
+            .unwrap()
     });
     let owner = id(f);
     let e = env(f);
@@ -2074,7 +2078,9 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                         .with_alpha_mode(f.image(middle).alpha_mode());
                 let surface = {
                     let e = env(&mut f);
-                    let identity = com(&e).identity::<Payload>(&e.sys.objects, middle).unwrap();
+                    let identity = com(&e)
+                        .identity::<Payload>(&e.sys.objects, middle.into())
+                        .unwrap();
                     let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, identity)
                     else {
                         unreachable!()
@@ -2132,8 +2138,11 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                     let owner = id(&mut f);
                     let resources = {
                         let e = env(&mut f);
-                        [source, middle]
-                            .map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+                        [source, middle].map(|s| {
+                            com(&e)
+                                .identity::<Payload>(&e.sys.objects, s.into())
+                                .unwrap()
+                        })
                     };
                     let whole = |w, h| Rect { x: 0, y: 0, w, h };
                     let operation = Operation::Copy {
@@ -2759,7 +2768,11 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             // #0: snapshot previous frame's full padded RT before any writes.
             let snap_res = {
                 let e = env(&mut f);
-                [rt, snapshot].map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+                [rt, snapshot].map(|s| {
+                    com(&e)
+                        .identity::<Payload>(&e.sys.objects, s.into())
+                        .unwrap()
+                })
             };
             let copy_snap = Operation::Copy {
                 source: f.image(rt),
@@ -2828,7 +2841,11 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             let back = f.back;
             let back_res = {
                 let e = env(&mut f);
-                [rt, back].map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+                [rt, back].map(|s| {
+                    com(&e)
+                        .identity::<Payload>(&e.sys.objects, s.into())
+                        .unwrap()
+                })
             };
             let copy_back = Operation::Copy {
                 source: f.image(rt),

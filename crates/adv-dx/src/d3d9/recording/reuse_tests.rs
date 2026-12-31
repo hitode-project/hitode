@@ -79,7 +79,7 @@ fn missed_readback_prediction_does_not_replay_whole_bounds() {
     let builds = std::cell::Cell::new(0);
     let back = f.back;
     let image = com(&env(&mut f))
-        .identity::<Payload>(&f.m.sys.objects, back)
+        .identity::<Payload>(&f.m.sys.objects, back.into())
         .unwrap();
     let target = key::content(&env(&mut f), image, None, 0);
     for n in 0..3 {

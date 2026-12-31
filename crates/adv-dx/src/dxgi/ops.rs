@@ -136,12 +136,17 @@ fn publish(
         free(env, pointer);
         return Err(Error::OutOfMemory);
     }
-    let Some(identity) = com.create(&mut env.sys.objects, pointer, IID_IDXGIOBJECT, object) else {
+    let Some(identity) = com.create(
+        &mut env.sys.objects,
+        pointer.into(),
+        IID_IDXGIOBJECT,
+        object,
+    ) else {
         free(env, pointer);
         return Err(Error::OutOfMemory);
     };
     for iid in interfaces {
-        assert!(com.register_interface(&mut env.sys.objects, identity, iid, pointer));
+        assert!(com.register_interface(&mut env.sys.objects, identity, iid, pointer.into()));
     }
     Ok(pointer)
 }
@@ -158,7 +163,7 @@ pub(super) fn object<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Object, Erro
     env.ext
         .get::<State>()
         .com
-        .get(&env.sys.objects, this)
+        .get(&env.sys.objects, this.into())
         .ok_or(Error::InvalidCall)
 }
 
@@ -176,7 +181,7 @@ pub(super) fn object_mut<'a>(env: &'a mut Env<'_>, this: u32) -> Result<&'a mut 
     env.ext
         .get::<State>()
         .com
-        .get_mut(&mut env.sys.objects, this)
+        .get_mut(&mut env.sys.objects, this.into())
         .ok_or(Error::InvalidCall)
 }
 
@@ -185,7 +190,7 @@ pub(super) fn query(env: &mut Env<'_>, this: u32, iid: Iid) -> Result<u32, Error
         .ext
         .get::<State>()
         .com
-        .query::<Object>(&mut env.sys.objects, this, iid)?)
+        .query::<Object>(&mut env.sys.objects, this.into(), iid)? as u32)
 }
 
 pub(super) fn parent(env: &mut Env<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
@@ -197,7 +202,7 @@ pub(super) fn add_ref(env: &mut Env<'_>, this: u32) -> u32 {
     env.ext
         .get::<State>()
         .com
-        .add_ref::<Object>(&mut env.sys.objects, this)
+        .add_ref::<Object>(&mut env.sys.objects, this.into())
         .unwrap_or(0)
 }
 
@@ -218,12 +223,12 @@ pub(super) fn release(env: &mut Env<'_>, this: u32) -> Outcome {
 
 fn destroy(env: &mut Env<'_>, this: u32, interfaces: &mut Vec<u32>) -> u32 {
     let com = env.ext.get::<State>().com;
-    let Some(released) = com.release::<Object>(&mut env.sys.objects, this) else {
+    let Some(released) = com.release::<Object>(&mut env.sys.objects, this.into()) else {
         return 0;
     };
     if let Some(destroyed) = released.destroyed {
         for pointer in destroyed.interfaces {
-            free(env, pointer);
+            free(env, pointer as u32);
         }
         interfaces.extend(
             destroyed

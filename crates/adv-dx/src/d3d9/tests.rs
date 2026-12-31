@@ -264,7 +264,7 @@ fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
         assert_eq!(pointer != 0, supported, "SDK {version:#x}");
         if supported {
             assert!(matches!(
-                com(&env).get::<Payload>(&env.sys.objects, pointer),
+                com(&env).get::<Payload>(&env.sys.objects, pointer.into()),
                 Some(Payload::Factory(_))
             ));
             assert_eq!(env.sys.objects.object_count(), count + 1);
@@ -592,7 +592,7 @@ fn get_direct3d_preserves_factory_identity_after_original_release_and_outlives_d
         d.chain.back_buffer = Some(back);
     }
     let factory = self::device(&env, device).unwrap().factory;
-    let original = com(&env).canonical(&env.sys.objects, factory).unwrap();
+    let original = com(&env).canonical(&env.sys.objects, factory).unwrap() as u32;
     assert_eq!(
         release(&mut env, original),
         1,
@@ -632,7 +632,7 @@ fn get_direct3d_output_fault_and_reference_limit_do_not_retain_or_partially_publ
     };
     let (device, owner, resource, _) = setup(&mut env);
     let factory = self::device(&env, device).unwrap().factory;
-    let original = com(&env).canonical(&env.sys.objects, factory).unwrap();
+    let original = com(&env).canonical(&env.sys.objects, factory).unwrap() as u32;
     let objects = env.sys.objects.object_count();
     let refs = env.sys.objects.strong_count(factory);
     let page = env.sys.vm.alloc(env.cpu, 8192, Prot::RW).unwrap();
@@ -689,7 +689,8 @@ pub(in crate::d3d9) fn flush_recordings(env: &mut Env<'_>) {
 }
 /// Exercise the real Busy continuation through a recording capacity boundary.
 pub(in crate::d3d9) fn force_recording_limit(env: &mut Env<'_>, pointer: u32) {
-    let Some(Payload::Device(d)) = com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)
+    let Some(Payload::Device(d)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, pointer.into())
     else {
         panic!()
     };
@@ -727,7 +728,7 @@ fn shared_guest_counts_preserve_real_resource_parent_and_internal_lifetimes() {
     destroy(&mut env, dead);
     assert!(
         com(&env)
-            .get::<Payload>(&env.sys.objects, resource)
+            .get::<Payload>(&env.sys.objects, resource.into())
             .is_none()
     );
     assert_eq!(release(&mut env, device), 0);
@@ -1204,7 +1205,7 @@ mod package_a {
                 0
             );
             let id = com(&env(&mut m))
-                .identity::<Payload>(&m.sys.objects, device)
+                .identity::<Payload>(&m.sys.objects, device.into())
                 .unwrap();
             let before = m
                 .ext

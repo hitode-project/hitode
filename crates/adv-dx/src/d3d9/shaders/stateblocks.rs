@@ -249,7 +249,7 @@ unknown!(
     "IDirect3DStateBlock9::Release"
 );
 fn block<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a StateBlock> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::StateBlock(b) => Some(b),
         _ => None,
     }
@@ -391,7 +391,7 @@ pub(in crate::d3d9) fn destroy(env: &mut Env<'_>, block: StateBlock) {
 /// keeps the device alive.
 pub(in crate::d3d9) fn detach_device(env: &mut Env<'_>, pointer: u32) {
     let Some(Payload::StateBlock(block)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)
+        com(env).get_mut::<Payload>(&mut env.sys.objects, pointer.into())
     else {
         return;
     };

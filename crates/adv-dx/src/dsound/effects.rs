@@ -288,7 +288,7 @@ impl Parameters {
 /// How many DWORDs the parameters of the effect object at `pointer` take.
 pub(super) fn parameter_words(e: &Env<'_>, pointer: u32) -> Option<u64> {
     let com = e.ext.get::<Sound>().com;
-    let object = com.get::<Object>(&e.sys.objects, pointer)?;
+    let object = com.get::<Object>(&e.sys.objects, pointer.into())?;
     Some(object.effect.as_ref()?.words.len() as u64)
 }
 
@@ -301,7 +301,7 @@ pub(super) fn method(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, C
     let s = e.ext.get::<Sound>();
     let parameters = s
         .com
-        .get_mut::<Object>(&mut e.sys.objects, pointer)
+        .get_mut::<Object>(&mut e.sys.objects, pointer.into())
         .and_then(|object| object.effect.as_mut())
         .expect("an effect object has parameters");
     if name == "GetAllParameters" {
@@ -343,7 +343,7 @@ fn create(e: &mut Env<'_>, parameters: Parameters) -> Result<Option<u32>, String
         effect: Some(parameters),
         ..Object::new(Kind::Effect, pointer)
     };
-    let Some(id) = com.create(&mut e.sys.objects, pointer, iid, object) else {
+    let Some(id) = com.create(&mut e.sys.objects, pointer.into(), iid, object) else {
         free(e, pointer);
         return Ok(None);
     };
@@ -357,12 +357,12 @@ pub(super) fn detach(e: &mut Env<'_>, pointers: Vec<u32>) {
     let com = e.ext.get::<Sound>().com;
     for pointer in pointers {
         if let Some(parameters) = com
-            .get_mut::<Object>(&mut e.sys.objects, pointer)
+            .get_mut::<Object>(&mut e.sys.objects, pointer.into())
             .and_then(|object| object.effect.as_mut())
         {
             parameters.place = None;
         }
-        if let Some(id) = com.identity::<Object>(&e.sys.objects, pointer)
+        if let Some(id) = com.identity::<Object>(&e.sys.objects, pointer.into())
             && let Some(Some(ended)) = com.release_internal(&mut e.sys.objects, id)
         {
             retire(e, ended);
@@ -375,7 +375,7 @@ fn replace(e: &mut Env<'_>, pointer: u32, effects: Vec<u32>) {
     let s = e.ext.get::<Sound>();
     let buffer = s
         .com
-        .get_mut::<Object>(&mut e.sys.objects, pointer)
+        .get_mut::<Object>(&mut e.sys.objects, pointer.into())
         .and_then(|object| object.buffer.as_mut())
         .expect("SetFX found the buffer");
     let (voice, format) = (buffer.audio_id, buffer.format);
@@ -388,7 +388,7 @@ fn replace(e: &mut Env<'_>, pointer: u32, effects: Vec<u32>) {
         .iter()
         .enumerate()
         .filter_map(|(index, &effect)| {
-            let object = s.com.get_mut::<Object>(&mut e.sys.objects, effect)?;
+            let object = s.com.get_mut::<Object>(&mut e.sys.objects, effect.into())?;
             let parameters = object.effect.as_mut()?;
             parameters.place = Some((voice, index));
             Some(parameters.effect())
@@ -405,7 +405,7 @@ pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, C
     let [class, index, iid, output] = std::array::from_fn(|i| e.arg(i as u32 + 1));
     let com = e.ext.get::<Sound>().com;
     let Some(buffer) = com
-        .get::<Object>(&e.sys.objects, pointer)
+        .get::<Object>(&e.sys.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())
     else {
         return Ok(INVALID);
@@ -430,7 +430,7 @@ pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, C
         .filter(|&&effect| {
             class == ALL_OBJECTS
                 || com
-                    .get::<Object>(&e.sys.objects, effect)
+                    .get::<Object>(&e.sys.objects, effect.into())
                     .and_then(|object| object.effect.as_ref())
                     .is_some_and(|parameters| parameters.class.guids().0 == class)
         })
@@ -441,9 +441,9 @@ pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, C
         return Ok(OBJECT_NOT_FOUND);
     };
     e.cpu.write_u32(output, 0)?;
-    match com.query::<Object>(&mut e.sys.objects, effect, iid) {
+    match com.query::<Object>(&mut e.sys.objects, effect.into(), iid) {
         Ok(object) => {
-            e.cpu.write_u32(output, object)?;
+            e.cpu.write_u32(output, object as u32)?;
             Ok(0)
         }
         Err(QueryError::ReferenceLimit) => Ok(OUT_OF_MEMORY),
@@ -465,7 +465,7 @@ pub(super) fn set_fx(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
     let [count, descriptions, results] = std::array::from_fn(|i| e.arg(i as u32 + 1));
     let com = e.ext.get::<Sound>().com;
     let Some(buffer) = com
-        .get::<Object>(&e.sys.objects, pointer)
+        .get::<Object>(&e.sys.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())
     else {
         return Ok(INVALID);
@@ -599,7 +599,7 @@ pub(super) fn claim(
 ) -> (u32, RepeatN<u32>) {
     let com = e.ext.get::<Sound>().com;
     let buffer = com
-        .get_mut::<Object>(&mut e.sys.objects, pointer)
+        .get_mut::<Object>(&mut e.sys.objects, pointer.into())
         .and_then(|object| object.buffer.as_mut())
         .expect("a buffer's method runs on it");
     let deferred = buffer.flags & LOC_DEFER != 0;

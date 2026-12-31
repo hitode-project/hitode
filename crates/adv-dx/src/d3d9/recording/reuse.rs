@@ -271,7 +271,7 @@ pub(in crate::d3d9) fn indexed_up(
         return match build(env) {
             Ok(draw) => {
                 let owner = com(env)
-                    .identity::<Payload>(&env.sys.objects, pointer)
+                    .identity::<Payload>(&env.sys.objects, pointer.into())
                     .unwrap();
                 buffers::clear_up_bindings_of(env, owner, true);
                 record(env, owner, Operation::Draw(draw))
@@ -389,7 +389,7 @@ fn draw(
                 Ok(draw) => {
                     let owner = owner.unwrap_or_else(|| {
                         com(env)
-                            .identity::<Payload>(&env.sys.objects, pointer)
+                            .identity::<Payload>(&env.sys.objects, pointer.into())
                             .unwrap()
                     });
                     if up.is_some() {

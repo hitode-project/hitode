@@ -27,7 +27,7 @@ pub(super) fn register(registry: &mut Registry) {
 pub(super) fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
     adapter == 0
         && matches!(
-            com(env).get::<Payload>(&env.sys.objects, this),
+            com(env).get::<Payload>(&env.sys.objects, this.into()),
             Some(Payload::Factory(_))
         )
 }
@@ -250,7 +250,7 @@ fn check_format(
     // post-pixel-shader blending works on render-target color formats.
     if usage & resources::AUTOGEN != 0
         && matches!(
-            com(env).get::<Payload>(&env.sys.objects, this.addr()),
+            com(env).get::<Payload>(&env.sys.objects, this.addr().into()),
             Some(Payload::Factory(Dialect::D3D8))
         )
     {

@@ -216,7 +216,8 @@ fn reset_ex(
     parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
     mode: GuestPtr<D3DDISPLAYMODEEX>,
 ) -> Outcome {
-    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr()) else {
+    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr().into())
+    else {
         return Outcome::Return(INVALID);
     };
     // A successful reset clears this flag after installing the new buffers.
@@ -296,7 +297,8 @@ fn get_latency(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> 
 }
 #[win32(d3d9,name="IDirect3DDevice9Ex::SetMaximumFrameLatency",level=state)]
 fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -> u32 {
-    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr()) else {
+    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr().into())
+    else {
         return INVALID;
     };
     d.max_latency = match latency {

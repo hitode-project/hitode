@@ -18,7 +18,7 @@ fn id(f: &mut Fixture) -> Id {
     let pointer = f.device;
     let e = env(f);
     com(&e)
-        .identity::<Payload>(&e.sys.objects, pointer)
+        .identity::<Payload>(&e.sys.objects, pointer.into())
         .unwrap()
 }
 #[derive(Default)]
@@ -98,7 +98,7 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
                 let owner = id(&mut f);
                 let source = device(&env(&mut f), d).unwrap().chain.back_buffer.unwrap();
                 let destination = com(&env(&mut f))
-                    .identity::<Payload>(&f.m.sys.objects, other)
+                    .identity::<Payload>(&f.m.sys.objects, other.into())
                     .unwrap();
                 let target = f.target(other);
                 let image = f.image(f.back);
@@ -489,7 +489,7 @@ fn render_target_readback_and_gpu_lock_flush_prior_draws() {
     let resource = {
         let e = env(&mut f);
         com(&e)
-            .identity::<Payload>(&e.sys.objects, default)
+            .identity::<Payload>(&e.sys.objects, default.into())
             .unwrap()
     };
     let op = Operation::Upload {
@@ -750,7 +750,9 @@ fn suspended_rectangle_clear_keeps_its_original_outputs() {
     drop(pause);
     assert_eq!(f.finish(result), 0);
     let mut e = env(&mut f);
-    let other = com(&e).identity::<Payload>(&e.sys.objects, other).unwrap();
+    let other = com(&e)
+        .identity::<Payload>(&e.sys.objects, other.into())
+        .unwrap();
     let other = key::content(&e, other, None, 0);
     assert!(frame(&mut e, owner).core.contents.get(&other).is_none());
     let image = f.image(f.back);
@@ -1433,8 +1435,8 @@ fn logical_versions_include_sample_identity_and_contents_and_retire_with_resourc
             .identity::<Payload>(&e.sys.objects, pointer)
             .unwrap()
     };
-    let first = identity(&mut f, source);
-    let second = identity(&mut f, other);
+    let first = identity(&mut f, source.into());
+    let second = identity(&mut f, other.into());
     let pointer = f.device;
     let baseline = draw_key(&env(&mut f), pointer);
     for n in 0..6 {
@@ -1822,8 +1824,16 @@ fn d3d9_package_b_swap_chain_identity_references_and_device_lifetime() {
         0
     );
     let e = env(&mut f);
-    assert!(com(&e).get::<Payload>(&e.sys.objects, chain).is_none());
-    assert!(com(&e).get::<Payload>(&e.sys.objects, device).is_none());
+    assert!(
+        com(&e)
+            .get::<Payload>(&e.sys.objects, chain.into())
+            .is_none()
+    );
+    assert!(
+        com(&e)
+            .get::<Payload>(&e.sys.objects, device.into())
+            .is_none()
+    );
 }
 
 // spec: GFX-SWAP-1
@@ -2152,7 +2162,11 @@ fn d3d9_package_b_query_support_metadata_com_and_device_ownership() {
     f.okay("IDirect3DQuery9::Issue", &[q, 1]);
     assert_eq!(package_b_call(&mut f, "IDirect3DQuery9::Release", &[q]), 0);
     let e = env(&mut f);
-    assert!(com(&e).get::<Payload>(&e.sys.objects, device).is_none());
+    assert!(
+        com(&e)
+            .get::<Payload>(&e.sys.objects, device.into())
+            .is_none()
+    );
 }
 
 // spec: GFX-QUERY-1, GFX-REC-1, GFX-REC-5
@@ -2938,7 +2952,7 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
     // Once released, the device forgets it and non-Ex Reset succeeds again.
     {
         let e = env(&mut f);
-        let Some(Payload::Device(d)) = com(&e).get::<Payload>(&e.sys.objects, device) else {
+        let Some(Payload::Device(d)) = com(&e).get::<Payload>(&e.sys.objects, device.into()) else {
             panic!("the device is gone");
         };
         assert!(d.additional.is_empty());

@@ -1964,7 +1964,8 @@ mod tests {
         for (pts, value) in [(0, 0.25), (24_000, 0.5)] {
             let position = graph::stream_position(&env(&mut m), graph);
             // frame_at can spend time decoding before process_update receives PCM.
-            m.sys.clock.advance_to(m.sys.clock.now_us() + 10_000);
+            let now = m.sys.clock.now_us();
+            m.sys.clock.advance_to(now + 10_000);
             let update = adv_device::media::Update {
                 video: None,
                 audio: vec![AudioFrame {
@@ -2245,7 +2246,8 @@ mod tests {
         let control = query(&mut m, graph, IID_IMEDIACONTROL);
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
         // Advance past any initial video PTS so both video and audio are due together.
-        m.sys.clock.advance_to(m.sys.clock.now_us() + 200_000);
+        let now = m.sys.clock.now_us();
+        m.sys.clock.advance_to(now + 200_000);
         let splitter = activate(&mut m, CLSID_MPEG1_SPLITTER, IID_IBASEFILTER);
         let feed_wake = m.sys.objects.insert(Object::Event {
             manual_reset: false,

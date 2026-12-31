@@ -133,7 +133,7 @@ pub(super) fn enum_modes(
     let Some(object) = draw
         .com
         .as_ref()
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr().into()))
         .filter(|o| matches!(o.kind, Kind::Device))
     else {
         return Outcome::Return(INVALID_OBJECT);

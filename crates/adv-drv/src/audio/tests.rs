@@ -94,7 +94,8 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
             output.iter().filter(|&&v| (v - 0.25).abs() < 0.005).count() >= 800,
             "format {tag}/{bits}"
         );
-        env.sys.clock.advance_to(env.sys.clock.now_us() + 10_000);
+        let now = env.sys.clock.now_us();
+        env.sys.clock.advance_to(now + 10_000);
         crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
         execute(env, 20, args).unwrap();
         assert_eq!(read(env, args + 256).unwrap(), 441);
@@ -120,7 +121,8 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
         for _ in 0..3 {
             reader.read(&mut output, 0);
             assert!(output.iter().all(|&v| (v - 0.25).abs() < 0.005));
-            env.sys.clock.advance_to(env.sys.clock.now_us() + 10_000);
+            let now = env.sys.clock.now_us();
+            env.sys.clock.advance_to(now + 10_000);
             crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
             execute(env, 20, args).unwrap();
         }

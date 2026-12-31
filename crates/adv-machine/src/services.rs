@@ -1,0 +1,351 @@
+//! Architecture-independent host services shared by Win32 (`Sys`) and Win64 sessions.
+//!
+//! [`Services`] owns the guest clock, object/handle table, process identity,
+//! frame pacing/accounting, scheduler diagnostics and shared guest-counter pool.
+//! [`ServiceEnv`] pairs [`Services`] with a [`GuestVm`] and [`Ext`] so host
+//! subsystems (drivers, NT services, DirectX) can serve both x86-32 and AMD64
+//! guests without constructing a 32-bit [`crate::Machine`].
+
+use std::sync::Arc;
+
+use adv_cpu::GuestMem;
+
+use crate::Sys;
+use crate::clock::Clock;
+use crate::ext::Ext;
+use crate::frame_load::FrameWork;
+use crate::frame_spin::FramePacer;
+use crate::guest_vm::GuestVm;
+use crate::guest_words::GuestWordPool;
+use crate::outcome::Resume;
+use crate::process;
+use crate::sched::{CtxId, Handle, Object, Objects, Wait};
+use crate::schedule_trace::ScheduleTrace;
+use crate::scheduling::SchedulingStats;
+use crate::stats::Stats;
+use crate::wake_queue::WakePriority;
+
+/// Calling convention for a guest call requested via [`ServiceOutcome::Call`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallAbi {
+    /// Microsoft x64 / i386 stdcall.
+    Windows,
+    /// System V (x86-64 SysV / i386 16-byte aligned cdecl).
+    Unix,
+}
+
+/// Architecture-neutral continuation run when a guest call returns or a wait ends.
+pub type ServiceContinuation = Box<dyn FnOnce(&mut ServiceEnv<'_>, Resume) -> ServiceOutcome>;
+
+/// Architecture-neutral continuation run after a frame handoff or host request.
+pub type ServiceDeferred = Box<dyn FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome>;
+
+/// What an architecture-neutral host service handler asks its runner to do next.
+pub enum ServiceOutcome {
+    Return(u32),
+    Return64(u64),
+    Call {
+        target: u64,
+        abi: CallAbi,
+        args: Vec<u64>,
+        then: ServiceContinuation,
+    },
+    Block {
+        wait: Wait,
+        then: ServiceContinuation,
+        allow_time_skip: bool,
+    },
+    Defer {
+        then: ServiceDeferred,
+    },
+    HostRequest {
+        then: ServiceDeferred,
+    },
+    ExitThread(u32),
+    ExitProcess(u32),
+    Fail(String),
+}
+
+impl ServiceOutcome {
+    pub fn call(
+        target: u64,
+        abi: CallAbi,
+        args: impl Into<Vec<u64>>,
+        then: impl FnOnce(&mut ServiceEnv<'_>, Resume) -> ServiceOutcome + 'static,
+    ) -> Self {
+        Self::Call {
+            target,
+            abi,
+            args: args.into(),
+            then: Box::new(then),
+        }
+    }
+
+    pub fn block(
+        wait: Wait,
+        then: impl FnOnce(&mut ServiceEnv<'_>, Resume) -> ServiceOutcome + 'static,
+    ) -> Self {
+        Self::Block {
+            allow_time_skip: matches!(wait, Wait::Until(_)),
+            wait,
+            then: Box::new(then),
+        }
+    }
+
+    pub fn block_timed(
+        wait: Wait,
+        then: impl FnOnce(&mut ServiceEnv<'_>, Resume) -> ServiceOutcome + 'static,
+    ) -> Self {
+        Self::Block {
+            wait,
+            then: Box::new(then),
+            allow_time_skip: true,
+        }
+    }
+
+    pub fn defer(then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static) -> Self {
+        Self::Defer {
+            then: Box::new(then),
+        }
+    }
+
+    pub fn host_request(
+        then: impl FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome + 'static,
+    ) -> Self {
+        Self::HostRequest {
+            then: Box::new(then),
+        }
+    }
+}
+
+/// Architecture-independent host services owned by a process.
+pub struct Services {
+    pub clock: Clock,
+    /// Personality and subsystem service storage hooks for direct bodies.
+    pub body_services: Vec<fn(&Sys, &Ext, &mut adv_cpu::body::Services)>,
+    /// Shared execution wake for input, server, media, I/O and APC deliveries.
+    pub poll_wake: Option<adv_sync::WakeEvent>,
+    pub objects: Objects,
+    pub guest_words: GuestWordPool,
+    /// Presentation sequence for diagnostics, advanced by the graphics front.
+    pub frame: u32,
+    /// Complete presentations available to the frontend.
+    pub completed_frames: u32,
+    pub pid: u32,
+    pub process_identity: Arc<process::ProcessIdentity>,
+    /// The program is known to draw frames without pause and to poll for
+    /// messages between them (PROC-CLOCK-8).
+    pub paces_frames: bool,
+    /// Host-side cost accounting; timings only when enabled.
+    pub stats: Stats,
+    /// Scheduler latency observations, independent of optional execution profiling.
+    pub scheduling: SchedulingStats,
+    /// The host display's frame clock for frame spins (PROC-CLOCK-4).
+    pub(crate) frame_pacer: Option<Arc<dyn FramePacer>>,
+    /// Host observer notified once on each completed frame with its real
+    /// non-idle owner work duration.
+    pub(crate) frame_observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>,
+    pub schedule_trace: ScheduleTrace,
+    /// Waits a signal released: host work that moves it woke a guest.
+    pub(crate) released_waits: u64,
+    /// Standalone Win64 flag: the next timed wait keeps its exact deadline.
+    pub keep_exact_deadline: bool,
+    /// Standalone Win64 vsync deadline recorded by a submitted frame.
+    pub submitted_vsync: Option<u64>,
+    /// Set by `note_poll_work` inside `ServiceEnv`; drained by Win32 `Sys`.
+    pub(crate) service_poll_work: bool,
+    /// Recorded when `set_event_object` signals an event; drained by Win32 `Sys`.
+    pub(crate) pending_signal: Option<(Handle, CtxId)>,
+}
+
+impl Services {
+    /// Create a standalone host-services container with the default PID (`0x1000`).
+    pub fn new(clock: Clock) -> Self {
+        Self::with_pid(clock, 0x1000)
+    }
+
+    /// Create a standalone host-services container with an explicit process ID.
+    pub fn with_pid(clock: Clock, pid: u32) -> Self {
+        Self {
+            clock,
+            body_services: Vec::new(),
+            poll_wake: None,
+            objects: Objects::default(),
+            guest_words: GuestWordPool::default(),
+            frame: 0,
+            completed_frames: 0,
+            pid,
+            process_identity: process::ProcessIdentity::new(pid),
+            paces_frames: false,
+            stats: Stats::new(),
+            scheduling: SchedulingStats::default(),
+            frame_pacer: None,
+            frame_observer: None,
+            schedule_trace: ScheduleTrace::default(),
+            released_waits: 0,
+            keep_exact_deadline: false,
+            submitted_vsync: None,
+            service_poll_work: false,
+            pending_signal: None,
+        }
+    }
+
+    /// Install or clear the host display frame clock on a standalone [`Services`].
+    pub fn set_frame_pacer(&mut self, pacer: Option<Arc<dyn FramePacer>>) {
+        self.frame_pacer = pacer;
+    }
+
+    /// The attached host display frame clock, if any.
+    pub fn frame_pacer(&self) -> Option<&Arc<dyn FramePacer>> {
+        self.frame_pacer.as_ref()
+    }
+
+    /// Whether a host display frame clock is attached (`PROC-CLOCK-4`).
+    pub fn has_frame_pacer(&self) -> bool {
+        self.frame_pacer.is_some()
+    }
+
+    /// Whether the attached host frame clock reports a held key or mouse button.
+    pub fn frame_pacer_input_held(&self) -> bool {
+        self.frame_pacer
+            .as_ref()
+            .is_some_and(|pacer| pacer.input_held())
+    }
+
+    /// The next vsync timestamp on the guest clock.
+    pub fn next_vsync(&self) -> Option<u64> {
+        let until = self.frame_pacer.as_ref()?.until_vsync()?;
+        Some(self.clock.now_us() + until.as_micros() as u64)
+    }
+
+    /// Install an observer invoked once at every committed frame boundary.
+    pub fn set_frame_observer(&mut self, observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>) {
+        self.frame_observer = observer;
+    }
+
+    /// The installed frame observer, if any.
+    pub fn frame_observer(&self) -> Option<&Arc<dyn Fn(FrameWork) + Send + Sync>> {
+        self.frame_observer.as_ref()
+    }
+
+    /// Number of waits released by host signals.
+    pub fn released_waits(&self) -> u64 {
+        self.released_waits
+    }
+
+    /// Record a signal-released wait (used by standalone schedulers).
+    pub fn note_released_wait(&mut self) {
+        self.released_waits += 1;
+    }
+
+    /// Register a hook that populates [`adv_cpu::body::Services`] in registration order.
+    pub fn add_body_services(&mut self, hook: fn(&Sys, &Ext, &mut adv_cpu::body::Services)) {
+        if !self
+            .body_services
+            .iter()
+            .any(|existing| std::ptr::fn_addr_eq(*existing, hook))
+        {
+            self.body_services.push(hook);
+        }
+    }
+
+    /// Reset an event handle in `objects`.
+    pub fn reset_event(&mut self, h: Handle) -> bool {
+        match self.objects.get_mut_preserving_context(h) {
+            Some(Object::Event { signaled, .. }) => {
+                *signaled = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Signal an event handle in `objects` and publish its change for waiters.
+    pub fn set_event_object(
+        &mut self,
+        h: Handle,
+        priority: WakePriority,
+        signaler: Option<CtxId>,
+    ) -> bool {
+        match self.objects.get_mut_preserving_context(h) {
+            Some(Object::Event { signaled, .. }) => {
+                *signaled = true;
+                self.objects.mark_changed(h, priority);
+                if let Some(signaler) = signaler {
+                    self.pending_signal = Some((h, signaler));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Note productive polling work inside a [`ServiceEnv`] call.
+    pub fn note_poll_work(&mut self) {
+        self.service_poll_work = true;
+    }
+
+    /// Advance completed-frame counters for a standalone (non-`Sys`) runner.
+    pub fn complete_frame_accounting(&mut self, context: CtxId) {
+        self.completed_frames = self.completed_frames.wrapping_add(1);
+        if let Some(budget) = &mut self.stats.frame_budget {
+            budget.mark_frame(u64::from(self.completed_frames));
+        }
+        self.schedule_trace.host_counts(context);
+    }
+
+    /// Mark that the next timed wait should keep its exact deadline.
+    pub fn mark_exact_deadline(&mut self) {
+        self.keep_exact_deadline = true;
+    }
+
+    /// Take and clear the exact-deadline flag.
+    pub fn take_exact_deadline(&mut self) -> bool {
+        std::mem::take(&mut self.keep_exact_deadline)
+    }
+
+    /// Record a submitted frame's vsync target for standalone pacing.
+    pub fn submit_frame(&mut self) {
+        if self.paces_frames {
+            self.submitted_vsync = self.next_vsync();
+        }
+    }
+
+    /// Take the submitted frame's vsync deadline if input is not held and it is still ahead.
+    pub fn take_submitted_vsync(&mut self) -> Option<u64> {
+        if !self.paces_frames {
+            return None;
+        }
+        let vsync = self.submitted_vsync.take()?;
+        let held = self.frame_pacer.as_ref().is_none_or(|p| p.input_held());
+        (!held && vsync > self.clock.now_us()).then_some(vsync)
+    }
+}
+
+/// Architecture-neutral host service environment shared by Win32 and Win64 handlers.
+pub struct ServiceEnv<'a> {
+    /// Guest identity of this call.
+    pub context: CtxId,
+    pub vm: &'a mut dyn GuestVm,
+    pub services: &'a mut Services,
+    pub ext: &'a mut Ext,
+    /// Index of the thunk being handled (`0` outside 32-bit thunk tables).
+    pub thunk: u32,
+}
+
+impl ServiceEnv<'_> {
+    /// Immutable view of the current guest's memory.
+    pub fn mem(&self) -> &dyn GuestMem {
+        self.vm.mem()
+    }
+
+    /// Mutable view of the current guest's memory.
+    pub fn mem_mut(&mut self) -> &mut dyn GuestMem {
+        self.vm.mem_mut()
+    }
+
+    /// Whether the current guest uses 64-bit pointers.
+    pub fn is_64(&self) -> bool {
+        self.vm.mem().ptr_width() == 8
+    }
+}

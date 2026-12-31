@@ -706,7 +706,9 @@ mod fixed_completion {
             .get_mut::<State>()
             .tables
             .insert("IDirect3DTexture9", 0);
-        let owner = com(e).identity::<Payload>(&e.sys.objects, pointer).unwrap();
+        let owner = com(e)
+            .identity::<Payload>(&e.sys.objects, pointer.into())
+            .unwrap();
         let (texture, _) = resources::make(
             e,
             Resource {
@@ -1558,7 +1560,9 @@ mod fixed_completion {
             .unwrap()
             .clear_with_stencil(&attached, Some([0., 0., 0., 1.]), Some(0.6), None)
             .unwrap();
-        let owner = com(&e).identity::<Payload>(&e.sys.objects, p).unwrap();
+        let owner = com(&e)
+            .identity::<Payload>(&e.sys.objects, p.into())
+            .unwrap();
         let (_, id) = object(
             &mut e,
             "IDirect3DSurface9",

@@ -1008,8 +1008,7 @@ fn attach(
                 store.delete(old);
             }
             let part = adv_device::surface::Surface {
-                // An AMD64 process's pixels lie past what this field holds.
-                pixels: start as u32,
+                pixels: start,
                 width,
                 height,
                 pitch: full.0 * 4,
@@ -1360,7 +1359,9 @@ mod tests {
             .create(4, 2, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
             .unwrap();
         let video_pixels = [10, 20, 30, 255].repeat(8);
-        m.cpu.write(store[video].pixels, &video_pixels).unwrap();
+        m.cpu
+            .write(store[video].pixels as u32, &video_pixels)
+            .unwrap();
         store
             .present(video, &memory(&mut m.cpu), store[video].rect())
             .unwrap();
@@ -1687,7 +1688,7 @@ mod tests {
         frames.update(m.ext.get_mut::<SurfaceStore>());
         assert_eq!(m.ext.get::<SurfaceStore>().presenter.bgra, overlay);
         let store = m.ext.get_mut::<SurfaceStore>();
-        m.cpu.write(store[video].pixels, &[255; 32]).unwrap();
+        m.cpu.write(store[video].pixels as u32, &[255; 32]).unwrap();
         store.present(video, &memory(&mut m.cpu), rect).unwrap();
         frames.update(store);
         assert_eq!(store.presenter.bgra, overlay);
@@ -1995,7 +1996,7 @@ mod tests {
         });
         let base_pixels = [10, 20, 30, 255].repeat(48);
         memory(&mut m.cpu)
-            .write(store[base_front].pixels, &base_pixels)
+            .write_wide(store[base_front].pixels, &base_pixels)
             .unwrap();
         store
             .present(base_front, &memory(&mut m.cpu), store[base_front].rect())

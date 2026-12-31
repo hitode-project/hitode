@@ -134,7 +134,7 @@ fn rebinding_changes_nothing_and_switches_run_the_setter() {
         f.okay(&name, &args(a));
         assert!(
             com(&env(&mut f.m, 0))
-                .get::<Payload>(&f.m.sys.objects, b)
+                .get::<Payload>(&f.m.sys.objects, b.into())
                 .is_none()
         );
     }
@@ -215,7 +215,7 @@ fn state_blocks_equal_to_the_device_transfer_nothing() {
         .borrow()
         .shaders
         .vertex;
-    let a = com(&env(&mut f.m, 0)).identity::<Payload>(&f.m.sys.objects, a);
+    let a = com(&env(&mut f.m, 0)).identity::<Payload>(&f.m.sys.objects, a.into());
     assert_eq!(bound, a);
 }
 

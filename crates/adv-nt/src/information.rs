@@ -442,17 +442,19 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             let zero_bits = crate::object::read_u32(env, stack + 4)?;
             let scratch = env
                 .sys
+                .services
                 .guest_words
                 .allocate(env.cpu, &mut env.sys.vm)
                 .ok_or(status::NO_MEMORY)?;
+            let scratch_addr = u32::try_from(scratch.address).map_err(|_| status::NO_MEMORY)?;
             scratch.set_limit(reserve);
             let result = crate::memory::allocate(
                 env,
                 &[
                     CURRENT_PROCESS,
-                    scratch.address,
+                    scratch_addr,
                     zero_bits,
-                    scratch.address + 4,
+                    scratch_addr + 4,
                     crate::memory::MEM_RESERVE,
                     crate::memory::PAGE_READWRITE,
                 ],

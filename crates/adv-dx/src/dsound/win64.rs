@@ -306,7 +306,9 @@ fn now(e: &Env<'_>) -> u64 {
 
 fn role(e: &Env<'_>, this: u32) -> Result<Kind, u32> {
     let com = e.ext.get::<Sound>().com;
-    let object = com.get::<Object>(&e.sys.objects, this).ok_or(INVALID)?;
+    let object = com
+        .get::<Object>(&e.sys.objects, this.into())
+        .ok_or(INVALID)?;
     Ok(object.role(this))
 }
 
@@ -410,7 +412,7 @@ fn query(
         let e = &mut call.env();
         let com = e.ext.get::<Sound>().com;
         let pointer = com
-            .query::<Object>(&mut e.sys.objects, this.0, iid)
+            .query::<Object>(&mut e.sys.objects, this.0.into(), iid)
             .map_err(|error| match error {
                 QueryError::NoInterface => NO_INTERFACE,
                 QueryError::ReferenceLimit => OUT_OF_MEMORY,
@@ -426,7 +428,7 @@ fn add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
         let e = &mut call.env();
         role(e, this.0)?;
         let com = e.ext.get::<Sound>().com;
-        let count = com.add_ref::<Object>(&mut e.sys.objects, this.0);
+        let count = com.add_ref::<Object>(&mut e.sys.objects, this.0.into());
         Ok(count.unwrap_or(0))
     })
 }
@@ -519,7 +521,7 @@ fn new_buffer(
     let e = &mut call.env();
     let com = e.ext.get::<Sound>().com;
     let level = com
-        .get::<Object>(&e.sys.objects, this)
+        .get::<Object>(&e.sys.objects, this.into())
         .map_or(NORMAL, |object| object.level);
     let len = calls::buffer_length(e, version8, flags, desc.bytes, &format)?;
     if fx {
@@ -585,7 +587,7 @@ fn compact(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
         let e = &call.env();
         device(e, this.0)?;
         let com = e.ext.get::<Sound>().com;
-        let object = com.get::<Object>(&e.sys.objects, this.0);
+        let object = com.get::<Object>(&e.sys.objects, this.0.into());
         let normal = object.is_some_and(|object| object.level == NORMAL);
         Ok(if normal { PRIORITY_NEEDED } else { 0 })
     })
@@ -629,7 +631,7 @@ fn initialize_device(
         check_device(call, guid)?;
         let e = &mut call.env();
         let com = e.ext.get::<Sound>().com;
-        let object = com.get_mut::<Object>(&mut e.sys.objects, this.0);
+        let object = com.get_mut::<Object>(&mut e.sys.objects, this.0.into());
         object.unwrap().kind = Kind::Device {
             initialized: true,
             version8,
@@ -820,7 +822,7 @@ fn lend_locked(e: &mut Env<'_>, this: u32) {
         {
             let storage = buffer.storage_addr();
             loans.extend(buffer.locks.iter().map(|&(start, length, _)| Loan {
-                owner,
+                owner: owner as u32,
                 at: storage + start,
                 length,
                 read: true,

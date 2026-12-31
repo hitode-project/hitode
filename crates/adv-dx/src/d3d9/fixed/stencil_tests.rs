@@ -146,7 +146,7 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
         };
         let (pointer, owner, _, back) = super::super::tests::setup(&mut env);
         let factory = device(&env, pointer).unwrap().factory;
-        let factory = com(&env).canonical(&env.sys.objects, factory).unwrap();
+        let factory = com(&env).canonical(&env.sys.objects, factory).unwrap() as u32;
         if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, back) {
             r.surface = Some(1);
             r.desc.Format = 21;
@@ -284,7 +284,7 @@ fn untransformed_vertices_cover_d3d9_pixel_centres() {
     };
     let (pointer, owner, _, back) = super::super::tests::setup(&mut env);
     let factory = device(&env, pointer).unwrap().factory;
-    let factory = com(&env).canonical(&env.sys.objects, factory).unwrap();
+    let factory = com(&env).canonical(&env.sys.objects, factory).unwrap() as u32;
     if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, back) {
         r.surface = Some(1);
         r.desc.Format = 21;

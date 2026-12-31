@@ -174,7 +174,8 @@ fn system_memory_dirty_metadata_is_shared_and_bad_rectangles_do_not_mark_or_allo
     ] {
         let rect = packet(&mut m, rect);
         let e = env(&mut m);
-        if let Some(Payload::Resource(r)) = com(&e).get_mut::<Payload>(&mut e.sys.objects, texture)
+        if let Some(Payload::Resource(r)) =
+            com(&e).get_mut::<Payload>(&mut e.sys.objects, texture.into())
         {
             for level in &mut r.levels {
                 level.dirty = None;
@@ -474,7 +475,7 @@ fn attach_target(m: &mut Machine<JitCpu>, device_pointer: u32) -> Image {
     {
         let e = env(m);
         let owner = com(&e)
-            .identity::<Payload>(&e.sys.objects, device_pointer)
+            .identity::<Payload>(&e.sys.objects, device_pointer.into())
             .unwrap();
         let back = e
             .sys
@@ -981,7 +982,9 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
     };
     {
         let e = env(&mut m);
-        let owner = com(&e).identity::<Payload>(&e.sys.objects, device).unwrap();
+        let owner = com(&e)
+            .identity::<Payload>(&e.sys.objects, device.into())
+            .unwrap();
         let back = com(&e).get_identity(&e.sys.objects, owner).and_then(|payload| {
             if let Payload::Device(d) = payload { d.chain.back_buffer } else { None }
         }).unwrap_or_else(|| e.sys.objects.hosts_in::<adv_abi::com::ComObject<Payload>>(com(&e).namespace())

@@ -491,22 +491,22 @@ pub(super) fn bound<'a>(env: &'a Env<'_>, id: Id) -> Option<&'a Shader> {
 pub(super) fn shader<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Shader> {
     bound(
         env,
-        com(env).identity::<Payload>(&env.sys.objects, pointer)?,
+        com(env).identity::<Payload>(&env.sys.objects, pointer.into())?,
     )
 }
 pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let s = shader(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 1).then_some(s.device)
 }
 pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let s = shader(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 0).then_some(s.device)
 }
 fn device_id(env: &Env<'_>, pointer: u32) -> Option<Id> {
     device(env, pointer)?;
-    com(env).identity::<Payload>(&env.sys.objects, pointer)
+    com(env).identity::<Payload>(&env.sys.objects, pointer.into())
 }
 fn read_tokens(env: &Env<'_>, input: GuestPtr<u32>) -> Result<Vec<u32>, u32> {
     // The frontend owns instruction framing so END-valued immediate/comment
@@ -708,7 +708,8 @@ fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stag
     let new = if pointer.is_null() {
         None
     } else {
-        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr()) else {
+        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
+        else {
             return INVALID;
         };
         Some(new)

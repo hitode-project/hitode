@@ -75,7 +75,7 @@ fn wrong_interface_and_absent_front_return_zero_with_an_explicit_diagnostic() {
     let (pointer, owner, resource, _) = super::super::tests::setup(&mut env);
     let factory = com(&env)
         .canonical(&env.sys.objects, device(&env, pointer).unwrap().factory)
-        .unwrap();
+        .unwrap() as u32;
     let count = env.sys.objects.object_count();
     let refs = env.sys.objects.strong_count(owner);
     for invalid in [0, 0xdead0000, factory, resource] {

@@ -190,7 +190,7 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
         let env = env(&mut machine);
         let r = resources::resource(&env, first).unwrap();
         let id = com(&env)
-            .identity::<Payload>(&env.sys.objects, first)
+            .identity::<Payload>(&env.sys.objects, first.into())
             .unwrap();
         let mut bytes = vec![0; 84];
         env.cpu.read(r.storage, &mut bytes).unwrap();
@@ -259,7 +259,7 @@ fn managed_eviction_retains_cpu_and_mip_aliases_then_restores_real_pixels_and_ca
         );
         assert!(resources::resource(&env, alias).unwrap().surface.is_none());
         let id = com(&env)
-            .identity::<Payload>(&env.sys.objects, first)
+            .identity::<Payload>(&env.sys.objects, first.into())
             .unwrap();
         assert_eq!(com(&env).references(&env.sys.objects, id), references);
         let mut after = vec![0; 84];

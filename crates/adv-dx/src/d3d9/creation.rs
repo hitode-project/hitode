@@ -122,7 +122,7 @@ fn parameters(
 }
 #[win32(d3d9, name = "IDirect3DDevice9::SetSoftwareVertexProcessing", level = implement)]
 pub(super) fn set_software(env: &mut Env<'_>, this: GuestPtr<()>, software: i32) -> u32 {
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) else {
         return INVALID;
     };
     let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {

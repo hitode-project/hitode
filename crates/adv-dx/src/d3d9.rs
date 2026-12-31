@@ -696,7 +696,7 @@ fn object(
         free(env, pointer);
         return None;
     }
-    let Some(id) = com(env).create(&mut env.sys.objects, pointer, iid, payload) else {
+    let Some(id) = com(env).create(&mut env.sys.objects, pointer.into(), iid, payload) else {
         free(env, pointer);
         return None;
     };
@@ -724,7 +724,7 @@ fn register_base(env: &mut Env<'_>, id: Id, iid: Iid, pointer: u32) -> bool {
         .get_identity(&env.sys.objects, id)
         .map_or_else(Dialect::default, |payload| dialect(env, payload));
     let (_, iid) = d3d8::face(dialect, "", iid);
-    com(env).register_interface(&mut env.sys.objects, id, iid, pointer)
+    com(env).register_interface(&mut env.sys.objects, id, iid, pointer.into())
 }
 fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
     // Interfaces, not the payload's pointer field, name every registration.
@@ -732,8 +732,8 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
     if let Some(owner) = child_owner(&destroyed.value)
         && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
     {
-        for pointer in &destroyed.interfaces {
-            let id = d.hot.borrow_mut().remove_child(*pointer);
+        for &pointer in &destroyed.interfaces {
+            let id = d.hot.borrow_mut().remove_child(pointer as u32);
             child = child.or(id);
         }
     }
@@ -744,7 +744,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
             let mut shared = env.ext.get::<State>().shared.borrow_mut();
             shared.remove_device(device.pointer);
             for &pointer in &destroyed.interfaces {
-                shared.remove_device(pointer);
+                shared.remove_device(pointer as u32);
             }
         }
         let provider = env.ext.get::<State>().provider;
@@ -804,21 +804,21 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         {
             let mut shared = env.ext.get::<State>().shared.borrow_mut();
             for &pointer in &destroyed.interfaces {
-                shared.remove_state_block(pointer);
+                shared.remove_state_block(pointer as u32);
             }
         }
         shaders::stateblocks::destroy(env, *block);
     }
     for pointer in destroyed.interfaces {
-        free(env, pointer);
+        free(env, pointer as u32);
     }
 }
 fn child_parent(env: &Env<'_>, pointer: u32, references: u32) -> Option<Id> {
-    let payload = com(env).get::<Payload>(&env.sys.objects, pointer)?;
+    let payload = com(env).get::<Payload>(&env.sys.objects, pointer.into())?;
     if !matches!(payload, Payload::SwapChain(_) | Payload::Query(_)) {
         return None;
     }
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == references)
         .then(|| child_owner(payload).unwrap())
 }
@@ -826,7 +826,10 @@ fn child_device(env: &mut Env<'_>, owner: Id, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(pointer) = com(env).canonical(&env.sys.objects, owner) else {
+    let Some(pointer) = com(env)
+        .canonical(&env.sys.objects, owner)
+        .map(|p| p as u32)
+    else {
         return INVALID;
     };
     if add_ref(env, pointer).is_none() {
@@ -851,7 +854,7 @@ fn release(env: &mut Env<'_>, pointer: u32) -> u32 {
         return release(env, parent);
     }
     let parent = release_parent(env, pointer);
-    let Some(released) = com(env).release::<Payload>(&mut env.sys.objects, pointer) else {
+    let Some(released) = com(env).release::<Payload>(&mut env.sys.objects, pointer.into()) else {
         return 0;
     };
     if let Some(dead) = released.destroyed {
@@ -877,7 +880,7 @@ fn add_ref(env: &mut Env<'_>, pointer: u32) -> Option<u32> {
     if let Some(parent) = parent {
         com(env).add_ref_identity(&mut env.sys.objects, parent)?;
     }
-    let references = com(env).add_ref::<Payload>(&mut env.sys.objects, pointer);
+    let references = com(env).add_ref::<Payload>(&mut env.sys.objects, pointer.into());
     if references.is_none()
         && let Some(parent) = parent
     {
@@ -898,12 +901,15 @@ fn query(
         return Outcome::Return(INVALID);
     };
     if resources::container_pointer(env, this.addr()).is_some() {
-        let pointer =
-            match com(env).resolve_interface::<Payload>(&mut env.sys.objects, this.addr(), iid) {
-                Ok(pointer) => pointer,
-                Err(QueryError::NoInterface) => return Outcome::Return(NO_INTERFACE),
-                Err(_) => return Outcome::Return(INVALID),
-            };
+        let pointer = match com(env).resolve_interface::<Payload>(
+            &mut env.sys.objects,
+            this.addr().into(),
+            iid,
+        ) {
+            Ok(pointer) => pointer as u32,
+            Err(QueryError::NoInterface) => return Outcome::Return(NO_INTERFACE),
+            Err(_) => return Outcome::Return(INVALID),
+        };
         if add_ref(env, pointer).is_none() {
             return Outcome::Return(OUT_OF_MEMORY);
         }
@@ -925,20 +931,23 @@ fn query(
     {
         return Outcome::Return(OUT_OF_MEMORY);
     }
-    let query = com(env).query::<Payload>(&mut env.sys.objects, this.addr(), iid);
+    let query = com(env).query::<Payload>(&mut env.sys.objects, this.addr().into(), iid);
     if query.is_err()
         && let Some(parent) = parent
     {
         let _ = com(env).release_identity(&mut env.sys.objects, parent);
     }
     match query {
-        Ok(pointer) => match output.write(env.cpu, pointer) {
-            Ok(()) => Outcome::Return(0),
-            Err(_) => {
-                release(env, pointer);
-                Outcome::Return(INVALID)
+        Ok(pointer) => {
+            let pointer = pointer as u32;
+            match output.write(env.cpu, pointer) {
+                Ok(()) => Outcome::Return(0),
+                Err(_) => {
+                    release(env, pointer);
+                    Outcome::Return(INVALID)
+                }
             }
-        },
+        }
         Err(QueryError::NoInterface) => Outcome::Return(NO_INTERFACE),
         Err(QueryError::ReferenceLimit) => Outcome::Return(OUT_OF_MEMORY),
         Err(QueryError::InvalidObject) => Outcome::Return(INVALID),
@@ -961,7 +970,8 @@ macro_rules! unknown {
         }
         #[win32(d3d9, name = $r, level = implement)]
         fn $release(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
-            let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
+            let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
+            else {
                 return Outcome::Return(0);
             };
             let owner = recording::owner(env, id);
@@ -1049,7 +1059,7 @@ fn create(env: &mut Env<'_>, version: u32) -> GuestPtr<()> {
 #[win32(d3d9, name = "IDirect3D9::GetAdapterCount", level = implement)]
 fn adapter_count(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     u32::from(matches!(
-        com(env).get::<Payload>(&env.sys.objects, this.addr()),
+        com(env).get::<Payload>(&env.sys.objects, this.addr().into()),
         Some(Payload::Factory(_))
     ))
 }
@@ -1067,7 +1077,10 @@ fn get_direct3d(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) ->
     ) {
         return INVALID;
     }
-    let Some(pointer) = com(env).canonical(&env.sys.objects, factory) else {
+    let Some(pointer) = com(env)
+        .canonical(&env.sys.objects, factory)
+        .map(|p| p as u32)
+    else {
         return INVALID;
     };
     if com(env)
@@ -1239,7 +1252,7 @@ fn create_device_from(
     if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
-    let Some(factory) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
+    let Some(factory) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) else {
         return Outcome::Return(INVALID);
     };
     if !matches!(
@@ -1271,7 +1284,7 @@ fn create_device_from(
         return Outcome::Return(INVALID);
     };
     let extended = com(env)
-        .resolve_interface::<Payload>(&mut env.sys.objects, this.addr(), IID_FACTORY_EX)
+        .resolve_interface::<Payload>(&mut env.sys.objects, this.addr().into(), IID_FACTORY_EX)
         .is_ok();
     let normalized = match normalize(env, input, focus.0, None, extended) {
         Ok(p) => p,
@@ -1481,13 +1494,13 @@ fn change_mode(env: &mut Env<'_>, pointer: u32, parameters: D3DPRESENT_PARAMETER
     mode_changed(env, pointer, focus, parameters)
 }
 fn device<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Device> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::Device(d) => Some(d),
         _ => None,
     }
 }
 fn device_with_id<'a>(env: &'a Env<'_>, pointer: u32) -> Option<(Id, &'a Device)> {
-    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer.into())? {
         (id, Payload::Device(d)) => Some((id, d)),
         _ => None,
     }
@@ -1538,7 +1551,7 @@ fn reset(
     reset_from(env, this, d3d8::Presentation::Nine(parameters))
 }
 fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentation) -> Outcome {
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
         && recording::has_work(env, id)
     {
         return recording::barrier(env, id, recording::Reason::Reset, move |env| {
@@ -1566,7 +1579,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     let old_front = d.chain.front;
     let old_flip_front = d.chain.flip_front;
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let com = com(env);
     if !extended {
@@ -2267,7 +2280,7 @@ fn present_with_flags(
         return Outcome::Return(INVALID);
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     present_chain(
         env,
@@ -2466,7 +2479,7 @@ impl Default for Misc {
     }
 }
 fn device_mut<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<&'a mut Device> {
-    match com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)? {
+    match com(env).get_mut::<Payload>(&mut env.sys.objects, pointer.into())? {
         Payload::Device(d) => Some(d),
         _ => None,
     }
@@ -2502,7 +2515,7 @@ pub(super) fn raster_status(
         );
         return Outcome::Return(UNAVAILABLE);
     }
-    let owner = com(env).identity::<Payload>(&env.sys.objects, this.addr());
+    let owner = com(env).identity::<Payload>(&env.sys.objects, this.addr().into());
     pacing::raster_status(env, owner, output)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::ValidateDevice", level = implement)]

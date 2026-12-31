@@ -3,7 +3,7 @@ use super::*;
 
 impl Objects {
     pub(crate) fn arm_timer(&mut self, handle: Handle, deadline: u64, period: u64) -> bool {
-        let Some(&id) = self.targets.get(&(0, handle)) else {
+        let Some(&id) = self.targets.get(&(0, u64::from(handle))) else {
             return false;
         };
         let Object::Timer {
@@ -25,7 +25,7 @@ impl Objects {
         true
     }
     pub(crate) fn cancel_timer(&mut self, handle: Handle) -> bool {
-        let Some(&id) = self.targets.get(&(0, handle)) else {
+        let Some(&id) = self.targets.get(&(0, u64::from(handle))) else {
             return false;
         };
         let Object::Timer { deadline, .. } = &mut self.entries.get_mut(&id).unwrap().value else {

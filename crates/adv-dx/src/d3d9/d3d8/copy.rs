@@ -95,7 +95,7 @@ fn plan(
     points: GuestPtr<POINT>,
 ) -> Result<(Route, Vec<Entry>, u32), u32> {
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| device(env, this.addr()).is_some())
         .ok_or(INVALID)?;
     let surface = |pointer: GuestPtr<()>| {

@@ -408,13 +408,19 @@ fn create(env: &mut Env<'_>, faces: &[Face], value: Obj) -> Result<u32, u32> {
         }
     }
     let com = com(env);
-    let Some(id) = com.create(&mut env.sys.objects, block, faces[0].iids()[0], value) else {
+    let Some(id) = com.create(
+        &mut env.sys.objects,
+        block.into(),
+        faces[0].iids()[0],
+        value,
+    ) else {
         dshow::free(env, block);
         return Err(E_OUTOFMEMORY);
     };
     for (i, face) in faces.iter().enumerate() {
         for &iid in face.iids() {
-            if !com.register_interface(&mut env.sys.objects, id, iid, block + i as u32 * 4) {
+            if !com.register_interface(&mut env.sys.objects, id, iid, (block + i as u32 * 4).into())
+            {
                 let _ = release(env, block);
                 return Err(E_OUTOFMEMORY);
             }
@@ -425,7 +431,7 @@ fn create(env: &mut Env<'_>, faces: &[Face], value: Obj) -> Result<u32, u32> {
 
 fn payload<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<&'a mut Obj> {
     let com = env.ext.try_get::<State>()?.com;
-    com.get_mut::<Obj>(&mut env.sys.objects, pointer)
+    com.get_mut::<Obj>(&mut env.sys.objects, pointer.into())
 }
 
 fn reader<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<&'a mut Reader> {
@@ -439,7 +445,7 @@ fn reader<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<&'a mut Reader> {
 /// held, which the caller releases through their own vtables.
 fn release(env: &mut Env<'_>, pointer: u32) -> (u32, Vec<u32>) {
     let com = com(env);
-    let Some(released) = com.release::<Obj>(&mut env.sys.objects, pointer) else {
+    let Some(released) = com.release::<Obj>(&mut env.sys.objects, pointer.into()) else {
         return (0, Vec::new());
     };
     let mut held = Vec::new();
@@ -452,7 +458,7 @@ fn release(env: &mut Env<'_>, pointer: u32) -> (u32, Vec<u32>) {
             Obj::Config { .. } | Obj::Output(_) => {}
         }
         if let Some(&first) = destroyed.interfaces.iter().min() {
-            dshow::free(env, first);
+            dshow::free(env, first as u32);
         }
     }
     (released.references, held)
@@ -565,7 +571,10 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         0 => return Outcome::Return(query_interface(env, this, env.arg(1), env.arg(2))),
         1 => {
             let com = com(env);
-            return Outcome::Return(com.add_ref::<Obj>(&mut env.sys.objects, this).unwrap_or(0));
+            return Outcome::Return(
+                com.add_ref::<Obj>(&mut env.sys.objects, this.into())
+                    .unwrap_or(0),
+            );
         }
         2 => {
             let (references, held) = release(env, this);
@@ -602,9 +611,9 @@ fn query_interface(env: &mut Env<'_>, this: u32, iid: u32, output: u32) -> u32 {
         return E_POINTER;
     };
     let com = com(env);
-    match com.query::<Obj>(&mut env.sys.objects, this, requested) {
+    match com.query::<Obj>(&mut env.sys.objects, this.into(), requested) {
         Ok(pointer) => {
-            let _ = env.cpu.write_u32(output, pointer);
+            let _ = env.cpu.write_u32(output, pointer as u32);
             S_OK
         }
         Err(QueryError::NoInterface) => dshow::E_NOINTERFACE,

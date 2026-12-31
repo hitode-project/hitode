@@ -21,6 +21,7 @@ pub mod frame_budget;
 mod frame_load;
 pub use frame_load::FrameWork;
 pub mod frame_spin;
+pub mod guest_vm;
 mod guest_words;
 #[cfg(test)]
 mod host_call_tests;
@@ -38,6 +39,7 @@ pub mod sched;
 pub mod schedule_trace;
 pub mod scheduling;
 pub mod service;
+pub mod services;
 #[cfg(test)]
 mod spawn_tests;
 pub mod stats;
@@ -63,6 +65,7 @@ use adv_sync::input::KeyState;
 
 pub use clock::{Clock, MAX_PASSIVE_STEP_US};
 pub use ext::Ext;
+pub use guest_vm::{GuestVm, Vm32};
 pub use guest_words::{GuestWord, GuestWordPool};
 use layout::*;
 pub use leaf::{LeafEnv, LeafHandler};
@@ -72,6 +75,9 @@ pub use patch::Detour;
 pub use process::{Image, Images, InitCall, TlsImage};
 use sched::{Context, ContextStorage, Frame, Origin, ReadyResume, State};
 pub use sched::{CtxId, Handle, Object, Objects, Wait};
+pub use services::{
+    CallAbi, ServiceContinuation, ServiceDeferred, ServiceEnv, ServiceOutcome, Services,
+};
 pub use stats::{FrameRow, Stats};
 pub use thunk::{Conv, GuestCode, Handler, HostFn, Resolver, ThunkTable};
 pub use trace::{Trace, TraceRecord};
@@ -130,11 +136,8 @@ type HeldListener = dyn Fn(bool) + Send + Sync;
 
 /// Host-side machine state shared by all handlers.
 pub struct Sys {
-    pub clock: Clock,
-    /// Personality and subsystem service storage hooks for direct bodies.
-    pub body_services: Vec<fn(&Sys, &Ext, &mut adv_cpu::body::Services)>,
-    /// Shared execution wake for input, server, media, I/O and APC deliveries.
-    pub poll_wake: Option<adv_sync::WakeEvent>,
+    /// Architecture-independent host services (clock, objects, pacing, diagnostics).
+    pub services: Services,
     poll_observed: Option<Observation>,
     /// Explicit arguments exist only while a host invocation or its continuation runs.
     invocation_arguments: Option<invocation::Arguments>,
@@ -142,18 +145,10 @@ pub struct Sys {
     rr_last: Option<CtxId>,
     pub trace: Trace,
     pub thunks: ThunkTable,
-    pub objects: Objects,
     pub vm: Vm,
     pub contexts: Vec<Context>,
-    pub guest_words: GuestWordPool,
     /// The context currently running (or last run).
     pub current: CtxId,
-    /// Presentation sequence for diagnostics, advanced by the graphics front.
-    pub frame: u32,
-    /// Complete presentations available to the frontend. This counts committed
-    /// device output, not a guest thread role or an engine-specific frame loop.
-    pub completed_frames: u32,
-    pub pid: u32,
     /// The PEB new threads point at. A personality that lays out its own
     /// process environment block moves it before the first spawn.
     pub peb: u32,
@@ -161,7 +156,6 @@ pub struct Sys {
     /// keep data after the TEB, as Wine's keep their debug buffers, widens
     /// it before the first spawn.
     pub teb_pages: u32,
-    pub process_identity: std::sync::Arc<process::ProcessIdentity>,
     next_tid: u32,
     /// Mapped guest images, for backtraces and profiles; the OS layer's loader fills it.
     pub images: Images,
@@ -185,9 +179,6 @@ pub struct Sys {
     pub process_prepare: Option<ProcessPrepare>,
     /// Personality work before a context parks on an Outcome::Block.
     pub context_wait: Option<fn(&mut Env<'_>) -> Option<Outcome>>,
-    /// The program is known to draw frames without pause and to poll for
-    /// messages between them (PROC-CLOCK-8).
-    pub paces_frames: bool,
     /// Personality work each time a context is about to run guest code, at
     /// most once per scheduling quantum (for example, guest-visible clocks).
     pub context_run: Option<fn(&mut Env<'_>)>,
@@ -219,15 +210,6 @@ pub struct Sys {
     /// Stop with an error after this many host calls (a debugging aid for guest loops that
     /// never block).
     pub call_limit: Option<u64>,
-    /// Host-side cost accounting; timings only when enabled.
-    pub stats: Stats,
-    /// Scheduler latency observations, independent of optional execution profiling.
-    pub scheduling: scheduling::SchedulingStats,
-    /// The host display's frame clock for frame spins (PROC-CLOCK-4).
-    frame_pacer: Option<Arc<dyn frame_spin::FramePacer>>,
-    /// Host observer notified once on each completed frame with its real
-    /// non-idle owner work duration.
-    frame_observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>,
     offer_input: Option<(Arc<KeyState>, Arc<HeldListener>)>,
     /// Owner work per frame, which selects loop splitting (PROC-MACH-1).
     load: frame_load::FrameLoad,
@@ -235,7 +217,6 @@ pub struct Sys {
     frame_context: Option<CtxId>,
     offer: Arc<PublishedOffer>,
     offer_policy: (bool, bool, bool, Option<u64>),
-    pub schedule_trace: schedule_trace::ScheduleTrace,
     wakes: sched::ActiveContexts,
     wait_deadlines: std::collections::BTreeSet<(u64, CtxId)>,
     /// Stopped contexts whose execution storage still needs to be reclaimed.
@@ -250,14 +231,26 @@ pub struct Sys {
     queued_wake: Option<QueuedWake>,
     /// A bare alert woke the first competitor on the previous trap.
     yield_after_call: bool,
-    /// Waits a signal released: host work that moves it woke a guest.
-    released_waits: u64,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
     /// New threads whose creators still hold their head start (PROC-MACH-14).
     starting: scheduling::Starting,
     #[cfg(test)]
     scheduler_work: sched::SchedulerWork,
+}
+
+impl std::ops::Deref for Sys {
+    type Target = Services;
+
+    fn deref(&self) -> &Self::Target {
+        &self.services
+    }
+}
+
+impl std::ops::DerefMut for Sys {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.services
+    }
 }
 
 /// Ring buffer of recent host calls: (context, thunk index, guest return address).
@@ -332,6 +325,29 @@ impl Env<'_> {
     pub fn ctx(&self) -> &Context {
         &self.sys.contexts[self.context as usize]
     }
+
+    /// Run `f` with an architecture-neutral [`ServiceEnv`] view of this Win32 environment.
+    pub fn with_service_env<R>(&mut self, f: impl FnOnce(&mut ServiceEnv<'_>) -> R) -> R {
+        let mut vm = Vm32::new(&mut self.sys.vm, self.cpu);
+        let result = {
+            let mut senv = ServiceEnv {
+                context: self.context,
+                vm: &mut vm,
+                services: &mut self.sys.services,
+                ext: self.ext,
+                thunk: self.thunk,
+            };
+            f(&mut senv)
+        };
+        drop(vm);
+        if std::mem::take(&mut self.sys.services.service_poll_work) {
+            self.sys.poll_work();
+        }
+        let signal = self.sys.services.pending_signal.take();
+        let now = self.sys.services.clock.now_us();
+        self.sys.wake_changed(now, signal);
+        result
+    }
 }
 
 impl Sys {
@@ -361,7 +377,7 @@ impl Sys {
             keys.unwatch_pressed(&listener);
             self.offer.split.lock().unwrap().held = false;
         }
-        self.frame_pacer = pacer;
+        self.services.set_frame_pacer(pacer);
         if let Some(keys) = keys {
             let offer = self.offer.clone();
             let listener: Arc<HeldListener> = Arc::new(move |held| {
@@ -374,23 +390,6 @@ impl Sys {
             self.offer_input = Some((keys, listener));
         }
         self.publish_split();
-    }
-
-    /// Whether a host display frame clock is attached (`PROC-CLOCK-4`).
-    pub fn has_frame_pacer(&self) -> bool {
-        self.frame_pacer.is_some()
-    }
-
-    /// Whether the attached host frame clock reports a held key or mouse button.
-    pub fn frame_pacer_input_held(&self) -> bool {
-        self.frame_pacer
-            .as_ref()
-            .is_some_and(|pacer| pacer.input_held())
-    }
-
-    /// Install an observer invoked once at every committed frame boundary.
-    pub fn set_frame_observer(&mut self, observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>) {
-        self.frame_observer = observer;
     }
 
     fn publish_offer_policy(&mut self, computation: bool) {
@@ -457,20 +456,9 @@ impl Sys {
         self.direct_bodies.insert(at, body);
     }
 
-    /// Register a hook that populates [`adv_cpu::body::Services`] in registration order.
-    pub fn add_body_services(&mut self, hook: fn(&Sys, &Ext, &mut adv_cpu::body::Services)) {
-        if !self
-            .body_services
-            .iter()
-            .any(|existing| std::ptr::fn_addr_eq(*existing, hook))
-        {
-            self.body_services.push(hook);
-        }
-    }
-
     pub fn services(&self, ext: &Ext) -> adv_cpu::body::Services {
         let mut services = adv_cpu::body::Services {
-            clock: self.clock.body_pointer(),
+            clock: self.services.clock.body_pointer(),
             context: self.current,
             thread_state: self
                 .contexts
@@ -478,7 +466,7 @@ impl Sys {
                 .map_or(std::ptr::null(), |ctx| {
                     std::rc::Rc::as_ptr(&ctx.services).cast()
                 }),
-            epoch_us: self.clock.epoch_us,
+            epoch_us: self.services.clock.epoch_us,
             thread: self
                 .contexts
                 .get(self.current as usize)
@@ -489,7 +477,7 @@ impl Sys {
                 .map_or(0, |c| c.teb),
             ..Default::default()
         };
-        for prepare in &self.body_services {
+        for prepare in &self.services.body_services {
             prepare(self, ext, &mut services);
         }
         services
@@ -659,10 +647,13 @@ impl Sys {
             }
             sp -= 4;
             cpu.write_u32(sp, self.guest_return_entry)?;
-            let audio_guest = self.guest_words.allocate(cpu, &mut self.vm);
+            let audio_guest = self.services.guest_words.allocate(cpu, &mut self.vm);
             cpu.write_u32(
                 teb + teb::AUDIO_GUEST,
-                audio_guest.as_ref().map_or(0, |word| word.address),
+                audio_guest
+                    .as_ref()
+                    .and_then(|word| u32::try_from(word.address).ok())
+                    .unwrap_or(0),
             )?;
             let (tls_directory, tls_blocks) = self.setup_static_tls(cpu, teb)?;
             Ok((sp, tls_directory, tls_blocks, audio_guest))
@@ -833,11 +824,6 @@ impl Sys {
         self.active_contexts().any(|c| c.is_ready())
     }
 
-    /// Waits released by a signal so far, such as host work setting an event.
-    pub fn released_waits(&self) -> u64 {
-        self.released_waits
-    }
-
     fn retire_context(&mut self, id: CtxId) {
         self.starting.retire(id);
         self.objects.context_finished(id);
@@ -977,12 +963,13 @@ impl Sys {
     /// Charge a pending mark at observation time on the execution owner so
     /// the shared word can report the next reference, even in the same run.
     pub fn observe_audio_service(&mut self, id: CtxId) -> Option<u64> {
+        let now = self.services.clock.now_us();
         let c = self.contexts.get_mut(id as usize)?;
         if let Some(word) = &c.audio_guest
             && word.load() != 0
         {
             word.store(0);
-            c.audio_call_us = Some(self.clock.now_us());
+            c.audio_call_us = Some(now);
             c.audio_service_us = c.audio_call_us;
         }
         c.audio_service_us
@@ -1262,47 +1249,41 @@ impl Sys {
         self.completed_frames = self.completed_frames.wrapping_add(1);
         self.invalidate_offer();
         self.frame_spin_frame();
-        if let Some(budget) = &mut self.stats.frame_budget {
-            budget.mark_frame(u64::from(self.completed_frames));
+        if let Some(budget) = &mut self.services.stats.frame_budget {
+            budget.mark_frame(u64::from(self.services.completed_frames));
         }
         self.frame_context = Some(self.current);
         let (work, actual) = self.load.frame(std::time::Instant::now());
-        if let Some(observer) = &self.frame_observer {
+        if let Some(observer) = &self.services.frame_observer {
             observer(actual);
         }
         self.publish_split();
-        self.schedule_trace.event(
+        self.services.schedule_trace.event(
             "frame",
             self.current,
-            u64::from(self.completed_frames),
+            u64::from(self.services.completed_frames),
             work,
             self.load.period_ns(),
         );
-        self.schedule_trace.host_counts(self.current);
-    }
-
-    pub fn reset_event(&mut self, h: Handle) -> bool {
-        match self.objects.get_mut_preserving_context(h) {
-            Some(Object::Event { signaled, .. }) => {
-                *signaled = false;
-                true
-            }
-            _ => false,
-        }
+        self.services.schedule_trace.host_counts(self.current);
     }
 
     /// Non-blocking check of a waitable object (consumes an auto-reset signal).
     pub fn try_acquire(&mut self, h: Handle) -> bool {
-        self.objects.expire_timers(self.clock.now_us());
+        self.services
+            .objects
+            .expire_timers(self.services.clock.now_us());
         let cur = self.current;
-        sched::poll_object(&mut self.objects, &self.contexts, h, cur, true)
+        sched::poll_object(&mut self.services.objects, &self.contexts, h, cur, true)
     }
 
     /// Acquire a wait set without partially consuming an unsatisfied WaitAll.
     pub fn try_acquire_objects(&mut self, handles: &[Handle], all: bool) -> Option<WakeReason> {
-        self.objects.expire_timers(self.clock.now_us());
+        self.services
+            .objects
+            .expire_timers(self.services.clock.now_us());
         sched::poll_objects(
-            &mut self.objects,
+            &mut self.services.objects,
             &self.contexts,
             handles,
             self.current,
@@ -1323,7 +1304,13 @@ impl Sys {
             Wait::Until(t) | Wait::ClockPoll(t) => (now >= *t).then_some(WakeReason::Timeout),
             Wait::Object { handle, deadline } => {
                 let (handle, deadline) = (*handle, *deadline);
-                if sched::poll_object(&mut self.objects, &self.contexts, handle, i as CtxId, true) {
+                if sched::poll_object(
+                    &mut self.services.objects,
+                    &self.contexts,
+                    handle,
+                    i as CtxId,
+                    true,
+                ) {
                     Some(WakeReason::Signaled)
                 } else {
                     deadline
@@ -1336,25 +1323,31 @@ impl Sys {
                 all,
                 deadline,
                 notification,
-            } => sched::poll_objects(&mut self.objects, &self.contexts, handles, i as CtxId, *all)
-                .or_else(|| {
-                    notification
-                        .filter(|&h| {
-                            sched::poll_object(
-                                &mut self.objects,
-                                &self.contexts,
-                                h,
-                                i as CtxId,
-                                true,
-                            )
-                        })
-                        .map(|_| WakeReason::Notified)
-                })
-                .or_else(|| {
-                    deadline
-                        .is_some_and(|d| now >= d)
-                        .then_some(WakeReason::Timeout)
-                }),
+            } => sched::poll_objects(
+                &mut self.services.objects,
+                &self.contexts,
+                handles,
+                i as CtxId,
+                *all,
+            )
+            .or_else(|| {
+                notification
+                    .filter(|&h| {
+                        sched::poll_object(
+                            &mut self.services.objects,
+                            &self.contexts,
+                            h,
+                            i as CtxId,
+                            true,
+                        )
+                    })
+                    .map(|_| WakeReason::Notified)
+            })
+            .or_else(|| {
+                deadline
+                    .is_some_and(|d| now >= d)
+                    .then_some(WakeReason::Timeout)
+            }),
         }
     }
 
@@ -1366,18 +1359,19 @@ impl Sys {
     }
 
     fn register_waiter(&mut self, i: usize) {
+        let is_virtual = self.services.clock.is_virtual();
         let context = &mut self.contexts[i];
         let State::Blocked { wait, .. } = &mut context.state else {
             unreachable!()
         };
-        if !std::mem::take(&mut context.exact_deadline) && !self.clock.is_virtual() {
+        if !std::mem::take(&mut context.exact_deadline) && !is_virtual {
             wait.round_to_tick();
         }
         let deadline = wait.deadline();
         let (handles, notification) = wait.objects();
         let mut objects = Vec::new();
         for handle in handles.iter().copied().chain(notification) {
-            if let Some(id) = self.objects.register_waiter(handle, i as CtxId) {
+            if let Some(id) = self.services.objects.register_waiter(handle, i as CtxId) {
                 objects.push(id);
             }
         }
@@ -1385,15 +1379,16 @@ impl Sys {
         if let Some(deadline) = deadline {
             self.wait_deadlines.insert((deadline, i as CtxId));
         }
-        if let Some(reason) = self.poll_wait(i, self.clock.now_us()) {
-            self.release_waiter(i, reason, self.clock.now_us(), None);
+        let now = self.services.clock.now_us();
+        if let Some(reason) = self.poll_wait(i, now) {
+            self.release_waiter(i, reason, now, None);
         }
     }
 
     fn unregister_waiter(&mut self, i: usize) {
         if let State::Blocked { wait, .. } = &self.contexts[i].state {
             for id in self.contexts[i].wait_objects.iter().copied() {
-                self.objects.unregister_waiter(id, i as CtxId);
+                self.services.objects.unregister_waiter(id, i as CtxId);
             }
             if let Some(deadline) = wait.deadline() {
                 self.wait_deadlines.remove(&(deadline, i as CtxId));
@@ -2181,8 +2176,9 @@ impl Dispatch<'_> {
         let binding = self.sys.thunks.get(index);
         let (audio, f) = (binding.audio, binding.f);
         if audio {
+            let now = self.sys.services.clock.now_us();
             let context = &mut self.sys.contexts[self.sys.current as usize];
-            context.audio_call_us = Some(self.sys.clock.now_us());
+            context.audio_call_us = Some(now);
             if !binding.audio_status {
                 context.audio_service_us = context.audio_call_us;
             }
@@ -2257,7 +2253,10 @@ impl Dispatch<'_> {
             self.sys.clock.work();
         }
         let r = apply(cpu, self.sys, self.ext, out, origin, self.defer_work);
-        self.sys.stats.host(t0, index, true, &self.sys.thunks);
+        self.sys
+            .services
+            .stats
+            .host(t0, index, true, &self.sys.thunks);
         r
     }
 
@@ -2348,7 +2347,10 @@ impl Dispatch<'_> {
             Resume::Returned(eax),
         );
         let r = apply(cpu, self.sys, self.ext, out, origin, self.defer_work);
-        self.sys.stats.host(t0, thunk, true, &self.sys.thunks);
+        self.sys
+            .services
+            .stats
+            .host(t0, thunk, true, &self.sys.thunks);
         r
     }
 }
@@ -2672,31 +2674,21 @@ impl<B: Backend> Machine<B> {
             assert!(vm.reserve_at(addr, size));
         }
         let sys = Sys {
-            clock,
-            body_services: Vec::new(),
-            poll_wake: None,
+            services: Services::new(clock),
             poll_observed: None,
             invocation_arguments: None,
             trace: Trace::default(),
             thunks,
-            objects: Objects::default(),
             vm,
             contexts: Vec::new(),
-            guest_words: GuestWordPool::default(),
             current: 0,
-            frame: 0,
-            completed_frames: 0,
-            frame_pacer: None,
-            frame_observer: None,
             offer_input: None,
             load: frame_load::FrameLoad::default(),
             frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
-            pid: 0x1000,
             peb: PEB_ADDR,
             teb_pages: 1,
-            process_identity: process::ProcessIdentity::new(0x1000),
             next_tid: 0x1004,
             images: Images::default(),
             loader_manages_tls: false,
@@ -2710,7 +2702,6 @@ impl<B: Backend> Machine<B> {
             process_return: None,
             process_prepare: None,
             context_wait: None,
-            paces_frames: false,
             context_run: None,
             exception_handler: None,
             first_cpu_fault: None,
@@ -2725,9 +2716,6 @@ impl<B: Backend> Machine<B> {
             required_redirects: Default::default(),
             direct_bodies: HashMap::new(),
             call_limit: None,
-            stats: Stats::new(),
-            schedule_trace: schedule_trace::ScheduleTrace::default(),
-            scheduling: scheduling::SchedulingStats::default(),
             wakes: sched::ActiveContexts::default(),
             wait_deadlines: Default::default(),
             finished_contexts: Vec::new(),
@@ -2735,7 +2723,6 @@ impl<B: Backend> Machine<B> {
             peer_woke: false,
             queued_wake: None,
             yield_after_call: false,
-            released_waits: 0,
             quantum_armed: true,
             starting: Default::default(),
             rr_last: None,
@@ -3139,13 +3126,13 @@ impl<B: Backend> Machine<B> {
                 origin,
                 ..
             } => {
-                if let Some(diagnostics) = &mut self.sys.stats.wait_diagnostics {
-                    let now = self.sys.clock.now_us();
+                if let Some(diagnostics) = &mut self.sys.services.stats.wait_diagnostics {
+                    let now = self.sys.services.clock.now_us();
                     diagnostics.begin(
                         id,
                         origin.thunk,
                         &self.sys.thunks,
-                        &self.sys.objects,
+                        &self.sys.services.objects,
                         &Wait::Yield,
                         now,
                     );
@@ -3161,7 +3148,7 @@ impl<B: Backend> Machine<B> {
                 };
                 ctx.progress.yielded(site);
                 self.sys.set_yielded(id, true);
-                self.sys.schedule_trace.event("yield", id, 0, 0, 0);
+                self.sys.services.schedule_trace.event("yield", id, 0, 0, 0);
             }
             Parked::Block {
                 wait,
@@ -3169,14 +3156,15 @@ impl<B: Backend> Machine<B> {
                 origin,
                 allow_time_skip,
             } => {
-                if let Some(diagnostics) = &mut self.sys.stats.wait_diagnostics {
+                if let Some(diagnostics) = &mut self.sys.services.stats.wait_diagnostics {
+                    let now = self.sys.services.clock.now_us();
                     diagnostics.begin(
                         id,
                         origin.thunk,
                         &self.sys.thunks,
-                        &self.sys.objects,
+                        &self.sys.services.objects,
                         &wait,
-                        self.sys.clock.now_us(),
+                        now,
                     );
                 }
                 let (kind, resource) = match &wait {
@@ -3185,9 +3173,13 @@ impl<B: Backend> Machine<B> {
                     Wait::Objects { .. } => (3, 0),
                     Wait::Yield => unreachable!(),
                 };
-                self.sys
-                    .schedule_trace
-                    .event("block", id, kind, resource, u64::from(origin.thunk));
+                self.sys.services.schedule_trace.event(
+                    "block",
+                    id,
+                    kind,
+                    resource,
+                    u64::from(origin.thunk),
+                );
                 ctx.state = State::Blocked {
                     wait,
                     then,
@@ -3205,23 +3197,23 @@ impl<B: Backend> Machine<B> {
                 ctx.bootstrap_pending = None;
                 ctx.start = None;
                 self.sys.retire_context(id);
-                if let Some(diagnostics) = &mut self.sys.stats.wait_diagnostics {
+                if let Some(diagnostics) = &mut self.sys.services.stats.wait_diagnostics {
                     diagnostics.retire(id);
                 }
                 if self.sys.wakes.entries().is_empty() {
-                    self.sys.process_identity.completion.complete(code);
+                    self.sys.services.process_identity.completion.complete(code);
                     return Some(self.complete_process_exit(code));
                 }
             }
             Parked::ExitProcess(code) => {
-                self.sys.process_identity.completion.complete(code);
+                self.sys.services.process_identity.completion.complete(code);
                 ctx.completion.complete(code);
                 ctx.state = State::Done { exit_code: code };
                 ctx.frames.clear();
                 ctx.bootstrap_pending = None;
                 ctx.start = None;
                 self.sys.retire_context(id);
-                if let Some(diagnostics) = &mut self.sys.stats.wait_diagnostics {
+                if let Some(diagnostics) = &mut self.sys.services.stats.wait_diagnostics {
                     diagnostics.retire(id);
                 }
                 self.sys.terminate_other_contexts(code);
@@ -3502,13 +3494,11 @@ impl<B: Backend> Machine<B> {
                 diagnostics.dispatch(id);
             }
 
-            self.sys.schedule_trace.event(
-                "pick",
-                id,
-                u64::from(self.sys.contexts[id as usize].yielded),
-                0,
-                0,
-            );
+            let yielded = u64::from(self.sys.contexts[id as usize].yielded);
+            self.sys
+                .services
+                .schedule_trace
+                .event("pick", id, yielded, 0, 0);
 
             // Visiting or editing a context only materializes registers. Initialization
             // begins here, after readiness/suspension checks and before guest execution.
@@ -3543,11 +3533,11 @@ impl<B: Backend> Machine<B> {
                 });
             }
 
-            self.sys.scheduling.dispatch(
-                selection.wake,
-                self.sys.clock.now_us(),
-                selection.promoted,
-            );
+            let now = self.sys.services.clock.now_us();
+            self.sys
+                .services
+                .scheduling
+                .dispatch(selection.wake, now, selection.promoted);
             let frame_before = self.sys.completed_frames;
             // A woken context first finishes the host call it blocked in.
             if let Some(resume) = resume {
@@ -3592,7 +3582,10 @@ impl<B: Backend> Machine<B> {
                     origin,
                     latency_mode,
                 );
-                self.sys.stats.host(t0, thunk, false, &self.sys.thunks);
+                self.sys
+                    .services
+                    .stats
+                    .host(t0, thunk, false, &self.sys.thunks);
                 self.note_frame();
                 if let Err(p) = applied {
                     if let Some(r) = self.park(p) {
@@ -3776,19 +3769,27 @@ impl<B: Backend> Machine<B> {
                 }
                 c.progress.ran(retired);
             }
-            if self.sys.schedule_trace.enabled() {
-                self.sys.schedule_trace.event(
+            if self.sys.services.schedule_trace.enabled() {
+                let hook_delta = self
+                    .sys
+                    .services
+                    .stats
+                    .total
+                    .hook_ns
+                    .saturating_sub(hook_before);
+                self.sys.services.schedule_trace.event(
                     "run_end",
                     id,
                     u64::from(self.cpu.reg(Reg::Eip)),
                     run_elapsed.as_nanos() as u64,
-                    self.sys.stats.total.hook_ns.saturating_sub(hook_before),
+                    hook_delta,
                 );
             }
-            self.sys.scheduling.context_run(
+            let call_delta = self.sys.host_calls.saturating_sub(calls_before);
+            self.sys.services.scheduling.context_run(
                 id as usize,
                 run_elapsed,
-                self.sys.host_calls.saturating_sub(calls_before),
+                call_delta,
                 ready_peer,
             );
             if let Some(allowance) = allowance {
@@ -3974,7 +3975,8 @@ impl<B: Backend> Machine<B> {
                 .finish(total, cpu);
         }
         let blocks = self.cpu.executed_blocks();
-        self.sys.stats.note_frame(self.sys.frame, guest_us, blocks);
+        let frame = self.sys.services.frame;
+        self.sys.services.stats.note_frame(frame, guest_us, blocks);
     }
 
     /// Count executed translation blocks for [`Stats`] (a measurement mode; it slows guest

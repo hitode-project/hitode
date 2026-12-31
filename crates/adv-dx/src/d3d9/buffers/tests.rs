@@ -88,7 +88,9 @@ fn zero_public_binding_resurrects_parent_once_and_unbinding_reclaims_storage() {
     );
     let vb = out.read(env.cpu).unwrap();
     let storage = buffer(&env, vb).unwrap().storage;
-    let id = com(&env).identity::<Payload>(&env.sys.objects, vb).unwrap();
+    let id = com(&env)
+        .identity::<Payload>(&env.sys.objects, vb.into())
+        .unwrap();
     assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(2));
     assert_eq!(
         set_stream(
@@ -327,7 +329,9 @@ fn zero_indexed_up_frees_zero_public_bindings_and_clears_offset_stride_without_g
         0
     );
     let vb = output.read(env.cpu).unwrap();
-    let vb_id = com(&env).identity::<Payload>(&env.sys.objects, vb).unwrap();
+    let vb_id = com(&env)
+        .identity::<Payload>(&env.sys.objects, vb.into())
+        .unwrap();
     assert_eq!(
         set_stream(&mut env, GuestPtr::new(device), 0, GuestPtr::new(vb), 4, 20),
         0
@@ -347,7 +351,9 @@ fn zero_indexed_up_frees_zero_public_bindings_and_clears_offset_stride_without_g
         0
     );
     let ib = output.read(env.cpu).unwrap();
-    let ib_id = com(&env).identity::<Payload>(&env.sys.objects, ib).unwrap();
+    let ib_id = com(&env)
+        .identity::<Payload>(&env.sys.objects, ib.into())
+        .unwrap();
     assert_eq!(
         set_indices(&mut env, GuestPtr::new(device), GuestPtr::new(ib)),
         0

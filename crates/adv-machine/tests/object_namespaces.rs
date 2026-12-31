@@ -51,11 +51,11 @@ fn numeric_aliases_are_isolated_from_kernel_handles() {
     assert_eq!((kernel, a, b), (0x104, 0x104, 0x104));
     assert_eq!(objects.host::<u32>(kernel), Some(&10));
     assert_eq!(
-        objects.owned(objects.lookup_alias::<u32>(first, a).unwrap()),
+        objects.owned(objects.lookup_alias::<u32>(first, u64::from(a)).unwrap()),
         Some(&20)
     );
     assert_eq!(
-        objects.owned(objects.lookup_alias::<u32>(second, b).unwrap()),
+        objects.owned(objects.lookup_alias::<u32>(second, u64::from(b)).unwrap()),
         Some(&30)
     );
     let duplicate = objects.duplicate(kernel).unwrap();
@@ -102,14 +102,16 @@ fn automatic_alias_transfers_owner_without_leaking() {
     let mut objects = Objects::default();
     let ns = objects.new_namespace().unwrap();
     let alias = objects.insert_host_in(ns, payload(7, &drops)).unwrap();
-    let id = objects.lookup_alias::<Payload>(ns, alias).unwrap();
+    let id = objects
+        .lookup_alias::<Payload>(ns, u64::from(alias))
+        .unwrap();
     assert_eq!(objects.strong_count(id), Some(1));
     assert!(
         objects.release(id).is_none(),
         "lookup did not acquire an anonymous owner"
     );
     assert_eq!(objects.strong_count(id), Some(1));
-    let returned = objects.close_alias(ns, alias).unwrap().unwrap();
+    let returned = objects.close_alias(ns, u64::from(alias)).unwrap().unwrap();
     assert_eq!(objects.object_count(), 0);
     assert_eq!(
         drops.get(),
@@ -121,7 +123,7 @@ fn automatic_alias_transfers_owner_without_leaking() {
     assert!(objects.owned(id).is_none());
     assert!(!objects.retain(id));
     assert!(objects.release(id).is_none());
-    assert!(!objects.bind_alias(ns, alias, id));
+    assert!(!objects.bind_alias(ns, u64::from(alias), id));
 }
 
 #[test]
@@ -224,18 +226,21 @@ fn kernel_identity_survives_original_handle_close_until_last_reference() {
     let duplicate = objects.duplicate(handle).unwrap();
     let ns = objects.new_namespace().unwrap();
     let id = objects
-        .lookup_alias::<u32>(Namespace::DEFAULT, handle)
+        .lookup_alias::<u32>(Namespace::DEFAULT, u64::from(handle))
         .unwrap();
-    assert!(objects.bind_alias(ns, handle, id));
+    assert!(objects.bind_alias(ns, u64::from(handle), id));
     assert!(matches!(objects.close(handle), Some(None)));
     assert!(objects.has_identity(handle));
     assert_eq!(objects.identity(duplicate), Some(handle));
-    assert!(!objects.bind_alias(Namespace::DEFAULT, handle, id));
+    assert!(!objects.bind_alias(Namespace::DEFAULT, u64::from(handle), id));
     assert!(matches!(objects.close(duplicate), Some(None)));
     let reopened = objects.alias_identity(handle).unwrap();
     assert_eq!(objects.host::<u32>(reopened), Some(&7));
     assert!(matches!(objects.close(reopened), Some(None)));
-    assert!(matches!(objects.close_alias(ns, handle), Some(Some(_))));
+    assert!(matches!(
+        objects.close_alias(ns, u64::from(handle)),
+        Some(Some(_))
+    ));
     assert!(!objects.has_identity(handle));
     assert!(objects.alias_identity(handle).is_none());
 }
@@ -253,14 +258,17 @@ fn resource_failure_is_atomic_and_namespace_counts_are_reclaimed() {
     let alias = objects.insert_host_in(ns, 7_u32).unwrap();
     assert!(objects.insert_owned(8_u32).is_none());
     assert_eq!(objects.insert_host(9_u32), 0);
-    let id = objects.lookup_alias::<u32>(ns, alias).unwrap();
+    let id = objects.lookup_alias::<u32>(ns, u64::from(alias)).unwrap();
     assert!(objects.bind_alias(ns, 0x200, id));
     assert!(!objects.bind_alias(Namespace::DEFAULT, 0x300, id));
     assert!(!objects.retain(id));
     assert_eq!(objects.strong_count(id), Some(2));
     assert_eq!(objects.object_count(), 1);
     assert_eq!(objects.alias_count(ns), 2);
-    assert!(matches!(objects.close_alias(ns, alias), Some(None)));
+    assert!(matches!(
+        objects.close_alias(ns, u64::from(alias)),
+        Some(None)
+    ));
     assert!(matches!(objects.close_alias(ns, 0x200), Some(Some(_))));
     assert_eq!(objects.alias_count(ns), 0);
     assert_eq!(objects.object_count(), 0);
@@ -297,4 +305,24 @@ fn process_drop_cleans_every_payload_once_regardless_of_namespace_and_refcount()
         assert_eq!(drops.get(), 0);
     }
     assert_eq!(drops.get(), 3);
+}
+
+#[test]
+fn wide_aliases_are_supported_in_nondefault_namespaces_and_rejected_as_kernel_handles() {
+    let mut objects = Objects::default();
+    let ns = objects.new_namespace().unwrap();
+    let high_a = 0x1_0000_2000u64;
+    let high_b = 0x2_0000_2000u64;
+    let id = objects.insert_owned(42u32).unwrap();
+    assert!(!objects.bind_alias(Namespace::DEFAULT, high_a, id));
+    assert!(objects.bind_alias(ns, high_a, id));
+    assert!(objects.bind_alias(ns, high_b, id));
+    assert_eq!(objects.lookup_alias::<u32>(ns, high_a), Some(id));
+    assert_eq!(objects.lookup_alias::<u32>(ns, high_b), Some(id));
+    assert_eq!(objects.lookup_alias::<u32>(ns, 0x2000), None);
+    assert_eq!(objects.resolve_alias::<u32>(ns, high_a), Some((id, &42)));
+    assert!(objects.aliases(ns, high_b, id));
+    assert!(matches!(objects.close_alias(ns, high_a), Some(None)));
+    assert!(matches!(objects.close_alias(ns, high_b), Some(None)));
+    assert_eq!(objects.release(id), Some(Some(42)));
 }

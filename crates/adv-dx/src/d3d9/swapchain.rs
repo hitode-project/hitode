@@ -202,7 +202,7 @@ unknown!(
     "IDirect3DSwapChain9::Release"
 );
 pub(super) fn resolve(env: &Env<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
-    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer.into())? {
         (_, Payload::SwapChain(SwapChain::Implicit(owner))) => Some((*owner, SwapTarget::Implicit)),
         (id, Payload::SwapChain(SwapChain::Additional(chain))) => {
             Some((chain.device, SwapTarget::Additional(id)))
@@ -213,7 +213,7 @@ pub(super) fn resolve(env: &Env<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
 fn device_pointer(env: &Env<'_>, owner: Id) -> Option<GuestPtr<()>> {
     com(env)
         .canonical(&env.sys.objects, owner)
-        .map(GuestPtr::new)
+        .map(|p| GuestPtr::new(p as u32))
 }
 pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
     let (existing, extended) = match com(env).get_identity(&env.sys.objects, owner)? {
@@ -221,7 +221,9 @@ pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
         _ => return None,
     };
     if let Some(chain) = existing {
-        return com(env).canonical(&env.sys.objects, chain);
+        return com(env)
+            .canonical(&env.sys.objects, chain)
+            .map(|p| p as u32);
     }
     let (pointer, chain) = object(
         env,
@@ -237,7 +239,7 @@ pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
         assert!(register_base(env, chain, IID_SWAP_CHAIN_EX, pointer));
     }
     if !com(env).retain_internal(&mut env.sys.objects, chain) {
-        if let Some(released) = com(env).release::<Payload>(&mut env.sys.objects, pointer)
+        if let Some(released) = com(env).release::<Payload>(&mut env.sys.objects, pointer.into())
             && let Some(dead) = released.destroyed
         {
             super::destroy(env, dead);
@@ -246,7 +248,7 @@ pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
     }
     // The internal ref keeps the implicit chain alive until device teardown;
     // the caller adds a public ref (and its paired device ref) separately.
-    let _ = com(env).release::<Payload>(&mut env.sys.objects, pointer);
+    let _ = com(env).release::<Payload>(&mut env.sys.objects, pointer.into());
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) {
         d.swap_chain = Some(chain);
     }
@@ -261,7 +263,7 @@ fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>)
         return INVALID;
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let Some(pointer) = ensure_implicit(env, owner) else {
         return OUT_OF_MEMORY;

@@ -190,7 +190,7 @@ unknown!(
     "IDirect3DTexture9::Release"
 );
 pub(super) fn resource<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Resource> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::Resource(r) => Some(r),
         _ => None,
     }
@@ -212,7 +212,7 @@ pub(super) fn container_level(env: &Env<'_>, pointer: u32) -> Option<(u32, u32)>
 /// texture.
 pub(super) fn drop_lock(env: &mut Env<'_>, pointer: u32, level: u32) {
     let (pointer, level) = container_level(env, pointer).unwrap_or((pointer, level));
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer.into()) else {
         return;
     };
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
@@ -283,7 +283,7 @@ fn texture_surface(
         return INVALID;
     };
     let container = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let level_id = if let Some(id) = selected.interface {
         id
@@ -386,7 +386,7 @@ fn surface_container(
                 let Some(pointer) = com(env).canonical(&env.sys.objects, chain) else {
                     return Outcome::Return(INVALID);
                 };
-                pointer
+                pointer as u32
             }
         };
         return query(env, GuestPtr::new(pointer), iid, output);
@@ -408,7 +408,7 @@ fn resource_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>)
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let owner = match com(env).get::<Payload>(&env.sys.objects, this.addr()) {
+    let owner = match com(env).get::<Payload>(&env.sys.objects, this.addr().into()) {
         Some(Payload::Resource(r)) => r.device,
         Some(Payload::Buffer(b)) => b.device,
         _ => return INVALID,
@@ -428,7 +428,7 @@ fn resource_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>)
 }
 #[win32(d3d9, name = "IDirect3DResource9::GetType", level = implement)]
 fn resource_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
-    match com(env).get::<Payload>(&env.sys.objects, this.addr()) {
+    match com(env).get::<Payload>(&env.sys.objects, this.addr().into()) {
         Some(Payload::Resource(r)) => {
             if r.kind == Kind::Texture {
                 3
@@ -448,12 +448,12 @@ fn resource_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
 }
 pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let r = resource(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 1).then_some(r.device)
 }
 pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
     let r = resource(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
     (com(env).references(&env.sys.objects, id)? == 0).then_some(r.device)
 }
 pub(super) fn destroy(env: &mut Env<'_>, r: Resource) {
@@ -667,7 +667,7 @@ pub(super) fn back_buffer(
         return Outcome::Return(INVALID);
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     back_buffer_of(
         env,
@@ -731,7 +731,7 @@ pub(super) fn create_texture(
     let usage = usage & !0x10;
     if usage == 2 && pool == 0 && levels == 1 && shared.is_null() {
         let device = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr())
+            .identity::<Payload>(&env.sys.objects, this.addr().into())
             .unwrap();
         return Outcome::Return(
             match depth::make(env, device, width, height, format, Kind::Texture) {
@@ -850,7 +850,7 @@ pub(super) fn create_texture(
         return Outcome::Return(OUT_OF_MEMORY);
     };
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let generated = autogen && levels.len() > 1;
     let Some((pointer, id)) = make(
@@ -978,7 +978,8 @@ fn texture_levels(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
 }
 #[win32(d3d9,name="IDirect3DTexture9::SetLOD",level=implement)]
 fn texture_set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> u32 {
-    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Resource(r)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     else {
         return 0;
     };
@@ -1040,7 +1041,7 @@ pub(super) fn texture_lock(
     // coalesce with a new write and may be bound while locked), or writable
     // NO_DIRTY_UPDATE locks, while keeping evicted unbound textures cold.
     if has_cpu_dirty_storage(r) && !locked(env, r) && r.levels.iter().any(|l| l.dirty.is_some()) {
-        let tex_id = com(env).identity::<Payload>(&env.sys.objects, this.addr());
+        let tex_id = com(env).identity::<Payload>(&env.sys.objects, this.addr().into());
         let is_bound = tex_id.is_some_and(|id| {
             matches!(
                 com(env).get_identity(&env.sys.objects, r.device),
@@ -1116,7 +1117,7 @@ pub(super) fn texture_lock(
         return Outcome::Return(INVALID);
     }
     if let Some(Payload::Resource(r)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     {
         r.levels[level as usize].lock = Some(Lock {
             rectangle: rect,
@@ -1133,7 +1134,7 @@ pub(super) fn texture_lock(
             }
         }
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) {
         invalidate_hot_texture(env, id);
     }
     if flags & 0x10 == 0 {
@@ -1176,7 +1177,7 @@ pub(super) fn texture_unlock_internal(
         // texture level succeeds. Invalid interfaces/levels still fail above.
         if dirty_capable
             && r.levels.iter().any(|l| l.dirty.is_some())
-            && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
+            && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
         {
             dirty::mark_pending(env, owner, id);
         }
@@ -1187,12 +1188,14 @@ pub(super) fn texture_unlock_internal(
     }
     let mut has_dirty = false;
     if let Some(Payload::Resource(r)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     {
         r.levels[level as usize].lock = None;
         has_dirty = dirty_capable && r.levels.iter().any(|l| l.dirty.is_some());
     }
-    if has_dirty && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+    if has_dirty
+        && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
+    {
         dirty::mark_pending(env, owner, id);
     }
     Outcome::Return(0)
@@ -1205,7 +1208,7 @@ pub(super) fn set_texture(
     texture: GuestPtr<()>,
 ) -> Outcome {
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .filter(|_| super::device(env, this.addr()).is_some())
     else {
         return Outcome::Return(INVALID);
@@ -1214,7 +1217,7 @@ pub(super) fn set_texture(
         return Outcome::Return(INVALID);
     }
     if !texture.is_null()
-        && let Some(tex_id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr())
+        && let Some(tex_id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr().into())
         && resource(env, texture.addr()).is_some_and(|r| {
             r.kind == Kind::Texture
                 && ((r.desc.Pool == 1 && residency::cold(env, texture.addr()))
@@ -1267,7 +1270,7 @@ fn texture_restored(
     }
 }
 pub(super) fn is_texture_clean(env: &Env<'_>, pointer: u32) -> bool {
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer.into()) else {
         return false;
     };
     resource(env, pointer).is_some_and(|r| {
@@ -1321,12 +1324,12 @@ fn set_texture_binding(
         }
     };
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let candidate = if texture.is_null() {
         None
     } else {
-        let Some(id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr()) else {
+        let Some(id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr().into()) else {
             return INVALID;
         };
         Some(id)
@@ -1435,14 +1438,14 @@ enum PrivateData {
     Unknown(u32),
 }
 fn common<'a>(env: &'a Env<'_>, pointer: u32) -> Option<(&'a Common, i32)> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer)? {
+    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
         Payload::Resource(r) => Some((&r.common, r.desc.Pool)),
         Payload::Buffer(b) => Some((&b.common, b.pool)),
         _ => None,
     }
 }
 fn common_mut<'a>(env: &'a mut Env<'_>, pointer: u32) -> Option<(&'a mut Common, i32)> {
-    match com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)? {
+    match com(env).get_mut::<Payload>(&mut env.sys.objects, pointer.into())? {
         Payload::Resource(r) => Some((&mut r.common, r.desc.Pool)),
         Payload::Buffer(b) => Some((&mut b.common, b.pool)),
         _ => None,
@@ -1715,7 +1718,8 @@ fn set_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>, filter: i32) -> u32 {
         );
         return UNAVAILABLE;
     }
-    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
+    let Some(Payload::Resource(r)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
     else {
         return INVALID;
     };
@@ -1724,7 +1728,7 @@ fn set_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>, filter: i32) -> u32 {
         let device = r.device;
         if r.desc.Usage & AUTOGEN != 0 && r.levels.len() > 1 {
             let id = com(env)
-                .identity::<Payload>(&env.sys.objects, this.addr())
+                .identity::<Payload>(&env.sys.objects, this.addr().into())
                 .unwrap();
             mark_mips(env, device, id, true);
         }
@@ -1745,7 +1749,7 @@ fn generate_mips(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
     if r.desc.Usage & AUTOGEN == 0 || r.levels.len() <= 1 {
         return Outcome::Return(0);
     }
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) else {
         return Outcome::Return(INVALID);
     };
     // Uploading level zero generates its sublevels.
@@ -2000,7 +2004,7 @@ mod tests {
         );
         let surface = output.read(env.cpu).unwrap();
         let level = com(&env)
-            .identity::<Payload>(&env.sys.objects, surface)
+            .identity::<Payload>(&env.sys.objects, surface.into())
             .unwrap();
         assert_eq!(binding_owner(&env, level), identity);
         assert_eq!(com(&env).references(&env.sys.objects, level), Some(0));
@@ -2093,7 +2097,7 @@ mod tests {
         ));
         let texture = output.read(env.cpu).unwrap();
         let texture_id = com(&env)
-            .identity::<Payload>(&env.sys.objects, texture)
+            .identity::<Payload>(&env.sys.objects, texture.into())
             .unwrap();
         let parent = resource(&env, texture).unwrap();
         let base = parent.storage;
@@ -2109,7 +2113,7 @@ mod tests {
         );
         let surface = output.read(env.cpu).unwrap();
         let surface_id = com(&env)
-            .identity::<Payload>(&env.sys.objects, surface)
+            .identity::<Payload>(&env.sys.objects, surface.into())
             .unwrap();
         assert_eq!(
             storage(&env, resource(&env, surface).unwrap()),
@@ -2276,7 +2280,8 @@ mod tests {
             Outcome::Return(0)
         ));
         let texture = output.read(e.cpu).unwrap();
-        let Some(Payload::Resource(r)) = com(&e).get_mut::<Payload>(&mut e.sys.objects, texture)
+        let Some(Payload::Resource(r)) =
+            com(&e).get_mut::<Payload>(&mut e.sys.objects, texture.into())
         else {
             panic!()
         };

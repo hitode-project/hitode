@@ -42,7 +42,7 @@ fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u3
         return Err(INVALID);
     }
     Ok(com(env)
-        .identity::<Payload>(&env.sys.objects, address)
+        .identity::<Payload>(&env.sys.objects, address.into())
         .unwrap())
 }
 
@@ -176,7 +176,7 @@ pub(super) fn create(
         Err(_) => return Outcome::Return(OUT_OF_MEMORY),
     };
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let Some((pointer, _)) = resources::make(
         env,
@@ -235,7 +235,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     if index == 1 {
         let old = d.secondary_render_target;
         let device_id = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr())
+            .identity::<Payload>(&env.sys.objects, this.addr().into())
             .unwrap();
         let new = if surface.is_null() {
             None
@@ -264,7 +264,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     }
     let old = d.render_target;
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
+        .identity::<Payload>(&env.sys.objects, this.addr().into())
         .unwrap();
     let new = match validate_surface(env, device_id, surface.addr()) {
         Ok(id) => id,
