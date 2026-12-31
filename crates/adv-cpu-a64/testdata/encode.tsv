@@ -389,3 +389,10 @@ ca6730c5	eon x5, x6, x7, lsr #12
 f8706b60	ldr x0, [x27, x16]
 0e616820	fcvtn v0.2s, v1.2d
 6f191631	usra v17.8h, v17.8h, #7
+0f08a420	sxtl v0.8h, v1.8b
+4f08a420	sxtl2 v0.8h, v1.16b
+2f08a420	uxtl v0.8h, v1.8b
+6f08a420	uxtl2 v0.8h, v1.16b
+4f04e5e0	movi v0.16b, #0x8f
+0f118c20	rshrn v0.4h, v1.4s, #15
+4f118c20	rshrn2 v0.8h, v1.4s, #15

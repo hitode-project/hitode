@@ -260,10 +260,7 @@ impl Lower<'_> {
                 a::vshrn(H4, D, A, 16),
             ]),
             M::Pmaddubsw => madd_bytes(a, D, s),
-            M::Pmulhrsw => a.emit_all(&[
-                a::vmull(true, H4, A, D, s),
-                a::vshrn(H4, D, A, 15) | 1 << 11, // rshrn
-            ]),
+            M::Pmulhrsw => a.emit_all(&[a::vmull(true, H4, A, D, s), a::vrshrn(H4, D, A, 15)]),
             M::Pmaddwd => a.emit_all(&[
                 a::vmull(true, H4, A, D, s),
                 a::vsame(Same::Addp, S4, D, A, A),

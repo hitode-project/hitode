@@ -170,10 +170,9 @@ fn packed_shift(a: &mut Asm, op: M, d: VReg, s: VReg, count: Option<u32>) {
 }
 
 /// `mask` keeps the index bits and the zeroing bit of each control byte.
-fn shuffle_bytes(a: &mut Asm, mask: u16, d: VReg, s: VReg) {
+fn shuffle_bytes(a: &mut Asm, mask: u8, d: VReg, s: VReg) {
     a.emit_all(&[
-        a::movz(W, r(0), mask, 0),
-        a::vdup(B16, A, r(0)),
+        a::vmovi_bytes(A, mask),
         a::vlogic(Logic::And, true, A, A, s),
         a::vtbl(true, 1, d, d, A),
     ]);
@@ -268,14 +267,7 @@ impl Lower<'_> {
         if let Some((signed, from, to)) = extend(op) {
             let mut s = self.vector_source(i, 16 >> (to - from), false);
             for log in from..to {
-                // SSHLL / USHLL by zero.
-                self.a.emit(
-                    0x0f00_a400
-                        | u32::from(!signed) << 29
-                        | (8 << log) << 16
-                        | s.number() << 5
-                        | d.number(),
-                );
+                self.a.emit(a::vxtl(signed, Arr::new(log, false), d, s));
                 s = d;
             }
             return true;
@@ -537,8 +529,8 @@ impl Lower<'_> {
                 self.a.emit_all(&[
                     a::vmull(true, H4, A, d, s),
                     a::vmull(true, H8, B, d, s),
-                    a::vshrn(H4, d, A, 15) | 1 << 11,
-                    a::vshrn(H8, d, B, 15) | 1 << 11,
+                    a::vrshrn(H4, d, A, 15),
+                    a::vrshrn(H8, d, B, 15),
                 ]);
             }
             M::Pcmpestri | M::Pcmpestrm | M::Pcmpistri | M::Pcmpistrm => {
