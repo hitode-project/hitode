@@ -2488,6 +2488,46 @@ mod launch {
             &[0],
         );
         invoke(&mut a, "NtClose", &[key], &[0]);
+        // Named pipe and mailslot creation bridge their 64-bit pointer slots.
+        let (pipe, slot, pipe_io, slot_io, timeout) = (
+            DATA + 0x240,
+            DATA + 0x248,
+            DATA + 0x250,
+            DATA + 0x260,
+            DATA + 0x270,
+        );
+        let (pipe_path, slot_path) = (DATA + 0x600, DATA + 0x700);
+        a.sub(rsp, 16).unwrap();
+        invoke(
+            &mut a,
+            "NtCreateNamedPipeFile",
+            &[
+                pipe,
+                0xc010_0000,
+                pipe_path,
+                pipe_io,
+                3,
+                2,
+                0x20,
+                0,
+                0,
+                0,
+                4,
+                4096,
+                4096,
+                timeout,
+            ],
+            &[],
+        );
+        a.add(rsp, 16).unwrap();
+        invoke(&mut a, "NtClose", &[pipe], &[0]);
+        invoke(
+            &mut a,
+            "NtCreateMailslotFile",
+            &[slot, 0x8010_0000, slot_path, slot_io, 0x20, 0, 0, timeout],
+            &[],
+        );
+        invoke(&mut a, "NtClose", &[slot], &[0]);
         a.mov(eax, 77).unwrap();
         a.add(rsp, 104).unwrap();
         a.ret().unwrap();
@@ -2502,6 +2542,13 @@ mod launch {
         object_name(m, path, r"\??\C:\native.sav");
         object_name(m, reg, r"\Registry\Machine\Software\NativeSession");
         object_name(m, value, "Slot");
+        object_name(m, pipe_path, r"\??\pipe\native_pipe");
+        object_name(m, slot_path, r"\??\mailslot\native_slot");
+        m.vm.memory
+            .write(timeout, &(-500_000i64).to_le_bytes())
+            .unwrap();
+        m.vm.memory.write(pipe_io, &[0xcc; 16]).unwrap();
+        m.vm.memory.write(slot_io, &[0xdd; 16]).unwrap();
         m.vm.memory.write(RESULTS, b"Adventur").unwrap();
         m.vm.memory.write(append, &[0xcc; 16]).unwrap();
         m.vm.memory.write(reserve, &8192u64.to_le_bytes()).unwrap();
@@ -2518,6 +2565,12 @@ mod launch {
         assert_eq!(word(m, reserve + 48), 99);
         assert_eq!(word(m, append), 0xcccccccc_00000000);
         assert_eq!(word(m, append + 8), 1);
+        assert_ne!(word(m, pipe), 0);
+        assert_eq!(word(m, pipe_io), 0xcccccccc_00000000);
+        assert_eq!(word(m, pipe_io + 8), 2);
+        assert_ne!(word(m, slot), 0);
+        assert_eq!(word(m, slot_io), 0xdddddddd_dddddddd);
+        assert_eq!(word(m, slot_io + 8), 0xdddddddd_dddddddd);
         assert_eq!(word(m, output), u64::from_le_bytes(*b"Adventur"));
         assert_eq!(word(m, io + 8), 8);
         assert_eq!(m.state.regs[3], word(m, output));

@@ -364,6 +364,8 @@ pub(super) fn call(
         | "NtOpenKey"
         | "NtOpenKeyEx"
         | "NtCreateFile"
+        | "NtCreateNamedPipeFile"
+        | "NtCreateMailslotFile"
         | "NtOpenFile"
         | "NtCreateSection"
         | "NtOpenSection" => {
@@ -387,6 +389,14 @@ pub(super) fn call(
                     f.iosb(3)?;
                     f.input(4, 8)?;
                     f.input(9, size(10))?;
+                }
+                "NtCreateNamedPipeFile" => {
+                    f.iosb(3)?;
+                    f.input(13, 8)?;
+                }
+                "NtCreateMailslotFile" => {
+                    f.iosb(3)?;
+                    f.input(7, 8)?;
                 }
                 "NtOpenFile" => f.iosb(3)?,
                 "NtCreateSection" => f.input(3, 8)?,
