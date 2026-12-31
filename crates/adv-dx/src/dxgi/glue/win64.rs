@@ -10,7 +10,7 @@ use adv_cpu::amd64::Access;
 /// Where a caller wants an interface pointer.
 type Output = GuestPtr64<u64>;
 
-entries!(pub(crate) fn lookup {
+entries!(fn method_lookup {
     "IDXGIFactory7" {
         CreateSwapChain => create,
         CreateSwapChainForHwnd => create_for_window,
@@ -53,6 +53,35 @@ entries!(pub(crate) fn lookup {
         GetMatrixTransform => matrix,
     }
 });
+
+pub(crate) fn lookup(name: &str) -> Option<crate::win64::Entry> {
+    if name == "CreateDXGIFactory2" {
+        return Some(|call| {
+            let arguments = call.arguments()?;
+            Ok(create_factory2(call, arguments))
+        });
+    }
+    method_lookup(name)
+}
+
+fn create_factory2(
+    call: &mut Call<'_>,
+    (flags, iid, out): (u32, GuestPtr64<Iid>, Output),
+) -> Outcome {
+    const DXGI_CREATE_FACTORY_DEBUG: u32 = 1;
+    answer((|| {
+        write(call, out, 0)?;
+        let iid = read(call, iid)?;
+        if flags & !DXGI_CREATE_FACTORY_DEBUG != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        if flags & DXGI_CREATE_FACTORY_DEBUG != 0 {
+            return Err(Error::SdkComponentMissing);
+        }
+        let pointer = ops::create_factory(&mut call.env(), FactoryOrigin::Version1, iid)?;
+        write(call, out, u64::from(pointer))
+    })())
+}
 
 /// What the Win32 handlers answer through the
 /// [`bridge`](crate::win64::bridge): factories, adapters, outputs and private

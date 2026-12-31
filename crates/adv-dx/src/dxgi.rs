@@ -44,6 +44,7 @@ pub enum Error {
     FrameStatisticsDisjoint,
     NameAlreadyExists,
     AccessDenied,
+    SdkComponentMissing,
 }
 
 impl Error {
@@ -65,6 +66,7 @@ impl Error {
             Self::FrameStatisticsDisjoint => 0x887a000b,
             Self::NameAlreadyExists => 0x887a002c,
             Self::AccessDenied => 0x887a002b,
+            Self::SdkComponentMissing => 0x887a002d,
         }
     }
 }

@@ -554,9 +554,14 @@ impl Session64 {
 
     /// Whether this build has the front behind an entry: those that draw need a GPU.
     fn has_front(&self, module: &str, name: &str) -> Result<bool, String> {
+        // The Win64-only factory uses the same installed front as Factory1.
+        let required = match name {
+            "CreateDXGIFactory2" => "CreateDXGIFactory1",
+            _ => name,
+        };
         Ok(is_front(module)
             && adv_dx::win64::lookup(module, name).is_some()
-            && self.registry(|registry| registry.is_implemented(module, name))?)
+            && self.registry(|registry| registry.is_implemented(module, required))?)
     }
 
     fn registry<T>(&self, body: impl FnOnce(&Registry) -> T) -> Result<T, String> {

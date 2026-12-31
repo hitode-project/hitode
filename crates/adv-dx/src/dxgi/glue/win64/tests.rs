@@ -251,6 +251,29 @@ fn records_and_methods_match_the_windows_headers() {
     check_registered(&registry, "dxgi.dll", METHODS);
 }
 
+// spec: GFX-DXGI-1 GFX-DXGI-5
+#[test]
+fn versioned_factories_publish_the_win64_factory_interfaces() {
+    let (mut guest, _) = guest();
+    guest.put(IID, IID_IDXGIFACTORY7);
+    for (flags, expected) in [(1, 0x887a_002d), (2, INVALID_ARG), (0, 0)] {
+        guest.put(OUT, JUNK);
+        assert_eq!(
+            guest.call(DLL, "CreateDXGIFactory2", args![flags, IID, OUT]),
+            expected
+        );
+        let factory = guest.get::<u64>(OUT);
+        if expected == 0 {
+            assert_eq!(guest.method(factory, 2, args![]), 0);
+        } else {
+            assert_eq!(factory, 0);
+        }
+    }
+    assert_eq!(guest.call(DLL, "CreateDXGIFactory1", args![IID, OUT]), 0);
+    let factory = guest.get::<u64>(OUT);
+    assert_eq!(guest.method(factory, 2, args![]), 0);
+}
+
 // spec: GFX-DXGI-1
 #[test]
 fn a_64_bit_description_makes_a_chain_its_vtable_reaches() {

@@ -67,6 +67,13 @@ pub(super) fn create_factory(
     origin: FactoryOrigin,
     iid: Iid,
 ) -> Result<u32, Error> {
+    // Win64 uses the same interface set for versioned factories and devices.
+    let origin = if origin == FactoryOrigin::Version1 && crate::win64::interfaces(env.ext).is_some()
+    {
+        FactoryOrigin::Device
+    } else {
+        origin
+    };
     if !matches!(iid, IUNKNOWN | IID_IDXGIOBJECT)
         && !origin.interfaces().any(|supported| supported == iid)
     {

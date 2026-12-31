@@ -404,7 +404,12 @@ pub(super) fn call(
             }
         }
         "NtSetEvent" | "NtResetEvent" | "NtPulseEvent" | "NtReleaseMutant" => f.out(1, 4)?,
-        "NtClearEvent" | "NtTestAlert" | "NtAlertThreadByThreadId" => {}
+        "NtClearEvent"
+        | "NtTestAlert"
+        | "NtAlertThread"
+        | "NtAlertThreadByThreadId"
+        | "NtNotifyChangeKey"
+        | "NtNotifyChangeMultipleKeys" => {}
         "NtReleaseSemaphore" => f.out(2, 4)?,
         "NtQueryEvent" | "NtQueryMutant" | "NtQuerySemaphore" | "NtQueryTimer" => {
             f.out(2, size(3))?;
@@ -495,7 +500,47 @@ pub(super) fn call(
                 )?;
             }
         }
-        "NtFlushBuffersFile" => f.iosb(1)?,
+        "NtFlushBuffersFile" | "NtCancelIoFile" => f.iosb(1)?,
+        "NtFlushBuffersFileEx" => f.iosb(4)?,
+        "NtNotifyChangeDirectoryFile" => {
+            if a[2] != 0 || a[3] != 0 {
+                return Err(status::NOT_SUPPORTED.into());
+            }
+            f.iosb(4)?;
+            f.out(5, size(6))?;
+        }
+        "NtLockFile" => {
+            if a[2] != 0 || a[4] != 0 || a[7] != 0 {
+                return Err(status::NOT_IMPLEMENTED.into());
+            }
+            f.input(5, 8)?;
+            f.input(6, 8)?;
+        }
+        "NtUnlockFile" => {
+            f.iosb(1)?;
+            f.input(2, 8)?;
+            f.input(3, 8)?;
+        }
+        "NtCancelSynchronousIoFile" => {
+            // The server identifies the request by its service IOSB. Only
+            // a null guest pointer cancels every request on the thread.
+            if a[1] != 0 {
+                f.slots[1] = f
+                    .env
+                    .ext
+                    .try_get::<PendingIo>()
+                    .and_then(|pending| {
+                        pending.0.iter().find(|item| {
+                            item.blocked
+                                && item.outputs.iter().any(|&(at, _, ref mode)| {
+                                    at == a[1] && matches!(mode, CopyBack::IoStatus)
+                                })
+                        })
+                    })
+                    .map_or(u32::MAX, |item| item.iosb);
+            }
+            f.iosb(2)?;
+        }
         "NtQueryInformationFile" | "NtQueryVolumeInformationFile" => {
             f.iosb(1)?;
             f.out(2, size(3))?;
@@ -590,8 +635,8 @@ pub(super) fn call(
             f.out(5, 4)?;
         }
         "NtAllocateLocallyUniqueId" => f.out(0, 8)?,
-        "NtQueryDefaultLocale" => f.out(1, 4)?,
-        "NtQueryDefaultUILanguage" => f.out(0, 2)?,
+        "NtQueryDefaultLocale" | "NtSetThreadExecutionState" => f.out(1, 4)?,
+        "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => f.out(0, 2)?,
         "NtAddAtom" | "NtFindAtom" => {
             if a[0] >= 65536 {
                 f.input(0, size(1))?;
