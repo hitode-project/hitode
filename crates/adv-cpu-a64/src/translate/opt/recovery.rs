@@ -758,7 +758,7 @@ pub(crate) fn leaves_of(
             leaves_of(
                 b,
                 defs,
-                width == 4
+                matches!(width, 4 | 8)
                     && matches!(kind, super::ir::FlagKind::Add | super::ir::FlagKind::Sub)
                     && encodable,
                 out,

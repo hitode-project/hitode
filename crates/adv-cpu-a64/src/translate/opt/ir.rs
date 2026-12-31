@@ -169,6 +169,8 @@ pub(crate) enum IntUnary {
     Neg,
     ZeroExtend8,
     ZeroExtend16,
+    /// Sign extensions to 32 bits, as `ByteSwap`, `ReverseBits` and
+    /// `LeadingZeros` below: an AMD64 form takes them of an I32 only.
     SignExtend8,
     SignExtend16,
     /// The low half of an I64.

@@ -283,7 +283,16 @@ fn typed_widths(func: &Func, op: &Op) -> bool {
         Op::Load { ty, width, .. } => stores(ty, width),
         Op::Store { width, value, .. } => stores(ty(value), width),
         Op::IntUnary(IntUnary::Low32 | IntUnary::High32, a) => ty(a) == Type::I64,
-        Op::IntUnary(IntUnary::Widen | IntUnary::SignWiden, a) => ty(a) == Type::I32,
+        Op::IntUnary(
+            IntUnary::Widen
+            | IntUnary::SignWiden
+            | IntUnary::SignExtend8
+            | IntUnary::SignExtend16
+            | IntUnary::ByteSwap
+            | IntUnary::ReverseBits
+            | IntUnary::LeadingZeros,
+            a,
+        ) => ty(a) == Type::I32,
         Op::Flags {
             kind, width, a, b, ..
         } if !kind.floating() => {
@@ -964,5 +973,18 @@ mod tests {
             bad
         );
         assert_eq!(check(&|_, p| Op::Snapshot(p[0])), bad);
+        for op in [IntUnary::SignExtend8, IntUnary::ByteSwap] {
+            assert_eq!(check(&|_, p| Op::IntUnary(op, p[0])), bad);
+            assert_eq!(check(&|f, p| Op::IntUnary(op, low(f, p[0]))), Ok(()));
+        }
+        // No operation divides 128 bits by 64.
+        let divide = |dividend, divisor| Op::Div {
+            signed: false,
+            dividend,
+            divisor,
+            proved: false,
+        };
+        assert_eq!(check(&|_, p| divide(p[0], p[1])), bad);
+        assert_eq!(check(&|f, p| divide(p[0], low(f, p[1]))), Ok(()));
     }
 }

@@ -1251,7 +1251,7 @@ fn emit<'a>(
                 {
                     e.branch_test(e.locations[flags.0 as usize], cc)
                 } else {
-                    flags::BranchTest::NonZero(e.gp(*cond, T), true)
+                    flags::BranchTest::NonZero(W, e.gp(*cond, T), true)
                 };
                 // Branch straight to a target whose edge needs no code and
                 // place the other edge inline, so a charged backedge costs no
