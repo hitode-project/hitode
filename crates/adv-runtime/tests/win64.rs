@@ -3529,9 +3529,10 @@ mod launch {
             @vertex fn vs(@location(0) xy:vec2f)->@builtin(position) vec4f {
                 return vec4f(xy,0.5,1.0);
             }
-            var<immediate> tint: array<f32,4>;
+            struct Tint { blue: array<f32,1>, rg: vec2f, alpha: f32 }
+            var<immediate> tint: Tint;
             @fragment fn fs()->@location(0) vec4f {
-                return vec4f(tint[0],tint[1],tint[2],tint[3]);
+                return vec4f(tint.rg,tint.blue[0],tint.alpha);
             }
         ",
         )
@@ -3539,7 +3540,22 @@ mod launch {
         let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
             .validate(&shader)
             .unwrap();
-        let words = spv::write_vec(&shader, &info, &Default::default(), None).unwrap();
+        let mut words = spv::write_vec(&shader, &info, &Default::default(), None).unwrap();
+        // SPIR-V OpMemberDecorate Offset. Pack the vec2 at byte 4 as
+        // permitted by Vulkan relaxed block layout.
+        let mut at = 5;
+        let mut adjusted = 0;
+        while at < words.len() {
+            if words[at] == (5 << 16 | 72)
+                && words[at + 3] == 35
+                && matches!((words[at + 2], words[at + 4]), (1, 8) | (2, 16))
+            {
+                words[at + 4] -= 4;
+                adjusted += 1;
+            }
+            at += (words[at] >> 16) as usize;
+        }
+        assert_eq!(adjusted, 2);
         let mut a = CodeAssembler::new(64).unwrap();
         a.sub(rsp, 104).unwrap();
         let mut imports = Vec::new();
@@ -3662,7 +3678,7 @@ mod launch {
         m.vm.memory.write(p + 1552, b"vkQueuePresentKHR\0").unwrap();
         write_words(m, h + 8, &[1]);
         write_words(m, h + 48, &[2]);
-        write_words(m, p + 1600, &[1f32.to_bits(), 0, 0, 1f32.to_bits()]);
+        write_words(m, p + 1600, &[0, 1f32.to_bits(), 0, 1f32.to_bits()]);
         write_words(m, p + 96, &[2, 44, 0, 32, 32, 1, 16]);
         write_words(m, p + 192, &[1, 44]);
         write_words(m, p + 216, &[1, 0, 1, 0, 1]);

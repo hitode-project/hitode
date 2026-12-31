@@ -3,6 +3,7 @@
 //! submission. The shared GPU worker builds pipelines and the owner submits.
 mod adapter;
 mod commands;
+mod packed;
 mod pipeline;
 mod resources;
 mod spirv;

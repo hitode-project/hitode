@@ -106,6 +106,7 @@ fn parse(code: &[u32]) -> Vk<Shader> {
     // SPIR-V has a downward framebuffer Y axis and a 0..1 depth interval.
     // Naga changes only Y on import. The backend performs its normal lowering.
     let mut module = spirv::import(code)?;
+    packed::lower(&mut module);
     for (_, v) in module.global_variables.iter_mut() {
         // Vulkan permits tightly packed arrays in push constants and in
         // uniform buffers with uniformBufferStandardLayout. Preserve their
@@ -230,7 +231,7 @@ fn split_arrays(module: &mut naga::Module) -> Vk {
     Ok(())
 }
 
-fn filter_emits(block: &mut naga::Block, expressions: &naga::Arena<naga::Expression>) {
+pub(super) fn filter_emits(block: &mut naga::Block, expressions: &naga::Arena<naga::Expression>) {
     use naga::Statement as S;
     for (mut stmt, span) in std::mem::take(block).span_into_iter() {
         match &mut stmt {

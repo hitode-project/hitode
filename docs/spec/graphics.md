@@ -87,7 +87,7 @@ System memory to a default surface MUST upload, and default to default MUST copy
 **Rule**: Win64 Vulkan calls MUST retain full-width guest pointers and report the current Win32 drawable area in pixels. A submitted buffer copy MUST observe writes to coherent mapped memory made before submission and expose the result after its fence signals. Dynamic rendering MUST publish the acquired swap chain image through the shared surface store in queue order.
 **Verification**: Test
 
-The shader front preserves the byte offsets and array strides of push constants and uniform buffers by lowering both to read-only storage bindings.
+The shader front preserves the byte offsets and array strides of push constants and uniform buffers by lowering both to read-only storage bindings. It assembles vectors at scalar-aligned offsets from their individual components.
 
 ## DXGI
 
