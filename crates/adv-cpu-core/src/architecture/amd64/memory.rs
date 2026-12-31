@@ -3,6 +3,7 @@
 use crate::shared_memory::SharedAllocation;
 use adv_sync::shared::SharedReadView;
 use rustc_hash::FxHashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::{
     collections::BTreeMap,
@@ -284,9 +285,15 @@ impl Drop for NativeAperture {
     }
 }
 
+struct DeviceMapping {
+    pointer: std::ptr::NonNull<u8>,
+    _owner: Box<dyn Send + Sync>,
+}
+
 enum Bytes {
     Private(Box<[u8; PAGE_SIZE]>),
     Shared(Arc<SharedAllocation>, usize),
+    Device(Rc<DeviceMapping>, usize),
     #[cfg(unix)]
     Alias(NonNull<u8>),
 }
@@ -294,6 +301,15 @@ enum Bytes {
 impl Bytes {
     fn read(&self, offset: usize, out: &mut [u8]) {
         let bytes = match self {
+            Self::Device(mapping, base) => {
+                // SAFETY: map_device retains the page and requires word alignment.
+                return unsafe {
+                    crate::shared_memory::atomic_copy(
+                        mapping.pointer.as_ptr().add(base + offset),
+                        out,
+                    )
+                };
+            }
             Self::Shared(storage, base) => return storage.copy_into(base + offset, out),
             Self::Private(page) => page.as_ref(),
             #[cfg(unix)]
@@ -305,6 +321,15 @@ impl Bytes {
 
     fn write(&mut self, offset: usize, data: &[u8]) {
         let bytes = match self {
+            Self::Device(mapping, base) => {
+                // SAFETY: the retained page is writable for the entire mapping.
+                return unsafe {
+                    crate::shared_memory::atomic_store(
+                        mapping.pointer.as_ptr().add(*base + offset),
+                        data,
+                    )
+                };
+            }
             Self::Shared(storage, base) => return storage.store_bytes(*base + offset, data),
             Self::Private(page) => page.as_mut(),
             #[cfg(unix)]
@@ -471,6 +496,7 @@ impl GuestAddressSpace {
         let page = self.page_mut(address);
         let ptr = match &mut page.bytes {
             Bytes::Private(data) => data.as_mut_ptr(),
+            Bytes::Device(mapping, base) => mapping.pointer.as_ptr().wrapping_add(*base),
             Bytes::Shared(storage, offset) => storage.native_ptr().wrapping_add(*offset),
             #[cfg(unix)]
             Bytes::Alias(ptr) => ptr.as_ptr(),
@@ -527,7 +553,7 @@ impl GuestAddressSpace {
                     return None;
                 }
                 match page.bytes {
-                    Bytes::Shared(..) => return None,
+                    Bytes::Shared(..) | Bytes::Device(..) => return None,
                     Bytes::Alias(_) => {}
                     Bytes::Private(_) => {
                         let sets = slots.get_or_insert([[u64::MAX; 2]; TLB_LEN]);
@@ -733,7 +759,8 @@ impl GuestAddressSpace {
         len: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        self.map_pages(address, len, permissions, false).map(drop)
+        self.map_pages(address, len, permissions, false, None)
+            .map(drop)
     }
 
     /// Shared guest pages stay outside the direct view. The independent
@@ -755,7 +782,36 @@ impl GuestAddressSpace {
         len: u64,
         permissions: Permissions,
     ) -> Result<Arc<SharedAllocation>, MemoryError> {
-        Ok(self.map_pages(address, len, permissions, true)?.unwrap())
+        Ok(self
+            .map_pages(address, len, permissions, true, None)?
+            .unwrap())
+    }
+
+    /// Map a device allocation into sparse pages, retaining it through guest unmap.
+    ///
+    /// # Safety
+    /// The word-aligned mapping must remain readable and writable until the
+    /// owner is dropped. Its storage must permit atomic word access, with no
+    /// overlapping Rust references. The device API orders CPU and device access.
+    pub unsafe fn map_device(
+        &mut self,
+        address: u64,
+        permissions: Permissions,
+        mapping: std::ptr::NonNull<[u8]>,
+        owner: Box<dyn Send + Sync>,
+    ) -> Result<(), MemoryError> {
+        let device = Rc::new(DeviceMapping {
+            pointer: mapping.cast(),
+            _owner: owner,
+        });
+        self.map_pages(
+            address,
+            mapping.len() as u64,
+            permissions,
+            false,
+            Some(device),
+        )
+        .map(drop)
     }
 
     fn map_pages(
@@ -764,6 +820,7 @@ impl GuestAddressSpace {
         len: u64,
         permissions: Permissions,
         shared: bool,
+        device: Option<Rc<DeviceMapping>>,
     ) -> Result<Option<Arc<SharedAllocation>>, MemoryError> {
         let mut pages = page_range(address, len)?;
         let count = usize::try_from(len / PAGE_SIZE as u64).map_err(|_| MemoryError::PageLimit)?;
@@ -788,6 +845,7 @@ impl GuestAddressSpace {
             let base = address + done as u64 * PAGE_SIZE as u64;
             #[cfg(unix)]
             let (alias, run) = if !shared
+                && device.is_none()
                 && let Some(window) = &mut self.aperture
                 && let Some(offset) = window.offset(GuestVa(base), PAGE_SIZE)
             {
@@ -819,6 +877,8 @@ impl GuestAddressSpace {
                 let sparse = alias.is_none();
                 let bytes = if let Some(storage) = &storage {
                     Bytes::Shared(storage.clone(), (base - address) as usize)
+                } else if let Some(mapping) = &device {
+                    Bytes::Device(mapping.clone(), (base - address) as usize)
                 } else {
                     alias.unwrap_or_else(|| Bytes::Private(Box::new([0; PAGE_SIZE])))
                 };
