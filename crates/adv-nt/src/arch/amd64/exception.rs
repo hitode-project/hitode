@@ -342,6 +342,15 @@ impl Thread64 {
         machine: &mut Machine64<C>,
         address: GuestVa,
     ) -> Result<(), Status> {
+        self.set_context(machine, address, None)
+    }
+
+    pub(crate) fn set_context<C>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        address: GuestVa,
+        initial: Option<GuestVa>,
+    ) -> Result<(), Status> {
         let mut bytes = vec![0; context::SIZE];
         let read = |bytes: &mut [u8]| {
             machine
@@ -364,6 +373,15 @@ impl Thread64 {
             read(&mut bytes)?;
         }
         let mut next = self.capture(&machine.state);
+        let mut startup = [0; context::SIZE];
+        if let Some(at) = initial {
+            machine
+                .vm
+                .memory
+                .read(at.0, &mut startup)
+                .map_err(|_| ACCESS_VIOLATION)?;
+            context::decode(at.0, &startup, None, &mut next)?;
+        }
         // Dispatch frames grow downwards. Restoring RSP above a frame
         // leaves it and all inner dispatches, even for an edited copy.
         // Returning to the frame itself still runs its Windows dispatcher.
@@ -390,8 +408,27 @@ impl Thread64 {
         {
             return Err(INVALID_PARAMETER);
         }
+        if initial.is_some() {
+            let mut image = context::encode(&next, CONTEXT_ALL)?;
+            let fp = if flags & context::CONTEXT_FLOATING_POINT == context::CONTEXT_FLOATING_POINT {
+                &bytes[..]
+            } else {
+                &startup[..]
+            };
+            image[0x108..0x118].copy_from_slice(&fp[0x108..0x118]);
+            Self::place_initial_context(
+                &mut machine.vm,
+                &mut machine.state,
+                next.regs[RSP],
+                &image,
+            )
+            .map_err(|_| ACCESS_VIOLATION)?;
+        }
         if let Some(xs) = xs {
             self.xstate = xs.to_vec();
+        }
+        if initial.is_some() {
+            return Ok(());
         }
         if let Some(i) = unwind {
             machine.abi = self.frames[i].abi;

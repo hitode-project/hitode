@@ -279,12 +279,22 @@ impl Thread64 {
         set: bool,
         address: GuestVa,
     ) -> Result<(), Status> {
+        // At entry, RCX points to the user context Wine will restore
+        // once it finishes loading DLLs and initializing TLS.
+        let initial = process
+            .loader
+            .filter(|(loader, _)| m.state.rip == loader.0)
+            .map(|_| GuestVa(m.state.regs[1]));
         if set {
-            return self.nt_continue(m, address);
+            return self.set_context(m, address, initial);
         }
         let flags = word(&m.vm.memory, address.0.wrapping_add(0x30))?;
         let mut bytes = context::encode(&self.capture(&m.state), flags)?;
-        if flags & context::CONTEXT_FLOATING_POINT == context::CONTEXT_FLOATING_POINT {
+        if let Some(at) = initial {
+            m.vm.memory
+                .read(at.0, &mut bytes)
+                .map_err(|_| ACCESS_VIOLATION)?;
+        } else if flags & context::CONTEXT_FLOATING_POINT == context::CONTEXT_FLOATING_POINT {
             bytes[0x108..0x110].copy_from_slice(&m.state.x87_fip.to_le_bytes());
             bytes[0x110..0x118].copy_from_slice(&m.state.x87_fdp.to_le_bytes());
         }

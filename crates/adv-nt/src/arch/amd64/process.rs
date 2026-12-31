@@ -385,10 +385,28 @@ impl Thread64 {
         initial.regs[1] = state.rip;
         initial.regs[2] = argument;
         initial.rip = start.0;
-        let context = (state.regs[RSP] - amd64::SIZE as u64) & !15;
-        vm.memory
-            .write(context, &amd64::encode(&initial, CONTEXT_ALL).unwrap())?;
+        Self::place_initial_context(
+            vm,
+            state,
+            initial.regs[RSP],
+            &amd64::encode(&initial, CONTEXT_ALL).unwrap(),
+        )?;
         state.rip = loader.0;
+        Ok(())
+    }
+
+    /// Keep the loader's argument and home space below the requested user RSP.
+    pub(crate) fn place_initial_context(
+        vm: &mut Vm64,
+        state: &mut Amd64State,
+        rsp: u64,
+        bytes: &[u8],
+    ) -> Result<(), MemoryError> {
+        let context = rsp
+            .checked_sub(bytes.len() as u64)
+            .ok_or(MemoryError::AddressOverflow)?
+            & !15;
+        vm.memory.write(context, bytes)?;
         state.regs[1] = context;
         state.regs[RSP] = context - 40;
         Ok(())

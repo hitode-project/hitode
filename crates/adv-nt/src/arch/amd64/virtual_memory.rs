@@ -137,11 +137,11 @@ pub(super) fn memory_service(
                     return Err(status::INFO_LENGTH_MISMATCH);
                 }
                 let (base, end) = machine.vm.region(GuestVa(rdx));
-                let base = base
-                    .filter(|&base| process.images.view(base).is_some())
-                    .ok_or(status::INVALID_ADDRESS)?;
-                info[..8].copy_from_slice(&base.0.to_le_bytes());
-                info[8..16].copy_from_slice(&(end.0 - base.0).to_le_bytes());
+                let base = base.ok_or(status::INVALID_ADDRESS)?;
+                if process.images.view(base).is_some() {
+                    info[..8].copy_from_slice(&base.0.to_le_bytes());
+                    info[8..16].copy_from_slice(&(end.0 - base.0).to_le_bytes());
+                }
                 24
             }
             _ => return Err(status::INVALID_INFO_CLASS),
@@ -291,4 +291,22 @@ pub(super) fn memory_service(
         process.write_guest(memory, ptr, &old.to_le_bytes())?;
     }
     result.map(|_| ())
+}
+
+// spec: NT-SYS-2
+#[test]
+fn image_information_for_private_memory_is_empty() {
+    let (mut machine, mut process, _) = crate::process::amd64::tests::syscall_fixture(1);
+    let base = machine.state.regs[adv_machine::amd64::RSP];
+    let mut args = Args::default();
+    args[1..6].copy_from_slice(&[base + 64, 6, base, 24, base + 24]);
+    machine.vm.memory.write(base, &[0xff; 32]).unwrap();
+    memory_service(&mut machine, &mut process, "NtQueryVirtualMemory", &args).unwrap();
+    assert_eq!(read::<24>(&machine.vm.memory, base).unwrap(), [0; 24]);
+    assert_eq!(wide(&machine.vm.memory, base + 24).unwrap(), 24);
+    args[1] = base - 1;
+    assert_eq!(
+        memory_service(&mut machine, &mut process, "NtQueryVirtualMemory", &args),
+        Err(status::INVALID_ADDRESS)
+    );
 }

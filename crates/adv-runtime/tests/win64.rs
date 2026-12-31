@@ -685,26 +685,26 @@ mod launch {
         ));
     }
 
-    // spec: NT-PROC-2, WINE-SES-1, WINE-UNIX-1, WINE-SYS-9, A64-AMD64-1
+    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-SYS-9, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn wine_loader_starts_pe64_and_loads_a_directsound_front() {
         use adv_runtime::wine::session::SessionOptions;
         use std::path::Path;
         let dist = wine::dist();
-        let dll = dist.join("lib/wine/x86_64-windows/ntdll.dll");
-        if !dll.is_file() {
+        let modules = dist.join("lib/wine/x86_64-windows");
+        if !modules.try_exists().unwrap() {
+            eprintln!("skipped Win64 loader probes for i386-only Wine distribution");
             return;
         }
-        let bytes = fs::read(dll).unwrap();
+        let bytes =
+            fs::read(modules.join("ntdll.dll")).expect("Win64 distribution needs ntdll.dll");
         let ntdll = Pe64Image::parse(&bytes).unwrap();
         let exports = ntdll.exports().unwrap();
-        let Some(loader) = exports
+        let loader = exports
             .iter()
             .find(|e| e.name.as_deref() == Some("LdrInitializeThunk"))
-        else {
-            return;
-        };
+            .expect("Win64 ntdll.dll must export LdrInitializeThunk");
         let adv_pe::ExportTarget::Rva(rva) = loader.target else {
             panic!("forwarded LdrInitializeThunk")
         };

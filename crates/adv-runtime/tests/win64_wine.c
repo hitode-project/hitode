@@ -3,6 +3,42 @@
 #include <windows.h>
 #include <dsound.h>
 
+static volatile LONG attached;
+static void NTAPI tls_callback(void *module, DWORD reason, void *reserved)
+{
+    if (reason == DLL_THREAD_ATTACH) attached = 1;
+}
+PIMAGE_TLS_CALLBACK const callback __attribute__((section(".CRT$XLB"), used)) = tls_callback;
+
+static DWORD WINAPI original(void *arg) { return 1; }
+static DWORD WINAPI replacement(void *arg) { return attached ? (DWORD)(ULONG_PTR)arg : 0; }
+
+static void WINAPI start(LPTHREAD_START_ROUTINE proc, void *arg)
+{
+    ExitThread(proc(arg));
+}
+
+static int suspended_start(void)
+{
+    HANDLE thread = CreateThread(NULL, 0, original, (void *)37, CREATE_SUSPENDED, NULL);
+    CONTEXT ctx = { .ContextFlags = CONTEXT_FULL };
+    DWORD result;
+    if (!thread || !GetThreadContext(thread, &ctx)) return 4;
+    if (ctx.Rip != (DWORD64)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUserThreadStart") ||
+        ctx.Rcx != (DWORD64)original || ctx.Rdx != 37) return 5;
+    ctx.Rsp -= 512;
+    ctx.Rcx = (DWORD64)replacement;
+    ctx.Rip = (DWORD64)start;
+    if (!SetThreadContext(thread, &ctx)) return 6;
+    CONTEXT saved = { .ContextFlags = CONTEXT_FULL };
+    if (!GetThreadContext(thread, &saved) || saved.Rsp != ctx.Rsp ||
+        saved.Rcx != ctx.Rcx || saved.Rip != ctx.Rip) return 7;
+    if (ResumeThread(thread) != 1 || WaitForSingleObject(thread, 5000) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(thread, &result) || result != 37) return 8;
+    CloseHandle(thread);
+    return 0;
+}
+
 int main(void)
 {
     HANDLE file = CreateFileA("wine64-probe.txt", GENERIC_WRITE, 0, NULL,
@@ -19,5 +55,5 @@ int main(void)
     if (!create || FAILED(create(NULL, &sound, NULL)) || !sound) return 3;
     IDirectSound_Release(sound);
     FreeLibrary(module);
-    return 0;
+    return suspended_start();
 }
