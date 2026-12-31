@@ -698,6 +698,7 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 
 - It runs on the game's prefix, discs and program folder, or with no program folder, as a disc's setup does.
 - It starts in its image's directory unless another is given.
+- On a Win64 prefix its image can be a 64-bit one on any drive, a disc included.
 - A host image in the program folder or on drive C: keeps that path; any other takes the next free drive letter.
 - Asked for output, it receives standard output and error, with empty input.
 

@@ -1745,7 +1745,10 @@ fn run_amd64_session(
         worker.is_none().then_some(libc::STDOUT_FILENO),
     );
     // Support both `--exe` and `--program <host-pe64.exe>` launch paths.
-    cfg.exe = crate::arch::host_target_path(options);
+    // A disc's setup keeps the game folder, if there is one.
+    if let Some(exe) = crate::arch::host_target_path(options) {
+        cfg.exe = Some(exe);
+    }
 
     let startup_code_index = prepare_session_code_index(options);
     let warm_hints_for_prepare = startup_code_index.telemetry.warm_hints.clone();

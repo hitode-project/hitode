@@ -91,6 +91,26 @@ impl Volume for OpticalVolume {
     }
 }
 
+/// The contents of the program at DOS path `image`, on whichever drive a
+/// session with these `mounts` sees it.
+pub(super) fn read_image(mounts: &Mounts, prefix: &Path, image: &str) -> Result<Vec<u8>, String> {
+    use adv_nt::path::{Lookup, lookup};
+    let devices = prefix.join("dosdevices");
+    let name = format!(r"\??\{image}").encode_utf16().collect::<Vec<_>>();
+    let found = mounts
+        .lookup(&devices, &name)
+        .unwrap_or_else(|| lookup(&devices, &name));
+    let Ok(Lookup::Found(path)) = found else {
+        return Err(format!("cannot open program {image}"));
+    };
+    // One of Wine's own programs may not have its contents yet.
+    adv_nt::file::bundled::open(&mounts.replacement(&path).unwrap_or(path))
+        .and_then(|file| {
+            adv_nt::file::volume::read_all(mounts, std::os::fd::AsRawFd::as_raw_fd(&file))
+        })
+        .map_err(|e| format!("{image}: {e}"))
+}
+
 /// Drive and mount layout prepared for a Wine session, and its main image.
 pub(super) struct Prepared {
     pub mounts: Mounts,

@@ -1066,6 +1066,10 @@ mod launch {
             .err()
             .unwrap();
         assert!(error.starts_with("restart_required:wine-prefix"), "{error}");
+        assert_eq!(
+            adv_runtime::wine::session::server_installation(),
+            Some(dist.as_path())
+        );
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

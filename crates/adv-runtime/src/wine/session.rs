@@ -35,6 +35,8 @@ pub use adv_machine::exception::Checkpoint;
 pub use adv_nt::exception::{
     DispatchFailure, ExceptionCounts, LastUnsupported, Postmortem, Record, StubGaps, WINE_STUB,
 };
+/// Opens a file that may be one of Wine's own and not have its contents yet.
+pub use adv_nt::file::bundled::open as open_system_file;
 pub use adv_nt::identity::Images;
 pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
@@ -42,7 +44,7 @@ pub use debug::{
 };
 pub use files::is_mono_runtime;
 pub use fonts::{game_fonts, prefix_fonts};
-pub use host::Host;
+pub use host::{Host, server_installation};
 pub use installed::Installed;
 pub use probes::TextProbe;
 pub use registry::{
