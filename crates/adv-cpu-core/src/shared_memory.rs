@@ -41,6 +41,41 @@ pub(crate) unsafe fn atomic_copy(mut source: *const u8, mut out: &mut [u8]) {
 }
 
 #[inline]
+pub(crate) unsafe fn atomic_equals(mut source: *const u8, mut expected: &[u8]) -> bool {
+    let edge = source as usize % 4;
+    if edge != 0 && !expected.is_empty() {
+        let count = (4 - edge).min(expected.len());
+        // SAFETY: caller supplies the live, padded mapping described above.
+        let value = unsafe { (&*source.sub(edge).cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let bytes = value.to_ne_bytes();
+        if bytes[edge..edge + count] != expected[..count] {
+            return false;
+        }
+        source = unsafe { source.add(count) };
+        expected = &expected[count..];
+    }
+    while expected.len() >= 4 {
+        // SAFETY: aligned shared word; caller slice is ordinary, disjoint memory.
+        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let want = u32::from_ne_bytes(expected[..4].try_into().unwrap());
+        if value != want {
+            return false;
+        }
+        source = unsafe { source.add(4) };
+        expected = &expected[4..];
+    }
+    if !expected.is_empty() {
+        // SAFETY: the final aligned word lies in the mapping's host-page padding.
+        let value = unsafe { (&*source.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        let bytes = value.to_ne_bytes();
+        if bytes[..expected.len()] != *expected {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
 fn copy_edge(value: u32, edge: usize, out: &mut [u8]) {
     let bytes = value.to_ne_bytes();
     out[0] = bytes[edge];
@@ -266,6 +301,23 @@ impl SharedAllocation {
         );
         // SAFETY: checked logical range in the writable, padded OS view.
         unsafe { atomic_store(self.mapping.write.as_ptr().add(offset), input) };
+    }
+
+    /// Compare `expected` against the live read-only view without copying.
+    pub fn equals_bytes(&self, offset: usize, expected: &[u8]) -> bool {
+        if !offset
+            .checked_add(expected.len())
+            .is_some_and(|end| end <= self.len)
+        {
+            return false;
+        }
+        if expected.is_empty() {
+            return true;
+        }
+        // SAFETY: checked logical range in the live, padded read-only OS view.
+        let equal = unsafe { atomic_equals(self.mapping.read.as_ptr().add(offset), expected) };
+        std::sync::atomic::fence(Ordering::Acquire);
+        equal
     }
 }
 

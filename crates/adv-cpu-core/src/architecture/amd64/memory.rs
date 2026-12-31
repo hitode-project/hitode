@@ -743,6 +743,17 @@ impl GuestAddressSpace {
         len: u64,
         permissions: Permissions,
     ) -> Result<Arc<dyn SharedReadView>, MemoryError> {
+        Ok(self.map_shared_allocation(address, len, permissions)?)
+    }
+
+    /// Map host-writable shared pages with the requested guest permissions.
+    /// Guest accesses obey `permissions`; the host updates through the returned allocation.
+    pub fn map_shared_allocation(
+        &mut self,
+        address: u64,
+        len: u64,
+        permissions: Permissions,
+    ) -> Result<Arc<SharedAllocation>, MemoryError> {
         Ok(self.map_pages(address, len, permissions, true)?.unwrap())
     }
 

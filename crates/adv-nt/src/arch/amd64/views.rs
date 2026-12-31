@@ -448,11 +448,16 @@ impl Process64 {
         for view in self.views.values() {
             for b in &view.files {
                 let Some(id) = b.identity else { continue };
-                if view.protection == memory::PAGE_READONLY
-                    && view.pages.is_empty()
-                    && (b.server.is_none() || !refresh_shared)
-                {
-                    continue;
+                if view.protection == memory::PAGE_READONLY && view.pages.is_empty() {
+                    if !refresh_shared {
+                        continue;
+                    }
+                    let Some(server) = &b.server else {
+                        continue;
+                    };
+                    if server.equals_bytes(0, &b.original) {
+                        continue;
+                    }
                 }
                 let shared = b.server.is_some()
                     || self.views.values().flat_map(|v| &v.files).any(|peer| {
@@ -471,10 +476,12 @@ impl Process64 {
                     }
                     if refresh_shared && let Some(server) = &b.server {
                         let n = (b.original.len() - offset).min(PAGE as usize);
-                        let mut bytes = [0u8; PAGE as usize];
-                        server.copy_into(offset, &mut bytes[..n]);
-                        if bytes[..n] != b.original[offset..offset + n] {
-                            external.push((id, b.offset + offset as u64, bytes[..n].to_vec()));
+                        if !server.equals_bytes(offset, &b.original[offset..offset + n]) {
+                            let mut bytes = vec![0u8; n];
+                            server.copy_into(offset, &mut bytes);
+                            if bytes != b.original[offset..offset + n] {
+                                external.push((id, b.offset + offset as u64, bytes));
+                            }
                         }
                     }
                     if let Some(perm) = m.vm.memory.page_permissions(at)

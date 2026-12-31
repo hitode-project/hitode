@@ -152,6 +152,8 @@ struct Bias {
 pub struct SharedData64 {
     locale: u32,
     bias: Bias,
+    backing: std::sync::Arc<adv_cpu::shared_memory::SharedAllocation>,
+    last: Option<(u64, u64)>,
 }
 
 impl SharedData64 {
@@ -162,28 +164,41 @@ impl SharedData64 {
             Windows::default(),
             PROCESSOR_ARCHITECTURE_AMD64,
         );
-        let base = vm.allocate(
+        let ro = Permissions { write: false, ..RW };
+        let base = vm.reserve(
             Placement::Fixed(adv_cpu::GuestVa(ADDRESS.into())),
             PAGE.into(),
         )?;
+        let backing = match vm.map_pages_with(base, PAGE.into(), ro, |memory| {
+            memory.map_shared_allocation(base.0, PAGE.into(), ro)
+        }) {
+            Ok(backing) => backing,
+            Err(error) => {
+                let _ = vm.unmap(base);
+                return Err(error);
+            }
+        };
+        backing.store_bytes(0, &page);
         let mut data = Self {
             locale,
             bias: Bias::default(),
+            backing,
+            last: None,
         };
-        if let Err(error) = vm
-            .memory
-            .write(base.0, &page)
-            .and_then(|()| data.refresh(vm, time))
-        {
-            vm.unmap(base)?;
-            return Err(error);
-        }
+        data.refresh(vm, time)?;
         Ok(data)
     }
 
-    /// The guest is stopped for the update. Restore read-only access before
-    /// resuming even when a host write fails.
-    pub fn refresh(&mut self, vm: &mut Vm64, time: crate::server::Time) -> Result<(), MemoryError> {
+    /// Updates clock fields directly in the host-writable shared backing so
+    /// guest read-only permissions stay intact without `mprotect` or TLB churn.
+    pub fn refresh(
+        &mut self,
+        _vm: &mut Vm64,
+        time: crate::server::Time,
+    ) -> Result<(), MemoryError> {
+        if self.last == Some((time.monotonic, time.unix)) {
+            return Ok(());
+        }
         let now_us = time.monotonic / 10;
         if self
             .bias
@@ -197,29 +212,24 @@ impl SharedData64 {
             self.bias.read_at_us = Some(now_us);
         }
         let tick = now_us / 1000;
-        let memory = &mut vm.memory;
-        let at = u64::from(ADDRESS);
-        memory.protect(at, PAGE.into(), RW)?;
-        let result = (|| {
-            memory.write(at, &(tick as u32).to_le_bytes())?;
-            for (offset, value) in [
-                (
-                    SYSTEM_TIME,
-                    time.unix + adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME,
-                ),
-                (INTERRUPT_TIME, time.monotonic),
-                (TIME_ZONE_BIAS, (self.bias.seconds * 10_000_000) as u64),
-                (TICK_COUNT, tick),
-            ] {
-                let dst = at + u64::from(offset);
-                let bytes = value.to_le_bytes();
-                memory.write(dst, &bytes)?;
-                memory.write(dst + 8, &bytes[4..])?;
-            }
-            Ok(())
-        })();
-        memory.protect(at, PAGE.into(), Permissions { write: false, ..RW })?;
-        result
+        let ksys = |value: u64| -> [u8; 12] {
+            let b = value.to_le_bytes();
+            [
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[4], b[5], b[6], b[7],
+            ]
+        };
+        let mut clocks = [0u8; 36];
+        clocks[0..12].copy_from_slice(&ksys(time.monotonic));
+        clocks[12..24].copy_from_slice(&ksys(
+            time.unix + adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME,
+        ));
+        clocks[24..36].copy_from_slice(&ksys((self.bias.seconds * 10_000_000) as u64));
+        self.backing
+            .store_bytes(TICK_COUNT_LOW as usize, &(tick as u32).to_le_bytes());
+        self.backing.store_bytes(INTERRUPT_TIME as usize, &clocks);
+        self.backing.store_bytes(TICK_COUNT as usize, &ksys(tick));
+        self.last = Some((time.monotonic, time.unix));
+        Ok(())
     }
 }
 
@@ -352,5 +362,60 @@ mod tests {
             let bias_100ns = ((u64::from(high1) << 32) | u64::from(low)) as i64;
             assert_eq!(bias_100ns, expected_minutes * 60 * 10_000_000);
         }
+    }
+
+    // spec: WINE-SES-5
+    #[test]
+    fn shared_data64_refreshes_without_bumping_mapping_generation_or_allowing_guest_writes() {
+        let mut vm = Vm64::new(adv_cpu::amd64::SparseMemory::new(64));
+        let t0 = crate::server::Time {
+            monotonic: 12_345_000,
+            unix: 1_700_000_000 * crate::system::TICKS_PER_SECOND,
+        };
+        let mut data = SharedData64::map(&mut vm, 0x0804, t0).unwrap();
+        let generation = vm.memory.mapping_generation();
+
+        // Guest writes must still fault with PermissionDenied.
+        assert!(matches!(
+            vm.memory.write(u64::from(ADDRESS), &[1, 2, 3, 4]),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+
+        let t1 = crate::server::Time {
+            monotonic: 98_765_000,
+            unix: 1_700_000_005 * crate::system::TICKS_PER_SECOND,
+        };
+        data.refresh(&mut vm, t1).unwrap();
+        assert_eq!(vm.memory.mapping_generation(), generation);
+
+        let mut interrupt = [0u8; 12];
+        vm.memory
+            .read(u64::from(ADDRESS + INTERRUPT_TIME), &mut interrupt)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(interrupt[0..8].try_into().unwrap()),
+            t1.monotonic
+        );
+        assert_eq!(&interrupt[4..8], &interrupt[8..12]);
+
+        let mut system = [0u8; 12];
+        vm.memory
+            .read(u64::from(ADDRESS + SYSTEM_TIME), &mut system)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(system[0..8].try_into().unwrap()),
+            t1.unix + adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME
+        );
+        assert_eq!(&system[4..8], &system[8..12]);
+
+        let mut tick = [0u8; 12];
+        vm.memory
+            .read(u64::from(ADDRESS + TICK_COUNT), &mut tick)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(tick[0..8].try_into().unwrap()),
+            t1.monotonic / 10_000
+        );
+        assert_eq!(&tick[4..8], &tick[8..12]);
     }
 }
