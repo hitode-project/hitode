@@ -75,7 +75,9 @@ static int setup(const WCHAR *self, const WCHAR *root)
     DWORD code = run(command);
     printf("stage_exit=%lu\n", code);
     check("staged_copy", code == 0);
-    DeleteFileW(temp);
+    /* Copied from a disc, it is read-only. */
+    SetFileAttributesW(temp, FILE_ATTRIBUTE_NORMAL);
+    check("cleanup", DeleteFileW(temp));
     GetSystemDirectoryW(system, MAX_PATH);
     swprintf(command, 3 * MAX_PATH,
              L"\"%ls\\msiexec.exe\" /x {6B1F3F7A-0D2E-4C1B-9A5E-3C2D1E0F4A5B} /qn", system);

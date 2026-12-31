@@ -725,6 +725,8 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 **Rule**: With a chosen install folder, a new folder at the root of drive C: MUST lie in that folder. It MUST keep its `C:\` path in later sessions, for opens and for the names handles report. Wine's folders and names the prefix already holds at that root MUST stay in the prefix.
 **Verification**: Test
 
+The chosen folder itself is `C:\Program Files`. On a Win64 prefix, 32-bit setups install to `C:\Program Files (x86)`, which is the folder of that name inside the chosen one.
+
 > Note: Some setups install to a fixed folder at the root of the Windows drive instead of Program Files.
 
 ### WINE-SES-16 Save path settlement

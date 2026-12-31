@@ -200,6 +200,7 @@ fn place(
 /// The folder the options choose for programs on drive C:, made if missing.
 pub(super) fn installation(
     options: &SessionOptions,
+    prefix: &Path,
     drive_c: &Path,
 ) -> Result<Option<Install>, String> {
     let Some(folder) = &options.install_dir else {
@@ -207,7 +208,12 @@ pub(super) fn installation(
     };
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let folder = folder.canonicalize().map_err(|e| e.to_string())?;
-    Ok(Some(Install::chosen(folder, drive_c)))
+    Ok(Some(Install::chosen(folder, drive_c, is_win64(prefix))))
+}
+
+/// A prefix whose hive nothing has written yet is not.
+pub(super) fn is_win64(prefix: &Path) -> bool {
+    prefix_arch(prefix).is_ok_and(|arch| arch == PrefixArch::Win64)
 }
 
 /// Drive letters from D: that neither a disc nor `taken` uses.
@@ -278,7 +284,7 @@ pub(super) fn prepare(
         network.prepare(|_| true).map_err(|e| e.to_string())?;
     }
     let drive_c = drive_c(config, prefix);
-    let chosen = installation(options, &drive_c)?;
+    let chosen = installation(options, prefix, &drive_c)?;
     let Placement { folder, drive } = place(config, options, &drive_c, chosen.as_ref())?;
     let mut links: Vec<(char, PathBuf)> = Vec::new();
     let directory = folder

@@ -72,7 +72,7 @@ pub(super) fn installed(
     let drive_c = files::drive_c(config, config.prefix);
     let chosen = options.install_dir.as_ref().map(|folder| {
         let folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
-        adv_nt::file::volume::Install::chosen(folder, &drive_c)
+        adv_nt::file::volume::Install::chosen(folder, &drive_c, files::is_win64(config.prefix))
     });
     // A folder registered in both views may have other entries between them.
     let mut seen = BTreeSet::new();
@@ -218,7 +218,8 @@ mod tests {
         std::fs::create_dir_all(custom.join("Studio/Game")).unwrap();
         std::fs::write(custom.join(".hitode-drive-c"), "Studio\n").unwrap();
         let folder = custom.clone();
-        let custom = adv_nt::file::volume::Install::chosen(custom, &drive_c);
+        let chosen = |win64| adv_nt::file::volume::Install::chosen(custom.clone(), &drive_c, win64);
+        let (custom, wide) = (chosen(false), chosen(true));
         assert_eq!(
             host_folder(r"C:\studio\Game", &drive_c, Some(&custom)), // privacy: allow authored guest path
             Some(folder.join("Studio/Game"))
@@ -255,6 +256,13 @@ mod tests {
                 Some(narrow.clone())
             );
         }
+        // On a Win64 prefix the chosen folder has one of its own.
+        let inside = folder.join("Program Files (x86)/New Game");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(
+            host_folder(r"C:\Program Files (x86)\new game", &drive_c, Some(&wide)),
+            Some(inside)
+        );
         for nothing in [
             r"C:\",
             r"C:\windows",

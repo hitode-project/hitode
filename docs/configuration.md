@@ -369,7 +369,8 @@ Launcher defaults are [separate](#runtime).
   `.mdf`, `.cue`, `.ccd`, `.mds` or `.nrg` images.
 - `--program` accepts a host file or a DOS path on a mounted disc. With an
   EXE it uses the same drives. Without one, `--codepage auto` reads the program.
-- `--install-dir` redirects `C:\Program Files` to a host directory in place.
+- `--install-dir` redirects `C:\Program Files` to a host directory in place. On a
+  Win64 prefix, its folder `Program Files (x86)` is the C: folder of that name.
   Children inherit the mappings. Omitting them next run restores the prefix.
 
 ## Cargo features

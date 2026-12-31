@@ -259,7 +259,7 @@ fn cabinet(files: &[(&str, &[u8])]) -> Vec<u8> {
     cab
 }
 
-// spec: WINE-SES-10, WINE-SES-12, WINE-SES-14
+// spec: WINE-SES-10, WINE-SES-12, WINE-SES-14, WINE-SES-15
 #[test]
 fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
     let wine::Wine { dist, probes } = wine::wine();
@@ -312,80 +312,90 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
             text
         };
 
-    // No game folder: the setup's own directory on the disc is where it starts.
-    let output = std::fs::File::create(root.join("setup")).unwrap();
-    let mut host = Host::default();
-    let setup = SessionOptions {
-        cdroms: vec![('D', root.join("disc.iso"))],
-        program: Some(Program {
-            output: Some(output.as_raw_fd()),
-            ..Program::new(Image::Guest(r"D:\SETUP.EXE".into())) // privacy: allow authored guest optical path
-        }),
-        ..SessionOptions::default()
-    };
-    run(&mut host, None, &setup, "setup-stdout");
-    let text = std::fs::read_to_string(root.join("setup")).unwrap();
-    assert!(
-        text.contains("stage_exit=0") && text.contains("msiexec=ok"),
-        "{text}"
-    );
     // On a Win64 prefix a 32-bit setup has places of its own.
     let wow64 = dist.join("lib/wine/x86_64-windows").try_exists().unwrap();
-    let (program_files, software) = if wow64 {
-        ("Program Files (x86)", r"Software\\Wow6432Node")
+    let software = if wow64 {
+        r"Software\\Wow6432Node"
     } else {
-        ("Program Files", "Software")
+        "Software"
     };
-    let installed = prefix
-        .join("drive_c")
-        .join(program_files)
-        .join("Probe Vendor/Probe Game");
-    assert_eq!(
-        std::fs::read(installed.join("readme.txt")).unwrap(),
-        b"from a cabinet"
-    );
-    assert_eq!(
-        std::fs::read(installed.join("data.bin")).unwrap(),
-        [7; 3000]
-    );
-    let system = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
-    assert!(
-        system.contains(&format!(r"[{software}\\Probe Vendor\\Probe Game]")),
-        "{system}"
-    );
-    assert!(system.contains(&format!(
-        r"[{software}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProbeGame]"
-    )));
-    // Its uninstall entry tells where it went.
-    let config = Config {
-        dist: &dist,
-        prefix: &prefix,
-        drive: None,
-        locale: 0x409,
-        fonts: "",
-        exe: None,
-        width: 640,
-        height: 480,
-        jit: true,
-        debug: "",
-        stdout: None,
-    };
-    let found = host.installed(&config, &SessionOptions::default()).unwrap();
-    assert!(
-        found.iter().any(|program| program.name == "Probe Game"
-            && program.folder == installed.canonicalize().unwrap()),
-        "{found:?}"
-    );
+    let mut host = Host::default();
+    // First in the prefix, then in a folder the player chose.
+    for install_dir in [None, Some(root.join("chosen"))] {
+        let options = || SessionOptions {
+            install_dir: install_dir.clone(),
+            ..SessionOptions::default()
+        };
+        // No game folder: the setup's own directory on the disc is where it starts.
+        let output = std::fs::File::create(root.join("setup")).unwrap();
+        let setup = SessionOptions {
+            cdroms: vec![('D', root.join("disc.iso"))],
+            program: Some(Program {
+                output: Some(output.as_raw_fd()),
+                ..Program::new(Image::Guest(r"D:\SETUP.EXE".into())) // privacy: allow authored guest optical path
+            }),
+            ..options()
+        };
+        run(&mut host, None, &setup, "setup-stdout");
+        let text = std::fs::read_to_string(root.join("setup")).unwrap();
+        assert!(
+            text.contains("stage_exit=0") && text.contains("msiexec=ok"),
+            "{text}"
+        );
+        let programs = match (&install_dir, wow64) {
+            (None, false) => prefix.join("drive_c/Program Files"),
+            (None, true) => prefix.join("drive_c/Program Files (x86)"),
+            (Some(folder), false) => folder.clone(),
+            (Some(folder), true) => folder.join("Program Files (x86)"),
+        };
+        let installed = programs.join("Probe Vendor/Probe Game");
+        assert_eq!(
+            std::fs::read(installed.join("readme.txt")).unwrap(),
+            b"from a cabinet"
+        );
+        assert_eq!(
+            std::fs::read(installed.join("data.bin")).unwrap(),
+            [7; 3000]
+        );
+        let system = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(
+            system.contains(&format!(r"[{software}\\Probe Vendor\\Probe Game]")),
+            "{system}"
+        );
+        assert!(system.contains(&format!(
+            r"[{software}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProbeGame]"
+        )));
+        // Its uninstall entry tells where it went.
+        let config = Config {
+            dist: &dist,
+            prefix: &prefix,
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: None,
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let found = host.installed(&config, &options()).unwrap();
+        assert!(
+            found.iter().any(|program| program.name == "Probe Game"
+                && program.folder == installed.canonicalize().unwrap()),
+            "{found:?}"
+        );
 
-    // The installed game keeps its drive C: path, so what the setup wrote
-    // about it holds.
-    let text = run(
-        &mut host,
-        Some(&installed.join("game.exe")),
-        &SessionOptions::default(),
-        "game-stdout",
-    );
-    assert!(text.contains("played=ok"), "{text}");
+        // The installed game keeps its drive C: path, so what the setup wrote
+        // about it holds.
+        let text = run(
+            &mut host,
+            Some(&installed.join("game.exe")),
+            &options(),
+            "game-stdout",
+        );
+        assert!(text.contains("played=ok"), "{text}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
