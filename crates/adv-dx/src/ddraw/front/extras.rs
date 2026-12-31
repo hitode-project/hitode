@@ -84,6 +84,89 @@ fn get_surface_from_dc(
     leased_surface(env, hdc, version, output)
 }
 
+/// Resolve the surface interface `version` whose `GetDC` leased `hdc`.
+pub(in crate::ddraw) fn leased_surface_ptr(
+    env: &mut Env<'_>,
+    hdc: u32,
+    version: u8,
+) -> Result<Result<u32, u32>, CallError> {
+    let provider = env.ext.get::<State>().provider;
+    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+    let Some(&sid) = state.draw.surface_dcs.get(&hdc) else {
+        return Ok(Err(NOT_FOUND));
+    };
+    let mut mem = (provider.memory)(env.cpu);
+    match state
+        .draw
+        .surface_interface(&mut env.sys.objects, store, sid, version, &mut mem)?
+    {
+        Some(pointer) => Ok(Ok(pointer)),
+        None => Ok(Err(0x8007_000e)),
+    }
+}
+
+pub(in crate::ddraw) fn clipper_clip_list_rects(
+    env: &Env<'_>,
+    this: u32,
+    rect_filter: Option<[i32; 4]>,
+) -> Result<Vec<[i32; 4]>, u32> {
+    if let Some(r) = rect_filter
+        && (r[2] <= r[0] || r[3] <= r[1])
+    {
+        return Err(INVALID);
+    }
+    let state = env.ext.get::<State>();
+    let Some(object) = state
+        .draw
+        .com
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.into()))
+    else {
+        return Err(INVALID_OBJECT);
+    };
+    if !matches!(object.kind, Kind::Clipper) {
+        return Err(INVALID_OBJECT);
+    }
+    let mut rects: Vec<[i32; 4]> = if let Some(explicit) = state.draw.clip_lists.get(&this) {
+        explicit
+            .iter()
+            .map(|r| {
+                [
+                    r.x as i32,
+                    r.y as i32,
+                    (r.x + r.w) as i32,
+                    (r.y + r.h) as i32,
+                ]
+            })
+            .collect()
+    } else if let Some(&hwnd) = state.draw.clipper_windows.get(&this).filter(|&&h| h != 0) {
+        if let Some(geom) = (state.provider.window)(env.ext, &env.sys.objects, hwnd)
+            && geom.width > 0
+            && geom.height > 0
+        {
+            vec![[
+                geom.origin.0,
+                geom.origin.1,
+                geom.origin.0 + geom.width as i32,
+                geom.origin.1 + geom.height as i32,
+            ]]
+        } else {
+            Vec::new()
+        }
+    } else {
+        return Err(NO_CLIP_LIST);
+    };
+    if let Some([fl, ft, fr, fb]) = rect_filter {
+        rects.retain_mut(|r| {
+            r[0] = r[0].max(fl);
+            r[1] = r[1].max(ft);
+            r[2] = r[2].min(fr);
+            r[3] = r[3].min(fb);
+            r[2] > r[0] && r[3] > r[1]
+        });
+    }
+    Ok(rects)
+}
+
 /// Write interface `version` of the surface whose `GetDC` leased `hdc`.
 fn leased_surface(env: &mut Env<'_>, hdc: Handle, version: u8, output: GuestPtr<u32>) -> Outcome {
     let provider = env.ext.get::<State>().provider;
@@ -321,7 +404,7 @@ fn duplicate_surface(
     )
 }
 
-fn matches_surface_desc(
+pub(in crate::ddraw) fn matches_surface_desc(
     filter: &creation::Described,
     candidate: &creation::Described,
     legacy: bool,
@@ -905,7 +988,7 @@ fn store_private(
         .surface_id(&env.sys.objects, this)
     else {
         if let PrivateData::Unknown(pointer) = value {
-            return release_unknown(env, pointer, |_| Outcome::Return(INVALID));
+            return release_unknown(env, pointer as u32, |_| Outcome::Return(INVALID));
         }
         return Outcome::Return(INVALID);
     };
@@ -927,7 +1010,7 @@ fn store_private(
         ..
     }) = old
     {
-        release_unknown(env, old, |_| Outcome::Return(0))
+        release_unknown(env, old as u32, |_| Outcome::Return(0))
     } else {
         Outcome::Return(0)
     }
@@ -969,7 +1052,7 @@ fn set_private_data(
                 env,
                 this.addr(),
                 guid,
-                PrivateData::Unknown(data.addr()),
+                PrivateData::Unknown(u64::from(data.addr())),
                 volatile,
             )
         })
@@ -1052,6 +1135,7 @@ fn get_private_data(
             Outcome::Return(size.write(env.cpu, needed).map_or(INVALID, |()| 0))
         }
         PrivateData::Unknown(pointer) => {
+            let pointer = pointer as u32;
             if adv_abi::guest::check_range(env.cpu, data.addr(), 4, Prot::WRITE).is_err() {
                 return Outcome::Return(INVALID);
             }
@@ -1099,7 +1183,7 @@ fn free_private_data(
         Some(PrivateEntry {
             value: PrivateData::Unknown(pointer),
             ..
-        }) => release_unknown(env, pointer, |_| Outcome::Return(0)),
+        }) => release_unknown(env, pointer as u32, |_| Outcome::Return(0)),
         Some(PrivateEntry {
             value: PrivateData::Bytes(_),
             ..
@@ -1108,7 +1192,7 @@ fn free_private_data(
     }
 }
 
-fn managed_root(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
+pub(in crate::ddraw) fn managed_root(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
     let draw = &env.ext.get::<State>().draw;
     let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
         return Err(INVALID);

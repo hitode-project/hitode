@@ -12,8 +12,6 @@
 //! [`MIRROR`] above its address in the machine's, from [`lend`] until
 //! [`reclaim`]. While a handler runs, its [`Lens`](super::lens::Lens) finds the
 //! caller's bytes there.
-use super::bridge::Proxies;
-use super::lens::{Addresses, NOWHERE};
 use super::{Entry, Host, lookup};
 use adv_abi::Env;
 use adv_abi::com::Header64;
@@ -118,7 +116,6 @@ pub(crate) fn interfaces(ext: &Ext) -> Option<Interfaces> {
 /// A table of methods, as the front has it and as the caller does.
 struct Table {
     wide: u64,
-    thunks: Vec<u32>,
 }
 
 /// Storage a front maps for its caller.
@@ -153,6 +150,9 @@ impl Lent {
         start..start + u64::from(self.length)
     }
 }
+
+/// An address that leads nowhere.
+const NOWHERE: u32 = u32::MAX;
 
 /// Memory of the caller's that surfaces keep their pixels in: its address, the
 /// one a front knows, and its length.
@@ -200,6 +200,14 @@ impl Pixels {
     }
 }
 
+/// Record caller pixels in the narrow window table, returning the narrow address.
+pub(crate) fn keep_pixels(ext: &Ext, wide: u64, bytes: u64) -> u32 {
+    let Some(realm) = ext.try_get::<Rc<Realm>>() else {
+        return NOWHERE;
+    };
+    realm.pixels.borrow_mut().keep(wide, bytes)
+}
+
 /// Take back what surfaces no longer need, as they tell by address: the pixels
 /// one keeps of its caller's, and those one is locked at.
 pub(crate) fn retain_surfaces(ext: &Ext, kept: impl Fn(u32) -> bool, locked: impl Fn(u32) -> bool) {
@@ -208,14 +216,6 @@ pub(crate) fn retain_surfaces(ext: &Ext, kept: impl Fn(u32) -> bool, locked: imp
         pixels.0.retain(|&(_, narrow, _)| kept(narrow));
         let mut lent = realm.lent.borrow_mut();
         lent.retain(|lent| lent.owner != SURFACES || locked(lent.at));
-    }
-}
-
-/// Tell the height and pitch of the surface the caller describes anew, which
-/// stand where its description leaves them out. Both are zero after the call.
-pub(crate) fn describe_surface(ext: &Ext, (height, pitch): (u32, u32)) {
-    if let Some(realm) = ext.try_get::<Rc<Realm>>() {
-        realm.described.set((height, pitch));
     }
 }
 
@@ -236,7 +236,6 @@ pub(crate) fn forget(ext: &Ext, owner: u32) {
 }
 
 /// Whether the caller has storage mapped, which the front has yet to get back.
-#[cfg(feature = "gpu")]
 pub(super) fn is_lending(ext: &Ext) -> bool {
     let realm = ext.try_get::<Rc<Realm>>();
     realm.is_some_and(|realm| !realm.lent.borrow().is_empty())
@@ -269,10 +268,6 @@ pub(crate) struct Realm {
     /// its reach.
     pub(super) seeing: Cell<bool>,
     pub(super) pixels: RefCell<Pixels>,
-    /// See [`describe_surface`].
-    pub(super) described: Cell<(u32, u32)>,
-    pub(super) proxies: Rc<RefCell<Proxies>>,
-    pub(super) addresses: Rc<RefCell<Addresses>>,
 }
 
 /// The realm of the current process, made for the first method it calls. What
@@ -323,9 +318,6 @@ pub(super) fn enter(host: &mut dyn Host) -> Result<Rc<Realm>, MemoryError> {
         mirroring: Cell::default(),
         seeing: Cell::default(),
         pixels: RefCell::default(),
-        described: Cell::default(),
-        proxies: Rc::default(),
-        addresses: Rc::default(),
     });
     if let Err(error) = realm.refill(host) {
         let space = host.invocation().space;
@@ -365,11 +357,6 @@ pub fn reserve_realm(vm: &mut Vm64) -> Result<(), MemoryError> {
 }
 
 impl Realm {
-    #[cfg(test)]
-    pub fn interfaces(&self) -> &Interfaces {
-        &self.interfaces
-    }
-
     /// Make room for the interfaces a call may create.
     fn refill(&self, host: &mut dyn Host) -> Result<(), MemoryError> {
         let pool = &mut *self.interfaces.0.borrow_mut();
@@ -481,20 +468,8 @@ impl Realm {
             slot.write(host.invocation().space, code)?;
         }
         self.next_table.set(end);
-        self.tables
-            .borrow_mut()
-            .insert(vtable, Table { wide, thunks });
+        self.tables.borrow_mut().insert(vtable, Table { wide });
         Ok(wide)
-    }
-
-    /// Whether `key` is an interface whose own table lists the current method.
-    pub fn receives(&self, env: &Env<'_>, key: u32) -> bool {
-        if !self.interfaces.0.borrow().live.contains(&key) {
-            return false;
-        }
-        let tables = self.tables.borrow();
-        let table = env.cpu.read_u32(key).ok().and_then(|at| tables.get(&at));
-        table.is_some_and(|table| table.thunks.contains(&env.thunk))
     }
 
     /// The front's address for storage or pixels of the caller's, and one that

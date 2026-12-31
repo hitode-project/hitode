@@ -1,7 +1,7 @@
 //! Microsoft x64 entries for Direct3D 9 child COM objects.
 use super::*;
 use crate::win64::{
-    Call, Entry, Interface, Loan, bridge, entries, handle, in_storage, lend, mapped, reclaim,
+    Call, Entry, Interface, Loan, entries, handle, in_storage, lend, mapped, reclaim, with_storage,
 };
 use adv_abi::Handle;
 use adv_abi::com::Iid;
@@ -541,7 +541,7 @@ fn buffer_lock(
     if call.check(out, Reach::Write).is_err() {
         return Outcome::Return(INVALID);
     }
-    let result = bridge::with_storage(call, |env| {
+    let result = with_storage(call, |env| {
         let (owner, at, length) = buffers::lock_op(env, this.0, kind, offset, size, flags)?;
         let loan = Loan {
             owner,
@@ -559,7 +559,7 @@ fn buffer_lock(
     match result {
         Ok((wide, loan)) => {
             if call.write(out, wide).is_err() {
-                bridge::with_storage(call, |env| {
+                with_storage(call, |env| {
                     let _ = reclaim(env, loan.at, loan.length);
                     buffers::drop_lock(env, this.0);
                 });
@@ -576,7 +576,7 @@ fn buffer_lock(
 }
 
 fn buffer_unlock(call: &mut Call<'_>, kind: buffers::Kind, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(bridge::with_storage(call, |env| {
+    Outcome::Return(with_storage(call, |env| {
         if let Some(b) = buffers::buffer(env, this.0)
             && b.kind == kind
             && b.locks == 1

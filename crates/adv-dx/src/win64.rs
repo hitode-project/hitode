@@ -11,20 +11,17 @@
 //! hot method, which the machine tries first. Interfaces are the `u32` keys of
 //! [`adv_abi::com::InterfaceLayout::Win64`]. No method here returns a
 //! structure, so none takes a hidden return pointer.
-//!
-//! Methods a front has no entry for are answered by its Win32 handlers through
-//! the [`bridge`].
-pub(crate) mod bridge;
 mod lens;
 mod realm;
 
-pub use bridge::{CallerMemory, GuestArgument, call_guest, caller_memory};
+pub use lens::{CallerMemory, GuestArgument, call_guest, caller_memory};
+pub(crate) use lens::{beside_storage, with_storage};
 #[cfg(feature = "gpu")]
 pub(crate) use realm::has_ended;
 pub use realm::{DcPixels, reserve_realm};
 pub(crate) use realm::{
-    Interfaces, Loan, SURFACES, describe_surface, forget, has_context, holds_surfaces, interfaces,
-    is_wide, keep_exact_deadline, lend, lend_direct, mapped, mirror_resident, named, reclaim,
+    Interfaces, Loan, SURFACES, forget, has_context, holds_surfaces, interfaces, is_wide,
+    keep_exact_deadline, keep_pixels, lend, lend_direct, mapped, mirror_resident, named, reclaim,
     retain_surfaces, submitted_frame, unlend_exact,
 };
 
@@ -66,20 +63,15 @@ pub type Entry = fn(&mut Call<'_>) -> Result<Outcome, MemoryError>;
 
 /// The entry for a method or export, named as the registry names it.
 pub fn lookup(module: &str, name: &str) -> Option<Entry> {
-    let entry = match module {
+    match module {
         "d3d11.dll" => crate::d3d11::win64(name),
         #[cfg(feature = "gpu")]
         "d3d9.dll" => crate::d3d9::win64(name),
+        "ddraw.dll" => crate::ddraw::win64(name),
         "dsound.dll" => crate::dsound::win64(name),
         "dxgi.dll" => crate::dxgi::win64(name),
         _ => None,
-    };
-    entry.or_else(|| bridge::lookup(module, name))
-}
-
-/// What the Win32 handlers of each front answer for 64-bit callers.
-fn fronts() -> impl Iterator<Item = &'static bridge::Front> {
-    [&crate::ddraw::WIN64].into_iter()
+    }
 }
 
 /// The host body for a hot method, which answers without an environment or
@@ -92,21 +84,22 @@ pub fn body(module: &str, name: &str) -> Option<DirectBody64> {
     }
 }
 
+fn may_return(state: &ScalarState) -> bool {
+    state.regs[Gpr::Rsp as usize].is_multiple_of(16)
+}
+
 /// Whether the guest called the very method whose entry it is at, whose [`body`]
 /// may then answer. Methods without a place of their own come through the entry
 /// the process first called, and callbacks return to one: only [`dispatch`] tells
 /// what those are for.
 pub fn is_own_call(state: &ScalarState) -> bool {
-    !bridge::may_return(state) && !realm::is_through_stub(state)
+    !may_return(state) && !realm::is_through_stub(state)
 }
 
 /// Run `entry` and [`settle`] what it asks for. The guest also comes back here
 /// from a callback of the method, whose call then goes on.
 pub fn dispatch(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
     if let Some((thunk, outcome)) = resume_native(host) {
-        return settle(&mut realm::Through { host, thunk }, outcome);
-    }
-    if let Some((thunk, outcome)) = bridge::resume(host) {
         return settle(&mut realm::Through { host, thunk }, outcome);
     }
     if let Some((thunk, entry)) = realm::arrived(host) {
@@ -132,6 +125,12 @@ fn answer(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
     settle(host, outcome)
 }
 
+enum Transfer {
+    Entered,
+    Answered(Outcome),
+    Declined(Outcome),
+}
+
 /// Return a finished call to its caller, or leave the guest at the callback the
 /// call asks for, which gives `None`.
 ///
@@ -146,14 +145,9 @@ pub fn settle(host: &mut dyn Host, mut outcome: Outcome) -> Option<Outcome> {
     let result = loop {
         outcome = match outcome {
             Outcome::Call { .. } => match transfer_native(host, outcome) {
-                Ok(bridge::Transfer::Entered) => return None,
-                Ok(bridge::Transfer::Answered(outcome)) => outcome,
-                Ok(bridge::Transfer::Declined(outcome)) => match bridge::transfer(host, outcome) {
-                    Ok(bridge::Transfer::Entered) => return None,
-                    Ok(bridge::Transfer::Answered(outcome)) => outcome,
-                    Ok(bridge::Transfer::Declined(outcome)) => break Err(outcome),
-                    Err(error) => return Some(fault(error)),
-                },
+                Ok(Transfer::Entered) => return None,
+                Ok(Transfer::Answered(outcome)) => outcome,
+                Ok(Transfer::Declined(outcome)) => break Err(outcome),
                 Err(error) => return Some(fault(error)),
             },
             Outcome::Return(value) => break Ok(ReturnValue::scalar(value)),
@@ -180,7 +174,6 @@ pub fn abandon(ext: &mut Ext, teb: u64) {
     if let Some(calls) = ext.try_get_mut::<NativeCalls>() {
         calls.pending.retain(|call| call.stack.teb != teb);
     }
-    bridge::end_thread(ext, teb);
 }
 
 const CONTINUE_CALL: u32 = u32::MAX - 2;
@@ -244,17 +237,15 @@ pub(crate) fn with_call(
     })
 }
 
-/// Run `body` inside [`bridge::with_storage`] and re-enter storage across any
+/// Run `body` inside [`with_storage`] and re-enter storage across any
 /// guest callback, wait, or deferral its outcome starts.
-#[cfg(feature = "gpu")]
 pub(crate) fn in_storage(
     call: &mut Call<'_>,
     body: impl FnOnce(&mut Env<'_>) -> Outcome,
 ) -> Outcome {
-    keep_storage(bridge::with_storage(call, body))
+    keep_storage(with_storage(call, body))
 }
 
-#[cfg(feature = "gpu")]
 fn keep_storage(outcome: Outcome) -> Outcome {
     match outcome {
         Outcome::Call {
@@ -263,17 +254,22 @@ fn keep_storage(outcome: Outcome) -> Outcome {
             then,
             stack,
             unwindable,
-        } if target != CONTINUE_CALL && target != NATIVE_GUEST_CALL => Outcome::Call {
-            target,
-            args,
-            stack,
-            unwindable,
-            then: Box::new(move |env, resume| {
-                with_call(env, move |call| {
-                    in_storage(call, move |env| then(env, resume))
-                })
-            }),
-        },
+        } if target != CONTINUE_CALL
+            && target != NATIVE_GUEST_CALL
+            && target != lens::GUEST_CALL =>
+        {
+            Outcome::Call {
+                target,
+                args,
+                stack,
+                unwindable,
+                then: Box::new(move |env, resume| {
+                    with_call(env, move |call| {
+                        in_storage(call, move |env| then(env, resume))
+                    })
+                }),
+            }
+        }
         Outcome::Block {
             wait,
             then,
@@ -309,12 +305,16 @@ fn abandon_native(host: &mut dyn Host) {
     pending.retain(|call| call.stack != stack || call.returned > rsp);
 }
 
-fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<bridge::Transfer, MemoryError> {
+fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<Transfer, MemoryError> {
     let Outcome::Call {
-        target, ref args, ..
+        target,
+        ref args,
+        then,
+        stack: scratch,
+        unwindable,
     } = outcome
     else {
-        return Ok(bridge::Transfer::Declined(outcome));
+        return Ok(Transfer::Declined(outcome));
     };
     if target == CONTINUE_CALL {
         let index = args.first().copied();
@@ -330,7 +330,7 @@ fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<bridge::Tran
                 Some(calls.continuations.remove(pos).1)
             });
         if let Some(body) = body {
-            return Ok(bridge::Transfer::Answered(body(&mut Call { host })));
+            return Ok(Transfer::Answered(body(&mut Call { host })));
         }
     }
     if target == NATIVE_GUEST_CALL {
@@ -371,10 +371,56 @@ fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<bridge::Tran
                     thunk,
                     then: call.then,
                 });
-            return Ok(bridge::Transfer::Entered);
+            return Ok(Transfer::Entered);
         }
     }
-    Ok(bridge::Transfer::Declined(outcome))
+    if target == lens::GUEST_CALL {
+        let guest_call = host
+            .env()
+            .ext
+            .try_get_mut::<lens::StorageState>()
+            .and_then(|s| s.guest.take());
+        if let Some(gc) = guest_call {
+            let thunk = host.env().thunk;
+            realm::publish(host)?;
+            let stack = native_stack(host);
+            let invocation = host.invocation();
+            let entered = invocation.state.regs[Gpr::Rsp as usize];
+            let method = invocation.state.rip;
+            invocation.state.regs[Gpr::Rsp as usize] = gc.rsp;
+            let mut outgoing = Outgoing::new(false);
+            outgoing.push(gc.argument);
+            if let Err(error) = outgoing.enter(invocation.state, invocation.space, gc.code, method)
+            {
+                invocation.state.regs[Gpr::Rsp as usize] = entered;
+                return Err(error);
+            }
+            let returned = invocation.state.regs[Gpr::Rsp as usize] + 8;
+            host.env()
+                .ext
+                .get_or_default::<NativeCalls>()
+                .pending
+                .push(PendingNative {
+                    stack,
+                    returned,
+                    entered,
+                    thunk,
+                    then: Box::new(move |call, value| {
+                        in_storage(call, move |env| {
+                            then(env, adv_machine::Resume::Returned(value))
+                        })
+                    }),
+                });
+            return Ok(Transfer::Entered);
+        }
+    }
+    Ok(Transfer::Declined(Outcome::Call {
+        target,
+        args: args.clone(),
+        then,
+        stack: scratch,
+        unwindable,
+    }))
 }
 
 fn resume_native(host: &mut dyn Host) -> Option<(u32, Outcome)> {
@@ -388,7 +434,7 @@ fn resume_native(host: &mut dyn Host) -> Option<(u32, Outcome)> {
     }
     let state = host.invocation().state;
     let rsp = state.regs[Gpr::Rsp as usize];
-    if !bridge::may_return(state) {
+    if !may_return(state) {
         return None;
     }
     let stack = native_stack(host);

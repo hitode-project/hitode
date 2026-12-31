@@ -69,6 +69,207 @@ pub(in crate::ddraw) fn install<B: Backend>(machine: &mut Machine<B>) -> Result<
     Ok(())
 }
 
+pub(in crate::ddraw) fn create_palette_op(
+    env: &mut Env<'_>,
+    this: u32,
+    flags: u32,
+    entries: [[u8; 4]; 256],
+    outer: bool,
+) -> Result<Result<u32, u32>, CallError> {
+    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+    let mut memory = (state.provider.memory)(env.cpu);
+    let draw = &mut state.draw;
+    let Some(com) = draw.com else {
+        return Ok(Err(super::INVALID_OBJECT));
+    };
+    if !matches!(
+        com.get::<ComState>(&env.sys.objects, this.into()),
+        Some(owner) if matches!(owner.kind, Kind::Device) && owner.initialized
+    ) {
+        return Ok(Err(INVALID));
+    }
+    if outer {
+        return Ok(Err(0x8004_0110));
+    }
+    if flags & 4 == 0 || flags & !(4 | 0x10 | 0x40) != 0 {
+        return Ok(Err(INVALID));
+    }
+    let palette = Palette {
+        #[cfg(feature = "gpu")]
+        flags,
+        entries,
+    };
+    let pointer = draw.alloc_interface(store, draw.palette_table, &mut memory)?;
+    if com
+        .create(&mut env.sys.objects, pointer.into(), IID, palette)
+        .is_none()
+    {
+        draw.free_interface(store, pointer);
+        return Ok(Err(OUT_OF_MEMORY));
+    }
+    Ok(Ok(pointer))
+}
+
+pub(in crate::ddraw) fn get_palette_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let draw = &env.ext.get::<State>().draw;
+    let Some(com) = draw.com else {
+        return Err(super::INVALID_OBJECT);
+    };
+    let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
+        return Err(super::INVALID_OBJECT);
+    };
+    let palette = draw.surface_palettes.get(&sid).copied().unwrap_or(0);
+    if palette == 0 {
+        return Err(0x8876_023c);
+    }
+    com.add_ref::<Palette>(&mut env.sys.objects, palette.into());
+    Ok(palette)
+}
+
+pub(in crate::ddraw) fn set_palette_op(
+    env: &mut Env<'_>,
+    this: u32,
+    pointer: u32,
+) -> Result<u32, CallError> {
+    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+    let memory = (state.provider.memory)(env.cpu);
+    let draw = &mut state.draw;
+    let Some(com) = draw.com else {
+        return Ok(super::INVALID_OBJECT);
+    };
+    let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
+        return Ok(super::INVALID_OBJECT);
+    };
+    if !store[sid].format.indexed() {
+        return Ok(INVALID);
+    }
+    let colors = if pointer == 0 {
+        vec![[0, 0, 0, 255]; 256]
+    } else {
+        let Some(palette) = com.get::<Palette>(&env.sys.objects, pointer.into()) else {
+            return Ok(INVALID);
+        };
+        convert(&palette.entries)
+    };
+    store.set_palette(sid, 0, &colors, &memory)?;
+    let previous = if pointer == 0 {
+        draw.surface_palettes.remove(&sid)
+    } else {
+        com.add_ref::<Palette>(&mut env.sys.objects, pointer.into());
+        draw.surface_palettes.insert(sid, pointer)
+    };
+    if let Some(previous) = previous {
+        release(draw, &mut env.sys.objects, store, previous);
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn query_op(env: &mut Env<'_>, this: u32, iid: [u8; 16]) -> Result<u32, u32> {
+    let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
+        return Err(super::INVALID_OBJECT);
+    };
+    match com.query::<Palette>(&mut env.sys.objects, this.into(), iid) {
+        Ok(pointer) => Ok(pointer as u32),
+        Err(QueryError::NoInterface) => Err(0x8000_4002),
+        Err(QueryError::ReferenceLimit) => Err(OUT_OF_MEMORY),
+        Err(QueryError::InvalidObject) => Err(super::INVALID_OBJECT),
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn add_ref_op(env: &mut Env<'_>, this: u32) -> u32 {
+    env.ext
+        .try_get::<State>()
+        .and_then(|s| s.draw.com)
+        .and_then(|com| com.add_ref::<Palette>(&mut env.sys.objects, this.into()))
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn release_op(env: &mut Env<'_>, this: u32) -> u32 {
+    if env.ext.try_get::<State>().is_none() {
+        return 0;
+    }
+    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+    release(&state.draw, &mut env.sys.objects, store, this)
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn get_caps_op(env: &Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
+        return Err(super::INVALID_OBJECT);
+    };
+    let Some(palette) = com.get::<Palette>(&env.sys.objects, this.into()) else {
+        return Err(super::INVALID_OBJECT);
+    };
+    Ok(palette.flags)
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn initialize_op(env: &Env<'_>, this: u32) -> u32 {
+    let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
+        return super::INVALID_OBJECT;
+    };
+    if com.get::<Palette>(&env.sys.objects, this.into()).is_none() {
+        return super::INVALID_OBJECT;
+    }
+    super::ALREADY_INITIALIZED
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn get_entries_op(
+    env: &Env<'_>,
+    this: u32,
+    flags: u32,
+    start: u32,
+    count: u32,
+) -> Result<Vec<[u8; 4]>, u32> {
+    let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
+        return Err(super::INVALID_OBJECT);
+    };
+    let Some(palette) = com.get::<Palette>(&env.sys.objects, this.into()) else {
+        return Err(super::INVALID_OBJECT);
+    };
+    let (start, count) = (start as usize, count as usize);
+    if flags != 0 || start.saturating_add(count) > 256 {
+        return Err(INVALID);
+    }
+    Ok(palette.entries[start..start + count].to_vec())
+}
+
+#[cfg(feature = "gpu")]
+pub(in crate::ddraw) fn set_entries_op(
+    env: &mut Env<'_>,
+    this: u32,
+    flags: u32,
+    start: u32,
+    data: &[[u8; 4]],
+) -> Result<u32, CallError> {
+    if env.ext.try_get::<State>().is_none() {
+        return Ok(super::INVALID_OBJECT);
+    }
+    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+    let memory = (state.provider.memory)(env.cpu);
+    let draw = &mut state.draw;
+    let Some(com) = draw.com else {
+        return Ok(super::INVALID_OBJECT);
+    };
+    let Some(palette) = com.get_mut::<Palette>(&mut env.sys.objects, this.into()) else {
+        return Ok(super::INVALID_OBJECT);
+    };
+    let (start, count) = (start as usize, data.len());
+    if flags != 0 || start.saturating_add(count) > 256 {
+        return Ok(INVALID);
+    }
+    palette.entries[start..start + count].copy_from_slice(data);
+    let colors = convert(&palette.entries[start..start + count]);
+    for (&sid, _) in draw.surface_palettes.iter().filter(|&(_, &p)| p == this) {
+        store.set_palette(sid, start as u32, &colors, &memory)?;
+    }
+    Ok(0)
+}
+
 pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outcome {
     outcome(env, |state, store, objects, memory| {
         let draw = &mut state.draw;

@@ -6,7 +6,7 @@ use super::super::win64::{
 };
 use super::{bindings, *};
 #[cfg(feature = "gpu")]
-use crate::win64::bridge;
+use crate::win64::beside_storage;
 use crate::win64::{Call, Entry, Interface, entries};
 use adv_abi::guest::GuestPtr64;
 use adv_abi::types::D3D11_BOX;
@@ -934,7 +934,7 @@ fn execute_list(
     }
     #[cfg(feature = "gpu")]
     {
-        let replayed = bridge::beside_storage(call, |env| {
+        let replayed = beside_storage(call, |env| {
             with_context(env, context.0, |env| {
                 deferred::replay(env, context.0, list.0)
             })
@@ -1091,7 +1091,7 @@ fn gpu_op(
             data,
         ));
     }
-    super::call(bridge::beside_storage(call, |env| {
+    super::call(beside_storage(call, |env| {
         with_context(env, context.0, immediate)
     }))
 }

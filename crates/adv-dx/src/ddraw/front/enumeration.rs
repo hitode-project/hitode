@@ -2,8 +2,8 @@
 use adv_abi::{Env, GuestPtr, Outcome, Registry, win32};
 use adv_cpu::backend::{Prot, Reg};
 
-const DESCRIPTION: &str = "hitode virtual display adapter";
-const DRIVER: &str = "display";
+pub(in crate::ddraw) const DESCRIPTION: &str = "hitode virtual display adapter";
+pub(in crate::ddraw) const DRIVER: &str = "display";
 const INVALID: u32 = 0x80070057;
 
 pub(super) fn register(registry: &mut Registry) {

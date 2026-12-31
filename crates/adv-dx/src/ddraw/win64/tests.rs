@@ -661,3 +661,14 @@ fn a_clipper_nobody_receives_is_not_counted() {
     assert_eq!(f.guest.get::<u64>(OUT), clipper);
     assert_eq!(f.guest.check_interface(clipper), before + 1);
 }
+
+#[test]
+fn every_native_method_is_registered() {
+    let mut registry = Registry::default();
+    crate::ddraw::register(&mut registry);
+    #[cfg(feature = "gpu")]
+    crate::ddraw::front::palette::register(&mut registry);
+    crate::win64::tests::check_registered(&registry, "ddraw.dll", METHODS);
+    #[cfg(feature = "gpu")]
+    crate::win64::tests::check_registered(&registry, "ddraw.dll", palette_entries::METHODS);
+}

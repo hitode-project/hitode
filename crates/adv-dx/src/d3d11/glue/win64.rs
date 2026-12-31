@@ -2,7 +2,9 @@
 mod objects;
 
 use super::*;
-use crate::win64::{Call, Entry, Interface, Loan, bridge, lend, mapped, reclaim as reclaim_loan};
+use crate::win64::{
+    Call, Entry, Interface, Loan, lend, mapped, reclaim as reclaim_loan, with_storage,
+};
 use adv_abi::{com::Header64, guest::GuestPtr64};
 use adv_cpu::amd64::Access;
 
@@ -398,7 +400,7 @@ impl Mapping {
         mode: u32,
         do_map: impl FnOnce(&mut Env<'_>) -> Result<D3D11_MAPPED_SUBRESOURCE, Error>,
     ) -> Result<(u64, u32, u32), Error> {
-        bridge::with_storage(call, |env| {
+        with_storage(call, |env| {
             let result = do_map(env)?;
             let Some(loan) = self.loan(env, mode) else {
                 return Err(Error::InvalidArgument);
@@ -424,7 +426,7 @@ impl Mapping {
         call: &mut Call<'_>,
         after: impl FnOnce(&mut Env<'_>) -> Outcome,
     ) -> Outcome {
-        bridge::with_storage(call, |env| {
+        with_storage(call, |env| {
             if let Some(loan) = self.loan(env, 0) {
                 let _ = reclaim_loan(env, loan.at, loan.length);
             }

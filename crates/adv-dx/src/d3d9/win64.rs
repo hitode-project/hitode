@@ -9,7 +9,9 @@ use super::shaders::{ConstantKind, stateblocks};
 use super::*;
 use crate::fixed::Setting;
 use crate::shader::Stage;
-use crate::win64::{Call, Entry, Interface, bridge, entries, handle, in_storage, wide_handle};
+use crate::win64::{
+    Call, Entry, Interface, beside_storage, entries, handle, in_storage, wide_handle,
+};
 use adv_abi::GuestReturn;
 use adv_abi::com::Iid;
 use adv_abi::guest::{GuestPtr64, Handle64};
@@ -121,7 +123,7 @@ macro_rules! forward {
             (this, $($argument,)*): (Interface, $($type,)*),
         ) -> Outcome {
             // Draws and flushes may read buffers and levels the caller has locked.
-            let outcome = bridge::beside_storage(call, |env| {
+            let outcome = beside_storage(call, |env| {
                 $handler(env, key(this), $($argument.value()),*).into_outcome()
             });
             finish_private_releases64(call, outcome)

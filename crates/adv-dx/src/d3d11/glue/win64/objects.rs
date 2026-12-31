@@ -18,7 +18,7 @@ use crate::d3d11::{
 use crate::dxgi as dxgi_front;
 use crate::win64::{Call, Entry, Interface, entries};
 #[cfg(feature = "gpu")]
-use crate::win64::{bridge, handle, wide_handle};
+use crate::win64::{handle, wide_handle, with_storage};
 use adv_abi::gfx_iids::*;
 use adv_abi::guest::{GuestPtr64, Handle64, Usize64};
 use adv_abi::types::*;
@@ -1028,7 +1028,7 @@ fn dxgi_surface_get_dc(
         if let Err(error) = write(call, out, Handle64(0)) {
             return Outcome::Return(error.hresult());
         }
-        bridge::with_storage(call, |env| {
+        with_storage(call, |env| {
             dxgi::dc::get_op(env, this.0, discard != 0, move |env, result| {
                 crate::win64::with_call(env, move |call| {
                     super::call(result.and_then(|dc| write(call, out, wide_handle(dc))))
@@ -1048,7 +1048,7 @@ fn dxgi_surface_release_dc(
     (this, _dirty): (Interface, GuestPtr64<RECT>),
 ) -> Outcome {
     #[cfg(feature = "gpu")]
-    return bridge::with_storage(call, |env| dxgi::dc::release_op(env, this.0));
+    return with_storage(call, |env| dxgi::dc::release_op(env, this.0));
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, this, _dirty);

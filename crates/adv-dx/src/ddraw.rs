@@ -18,7 +18,7 @@ pub mod d3d;
 pub mod front;
 mod win64;
 pub use front::{Provider, WindowGeometry, install, register};
-pub(crate) use win64::WIN64;
+pub(crate) use win64::lookup as win64;
 
 pub mod api {
     pub const DD_CREATE: u32 = 200;
@@ -225,7 +225,7 @@ const EXPIRED: u32 = 0x887602b3;
 #[derive(Clone)]
 pub(super) enum PrivateData {
     Bytes(Vec<u8>),
-    Unknown(u32),
+    Unknown(u64),
 }
 
 #[derive(Clone)]
@@ -316,7 +316,7 @@ pub struct DirectDraw {
     /// Surface id -> GUID -> private data attached via SetPrivateData.
     pub(super) private_data: BTreeMap<u32, BTreeMap<adv_abi::com::Iid, PrivateEntry>>,
     /// Guest IUnknown pointers whose Release must run outside host borrows.
-    pub(super) private_releases: Vec<u32>,
+    pub(super) private_releases: Vec<u64>,
 }
 
 impl DirectDraw {
@@ -600,7 +600,7 @@ impl DirectDraw {
     }
 
     /// The capabilities surface `sid` reports.
-    fn caps(&self, sid: u32) -> [u32; 4] {
+    pub(super) fn caps(&self, sid: u32) -> [u32; 4] {
         self.described
             .get(&sid)
             .map_or([creation::OFFSCREEN_PLAIN, 0, 0, 0], |d| d.caps)
@@ -669,7 +669,7 @@ impl DirectDraw {
     }
 
     /// Surfaces attached to `sid`: its chain successors, then explicit ones.
-    fn attached(&self, sid: u32) -> Vec<u32> {
+    pub(super) fn attached(&self, sid: u32) -> Vec<u32> {
         let implicit = self.complex.get(&sid).into_iter().flatten().copied();
         let explicit = self.attachments.get(&sid).into_iter().flatten();
         implicit.chain(explicit.map(|&(sid, _)| sid)).collect()
@@ -684,6 +684,25 @@ impl DirectDraw {
         len: u32,
         pixels: u32,
     ) -> Vec<u8> {
+        let s = &surfaces[sid];
+        self.described_for(surfaces, sid)
+            .bytes(len, s.pitch, pixels)
+    }
+
+    /// Surface `sid`'s 64-bit descriptor as `len` bytes (120 or 136).
+    pub(super) fn describe64<P: Presenter>(
+        &self,
+        surfaces: &Surfaces<P>,
+        sid: u32,
+        len: u32,
+        pixels: u64,
+    ) -> Vec<u8> {
+        let s = &surfaces[sid];
+        self.described_for(surfaces, sid)
+            .bytes64(len, s.pitch, pixels)
+    }
+
+    fn described_for<P: Presenter>(&self, surfaces: &Surfaces<P>, sid: u32) -> creation::Described {
         let s = &surfaces[sid];
         let mut d = self
             .described
@@ -708,7 +727,7 @@ impl DirectDraw {
                 }
             }
         }
-        d.bytes(len, s.pitch, pixels)
+        d
     }
 
     /// Screen origin of the window a clipper names; primary-surface blits are relative to it.
@@ -1164,7 +1183,7 @@ impl DirectDraw {
             .cloned()
     }
     /// AddRef and return a surface interface pointer for an existing surface id.
-    fn surface_interface<P: Presenter>(
+    pub(super) fn surface_interface<P: Presenter>(
         &mut self,
         objects: &mut Objects,
         surfaces: &mut Surfaces<P>,
@@ -1175,14 +1194,14 @@ impl DirectDraw {
         self.com_version(objects, surfaces, Kind::Surface(sid), version, m)
     }
 
-    fn surface_id(&self, objects: &Objects, object: u32) -> Option<u32> {
+    pub(super) fn surface_id(&self, objects: &Objects, object: u32) -> Option<u32> {
         match self.com?.get::<ComState>(objects, object.into())?.kind {
             Kind::Surface(id) => Some(id),
             Kind::Device | Kind::Clipper => None,
         }
     }
 
-    fn release_com<P: Presenter>(
+    pub(super) fn release_com<P: Presenter>(
         &mut self,
         objects: &mut Objects,
         surfaces: &mut Surfaces<P>,
@@ -1463,7 +1482,944 @@ fn rect<P: Presenter>(
     })
 }
 
+/// Decoded `DDBLTFX` fields shared between Win32 and Win64 `Blt`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BltFx {
+    pub ddfx: u32,
+    pub fill_color: u32,
+    pub src_color_key_low: u32,
+}
+
+fn rect_from_coords<P: Presenter>(
+    surfaces: &Surfaces<P>,
+    id: u32,
+    coords: Option<[i32; 4]>,
+) -> Result<Rect, CallError> {
+    let s = &surfaces[id];
+    let Some([x, y, r, b]) = coords else {
+        return Ok(s.rect());
+    };
+    if x < 0 || y < 0 || r <= x || b <= y || r as u32 > s.width || b as u32 > s.height {
+        return Err("invalid surface rectangle".into());
+    }
+    Ok(Rect {
+        x: x as u32,
+        y: y as u32,
+        w: (r - x) as u32,
+        h: (b - y) as u32,
+    })
+}
+
+fn unbounded_from_coords<P: Presenter>(
+    surfaces: &Surfaces<P>,
+    id: u32,
+    coords: Option<[i32; 4]>,
+    (ox, oy): (i32, i32),
+) -> Option<BlitRect> {
+    let Some([l, t, r, b]) = coords else {
+        let s = surfaces[id].rect();
+        return Some(BlitRect {
+            x: 0,
+            y: 0,
+            w: s.w,
+            h: s.h,
+        });
+    };
+    let (left, top, right, bottom) = (
+        i64::from(l) - i64::from(ox),
+        i64::from(t) - i64::from(oy),
+        i64::from(r) - i64::from(ox),
+        i64::from(b) - i64::from(oy),
+    );
+    (right > left && bottom > top).then(|| BlitRect {
+        x: left,
+        y: top,
+        w: (right - left) as u32,
+        h: (bottom - top) as u32,
+    })
+}
+
 impl DirectDraw {
+    /// Decoded DirectDraw capabilities buffer (`len` in `4..=380`).
+    pub(super) fn caps_bytes(len: u32) -> Vec<u8> {
+        let mut caps = vec![0; len as usize];
+        caps[..4].copy_from_slice(&len.to_le_bytes());
+        for (offset, value) in [
+            (4usize, 0x00420040u32), // DDCAPS_BLT | DDCAPS_READSCANLINE | DDCAPS_GDI
+            (8, 0x200),
+            (12, 0x200),            // dwCKeyCaps: DDCKEYCAPS_SRCBLT
+            (60, 64 * 1024 * 1024), // dwVidMemTotal
+            (64, 32 * 1024 * 1024), // dwVidMemFree
+            (0x16c, SURFACE_CAPS | 0x200 | 0x10 | 8),
+        ] {
+            if offset + 4 <= caps.len() {
+                caps[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        caps
+    }
+
+    pub(super) fn create_device_op<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        version: u8,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<u32, u32>, CallError> {
+        Ok(
+            match self.com_version(objects, surfaces, Kind::Device, version, m)? {
+                Some(p) => Ok(p),
+                None => Err(0x8007_000e),
+            },
+        )
+    }
+
+    pub(super) fn create_clipper_op<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<u32, u32>, CallError> {
+        let Some(clipper) = self.com_version(objects, surfaces, Kind::Clipper, 1, m)? else {
+            return Ok(Err(0x8007_000e));
+        };
+        self.clipper_windows.insert(clipper, 0);
+        Ok(Ok(clipper))
+    }
+
+    pub(super) fn query_op(
+        &mut self,
+        objects: &mut Objects,
+        this: u32,
+        iid: [u8; 16],
+    ) -> Result<u32, u32> {
+        let Some(com) = self.com else {
+            return Err(INVALID_OBJECT);
+        };
+        #[cfg(feature = "gpu")]
+        if self.d3d.is_some() {
+            return d3d::query(self, objects, this, iid);
+        }
+        match com.query::<ComState>(objects, this.into(), iid) {
+            Ok(pointer) => Ok(pointer as u32),
+            Err(QueryError::NoInterface) => Err(0x8000_4002),
+            Err(QueryError::ReferenceLimit) => Err(0x8007_000e),
+            Err(QueryError::InvalidObject) => Err(INVALID_OBJECT),
+        }
+    }
+
+    fn create_surface_op<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        mut d: creation::Described,
+        outer: bool,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<u32, u32>, CallError> {
+        use creation::*;
+        let Some(com) = self.com else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        let Some(object) = com.get::<ComState>(objects, this.into()) else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        if !matches!(object.kind, Kind::Device) {
+            return Ok(Err(INVALID_OBJECT));
+        }
+        if !object.initialized {
+            return Ok(Err(0x8004_01f0));
+        }
+        if !object.cooperative {
+            return Ok(Err(NO_COOPERATIVE_LEVEL));
+        }
+        let version = object.version(this);
+        if d.caps[0] & (FRONTBUFFER | BACKBUFFER) != 0 {
+            return Ok(Err(INVALID_CAPS));
+        }
+        let exclusive = self.exclusive_owner == Some(object.device_id);
+        let mode = (surfaces.width, surfaces.height, surfaces.display_format);
+        let texture_storage = storage;
+        #[cfg(feature = "gpu")]
+        let texture_storage = if self.d3d.is_some() {
+            d3d_storage
+        } else {
+            texture_storage
+        };
+        if let Err(hr) = validate(
+            &mut d,
+            u32::from(outer),
+            version,
+            exclusive,
+            mode,
+            texture_storage,
+        ) {
+            return Ok(Err(hr));
+        }
+        let primary = d.caps[0] & PRIMARY != 0;
+        let flip = d.caps[0] & FLIP != 0;
+        if d.caps[1] & CUBEMAP != 0 {
+            return Ok(Err(UNSUPPORTED));
+        }
+        let owner_device_id = object.device_id;
+        let owner_modern = object.modern;
+        let surface_ver = surface_version(version);
+        let format = (if d.caps[0] & (TEXTURE | THREE_D_DEVICE) != 0 {
+            texture_storage
+        } else {
+            storage
+        })(&d.format)
+        .expect("validated format");
+        let sid = if primary {
+            if self.display.is_some()
+                && let Some(previous) = surfaces.primary_id()
+                && !self.surface_objects.contains_key(&previous)
+                && (
+                    surfaces[previous].width,
+                    surfaces[previous].height,
+                    surfaces[previous].format,
+                ) != mode
+            {
+                surfaces.detach_primary();
+                surfaces.delete(previous);
+            }
+            let primary = surfaces.primary(m)?;
+            if flip && self.complex.contains_key(&primary) {
+                return Ok(Err(BUSY));
+            }
+            self.primary_owner = Some(owner_modern);
+            primary
+        } else if d.flags & DDSD_LPSURFACE != 0 {
+            let memory = adv_device::surface::Surface {
+                pixels: d.memory,
+                width: d.width,
+                height: d.height,
+                pitch: d.pitch,
+                bottom_up: false,
+                locked: None,
+                version: 0,
+                format,
+                palette: None,
+            };
+            match surfaces.import_guest_wide(d.memory, memory, m) {
+                Ok(sid) => sid,
+                Err(_) => return Ok(Err(INVALID)),
+            }
+        } else {
+            surfaces.create(d.width, d.height, false, format, m)?
+        };
+        d.flags &= !DDSD_LPSURFACE;
+        #[cfg(feature = "gpu")]
+        if self.d3d.is_some() {
+            surfaces.set_packed_color(sid, d.packed_render_masks());
+        }
+        self.described.insert(sid, d);
+        let result = self.com_version(objects, surfaces, Kind::Surface(sid), surface_ver, m);
+        let Ok(Some(p)) = result else {
+            self.described.remove(&sid);
+            if surfaces.primary_id() != Some(sid) {
+                surfaces.delete(sid);
+            }
+            result?;
+            return Ok(Err(0x8007_000e));
+        };
+        for (i, &(flag, key)) in KEYS.iter().enumerate() {
+            if d.flags & flag != 0 {
+                self.color_keys.insert((sid, key), d.keys[i]);
+            }
+        }
+        self.surface_owners.insert(sid, owner_device_id);
+        if self.display.is_some() {
+            self.creation_modes.insert(sid, mode);
+        }
+        if version >= 4 {
+            if com.add_ref::<ComState>(objects, this.into()).is_none() {
+                self.release_com(objects, surfaces, p);
+                return Ok(Err(0x8007_000e));
+            }
+            com.get_mut::<ComState>(objects, p.into()).unwrap().creator = this;
+        }
+        let built = self.build_chain(objects, surfaces, m, sid, d, surface_ver, owner_device_id);
+        if !matches!(built, Ok(true)) {
+            self.release_com(objects, surfaces, p);
+            built?;
+            return Ok(Err(0x8007_000e));
+        }
+        if primary && flip {
+            self.gdi.insert(sid, sid);
+        }
+        Ok(Ok(p))
+    }
+
+    fn set_surface_desc_op<P: Presenter>(
+        &mut self,
+        objects: &Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        r: creation::Described,
+        flags: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<u32, CallError> {
+        use creation::*;
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Ok(INVALID_OBJECT);
+        };
+        if flags != 0 {
+            return Ok(INVALID);
+        }
+        let caps = self.caps(sid);
+        if caps[0] & SYSTEM_MEMORY == 0 || caps[0] & PRIMARY != 0 || caps[1] & MANAGED != 0 {
+            return Ok(INVALID_SURFACE_TYPE);
+        }
+        let allowed =
+            DDSD_LPSURFACE | DDSD_PIXELFORMAT | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_CAPS;
+        if r.flags & !allowed != 0 || r.flags & DDSD_LPSURFACE == 0 || r.memory == 0 {
+            return Ok(INVALID);
+        }
+        if r.flags & DDSD_CAPS != 0 && r.caps[0] != 0 {
+            return Ok(INVALID_CAPS);
+        }
+        let s = &surfaces[sid];
+        let (mut width, mut height, mut pitch, mut format) = (s.width, s.height, s.pitch, s.format);
+        if r.flags & DDSD_WIDTH != 0 {
+            if r.flags & DDSD_PITCH == 0 || r.width == 0 || r.pitch as i32 <= 0 || r.pitch & 3 != 0
+            {
+                return Ok(INVALID);
+            }
+            (width, pitch) = (r.width, r.pitch);
+        } else if r.flags & DDSD_PITCH != 0 {
+            return Ok(INVALID);
+        }
+        if r.flags & DDSD_HEIGHT != 0 {
+            if r.height == 0 {
+                return Ok(INVALID);
+            }
+            height = r.height;
+        }
+        if r.flags & DDSD_PIXELFORMAT != 0 {
+            match storage(&r.format) {
+                Some(new) => format = new,
+                None => return Ok(INVALID),
+            }
+        }
+        surfaces.flush(m, surface::FlushReason::Immediate)?;
+        if surfaces
+            .rebind_wide(sid, r.memory, (width, height, pitch), format, m)
+            .is_err()
+        {
+            return Ok(INVALID);
+        }
+        if let Some(d) = self.described.get_mut(&sid) {
+            (d.width, d.height) = (width, height);
+            if r.flags & DDSD_PIXELFORMAT != 0 {
+                d.format = r.format;
+            }
+        }
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lock_op<P: Presenter>(
+        &mut self,
+        objects: &Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        coords: Option<[i32; 4]>,
+        flags: u32,
+        event: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<(u32, u64), u32>, CallError> {
+        surfaces.flush(m, surface::FlushReason::Immediate)?;
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        if self.display.is_some()
+            && self.lost.contains_key(&sid)
+            && self.caps(sid)[0] & (creation::PRIMARY | creation::BACKBUFFER | creation::ZBUFFER)
+                == 0
+        {
+            return Ok(Err(SURFACE_LOST));
+        }
+        if event != 0 {
+            return Ok(Err(INVALID));
+        }
+        if flags & !(0x31 | 0x800 | 0x2000 | 0x4000) != 0 {
+            return Ok(Err(UNSUPPORTED));
+        }
+        if surfaces[sid].locked.is_some() || self.surface_dcs.values().any(|&owner| owner == sid) {
+            return Ok(Err(BUSY));
+        }
+        let Ok(rect) = rect_from_coords(surfaces, sid, coords) else {
+            return Ok(Err(INVALID));
+        };
+        let readonly = flags & 0x10 != 0;
+        let access = if readonly {
+            Access::Read
+        } else {
+            Access::Write
+        };
+        let p = surfaces
+            .cpu_access(sid, rect, access, m)?
+            .row(rect.x, rect.y);
+        surfaces.get_mut(sid).unwrap().locked = Some((rect, readonly));
+        surfaces.stats.locks += 1;
+        Ok(Ok((sid, p)))
+    }
+
+    pub(super) fn unlock_op<P: Presenter>(
+        &mut self,
+        objects: &Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        coords: Option<[i32; 4]>,
+        pixels: Option<u64>,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<u32, CallError> {
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Ok(INVALID_OBJECT);
+        };
+        let Some((locked, readonly)) = surfaces[sid].locked else {
+            return Ok(NOT_LOCKED);
+        };
+        if let Some(pixels) = pixels
+            && pixels != 0
+            && pixels != surfaces[sid].row(locked.x, locked.y)
+        {
+            return Ok(INVALID);
+        }
+        if let Some(coords) = coords
+            && rect_from_coords(surfaces, sid, Some(coords)).ok() != Some(locked)
+        {
+            return Ok(INVALID);
+        }
+        let s = surfaces.get_mut(sid).unwrap();
+        s.locked = None;
+        if !readonly {
+            s.version += 1;
+        }
+        surfaces.stats.unlocks += 1;
+        if !readonly && surfaces.primary_id() == Some(sid) {
+            self.present(surfaces, sid, m, locked)?;
+        }
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blt_fast_op<P: Presenter>(
+        &mut self,
+        objects: &Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        x: u32,
+        y: u32,
+        src_obj: u32,
+        src_coords: Option<[i32; 4]>,
+        flags: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<u32, CallError> {
+        let (Some(dst), Some(src)) = (
+            self.surface_id(objects, this),
+            self.surface_id(objects, src_obj),
+        ) else {
+            return Ok(INVALID);
+        };
+        if self.display.is_some() && (self.lost.contains_key(&dst) || self.lost.contains_key(&src))
+        {
+            return Ok(SURFACE_LOST);
+        }
+        if flags & !0x31 != 0 {
+            return Ok(UNSUPPORTED);
+        }
+        let key = if flags & 1 != 0 {
+            let Some(&(key, _)) = self.color_keys.get(&(src, 8)) else {
+                return Ok(INVALID);
+            };
+            Some(key)
+        } else {
+            None
+        };
+        let sr = match rect_from_coords(surfaces, src, src_coords) {
+            Ok(sr) => sr,
+            Err(error) => return Ok(blt_rect_error(error)),
+        };
+        let dr = Rect { x, y, ..sr };
+        let d = &surfaces[dst];
+        if dr.x.checked_add(dr.w).is_none_or(|r| r > d.width)
+            || dr.y.checked_add(dr.h).is_none_or(|b| b > d.height)
+        {
+            return Ok(INVALID_RECT);
+        }
+        if self.surface_clippers.contains_key(&dst) {
+            return Ok(BLT_FAST_CANT_CLIP);
+        }
+        if d.locked.is_some() || surfaces[src].locked.is_some() {
+            return Ok(BUSY);
+        }
+        let damage = match self.execute_blt(
+            surfaces,
+            self.blt_surface(dst, dr),
+            Blt::Copy {
+                source: self.blt_surface(src, sr),
+                mirror: [false; 2],
+                key,
+            },
+            m,
+        )? {
+            Ok(damage) => damage,
+            Err(hr) => return Ok(hr),
+        };
+        if surfaces.primary_id() == Some(dst) {
+            self.present(surfaces, dst, m, damage)?;
+        }
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blt_op<P: Presenter>(
+        &mut self,
+        objects: &Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        dst_coords: Option<[i32; 4]>,
+        src_obj: u32,
+        src_coords: Option<[i32; 4]>,
+        flags: u32,
+        fx: Option<BltFx>,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<u32, CallError> {
+        if flags & 0x2000 != 0 {
+            return Ok(INVALID);
+        }
+        if flags & 0x400 != 0 {
+            let Some(dst) = self.surface_id(objects, this) else {
+                return Ok(INVALID);
+            };
+            if self.display.is_some() && self.lost.contains_key(&dst) {
+                return Ok(SURFACE_LOST);
+            }
+            let Some(fx) = fx else {
+                return Ok(UNSUPPORTED);
+            };
+            if flags & !(0x400 | 0x200 | 0x0100_0000 | 0x0800_0000) != 0 {
+                return Ok(UNSUPPORTED);
+            }
+            let clips = self.clip_list(dst);
+            let dr = if let Some(clips) = &clips {
+                let Some(dr) = unbounded_from_coords(surfaces, dst, dst_coords, (0, 0)) else {
+                    return Ok(INVALID_RECT);
+                };
+                clips.iter().map(|&clip| written(dr, clip)).collect()
+            } else {
+                match rect_from_coords(surfaces, dst, dst_coords) {
+                    Ok(dr) => vec![dr],
+                    Err(error) => return Ok(blt_rect_error(error)),
+                }
+            };
+            let s = &surfaces[dst];
+            if s.locked.is_some() {
+                return Ok(BUSY);
+            }
+            let bounds = s.rect();
+            let mut damage = Rect::default();
+            for dr in dr {
+                let dr = dr.clipped(bounds);
+                if !dr.empty() {
+                    match self.execute_blt(
+                        surfaces,
+                        self.blt_surface(dst, dr),
+                        Blt::Fill(fx.fill_color),
+                        m,
+                    )? {
+                        Ok(part) => damage = damage.union(part),
+                        Err(hr) => return Ok(hr),
+                    }
+                }
+            }
+            if surfaces.primary_id() == Some(dst) {
+                self.present(surfaces, dst, m, damage)?;
+            }
+            return Ok(0);
+        }
+        let (Some(dst), Some(src)) = (
+            self.surface_id(objects, this),
+            self.surface_id(objects, src_obj),
+        ) else {
+            return Ok(INVALID);
+        };
+        if self.display.is_some() && (self.lost.contains_key(&dst) || self.lost.contains_key(&src))
+        {
+            return Ok(SURFACE_LOST);
+        }
+        if flags & !(0x800 | 0x8000 | 0x10000 | 0x200 | 0x0100_0000 | 0x0800_0000) != 0 {
+            return Ok(UNSUPPORTED);
+        }
+        let mirror = if flags & 0x800 != 0 {
+            let Some(fx) = fx else {
+                return Ok(INVALID);
+            };
+            if fx.ddfx & !6 != 0 {
+                return Ok(UNSUPPORTED);
+            }
+            [fx.ddfx & 2 != 0, fx.ddfx & 4 != 0]
+        } else {
+            [false; 2]
+        };
+        let key = if flags & 0x10000 != 0 {
+            let Some(fx) = fx else {
+                return Ok(INVALID);
+            };
+            Some(fx.src_color_key_low)
+        } else if flags & 0x8000 != 0 {
+            let Some(&(key, _)) = self.color_keys.get(&(src, 8)) else {
+                return Ok(INVALID);
+            };
+            Some(key)
+        } else {
+            None
+        };
+        if surfaces[dst].locked.is_some() || surfaces[src].locked.is_some() {
+            return Ok(BUSY);
+        }
+        let sr = match rect_from_coords(surfaces, src, src_coords) {
+            Ok(sr) => sr,
+            Err(error) => return Ok(blt_rect_error(error)),
+        };
+        let clips = self.clip_list(dst);
+        let origin = if surfaces.primary_id() == Some(dst) {
+            self.surface_clippers
+                .get(&dst)
+                .and_then(|clipper| self.clipper_origins.get(clipper))
+                .copied()
+                .or(self.primary_origin)
+        } else {
+            None
+        };
+        let bounds = surfaces[dst].rect();
+        let Some(dr) = unbounded_from_coords(surfaces, dst, dst_coords, origin.unwrap_or_default())
+        else {
+            return Ok(INVALID_RECT);
+        };
+        let clipped = written(dr, bounds);
+        if origin.is_none() && clips.is_none() && (clipped.w != dr.w || clipped.h != dr.h) {
+            return Ok(INVALID_RECT);
+        }
+        let mut damage = Rect::default();
+        for &clip in clips.as_deref().unwrap_or(std::slice::from_ref(&bounds)) {
+            let part = written(dr, clip.clipped(bounds));
+            if part.empty() {
+                continue;
+            }
+            match self.execute_blt(
+                surfaces,
+                self.blt_surface(dst, part),
+                Blt::Copy {
+                    source: self.blt_surface(src, clipped_source(sr, dr, part, mirror)),
+                    mirror,
+                    key,
+                },
+                m,
+            )? {
+                Ok(part) => damage = damage.union(part),
+                Err(hr) => return Ok(hr),
+            }
+        }
+        if surfaces.primary_id() == Some(dst) {
+            self.present(surfaces, dst, m, damage)?;
+        }
+        Ok(0)
+    }
+
+    pub(super) fn get_display_mode_wide<P: Presenter>(
+        &self,
+        surfaces: &mut Surfaces<P>,
+        len: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Vec<u8>, CallError> {
+        if self.display.is_some() {
+            let (width, height, format) = front::modes::current(surfaces);
+            let display = creation::Described {
+                flags: creation::DDSD_WIDTH
+                    | creation::DDSD_HEIGHT
+                    | creation::DDSD_PITCH
+                    | creation::DDSD_PIXELFORMAT,
+                width,
+                height,
+                format: creation::pixel_format(format),
+                ..Default::default()
+            };
+            Ok(display.bytes64(len, (width * format.bytes() + 3) & !3, 0))
+        } else {
+            let sid = surfaces.primary(m)?;
+            let narrow = desc(surfaces, sid);
+            let mut out = vec![0u8; len as usize];
+            out[..36].copy_from_slice(&narrow[..36]);
+            out[..4].copy_from_slice(&len.to_le_bytes());
+            out[80..112].copy_from_slice(&narrow[72..104]);
+            out[112..116].copy_from_slice(&narrow[104..108]);
+            Ok(out)
+        }
+    }
+
+    pub(super) fn duplicate_surface_op<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        source: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<u32, u32>, CallError> {
+        use creation::*;
+        let Some(com) = self.com else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        let Some(object) = com.get::<ComState>(objects, this.into()) else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        if !matches!(object.kind, Kind::Device) {
+            return Ok(Err(INVALID_OBJECT));
+        }
+        if !object.initialized {
+            return Ok(Err(0x8004_01f0));
+        }
+        let version = object.version(this);
+        let Some(sid) = self.surface_id(objects, source) else {
+            return Ok(Err(INVALID));
+        };
+        if self.surface_owners.get(&sid) != Some(&object.device_id) {
+            return Ok(Err(INVALID_OBJECT));
+        }
+        let caps = self.caps(sid)[0];
+        if caps & (PRIMARY | THREE_D_DEVICE | ZBUFFER | COMPLEX | FLIP | MIPMAP | OVERLAY) != 0
+            || self.members.contains_key(&sid)
+            || self.complex.contains_key(&sid)
+        {
+            return Ok(Err(CANT_DUPLICATE));
+        }
+        if self.lost.contains_key(&sid) {
+            return Ok(Err(SURFACE_LOST));
+        }
+        let surf_ver = surface_version(version);
+        let Some(dup) =
+            self.com_version_inner(objects, surfaces, Kind::Surface(sid), surf_ver, false, m)?
+        else {
+            return Ok(Err(0x8007_000e));
+        };
+        if version >= 4 {
+            if com.add_ref::<ComState>(objects, this.into()).is_none() {
+                self.release_com(objects, surfaces, dup);
+                return Ok(Err(0x8007_000e));
+            }
+            com.get_mut::<ComState>(objects, dup.into())
+                .unwrap()
+                .creator = this;
+        }
+        Ok(Ok(dup))
+    }
+
+    pub(super) fn get_gdi_surface_op<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<u32, u32>, CallError> {
+        let Some(object) = self
+            .com
+            .and_then(|com| com.get::<ComState>(objects, this.into()))
+        else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        if !matches!(object.kind, Kind::Device) {
+            return Ok(Err(INVALID_OBJECT));
+        }
+        if !object.initialized {
+            return Ok(Err(0x8004_01f0));
+        }
+        let version = object.version(this);
+        let Some(primary) = surfaces
+            .primary_id()
+            .filter(|_| self.primary_owner == Some(object.modern))
+        else {
+            return Ok(Err(NOT_FOUND));
+        };
+        let sid = self.gdi.get(&primary).copied().unwrap_or(primary);
+        let Some(pointer) =
+            self.surface_interface(objects, surfaces, sid, surface_version(version), m)?
+        else {
+            return Ok(Err(0x8007_000e));
+        };
+        Ok(Ok(pointer))
+    }
+
+    pub(super) fn get_dd_interface_op(&self, objects: &mut Objects, this: u32) -> Result<u32, u32> {
+        let Some(com) = self.com else {
+            return Err(INVALID_OBJECT);
+        };
+        let Some(object) = com.get::<ComState>(objects, this.into()) else {
+            return Err(INVALID_OBJECT);
+        };
+        let version = object.version(this);
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Err(INVALID_OBJECT);
+        };
+        let Some(&device_id) = self.surface_owners.get(&sid) else {
+            return Err(NOT_FOUND);
+        };
+        let Some(&device) = self.device_objects.get(&device_id) else {
+            return Err(NOT_FOUND);
+        };
+        let Some(canonical) = com.canonical::<ComState>(objects, device) else {
+            return Err(NOT_FOUND);
+        };
+        let iid = match version {
+            7 => IID_DDRAW7,
+            4 => IID_DDRAW4,
+            _ => IID_DDRAW,
+        };
+        match com.query::<ComState>(objects, canonical, iid) {
+            Ok(pointer) => Ok(pointer as u32),
+            Err(QueryError::ReferenceLimit) => Err(0x8007_000e),
+            Err(_) => Err(NOT_FOUND),
+        }
+    }
+
+    pub(super) fn get_attached_op<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        this: u32,
+        want: u32,
+        want2: u32,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Result<u32, u32>, CallError> {
+        let Some(com) = self.com else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        let Some(object) = com.get::<ComState>(objects, this.into()) else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        let version = object.version(this);
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Ok(Err(INVALID_OBJECT));
+        };
+        if self.lost.contains_key(&sid) {
+            return Ok(Err(SURFACE_LOST));
+        }
+        let want2 = if version == 7 { want2 } else { 0 };
+        let found = self.attached(sid).into_iter().find(|&other| {
+            let caps = self.caps(other);
+            caps[0] & want == want && caps[1] & want2 == want2
+        });
+        let Some(found) = found else {
+            return Ok(Err(NOT_FOUND));
+        };
+        let Some(p) = self.com_version(objects, surfaces, Kind::Surface(found), version, m)? else {
+            return Ok(Err(0x8007_000e));
+        };
+        Ok(Ok(p))
+    }
+
+    pub(super) fn get_clipper_op(&self, objects: &mut Objects, this: u32) -> Result<u32, u32> {
+        let Some(com) = self.com else {
+            return Err(INVALID_OBJECT);
+        };
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Err(INVALID_OBJECT);
+        };
+        let Some(&clipper) = self.surface_clippers.get(&sid) else {
+            return Err(NO_CLIPPER_ATTACHED);
+        };
+        com.add_ref::<ComState>(objects, clipper.into());
+        Ok(clipper)
+    }
+
+    pub(super) fn set_clip_list_op(
+        &mut self,
+        objects: &Objects,
+        this: u32,
+        flags: u32,
+        rects: Option<Vec<Rect>>,
+    ) -> u32 {
+        let Some(object) = self
+            .com
+            .and_then(|com| com.get::<ComState>(objects, this.into()))
+        else {
+            return INVALID_OBJECT;
+        };
+        if !matches!(object.kind, Kind::Clipper) || flags != 0 {
+            return INVALID;
+        }
+        if self
+            .clipper_windows
+            .get(&this)
+            .is_some_and(|&hwnd| hwnd != 0)
+        {
+            return CLIPPER_IS_USING_HWND;
+        }
+        match rects {
+            None => {
+                self.clip_lists.remove(&this);
+            }
+            Some(rects) => {
+                self.clip_lists.insert(this, rects);
+            }
+        }
+        0
+    }
+
+    pub(super) fn set_color_key_op(
+        &mut self,
+        objects: &Objects,
+        this: u32,
+        flags: u32,
+        key_low: Option<u32>,
+    ) -> u32 {
+        let Some(sid) = self.surface_id(objects, this) else {
+            return INVALID_OBJECT;
+        };
+        #[cfg(feature = "gpu")]
+        if self.d3d.is_some() && self.caps(sid)[1] & creation::MIPMAP_SUBLEVEL != 0 {
+            return 0x8876_025b;
+        }
+        let kinds = flags & !1;
+        if !KEY_KINDS.contains(&kinds) {
+            return INVALID;
+        }
+        match key_low {
+            None => {
+                if kinds == 4 {
+                    return 0x8876_0104;
+                }
+                self.color_keys.remove(&(sid, kinds));
+            }
+            Some(low) => {
+                if kinds != 8 || flags & 1 != 0 {
+                    return NO_COLOR_KEY_HW;
+                }
+                self.color_keys.insert((sid, kinds), (low, low));
+            }
+        }
+        0
+    }
+
+    pub(super) fn get_color_key_op(
+        &self,
+        objects: &Objects,
+        this: u32,
+        flags: u32,
+    ) -> Result<(u32, u32), u32> {
+        let Some(sid) = self.surface_id(objects, this) else {
+            return Err(INVALID_OBJECT);
+        };
+        if !KEY_KINDS.contains(&flags) || flags == 0x10 {
+            return Err(INVALID);
+        }
+        self.color_keys
+            .get(&(sid, flags))
+            .copied()
+            .ok_or(NO_COLOR_KEY)
+    }
+
     /// Run DirectDraw call `id` with arguments `a`; COM methods take the object first.
     pub fn call<P: Presenter>(
         &mut self,
@@ -2031,7 +2987,7 @@ impl DirectDraw {
                     primary
                 } else if d.flags & DDSD_LPSURFACE != 0 {
                     let memory = adv_device::surface::Surface {
-                        pixels: u64::from(d.memory),
+                        pixels: d.memory,
                         width: d.width,
                         height: d.height,
                         pitch: d.pitch,
@@ -2582,7 +3538,7 @@ impl DirectDraw {
                 }
                 surfaces.flush(m, surface::FlushReason::Immediate)?;
                 if surfaces
-                    .rebind(sid, r.memory, (width, height, pitch), format, m)
+                    .rebind_wide(sid, r.memory, (width, height, pitch), format, m)
                     .is_err()
                 {
                     return Ok(INVALID);

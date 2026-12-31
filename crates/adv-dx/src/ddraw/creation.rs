@@ -64,7 +64,7 @@ pub(super) struct Described {
     pub mipmaps: u32,
     /// lPitch and lpSurface as given; reports take both from the store.
     pub pitch: u32,
-    pub memory: u32,
+    pub memory: u64,
     /// Low and high values of each key in [`KEYS`] order.
     pub keys: [(u32, u32); 4],
     /// DDPIXELFORMAT.
@@ -92,7 +92,7 @@ impl Described {
             pitch: word(raw, 16),
             backbuffers: word(raw, 20),
             mipmaps: word(raw, 24),
-            memory: word(raw, 36),
+            memory: u64::from(word(raw, 36)),
             keys: std::array::from_fn(|i| (word(raw, 40 + i * 8), word(raw, 44 + i * 8))),
             format: raw[72..104].try_into().unwrap(),
             caps: [word(raw, 104), 0, 0, 0],
@@ -108,6 +108,64 @@ impl Described {
             }
         }
         d
+    }
+
+    /// Parse a 64-bit DDSURFACEDESC (120 bytes) or DDSURFACEDESC2 (136 bytes).
+    pub(super) fn parse64(raw: &[u8]) -> Self {
+        let flags = word(raw, 4);
+        let mut d = Self {
+            flags,
+            height: word(raw, 8),
+            width: word(raw, 12),
+            pitch: word(raw, 16),
+            backbuffers: word(raw, 20),
+            mipmaps: word(raw, 24),
+            memory: u64::from_le_bytes(raw[40..48].try_into().unwrap()),
+            keys: std::array::from_fn(|i| (word(raw, 48 + i * 8), word(raw, 52 + i * 8))),
+            format: raw[80..112].try_into().unwrap(),
+            caps: [word(raw, 112), 0, 0, 0],
+        };
+        if raw.len() == 136 {
+            d.caps = std::array::from_fn(|i| word(raw, 112 + i * 4));
+        } else if flags & DDSD_ZBUFFERBITDEPTH != 0 {
+            d.flags = flags & !DDSD_ZBUFFERBITDEPTH;
+            if flags & DDSD_PIXELFORMAT == 0 {
+                d.flags |= DDSD_PIXELFORMAT;
+                d.format = z_format(d.mipmaps);
+            }
+        }
+        d
+    }
+
+    /// Write the descriptor as 64-bit `len` bytes (120 or 136) for a surface
+    /// whose pixels are at `pitch` and `pixels`, zero outside a lock.
+    pub fn bytes64(&self, len: u32, pitch: u32, pixels: u64) -> Vec<u8> {
+        let mut flags = self.flags | DDSD_PITCH;
+        let mut depth = self.mipmaps;
+        if len == 120 && self.caps[0] & ZBUFFER != 0 && flags & DDSD_PIXELFORMAT != 0 {
+            flags = flags & !DDSD_PIXELFORMAT | DDSD_ZBUFFERBITDEPTH;
+            depth = word(&self.format, 12);
+        }
+        let mut out = vec![0u8; len as usize];
+        let mut put = |at: usize, value: u32| out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        put(0, len);
+        put(4, flags);
+        put(8, self.height);
+        put(12, self.width);
+        put(16, pitch);
+        put(20, self.backbuffers);
+        put(24, depth);
+        for (i, &(low, high)) in self.keys.iter().enumerate() {
+            put(48 + i * 8, low);
+            put(52 + i * 8, high);
+        }
+        let caps = if len == 136 { 4 } else { 1 };
+        for (i, &value) in self.caps[..caps].iter().enumerate() {
+            put(112 + i * 4, value);
+        }
+        out[40..48].copy_from_slice(&pixels.to_le_bytes());
+        out[80..112].copy_from_slice(&self.format);
+        out
     }
 
     /// Write the descriptor as `len` bytes (108 or 124) for a surface whose

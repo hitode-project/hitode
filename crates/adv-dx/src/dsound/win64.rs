@@ -1,8 +1,9 @@
 //! Microsoft x64 entries for DirectSound playback, 3D controls, effects,
 //! enumeration, capture stubs, and property sets.
 use super::*;
-use crate::win64::bridge;
-use crate::win64::{Call, Entry, Interface, Loan, entries, handle, lend, mapped, named, reclaim};
+use crate::win64::{
+    Call, Entry, Interface, Loan, entries, handle, lend, mapped, named, reclaim, with_storage,
+};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_cpu::amd64::{Access, MemoryError};
 use adv_cpu::backend::MemFault;
@@ -704,8 +705,8 @@ fn lock(
             calls::plan_lock(s, buffer, now, offset, len, flags)
         })??;
         let pieces = lock.outputs();
-        let [first, second] = bridge::with_storage(call, |e| lend_pieces(e, this.0, pieces))
-            .map_err(|_| OUT_OF_MEMORY)?;
+        let [first, second] =
+            with_storage(call, |e| lend_pieces(e, this.0, pieces)).map_err(|_| OUT_OF_MEMORY)?;
         put_piece(call, (p1, n1), first)?;
         put_piece(call, (p2, n2), second)?;
         let e = &mut call.env();
@@ -797,7 +798,7 @@ fn unlock(
 ) -> Outcome {
     answer(call, |call| {
         check_buffer(&call.env(), this.0)?;
-        let hr = bridge::with_storage(call, |e| -> Answer {
+        let hr = with_storage(call, |e| -> Answer {
             let pieces = [(p1, n1), (p2, n2)].map(|(at, n)| (named(e, at.addr()), n));
             for (at, _) in pieces.into_iter().filter(|&(at, _)| at != 0) {
                 let s = e.ext.get::<Sound>();
