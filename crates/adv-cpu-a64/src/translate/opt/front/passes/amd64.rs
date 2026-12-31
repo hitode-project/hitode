@@ -56,7 +56,8 @@ pub(in crate::translate::opt::front) fn split_amd64(func: &mut Func) {
     settle(func);
 }
 
-/// Removes the loads that nothing uses, once admission has their addresses.
+/// Removes the loads that nothing uses and the checks of alignment, once
+/// admission has their addresses.
 /// Returns whether the form is still well formed.
 pub(in crate::translate::opt::front) fn drop_loads(func: &mut Func) -> bool {
     loop {
@@ -78,7 +79,7 @@ pub(in crate::translate::opt::front) fn drop_loads(func: &mut Func) -> bool {
                 let unused =
                     matches!(op, Op::Load { .. }) && r.is_some_and(|r| !used[r.0 as usize]);
                 dropped |= unused;
-                !unused
+                !unused && !matches!(op, Op::Aligned { .. })
             });
         }
         dead(func);
@@ -98,10 +99,14 @@ fn settle(func: &mut Func) {
     }
 }
 
-/// Whether nothing in the form fails once its accesses cannot.
+/// Whether nothing in the form fails once its accesses are granted.
 fn infallible(func: &Func) -> bool {
     let mut ops = func.blocks.iter().flat_map(|b| &b.insts);
-    ops.all(|(_, op)| !op.can_fail() || matches!(op, Op::Load { .. } | Op::Store { .. }))
+    ops.all(|(_, op)| match op {
+        Op::Load { .. } | Op::Store { .. } | Op::Aligned { .. } => true,
+        // Every exception is masked.
+        op => op.floating() || !op.can_fail(),
+    })
 }
 
 /// Empties the records that only a failure would read, so that they hold no
@@ -349,9 +354,10 @@ fn forward(func: &mut Func, leased: bool) -> bool {
                         (4, Type::I64, Type::I32) => Op::IntUnary(IntUnary::Low32, value),
                         // The bits above the stored half are not the load's.
                         (8, Type::V128, Type::V128) => Op::VecUnary(VecUnary::Low64, value),
-                        (8, Type::V128, Type::I64) | (8, Type::I64, Type::V128) => {
-                            Op::Bits { to: ty, value }
-                        }
+                        (8, Type::V128, Type::I64)
+                        | (8, Type::I64, Type::V128)
+                        | (4, Type::V128, Type::I32)
+                        | (4, Type::I32, Type::V128) => Op::Bits { to: ty, value },
                         _ => continue,
                     };
                     changed = true;

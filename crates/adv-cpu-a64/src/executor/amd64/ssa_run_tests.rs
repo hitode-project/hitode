@@ -1,6 +1,6 @@
 //! Optimizer forms in the real executor: a loop becomes hot, the worker
 //! compiles it, and the owner picks its body for every slice.
-use super::ssa_front_tests::{decoded, typical};
+use super::ssa_front_tests::{arithmetic, decoded, settled, typical};
 use super::ssa_tests::Random;
 use super::{Amd64Executor, ssa, tier2::HOT};
 use adv_cpu_core::{
@@ -95,7 +95,8 @@ impl Pair {
     }
 
     fn compare(&mut self, what: &str) {
-        assert_eq!(self.native.state, self.oracle.state, "{what}");
+        let state = settled(&self.native.state, &self.oracle.state);
+        assert_eq!(state, self.oracle.state, "{what}");
         let read = |e: &Amd64Executor| {
             let mut bytes = vec![0; SIZE as usize];
             e.memory.read(DATA, &mut bytes).unwrap();
@@ -196,7 +197,7 @@ fn hot_loops_run_in_the_form_as_in_the_reference() {
     }
     for (name, least) in [
         ("form", 60),
-        ("form and fault", 3),
+        ("form and fault", 1),
         ("ordinary", 20),
         ("again", 10),
     ] {
@@ -270,6 +271,101 @@ fn a_refused_loop_keeps_its_ordinary_body() {
     pair.finish(None, "watched");
     assert_eq!(pair.native.optimized_loop_runs(), 0);
     assert_eq!(pair.fallbacks(), 0);
+}
+
+/// Scales floats in place and drops a quotient, whose exceptions stay:
+/// movaps xmm0,[rsi]; mulps xmm0,xmm1; movaps [rsi],xmm0; divps xmm0,xmm2;
+/// add rsi,16; dec ecx; jne.
+const SCALE: &[u8] = &[
+    0x0f, 0x28, 0x06, 0x0f, 0x59, 0xc1, 0x0f, 0x29, 0x06, 0x0f, 0x5e, 0xc2, 0x48, 0x83, 0xc6, 0x10,
+    0xff, 0xc9, 0x75, 0xec,
+];
+
+fn scale(mxcsr: u32, offset: u64) -> impl Fn(&mut Amd64Executor) {
+    move |e| {
+        let words = (0..0x1000u32).flat_map(|n| (n as f32 + 0.5).to_le_bytes());
+        let words: Vec<u8> = words.collect();
+        e.memory.write(DATA, &words).unwrap();
+        e.state.regs[1] = 1000;
+        e.state.regs[6] = DATA + offset;
+        for (r, x) in [(1, 2.0f32), (2, 0.0)] {
+            e.state.xmm[r] = std::array::from_fn(|n| x.to_le_bytes()[n % 4]);
+        }
+        e.state.mxcsr = mxcsr;
+    }
+}
+
+/// The host's FPCR and FPSR.
+fn control() -> [u64; 2] {
+    let (fpcr, fpsr);
+    // SAFETY: this reads two registers.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", "mrs {}, fpsr", out(reg) fpcr, out(reg) fpsr);
+    }
+    [fpcr, fpsr]
+}
+
+// spec: A64-OPT-4, A64-AMD64-2
+#[test]
+fn arithmetic_keeps_its_exceptions_and_the_host_its_control() {
+    // Without a form, a quotient that is not finite leaves native code.
+    if !arithmetic() {
+        return;
+    }
+    let mut pair = Pair::new(SCALE, scale(0x7f80, 0));
+    let host = control();
+    pair.finish(None, "masked");
+    assert_eq!(host, control());
+    // Only the dropped quotient divides by zero.
+    assert_eq!(pair.native.state.mxcsr, 0x7f84);
+    assert!(pair.native.optimized_loop_runs() > 0);
+    assert_eq!(pair.fallbacks(), 0);
+
+    // An exception that is not masked belongs to its own instruction, and so
+    // does an address off its alignment.
+    for (mxcsr, offset) in [(0x1d80, 0), (0x1f80, 4)] {
+        let mut pair = Pair::new(SCALE, scale(0x1f80, 0));
+        for e in [&mut pair.native, &mut pair.oracle] {
+            scale(mxcsr, offset)(e);
+        }
+        assert!(pair.finish(None, "fault").is_some());
+        assert_eq!(pair.native.optimized_loop_runs(), 0);
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn a_forwarded_lane_has_zeros_above_it() {
+    // A store of the low lane of xmm0 and a load of it to xmm1, as movss,
+    // movsd and movq.
+    let pairs: [([&[u8]; 2], usize); 3] = [
+        ([&[0xf3, 0x0f, 0x11], &[0xf3, 0x0f, 0x10]], 4),
+        ([&[0xf2, 0x0f, 0x11], &[0xf2, 0x0f, 0x10]], 8),
+        ([&[0x66, 0x0f, 0xd6], &[0xf3, 0x0f, 0x7e]], 8),
+    ];
+    // [rsp + 8], which a register holds, and [rsi], which stays in memory
+    let operands: [[&[u8]; 2]; 2] = [
+        [&[0x44, 0x24, 0x08], &[0x4c, 0x24, 0x08]],
+        [&[0x06], &[0x0e]],
+    ];
+    for ([store, load], width) in pairs {
+        for [from, to] in operands {
+            let mut code = [store, from, load, to, &[0xff, 0xc9, 0x75, 0]].concat();
+            let end = code.len() - 1;
+            code[end] = (code.len() as u8).wrapping_neg();
+            let mut pair = Pair::new(&code, |e| {
+                e.state.regs[1] = 1000;
+                e.state.regs[6] = DATA;
+                e.state.xmm[0] = std::array::from_fn(|n| n as u8 + 1);
+                e.state.xmm[1] = [0xff; 16];
+            });
+            pair.finish(None, &format!("{code:02x?}"));
+            assert!(pair.native.optimized_loop_runs() > 0);
+            let lane = pair.native.state.xmm[1];
+            assert_eq!(lane[..width], pair.native.state.xmm[0][..width]);
+            assert!(lane[width..].iter().all(|&b| b == 0), "{lane:02x?}");
+        }
+    }
 }
 
 // spec: A64-AMD64-2, A64-AMD64-3

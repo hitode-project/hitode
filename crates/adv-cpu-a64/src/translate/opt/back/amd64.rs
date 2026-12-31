@@ -12,9 +12,10 @@
 use super::inline::numeric;
 use super::{
     A, Arch, Asm, B, Emitter, End, FlagKind, Func, Host, Index, Label, Lsl, Narrow, Op, Record,
-    Reg, Source, T, Target, Type, U, VMem, VSize, VecOp, VecUnary, W, X, alloc, bic, branch_only,
-    flags, ldr, mem_size, mem_type, movz, offset_of, orr, scalar_size, select, stp, stp_v, str,
-    str_narrow, str_reg, vldr, vstr, vstr_reg, with_x_index,
+    Reg, Source, T, Target, Type, U, VMem, VSize, Value, VecOp, VecUnary, W, X, alloc, bic,
+    branch_only, dfloat, flags, fp_float, ldr, mem_size, mem_type, movz, offset_of, orr,
+    scalar_size, select, sfloat, stp, stp_v, str, str_narrow, str_reg, vfloat, vfloat_2d, vldr,
+    vstr, vstr_reg, with_x_index,
 };
 use crate::translate::opt::recovery::{self, FlagExpr, FlagSelect, IrRecord, Location, Recipe};
 use crate::translate::opt::verify::verify;
@@ -55,6 +56,9 @@ pub(crate) struct Lowered64 {
     pub sites: Vec<Site64>,
     /// 16-byte cells below the owner's SP while the body runs.
     pub spill_cells: usize,
+    /// Whether the body may set a bit of FPSR. The owner must then hold the
+    /// guest's control in FPCR with every exception masked, and keep FPSR.
+    pub status: bool,
 }
 
 const STATE: Reg = Reg::new(28);
@@ -77,7 +81,7 @@ pub(crate) fn lower_amd64(
     features: HostFeatures,
     config: Amd64Config,
 ) -> Option<Lowered64> {
-    if func.arch != Arch::Amd64 || verify(func).is_err() || !admitted(func) {
+    if func.arch != Arch::Amd64 || verify(func).is_err() || !admitted(func, features) {
         return None;
     }
     let selected = select::select(func, &[]);
@@ -101,7 +105,9 @@ pub(crate) fn lower_amd64(
         asm = e.asm;
         asm.rewind();
     };
+    let ops = selected.blocks.iter().flat_map(|b| &b.insts);
     Some(Lowered64 {
+        status: ops.into_iter().any(|(_, op)| reports(op)),
         words,
         sites,
         spill_cells: allocation.spill_cells,
@@ -109,7 +115,7 @@ pub(crate) fn lower_amd64(
 }
 
 /// Whether every part of the form has an AMD64 lowering.
-fn admitted(func: &Func) -> bool {
+fn admitted(func: &Func, features: HostFeatures) -> bool {
     func.head_exit.is_none()
         && func.slice.is_none()
         && func.domain_guards.is_empty()
@@ -119,10 +125,10 @@ fn admitted(func: &Func) -> bool {
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .all(|(_, op)| lowers(op))
+            .all(|(_, op)| lowers(op, features))
 }
 
-fn lowers(op: &Op) -> bool {
+fn lowers(op: &Op, features: HostFeatures) -> bool {
     match *op {
         Op::Constant(..)
         | Op::Snapshot(_)
@@ -152,6 +158,10 @@ fn lowers(op: &Op) -> bool {
         Op::Flags {
             kind, width, prior, ..
         } => produces(kind, width) && (prior.is_some() || !reads_prior(kind)),
+        // The host rounds, flushes and reports as the guest only with AFP.
+        Op::Fp32(..) | Op::SseFp64(..) | Op::SsePackedFp { .. } => {
+            features.contains(HostFeatures::AFP)
+        }
         // Packed integer operations raise no exception and read no MXCSR.
         Op::Vec(op, ..) => op != VecOp::LessF64,
         Op::VecUnary(op, _) => !matches!(
@@ -163,6 +173,20 @@ fn lowers(op: &Op) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether the host's operation may set a bit of FPSR.
+fn reports(op: &Op) -> bool {
+    use crate::encode::Same;
+    let saturates = matches!(
+        op,
+        Op::Vec(
+            VecOp::Pack(..)
+                | VecOp::Same(Same::Sqadd | Same::Uqadd | Same::Sqsub | Same::Uqsub, ..),
+            ..
+        )
+    );
+    op.floating() || saturates
 }
 
 fn produces(kind: FlagKind, width: u8) -> bool {
@@ -233,7 +257,7 @@ impl Emitter<'_> {
                 let folded = matches!(op, Op::Test { .. })
                     && result.is_some_and(|v| branch_only[v.0 as usize]);
                 let shared = result.is_some_and(|v| allocation.shared[v.0 as usize]);
-                if !folded && !shared {
+                if !folded && !shared && !self.masked(result, op) {
                     self.op(result, op);
                 }
             }
@@ -310,6 +334,28 @@ impl Emitter<'_> {
         }
         self.asm.bind(done);
         self.stack_frame(bytes, false);
+    }
+
+    /// Emits an SSE operation under the control that the owner has set, or
+    /// returns false. Its sticky flags gather in FPSR.
+    fn masked(&mut self, result: Option<Value>, op: Op) -> bool {
+        let (fp, a, b) = match op {
+            Op::Fp32(fp, a, b) | Op::SseFp64(fp, a, b) => (fp, a, b),
+            Op::SsePackedFp { op, a, b, .. } => (op, a, b),
+            _ => return false,
+        };
+        let result = result.expect("arithmetic has a result");
+        let (a, b, q) = (self.vr(a, A), self.vr(b, B), self.vd(result));
+        let fp = fp_float(fp);
+        self.asm.emit(match op {
+            Op::Fp32(..) => sfloat(fp, q, a, b),
+            Op::SsePackedFp { double: true, .. } => vfloat_2d(fp, q, a, b),
+            Op::SsePackedFp { .. } => vfloat(fp, true, q, a, b),
+            _ => dfloat(fp, q, a, b),
+        });
+        let loc = self.locations[result.0 as usize];
+        self.copy(loc, Host::Vector(q), self.func.ty(result));
+        true
     }
 
     /// Leaves the host address of the entry's frame in `FRAME`. RSP in the

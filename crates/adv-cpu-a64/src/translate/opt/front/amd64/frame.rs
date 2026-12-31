@@ -11,11 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 const REGISTERS: usize = 17;
 /// Those left to addresses and results between two instructions.
 const SCRATCH: usize = 3;
+/// The vector registers left beside the guest's sixteen and four results.
+const VECTORS: usize = 6;
 
 /// The promoted cells, and the accesses that go to them.
 #[derive(Debug, Default)]
 pub(super) struct Layout64 {
-    /// In order, each 1, 2, 4 or 8 bytes wide.
+    /// In order, each 1, 2, 4 or 8 bytes wide, or a vector's 16.
     pub cells: Vec<Frame64>,
     /// Whether an instruction writes each cell.
     pub written: Vec<bool>,
@@ -46,7 +48,11 @@ impl Layout64 {
         for (mut offset, mut left) in cells(&bytes, &cuts) {
             while left != 0 {
                 let width = 1 << left.min(8).ilog2();
-                split.push(Frame64 { offset, width });
+                split.push(Frame64 {
+                    offset,
+                    width,
+                    vector: false,
+                });
                 offset += i32::from(width);
                 left -= width;
             }
@@ -66,8 +72,28 @@ impl Layout64 {
         }
         groups.sort_by_key(|&(start, _, uses)| (std::cmp::Reverse(uses), start));
         let mut room = REGISTERS.saturating_sub(SCRATCH + used);
+        let mut vectors = VECTORS;
         let mut kept = BTreeSet::new();
         for (start, end, _) in groups {
+            let mut inside = accesses.iter().filter(|a| (start..end).contains(&a.offset));
+            // Vector registers keep a cell that only they load and store.
+            if inside.all(|a| a.vector && (a.offset, a.end()) == (start, end)) {
+                if vectors > 0 {
+                    vectors -= 1;
+                    kept.insert(start);
+                    split.retain(|c| !(start..end).contains(&c.offset));
+                    split.push(Frame64 {
+                        offset: start,
+                        width: (end - start) as u8,
+                        vector: true,
+                    });
+                }
+                continue;
+            }
+            let mut inside = accesses.iter().filter(|a| (start..end).contains(&a.offset));
+            if inside.any(|a| a.width == 16) {
+                continue;
+            }
             let inside: Vec<_> = (split.iter())
                 .filter(|c| (start..end).contains(&c.offset))
                 .collect();
@@ -77,6 +103,7 @@ impl Layout64 {
             }
         }
         split.retain(|c| kept.contains(&c.offset));
+        split.sort_by_key(|c| c.offset);
         let accesses: Vec<_> = (accesses.into_iter())
             .filter(|a| kept.contains(&a.offset))
             .collect();

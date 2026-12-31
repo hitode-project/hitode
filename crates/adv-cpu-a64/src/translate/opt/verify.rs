@@ -471,7 +471,8 @@ fn effects(func: &Func) -> Result<(), Error> {
             }
             pending = match op {
                 Op::Validate | Op::FpValidate { .. } => false,
-                op => pending || op.floating(),
+                // An AMD64 form masks every exception, so nothing fails later.
+                op => pending || op.floating() && func.arch == Arch::I386,
             };
         }
         if pending && matches!(block.end, End::Exit(_)) {

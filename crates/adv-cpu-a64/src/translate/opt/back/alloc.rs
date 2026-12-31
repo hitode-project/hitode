@@ -42,6 +42,8 @@ pub(super) struct Profile {
     shares: bool,
     /// Loads and stores may fail, and their record is read then.
     faults: bool,
+    /// Arithmetic never fails, since every exception is masked.
+    masked: bool,
 }
 
 impl Profile {
@@ -55,6 +57,7 @@ impl Profile {
             checks_inputs: false,
             shares: true,
             faults: recoverable,
+            masked: true,
         }
     }
 
@@ -75,6 +78,7 @@ impl Profile {
             checks_inputs: resident,
             shares: false,
             faults: true,
+            masked: false,
         }
     }
 }
@@ -239,7 +243,7 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
                 }
             }
             let access = matches!(op, Op::Load { .. } | Op::Store { .. });
-            if op.can_fail() && (profile.faults || !access) {
+            if op.can_fail() && (profile.faults || !access) && !(profile.masked && op.floating()) {
                 let record = match op {
                     Op::FrameDisjoint { record, .. } => *record,
                     _ => region,

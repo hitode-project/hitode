@@ -167,6 +167,7 @@ impl Front64<'_> {
                 self.write(b, x);
             }
             M::Cbw | M::Cwde | M::Cdqe | M::Cwd | M::Cdq | M::Cqo => self.accumulator(i.code()),
+            _ if i.condition_code() == ConditionCode::None => self.simd()?,
             _ => self.conditional(i.condition_code())?,
         }
         Some(())

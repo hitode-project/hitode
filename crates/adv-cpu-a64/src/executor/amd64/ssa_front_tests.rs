@@ -9,9 +9,11 @@ use crate::translate::front::amd64::{
 use crate::translate::opt::{
     back::amd64::Leave,
     front::amd64::{self, admission::Entry64},
-    ir::{BlockData, Func, Op},
+    ir::{BlockData, Func, Op, Type},
+    recovery::Location,
     verify::verify,
 };
+use adv_cpu_core::HostFeatures;
 use adv_cpu_core::amd64::{Access, Amd64State, Prot, SparseMemory};
 use std::collections::BTreeMap;
 
@@ -62,8 +64,28 @@ const TWO: &[(u8, u8)] = &[
     (0xc8, 0xcf),
 ];
 
+/// Second opcodes of vector instructions, which take a prefix for the type.
+const VECTOR: &[(u8, u8)] = &[
+    (0x10, 0x17),
+    (0x10, 0x11),
+    (0x28, 0x2b),
+    (0x50, 0x50),
+    (0x54, 0x5e),
+    (0x58, 0x5e),
+    (0x60, 0x76),
+    (0x70, 0x73),
+    (0x7e, 0x7f),
+    (0xc4, 0xc6),
+    (0xd1, 0xfe),
+];
+
 /// A random encoding, which may have no meaning.
 fn encoding(r: &mut Random) -> [u8; 24] {
+    let vector = r.below(3) == 0;
+    encoding_of(r, vector)
+}
+
+fn encoding_of(r: &mut Random, vector: bool) -> [u8; 24] {
     let mut out = [0; 24];
     let mut n = 0;
     let mut put = |byte| {
@@ -76,13 +98,20 @@ fn encoding(r: &mut Random) -> [u8; 24] {
     if r.below(8) == 0 {
         put(0x67);
     }
-    if r.below(3) == 0 {
+    if vector {
+        for prefix in [&[0x66][..], &[0xf2], &[0xf3], &[]][r.below(4)] {
+            put(*prefix);
+        }
+    } else if r.below(3) == 0 {
         put(0x66);
     }
     if r.below(3) != 0 {
         put(0x40 | r.below(16) as u8);
     }
-    let table = if r.below(3) == 0 {
+    let table = if vector {
+        put(0x0f);
+        VECTOR
+    } else if r.below(3) == 0 {
         put(0x0f);
         TWO
     } else {
@@ -113,9 +142,19 @@ fn linear(i: &Instruction, state: &Amd64State) -> Option<u64> {
     })
 }
 
-/// Whether every byte the instruction accesses is data.
+/// Whether the instruction faults off a multiple of 16.
+fn aligned(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    i.memory_size().size() == 16 && !matches!(i.mnemonic(), Movups | Movupd | Movdqu)
+}
+
+/// Whether the reference accesses nothing but data, without a fault.
 fn accessible(i: &Instruction, state: &Amd64State) -> bool {
-    let inside = |at: u64| DATA.contains(&at) && DATA.contains(&at.wrapping_add(7));
+    let inside = |at: u64| {
+        DATA.contains(&at)
+            && DATA.contains(&at.wrapping_add(15))
+            && (!aligned(i) || at.is_multiple_of(16))
+    };
     let stack = match i.mnemonic() {
         Mnemonic::Push => inside(state.regs[4].wrapping_sub(8)),
         Mnemonic::Pop => inside(state.regs[4]),
@@ -124,11 +163,73 @@ fn accessible(i: &Instruction, state: &Amd64State) -> bool {
     stack && linear(i, state).is_none_or(inside)
 }
 
+/// A vector of random bits or of floating-point numbers near the limits of
+/// their formats.
+fn lanes(r: &mut Random) -> [u8; 16] {
+    const SINGLE: [u32; 12] = [
+        0,
+        0x8000_0000,
+        1,
+        0x007f_ffff,
+        0x0080_0000,
+        0x3f80_0000,
+        0x3f80_0001,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_1234,
+        0x7f80_0001,
+    ];
+    const DOUBLE: [u64; 12] = [
+        0,
+        1 << 63,
+        1,
+        (1 << 52) - 1,
+        1 << 52,
+        0x3ff0_0000_0000_0000,
+        0x3ff0_0000_0000_0001,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0xfff8_0000_0000_1234,
+        0x7ff0_0000_0000_0001,
+    ];
+    let mut out: [u8; 16] = std::array::from_fn(|_| r.next() as u8);
+    match r.below(4) {
+        0 => {}
+        1 => {
+            for lane in out.as_chunks_mut::<4>().0 {
+                *lane = SINGLE[r.below(12)].to_le_bytes();
+            }
+        }
+        2 => {
+            for lane in out.as_chunks_mut::<8>().0 {
+                *lane = DOUBLE[r.below(12)].to_le_bytes();
+            }
+        }
+        // Ordinary numbers, whose results round.
+        _ => {
+            let single = r.below(2) == 0;
+            for lane in out.chunks_exact_mut(if single { 4 } else { 8 }) {
+                let n = (r.next() >> 40) as f64 / 3.0 - 1e6;
+                if single {
+                    lane.copy_from_slice(&(n as f32).to_le_bytes());
+                } else {
+                    lane.copy_from_slice(&n.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn state(r: &mut Random) -> Amd64State {
     let mut state = Amd64State::new(CODE);
     state.rflags = 0x202 | r.next() & 0x8d5;
     state.regs = std::array::from_fn(|_| r.value());
-    state.xmm = std::array::from_fn(|_| std::array::from_fn(|_| r.next() as u8));
+    state.xmm = std::array::from_fn(|_| lanes(r));
+    // Every exception masked, any rounding, flushing and sticky flags.
+    state.mxcsr = 0x1f80 | r.next() as u32 & 0xe07f;
     state.regs[4] = DATA.start + 0x8000 + r.below(0x1000) as u64;
     state
 }
@@ -141,7 +242,10 @@ struct Fuzz {
 
 impl Fuzz {
     fn new(r: &mut Random) -> Self {
-        let memory = data(r);
+        let mut memory = data(r);
+        for at in DATA.step_by(16).filter(|at| at % 64 < 32) {
+            memory.write(at, &lanes(r)).unwrap();
+        }
         let mut other = SparseMemory::new(32);
         for (at, len, prot) in [
             (DATA.start, DATA.end - DATA.start, Prot::RW),
@@ -193,11 +297,35 @@ impl Fuzz {
     }
 }
 
+/// `state` with the reference's reading of a subnormal number divided by
+/// zero. It reports both exceptions, and a host with AFP only the division,
+/// in every native tier.
+pub(super) fn settled(state: &Amd64State, expected: &Amd64State) -> Amd64State {
+    const DENORMAL: u32 = 2;
+    const DIVISION: u32 = 4;
+    let mut state = state.clone();
+    if state.mxcsr & expected.mxcsr & DIVISION != 0 {
+        state.mxcsr |= expected.mxcsr & DENORMAL;
+    }
+    state
+}
+
 /// Compares the parts that these forms change, and then the rest.
 fn same(state: &Amd64State, expected: &Amd64State, from: &Amd64State, f: &Func, what: &str) {
-    let parts = |s: &Amd64State| (s.rip, s.rflags, s.regs);
+    let state = &settled(state, expected);
+    let parts = |s: &Amd64State| (s.rip, s.rflags, s.regs, s.mxcsr);
     let context = || format!("{what}\nfrom {:x?}\n{f:?}", parts(from));
     assert_eq!(parts(state), parts(expected), "{}", context());
+    for r in 0..16 {
+        let bits = |s: &Amd64State| u128::from_le_bytes(s.xmm[r]);
+        let (left, right) = (bits(state), bits(expected));
+        assert!(
+            left == right,
+            "xmm{r} {left:032x} {right:032x}\nfrom {:x?}\n{}",
+            from.xmm.map(u128::from_le_bytes),
+            context()
+        );
+    }
     assert!(state == expected, "{}", context());
 }
 
@@ -207,7 +335,10 @@ fn aim(r: &mut Random, code: &mut [u8], state: &mut Amd64State) {
     let Some(from) = linear(&i, state) else {
         return;
     };
-    let to = DATA.start + 0x100 + r.below(0x7000) as u64;
+    let mut to = DATA.start + 0x100 + r.below(0x7000) as u64;
+    if aligned(&i) {
+        to &= !15;
+    }
     let by = to.wrapping_sub(from);
     match i.memory_segment() {
         Register::FS => state.fs_base = state.fs_base.wrapping_add(by),
@@ -226,25 +357,51 @@ fn aim(r: &mut Random, code: &mut [u8], state: &mut Amd64State) {
     }
 }
 
-// spec: A64-OPT-3, A64-FLAG-3
-#[test]
-fn random_encodings_match_the_reference() {
-    let mut r = Random(0x5eed_0006);
+type Seen = BTreeMap<(String, u32, bool), u32>;
+
+fn missing<'a>(
+    seen: &Seen,
+    needed: impl IntoIterator<Item = (&'a str, &'a [u32], &'a [bool])>,
+) -> Vec<(&'a str, u32, bool)> {
+    let mut missing = Vec::new();
+    for (names, widths, memory) in needed {
+        for name in names.split_whitespace() {
+            for (&width, &memory) in widths
+                .iter()
+                .flat_map(|w| memory.iter().map(move |m| (w, m)))
+            {
+                if !seen.contains_key(&(name.to_string(), width, memory)) {
+                    missing.push((name, width, memory));
+                }
+            }
+        }
+    }
+    missing
+}
+
+const BOTH: &[bool] = &[false, true];
+const REGISTER: &[bool] = &[false];
+const MEMORY: &[bool] = &[true];
+
+/// Runs `count` random instructions with a lowering. Returns those seen, by
+/// name, bytes of the destination, and the use of memory.
+fn random_encodings(seed: u64, vector: bool, count: u32) -> Seen {
+    let mut r = Random(seed);
     let mut fuzz = Fuzz::new(&mut r);
-    let mut seen: BTreeMap<(String, u32, bool), u32> = BTreeMap::new();
-    let mut built = 0;
-    while built < 16_000 {
-        let mut code = encoding(&mut r);
+    let mut seen = Seen::new();
+    let mut run = 0;
+    while run < count {
+        let mut code = encoding_of(&mut r, vector);
         let mut from = state(&mut r);
         aim(&mut r, &mut code, &mut from);
         let i = decode(&code, CODE);
         if i.is_invalid() || !accessible(&i, &from) {
             continue;
         }
-        let Some(f) = amd64::build(&[i]) else {
+        let Some(f) = built(i) else {
             continue;
         };
-        built += 1;
+        run += 1;
         let what = format!("{:?} {:02x?}", i.code(), &code[..i.len()]);
         let mut expected = from.clone();
         fuzz.step(&code[..i.len()], &mut expected);
@@ -259,7 +416,7 @@ fn random_encodings_match_the_reference() {
             n => amd64::optimized(&[i], n == 1).expect("a lowering"),
         };
         fuzz.check(&f, &from, &expected, 1, &what);
-        if built % 64 == 0 || i.op0_kind() == OpKind::Memory {
+        if run % 64 == 0 || i.op0_kind() == OpKind::Memory {
             fuzz.compare_memory(&what);
         }
         let width = if i.op0_kind() == OpKind::Register {
@@ -272,33 +429,63 @@ fn random_encodings_match_the_reference() {
             .entry((format!("{:?}", i.mnemonic()), width, memory))
             .or_default() += 1;
     }
-    let mut missing = Vec::new();
-    let mut need = |names: &str, widths: &[u32], memory: &[bool]| {
-        for name in names.split(' ') {
-            for &width in widths {
-                for &memory in memory {
-                    if !seen.contains_key(&(name.to_string(), width, memory)) {
-                        missing.push((name.to_string(), width, memory));
-                    }
-                }
-            }
-        }
-    };
-    let both = [false, true];
-    need(
-        "Mov Add Sub And Or Xor Adc Sbb Cmp Test Inc Dec Neg Not Shl Shr Sar Mul Imul",
-        &[1, 2, 4, 8],
-        &both,
-    );
-    need("Movzx Movsx", &[2, 4, 8], &both);
-    need("Movsxd", &[8], &both);
-    need("Rol Ror Bt", &[4, 8], &both);
-    need("Sete Setg Setb Setp", &[1], &both);
-    need("Cmove Cmovg Cmovb Cmovs", &[2, 4, 8], &both);
-    need("Lea Bswap", &[4, 8], &[false]);
-    need("Push", &[8], &both);
-    need("Pop Xchg", &[8], &[false]);
-    assert_eq!(missing, []);
+    seen
+}
+
+// spec: A64-OPT-3, A64-FLAG-3
+#[test]
+fn random_encodings_match_the_reference() {
+    let seen = random_encodings(0x5eed_0006, false, 16_000);
+    let needed = [
+        (
+            "Mov Add Sub And Or Xor Adc Sbb Cmp Test Inc Dec Neg Not Shl Shr Sar Mul Imul",
+            &[1, 2, 4, 8][..],
+            BOTH,
+        ),
+        ("Movzx Movsx", &[2, 4, 8], BOTH),
+        ("Movsxd", &[8], BOTH),
+        ("Rol Ror Bt", &[4, 8], BOTH),
+        ("Sete Setg Setb Setp", &[1], BOTH),
+        ("Cmove Cmovg Cmovb Cmovs", &[2, 4, 8], BOTH),
+        ("Lea Bswap", &[4, 8], REGISTER),
+        ("Push", &[8], BOTH),
+        ("Pop Xchg", &[8], REGISTER),
+    ];
+    assert_eq!(missing(&seen, needed), []);
+}
+
+// spec: A64-OPT-3, A64-OPT-4
+#[test]
+fn random_vector_encodings_match_the_reference() {
+    let seen = random_encodings(0x5eed_0062, true, 16_000);
+    let packed = "Pand Pandn Por Pxor Andps Andpd Andnps Andnpd Orps Orpd Xorps Xorpd \
+        Paddb Paddw Paddd Paddq Psubb Psubw Psubd Psubq Paddsb Paddsw Paddusb Paddusw \
+        Psubsb Psubsw Psubusb Psubusw Pcmpeqb Pcmpeqw Pcmpeqd Pcmpgtb Pcmpgtw Pcmpgtd \
+        Pminub Pmaxub Pminsw Pmaxsw Pavgb Pavgw Pmullw Pmulhw Pmulhuw Pmaddwd Pmuludq \
+        Psadbw Punpcklbw Punpcklwd Punpckldq Punpcklqdq Punpckhbw Punpckhwd Punpckhdq \
+        Punpckhqdq Unpcklps Unpcklpd Unpckhps Unpckhpd Packsswb Packssdw Packuswb Psllw \
+        Pslld Psllq Psrlw Psrld Psrlq Psraw Psrad Pshufd Pshufhw Pshuflw Shufps Shufpd \
+        Movups Movupd Movdqu Movaps Movapd Movdqa";
+    let mut needed = vec![
+        (packed, &[16][..], BOTH),
+        ("Pslldq Psrldq Movhlps Movlhps", &[16], REGISTER),
+        ("Movntps Movntpd Movntdq", &[16], MEMORY),
+        ("Movss Movd", &[4], MEMORY),
+        ("Movsd Movq", &[8], MEMORY),
+        ("Movlps Movlpd Movhps Movhpd", &[8], MEMORY),
+        ("Movss Movd Movsd Movq Pinsrw", &[16], BOTH),
+        ("Movd Pmovmskb Movmskps Movmskpd Pextrw", &[4], REGISTER),
+        ("Movq", &[8], REGISTER),
+    ];
+    if arithmetic() {
+        needed.push((
+            "Addps Addpd Subps Subpd Mulps Mulpd Divps Divpd \
+                Addss Subss Mulss Divss Addsd Subsd Mulsd Divsd",
+            &[16],
+            BOTH,
+        ));
+    }
+    assert_eq!(missing(&seen, needed), []);
 }
 
 // spec: A64-OPT-3, A64-OPT-6
@@ -331,7 +518,7 @@ fn random_traces_leave_where_the_reference_does() {
                 || i.is_jcc_short_or_near()
                     && (CODE..CODE + 0x100).contains(&i.near_branch_target())
                 || !left && !accessible(&i, &now)
-                || !i.is_jcc_short_or_near() && amd64::build(&[i]).is_none()
+                || !i.is_jcc_short_or_near() && built(i).is_none()
             {
                 continue;
             }
@@ -430,8 +617,7 @@ fn random_loop(r: &mut Random) -> (Vec<u8>, Vec<Instruction>) {
         let stack = matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop);
         let reads = !matches!(i.condition_code(), ConditionCode::None)
             || matches!(i.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb);
-        if !i.is_invalid() && !stack && (!reads || r.below(8) == 0) && amd64::build(&[i]).is_some()
-        {
+        if !i.is_invalid() && !stack && (!reads || r.below(8) == 0) && built(i).is_some() {
             parts.push(code[..i.len()].to_vec());
         }
     }
@@ -575,6 +761,50 @@ pub(super) fn decoded(bytes: &[u8]) -> Vec<Instruction> {
     insns
 }
 
+/// Whether arithmetic has a lowering: the host must round, flush and report
+/// as the guest does.
+pub(super) fn arithmetic() -> bool {
+    HostFeatures::get().contains(HostFeatures::AFP)
+}
+
+/// The form of one instruction, if this host lowers it.
+fn built(i: Instruction) -> Option<Func> {
+    let f = amd64::build(&[i])?;
+    let mut ops = f.blocks.iter().flat_map(|b| &b.insts);
+    let lowers = arithmetic() || !ops.any(|(_, op)| op.floating());
+    lowers.then_some(f)
+}
+
+/// A vector instruction on a slot, on [rsi + rcx * 4], on [r8] or between
+/// registers.
+fn typical_vector(r: &mut Random) -> Vec<u8> {
+    let (prefix, op): (&[u8], u8) = match r.below(16) {
+        // movss, movsd, movups, movaps, movq and movdqa, both ways
+        0 => (&[0xf3], 0x10 + r.below(2) as u8),
+        1 => (&[0xf2], 0x10 + r.below(2) as u8),
+        2 => (&[], 0x10 + r.below(2) as u8),
+        3 => (&[], 0x28 + r.below(2) as u8),
+        4 => (&[0xf3], 0x7e),
+        5 => (&[0x66], [0xd6, 0x6f, 0x7f][r.below(3)]),
+        // add, mul, sub and div of each type
+        6..13 if arithmetic() => (
+            [&[0xf3][..], &[0xf2], &[], &[0x66]][r.below(4)],
+            [0x58, 0x59, 0x5c, 0x5e][r.below(4)],
+        ),
+        // punpcklbw, paddusb, pxor, paddd
+        _ => (&[0x66], [0x60, 0xdc, 0xef, 0xfe][r.below(4)]),
+    };
+    let reg = (r.below(4) as u8) << 3;
+    let slot = if r.below(2) == 0 { 16 } else { 4 } * r.below(4) as u8;
+    let (rex, operand) = match r.below(6) {
+        0..3 => (0x40, vec![0x44 | reg, 0x24, slot]),
+        3 => (0x40, vec![0x04 | reg, 0x8e]),
+        4 => (0x41, vec![reg]),
+        _ => (0x40, vec![0xc0 | reg | r.below(4) as u8]),
+    };
+    [prefix, &[rex, 0x0f, op], &operand].concat()
+}
+
 /// An instruction of a stack-heavy loop: it addresses the frame, a stream
 /// that a counter indexes, or a pointer that a constant advances.
 pub(super) fn typical(r: &mut Random) -> Vec<u8> {
@@ -582,7 +812,8 @@ pub(super) fn typical(r: &mut Random) -> Vec<u8> {
     let wide = [0x40, 0x48][r.below(2)];
     let op = [0x8b, 0x89, 0x03, 0x01, 0x33, 0x3b, 0x8a, 0x88][r.below(8)];
     let slot = 4 * r.below(10) as u8 + r.below(8) as u8 / 7;
-    match r.below(12) {
+    match r.below(18) {
+        12.. => typical_vector(r),
         // [rsp + slot]
         0..4 => vec![wide, op, 0x44 | reg, 0x24, slot],
         // [rbp - 64 + slot], in the same frame
@@ -680,7 +911,16 @@ fn admitted_loops_stay_in_their_grants() {
             })
             .collect();
         // SAFETY: admission computed the grants from this state.
-        let left = unsafe { ssa::run(root, &mut fuzz.memory, &mut state, &grants, slice.fuel) };
+        let left = unsafe {
+            ssa::run(
+                root,
+                &mut fuzz.memory,
+                &mut state,
+                &grants,
+                slice.fuel,
+                HostFeatures::get(),
+            )
+        };
         let left = left.map(|(leave, left)| (leave, slice.fuel - left));
         assert_eq!(left, Some((leave, charged)), "{what}\n{:?}", form.func);
         same(&state, &expected, &from, &form.func, &what);
@@ -704,6 +944,18 @@ fn admitted_loops_stay_in_their_grants() {
                 "cells",
                 form.func.records.iter().any(|r| !r.frame.is_empty()),
             ),
+            (
+                "vector cells",
+                (form.func.records.iter().flat_map(|r| &r.frame)).any(
+                    |&(_, _, l)| matches!(l, Location::At(v) if form.func.ty(v) == Type::V128),
+                ),
+            ),
+            (
+                "arithmetic",
+                blocks
+                    .iter()
+                    .any(|b| b.insts.iter().any(|(_, op)| op.floating())),
+            ),
             ("counted", form.admission.counted()),
             ("again", slice.trips > 2),
             ("whole", leave == Leave::Exit && charged == slice.fuel),
@@ -715,6 +967,8 @@ fn admitted_loops_stay_in_their_grants() {
         ("loop accesses", 500),
         ("no loop access", 200),
         ("cells", 1000),
+        ("vector cells", 80),
+        ("arithmetic", if arithmetic() { 300 } else { 0 }),
         ("counted", 1200),
         ("again", 1000),
         ("whole", 500),
@@ -742,12 +996,32 @@ fn untouched_state_stays_in_the_owner() {
     assert_eq!(f.kept, u32::MAX);
 }
 
+// spec: A64-OPT-4
+#[test]
+fn arithmetic_needs_a_host_that_reports_as_the_guest() {
+    // addps xmm0, [rsi]; dec ecx; jne
+    let float = decoded(&[0x0f, 0x58, 0x06, 0xff, 0xc9, 0x75, 0xf9]);
+    // paddd xmm0, [rsi]; dec ecx; jne
+    let integer = decoded(&[0x66, 0x0f, 0xfe, 0x06, 0xff, 0xc9, 0x75, 0xf8]);
+    let compiled = |insns, features| ssa::Compiled::new(insns, 64, features).is_some();
+    assert!(!compiled(&float, HostFeatures::EMPTY));
+    assert!(compiled(&float, HostFeatures::AFP));
+    assert!(compiled(&integer, HostFeatures::EMPTY));
+}
+
 // spec: A64-OPT-3
 #[test]
 fn instructions_without_a_lowering_reject_the_form() {
     for bytes in [
+        // movq mm0, mm1
+        &[0x0f, 0x6f, 0xc1][..],
+        // rep movsd, a string of dwords
+        &[0xf3, 0xa5],
+        // sqrtss xmm0, xmm1; comisd xmm0, xmm1
+        &[0xf3, 0x0f, 0x51, 0xc1],
+        &[0x66, 0x0f, 0x2f, 0xc1],
         // lock add [rax], ecx
-        &[0xf0, 0x01, 0x08][..],
+        &[0xf0, 0x01, 0x08],
         // xchg [rax], ecx, which is locked without the prefix
         &[0x87, 0x08],
         // bt [rax], ecx, which selects a dword

@@ -89,8 +89,6 @@ struct Stream64 {
     at: Linear,
     width: u64,
     write: bool,
-    /// The alignment that the instruction requires.
-    align: u64,
     /// Loaded once before the loop, so that no store may reach it.
     entry: bool,
 }
@@ -111,6 +109,18 @@ pub(crate) struct Frame64 {
     /// From RSP at entry.
     pub offset: i32,
     pub width: u8,
+    /// Whether a vector register holds it.
+    pub vector: bool,
+}
+
+impl Frame64 {
+    pub fn ty(self) -> Type {
+        match self.width {
+            _ if self.vector => Type::V128,
+            8 => Type::I64,
+            _ => Type::I32,
+        }
+    }
 }
 
 /// The entry facts of a form. It is built once and never changes.
@@ -121,6 +131,8 @@ pub(crate) struct Admission64 {
     /// Whether an address depends on each fact. Others only bound a slice.
     facts: Vec<(Fact, bool)>,
     streams: Vec<Stream64>,
+    /// Addresses that instructions require to be multiples of 16.
+    aligned: Vec<Linear>,
     trip: Option<Trip64>,
     frame: Vec<Frame64>,
     /// RBP less RSP, where the form takes both to address one frame.
@@ -318,6 +330,8 @@ pub(super) struct FrameAccess {
     pub width: u8,
     /// Whether its address comes from RBP.
     pub pointer: bool,
+    /// Whether a vector register holds the bytes.
+    pub vector: bool,
 }
 
 /// The accesses of a form to its frame. RBP addresses it too if it is
@@ -327,13 +341,21 @@ pub(super) fn frame_accesses(func: &Func, pointer: Option<u64>) -> Vec<FrameAcce
     let mut finder = Finder::new(func, around.as_ref());
     let mut out = Vec::new();
     for &(_, op) in func.blocks.iter().flat_map(|b| &b.insts) {
-        let (addr, width, pc, store) = match op {
+        let (addr, width, pc, store, ty) = match op {
             Op::Load {
-                addr, width, pc, ..
-            } => (addr, width, pc, false),
+                addr,
+                width,
+                pc,
+                ty,
+                ..
+            } => (addr, width, pc, false, ty),
             Op::Store {
-                addr, width, pc, ..
-            } => (addr, width, pc, true),
+                addr,
+                width,
+                pc,
+                value,
+                ..
+            } => (addr, width, pc, true, func.ty(value)),
             _ => continue,
         };
         let Some(at) = finder.linear(addr).filter(|at| at.step == 0) else {
@@ -353,6 +375,7 @@ pub(super) fn frame_accesses(func: &Func, pointer: Option<u64>) -> Vec<FrameAcce
                 offset,
                 width,
                 pointer: through,
+                vector: ty == Type::V128,
             });
         }
     }
@@ -371,28 +394,30 @@ impl Admission64 {
         let around = find_loop(func);
         let mut finder = Finder::new(func, around.as_ref());
         let mut streams = Vec::<Stream64>::new();
+        let mut aligned = Vec::new();
         for (b, block) in func.blocks.iter().enumerate() {
-            for (i, &(_, op)) in block.insts.iter().enumerate() {
+            for &(_, op) in &block.insts {
                 let (addr, width, write) = match op {
                     Op::Load { addr, width, .. } => (addr, width, false),
                     Op::Store { addr, width, .. } => (addr, width, true),
+                    Op::Aligned { addr, .. } => {
+                        aligned.push(finder.linear(addr)?);
+                        continue;
+                    }
                     _ => continue,
                 };
-                let guarded = i.checked_sub(1).is_some_and(
-                    |i| matches!(block.insts[i].1, Op::Aligned { addr: a, .. } if a == addr),
-                );
                 let stream = Stream64 {
                     at: finder.linear(addr)?,
                     width: width.into(),
                     write,
-                    align: if guarded { 16 } else { 1 },
                     entry: b == 0,
                 };
                 add_stream(&mut streams, stream);
             }
         }
         let mut needed = vec![false; finder.facts.len()];
-        let mut work: Vec<_> = streams.iter().flat_map(|s| &s.at.terms).collect();
+        let addresses = streams.iter().map(|s| &s.at).chain(&aligned);
+        let mut work: Vec<_> = addresses.flat_map(|at| &at.terms).collect();
         while let Some((atom, _)) = work.pop() {
             if let Atom::Fact(i) = *atom
                 && !std::mem::replace(&mut needed[i], true)
@@ -408,6 +433,7 @@ impl Admission64 {
             count: count as u64,
             facts: finder.facts.into_iter().zip(needed).collect(),
             streams,
+            aligned,
             trip,
             frame,
             frame_pointer,
@@ -471,14 +497,16 @@ impl Admission64 {
         if trips == 0 {
             return None;
         }
+        let aligned = |at: &Linear| {
+            values.first(at).is_multiple_of(16) && (trips == 1 || at.step.is_multiple_of(16))
+        };
+        if !self.aligned.iter().all(aligned) {
+            return None;
+        }
         let mut spans = Vec::with_capacity(self.streams.len());
         for s in &self.streams {
             let first = values.first(&s.at);
             let last = first.wrapping_add(s.at.step.wrapping_mul(trips - 1));
-            let aligned = |n: u64| n.is_multiple_of(s.align);
-            if !aligned(first) || trips > 1 && !aligned(s.at.step) {
-                return None;
-            }
             spans.push(first.min(last)..first.max(last) + s.width);
         }
         let mut grants: Vec<_> = (self.streams.iter().zip(&spans))
@@ -559,8 +587,6 @@ fn add_stream(streams: &mut Vec<Stream64>, new: Stream64) {
         let same = s.at.terms == new.at.terms
             && s.at.step == new.at.step
             && s.entry == new.entry
-            && s.align == new.align
-            && new.align == 1
             && !new.entry;
         let from = new.at.offset.wrapping_sub(s.at.offset) as i64;
         let touches = from <= s.width as i64 && from >= -(new.width as i64);

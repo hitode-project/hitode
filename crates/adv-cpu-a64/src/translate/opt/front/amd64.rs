@@ -11,6 +11,7 @@ use crate::translate::opt::recovery::{IrRecord, Location, Recipe, UpperBank};
 pub(crate) mod admission;
 mod frame;
 mod integer;
+mod simd;
 #[cfg(test)]
 mod tests;
 
@@ -23,8 +24,8 @@ struct State64 {
     regs: [Value; 16],
     xmm: [Value; 16],
     flags: Value,
-    /// The promoted cells of the frame, whose narrow values may have other
-    /// bits above the cell.
+    /// The promoted cells of the frame. Narrow values in general registers
+    /// may have other bits above the cell.
     frame: Vec<Value>,
 }
 
@@ -166,6 +167,9 @@ fn promoted(insns: &[Instruction], layout: &Layout64) -> Option<Func> {
 /// lowering. `leased` promises that no access of the form can fail.
 pub(crate) fn optimized(insns: &[Instruction], leased: bool) -> Option<Func> {
     let mut func = build(insns)?;
+    // Only admission can promise where an aligned access is.
+    let mut ops = func.blocks.iter().flat_map(|b| &b.insts);
+    let leased = leased && !ops.any(|(_, op)| matches!(op, Op::Aligned { .. }));
     super::passes::run_amd64(&mut func, leased).then_some(func)
 }
 
@@ -239,7 +243,7 @@ impl<'a> Front64<'a> {
         for cell in &layout.cells {
             let rsp = front.state.regs[4];
             let addr = front.int_imm(IntOp::Add, rsp, cell.offset as i64 as u64);
-            let value = front.load_bytes(word(cell.width), cell.width, addr);
+            let value = front.load_bytes(cell.ty(), cell.width, addr);
             front.state.frame.push(value);
         }
         Some(front)
@@ -255,7 +259,7 @@ impl<'a> Front64<'a> {
         }
         self.func.param(block, Type::Flags);
         for cell in &self.layout.cells {
-            self.func.param(block, word(cell.width));
+            self.func.param(block, cell.ty());
         }
         block
     }
@@ -445,6 +449,20 @@ impl<'a> Front64<'a> {
         let Some(cells) = self.layout.find(pc, false, width) else {
             return self.load_bytes(ty, width, addr);
         };
+        if let [(i, 0)] = cells[..]
+            && self.layout.cells[i].vector
+        {
+            return self.state.frame[i];
+        }
+        if ty == Type::V128 {
+            let whole = self.gather(word(width), cells);
+            return self.bits(ty, whole);
+        }
+        self.gather(ty, cells)
+    }
+
+    /// The value that general cells hold, each some bytes from its start.
+    fn gather(&mut self, ty: Type, cells: Vec<(usize, u8)>) -> Value {
         let mut whole = None;
         for (i, from) in cells {
             let mut part = self.state.frame[i];
@@ -485,6 +503,17 @@ impl<'a> Front64<'a> {
         let i = &self.insns[self.index];
         let (pc, next) = (i.ip(), i.next_ip());
         if let Some(cells) = self.layout.find(pc, true, width) {
+            if let [(i, 0)] = cells[..]
+                && self.layout.cells[i].vector
+            {
+                self.state.frame[i] = self.low(width, value);
+                return;
+            }
+            let value = if self.func.ty(value) == Type::V128 {
+                self.bits(word(width), value)
+            } else {
+                value
+            };
             for (i, from) in cells {
                 let mut part = value;
                 if from != 0 {

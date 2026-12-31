@@ -2,11 +2,12 @@
 //! outside its linked code, for registers alone or under a lease of the
 //! direct view that covers every access. No linked code, branch table or
 //! shadow slot ever names such a body.
-use super::{abi, shadow::Runtime};
+use super::{abi, fp, shadow::Runtime};
 use crate::{
     asm::Asm,
     translate::{
         front::amd64::Instruction,
+        lower::fp_state,
         opt::{
             back::amd64::{Amd64Config, Leave, lower_amd64},
             front::amd64::{
@@ -35,8 +36,17 @@ const PROBES: [u64; 3] = [u64::MAX, 1024, 256];
 /// A form that the compiler worker built from immutable inputs.
 pub(super) struct Compiled {
     pub words: Vec<u32>,
+    entry: Entry,
+}
+
+/// What the owner checks before a slice. It never changes.
+struct Entry {
     admission: Admission64,
     count: u64,
+    /// The host features that the words were chosen for.
+    features: HostFeatures,
+    /// Whether the body needs every exception masked.
+    masked: bool,
 }
 
 /// A form in the code cache, tried when the owner meets its region.
@@ -45,8 +55,7 @@ pub(super) struct Installed {
     offset: usize,
     #[cfg(test)]
     len: usize,
-    admission: Admission64,
-    count: u64,
+    entry: Entry,
     /// Arrivals left to the ordinary body before the next attempt.
     skip: u32,
     refusals: u32,
@@ -64,11 +73,14 @@ pub(super) enum Attempt {
 impl Compiled {
     pub fn new(insns: &[Instruction], pointer: u64, features: HostFeatures) -> Option<Self> {
         let form = front::leased(insns, pointer)?;
-        Some(Self {
-            words: compile(&form.func, features)?,
+        let (words, masked) = compile(&form.func, features)?;
+        let entry = Entry {
             admission: form.admission,
             count: insns.len() as u64,
-        })
+            features,
+            masked,
+        };
+        Some(Self { words, entry })
     }
 
     pub fn install(self, offset: usize) -> Installed {
@@ -76,8 +88,7 @@ impl Compiled {
             offset,
             #[cfg(test)]
             len: self.words.len() * 4,
-            admission: self.admission,
-            count: self.count,
+            entry: self.entry,
             skip: 0,
             refusals: 0,
         }
@@ -110,7 +121,7 @@ impl Installed {
         }
         if let Some(charged) = self.slice(root + self.offset, memory, state, fuel) {
             self.refusals = 0;
-            return Attempt::Ran(charged.div_ceil(self.count));
+            return Attempt::Ran(charged.div_ceil(self.entry.count));
         }
         if !whole {
             return Attempt::Refused;
@@ -130,10 +141,19 @@ impl Installed {
         state: &mut Amd64State,
         fuel: u64,
     ) -> Option<u64> {
+        let Entry {
+            admission,
+            features,
+            masked,
+            ..
+        } = &self.entry;
+        if *masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
+            return None;
+        }
         let window = memory.aperture()?;
         let start = window.guest_base().0;
         let window = start..start.checked_add(window.width() as u64)?;
-        let probes = if self.admission.counted() { 1 } else { 3 };
+        let probes = if admission.counted() { 1 } else { 3 };
         for limit in &PROBES[..probes] {
             let entry = Entry64 {
                 regs: &state.regs,
@@ -147,7 +167,7 @@ impl Installed {
                     Some(u64::from_le_bytes(bytes))
                 },
             };
-            let slice = self.admission.admit(&entry, fuel, *limit)?;
+            let slice = admission.admit(&entry, fuel, *limit)?;
             if slice.fuel < LEAST {
                 return None;
             }
@@ -156,7 +176,7 @@ impl Installed {
                 .collect();
             // SAFETY: the words come from `wrap`, and admission computed
             // from this state what the slice's fuel lets the body access.
-            let left = unsafe { run(root, memory, state, &grants, slice.fuel) };
+            let left = unsafe { run(root, memory, state, &grants, slice.fuel, *features) };
             if let Some((leave, left)) = left {
                 debug_assert_ne!(leave, Leave::Deopt);
                 return Some(slice.fuel - left);
@@ -166,16 +186,26 @@ impl Installed {
     }
 }
 
-/// A function `(state, runtime, base, fuel) -> leave` at any address.
-pub(super) fn compile(func: &Func, features: HostFeatures) -> Option<Vec<u32>> {
+/// A function `(state, runtime, base, fuel) -> leave` at any address, and
+/// whether it may only run with every exception masked.
+pub(super) fn compile(func: &Func, features: HostFeatures) -> Option<(Vec<u32>, bool)> {
     let config = Amd64Config { recoverable: false };
-    Some(wrap(&lower_amd64(func, features, config)?.words))
+    let body = lower_amd64(func, features, config)?;
+    Some((wrap(&body.words, body.status), body.status))
 }
 
-pub(super) fn wrap(body: &[u32]) -> Vec<u32> {
+/// With `status` the body runs under the guest's FPCR, and what it adds to
+/// FPSR is the guest's.
+pub(super) fn wrap(body: &[u32], status: bool) -> Vec<u32> {
     let mut a = Asm::new();
     abi::enter_private(&mut a);
+    if status {
+        fp::preheader(&mut a, None);
+    }
     a.emit_all(body);
+    if status {
+        fp::restore(&mut a);
+    }
     abi::leave_private(&mut a);
     a.finish()
 }
@@ -186,20 +216,23 @@ pub(super) fn wrap(body: &[u32]) -> Vec<u32> {
 /// # Safety
 /// `root` must hold the words of [`wrap`]. `base` plus a guest address must
 /// be the host address of every byte the body accesses, and those bytes must
-/// stay the guest's own until this returns.
+/// stay the guest's own until this returns. `features` must be those the
+/// words were made for.
 pub(super) unsafe fn enter(
     root: usize,
     state: &mut Amd64State,
     base: usize,
     fuel: u64,
+    features: HostFeatures,
 ) -> (Leave, u64) {
-    let mut runtime = Runtime::slice(state, std::ptr::null(), HostFeatures::EMPTY);
+    let mut runtime = Runtime::slice(state, std::ptr::null(), features);
     // SAFETY: the caller vouches for the code and its accesses.
     let leave = unsafe {
         let entry: unsafe extern "C" fn(*mut Amd64State, *mut Runtime, usize, u64) -> u64 =
             std::mem::transmute(root);
         entry(state, &mut runtime, base, fuel)
     };
+    runtime.fp.fold(state);
     let leave = [Leave::Exit, Leave::Fuel, Leave::Deopt][leave as usize];
     (leave, runtime.remaining)
 }
@@ -216,7 +249,8 @@ pub(super) unsafe fn run(
     state: &mut Amd64State,
     grants: &[(Range<u64>, Access)],
     fuel: u64,
+    features: HostFeatures,
 ) -> Option<(Leave, u64)> {
     // SAFETY: the lease covers the grants, and execution is serial.
-    unsafe { memory.with_direct_lease(grants, |base| enter(root, state, base, fuel)) }
+    unsafe { memory.with_direct_lease(grants, |base| enter(root, state, base, fuel, features)) }
 }

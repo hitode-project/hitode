@@ -245,7 +245,7 @@ impl Native {
     }
 
     pub(super) fn place(&mut self, f: &Func) -> usize {
-        let words = ssa::compile(f, HostFeatures::get()).expect("an admitted form");
+        let (words, _) = ssa::compile(f, HostFeatures::get()).expect("an admitted form");
         self.append(&words)
     }
 
@@ -258,7 +258,7 @@ impl Native {
     /// The way a form without accesses left and the instructions it retired.
     fn run(&self, root: usize, state: &mut Amd64State, fuel: u64) -> (Leave, u64) {
         // SAFETY: `append` wrote a complete function that accesses no memory.
-        let (leave, left) = unsafe { ssa::enter(root, state, 0, fuel) };
+        let (leave, left) = unsafe { ssa::enter(root, state, 0, fuel, HostFeatures::get()) };
         (leave, fuel - left)
     }
 }
@@ -287,7 +287,16 @@ pub(super) fn run_leased(
     fuel: u64,
 ) -> (Leave, u64) {
     // SAFETY: the tests access nothing but the data.
-    let run = unsafe { ssa::run(root, memory, state, &[(DATA, Access::Write)], fuel) };
+    let run = unsafe {
+        ssa::run(
+            root,
+            memory,
+            state,
+            &[(DATA, Access::Write)],
+            fuel,
+            HostFeatures::get(),
+        )
+    };
     let (leave, left) = run.expect("the data is directly accessible");
     (leave, fuel - left)
 }
@@ -979,7 +988,7 @@ fn faulting(f: &Func, r: &mut Random) -> Option<Vec<u32>> {
     }
     let site = body.sites[r.below(body.sites.len())];
     body.words[site.offset / 4] = encode::b(site.resume as i32 - site.offset as i32);
-    Some(ssa::wrap(&body.words))
+    Some(ssa::wrap(&body.words, body.status))
 }
 
 // spec: A64-OPT-5, A64-OPT-6, A64-OPT-7
@@ -1195,7 +1204,16 @@ fn frame_cells_start_from_the_stack_and_every_exit_writes_them() {
     let before = state.clone();
     let grant = [(DATA.start..DATA.end + 1, Access::Read)];
     // SAFETY: the grant is not mapped, so the form does not run.
-    let run = unsafe { ssa::run(root, &mut memory, &mut state, &grant, 8) };
+    let run = unsafe {
+        ssa::run(
+            root,
+            &mut memory,
+            &mut state,
+            &grant,
+            8,
+            HostFeatures::get(),
+        )
+    };
     assert_eq!((run, state), (None, before));
 }
 
