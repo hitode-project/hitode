@@ -151,6 +151,9 @@ pub(super) struct Iteration {
     pub stores: Vec<Store>,
     /// Dword results. The linear form is exact only below 2^31.
     pub narrow: Vec<Linear>,
+    /// Registers read by the latest instruction in the body that overwrites CF.
+    /// `DEC` preserves CF, so a stale scratch register must not leak into CF.
+    cf_depends: u32,
 }
 
 impl Iteration {
@@ -169,6 +172,7 @@ impl Iteration {
             accesses: vec![],
             stores: vec![],
             narrow: vec![],
+            cf_depends: 0,
         };
         for i in insns {
             it.step(i)?;
@@ -231,7 +235,7 @@ impl Iteration {
             .map(|a| &a.at)
             .chain(&self.narrow)
             .fold(0, |m, at| m | at.mask());
-        ((values | vectors | stored | addressed) & scratch == 0
+        ((values | vectors | stored | addressed | self.cf_depends) & scratch == 0
             && (stored | addressed) & 1 << counter == 0)
             .then_some(steps)
     }
@@ -427,6 +431,9 @@ impl Iteration {
                     -1
                 };
                 let sum = a.add(b, sign)?;
+                if matches!(i.mnemonic(), M::Add | M::Sub) {
+                    self.cf_depends = a.mask() | b.mask();
+                }
                 self.write(dst, Value::Linear(sum))
             }
             M::Or if i.op0_kind() == K::Register => {
@@ -441,6 +448,7 @@ impl Iteration {
                         _ => return None,
                     };
                 }
+                self.cf_depends = 0;
                 self.write(dst, Value::Bytes(a))
             }
             M::Shl if i.op0_kind() == K::Register && i.op1_kind() == K::Immediate8 => {
@@ -453,6 +461,9 @@ impl Iteration {
                 }
                 let mut shifted = [ZERO; 8];
                 shifted[bits / 8..].copy_from_slice(&value[..8 - bits / 8]);
+                if bits != 0 {
+                    self.cf_depends = value.iter().fold(0, |m, &id| m | self.depends[id as usize]);
+                }
                 self.write(dst, Value::Bytes(shifted))
             }
             _ => None,

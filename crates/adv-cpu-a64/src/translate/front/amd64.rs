@@ -1,7 +1,8 @@
 //! Long-mode superblocks have one guarded entry, forward joins and side exits.
 use adv_cpu_core::amd64::{SparseMemory, check_target};
 pub(crate) use iced_x86::{
-    Code, ConditionCode, Instruction, Mnemonic as M, OpKind as K, Register as R, RflagsBits,
+    Code, ConditionCode, FlowControl, Instruction, Mnemonic as M, OpKind as K, Register as R,
+    RflagsBits,
 };
 use iced_x86::{Decoder, DecoderOptions};
 

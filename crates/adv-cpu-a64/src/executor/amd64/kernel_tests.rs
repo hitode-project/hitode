@@ -866,6 +866,85 @@ fn a_loop_beyond_the_trace_limit_stays_whole_only_for_a_kernel() {
     assert_eq!((insns.len(), kernel.is_some()), (32, false));
 }
 
+// spec: A64-AMD64-1, A64-AMD64-3
+#[test]
+fn output_aliased_splat_and_dec_cf_scratch_do_not_match_kernels() {
+    // P1-1: a zero-step average filter that reloads its rounding splat from the
+    // output stream must not hoist that load across iterations.
+    let mut a = Code::default();
+    let e = [0, 2, 4, 6];
+    let o = [1, 3, 5, 7];
+    for k in 0..4 {
+        a.sse(LOAD, e[k], Mem(8, 2 * k as i32 - 3));
+        a.sse(LOAD, o[k], Mem(8, 2 * k as i32 - 2));
+    }
+    for k in 0..4 {
+        a.sse(PMADDUBSW, e[k], Mem(10, 16 + 16 * k as i32));
+        a.sse(PMADDUBSW, o[k], Mem(10, 16 + 16 * k as i32));
+    }
+    for v in [e, o] {
+        a.sse(PADDSW, v[0], Reg(v[2]));
+        a.sse(PADDSW, v[1], Reg(v[3]));
+        a.sse(PADDSW, v[0], Reg(v[1]));
+        a.sse(PADDSW, v[0], Mem(9, 0));
+        a.psraw7(v[0]);
+        a.sse(PACKUSWB, v[0], Reg(v[0]));
+    }
+    a.sse(PUNPCKLBW, e[0], Reg(o[0]));
+    a.sse(PAVGB, e[0], Mem(9, 0));
+    a.alu(ADD, 8, 11);
+    a.sse(STORE, e[0], Mem(9, 0));
+    a.dec32(RCX);
+    let (filter_code, _) = a.back(0x85);
+    let mut ef = make(&filter_code);
+    let (_, filter_kernel) = Kernel::discover(&mut ef.memory, G);
+    assert!(
+        filter_kernel.is_none(),
+        "splat loaded from output stream must decline kernel"
+    );
+
+    // P1-2: `DEC` preserves CF, so a scratch GPR read by `ADD` before being
+    // overwritten must not leave stale CF on the final compiled iteration.
+    let mut b = Code::default();
+    for k in 0..4 {
+        b.sse(LOAD, k, Mem(RSI, 16 * k as i32));
+        b.sse(STORE, k, Mem(RDI, 16 * k as i32));
+    }
+    b.lea(true, RSI, Mem(RSI, 64));
+    b.lea(true, RDI, Mem(RDI, 64));
+    // add r8, 1 (49 83 c0 01); mov r8, 0 (49 c7 c0 00 00 00 00)
+    b.bytes.extend([0x49, 0x83, 0xc0, 0x01]);
+    b.bytes.extend([0x49, 0xc7, 0xc0, 0, 0, 0, 0]);
+    b.dec32(RCX);
+    let (copy_code, _) = b.back(0x85);
+    let end = G + copy_code.len() as u64 - 1;
+    let mut ec = make(&copy_code);
+    assert!(
+        Kernel::discover(&mut ec.memory, G).1.is_none(),
+        "CF-dependent scratch GPR before DEC must decline kernel"
+    );
+    let mut oracle = make(&copy_code);
+    for exec in [&mut ec, &mut oracle] {
+        exec.state.regs[RSI as usize] = SRC;
+        exec.state.regs[RDI as usize] = DST;
+        exec.state.regs[RCX as usize] = 40;
+        exec.state.regs[8] = u64::MAX;
+        exec.state.rflags = 0x202;
+    }
+    while ec.state.rip != end {
+        assert_eq!(ec.dispatch(None), None);
+    }
+    while oracle.state.rip != end {
+        assert_eq!(
+            oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
+            None
+        );
+    }
+    assert_eq!(ec.state, oracle.state);
+    assert_eq!(ec.state.rflags & 1, 0);
+    compare_memory(&ec, &oracle, "dec_cf_scratch");
+}
+
 /// Columns of a filter loop inside a guest loop, so linked code rather than
 /// the owner arrives at the head.
 fn nested(case: &Case, outer: &[u8]) -> Vec<u8> {

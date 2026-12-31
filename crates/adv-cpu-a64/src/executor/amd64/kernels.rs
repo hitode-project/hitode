@@ -22,7 +22,7 @@ use crate::{
         Shift::Lsl,
         Size::{W, X},
     },
-    translate::front::amd64::{Instruction, K, M, gpr, trace, width},
+    translate::front::amd64::{FlowControl, Instruction, K, M, gpr, trace, width},
 };
 use adv_cpu_core::amd64::{Access, Amd64State, GuestVa, SparseMemory};
 use std::{arch::aarch64::*, ops::Range};
@@ -368,9 +368,14 @@ impl Matcher<'_> {
                 .all(|n| nodes[n as usize] == Node::Vector(register, first + 2 * n))
                 .then_some(Splat::Vector { register, first }),
             Node::Load(terms, at) => {
-                let same = (0..8).all(|n| nodes[n] == Node::Load(terms, at + 2 * n as i64));
+                let same = (0..8).all(|n| {
+                    at.checked_add(2 * n as i64)
+                        .is_some_and(|off| nodes[n] == Node::Load(terms, off))
+                });
                 let pointer = self.pointer(&terms, at)?;
-                (same && self.streams[pointer.stream].step == Linear::ZERO)
+                (same
+                    && self.streams[pointer.stream].step == Linear::ZERO
+                    && !self.streams[pointer.stream].write)
                     .then_some(Splat::Memory(pointer))
             }
             _ => None,
@@ -525,7 +530,10 @@ impl Kernel {
             let kernel = Self::detect(&insns);
             return (insns, kernel);
         }
-        if insns.len() < LONG_TRACE || insns.iter().any(Instruction::is_jcc_short_or_near) {
+        if insns.len() < LONG_TRACE
+            || insns.iter().any(Instruction::is_jcc_short_or_near)
+            || insns[insns.len() - 1].flow_control() != FlowControl::Next
+        {
             return (insns, None);
         }
         // Straight code runs into this next unit anyway, so watching its
@@ -553,6 +561,9 @@ impl Kernel {
             Some(floor) => floor.saturating_add(least - step),
             None => least,
         };
+        if self.latch.narrow && enough > u64::from(u32::MAX) {
+            return;
+        }
         let size = if self.latch.narrow { W } else { X };
         let mut a = Asm::new();
         let branch = |a: &mut Asm, cond: Option<Cond>, to: usize| {
@@ -721,7 +732,12 @@ impl Kernel {
             // Rows of one image touch the same pages. Extend a grant that
             // already covers the start or end of this span.
             let near = |a: &Range<u64>, b: &Range<u64>| {
-                a.start <= b.end.next_multiple_of(PAGE) && b.start <= a.end.next_multiple_of(PAGE)
+                b.end
+                    .checked_next_multiple_of(PAGE)
+                    .is_some_and(|end| a.start <= end)
+                    && a.end
+                        .checked_next_multiple_of(PAGE)
+                        .is_some_and(|end| b.start <= end)
             };
             if let Some((kept, _)) = to[..len].iter_mut().find(|(kept, _)| near(kept, span)) {
                 *kept = kept.start.min(span.start)..kept.end.max(span.end);
