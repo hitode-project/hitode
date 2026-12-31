@@ -92,7 +92,7 @@ jobs:
     name: Windows x64 development
     if: github.event_name != 'schedule'
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

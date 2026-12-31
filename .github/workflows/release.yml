@@ -1,6 +1,7 @@
 # Builds a version tag into a draft release: the macOS DMG, both iOS IPAs,
-# the signed Android APK, symbols, license texts, Wine source and checksums.
-# Each platform produces its own artifacts. Only the draft waits for all three.
+# the signed Android APK, the Windows installer and portable ZIP, symbols,
+# license texts, Wine source and checksums. Each platform produces its own
+# artifacts. Only the draft waits for all platforms.
 name: Release
 
 on:
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build, such as v0.2.3
+        description: Existing version tag (such as v0.3.6), or branch/ref for single-platform builds
         required: true
       platform:
         description: Platform to build
@@ -22,6 +23,7 @@ on:
           - macos
           - ios
           - android
+          - windows
 
 permissions:
   contents: read
@@ -59,10 +61,17 @@ jobs:
       - &check-version
         name: Check the tag against the workspace version
         run: |
-          # A suffix after the version, as in v0.2.3-ci.1, marks a trial run.
-          version="${TAG#v}"
-          grep -qx "version = \"${version%%-*}\"" Cargo.toml || { echo "Cargo.toml is not ${version%%-*}"; exit 1; }
-          test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "${version%%-*}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.platform || 'all' }}" != all && "$TAG" != v* ]]; then
+            base=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+            test -n "$base"
+            test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "$base"
+            version="$base-ci.${GITHUB_SHA:0:7}"
+          else
+            # A suffix after the version, as in v0.2.3-ci.1, marks a trial run.
+            version="${TAG#v}"
+            grep -qx "version = \"${version%%-*}\"" Cargo.toml || { echo "Cargo.toml is not ${version%%-*}"; exit 1; }
+            test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "${version%%-*}"
+          fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/dist"
       - &setup-xcode
@@ -365,8 +374,90 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-windows:
+    name: build (windows)
+    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'windows' }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+      CARGO_HOME: ${{ runner.temp }}\cargo
+    steps:
+      - *checkout-tag
+      - name: Check the tag against the workspace version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.platform || 'all' }}" != all && "$TAG" != v* ]]; then
+            base=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+            test -n "$base"
+            test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "$base"
+            version="$base-ci.${GITHUB_SHA:0:7}"
+          else
+            version="${TAG#v}"
+            grep -qx "version = \"${version%%-*}\"" Cargo.toml || { echo "Cargo.toml is not ${version%%-*}"; exit 1; }
+            test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "${version%%-*}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/dist"
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$RUST_TARGET"
+          rustc --version
+          cargo --version
+      - *setup-node
+      - name: Install the launcher's packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manager = (Get-Content -Raw apps/adv-launcher/package.json | ConvertFrom-Json).packageManager
+          npm install --global $manager
+          pnpm --dir apps/adv-launcher install --frozen-lockfile
+      - name: Build the Windows installer and portable archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+          $cargoHome = (Resolve-Path $env:CARGO_HOME).Path
+          $rustupHome = if ($env:RUSTUP_HOME) { (Resolve-Path $env:RUSTUP_HOME).Path } else { (Resolve-Path (Join-Path $env:USERPROFILE '.rustup')).Path }
+          $userHome = (Resolve-Path $env:USERPROFILE).Path
+          $workspace = (Resolve-Path $env:GITHUB_WORKSPACE).Path
+          $flags = @(
+            "--remap-path-prefix=$userHome=/user",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$workspace=/hitode"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+          Push-Location apps/adv-launcher
+          try {
+            pnpm tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $installers = @(Get-ChildItem -Path target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter 'Hitode_*_x64-setup.exe')
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one NSIS installer, found $($installers.Count)"
+          }
+          Copy-Item -Path $installers[0].FullName -Destination (Join-Path $dist "Hitode-$($env:VERSION)-windows-x64-setup.exe")
+          $exe = (Resolve-Path 'target/x86_64-pc-windows-msvc/release/adv-launcher.exe').Path
+          $zip = Join-Path $dist "Hitode-$($env:VERSION)-windows-x64-portable.zip"
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED, compresslevel=9); z.write(sys.argv[2], 'Hitode.exe'); z.close()" $zip $exe
+      - name: Scan the packages for private data
+        shell: pwsh
+        run: python tools/privacy/scan.py --artifacts (Join-Path $env:RUNNER_TEMP 'dist')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 14
+
   draft:
-    needs: [sign-android, build-ios, sign-macos]
+    needs: [sign-android, build-ios, sign-macos, build-windows]
     if: ${{ (inputs.platform || 'all') == 'all' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -389,7 +480,8 @@ jobs:
             cp "$RUNNER_TEMP"/artifacts/android/*-symbols.zip "$out/"
           fi
           cp "$RUNNER_TEMP"/artifacts/macos/* "$RUNNER_TEMP"/artifacts/macos-signed/* \
-            "$RUNNER_TEMP"/artifacts/ios/* "$RUNNER_TEMP"/artifacts/android-signed/* "$out/"
+            "$RUNNER_TEMP"/artifacts/ios/* "$RUNNER_TEMP"/artifacts/android-signed/* \
+            "$RUNNER_TEMP"/artifacts/windows/* "$out/"
           python3 tools/privacy/scan.py --artifacts "$out/Hitode-$version-android-arm64.apk" \
             "$out/Hitode-$version-licenses.zip"
           (cd "$out" && sha256sum Hitode-* wine-11.0.tar.xz > SHA256SUMS.txt && cat SHA256SUMS.txt)
