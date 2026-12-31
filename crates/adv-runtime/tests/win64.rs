@@ -972,6 +972,104 @@ mod launch {
         fs::remove_dir_all(root).unwrap();
     }
 
+    // spec: PROC-CREATE-6
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn a_win32_prefix_reports_its_refused_64_bit_child() {
+        isolated("launch::a_win32_prefix_reports_its_refused_64_bit_child_child");
+    }
+
+    // spec: PROC-CREATE-6
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn a_win32_prefix_reports_its_refused_64_bit_child_child() {
+        use adv_runtime::wine::session::SessionOptions;
+        let dist = wine::dist();
+        if dist.join("lib/wine/x86_64-windows").try_exists().unwrap() {
+            eprintln!("skipped: a unified Wine distribution runs 64-bit children");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("adv-refused64-{}", std::process::id()));
+        let game = root.join("game");
+        fs::create_dir_all(game.join("work")).unwrap();
+        compile("win64_family", "i686", &game.join("probe32.exe"));
+        compile("win64_family", "x86_64", &game.join("probe64.exe"));
+        let exe = game.join("probe32.exe");
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        for (args, refused) in [("32", None), ("64", Some(0))] {
+            let options = SessionOptions {
+                main_arguments: args.into(),
+                ..Default::default()
+            };
+            let mut session = host
+                .start(
+                    &config,
+                    adv_sync::WakeEvent::new().unwrap(),
+                    &options,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let stop = session.run(Instant::now() + Duration::from_secs(120));
+            let Stop::Exited(code) = stop else {
+                panic!("{args}: {stop:?}");
+            };
+            assert_eq!(code == 0, refused.is_none(), "{args}: exit {code}");
+            assert_eq!(session.frames_since_refused_child(), refused, "{args}");
+        }
+        // A disc's setup is a guest path, whose width only the server learns.
+        let options = SessionOptions {
+            program: Some(adv_runtime::wine::session::Program::new(
+                adv_runtime::wine::session::Image::Guest("probe64.exe".into()),
+            )),
+            ..Default::default()
+        };
+        let error = host
+            .start(
+                &config,
+                adv_sync::WakeEvent::new().unwrap(),
+                &options,
+                |_| Ok(()),
+            )
+            .err();
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(adv_runtime::wine::session::is_wide_image_error),
+            "{error:?}"
+        );
+        // The server serves one prefix for the life of its process.
+        let other = Config {
+            prefix: &root.join("prefix64"),
+            ..config
+        };
+        let error = host
+            .start(
+                &other,
+                adv_sync::WakeEvent::new().unwrap(),
+                &SessionOptions::default(),
+                |_| Ok(()),
+            )
+            .err()
+            .unwrap();
+        assert!(error.starts_with("restart_required:wine-prefix"), "{error}");
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]

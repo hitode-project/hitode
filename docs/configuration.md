@@ -314,6 +314,7 @@ Launcher defaults are [separate](#runtime).
 | `--exe` | Feature | Required unless `--program` is given. Also accepted positionally. |
 | `--wine` | Feature | Required: the Wine userland installation the game runs on |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
+| `--mono-dir` | Host path override | The Wine Mono in the prefix, then in the distribution. Takes a Wine Mono package or a folder of `wine-mono-*` packages |
 | `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional |
 | `--row-workers` | Feature | Automatic (up to 3). Accepts 0 (inline) to 64. |
 | `--no-row-batching` | Diagnostic | Absent. Row batching enabled. |

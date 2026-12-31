@@ -777,7 +777,11 @@ impl Host {
     pub(super) fn check(&self, config: &Config<'_>) -> Result<(), String> {
         if let Some(binding) = &self.binding {
             if binding.prefix != config.prefix || binding.dist != config.dist {
-                return Err("a Wine host uses one prefix and installation".into());
+                // The server serves one prefix for the life of its process.
+                return Err(
+                    "restart_required:wine-prefix: this process already runs another Wine prefix"
+                        .into(),
+                );
             }
             if Rc::strong_count(&binding.driver) != 1 {
                 return Err("a Wine session is already running".into());

@@ -16,6 +16,7 @@ fn inherit(parent: &Machine<Cpu>, machine: &mut Machine<Cpu>) {
     }
     copy::<Rc<RefCell<adv_nt::exception::StubGaps>>>(parent, machine);
     copy::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>(parent, machine);
+    copy::<super::wide::Refused>(parent, machine);
     copy::<Rc<RefCell<adv_nt::unix::Links>>>(parent, machine);
     copy::<adv_nt::journal::SharedJournal>(parent, machine);
 }
