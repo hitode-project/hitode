@@ -373,9 +373,13 @@ impl Process64 {
 
     pub fn tracks_store(&self, addr: u64, size: u64) -> bool {
         let end = addr.saturating_add(size);
+        // Views cannot overlap. Stop at the first preceding view that
+        // ends before this store, even when its start lies in a gap.
         self.views
-            .values()
-            .flat_map(|v| &v.files)
+            .range(..GuestVa(end))
+            .rev()
+            .take_while(|(base, view)| base.0 + view.length > addr)
+            .flat_map(|(_, view)| &view.files)
             .any(|b| b.at < end && addr < b.at + b.original.len() as u64)
     }
 
@@ -429,6 +433,12 @@ impl Process64 {
     /// stores are already published through store() and propagate().
     pub fn execute(&mut self, m: &mut Machine64, refresh_shared: bool) -> Result<Stop64, Status> {
         use adv_cpu::backend::SharedReadView;
+        // A new alias or writable page requires a map, commit or protection
+        // change. External writers still require a refresh on an owner switch.
+        let key = (m.vm.memory.id(), m.vm.memory.mapping_generation());
+        if !refresh_shared && self.unwatched == Some(key) {
+            return Ok(m.run_until_exit());
+        }
         let mut watched = BTreeMap::new();
         let mut external = Vec::new();
         for view in self.views.values() {
@@ -474,6 +484,7 @@ impl Process64 {
         for (id, offset, bytes) in external {
             self.update_views(&mut m.vm.memory, id, offset, &bytes)?;
         }
+        self.unwatched = watched.is_empty().then_some(key);
         if watched.is_empty() {
             return Ok(m.run_until_exit());
         }
@@ -550,7 +561,15 @@ mod tests {
             false,
         ));
         process.views.insert(base, view);
+        assert!(!process.tracks_store(base.0 - 1, 1));
+        assert!(process.tracks_store(base.0 - 1, 2));
+        assert!(process.tracks_store(base.0 + PAGE - 1, 1));
+        assert!(!process.tracks_store(base.0 + PAGE, 1));
+        process.execute(&mut machine, false).unwrap();
+        assert!(process.unwatched.is_some());
         file.write_all_at(b"updated", 0).unwrap();
+        process.execute(&mut machine, false).unwrap();
+        assert_eq!(read::<7>(&machine.vm.memory, base.0).unwrap(), [0; 7]);
         process.execute(&mut machine, true).unwrap();
         assert_eq!(&read::<7>(&machine.vm.memory, base.0).unwrap(), b"updated");
         assert!(process.view_writes(&machine.vm).unwrap().is_none());

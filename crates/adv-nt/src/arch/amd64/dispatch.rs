@@ -158,9 +158,9 @@ pub fn syscall(
     let result = (|| {
         let a = arguments(machine, count)?;
         if matches!(name, "NtReadFile" | "NtWriteFile" | "NtFlushBuffersFile")
-            && let Some(request) = file::prepare(env, &machine.vm.memory, name, &a)?
+            && let Some(action) = file::prepare(env, machine, process, name, &a)?
         {
-            return Ok(Action::File(Box::new(request)));
+            return Ok(action);
         }
         match name {
             "NtContinue" | "NtContinueEx" => {

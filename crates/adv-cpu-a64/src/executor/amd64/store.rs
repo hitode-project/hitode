@@ -1,5 +1,5 @@
-//! Publish complete units at a quiescent owner boundary. A code-generation
-//! change retires all direct links, return PCs and fault maps together.
+//! Publish complete units at a quiescent owner boundary. Code writes retire
+//! changed pages and every direct path into them before the next dispatch.
 use super::{
     abi,
     compile::{Compiler64, Job},
@@ -26,6 +26,7 @@ const DOMAIN: usize = 128 << 20;
 const CHUNK: usize = 8 << 20;
 
 enum Promotion {
+    MonoSha256,
     None,
     Counting { hits: u8, insns: Vec<Instruction> },
     Pending(u64),
@@ -134,6 +135,8 @@ pub(super) struct Store {
     // boxes keep them in place while the list grows.
     #[allow(clippy::vec_box)]
     kernels: Vec<Box<Kernel>>,
+    pages: FxHashMap<u64, (u64, Vec<u64>)>,
+    callers: FxHashMap<u64, Vec<u64>>,
     prefixes: FxHashMap<(u64, u64), usize>,
     incoming: FxHashMap<u64, Vec<Patch>>,
     sites: Vec<Site>,
@@ -170,6 +173,8 @@ impl Store {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.pages.clear();
+        self.callers.clear();
         self.prefixes.clear();
         self.counters.clear();
         self.ibt.fill(Target::default());
@@ -185,6 +190,40 @@ impl Store {
             cache.truncate(0)
         }
         self.kernels.clear();
+    }
+
+    // Mono emits and patches new code while its native runtime stays hot.
+    // A changed page retires its traces, then all traces which could reach
+    // them without returning to the dispatcher. The cache owns the retired
+    // bytes and their fault sites until the whole lease rolls over.
+    fn invalidate(&mut self, memory: &SparseMemory) {
+        let mut stale = Vec::new();
+        if let Some(page) = memory.single_code_change(self.identity.1) {
+            if let Some((_, users)) = self.pages.remove(&page) {
+                stale = users;
+            }
+        } else {
+            self.pages.retain(|&base, (version, users)| {
+                if memory.page_version(base) == Some(*version) {
+                    return true;
+                }
+                stale.append(users);
+                false
+            });
+        }
+        while let Some(rip) = stale.pop() {
+            if self.entries.remove(&rip).is_some()
+                && let Some(callers) = self.callers.remove(&rip)
+            {
+                stale.extend(callers);
+            }
+        }
+        self.ibt.fill(Target::default());
+        self.prefixes.clear();
+        self.soft.clear();
+        for f in &mut self.fibers {
+            *f = Fiber::new(f.bounds.clone())
+        }
     }
 
     pub fn ready(&self, memory: &SparseMemory, rip: u64) -> bool {
@@ -214,7 +253,9 @@ impl Store {
 
     fn drain(&mut self) {
         while let Some(result) = self.compiler.as_mut().and_then(Compiler64::poll) {
-            if result.identity != self.identity {
+            // A surviving ticket still owns the same watched instructions
+            // even if a write changed another page in this address space.
+            if result.identity.0 != self.identity.0 {
                 continue;
             }
             let Some(entry) = self.entries.get_mut(&result.rip) else {
@@ -274,7 +315,7 @@ impl Store {
         }
         if self.cache.is_none() {
             self.cache = fault_recovery::install_amd64(fault::redirect)
-                .and_then(|()| CodeCache::with_limit(CHUNK, CHUNK, CHUNK))
+                .and_then(|()| CodeCache::with_limit(CHUNK, DOMAIN, CHUNK))
                 .ok();
             self.unavailable = self.cache.is_none();
             self.cache.as_ref()?;
@@ -289,6 +330,8 @@ impl Store {
                 if let (Some(callee), Some(tail)) =
                     (self.entries.get(&leaf), self.entries.get(&continuation))
                 {
+                    self.callers.entry(leaf).or_default().push(rip);
+                    self.callers.entry(continuation).or_default().push(rip);
                     Some([counter, callee.counter, tail.counter])
                 } else {
                     // Only the first placement can defer. A changed target on
@@ -344,6 +387,15 @@ impl Store {
             cache.sync();
             return Some(());
         }
+        let last = insns.last().unwrap().next_ip().wrapping_sub(1);
+        for page in (rip >> 12)..=(last >> 12) {
+            let base = page << 12;
+            self.pages
+                .entry(base)
+                .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
+                .1
+                .push(rip);
+        }
         let candidate = tier2::candidate(&insns);
         if candidate && self.compiler.is_none() {
             self.compiler = Compiler64::new().ok();
@@ -352,7 +404,13 @@ impl Store {
         if candidate && self.compiler.is_some() {
             promotion = Promotion::Counting { hits: 0, insns };
         }
-        let waiting = matches!(promotion, Promotion::AwaitCall { .. });
+        if memory.mono_sha256_entry(rip, last.wrapping_sub(rip) + 1) {
+            promotion = Promotion::MonoSha256;
+        }
+        let waiting = matches!(
+            promotion,
+            Promotion::AwaitCall { .. } | Promotion::MonoSha256
+        );
         if counter == self.counters.len() {
             self.counters.push(0);
         }
@@ -378,6 +436,7 @@ impl Store {
             if l.target == rip && candidate {
                 continue;
             }
+            self.callers.entry(l.target).or_default().push(rip);
             let patch = Patch {
                 at: root + l.offset,
                 veneer: root + l.veneer,
@@ -385,12 +444,17 @@ impl Store {
             };
             // Keep the backedge with the owner until the call has its
             // counters. The retry links both old and new arrivals.
-            if let Some(target) = self.entries.get(&l.target)
-                && !matches!(target.promotion, Promotion::AwaitCall { .. })
-            {
-                link(cache, patch, target.body)
-            } else {
-                self.incoming.entry(l.target).or_default().push(patch)
+            match self.entries.get(&l.target) {
+                Some(Entry {
+                    promotion: Promotion::MonoSha256,
+                    ..
+                }) => {}
+                None
+                | Some(Entry {
+                    promotion: Promotion::AwaitCall { .. },
+                    ..
+                }) => self.incoming.entry(l.target).or_default().push(patch),
+                Some(target) => link(cache, patch, target.body),
             }
         }
         if !waiting && let Some(incoming) = self.incoming.remove(&rip) {
@@ -412,13 +476,27 @@ impl Store {
             return Run::Interpret;
         }
         let key = (memory.id(), memory.code_generation());
-        if self.identity != key {
+        if self.identity.0 != key.0 {
             self.clear();
-            self.identity = key
+        } else if self.identity.1 != key.1 {
+            self.invalidate(memory);
         }
+        self.identity = key;
         self.drain();
         let rip = state.rip;
         let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
+        if limit.is_none()
+            && matches!(
+                self.entries.get(&rip).map(|e| &e.promotion),
+                Some(Promotion::MonoSha256)
+            )
+            && memory
+                .mono_sha256_blocks(state)
+                .is_some_and(|left| left >= 64)
+        {
+            // Poll before taking another bounded batch at this entry.
+            return Run::Complete;
+        }
         let Some(entry) = self.entries.get_mut(&rip) else {
             return self.serial(memory, state, fuel);
         };
@@ -500,10 +578,12 @@ impl Store {
         }
         self.ibt.resize(SLOTS, Target::default());
         let entry = &self.entries[&rip];
-        self.ibt[rip as usize & (SLOTS - 1)] = Target {
-            rip,
-            body: entry.body,
-        };
+        if !matches!(entry.promotion, Promotion::MonoSha256) {
+            self.ibt[rip as usize & (SLOTS - 1)] = Target {
+                rip,
+                body: entry.body,
+            };
+        }
         let fiber = &mut self.fibers[self.current];
         let mut runtime = fiber.begin(
             state,
@@ -684,4 +764,48 @@ fn rollover_retires_old_targets_and_runs_the_new_body() {
     assert!(!store.ready(&memory, 4096));
     assert_eq!(store.ibt[0].body, 0);
     assert!(store.ready(&memory, 4098));
+}
+
+// spec: A64-AMD64-1
+#[cfg(test)]
+#[test]
+fn patching_a_cross_page_target_retires_its_callers_only() {
+    use adv_cpu_core::amd64::Prot;
+    let mut memory = SparseMemory::new(5);
+    memory.map_zeroed(0x1000, 0x5000, Prot::RWX.into()).unwrap();
+    for (from, to) in [(0x1000u64, 0x2000u64), (0x2000, 0x3ffe)] {
+        memory.write(from, &[0xe9]).unwrap();
+        memory
+            .write(from + 1, &((to - from - 5) as u32).to_le_bytes())
+            .unwrap();
+    }
+    memory.write(0x3ffe, &[0xb8, 1, 0, 0, 0, 0xcc]).unwrap();
+    memory.write(0x5000, &[0x90, 0xcc]).unwrap();
+    let mut store = Store::default();
+    let mut state = Amd64State::new(0);
+    for rip in [0x5000, 0x3ffe, 0x2000, 0x1000] {
+        state.rip = rip;
+        assert!(matches!(
+            store.run(&mut memory, &mut state, Some(1)),
+            Run::Complete
+        ));
+    }
+    let root = store.entries[&0x5000].root;
+    assert_eq!(state.regs[0], 1);
+    memory.write(0x4000, &[2]).unwrap();
+    state.rip = 0x5000;
+    assert!(matches!(
+        store.run(&mut memory, &mut state, Some(1)),
+        Run::Complete
+    ));
+    assert_eq!(store.entries[&0x5000].root, root);
+    assert_eq!(store.entries.len(), 1);
+    state.rip = 0x1000;
+    for _ in 0..3 {
+        assert!(matches!(
+            store.run(&mut memory, &mut state, Some(1)),
+            Run::Complete
+        ));
+    }
+    assert_eq!((state.rip, state.regs[0]), (0x4003, 513));
 }

@@ -31,6 +31,8 @@ Windows behavior is measured on Windows 11 with the ACP and locale under test.
 
 Required host text services follow WINE-UNIX-6 in interpreted and translated execution.
 
+On AMD64, Wine Mono 10.4.1's `SHA256Managed` can use the host SHA-256 implementation for a block-aligned prefix. The owner checks the complete `mscorlib` image and both JIT bodies with relocated operands masked. It watches the full bodies for changes and verifies the managed round constants on each batch. Each batch reads the guest input and updates the chaining state, byte count and input range. It also writes the last block and its expanded words to Mono's scratch arrays. Mono owns partial blocks, padding and the digest. Bounded stepping, a pending safepoint or an unmatched layout keeps the guest implementation.
+
 ### NAT-BODY-2 Performance counter body
 
 **Rule**: Bodies of `kernelbase.dll!QueryPerformanceCounter`, `ntdll.dll!RtlQueryPerformanceCounter` and `ntdll.dll!NtQueryPerformanceCounter` MUST use the system call's counter computation and machine clock. They MUST write the counter and return what Windows returns. Inaccessible outputs MUST produce the status or exception Windows produces.
@@ -69,6 +71,8 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 
 **Rule**: Hot functions that complete without waits, thread switches or guest calls MUST bind as direct bodies under A64-CALL-2. Service bodies MAY change host state, such as server objects, queues and file positions, but MUST NOT read guest registers or schedule threads. Each binding MUST declare its calling convention, argument bytes and result registers.
 **Verification**: Test
+
+On AMD64, consecutive direct bodies retain the running thread and its quantum. Reentry checks the remaining deadline and frontend interrupt. Calls that write to tracked section views still take the guest path.
 
 | Group | Service functions |
 |---|---|

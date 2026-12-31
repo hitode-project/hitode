@@ -303,6 +303,12 @@ impl Session64 {
         path: &Path,
         bytes: &[u8],
     ) -> Result<(), String> {
+        if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("mscorlib.dll"))
+        {
+            self.machine.vm.memory.bind_mono_bcl(bytes);
+        }
         if path.parent() != Some(&self.fronts.modules) {
             return Ok(());
         }
@@ -546,17 +552,23 @@ impl Session64 {
         Ok(())
     }
 
-    pub(super) fn handle_thunk(&mut self, id: u32) -> Result<bool, String> {
+    pub(super) fn handle_direct(&mut self, id: u32) -> Result<bool, String> {
         let entry = self.machine.state.rip - 1;
         // Native bodies can write directly into the sparse memory. Run the
         // guest implementation when a destination needs view store traps.
         let regs = &self.machine.state.regs;
-        if let Some(&guest) = self.fronts.direct.get(&entry)
-            && self.process.tracks_store(regs[1], regs[8].max(40))
-        {
+        let Some(&guest) = self.fronts.direct.get(&entry) else {
+            return Ok(false);
+        };
+        if self.process.tracks_store(regs[1], regs[8].max(40)) {
             self.machine.state.rip = guest.0;
             return Ok(true);
         }
+        self.machine.dispatch_host_call(id)
+    }
+
+    pub(super) fn handle_thunk(&mut self, id: u32) -> Result<bool, String> {
+        let entry = self.machine.state.rip - 1;
         if entry == self.fronts.register.0 {
             let r = self.machine.state.regs;
             self.machine.state.regs[0] = u64::from(adv_nt::dispatch::amd64::win32k::register(

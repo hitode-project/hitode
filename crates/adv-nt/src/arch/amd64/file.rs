@@ -44,7 +44,7 @@ pub struct Request {
 }
 
 enum Operation {
-    Read(usize),
+    Read { len: usize, ahead: bool },
     Write(Vec<u8>),
     Flush,
 }
@@ -58,8 +58,72 @@ pub struct Target {
     cursor: Rc<Cell<i64>>,
 }
 
+// A single, forward-only read window per process. The worker does all
+// data I/O. Never reuse bytes across opens or a change to the file.
+#[derive(PartialEq)]
+struct Stamp {
+    size: libc::off_t,
+    modified: (libc::time_t, libc::c_long),
+    changed: (libc::time_t, libc::c_long),
+}
+
+fn stamp(fd: i32) -> Option<Stamp> {
+    // SAFETY: the server or the worker retains fd throughout fstat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return None;
+    }
+    Some(Stamp {
+        size: stat.st_size,
+        modified: (stat.st_mtime, stat.st_mtime_nsec),
+        changed: (stat.st_ctime, stat.st_ctime_nsec),
+    })
+}
+
+// Read only after a full transfer. A speculative short read or error
+// must not change the result, event or file position of this request.
+fn read_ahead(file: &File, start: i64, len: usize) -> Option<(Stamp, Vec<u8>)> {
+    let before = stamp(file.as_raw_fd())?;
+    let extra = (before.size - start).clamp(0, 128 * 1024) as usize;
+    if extra < len {
+        return None;
+    }
+    let mut bytes = vec![0; extra];
+    if file.read_at(&mut bytes, start as u64).ok()? != extra || stamp(file.as_raw_fd())? != before {
+        return None;
+    }
+    Some((before, bytes))
+}
+
+struct ReadWindow {
+    cursor: Rc<Cell<i64>>,
+    offset: i64,
+    used: usize,
+    revision: (u64, u64, u64),
+    stamp: Stamp,
+    bytes: Vec<u8>,
+}
+
+impl ReadWindow {
+    fn next(&mut self, fd: i32, cursor: &Rc<Cell<i64>>, offset: i64, len: usize) -> Option<&[u8]> {
+        if !Rc::ptr_eq(cursor, &self.cursor)
+            || offset != self.offset
+            || offset != cursor.get()
+            || file::probe_revision() != self.revision
+            || stamp(fd)? != self.stamp
+        {
+            return None;
+        }
+        let bytes = self.bytes.get(self.used..self.used + len)?;
+        self.used += len;
+        self.offset += len as i64;
+        Some(bytes)
+    }
+}
+
 #[derive(Default)]
 pub struct Completion {
+    ahead: Option<(Stamp, Vec<u8>)>,
     status: Status,
     count: usize,
     end: Option<i64>,
@@ -78,10 +142,12 @@ impl Completion {
 
 pub(super) fn prepare(
     env: &mut Env<'_>,
-    mem: &SparseMemory,
+    machine: &mut Machine64,
+    process: &mut Process64,
     name: &str,
     a: &Args,
-) -> Result<Option<Request>, Error> {
+) -> Result<Option<Action>, Error> {
+    let mem = &mut machine.vm.memory;
     let handle = a[0] as u32;
     let flush = name == "NtFlushBuffersFile";
     if !flush && (a[2] != 0 || a[3] != 0) {
@@ -125,7 +191,25 @@ pub(super) fn prepare(
         Operation::Flush
     } else if read {
         output(mem, a[5], len)?;
-        Operation::Read(len)
+        let ahead = (4096..=16384).contains(&len)
+            && a[1] == 0
+            && fd.access & 6 == 0
+            && fd.options & 0x808 == 0; // buffered, without FILE_RANDOM_ACCESS
+        let at = offset.unwrap_or_else(|| state.position.get());
+        if ahead
+            && let Some(bytes) = env
+                .ext
+                .try_get_mut::<ReadWindow>()
+                .and_then(|r| r.next(fd.fd, &state.position, at, len))
+        {
+            state.position.set(at + len as i64);
+            process.write_guest(mem, a[5], bytes)?;
+            process.write_guest(mem, io, &0u32.to_le_bytes())?;
+            process.write_guest(mem, io + 8, &(len as u64).to_le_bytes())?;
+            machine.state.regs[0] = 0;
+            return Ok(Some(Action::Resume));
+        }
+        Operation::Read { len, ahead }
     } else {
         if mem.check(a[5], len, Access::Read).is_err() {
             return Err(file::invalid_write_buffer(env, a[1] as u32));
@@ -161,7 +245,7 @@ pub(super) fn prepare(
     } else {
         0
     };
-    Ok(Some(Request {
+    Ok(Some(Action::File(Box::new(Request {
         descriptor,
         offset,
         operation,
@@ -173,7 +257,7 @@ pub(super) fn prepare(
             buffer: a[5],
             cursor: state.position.clone(),
         },
-    }))
+    }))))
 }
 
 fn retain(env: &mut Env<'_>, handle: u32) -> Result<u32, Error> {
@@ -206,7 +290,7 @@ impl Request {
                     done.status = file::flush_fd(descriptor.as_raw_fd(), 1);
                     return done;
                 }
-                Operation::Read(len) => {
+                Operation::Read { len, ahead } => {
                     let mut bytes = vec![0; len];
                     descriptor.read_at(&mut bytes, offset as u64).map(|n| {
                         if n == 0 && len != 0 {
@@ -214,6 +298,9 @@ impl Request {
                         }
                         bytes.truncate(n);
                         done.bytes = Some(bytes);
+                        if ahead && n == len {
+                            done.ahead = read_ahead(&descriptor, offset + n as i64, len);
+                        }
                         (offset, n)
                     })
                 }
@@ -316,6 +403,16 @@ impl Target {
             self.cursor.set(end);
             if let Some(bytes) = result.bytes {
                 process.write_guest(mem, self.buffer, &bytes)?;
+                if let Some((stamp, bytes)) = result.ahead {
+                    env.ext.insert(ReadWindow {
+                        cursor: self.cursor.clone(),
+                        offset: end,
+                        used: 0,
+                        revision: file::probe_revision(),
+                        stamp,
+                        bytes,
+                    });
+                }
             } else {
                 self.written(env, mem, process, &result)?;
             }
@@ -329,4 +426,43 @@ impl Target {
         }
         Ok(result.status)
     }
+}
+
+// spec: NT-FILE-1, WINE-SYS-3
+#[cfg(test)]
+#[test]
+fn sequential_reads_follow_one_open_and_discard_changed_data() {
+    let path = std::env::temp_dir().join(format!("adv-ahead-{}", std::process::id()));
+    let file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all_at(&[1; 4096], 4096).unwrap();
+    file.write_all_at(&[2; 4096], 8192).unwrap();
+    let fd = file.as_raw_fd();
+    let cursor = Rc::new(Cell::new(4096));
+    let (stamp, bytes) = read_ahead(&file, 4096, 4096).unwrap();
+    let mut window = ReadWindow {
+        cursor: cursor.clone(),
+        offset: 4096,
+        used: 0,
+        revision: file::probe_revision(),
+        stamp,
+        bytes,
+    };
+    assert!(
+        window
+            .next(fd, &Rc::new(Cell::new(4096)), 4096, 4096)
+            .is_none()
+    );
+    assert!(window.next(fd, &cursor, 8192, 4096).is_none());
+    assert_eq!(window.next(fd, &cursor, 4096, 4096).unwrap(), &[1; 4096]);
+    assert_eq!(cursor.get(), 4096);
+    cursor.set(8192);
+    file.set_len(8192).unwrap();
+    assert!(window.next(fd, &cursor, 8192, 4096).is_none());
+    assert!(read_ahead(&file, 8192, 4096).is_none());
 }

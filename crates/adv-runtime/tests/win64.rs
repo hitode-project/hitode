@@ -1326,7 +1326,7 @@ mod launch {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: WINE-SYS-4, WINE-SES-9, WINE-SES-12, NT-PROC-2
+    // spec: WINE-SYS-4, WINE-SES-9, WINE-SES-12, NT-PROC-2, NT-FILE-1, NAT-BODY-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn managed_threads(host: &mut Host, config: &Config<'_>) {
         use adv_runtime::wine::session::{Image, Program, SessionOptions};
@@ -1343,6 +1343,24 @@ mod launch {
                     worker.Start();
                     if (!ready.WaitOne(5000)) return 1;
                     worker.Join();
+                    var bytes = new byte[16640];
+                    for (int i = 0; i < bytes.Length; ++i) bytes[i] = (byte)i;
+                    using (var h = new System.Security.Cryptography.SHA256Managed()) {
+                        var expected = "A9-D5-C9-8B-EF-D3-B5-E2-16-45-54-93-48-71-49-3C-" +
+                                       "BE-5A-BA-1B-27-9E-07-9C-04-A1-A5-51-AA-72-06-82";
+                        using (var s = new System.IO.MemoryStream(bytes, 3, 16391))
+                            if (BitConverter.ToString(h.ComputeHash(s)) != expected) return 2;
+                        if (BitConverter.ToString(h.ComputeHash(bytes, 3, 16391)) != expected) return 3;
+                        h.TransformBlock(bytes, 3, 17, null, 0);
+                        h.TransformFinalBlock(bytes, 20, 16374);
+                        if (BitConverter.ToString(h.Hash) != expected) return 4;
+                        using (var f = System.IO.File.Create(@"C:\probe.dat"))
+                            f.Write(bytes, 3, 16391);
+                        using (var f = System.IO.File.OpenRead(@"C:\probe.dat")) {
+                            if (BitConverter.ToString(h.ComputeHash(f)) != expected) return 5;
+                            if (f.Position != 16391 || f.ReadByte() != -1) return 6;
+                        }
+                    }
                     return 40 + IntPtr.Size;
                 }
             }

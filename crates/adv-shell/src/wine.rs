@@ -1398,7 +1398,6 @@ fn observe_session64_code_index(
     tracker: &Arc<Mutex<SessionCodeIndex>>,
     executed_start_rip: Option<u64>,
 ) {
-    let observed = session.observed_entries();
     let mut guard = tracker
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1412,6 +1411,17 @@ fn observe_session64_code_index(
     if image_limit == 0 {
         return;
     }
+    // IL methods run outside the main PE image and have no native RVAs
+    // to warm on the next launch.
+    if session
+        .process
+        .images
+        .view(session.process.image_base)
+        .is_some_and(|v| v.il_only && v.entry == v.base)
+    {
+        return;
+    }
+    let observed = session.observed_entries();
     let runtime_base = session.process.image_base.0;
     let runtime_end = runtime_base.saturating_add(image_limit);
     let is_exec_in_target = |addr: u64| -> bool {
