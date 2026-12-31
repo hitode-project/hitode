@@ -9,6 +9,7 @@
 mod pe64;
 mod resource;
 pub mod write;
+pub mod write64;
 
 use thiserror::Error;
 
