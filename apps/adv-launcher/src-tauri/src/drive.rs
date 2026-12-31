@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::redist::{components, win64};
 use tauri::{AppHandle, Manager};
@@ -414,21 +414,64 @@ fn user_temp_dirs(drive: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Serializes Wine environment cleanup/reset against background registry
+/// operations (such as save-sync capture) that run without an Activity lease.
+static WINE_ENV_ACCESS: RwLock<()> = RwLock::new(());
+
+/// Keeps the Wine prefix and drive C: intact while a background registry
+/// operation runs without an Activity lease.
+pub(crate) fn hold_wine_env() -> RwLockReadGuard<'static, ()> {
+    WINE_ENV_ACCESS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_wine_env_exclusive() -> RwLockWriteGuard<'static, ()> {
+    WINE_ENV_ACCESS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_upgrade_backup_name(entry_name: &str, backup: &str) -> bool {
+    if entry_name == backup {
+        return true;
+    }
+    let Some(suffix) = entry_name
+        .strip_prefix(backup)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && !suffix.starts_with('0')
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix.parse::<u64>().is_ok_and(|n| n >= 2)
+}
+
 /// What the win32 prefix of an earlier version was before it became win64.
 fn upgrade_backups(prefix: &Path) -> io::Result<Vec<PathBuf>> {
     let (Some(parent), Some(name)) = (prefix.parent(), prefix.file_name()) else {
         return Ok(Vec::new());
     };
-    let backup = format!("{}.win32", name.to_string_lossy());
+    let Some(name) = name.to_str() else {
+        return Ok(Vec::new());
+    };
+    let backup = format!("{name}.win32");
     if !real_directory(parent)? {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let numbered = name.to_string_lossy().starts_with(&format!("{backup}-"));
-        if (name == backup.as_str() || numbered) && entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        if file_name
+            .to_str()
+            .is_some_and(|candidate| is_upgrade_backup_name(candidate, &backup))
+        {
             out.push(entry.path());
         }
     }
@@ -677,13 +720,27 @@ pub(crate) fn apply_pending_reset(app: &AppHandle) {
     let _ = write_pending_reset(&data_dir, &[]);
 }
 
+fn clean_wine_serialized(
+    data_dir: &Path,
+    prefix: &Path,
+    drive: &Path,
+    targets: Vec<WineCleanupTarget>,
+    server_started: impl FnOnce() -> bool,
+) -> io::Result<(WineCleanupResult, bool)> {
+    let _guard = lock_wine_env_exclusive();
+    let started = server_started();
+    let result = clean_wine_in(data_dir, prefix, drive, targets, started)?;
+    Ok((result, started))
+}
+
 #[tauri::command]
 pub async fn wine_environment_status(app: AppHandle) -> Result<WineEnvironmentStatus, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let prefix = prefix_of(&app).map_err(|e| e.to_string())?;
     let drive = drive(&app).map_err(|e| e.to_string())?;
-    let server_started = adv_shell::wine_server_started();
     tauri::async_runtime::spawn_blocking(move || {
+        let _hold = hold_wine_env();
+        let server_started = adv_shell::wine_server_started();
         measure_wine_environment(&data_dir, &prefix, &drive, server_started)
             .map_err(|e| e.to_string())
     })
@@ -700,11 +757,16 @@ pub async fn clean_wine_environment(
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let prefix = prefix_of(&app).map_err(|e| e.to_string())?;
     let drive = drive(&app).map_err(|e| e.to_string())?;
-    let server_started = adv_shell::wine_server_started();
     tauri::async_runtime::spawn_blocking(move || {
         let _files = files;
-        let result = clean_wine_in(&data_dir, &prefix, &drive, targets, server_started)
-            .map_err(|e| e.to_string())?;
+        let (result, server_started) = clean_wine_serialized(
+            &data_dir,
+            &prefix,
+            &drive,
+            targets,
+            adv_shell::wine_server_started,
+        )
+        .map_err(|e| e.to_string())?;
         if server_started && !result.executed.is_empty() {
             adv_shell::wine_names_changed();
         }
@@ -719,8 +781,9 @@ pub async fn cancel_wine_reset(app: AppHandle) -> Result<WineEnvironmentStatus, 
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let prefix = prefix_of(&app).map_err(|e| e.to_string())?;
     let drive = drive(&app).map_err(|e| e.to_string())?;
-    let server_started = adv_shell::wine_server_started();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_wine_env_exclusive();
+        let server_started = adv_shell::wine_server_started();
         write_pending_reset(&data_dir, &[]).map_err(|e| e.to_string())?;
         measure_wine_environment(&data_dir, &prefix, &drive, server_started)
             .map_err(|e| e.to_string())
@@ -794,8 +857,20 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("external.bin"), vec![0u8; 999]).unwrap();
         seed_prefix(&prefix, &drive);
-        // The prefix from before an upgrade, and one that is not a backup.
-        for name in ["wine.win32", "wine.win32-2", "wine.win32x"] {
+        // The prefix from before an upgrade, and directories that are not
+        // generated backups (must never be counted or deleted).
+        for name in [
+            "wine.win32",
+            "wine.win32-2",
+            "wine.win32-10",
+            "wine.win32x",
+            "wine.win32-manual",
+            "wine.win32-2-copy",
+            "wine.win32-0",
+            "wine.win32-1",
+            "wine.win32-02",
+            "wine.win32-",
+        ] {
             fs::create_dir(data.join(name)).unwrap();
             fs::write(data.join(name).join("system.reg"), vec![0u8; 5]).unwrap();
         }
@@ -810,7 +885,7 @@ mod tests {
         }
 
         let status = measure_wine_environment(&data, &prefix, &drive, false).unwrap();
-        assert_eq!(status.temp_bytes, 30 + 40 + 70 + 20 + 2 * 5);
+        assert_eq!(status.temp_bytes, 30 + 40 + 70 + 20 + 3 * 5);
         assert_eq!(status.registry_bytes, 100 + 50 + 25);
         assert_eq!(status.windows_bytes, 200);
         assert_eq!(status.programs_bytes, 300 + 60);
@@ -847,8 +922,22 @@ mod tests {
         );
         assert!(cleaned.scheduled.is_empty());
         assert_eq!(cleaned.status.temp_bytes, 0);
-        assert!(!data.join("wine.win32").exists() && !data.join("wine.win32-2").exists());
-        assert!(data.join("wine.win32x").is_dir());
+        assert!(
+            !data.join("wine.win32").exists()
+                && !data.join("wine.win32-2").exists()
+                && !data.join("wine.win32-10").exists()
+        );
+        for kept in [
+            "wine.win32x",
+            "wine.win32-manual",
+            "wine.win32-2-copy",
+            "wine.win32-0",
+            "wine.win32-1",
+            "wine.win32-02",
+            "wine.win32-",
+        ] {
+            assert!(data.join(kept).is_dir(), "{kept} must be preserved");
+        }
         assert_eq!(cleaned.status.registry_bytes, 0);
         assert_eq!(cleaned.status.windows_bytes, 0);
         assert_eq!(cleaned.status.programs_bytes, 360);
@@ -906,6 +995,57 @@ mod tests {
         assert_eq!(after.programs_bytes, 0);
         assert_eq!(after.users_bytes, 80);
         assert!(after.pending_reset.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-LIB-12
+    #[test]
+    fn clean_wine_serialized_waits_for_registry_hold_and_rechecks_server_started() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root = unique_temp("serialized-race");
+        let data = root.join("data");
+        let prefix = data.join("wine");
+        let drive = prefix.join("drive_c");
+        seed_prefix(&prefix, &drive);
+
+        let started = Arc::new(AtomicBool::new(false));
+        let hold = hold_wine_env();
+
+        let data_c = data.clone();
+        let prefix_c = prefix.clone();
+        let drive_c = drive.clone();
+        let started_c = started.clone();
+        let cleaner = std::thread::spawn(move || {
+            clean_wine_serialized(
+                &data_c,
+                &prefix_c,
+                &drive_c,
+                vec![WineCleanupTarget::Temp, WineCleanupTarget::Registry],
+                || started_c.load(Ordering::Acquire),
+            )
+            .unwrap()
+        });
+
+        // Give the cleaner thread a moment to block on the exclusive guard while
+        // the simulated background registry read is still running with server_started=false.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(prefix.join("system.reg").is_file());
+        assert!(prefix.join("server/socket").is_file());
+
+        // Background registry read starts the Wine server and releases its hold.
+        started.store(true, Ordering::Release);
+        drop(hold);
+
+        let (result, observed_started) = cleaner.join().unwrap();
+        assert!(observed_started);
+        assert_eq!(result.executed, vec![WineCleanupTarget::Temp]);
+        assert_eq!(result.scheduled, vec![WineCleanupTarget::Registry]);
+        assert!(prefix.join("system.reg").is_file());
+        assert!(prefix.join("user.reg").is_file());
+        assert!(prefix.join("server/socket").is_file());
         let _ = fs::remove_dir_all(root);
     }
 }

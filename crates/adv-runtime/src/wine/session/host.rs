@@ -12,7 +12,10 @@ pub struct Host {
 
 struct Binding {
     prefix: PathBuf,
-    dist: Installation,
+    /// Installation whose links are currently provisioned in `drive`.
+    /// `None` while prefix preparation is in progress or after a partial
+    /// failure, forcing repair on the next session even if `dist` reverts.
+    dist: Option<Installation>,
     drive: PathBuf,
     driver: Rc<RefCell<Driver>>,
     booted: bool,
@@ -53,20 +56,23 @@ impl Host {
         if self
             .binding
             .as_ref()
-            .is_some_and(|binding| binding.drive == drive && binding.dist == dist)
+            .is_some_and(|binding| binding.drive == drive && binding.dist.as_ref() == Some(&dist))
         {
             Ok((config.prefix.to_owned(), drive, None))
         } else {
-            let (prefix, prepared, lock) = prefix(config, self.binding.is_some())?;
+            let owns_server = self.binding.is_some();
+            if let Some(binding) = &mut self.binding {
+                // Invalidate prepared state before mutating prefix links so a
+                // mid-prepare failure forces repair even if dist reverts.
+                binding.dist = None;
+                binding.seeded = false;
+                adv_nt::identity::forget_tables();
+                adv_wineserver::names_changed();
+            }
+            let (prefix, prepared, lock) = prefix(config, owns_server)?;
             if let Some(binding) = &mut self.binding {
                 binding.drive = drive;
-                if binding.dist != dist {
-                    // Links can lead to other files under the same names.
-                    adv_nt::identity::forget_tables();
-                    adv_wineserver::names_changed();
-                    binding.dist = dist;
-                    binding.seeded = false;
-                }
+                binding.dist = Some(dist);
             }
             Ok((prefix, prepared, Some(lock)))
         }
@@ -891,7 +897,7 @@ impl Host {
             let input = server.input_generation();
             self.binding = Some(Binding {
                 prefix: config.prefix.to_owned(),
-                dist: Installation::of(config.dist),
+                dist: Some(Installation::of(config.dist)),
                 drive: config
                     .drive
                     .map_or_else(|| config.prefix.join("drive_c"), Path::to_owned),
@@ -950,5 +956,127 @@ impl Drop for Lease {
         server.set_waker(Box::new(|| {}));
         driver.signals.clear();
         driver.mounts = Default::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-SES-10
+    #[test]
+    fn partial_hot_attach_failure_repairs_links_on_fallback() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wine::session::host::tests::partial_hot_attach_failure_child",
+                "--ignored",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "one in-process Wine server per test process"]
+    fn partial_hot_attach_failure_child() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("adv-hot-attach-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dist_i386 = root.join("dist-i386");
+        let dist_x64 = root.join("dist-x64");
+        let prefix_dir = root.join("prefix");
+
+        let make_dist = |dist: &Path, wide: bool, links_tsv: &str| {
+            let template = dist.join(TEMPLATE);
+            for dir in [MODULES, TEMPLATE, NLS] {
+                fs::create_dir_all(dist.join(dir)).unwrap();
+            }
+            fs::write(dist.join(MODULES).join("ntdll.dll"), b"i386").unwrap();
+            fs::copy(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../vendor/wine/nls/l_intl.nls"
+                ),
+                dist.join(NLS).join("l_intl.nls"),
+            )
+            .unwrap();
+            for hive in HIVES {
+                fs::write(
+                    template.join(hive),
+                    "WINE REGISTRY Version 2\n\n#arch=win64\n",
+                )
+                .unwrap();
+            }
+            fs::write(template.join("links.tsv"), links_tsv).unwrap();
+            if wide {
+                fs::create_dir_all(dist.join(MODULES64)).unwrap();
+                fs::write(dist.join(MODULES64).join("ntdll.dll"), b"x64").unwrap();
+            }
+        };
+
+        make_dist(&dist_i386, false, "");
+        // Valid x86_64 modules so `link_modules` mutates `system32`, followed by
+        // an invalid `links.tsv` so `link_template` fails mid-prepare.
+        make_dist(&dist_x64, true, "malformed-line-without-tab\n");
+
+        let base_cfg = Config {
+            dist: &dist_i386,
+            prefix: &prefix_dir,
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: None,
+            width: 640,
+            height: 480,
+            jit: false,
+            debug: "",
+            stdout: None,
+        };
+        let cfg_i386 = Config {
+            dist: &dist_i386,
+            ..base_cfg
+        };
+        let cfg_x64 = Config {
+            dist: &dist_x64,
+            ..base_cfg
+        };
+
+        let mut host = Host::default();
+        let (_, drive, lock) = host.prefix(&cfg_i386).unwrap();
+        let mut clock = adv_machine::Clock::real();
+        let wake = WakeEvent::new().unwrap();
+        let shared = host
+            .connect(
+                &cfg_i386,
+                &mut clock,
+                &wake,
+                adv_nt::file::volume::Mounts::default(),
+                lock,
+            )
+            .unwrap();
+        drop(shared);
+
+        // Hot-attach to x64 fails after `link_modules` has already linked system32/ntdll.dll.
+        assert!(host.prefix(&cfg_x64).is_err());
+        let sys32_ntdll = drive.join("windows/system32/ntdll.dll");
+        assert!(sys32_ntdll.is_symlink());
+
+        // Uninstall x64 so the stale link dangles, then revert to the original i386 dist.
+        fs::remove_dir_all(&dist_x64).unwrap();
+        assert!(!sys32_ntdll.exists());
+
+        // Next session on the original i386 dist must NOT skip repair.
+        let (_, _, lock) = host.prefix(&cfg_i386).unwrap();
+        assert!(lock.is_some());
+        assert!(sys32_ntdll.symlink_metadata().is_err());
+        assert_eq!(
+            fs::read_link(drive.join("windows/syswow64/ntdll.dll")).unwrap(),
+            dist_i386.join(MODULES).join("ntdll.dll")
+        );
+
+        drop(lock);
+        drop(host);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

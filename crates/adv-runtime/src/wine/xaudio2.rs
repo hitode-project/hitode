@@ -8,7 +8,7 @@ use adv_dx::xaudio2::{MODULES, Then};
 use adv_machine::{Env, Machine, Outcome};
 use adv_nt::process::{module_base, module_export};
 use std::path::Path;
-const ORIGINALS: [&str; 3] = [
+pub(super) const ORIGINALS: [&str; 3] = [
     "hitode_xaudio2_7.dll",
     "hitode_xaudio2_8.dll",
     "hitode_xaudio2_9.dll",

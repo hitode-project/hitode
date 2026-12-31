@@ -208,21 +208,47 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Give a new prefix the hives of `template`. `system.reg`, which tells
-/// that a prefix exists, comes last.
+/// Populate any missing hives from `template`, preserving and converting any
+/// existing hives (such as `user.reg` or `userdef.reg` when `system.reg` was
+/// removed). `system.reg`, which marks that a prefix exists, comes last.
 pub(super) fn create_hives(template: &Path, prefix: &Path) -> Result<(), String> {
     let system = read_template(template);
     for name in HIVES.iter().rev() {
         let target = prefix.join(name);
         let staged = prefix.join(format!(".{name}.new"));
-        let result = fs::read(template.join(name))
-            .map_err(|e| e.to_string())
-            .and_then(|hive| convert_hive(name, hive, system.as_deref()))
-            .and_then(|hive| {
-                write_synced(&staged, &hive)
-                    .and_then(|()| fs::rename(&staged, &target))
-                    .map_err(|e| e.to_string())
-            });
+        let existing = match target.symlink_metadata() {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => {
+                return Err(format!(
+                    "expected a regular registry hive at {}",
+                    target.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        };
+        let result = if existing {
+            fs::read(&target)
+                .map_err(|e| e.to_string())
+                .and_then(|hive| {
+                    if matches!(arch_line(&hive)?, (_, Some(PrefixArch::Win64))) {
+                        return Ok(());
+                    }
+                    let converted = convert_hive(name, hive, system.as_deref())?;
+                    write_synced(&staged, &converted)
+                        .and_then(|()| fs::rename(&staged, &target))
+                        .map_err(|e| e.to_string())
+                })
+        } else {
+            fs::read(template.join(name))
+                .map_err(|e| e.to_string())
+                .and_then(|hive| convert_hive(name, hive, system.as_deref()))
+                .and_then(|hive| {
+                    write_synced(&staged, &hive)
+                        .and_then(|()| fs::rename(&staged, &target))
+                        .map_err(|e| e.to_string())
+                })
+        };
         result.map_err(|e| format!("{}: {e}", target.display()))?;
     }
     Ok(())
@@ -778,12 +804,34 @@ fn exchange(prefix: &Path, dist: &Path, stage: PathBuf) -> Result<PathBuf, Strin
 /// The converted hives of an upgrade in place. Once this folder has its
 /// final name, the upgrade only goes forward.
 const JOURNAL: &str = ".hitode-win64";
+/// Marker file inside `JOURNAL` indicating that `system32` -> `syswow64` and
+/// shared-path restoration must run to completion before removing the journal.
+const FOLDERS_MARKER: &str = "folders";
 
 /// Upgrade the prefix and a drive that may lie outside it without copying the
 /// drive.
 fn upgrade_in_place(prefix: &Path, drive: &Path, dist: &Path) -> Result<(), String> {
     stage_in_place(prefix, drive, dist)?;
     finish_in_place(prefix, drive)
+}
+
+/// Record a resumable journal for hive-less directory migration before renaming
+/// `system32` to `syswow64`, so an interruption before shared directories are
+/// restored always resumes on the next start.
+fn stage_folders_in_place(prefix: &Path, drive: &Path) -> Result<(), String> {
+    let at = |path: &Path, e: io::Error| format!("{}: {e}", path.display());
+    let staged = prefix.join(format!("{JOURNAL}.new"));
+    if staged.symlink_metadata().is_ok() {
+        fs::remove_dir_all(&staged).map_err(|e| at(&staged, e))?;
+    }
+    let windows = system_folders(drive)?;
+    fold_syswow64(&windows).map_err(|e| at(&windows, e))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staged)
+        .map_err(|e| at(&staged, e))?;
+    write_synced(&staged.join(FOLDERS_MARKER), b"win64\n").map_err(|e| at(&staged, e))?;
+    fs::rename(&staged, prefix.join(JOURNAL)).map_err(|e| at(&staged, e))
 }
 
 fn stage_in_place(prefix: &Path, drive: &Path, dist: &Path) -> Result<(), String> {
@@ -816,12 +864,14 @@ fn stage_in_place(prefix: &Path, drive: &Path, dist: &Path) -> Result<(), String
     fs::rename(&staged, prefix.join(JOURNAL)).map_err(|e| at(&staged, e))
 }
 
-/// Finish what [`stage_in_place`] decided, after any interruption.
+/// Finish what [`stage_in_place`] or [`stage_folders_in_place`] decided,
+/// after any interruption.
 fn finish_in_place(prefix: &Path, drive: &Path) -> Result<(), String> {
     let journal = prefix.join(JOURNAL);
     let result = (|| {
-        // The journal keeps system.reg until the folders match it.
-        if journal.join("system.reg").exists() {
+        // The journal keeps `system.reg` or the `folders` marker until the
+        // system folders and shared directories are in place.
+        if journal.join("system.reg").exists() || journal.join(FOLDERS_MARKER).exists() {
             move_system32(&drive.join("windows"))?;
         }
         for name in HIVES.iter().rev() {
@@ -845,48 +895,76 @@ fn has_win32_folders(drive: &Path) -> bool {
     has("system32") && !has("syswow64")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpgradeState {
+    Done,
+    ResumeJournal,
+    FoldersOnly,
+    FullPrefix,
+}
+
+fn inspect_upgrade_state(prefix: &Path, drive: &Path) -> Result<UpgradeState, String> {
+    if prefix.join(JOURNAL).is_dir() {
+        return Ok(UpgradeState::ResumeJournal);
+    }
+    if prefix.join("system.reg").exists() {
+        if prefix_arch(prefix)? == PrefixArch::Win64 {
+            return Ok(UpgradeState::Done);
+        }
+        return Ok(UpgradeState::FullPrefix);
+    }
+    if has_win32_folders(drive) {
+        return Ok(UpgradeState::FoldersOnly);
+    }
+    Ok(UpgradeState::Done)
+}
+
 /// Make an existing prefix a win64 one before its server starts, on either
 /// kind of installation. A new prefix needs nothing.
 pub(super) fn upgrade(prefix: &Path, drive: Option<&Path>, dist: &Path) -> Result<(), String> {
+    upgrade_with_hook(prefix, drive, dist, || Ok(()))
+}
+
+fn upgrade_with_hook(
+    prefix: &Path,
+    drive: Option<&Path>,
+    dist: &Path,
+    before_lock: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let _process = super::PREFIX_ACCESS.lock().map_err(|e| e.to_string())?;
     let inside = prefix.join("drive_c");
     let drive = drive.unwrap_or(&inside);
-    let journal = prefix.join(JOURNAL).is_dir();
-    let hives = prefix.join("system.reg").exists();
-    if !journal
-        && if hives {
-            prefix_arch(prefix)? == PrefixArch::Win64
-        } else {
-            !has_win32_folders(drive)
-        }
-    {
+    if inspect_upgrade_state(prefix, drive)? == UpgradeState::Done {
         return Ok(());
     }
     if adv_wineserver::started() {
         return Err(adv_wineserver::Error::AlreadyStarted.to_string());
     }
+    before_lock()?;
     let _lock = fs::create_dir_all(prefix)
         .and_then(|()| offline_lock(prefix))
         .map_err(|e| format!("{}: {e}", prefix.display()))?;
-    if journal {
-        return finish_in_place(prefix, drive);
-    }
-    if !hives {
-        // Only the registry was reset; new hives will be win64 ones.
-        let windows = system_folders(drive)?;
-        let moved = fold_syswow64(&windows).and_then(|()| move_system32(&windows));
-        adv_wineserver::names_changed();
-        return moved.map_err(|e| format!("{}: {e}", windows.display()));
-    }
-    // Apple's file systems clone the tree, which costs no space.
-    if cfg!(target_vendor = "apple") && drive == inside {
-        let backup = unused(&backup_name(prefix)?);
-        match exchange(prefix, dist, backup) {
-            Ok(_) => return Ok(()),
-            Err(e) => eprintln!("Wine prefix: {e}; upgrading it in place"),
+    // Re-read journal, prefix arch, and directory state under the offline lock
+    // so another process finishing first cannot trigger a stale migration path.
+    match inspect_upgrade_state(prefix, drive)? {
+        UpgradeState::Done => Ok(()),
+        UpgradeState::ResumeJournal => finish_in_place(prefix, drive),
+        UpgradeState::FoldersOnly => {
+            stage_folders_in_place(prefix, drive)?;
+            finish_in_place(prefix, drive)
+        }
+        UpgradeState::FullPrefix => {
+            // Apple's file systems clone the tree, which costs no space.
+            if cfg!(target_vendor = "apple") && drive == inside {
+                let backup = unused(&backup_name(prefix)?);
+                match exchange(prefix, dist, backup) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => eprintln!("Wine prefix: {e}; upgrading it in place"),
+                }
+            }
+            upgrade_in_place(prefix, drive, dist)
         }
     }
-    upgrade_in_place(prefix, drive, dist)
 }
 
 /// The keys of a win64 `system.reg` that 64-bit programs see and its links do
@@ -1128,12 +1206,69 @@ mod tests {
         }
 
         // The registry was reset, so only the folders tell what the drive was.
+        // Verify resumable journal handles interruption after `system32 -> syswow64`
+        // rename and midway through shared-directory restoration.
+        type FolderInterrupt = fn(&Path);
+        let folder_interruptions: [FolderInterrupt; 3] = [
+            |_| {},
+            |windows| {
+                fs::rename(windows.join("system32"), windows.join("syswow64")).unwrap();
+            },
+            |windows| {
+                fs::rename(windows.join("system32"), windows.join("syswow64")).unwrap();
+                fs::create_dir_all(windows.join("system32")).unwrap();
+                fs::rename(
+                    windows.join("syswow64/spool"),
+                    windows.join("system32/spool"),
+                )
+                .unwrap();
+            },
+        ];
+        for (case, interrupt) in folder_interruptions.into_iter().enumerate() {
+            let prefix = root.join(format!("reset-journal-{case}"));
+            let drive = root.join(format!("reset-journal-drive-{case}"));
+            let windows = drive.join("windows");
+            fs::create_dir_all(&prefix).unwrap();
+            fs::create_dir_all(windows.join("system32/drivers/etc")).unwrap();
+            fs::create_dir_all(windows.join("system32/spool")).unwrap();
+            fs::write(windows.join("system32/ntdll.dll"), b"i386").unwrap();
+            fs::write(windows.join("system32/plugin.dll"), b"i386").unwrap();
+            fs::write(windows.join("system32/drivers/etc/hosts"), b"hosts").unwrap();
+            fs::write(windows.join("system32/spool/printers.dat"), b"spool").unwrap();
+            fs::create_dir(windows.join("syswow64")).unwrap();
+            fs::write(windows.join("syswow64/library.dll"), b"i386").unwrap();
+
+            stage_folders_in_place(&prefix, &drive).unwrap();
+            interrupt(&windows);
+            // Simulate next start resuming from the journal.
+            upgrade(&prefix, Some(&drive), &dist).unwrap();
+            upgrade(&prefix, Some(&drive), &dist).unwrap();
+
+            assert!(!prefix.join(JOURNAL).exists());
+            for name in ["ntdll.dll", "plugin.dll", "library.dll"] {
+                assert!(windows.join("syswow64").join(name).is_file(), "{name}");
+                assert!(!windows.join("system32").join(name).exists(), "{name}");
+            }
+            assert_eq!(
+                fs::read_to_string(windows.join("system32/drivers/etc/hosts")).unwrap(),
+                "hosts"
+            );
+            assert_eq!(
+                fs::read_to_string(windows.join("system32/spool/printers.dat")).unwrap(),
+                "spool"
+            );
+            assert!(!windows.join("syswow64/drivers/etc").exists());
+            assert!(!windows.join("syswow64/spool").exists());
+        }
+
+        // Normal (uninterrupted) hive-less directory migration.
         let (prefix, drive) = (root.join("reset"), root.join("reset-drive"));
         let windows = drive.join("windows");
-        fs::create_dir_all(windows.join("system32")).unwrap();
+        fs::create_dir_all(windows.join("system32/drivers/etc")).unwrap();
         for name in ["ntdll.dll", "plugin.dll"] {
             fs::write(windows.join("system32").join(name), b"i386").unwrap();
         }
+        fs::write(windows.join("system32/drivers/etc/hosts"), b"hosts").unwrap();
         // Installed for 32-bit programs before the next start.
         fs::create_dir(windows.join("syswow64")).unwrap();
         fs::write(windows.join("syswow64/library.dll"), b"i386").unwrap();
@@ -1143,8 +1278,115 @@ mod tests {
                 assert!(windows.join("syswow64").join(name).is_file(), "{name}");
                 assert!(!windows.join("system32").join(name).exists(), "{name}");
             }
+            assert_eq!(
+                fs::read_to_string(windows.join("system32/drivers/etc/hosts")).unwrap(),
+                "hosts"
+            );
+        }
+
+        // TOCTOU race: two processes check Win32 state before taking the offline
+        // lock; process A finishes first, and process B must re-check under the
+        // lock instead of folding already-converted `syswow64` back into `system32`.
+        {
+            let prefix = root.join("race-full");
+            let drive = root.join("race-full-drive");
+            let windows = drive.join("windows");
+            fs::create_dir_all(&prefix).unwrap();
+            fs::create_dir_all(windows.join("system32/drivers/etc")).unwrap();
+            fs::write(windows.join("system32/ntdll.dll"), b"i386").unwrap();
+            fs::write(windows.join("system32/plugin.dll"), b"i386").unwrap();
+            fs::write(windows.join("system32/drivers/etc/hosts"), b"hosts").unwrap();
+            for name in ["system.reg", "user.reg"] {
+                fs::write(prefix.join(name), hive).unwrap();
+            }
+            upgrade_with_hook(&prefix, Some(&drive), &dist, || {
+                let _peer_lock = offline_lock(&prefix).map_err(|e| e.to_string())?;
+                upgrade_in_place(&prefix, &drive, &dist)
+            })
+            .unwrap();
+            assert_eq!(prefix_arch(&prefix).unwrap(), PrefixArch::Win64);
+            assert!(windows.join("syswow64/plugin.dll").is_file());
+            assert!(!windows.join("system32/plugin.dll").exists());
+            assert_eq!(
+                fs::read_to_string(windows.join("system32/drivers/etc/hosts")).unwrap(),
+                "hosts"
+            );
+            assert!(root.join("race-full.win32").is_dir());
+            assert!(!root.join("race-full.win32-2").exists());
+        }
+        {
+            let prefix = root.join("race-folders");
+            let drive = root.join("race-folders-drive");
+            let windows = drive.join("windows");
+            fs::create_dir_all(&prefix).unwrap();
+            fs::create_dir_all(windows.join("system32/drivers/etc")).unwrap();
+            fs::write(windows.join("system32/ntdll.dll"), b"i386").unwrap();
+            fs::write(windows.join("system32/plugin.dll"), b"i386").unwrap();
+            fs::write(windows.join("system32/drivers/etc/hosts"), b"hosts").unwrap();
+            upgrade_with_hook(&prefix, Some(&drive), &dist, || {
+                let _peer_lock = offline_lock(&prefix).map_err(|e| e.to_string())?;
+                stage_folders_in_place(&prefix, &drive)?;
+                finish_in_place(&prefix, &drive)
+            })
+            .unwrap();
+            assert!(windows.join("syswow64/plugin.dll").is_file());
+            assert!(!windows.join("system32/plugin.dll").exists());
+            assert_eq!(
+                fs::read_to_string(windows.join("system32/drivers/etc/hosts")).unwrap(),
+                "hosts"
+            );
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-SES-3
+    #[test]
+    fn create_hives_preserves_and_converts_existing_user_hives_when_system_reg_missing() {
+        let root = std::env::temp_dir().join(format!("adv-create-hives-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let template = root.join("template");
+        let prefix = root.join("prefix");
+        fs::create_dir_all(&template).unwrap();
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(
+            template.join("system.reg"),
+            "WINE REGISTRY Version 2\n#arch=win64\n\n[Software\\\\Template] 1\n\"T\"=dword:1\n",
+        )
+        .unwrap();
+        fs::write(
+            template.join("user.reg"),
+            "WINE REGISTRY Version 2\n#arch=win64\n\n[Software\\\\BlankUser] 1\n",
+        )
+        .unwrap();
+        fs::write(
+            template.join("userdef.reg"),
+            "WINE REGISTRY Version 2\n#arch=win64\n\n[Software\\\\BlankDef] 1\n",
+        )
+        .unwrap();
+
+        let existing_user = "WINE REGISTRY Version 2\n\n#arch=win32\n\n[Software\\\\PlayerSave] 1\n\"Slot\"=\"A\"\n";
+        let existing_userdef = "WINE REGISTRY Version 2\n\n#arch=win64\n\n[Software\\\\CustomDef] 1\n\"Keep\"=dword:7\n";
+        fs::write(prefix.join("user.reg"), existing_user).unwrap();
+        fs::write(prefix.join("userdef.reg"), existing_userdef).unwrap();
+
+        create_hives(&template, &prefix).unwrap();
+
+        assert_eq!(prefix_arch(&prefix).unwrap(), PrefixArch::Win64);
+        assert!(
+            fs::read_to_string(prefix.join("system.reg"))
+                .unwrap()
+                .contains("Template")
+        );
+        let user = fs::read_to_string(prefix.join("user.reg")).unwrap();
+        assert!(user.contains("#arch=win64"), "{user}");
+        assert!(user.contains("PlayerSave"), "{user}");
+        assert!(!user.contains("BlankUser"), "{user}");
+        assert_eq!(
+            fs::read_to_string(prefix.join("userdef.reg")).unwrap(),
+            existing_userdef
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

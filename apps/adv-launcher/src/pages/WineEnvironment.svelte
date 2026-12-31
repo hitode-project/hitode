@@ -26,7 +26,7 @@
     {
       id: "temp",
       title: "临时文件",
-      desc: "清理安装器与程序残留的 windows/temp、users/*/Temp 、临时挂载目录，以及旧版本环境升级时留下的备份",
+      desc: "清理安装器与程序残留的 windows/temp、users/*/Temp、临时挂载目录，以及旧版本环境升级时留下的备份",
       badge: "安全",
       badgeKind: "safe",
     },

@@ -958,6 +958,14 @@ fn link_module(source: &Path, target: &Path) -> Result<(), String> {
     {
         return remove_module_link(target);
     }
+    // Preserve regular files or directories (e.g. game-installed DLLs or host
+    // builtins); only create or refresh Wine-managed symlinks.
+    if target
+        .symlink_metadata()
+        .is_ok_and(|meta| !meta.file_type().is_symlink())
+    {
+        return Ok(());
+    }
     link(source, target)
 }
 
@@ -1071,8 +1079,20 @@ fn link_template(dist: &Path, drive: &Path, links: &str) -> Result<BTreeSet<Stri
     let (narrow, native) = (dist_part(dist, MODULES), dist_part(dist, MODULES64));
     let mut linked = BTreeSet::new();
     let mut place = |source: &Path, path: &str| {
+        let target = drive.join(path);
+        // Preserve a case-insensitive regular file match on case-sensitive FS.
+        if target.symlink_metadata().is_err()
+            && let (Some(parent), Some(name)) =
+                (target.parent(), target.file_name().and_then(|n| n.to_str()))
+            && let Some(existing) = find_ci_child(parent, name)
+            && existing
+                .symlink_metadata()
+                .is_ok_and(|meta| !meta.file_type().is_symlink())
+        {
+            return Ok(());
+        }
         linked.insert(path.to_owned());
-        link_module(source, &drive.join(path))
+        link_module(source, &target)
     };
     for line in links.lines() {
         let invalid = || format!("links.tsv: {line}");
@@ -1122,9 +1142,28 @@ fn is_dist_link(target: &Path) -> bool {
 
 /// Link both system folders to `dist` and drop the links to modules that it
 /// does not have, such as all 64-bit ones when it has only the i386 half.
+/// Regular (non-symlink) files installed by games or host builtins are left
+/// untouched.
 fn link_modules(dist: &Path, windows: &Path) -> Result<(), String> {
     let mut wanted = [BTreeSet::new(), BTreeSet::new()];
     let folders = ["system32", "syswow64"];
+    // Collect existing non-symlink filenames (lowercased) so we never shadow a
+    // game-installed regular DLL with a differently cased Wine symlink.
+    let mut preserved = [
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    ];
+    for (view, folder) in folders.iter().enumerate() {
+        let folder = windows.join(folder);
+        let entries =
+            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+                preserved[view].insert(entry.file_name().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
     let mut sources = vec![(MODULES, 1), (NLS, 0), (NLS, 1)];
     if dist_arch(dist) == PrefixArch::Win64 {
         sources.push((MODULES64, 0));
@@ -1143,8 +1182,27 @@ fn link_modules(dist: &Path, windows: &Path) -> Result<(), String> {
                 }
                 continue;
             }
+            if preserved[view].contains(&name.to_string_lossy().to_ascii_lowercase()) {
+                continue;
+            }
             link_module(&source, &windows.join(folders[view]).join(&name))?;
             wanted[view].insert(name);
+        }
+    }
+    // Keep retained XAudio2 original symlinks pointing at the active i386 dist
+    // even while the primary xaudio2_*.dll is a regular host builtin file.
+    let i386_modules = dist_part(dist, MODULES);
+    for (original, module) in super::xaudio2::ORIGINALS
+        .iter()
+        .zip(adv_dx::xaudio2::MODULES)
+    {
+        let target = windows.join(folders[1]).join(original);
+        if std::fs::read_link(&target).is_ok_and(|existing| is_dist_link(&existing)) {
+            let source = i386_modules.join(module);
+            if source.is_file() {
+                link_module(&source, &target)?;
+                wanted[1].insert(std::ffi::OsString::from(original));
+            }
         }
     }
     for (folder, wanted) in folders.iter().zip(wanted) {
@@ -2630,6 +2688,123 @@ mod link_tests {
         std::fs::write(&gm, b"custom-dls").unwrap();
         super::super::dmsynth::ensure_gm_dls(&drive).unwrap();
         assert_eq!(std::fs::read(&gm).unwrap(), b"custom-dls");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // spec: WINE-SES-1, WINE-SES-10
+    #[test]
+    fn link_modules_and_template_preserve_regular_game_dlls_across_hot_switch() {
+        let root =
+            std::env::temp_dir().join(format!("adv-preserve-regular-dll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dist_i386 = root.join("dist-i386");
+        let dist_unified = root.join("dist-unified");
+        let drive = root.join("drive_c");
+        let windows = drive.join("windows");
+        std::fs::create_dir_all(windows.join("system32")).unwrap();
+        std::fs::create_dir_all(windows.join("syswow64")).unwrap();
+        std::fs::create_dir_all(windows.join("globalization/sorting")).unwrap();
+        std::fs::create_dir_all(drive.join("Program Files/Common")).unwrap();
+
+        for (dist, wide) in [(&dist_i386, false), (&dist_unified, true)] {
+            std::fs::create_dir_all(dist.join(super::MODULES)).unwrap();
+            std::fs::create_dir_all(dist.join(super::NLS)).unwrap();
+            std::fs::write(dist.join(super::MODULES).join("ntdll.dll"), b"wine32-ntdll").unwrap();
+            std::fs::write(dist.join(super::MODULES).join("mfc42.dll"), b"wine32-mfc42").unwrap();
+            std::fs::write(
+                dist.join(super::MODULES).join("xaudio2_7.dll"),
+                if wide {
+                    &b"unified-xa2"[..]
+                } else {
+                    &b"i386-xa2"[..]
+                },
+            )
+            .unwrap();
+            std::fs::write(dist.join(super::NLS).join("l_intl.nls"), b"nls").unwrap();
+            if wide {
+                std::fs::create_dir_all(dist.join(super::MODULES64)).unwrap();
+                std::fs::write(
+                    dist.join(super::MODULES64).join("ntdll.dll"),
+                    b"wine64-ntdll",
+                )
+                .unwrap();
+                std::fs::write(
+                    dist.join(super::MODULES64).join("custom64.dll"),
+                    b"wine64-custom",
+                )
+                .unwrap();
+            }
+        }
+
+        // Game-installed regular DLLs sharing names with Wine modules and template links.
+        let sys32_custom = windows.join("system32/custom64.dll");
+        let wow_mfc = windows.join("syswow64/mfc42.dll");
+        let wow_xa2 = windows.join("syswow64/xaudio2_7.dll");
+        let tpl_regular = drive.join("Program Files/Common/mfc42.dll");
+        std::fs::write(&sys32_custom, b"game-regular-64").unwrap();
+        std::fs::write(&wow_mfc, b"game-regular-32").unwrap();
+        std::fs::write(&wow_xa2, b"builtin-xaudio2").unwrap();
+        std::fs::write(&tpl_regular, b"game-regular-tpl").unwrap();
+        // Retained XAudio2 original symlink pointing at old dist.
+        let xa2_orig = windows.join("syswow64/hitode_xaudio2_7.dll");
+        std::os::unix::fs::symlink(
+            dist_i386.join(super::MODULES).join("xaudio2_7.dll"),
+            &xa2_orig,
+        )
+        .unwrap();
+
+        let links_tsv = "drive_c/Program Files/Common/mfc42.dll\ti386-windows/mfc42.dll\n";
+
+        // Hot-switch to unified (Win64 + WoW64).
+        super::link_modules(&dist_unified, &windows).unwrap();
+        super::link_template(&dist_unified, &drive, links_tsv).unwrap();
+
+        // Regular files must remain regular files with untouched contents.
+        for (path, expected) in [
+            (&sys32_custom, &b"game-regular-64"[..]),
+            (&wow_mfc, &b"game-regular-32"[..]),
+            (&wow_xa2, &b"builtin-xaudio2"[..]),
+            (&tpl_regular, &b"game-regular-tpl"[..]),
+        ] {
+            assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+        }
+        // Wine-managed symlinks and retained xaudio2 original must update.
+        assert_eq!(
+            std::fs::read_link(windows.join("system32/ntdll.dll")).unwrap(),
+            dist_unified.join(super::MODULES64).join("ntdll.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(windows.join("syswow64/ntdll.dll")).unwrap(),
+            dist_unified.join(super::MODULES).join("ntdll.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(&xa2_orig).unwrap(),
+            dist_unified.join(super::MODULES).join("xaudio2_7.dll")
+        );
+
+        // Hot-switch back to i386-only: 64-bit Wine symlinks go, regular files stay.
+        super::link_modules(&dist_i386, &windows).unwrap();
+        assert!(
+            windows
+                .join("system32/ntdll.dll")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(
+            !sys32_custom
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&sys32_custom).unwrap(), b"game-regular-64");
+        assert_eq!(std::fs::read(&wow_mfc).unwrap(), b"game-regular-32");
+        assert_eq!(
+            std::fs::read_link(&xa2_orig).unwrap(),
+            dist_i386.join(super::MODULES).join("xaudio2_7.dll")
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

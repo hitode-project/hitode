@@ -438,10 +438,20 @@ struct LiveRegistryIo<'a> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+struct LiveRegistryHold {
+    _components: std::sync::RwLockReadGuard<'static, ()>,
+    _env: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 impl<'a> LiveRegistryIo<'a> {
-    /// What the session needs, and the hold on its installation until it ends.
-    fn options(&self) -> Result<(adv_shell::Options, impl Drop), String> {
-        let hold = crate::redist::components::hold();
+    /// What the session needs, and the hold on its installation and prefix
+    /// until it ends.
+    fn options(&self) -> Result<(adv_shell::Options, LiveRegistryHold), String> {
+        let hold = LiveRegistryHold {
+            _components: crate::redist::components::hold(),
+            _env: crate::drive::hold_wine_env(),
+        };
         let exe = self.game.folder.join(&self.game.exe);
         let mut options = adv_shell::Options::new(exe, self.game_data_dir.clone());
         options.codepage = Some(self.game.codepage);

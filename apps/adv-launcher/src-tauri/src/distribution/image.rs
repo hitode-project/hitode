@@ -133,6 +133,11 @@ impl Image {
             .any(|file| file.name == path && file.pinned)
     }
 
+    /// All file paths listed in this image's manifest.
+    pub fn file_paths(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|file| file.name.as_str())
+    }
+
     /// `roomy`: the player also has the Win64 layer, whose programs use both
     /// halves of Wine and have room for more of either.
     pub(super) fn bundled(roomy: bool) -> io::Result<Self> {

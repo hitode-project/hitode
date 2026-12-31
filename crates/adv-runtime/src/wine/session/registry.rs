@@ -82,6 +82,26 @@ fn save_registry_root(logical: &str, arch: PrefixArch) -> Option<(bool, String)>
     Some((is_hkcu, parts[2..].join("\\")))
 }
 
+/// Maps a validated portable save registry root to the single NT registry key
+/// path it owns on a Win64 prefix.
+///
+/// Legacy 32-bit save sets record plain `HKLM\Software\<vendor>` names from
+/// before every prefix was Win64; for a 32-bit program (`narrow == true`),
+/// those map consistently to the 32-bit WOW64 view across export, clear, and
+/// restore, avoiding stale native-view shadowing or implicit dual-writes.
+fn save_registry_nt_path(logical: &str, user_key: &str, narrow: bool) -> Option<(bool, String)> {
+    let (is_hkcu, rest) = save_registry_root(logical, PrefixArch::Win64)?;
+    let explicit_wow64 = !is_hkcu && is_wow64(&rest);
+    let nt_path = if is_hkcu {
+        format!("{user_key}\\Software\\{rest}")
+    } else if narrow && !explicit_wow64 {
+        format!("{WOW64_ROOT}\\{rest}")
+    } else {
+        format!("{SOFTWARE_ROOT}\\{rest}")
+    };
+    Some((explicit_wow64, nt_path))
+}
+
 /// Snapshots the requested portable `HKCU\Software\...` / `HKLM\Software\...`
 /// subtrees from the host's live Wine server.
 pub(super) fn export_trees(
@@ -99,29 +119,15 @@ pub(super) fn export_trees(
         let user_key = client
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
-        let arch = PrefixArch::Win64;
-        let other_view = runs_i386(config);
+        let narrow = runs_i386(config);
         let mut out = BTreeMap::new();
         for logical in logical_keys {
-            let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
+            let Some((_, nt_path)) = save_registry_nt_path(logical, &user_key, narrow) else {
                 continue;
             };
-            let primary_nt = if is_hkcu {
-                format!("{user_key}\\Software\\{rest}")
-            } else {
-                format!("{SOFTWARE_ROOT}\\{rest}")
-            };
-            let mut snapshot = client
-                .snapshot(&primary_nt)
+            let snapshot = client
+                .snapshot(&nt_path)
                 .map_err(|e| format!("export registry {logical}: {e:?}"))?;
-            // A 32-bit program's plain key names its own view. Save sets from
-            // before every prefix was a win64 one hold such names.
-            if other_view && snapshot.is_empty() && !is_hkcu && !is_wow64(&rest) {
-                let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
-                snapshot = client
-                    .snapshot(&wow64_nt)
-                    .map_err(|e| format!("export wow64 registry {logical}: {e:?}"))?;
-            }
             if snapshot.is_empty() {
                 continue;
             }
@@ -208,8 +214,7 @@ pub(super) fn restore_trees(
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
 
-        let arch = PrefixArch::Win64;
-        let other_view = runs_i386(config);
+        let narrow = runs_i386(config);
         // 1. Delete existing managed subtrees before writing replacements.
         let mut to_clear: Vec<&String> = managed_roots.iter().collect();
         for root in trees.keys() {
@@ -220,98 +225,64 @@ pub(super) fn restore_trees(
                 to_clear.push(root);
             }
         }
+        let mut cleared_paths = BTreeSet::new();
         for logical in to_clear.iter().copied() {
-            let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
+            let Some((_, nt_path)) = save_registry_nt_path(logical, &user_key, narrow) else {
                 continue;
             };
-            let nt_path = if is_hkcu {
-                format!("{user_key}\\Software\\{rest}")
-            } else {
-                format!("{SOFTWARE_ROOT}\\{rest}")
-            };
-            let nt_other = format!("{WOW64_ROOT}\\{rest}");
-            // Mirror `export_trees`, which reads the 32-bit view only when the
-            // native one is empty: a 32-bit view holding anything else than the
-            // native one has not been backed up under this name.
-            let clear_other = other_view && !is_hkcu && !is_wow64(&rest) && {
-                let own = client
-                    .snapshot(&nt_path)
-                    .map_err(|e| format!("read registry {logical}: {e:?}"))?;
-                own.is_empty()
-                    || client
-                        .snapshot(&nt_other)
-                        .map_err(|e| format!("read wow64 registry {logical}: {e:?}"))?
-                        == own
-            };
-            for path in std::iter::once(&nt_path).chain(clear_other.then_some(&nt_other)) {
-                if !is_protected_root(path, &user_key) {
-                    client
-                        .delete_key_tree(path)
-                        .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
-                }
+            if !cleared_paths.insert(nt_path.to_ascii_lowercase()) {
+                continue;
+            }
+            if !is_protected_root(&nt_path, &user_key) {
+                client
+                    .delete_key_tree(&nt_path)
+                    .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
             }
         }
 
-        // 2. Materialize target subtrees deterministically. A 32-bit program's
-        // plain key may name either view, so it fills both; keys that name the
-        // 32-bit view follow and replace their part of it.
+        // 2. Materialize target subtrees deterministically. Each logical key
+        // writes only its single mapped view (never implicitly dual-writing).
+        // When both a legacy plain key and an explicit WOW6432Node key map to
+        // the same WOW64 subtree, the explicit key runs last and replaces it.
         let mut written = 0usize;
-        let empty = RegistryTree::new();
-        let mut wanted: Vec<(&String, &RegistryTree)> = trees.iter().collect();
-        if other_view {
-            wanted.extend(
-                to_clear
-                    .iter()
-                    .filter(|root| !trees.contains_key(**root))
-                    .map(|root| (*root, &empty)),
-            );
-        }
-        let mut wanted: Vec<_> = wanted
-            .into_iter()
+        let mut wanted: Vec<_> = trees
+            .iter()
             .filter_map(|(logical, tree)| {
-                let (is_hkcu, rest) = save_registry_root(logical, arch)?;
-                Some((!is_hkcu && is_wow64(&rest), is_hkcu, rest, logical, tree))
+                let (explicit, nt_path) = save_registry_nt_path(logical, &user_key, narrow)?;
+                Some((explicit, nt_path, logical, tree))
             })
             .collect();
         wanted.sort_by_key(|(explicit, ..)| *explicit);
-        for (explicit, is_hkcu, rest, logical, tree) in wanted {
-            let mut bases = vec![if is_hkcu {
-                format!("{user_key}\\Software\\{rest}")
+        let mut written_paths = BTreeSet::new();
+        for (explicit, base_nt, logical, tree) in wanted {
+            let canonical = base_nt.to_ascii_lowercase();
+            if explicit
+                && !written_paths.insert(canonical.clone())
+                && !is_protected_root(&base_nt, &user_key)
+            {
+                client
+                    .delete_key_tree(&base_nt)
+                    .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
             } else {
-                format!("{SOFTWARE_ROOT}\\{rest}")
-            }];
-            if other_view && !is_hkcu {
-                if explicit {
-                    if !is_protected_root(&bases[0], &user_key) {
-                        client
-                            .delete_key_tree(&bases[0])
-                            .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
-                    }
-                } else {
-                    bases.push(format!("{WOW64_ROOT}\\{rest}"));
-                }
+                written_paths.insert(canonical);
             }
-            for (view, base_nt) in bases.iter().enumerate() {
-                for (subkey, values) in tree {
-                    let full_nt = if subkey.is_empty() {
-                        base_nt.clone()
-                    } else {
-                        format!("{base_nt}\\{subkey}")
-                    };
+            for (subkey, values) in tree {
+                let full_nt = if subkey.is_empty() {
+                    base_nt.clone()
+                } else {
+                    format!("{base_nt}\\{subkey}")
+                };
+                client
+                    .create_key(&full_nt)
+                    .map_err(|e| format!("create registry {logical}\\{subkey}: {e:?}"))?;
+                for val in values {
                     client
-                        .create_key(&full_nt)
-                        .map_err(|e| format!("create registry {logical}\\{subkey}: {e:?}"))?;
-                    for val in values {
-                        client
-                            .set_value(&full_nt, &val.name, val.kind as i32, &val.data)
-                            .map_err(|e| {
-                                format!("write registry {logical}\\{subkey}\\{}: {e:?}", val.name)
-                            })?;
-                    }
-                    if view == 0 {
-                        written += values.len().max(1);
-                    }
+                        .set_value(&full_nt, &val.name, val.kind as i32, &val.data)
+                        .map_err(|e| {
+                            format!("write registry {logical}\\{subkey}\\{}: {e:?}", val.name)
+                        })?;
                 }
+                written += values.len().max(1);
             }
         }
         drop(connection);
@@ -363,15 +334,21 @@ fn is_wow64_path(path: &str) -> bool {
 /// 32-bit view.
 fn runs_i386(config: &Config<'_>) -> bool {
     let machine = config.exe.and_then(|exe| {
-        use std::io::Read;
-        let mut head = Vec::new();
-        let file = std::fs::File::open(exe).ok()?;
-        file.take(4096).read_to_end(&mut head).ok()?;
-        let at = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
-        let header = head.get(at..at.checked_add(6)?)?;
-        header.strip_prefix(b"PE\0\0").map(<[u8]>::to_vec)
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(exe).ok()?;
+        let mut dos = [0u8; 0x40];
+        file.read_exact(&mut dos).ok()?;
+        if &dos[..2] != b"MZ" {
+            return None;
+        }
+        let at = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?);
+        file.seek(SeekFrom::Start(u64::from(at))).ok()?;
+        let mut pe = [0u8; 6];
+        file.read_exact(&mut pe).ok()?;
+        let machine = pe.strip_prefix(b"PE\0\0")?;
+        Some(u16::from_le_bytes(machine.try_into().ok()?))
     });
-    machine.is_some_and(|machine| machine == 0x14cu16.to_le_bytes())
+    machine == Some(0x14c)
 }
 
 /// Whether `path` names a script `cmd.exe` runs.
@@ -1228,9 +1205,11 @@ mod tests {
         pair.remove(&keys[0]);
         assert_eq!(host.export_registry_trees(&config, &both).unwrap(), pair);
         // A 32-bit program's plain key, as save sets of a win32 prefix hold it,
-        // reaches the program's own view.
+        // maps consistently to the WOW64 view across export, clear, and restore
+        // without dual-writing or being shadowed by stale native values.
         let exe = root.join("game.exe");
         let mut image = vec![0u8; 0x80];
+        image[..2].copy_from_slice(b"MZ");
         image[0x3c] = 0x40;
         image[0x40..0x46].copy_from_slice(b"PE\0\0\x4c\x01");
         fs::write(&exe, image).unwrap();
@@ -1240,17 +1219,63 @@ mod tests {
         };
         let plain = [both[0].clone()];
         let old = BTreeMap::from([(plain[0].clone(), saved[&keys[0]].clone())]);
+        // Seed a stale native key value (99) before restoring the legacy 32-bit save (42).
+        let stale_native = BTreeMap::from([(both[0].clone(), pair[&both[0]].clone())]);
+        host.restore_registry_trees(&config, &plain, &stale_native)
+            .unwrap();
         host.restore_registry_trees(&narrow, &plain, &old).unwrap();
+        // Native view stays untouched (no implicit dual-write); WOW view has 42.
+        assert_eq!(
+            host.export_registry_trees(&config, &plain).unwrap(),
+            stale_native
+        );
         assert_eq!(host.export_registry_trees(&config, &keys).unwrap(), saved);
         assert_eq!(host.export_registry_trees(&narrow, &plain).unwrap(), old);
-        // What the program then writes is tracked in its view, and wins over
-        // the copy in the native one.
-        let mut newer = old.clone();
-        newer.insert(keys[0].clone(), pair[&both[0]].clone());
-        host.restore_registry_trees(&narrow, &both, &newer).unwrap();
-        assert_eq!(host.export_registry_trees(&narrow, &both).unwrap(), newer);
+        // Simulate the 32-bit game updating its WOW view to 77 while stale 99
+        // remains in the native view: re-export -> restore must preserve 77.
+        let mut updated_tree = saved[&keys[0]].clone();
+        updated_tree.get_mut("").unwrap()[0].data = 77u32.to_le_bytes().to_vec();
+        let updated_wow = BTreeMap::from([(keys[0].clone(), updated_tree.clone())]);
+        host.restore_registry_trees(&config, &keys, &updated_wow)
+            .unwrap();
+        let reexported = host.export_registry_trees(&narrow, &plain).unwrap();
+        assert_eq!(
+            reexported,
+            BTreeMap::from([(plain[0].clone(), updated_tree.clone())])
+        );
+        host.restore_registry_trees(&narrow, &plain, &BTreeMap::new())
+            .unwrap();
+        assert!(
+            host.export_registry_trees(&config, &keys)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            host.export_registry_trees(&config, &plain).unwrap(),
+            stale_native
+        );
+        host.restore_registry_trees(&narrow, &plain, &reexported)
+            .unwrap();
+        assert_eq!(
+            host.export_registry_trees(&config, &keys).unwrap(),
+            updated_wow
+        );
+        assert_eq!(
+            host.export_registry_trees(&config, &plain).unwrap(),
+            stale_native
+        );
+        // When a restore map holds both a legacy plain key and an explicit
+        // WOW6432Node key for a 32-bit game, the explicit WOW6432Node entry wins.
+        let mut mixed = old.clone();
+        mixed.insert(keys[0].clone(), updated_tree.clone());
+        host.restore_registry_trees(&narrow, &both, &mixed).unwrap();
+        assert_eq!(
+            host.export_registry_trees(&config, &keys).unwrap(),
+            updated_wow
+        );
+        // Restoring a legacy-only save while managing both keys keeps WOW populated.
         host.restore_registry_trees(&narrow, &both, &old).unwrap();
-        assert_eq!(host.export_registry_trees(&narrow, &both).unwrap(), old);
+        assert_eq!(host.export_registry_trees(&config, &keys).unwrap(), saved);
         host.restore_registry_trees(&narrow, &plain, &BTreeMap::new())
             .unwrap();
         // Nor does it reach the native view through a file made for it.
@@ -1263,6 +1288,56 @@ mod tests {
         assert_eq!((report.entries, report.normalized_wow64), (1, 1));
         drop(host);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-SES-11
+    #[test]
+    fn runs_i386_reads_pe_header_beyond_4096_bytes() {
+        let root = std::env::temp_dir().join(format!("adv-runs-i386-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_pe = |name: &str, lfanew: usize, machine: u16, valid_mz: bool| {
+            let path = root.join(name);
+            let mut bytes = vec![0u8; lfanew + 8];
+            if valid_mz {
+                bytes[..2].copy_from_slice(b"MZ");
+            }
+            bytes[0x3c..0x40].copy_from_slice(&(lfanew as u32).to_le_bytes());
+            bytes[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+            bytes[lfanew + 4..lfanew + 6].copy_from_slice(&machine.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let check_i386 = |exe: &Path| {
+            runs_i386(&Config {
+                dist: &root,
+                prefix: &root,
+                drive: None,
+                locale: 0x409,
+                fonts: "",
+                exe: Some(exe),
+                width: 640,
+                height: 480,
+                jit: false,
+                debug: "",
+                stdout: None,
+            })
+        };
+
+        let i386_small = make_pe("small32.exe", 0x40, 0x014c, true);
+        let i386_at_4k = make_pe("at4k32.exe", 0x1000, 0x014c, true);
+        let i386_far = make_pe("far32.exe", 0x20000, 0x014c, true);
+        let amd64_at_4k = make_pe("at4k64.exe", 0x1000, 0x8664, true);
+        let no_mz = make_pe("nomz.exe", 0x1000, 0x014c, false);
+
+        assert!(check_i386(&i386_small));
+        assert!(check_i386(&i386_at_4k));
+        assert!(check_i386(&i386_far));
+        assert!(!check_i386(&amd64_at_4k));
+        assert!(!check_i386(&no_mz));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
