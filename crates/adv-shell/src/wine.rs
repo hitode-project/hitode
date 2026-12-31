@@ -1397,6 +1397,7 @@ fn observe_session64_code_index(
     session: &mut Session64,
     tracker: &Arc<Mutex<SessionCodeIndex>>,
     executed_start_rip: Option<u64>,
+    harvest_native: bool,
 ) {
     let mut guard = tracker
         .lock()
@@ -1421,7 +1422,7 @@ fn observe_session64_code_index(
     {
         return;
     }
-    let observed = session.observed_entries();
+    let observed = harvest_native.then(|| session.observed_entries());
     let runtime_base = session.process.image_base.0;
     let runtime_end = runtime_base.saturating_add(image_limit);
     let is_exec_in_target = |addr: u64| -> bool {
@@ -1435,16 +1436,18 @@ fn observe_session64_code_index(
                 .is_some_and(|p| p.execute)
     };
 
-    for (addr, hits) in observed {
-        if hits > 0 && is_exec_in_target(addr) {
-            active.record_addr(
-                runtime_base,
-                runtime_end,
-                addr,
-                crate::ENTRY_KIND_NATIVE,
-                crate::ENTRY_FLAG_WARM_HINT,
-                hits,
-            );
+    if let Some(observed) = observed {
+        for (addr, hits) in observed {
+            if hits > 0 && is_exec_in_target(addr) {
+                active.record_addr(
+                    runtime_base,
+                    runtime_end,
+                    addr,
+                    crate::ENTRY_KIND_NATIVE,
+                    crate::ENTRY_FLAG_WARM_HINT,
+                    hits,
+                );
+            }
         }
     }
 
@@ -2033,7 +2036,7 @@ fn run_amd64_session(
         slices = slices.saturating_add(1);
         frames.observe(session.frames_presented());
         let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
-        observe_session64_code_index(&mut session, &tracker, executed_start);
+        observe_session64_code_index(&mut session, &tracker, executed_start, false);
 
         match stop {
             Stop::Paused => continue,
@@ -2062,6 +2065,7 @@ fn run_amd64_session(
         missing_runtime = true;
     }
 
+    observe_session64_code_index(&mut session, &tracker, None, true);
     let code_index_telemetry = {
         let mut guard = tracker
             .lock()
