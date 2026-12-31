@@ -48,49 +48,109 @@ fn word(width: u8) -> Type {
     if width == 8 { Type::I64 } else { Type::I32 }
 }
 
-/// The form of a trace that is entered at its first instruction only, or
-/// nothing if it has an instruction without a lowering here. A branch leaves
-/// the form, and the last instruction falls through to the next one.
-pub(crate) fn straight(insns: &[Instruction]) -> Option<Func> {
-    let mut front = Front64::new(insns)?;
-    for (index, i) in insns.iter().enumerate() {
-        front.index = index;
-        front.func.blocks[front.block.0 as usize].pcs.push(i.ip());
-        if i.is_jcc_short_or_near() {
-            let cond = front.test(i.condition_code());
-            let taken = front.leave(i.near_branch_target());
-            let fall = front.func.block(None);
-            front.func.end(
-                front.block,
-                End::Branch {
-                    cond,
-                    taken: plain(taken),
-                    fall: plain(fall),
-                },
-            );
-            front.block = fall;
-        } else if i.mnemonic() == M::Jmp && i.op0_kind() == K::NearBranch64 {
-            if index + 1 != insns.len() {
-                return None;
-            }
-            let out = front.leave(i.near_branch_target());
-            front.func.end(front.block, End::Jump(plain(out)));
-            return Some(front.finish());
-        } else {
-            front.instruction()?;
-        }
-    }
-    let out = front.leave(insns.last()?.next_ip());
-    front.func.end(front.block, End::Jump(plain(out)));
-    Some(front.finish())
+/// Whether an instruction names its target.
+fn target(i: &Instruction) -> Option<u64> {
+    (i.is_jcc_short_or_near() || i.mnemonic() == M::Jmp && i.op0_kind() == K::NearBranch64)
+        .then(|| i.near_branch_target())
 }
 
-fn plain(block: Block) -> Target {
-    Target {
-        block,
-        args: Vec::new(),
-        charge: 0,
+/// The form of a trace that is entered at its first instruction only, or
+/// nothing if it has an instruction without a lowering here.
+///
+/// A last branch to the first instruction makes a loop, whose edge back
+/// charges the whole trace. Forward branches within the trace join, and the
+/// instructions they skip stay charged. Every other way out leaves the form.
+pub(crate) fn build(insns: &[Instruction]) -> Option<Func> {
+    let count = insns.len();
+    let start = insns.first()?.ip();
+    let mut joins = vec![false; count];
+    let mut opens = vec![false; count + 1];
+    let within = |n: usize| {
+        let to = target(&insns[n])?;
+        (n + 1..count).find(|&k| insns[k].ip() == to)
+    };
+    for (n, i) in insns.iter().enumerate() {
+        opens[n + 1] = target(i).is_some();
+        if let Some(to) = within(n) {
+            joins[to] = true;
+        }
     }
+    let mut front = Front64::new(insns)?;
+    let back = target(insns.last()?) == Some(start);
+    // Blocks are numbered as the code runs, before the exits.
+    let head = back.then(|| front.join());
+    let blocks: Vec<Option<Block>> = (0..count)
+        .map(|n| {
+            if joins[n] {
+                Some(front.join())
+            } else {
+                opens[n].then(|| front.func.block(None))
+            }
+        })
+        .collect();
+    if let Some(head) = head {
+        front.jump(front.edge(head, 0));
+        front.adopt(head);
+    }
+    let mut open = true;
+    for (n, i) in insns.iter().enumerate() {
+        front.index = n;
+        if let Some(block) = blocks[n] {
+            if open && !opens[n] {
+                front.jump(front.edge(block, 0));
+            }
+            if joins[n] {
+                front.adopt(block);
+            } else if !open {
+                return None;
+            }
+            front.block = block;
+            open = true;
+        }
+        front.func.blocks[front.block.0 as usize].pcs.push(i.ip());
+        let Some(to) = target(i) else {
+            front.instruction()?;
+            continue;
+        };
+        let taken = if let Some(k) = within(n) {
+            front.edge(blocks[k]?, 0)
+        } else if let Some(head) = head.filter(|_| n + 1 == count) {
+            front.edge(head, count as i32)
+        } else {
+            front.leave(to)
+        };
+        if i.mnemonic() == M::Jmp {
+            front.jump(taken);
+            open = false;
+            continue;
+        }
+        let cond = front.test(i.condition_code());
+        let fall = match blocks.get(n + 1).copied().flatten() {
+            Some(block) => front.edge(block, 0),
+            None => front.leave(i.next_ip()),
+        };
+        let end = End::Branch { cond, taken, fall };
+        front.func.end(front.block, end);
+        open = false;
+        // The next block continues here.
+        if n + 1 < count {
+            open = true;
+        }
+    }
+    if open {
+        front.index = count - 1;
+        let out = front.leave(insns[count - 1].next_ip());
+        front.jump(out);
+    }
+    release(&mut front.func);
+    Some(front.func)
+}
+
+/// The form of a trace after the optimizer's passes, or nothing if it has no
+/// lowering. `leased` promises that no access of the form can fail.
+pub(crate) fn optimized(insns: &[Instruction], leased: bool) -> Option<Func> {
+    let mut func = build(insns)?;
+    super::passes::run_amd64(&mut func, leased).then_some(func)
 }
 
 impl<'a> Front64<'a> {
@@ -122,9 +182,46 @@ impl<'a> Front64<'a> {
         Some(front)
     }
 
-    fn finish(mut self) -> Func {
-        release(&mut self.func);
-        self.func
+    /// A block that arrivals enter with the whole state as its parameters.
+    fn join(&mut self) -> Block {
+        let block = self.func.block(None);
+        for ty in [Type::I64, Type::V128] {
+            for _ in 0..16 {
+                self.func.param(block, ty);
+            }
+        }
+        self.func.param(block, Type::Flags);
+        block
+    }
+
+    /// Continues in a joining block with its parameters. Its arrivals may
+    /// come from different regions, so it starts one of its own.
+    fn adopt(&mut self, block: Block) {
+        let params = &self.func.blocks[block.0 as usize].params;
+        self.state = State64 {
+            regs: std::array::from_fn(|r| params[r]),
+            xmm: std::array::from_fn(|r| params[16 + r]),
+            flags: params[32],
+        };
+        self.block = block;
+        let rip = self.insns[self.index].ip();
+        let record = self.record(rip, self.insns.len() - self.index);
+        self.func.blocks[block.0 as usize].head = Some(Head { record });
+    }
+
+    fn edge(&self, block: Block, charge: i32) -> Target {
+        let State64 { regs, xmm, flags } = &self.state;
+        let joins = !self.func.blocks[block.0 as usize].params.is_empty();
+        let args = regs.iter().chain(xmm).chain([flags]).copied();
+        Target {
+            block,
+            args: args.filter(|_| joins).collect(),
+            charge,
+        }
+    }
+
+    fn jump(&mut self, target: Target) {
+        self.func.end(self.block, End::Jump(target));
     }
 
     /// The current state at `rip`, with `refund` charged instructions left.
@@ -157,12 +254,12 @@ impl<'a> Front64<'a> {
         self.insns.len() - self.index - 1
     }
 
-    /// A block that leaves to `rip` after the current instruction.
-    fn leave(&mut self, rip: u64) -> Block {
+    /// The edge that leaves to `rip` after the current instruction.
+    fn leave(&mut self, rip: u64) -> Target {
         let record = self.record(rip, self.unused());
         let block = self.func.block(None);
         self.func.end(block, End::Exit(record));
-        block
+        self.edge(block, 0)
     }
 
     fn push(&mut self, op: Op) -> Value {
@@ -360,7 +457,7 @@ impl<'a> Front64<'a> {
 
 /// Removes from every record the registers that hold their entry values in
 /// all of them, and marks those registers kept.
-fn release(func: &mut Func) {
+pub(super) fn release(func: &mut Func) {
     for (&source, &param) in func.entry.iter().zip(&func.blocks[0].params) {
         let (bank, r) = match source {
             Source::Reg(r) => (0, usize::from(r)),

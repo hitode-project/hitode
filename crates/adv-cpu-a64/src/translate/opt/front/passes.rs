@@ -1,19 +1,21 @@
 //! Propagation removes frame traffic and mode tests; liveness keeps only values
 //! read by execution or recovery. Floating operations remain until validation.
+mod amd64;
 pub(in crate::translate::opt) mod fp_range;
 mod head_flags;
 mod reach;
 pub(in crate::translate::opt) mod slp;
 
 use super::{
-    BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
-    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp, VecUnary,
-    affine, disjoint_ranges, facts, pc32,
+    Arch, BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord,
+    Location, M, MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp,
+    VecUnary, affine, disjoint_ranges, facts, pc32,
 };
 use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
 use adv_cpu_core::integer::{self, CF, OF};
 use adv_cpu_core::memory::PAGE_SIZE;
+pub(super) use amd64::run_amd64;
 pub(crate) use fp_range::{exact_integer_facts, exhaustive_budget_exceeded};
 
 pub(super) struct Resident<'a> {
@@ -335,6 +337,7 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         return false;
     };
     let base = func.blocks[0].params[i];
+    let arch = func.arch;
     let mut defs = vec![None; func.types.len()];
     for block in &func.blocks {
         for &(r, op) in &block.insts {
@@ -358,7 +361,7 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         else {
             return false;
         };
-        let (kept, _) = head_flags::dependence(kind, width, constant(&defs, b));
+        let (kept, _) = head_flags::dependence(arch, kind, width, constant(&defs, b));
         if bits.minus(FlagSet::of_bits(kept)).any(FlagSet::ALL) {
             return false;
         }
@@ -518,7 +521,8 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
                 ..
             }) = *def
             {
-                let (always, wanted) = head_flags::needed(kind, width, constant(defs, b));
+                let (always, wanted) =
+                    head_flags::needed(func.arch, kind, width, constant(defs, b));
                 let wanted = seen[v].and(FlagSet::of_bits(wanted));
                 changed |= join(&mut seen, prior, wanted.or(FlagSet::of_bits(always)));
             }
@@ -554,6 +558,7 @@ fn resolve(mut value: Value, aliases: &[Value]) -> Value {
 }
 
 fn propagate(func: &mut Func) -> bool {
+    let wide = func.arch == Arch::Amd64;
     let n = func.types.len();
     let mut alias: Vec<Value> = (0..n).map(|i| Value(i as u32)).collect();
     let mut defs = vec![None; n];
@@ -600,7 +605,8 @@ fn propagate(func: &mut Func) -> bool {
                 *op = Op::Int(kind, b, a);
                 changed = true;
             }
-            if let Some(v) = identity(*op, &defs, &func.types) {
+            let same = identity(*op, &defs, &func.types);
+            if let Some(v) = same.or_else(|| wide.then(|| amd64::same(*op, &defs, &func.types))?) {
                 let v = resolve(v, &alias);
                 if r != v {
                     alias[r.0 as usize] = v;
@@ -612,7 +618,13 @@ fn propagate(func: &mut Func) -> bool {
                 *op = widened;
                 changed = true;
             }
-            if let Some(bits) = fold(*op, &defs, &func.types) {
+            if wide && let Some(simpler) = amd64::simplify(*op, &defs, &func.types) {
+                *op = simpler;
+                changed = true;
+            }
+            if (!wide || amd64::folds(*op))
+                && let Some(bits) = fold(*op, &defs, &func.types)
+            {
                 let constant = Op::Constant(func.types[r.0 as usize], bits);
                 if *op != constant {
                     *op = constant;

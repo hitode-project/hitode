@@ -4,7 +4,7 @@
 use super::Amd64Executor;
 use super::ssa_tests::{DATA, Native, Random, bytes, data, run_leased};
 use crate::translate::front::amd64::{
-    Instruction, K as OpKind, M as Mnemonic, R as Register, decode,
+    ConditionCode, Instruction, K as OpKind, M as Mnemonic, R as Register, decode,
 };
 use crate::translate::opt::{back::amd64::Leave, front::amd64, ir::Func, verify::verify};
 use adv_cpu_core::amd64::{Amd64State, Prot, SparseMemory};
@@ -228,13 +228,23 @@ fn random_encodings_match_the_reference() {
         if i.is_invalid() || !accessible(&i, &from) {
             continue;
         }
-        let Some(f) = amd64::straight(&[i]) else {
+        let Some(f) = amd64::build(&[i]) else {
             continue;
         };
         built += 1;
         let what = format!("{:?} {:02x?}", i.code(), &code[..i.len()]);
         let mut expected = from.clone();
         fuzz.step(&code[..i.len()], &mut expected);
+        // Storing twice needs the first result in memory again.
+        let stores = i.op0_kind() == OpKind::Memory || i.mnemonic() == Mnemonic::Push;
+        let f = match r.below(3) {
+            _ if !stores => {
+                fuzz.check(&f, &from, &expected, 1, &what);
+                amd64::optimized(&[i], true).expect("a lowering")
+            }
+            0 => f,
+            n => amd64::optimized(&[i], n == 1).expect("a lowering"),
+        };
         fuzz.check(&f, &from, &expected, 1, &what);
         if built % 64 == 0 || i.op0_kind() == OpKind::Memory {
             fuzz.compare_memory(&what);
@@ -304,10 +314,11 @@ fn random_traces_leave_where_the_reference_does() {
             let i = decode(&code, ip);
             if i.is_invalid()
                 || left && memory_operand(&i).is_some()
-                // Both ways would lead to the same instruction.
-                || i.is_jcc_short_or_near() && i.near_branch_target() == i.next_ip()
+                // The other test has loops and joins.
+                || i.is_jcc_short_or_near()
+                    && (CODE..CODE + 0x100).contains(&i.near_branch_target())
                 || !left && !accessible(&i, &now)
-                || !i.is_jcc_short_or_near() && amd64::straight(&[i]).is_none()
+                || !i.is_jcc_short_or_near() && amd64::build(&[i]).is_none()
             {
                 continue;
             }
@@ -322,7 +333,11 @@ fn random_traces_leave_where_the_reference_does() {
         }
         let what: Vec<String> = insns.iter().map(|i| format!("{:?}", i.code())).collect();
         let what = what.join("; ");
-        let f = amd64::straight(&insns).expect("every instruction has a lowering");
+        let f = match r.below(3) {
+            0 => amd64::build(&insns),
+            n => amd64::optimized(&insns, n == 1),
+        };
+        let f = f.expect("every instruction has a lowering");
         fuzz.check(&f, &from, &now, count, &what);
         fuzz.compare_memory(&what);
         taken += u32::from(left);
@@ -334,15 +349,222 @@ fn random_traces_leave_where_the_reference_does() {
     );
 }
 
-/// The form of the instructions `bytes` encode.
-fn form(bytes: &[u8]) -> Option<Func> {
+/// Where the reference leaves a loop, how, and what the form charged: each
+/// iteration costs the whole trace, less what follows an exit. Nothing if an
+/// access leaves the data or a fault ends the run.
+fn iterate(
+    fuzz: &mut Fuzz,
+    insns: &[Instruction],
+    from: &Amd64State,
+    fuel: u64,
+) -> Option<(Leave, u64, Amd64State)> {
+    let count = insns.len() as u64;
+    let mut state = from.clone();
+    let mut charged = 0;
+    loop {
+        if fuel - charged < count {
+            return Some((Leave::Fuel, charged, state));
+        }
+        charged += count;
+        let mut n = 0;
+        loop {
+            if !accessible(&insns[n], &state) {
+                return None;
+            }
+            let stop = fuzz.oracle.tier0.step(&mut state, &mut fuzz.oracle.memory);
+            assert_eq!(stop, None);
+            if n + 1 == insns.len() && state.rip == CODE {
+                break;
+            }
+            match (n + 1..insns.len()).find(|&k| insns[k].ip() == state.rip) {
+                Some(k) => n = k,
+                None => return Some((Leave::Exit, charged - (count - n as u64 - 1), state)),
+            }
+        }
+    }
+}
+
+/// A random loop: straight code, side exits, arms that join, and a branch
+/// back. Its bytes start at `CODE`.
+fn random_loop(r: &mut Random) -> (Vec<u8>, Vec<Instruction>) {
+    let len = 2 + r.below(12);
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    // The part each forward branch goes to.
+    let mut joins: Vec<(usize, usize)> = Vec::new();
+    while parts.len() < len {
+        let n = parts.len();
+        if n + 2 < len && r.below(5) == 0 {
+            if r.below(8) != 0 {
+                // cmp or test of two registers
+                let op = [0x39, 0x85][r.below(2)];
+                parts.push(vec![0x48, op, 0xc0 | r.below(64) as u8]);
+            }
+            let n = parts.len();
+            parts.push(vec![0x70 | r.below(16) as u8, 0x60]);
+            if r.below(4) != 0 {
+                joins.push((n, n + 1 + r.below(len - n)));
+            }
+            continue;
+        }
+        // The arm before a join may jump over the other one.
+        if n + 1 < len && r.below(3) == 0 && joins.iter().any(|&(_, to)| to == n + 1) {
+            parts.push(vec![0xeb, 0]);
+            joins.push((n, n + 1 + r.below(len - n)));
+            continue;
+        }
+        let code = encoding(r);
+        let i = decode(&code, CODE);
+        let stack = matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop);
+        let reads = !matches!(i.condition_code(), ConditionCode::None)
+            || matches!(i.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb);
+        if !i.is_invalid() && !stack && (!reads || r.below(8) == 0) && amd64::build(&[i]).is_some()
+        {
+            parts.push(code[..i.len()].to_vec());
+        }
+    }
+    // dec ecx, or a condition that the body leaves.
+    if r.below(4) != 0 {
+        parts.push(vec![0xff, 0xc9]);
+        parts.push(vec![0x75, 0]);
+    } else {
+        parts.push(vec![0x70 | r.below(16) as u8, 0]);
+    }
+    let mut at = vec![0];
+    for part in &parts {
+        at.push(at.last().unwrap() + part.len());
+    }
+    joins.push((parts.len() - 1, 0));
+    for (n, to) in joins {
+        let end = parts[n].len() - 1;
+        parts[n][end] = (at[to] as i64 - at[n + 1] as i64) as u8;
+    }
+    let bytes = parts.concat();
+    let insns = (0..parts.len())
+        .map(|n| decode(&bytes[at[n]..], CODE + at[n] as u64))
+        .collect();
+    (bytes, insns)
+}
+
+// spec: A64-OPT-3, A64-OPT-6, A64-FLAG-3
+#[test]
+fn random_loops_charge_and_leave_as_the_reference() {
+    let mut r = Random(0x5eed_0007);
+    let mut fuzz = Fuzz::new(&mut r);
+    let mut seen = BTreeMap::new();
+    let mut run = 0;
+    while run < 2000 {
+        let (code, insns) = random_loop(&mut r);
+        let mut from = state(&mut r);
+        for reg in [0, 3, 5, 6, 7, 9, 13, 14] {
+            from.regs[reg] = DATA.start + 0x4000 + r.below(0x8000) as u64;
+        }
+        from.fs_base = DATA.start + 0x4000;
+        from.regs[1] = 1 + r.below(12) as u64;
+        let count = insns.len() as u64;
+        let fuel = match r.below(3) {
+            0 => r.below(40) as u64,
+            _ => count * 40 + r.below(9) as u64,
+        };
+        let before = bytes(&fuzz.memory);
+        fuzz.oracle.memory.write(CODE, &code).unwrap();
+        let Some((leave, charged, expected)) = iterate(&mut fuzz, &insns, &from, fuel) else {
+            fuzz.oracle.memory.write(DATA.start, &before).unwrap();
+            continue;
+        };
+        let what: Vec<String> = insns.iter().map(|i| format!("{:?}", i.code())).collect();
+        let what = format!("{what:?} {code:02x?}");
+        let leased = r.below(4) != 0;
+        let Some(f) = amd64::optimized(&insns, leased) else {
+            // A condition may join two producers.
+            fuzz.oracle.memory.write(DATA.start, &before).unwrap();
+            *seen.entry("refused").or_insert(0) += 1;
+            continue;
+        };
+        run += 1;
+        let root = fuzz.native.place(&f);
+        let mut state = from.clone();
+        let left = run_leased(root, &mut fuzz.memory, &mut state, fuel);
+        assert_eq!(left, (leave, charged), "{what}\n{f:#?}");
+        assert_eq!(state, expected, "{what}\nfrom {from:x?}\n{f:#?}");
+        fuzz.compare_memory(&what);
+        for (name, hit) in [
+            ("fuel", leave == Leave::Fuel),
+            ("exit", leave == Leave::Exit),
+            ("again", charged > 2 * count),
+            (
+                "side",
+                state.rip != CODE && state.rip != insns.last().unwrap().next_ip(),
+            ),
+            (
+                "joined",
+                f.blocks.iter().filter(|b| b.head.is_some()).count() > 3,
+            ),
+            (
+                "tagged",
+                f.records.iter().any(|r| !r.flag_groups.is_empty()),
+            ),
+            ("stored", bytes(&fuzz.memory) != before),
+        ] {
+            *seen.entry(name).or_insert(0) += u32::from(hit);
+        }
+    }
+    for name in [
+        "fuel", "exit", "again", "side", "joined", "tagged", "stored",
+    ] {
+        assert!(seen[name] > 40, "{name}: {seen:?}");
+    }
+    assert!(seen["refused"] < run, "{seen:?}");
+}
+
+// spec: A64-FLAG-3
+#[test]
+fn long_shifts_define_the_carry_of_a_loop() {
+    let mut r = Random(0x5eed_0071);
+    let mut fuzz = Fuzz::new(&mut r);
+    for shift in [
+        // shl rax, 32; shr rax, 40; sar rax, 32
+        &[0x48, 0xc1, 0xe0, 32][..],
+        &[0x48, 0xc1, 0xe8, 40],
+        &[0x48, 0xc1, 0xf8, 32],
+        // shl al, 20; shr ax, 17; sar al, 9
+        &[0xc0, 0xe0, 20],
+        &[0x66, 0xc1, 0xe8, 17],
+        &[0xc0, 0xf8, 9],
+    ] {
+        // Two producers of the carry join before the shift, and DEC keeps it.
+        // cmp rax, rbx; jb +3; add rsi, rsi; `shift`; dec ecx; jnz
+        let join = &[0x48, 0x39, 0xd8, 0x72, 3, 0x48, 0x01, 0xf6];
+        let mut code = [join, shift, &[0xff, 0xc9, 0x75, 0]].concat();
+        let end = code.len() - 1;
+        code[end] = (code.len() as u8).wrapping_neg();
+        let insns = decoded(&code);
+        let root = fuzz.native.place(&amd64::optimized(&insns, true).unwrap());
+        fuzz.oracle.memory.write(CODE, &code).unwrap();
+        for fuel in 0..64 {
+            let mut state = state(&mut r);
+            state.regs[1] = 1 + r.below(12) as u64;
+            let (leave, charged, expected) =
+                iterate(&mut fuzz, &insns, &state, fuel).expect("no access");
+            let left = run_leased(root, &mut fuzz.memory, &mut state, fuel);
+            assert_eq!(left, (leave, charged), "{shift:02x?}");
+            assert_eq!(state, expected, "{shift:02x?}");
+        }
+    }
+}
+
+fn decoded(bytes: &[u8]) -> Vec<Instruction> {
     let mut insns: Vec<Instruction> = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
         insns.push(decode(&bytes[at..], CODE + at as u64));
         at += insns.last().unwrap().len();
     }
-    amd64::straight(&insns)
+    insns
+}
+
+/// The form of the instructions `bytes` encode.
+fn form(bytes: &[u8]) -> Option<Func> {
+    amd64::build(&decoded(bytes))
 }
 
 // spec: A64-OPT-6
@@ -385,5 +607,5 @@ fn instructions_without_a_lowering_reject_the_form() {
         assert!(form(bytes).is_none(), "{bytes:02x?}");
         assert!(form(&[&[0x90], bytes].concat()).is_none(), "{bytes:02x?}");
     }
-    assert!(amd64::straight(&[]).is_none());
+    assert!(amd64::build(&[]).is_none());
 }
