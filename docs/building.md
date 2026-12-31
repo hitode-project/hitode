@@ -299,9 +299,23 @@ python3 tools/wine/win64_dist.py pack-x64 DIST OUT
 `OUT/hitode-wine-x64-<version>.tar.xz` holds what the i386 distribution lacks:
 `lib/wine/x86_64-windows`, `lib/wine/x86_64-unix`,
 `share/hitode/identity/x86_64-windows` and the `#arch=win64` prefix template in
-`share/hitode/prefix`. `share/hitode/wine-x64.json` lists every file with its
-size and SHA-256. The same files give the same archive. The command prints the
-archive's size and SHA-256.
+`share/hitode/prefix`. The same files give the same archive. The command prints
+the archive's size and SHA-256.
+
+The archive is an ordinary tar file in several xz streams. The first stream
+holds the folders and `share/hitode/wine-x64.json`, which lists every file with
+its size and SHA-256 and every other stream with its range, SHA-256 and files.
+Each other stream is a block of whole files that decodes on its own. The packer
+pins the modules that [layout.rs](../apps/adv-launcher/src-tauri/build/layout.rs)
+names for the i386 half, their static dependencies and everything that is not a
+Windows module. Pinned files and deferred ones never share a block.
+
+The launcher keeps the archive beside the files. Installation checks each
+block's digest, unpacks the pinned files and leaves the other modules sparse,
+as for the bundled half. The first open of such a module, by a program or by
+the host through the combined installation's links, unpacks it and its
+dependencies. The layer has a limit of its own: beyond its pinned files it keeps
+128 MiB of the others, and reclaims them toward 112 MiB.
 
 To publish it, upload the archive to a release and set the launcher's
 [pinned URL and SHA-256](configuration.md#environment-variables). The template
