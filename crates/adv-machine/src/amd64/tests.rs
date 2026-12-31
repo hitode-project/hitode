@@ -33,6 +33,35 @@ fn sparse_reservations_preserve_recommits_and_release_holes() {
     assert!(vm.memory.page_permissions(middle.0).is_none());
 }
 
+// spec: A64-AMD64-2, NT-SYS-2
+#[cfg(unix)]
+#[test]
+fn only_runtime_allocations_prefer_the_window_then_spill_within_limits() {
+    let end = 8 * GRANULE;
+    let mut vm = Vm64::new(SparseMemory::with_aperture(1, GuestVa(0), end as usize).unwrap());
+    assert_eq!(
+        vm.reserve(Placement::TopDown, GRANULE),
+        Ok(GuestVa(USER_END - GRANULE))
+    );
+    let outside = GuestVa(end + GRANULE);
+    assert_eq!(vm.reserve(Placement::Hint(outside), PAGE), Ok(outside));
+    vm.reserve(Placement::Fixed(GuestVa(end - GRANULE)), GRANULE)
+        .unwrap();
+    let reserve = |vm: &mut Vm64| {
+        vm.reserve_in(
+            Placement::ApertureTopDown,
+            GRANULE,
+            5 * GRANULE..end + 4 * GRANULE,
+            2 * GRANULE,
+        )
+    };
+    assert_eq!(reserve(&mut vm), Ok(GuestVa(end - 2 * GRANULE)));
+    assert_eq!(reserve(&mut vm), Ok(GuestVa(end + 2 * GRANULE)));
+    assert_eq!(reserve(&mut vm), Ok(GuestVa(end)));
+    assert_eq!(reserve(&mut vm), Err(MemoryError::PageLimit));
+    assert_eq!(vm.reserve(Placement::BottomUp, PAGE), Ok(GuestVa(GRANULE)));
+}
+
 #[test]
 fn ms_thunk_returns_to_syscall_above_four_gib() {
     let mut m = Machine64::new(8);
@@ -257,4 +286,133 @@ fn step_limit_also_honors_the_backend_deadline() {
     machine.cpu.set_execution_budget(None);
     assert_eq!(machine.run(2), Stop64::Breakpoint);
     assert_eq!(machine.state.rip, code.0 + 1);
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+mod benchmarks {
+    use super::*;
+
+    const EXE: GuestVa = GuestVa(0x1_4000_0000);
+
+    fn measure(name: &str, m: &mut Machine64, code: &[u8], iterations: u32, entries: u32) {
+        m.vm.allocate(Placement::Fixed(EXE), PAGE).unwrap();
+        m.vm.memory.write(EXE.0, code).unwrap();
+        m.vm.protect(EXE, PAGE, RX).unwrap();
+        m.state.rip = EXE.0;
+        m.state.regs[1] = u64::from(iterations);
+        let initial = m.state.clone();
+        let mut times = Vec::new();
+        for frame in 0..22 {
+            m.state = initial.clone();
+            let start = std::time::Instant::now();
+            let exit = m.run_until_exit();
+            if frame > 0 {
+                times.push(start.elapsed());
+            }
+            assert_eq!(exit, Stop64::Breakpoint);
+            assert_eq!(m.state.regs[1], 0);
+        }
+        assert_eq!(m.interpreter_fallbacks(), 0);
+        assert_eq!(m.observed_entries()[0], (EXE.0, 22 * entries));
+        times.sort_unstable();
+        eprintln!("{name} median {:?}", times[10]);
+    }
+
+    // spec: A64-AMD64-2
+    #[test]
+    #[ignore = "4 MiB release benchmark"]
+    fn uma_shared_write() {
+        const LEN: usize = 4 << 20;
+        let mut m = Machine64::with_adaptive_aperture(1025).unwrap();
+        let dst = 0x10_0000;
+        let view =
+            m.vm.map_shared(GuestVa(dst), LEN as u64, RW)
+                .unwrap()
+                .read_alias;
+        m.state.regs[7] = dst;
+        m.state.xmm[0] = std::array::from_fn(|i| i as u8 + 1);
+        // movups [rdi],xmm0; add rdi,16; dec ecx; jnz head; int3
+        let code = [
+            0x0f, 0x11, 7, 0x48, 0x83, 0xc7, 16, 0xff, 0xc9, 0x75, 0xf5, 0xcc,
+        ];
+        measure(
+            "uma-shared-write-4MiB",
+            &mut m,
+            &code,
+            (LEN / 16) as u32,
+            (LEN / 16) as u32,
+        );
+        let mut bytes = vec![0; LEN];
+        view.copy_into(0, &mut bytes);
+        assert!(
+            bytes
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .all(|v| *v == m.state.xmm[0])
+        );
+    }
+
+    // spec: A64-AMD64-2
+    #[test]
+    #[ignore = "4 MiB release benchmark"]
+    fn uma_shared_rep_stosq() {
+        const LEN: usize = 4 << 20;
+        let mut m = Machine64::with_adaptive_aperture(1025).unwrap();
+        let dst = GuestVa(0x10_0000);
+        let view = m.vm.map_shared(dst, LEN as u64, RW).unwrap().read_alias;
+        m.state.regs[7] = dst.0;
+        m.state.regs[0] = 0x0123_4567_89ab_cdef;
+        let elements = (LEN / 8) as u32;
+        measure(
+            "uma-shared-rep-stosq-4MiB",
+            &mut m,
+            &[0xf3, 0x48, 0xab, 0xcc],
+            elements,
+            elements.div_ceil(65_536),
+        );
+        let mut bytes = vec![0; LEN];
+        view.copy_into(0, &mut bytes);
+        assert!(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .all(|v| *v == m.state.regs[0].to_le_bytes())
+        );
+    }
+
+    // spec: A64-AMD64-2
+    #[test]
+    #[ignore = "Win64 placement release benchmark"]
+    fn realistic_win64_layout() {
+        let mut m = Machine64::with_adaptive_aperture(64).unwrap();
+        let stack = m.vm.allocate(Placement::ApertureTopDown, GRANULE).unwrap();
+        let heap = m.vm.allocate(Placement::BottomUp, GRANULE).unwrap();
+        let dll = m.vm.allocate(Placement::ApertureTopDown, GRANULE).unwrap();
+        let aperture = m.vm.memory.aperture().unwrap();
+        for base in [stack, heap, dll] {
+            assert!(aperture.offset(base, GRANULE as usize).is_some());
+        }
+        m.state.regs[RSP] = stack.0 + GRANULE - 8;
+        m.state.regs[6] = heap.0;
+        m.state.regs[7] = dll.0;
+        m.vm.memory.write(heap.0, &3u64.to_le_bytes()).unwrap();
+        m.vm.memory.write(dll.0, &7u64.to_le_bytes()).unwrap();
+        let code = [
+            0x48, 0x03, 6, // add rax,[rsi]
+            0x48, 0x89, 4, 0x24, // mov [rsp],rax
+            0x48, 0x8b, 4, 0x24, // mov rax,[rsp]
+            0x48, 0x03, 7, // add rax,[rdi]
+            0xff, 0xc9, 0x75, 0xee, 0xcc, // dec ecx; jnz head; int3
+        ];
+        measure(
+            "realistic-win64-layout",
+            &mut m,
+            &code,
+            1_000_000,
+            1_000_000,
+        );
+        assert_eq!(m.state.regs[0], 10_000_000);
+    }
 }

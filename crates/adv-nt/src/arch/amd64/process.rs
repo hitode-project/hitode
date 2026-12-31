@@ -100,7 +100,7 @@ impl Process64 {
         let (placement, size) = if wow64 {
             (Placement::BottomUp, PAGE * 2)
         } else {
-            (Placement::TopDown, PAGE)
+            (Placement::ApertureTopDown, PAGE)
         };
         let peb = vm
             .allocate(placement, size)
@@ -227,7 +227,7 @@ impl Process64 {
             let teb = if self.peb32.is_some() {
                 vm.allocate(Placement::BottomUp, 3 * PAGE)?
             } else {
-                vm.allocate(Placement::TopDown, 2 * PAGE)?
+                vm.allocate(Placement::ApertureTopDown, 2 * PAGE)?
             };
             allocations.push(teb);
             let teb32 = self.peb32.map(|_| GuestVa(teb.0 + 2 * PAGE));
@@ -253,7 +253,7 @@ impl Process64 {
             let tls = &self.images.templates;
             let mut vector = 0;
             if !tls.is_empty() {
-                let slots = vm.allocate(Placement::TopDown, tls.len() as u64 * 8)?;
+                let slots = vm.allocate(Placement::ApertureTopDown, tls.len() as u64 * 8)?;
                 allocations.push(slots);
                 vector = slots.0;
                 for (i, template) in tls.iter().enumerate() {

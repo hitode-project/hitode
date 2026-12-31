@@ -76,7 +76,7 @@ impl Host {
     ) -> Result<Session64, String> {
         use adv_cpu::GuestVa;
         use adv_nt::image64::Images64;
-        use adv_pe::{ExportTarget, Pe64Image};
+        use adv_pe::{ExportTarget, Pe64Image, dir, file_flags};
         let native_options = options.into();
         let options = native_options.session;
 
@@ -95,9 +95,7 @@ impl Host {
             return Err("expected a PE32+ executable with an entry point".into());
         }
         let base = GuestVa(image.preferred_image_base());
-        // Only committed pages consume backing. Keep the direct view bounded
-        // around the image, with other allocations using the sparse table.
-        let mut machine = Machine64::with_aperture(1 << 20, base, 1 << 28)
+        let mut machine = Machine64::with_adaptive_aperture(1 << 20)
             .map_err(|e| format!("AMD64 aperture: {e:?}"))?;
         let mut images = Images64::default();
         let view = images
@@ -123,12 +121,38 @@ impl Host {
         if !ntdll.is_dll() {
             return Err("expected an AMD64 ntdll DLL".into());
         }
+        let (prefix, drive, lock) = self.prefix(config)?;
+        if prefix_arch(&prefix)? != PrefixArch::Win64 {
+            return Err("AMD64 requires a #arch=win64 prefix".into());
+        }
+        let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
+        let prepared = files::prepare(config, &options, &prefix)?;
+        lease.0.driver.borrow_mut().mounts = prepared.mounts.clone();
+        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
+        // Claim the fixed page before a relocated DLL can span it at the top of a 2 GiB view.
+        let shared_data =
+            adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
+                .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))?;
+        let preferred = GuestVa(ntdll.preferred_image_base());
+        let headers = ntdll.headers();
+        let placement = if !headers.dirs[dir::BASERELOC].is_present()
+            || headers.characteristics & file_flags::RELOCS_STRIPPED != 0
+        {
+            Placement::Fixed(preferred)
+        } else if machine
+            .vm
+            .memory
+            .aperture()
+            .unwrap()
+            .offset(preferred, ntdll.mapped_size() as usize)
+            .is_some()
+        {
+            Placement::Hint(preferred)
+        } else {
+            Placement::ApertureTopDown
+        };
         let native = images
-            .map(
-                &mut machine.vm,
-                &ntdll,
-                Placement::Hint(GuestVa(ntdll.preferred_image_base())),
-            )
+            .map(&mut machine.vm, &ntdll, placement)
             .map_err(|e| format!("AMD64 ntdll: {e}"))?;
         let native_base = native.base;
         let mut fronts = fronts64::Fronts::default();
@@ -152,17 +176,6 @@ impl Host {
         {
             return Err("KiUserExceptionDispatcher is not executable".into());
         }
-        let (prefix, drive, lock) = self.prefix(config)?;
-        if prefix_arch(&prefix)? != PrefixArch::Win64 {
-            return Err("AMD64 requires a #arch=win64 prefix".into());
-        }
-        let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
-        let prepared = files::prepare(config, &options, &prefix)?;
-        lease.0.driver.borrow_mut().mounts = prepared.mounts.clone();
-        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
-        let shared_data =
-            adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
-                .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))?;
         let (mut connection, first) =
             Connection::connect(&socket, &mut lease.0, Time::now(&mut clock))
                 .map_err(|e| e.to_string())?;

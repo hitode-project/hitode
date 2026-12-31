@@ -692,6 +692,30 @@ mod launch {
             .unwrap() as u32
     }
 
+    // spec: A64-AMD64-2, NT-PROC-2
+    #[test]
+    fn two_gib_startup_places_relocated_ntdll_below_shared_data() {
+        let mut m = Machine64::with_aperture(64, GuestVa(0), 1 << 31).unwrap();
+        let mut images = Images64::default();
+        let file = executable();
+        let exe = Pe64Image::parse(&file).unwrap();
+        images
+            .map(&mut m.vm, &exe, Placement::Fixed(GuestVa(PREFERRED)))
+            .unwrap();
+        let time = adv_nt::server::Time::now(&mut adv_machine::Clock::real());
+        adv_nt::kuser::SharedData64::map(&mut m.vm, 0x409, time).unwrap();
+        let mut dll = native_ntdll();
+        dll[0xd0..0xd4].copy_from_slice(&0x30000u32.to_le_bytes()); // SizeOfImage
+        let ntdll = Pe64Image::parse(&dll).unwrap();
+        let view = images
+            .map(&mut m.vm, &ntdll, Placement::ApertureTopDown)
+            .unwrap();
+        let shared = u64::from(adv_nt::kuser::ADDRESS);
+        assert_eq!(view.base.0 + u64::from(ntdll.mapped_size()), shared);
+        assert_eq!(word(&m, view.base.0 + 0xb0), view.base.0);
+        assert_eq!(word(&m, shared + 0x26c), 10);
+    }
+
     fn native_ntdll() -> Vec<u8> {
         let mut file = executable();
         file[0x96..0x98].copy_from_slice(&0x2002u16.to_le_bytes());
@@ -2123,7 +2147,7 @@ mod launch {
     }
 
     // spec: WINE-SES-1, WINE-SES-3, WINE-SES-6, WINE-UNIX-1, WINE-SYS-9, WINE-TIME-1, NT-SYS-2, NT-SYS-7, A64-AMD64-1
-    // spec: NAT-BODY-6, A64-CALL-6, PROC-MACH-8
+    // spec: NAT-BODY-6, A64-CALL-6, PROC-MACH-8, A64-AMD64-2
     #[test]
     fn unified_native_entry_with_live_elf() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2181,7 +2205,10 @@ mod launch {
         let real = wine::dist();
         let native = dist.join("lib/wine/x86_64-windows");
         fs::create_dir_all(&native).unwrap();
-        fs::write(native.join("ntdll.dll"), native_ntdll()).unwrap();
+        // Exercise a relocatable DLL whose preferred base is outside the direct view.
+        let mut dll = native_ntdll();
+        dll[0xb0..0xb8].copy_from_slice(&0x7ff0_0000_0000u64.to_le_bytes());
+        fs::write(native.join("ntdll.dll"), dll).unwrap();
         fs::create_dir_all(&template).unwrap();
         for path in [
             "lib/wine/i386-windows",
@@ -2299,7 +2326,27 @@ mod launch {
                 .nt_protect_virtual_memory(&mut m.vm, shared, 1, memory::PAGE_READWRITE),
             Err(status::INVALID_PAGE_PROTECTION)
         );
+        let heap = m.vm.allocate(Placement::BottomUp, 0x10000).unwrap();
         let aperture = m.vm.memory.aperture().unwrap();
+        assert_eq!(aperture.guest_base(), GuestVa(0));
+        let dll = GuestVa(aperture.width() as u64 - adv_machine::amd64::GRANULE);
+        assert_eq!(
+            session.process.images.view(dll).unwrap().entry.0,
+            dll.0 + 0x1000
+        );
+        assert_eq!(word(m, dll.0 + 0xb0), dll.0);
+        for address in [
+            GuestVa(m.state.regs[RSP]),
+            session.thread.teb,
+            session.process.peb,
+            GuestVa(shared),
+            session.process.image_base,
+            dll,
+            heap,
+        ] {
+            assert!(aperture.offset(address, 8).is_some(), "{address:?}");
+            assert!(m.vm.memory.page_permissions(address.0).is_some());
+        }
         assert!(aperture.offset(GuestVa(m.state.rip), 20).is_some());
         assert!(aperture.offset(unix, 8192).is_some());
         let original = m.state.clone();
@@ -2345,6 +2392,10 @@ mod launch {
         assert!(matches!(session.run(), Stop::Exited(42)));
         drop(session);
 
+        // Force the same fixed-page conflict on a desktop-sized view.
+        let mut dll = native_ntdll();
+        dll[0xb0..0xb8].copy_from_slice(&shared.to_le_bytes());
+        fs::write(native.join("ntdll.dll"), dll).unwrap();
         fs::write(&exe, vm_program()).unwrap();
         let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
         bind_imports(&mut session);
@@ -2377,6 +2428,10 @@ mod launch {
         assert_eq!(word(m, DATA + 0x10), u64::from(memory::PAGE_READWRITE));
         assert_eq!(word(m, DATA + 0x18), 48);
         assert_eq!(word(m, DATA + 0x20), word(m, DATA));
+        // NtAllocateVirtualMemory supplied the guest's COM header.
+        let aperture = m.vm.memory.aperture().unwrap();
+        assert!(aperture.offset(GuestVa(word(m, DATA)), 8192).is_some());
+        assert!(aperture.offset(GuestVa(VTABLE), 24).is_some());
         assert_eq!(word(m, DATA + 0x38), 8192);
         assert_eq!(word(m, DATA + 0x44) as u32, memory::PAGE_READONLY);
         assert_eq!(word(m, DATA + 0x60), 0);
@@ -2384,6 +2439,7 @@ mod launch {
         assert_eq!(word(m, DATA + 0x70), u64::from(status::ACCESS_VIOLATION));
         drop(session);
 
+        fs::write(native.join("ntdll.dll"), native_ntdll()).unwrap();
         fs::write(&exe, query_loop()).unwrap();
         let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
         let budget = Duration::from_millis(30);

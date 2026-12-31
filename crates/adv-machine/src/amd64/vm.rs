@@ -23,7 +23,10 @@ pub enum Placement {
     Fixed(GuestVa),
     Hint(GuestVa),
     BottomUp,
+    /// Highest available address, as requested by MEM_TOP_DOWN.
     TopDown,
+    /// Runtime-owned allocations prefer the top of the direct view.
+    ApertureTopDown,
 }
 
 /// The device alias owns the backing independently of the CPU mapping.
@@ -131,15 +134,34 @@ impl Vm64 {
                 }
                 return Err(MemoryError::AlreadyMapped(at.0));
             }
-            Placement::TopDown => {
-                let mut high = upper;
-                for (&base, r) in self.reservations.range(..upper).rev() {
-                    if high.saturating_sub(size) & !(alignment - 1) >= r.end {
-                        break;
+            Placement::TopDown | Placement::ApertureTopDown => {
+                let top = |floor, ceiling| {
+                    let mut high: u64 = ceiling;
+                    for (&base, r) in self.reservations.range(..ceiling).rev() {
+                        if high.saturating_sub(size) & !(alignment - 1) >= r.end {
+                            break;
+                        }
+                        high = base;
                     }
-                    high = base;
+                    let at = high.saturating_sub(size) & !(alignment - 1);
+                    (at >= floor).then_some(at)
+                };
+                #[cfg(unix)]
+                let split = self
+                    .memory
+                    .aperture()
+                    .filter(|w| {
+                        matches!(placement, Placement::ApertureTopDown) && w.guest_base().0 == 0
+                    })
+                    .map(|w| w.width() as u64)
+                    .filter(|&end| lower < end && end < upper);
+                #[cfg(not(unix))]
+                let split = None;
+                match split {
+                    Some(end) => top(lower, end).or_else(|| top(end, upper)),
+                    None => top(lower, upper),
                 }
-                high.saturating_sub(size) & !(alignment - 1)
+                .ok_or(MemoryError::PageLimit)?
             }
             _ => {
                 let mut low = lower.next_multiple_of(alignment);

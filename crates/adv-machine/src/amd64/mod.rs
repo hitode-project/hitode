@@ -93,7 +93,7 @@ pub struct ThunkTable64(BTreeMap<u64, Thunk64>);
 impl Vm64 {
     pub fn install_thunks(&mut self, ids: &[u32]) -> Result<GuestVa, MemoryError> {
         let size = ids.len() as u64 * 2;
-        let base = self.allocate(Placement::TopDown, size)?;
+        let base = self.allocate(Placement::ApertureTopDown, size)?;
         for i in 0..ids.len() {
             self.memory.write(base.0 + i as u64 * 2, &[0xcc, 0xc3])?;
         }
@@ -137,7 +137,7 @@ impl Stack64 {
         if commit == 0 || commit >= reserve {
             return Err(MemoryError::InvalidPageRange);
         }
-        let base = vm.reserve_below(Placement::TopDown, reserve, upper, GRANULE)?;
+        let base = vm.reserve_below(Placement::ApertureTopDown, reserve, upper, GRANULE)?;
         let top = GuestVa(base.0 + reserve);
         let mut stack = Self {
             bottom: GuestVa(base.0 + PAGE),
@@ -195,7 +195,7 @@ pub struct TlsTemplate {
 impl TlsTemplate {
     pub fn instantiate(&self, vm: &mut Vm64) -> Result<GuestVa, MemoryError> {
         let size = self.data.len() as u64 + u64::from(self.zero_fill);
-        let base = vm.allocate(Placement::TopDown, size.max(1))?;
+        let base = vm.allocate(Placement::ApertureTopDown, size.max(1))?;
         vm.memory.write(base.0, &self.data)?;
         Ok(base)
     }
@@ -273,6 +273,13 @@ impl Machine64 {
         width: usize,
     ) -> Result<Self, MemoryError> {
         Amd64Cpu::with_aperture(max_pages, base, width).map(Self::from_cpu)
+    }
+
+    #[cfg(unix)]
+    pub fn with_adaptive_aperture(max_pages: usize) -> Result<Self, MemoryError> {
+        SparseMemory::with_adaptive_aperture(max_pages)
+            .map(Amd64Cpu::new)
+            .map(Self::from_cpu)
     }
 
     pub fn from_cpu(mut cpu: Amd64Cpu) -> Self {
