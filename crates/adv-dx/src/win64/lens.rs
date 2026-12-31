@@ -8,7 +8,7 @@
 //! handler does not read.
 use super::bridge::LONGEST_NAME;
 use super::bridge::shape::{self, Field};
-use super::realm::{MIRROR, POOL, POOL_END, Realm};
+use super::realm::{MIRROR, MirrorOp, POOL, POOL_END, Realm};
 use super::{Interface, handle, wide_handle};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_cpu::amd64::{Access, GuestAddressSpace};
@@ -634,14 +634,57 @@ impl Guest for Lens<'_> {
     }
 
     fn map(&mut self, addr: u32, size: u32, prot: Prot) -> Result<(), MemFault> {
-        if self.realm.mirroring.take() {
-            let len = size;
-            let mapped = self
+        let fault = MemFault { addr, len: size };
+        match self.realm.mirroring.take() {
+            MirrorOp::None => self.inner.map(addr, size, prot),
+            MirrorOp::MapOnly => self
                 .realm
-                .map_mirror(&mut self.space.borrow_mut(), addr, size);
-            return mapped.map_err(|_| MemFault { addr, len });
+                .map_mirror(&mut self.space.borrow_mut(), addr, size)
+                .map_err(|_| fault),
+            MirrorOp::MapAndCopyIn => {
+                if !self.inner.accessible(addr, size, Prot::READ) {
+                    return Err(fault);
+                }
+                let mut space = self.space.borrow_mut();
+                self.realm
+                    .map_mirror(&mut space, addr, size)
+                    .map_err(|_| fault)?;
+                if let Some(src) = self.inner.shared_bytes(addr, size as usize) {
+                    return space
+                        .write(MIRROR + u64::from(addr), src)
+                        .map_err(|_| fault);
+                }
+                let mut buf = [0u8; 65536];
+                let mut offset = 0usize;
+                let total = size as usize;
+                while offset < total {
+                    let n = (total - offset).min(buf.len());
+                    let chunk = &mut buf[..n];
+                    self.inner.read(addr + offset as u32, chunk)?;
+                    space
+                        .write(MIRROR + u64::from(addr) + offset as u64, chunk)
+                        .map_err(|_| fault)?;
+                    offset += n;
+                }
+                Ok(())
+            }
+            MirrorOp::CopyOut => {
+                if let Some(dst) = self.inner.writable_bytes(addr, size as usize) {
+                    // SparseMemory::read validates the full range before writing to dst.
+                    return self
+                        .space
+                        .borrow()
+                        .read(MIRROR + u64::from(addr), dst)
+                        .map_err(|_| fault);
+                }
+                let mut bytes = vec![0u8; size as usize];
+                self.space
+                    .borrow()
+                    .read(MIRROR + u64::from(addr), &mut bytes)
+                    .map_err(|_| fault)?;
+                self.inner.write(addr, &bytes)
+            }
         }
-        self.inner.map(addr, size, prot)
     }
 
     // The rest concerns the machine alone.

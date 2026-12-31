@@ -33,7 +33,7 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
         let access = if discard { Access::Write } else { Access::Read };
         let mapped = storage.cpu_access(0, access, |layout, slice, parts| {
             if !discard {
-                gpu::download(
+                let _ = gpu::download(
                     env.ext,
                     env.cpu,
                     &backing,

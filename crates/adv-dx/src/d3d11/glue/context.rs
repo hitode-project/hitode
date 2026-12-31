@@ -918,9 +918,14 @@ pub(super) fn map_subresource(
         .ok_or(Error::InvalidArgument)?;
     let request = map::Map::admit(resource, subresource, mode, flags)?;
     #[cfg(feature = "gpu")]
-    if let map::Map::Staging { wait, .. } = request {
-        gpu::wait_staging(env, pointer, subresource, wait)?;
-    }
+    let staging_wait = match request {
+        map::Map::Staging { wait: false, .. } => {
+            gpu::wait_staging(env, pointer, subresource, false)?;
+            false
+        }
+        map::Map::Staging { wait: true, .. } => true,
+        _ => false,
+    };
     #[cfg(not(feature = "gpu"))]
     let _ = request;
     #[cfg(feature = "gpu")]
@@ -932,10 +937,12 @@ pub(super) fn map_subresource(
     let base = storage.pointer();
     #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
     let constant_time = request == map::Map::Dynamic && !storage.dynamic_shadow_stale(subresource);
+    #[cfg(feature = "gpu")]
+    let mut synced_gpu = false;
     let mapped = storage.map(subresource, mode, flags, false, |layout, slice, parts| {
         #[cfg(feature = "gpu")]
         if let Some(backing) = &backing {
-            gpu::download(
+            synced_gpu |= gpu::download(
                 env.ext,
                 env.cpu,
                 backing,
@@ -955,6 +962,14 @@ pub(super) fn map_subresource(
         let _ = (base, layout, slice, parts);
         Ok(())
     })?;
+    #[cfg(feature = "gpu")]
+    if staging_wait {
+        if synced_gpu {
+            gpu::clear_staging_pending(env, pointer, subresource);
+        } else {
+            gpu::wait_staging(env, pointer, subresource, true)?;
+        }
+    }
     #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
     gpu::count_map(env.ext, constant_time);
     Ok(mapped)

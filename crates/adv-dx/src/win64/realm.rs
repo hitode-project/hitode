@@ -242,6 +242,17 @@ pub(super) fn is_lending(ext: &Ext) -> bool {
     realm.is_some_and(|realm| !realm.lent.borrow().is_empty())
 }
 
+/// How the next `Guest::map` call through [`Lens`](super::lens::Lens) interacts
+/// with the caller's mirror pages.
+#[derive(Clone, Copy, Default)]
+pub(super) enum MirrorOp {
+    #[default]
+    None,
+    MapOnly,
+    MapAndCopyIn,
+    CopyOut,
+}
+
 pub(crate) struct Realm {
     interfaces: Interfaces,
     /// Tables by the front's address, and where the next goes.
@@ -252,8 +263,8 @@ pub(crate) struct Realm {
     pub(super) lent: RefCell<Vec<Lent>>,
     /// Chunks of [`MIRROR`] the caller has mapped, whether lent or not.
     resident: RefCell<BTreeSet<u64>>,
-    /// Whether the next mapping is one of the mirror's.
-    pub(super) mirroring: Cell<bool>,
+    /// How the next `Guest::map` call handles mirror storage.
+    pub(super) mirroring: Cell<MirrorOp>,
     /// Whether a handler has a lens, without which the caller's memory is out of
     /// its reach.
     pub(super) seeing: Cell<bool>,
@@ -586,12 +597,11 @@ pub(crate) fn lend(env: &mut Env<'_>, loan: Loan) -> Result<(), MemFault> {
     if !realm.seeing.get() || at.checked_add(length).is_none() {
         return Err(fault);
     }
-    let mut bytes = Vec::new();
-    if loan.read {
-        bytes = vec![0; length as usize];
-        env.cpu.read(at, &mut bytes)?;
-    }
-    realm.mirroring.set(true);
+    realm.mirroring.set(if loan.read {
+        MirrorOp::MapAndCopyIn
+    } else {
+        MirrorOp::MapOnly
+    });
     env.cpu.map(at, length, Prot::RW)?;
     realm.lent.borrow_mut().push(Lent {
         owner: loan.owner,
@@ -599,10 +609,6 @@ pub(crate) fn lend(env: &mut Env<'_>, loan: Loan) -> Result<(), MemFault> {
         length,
         kept: loan.written,
     });
-    if loan.read && env.cpu.write(at, &bytes).is_err() {
-        realm.lent.borrow_mut().pop();
-        return Err(fault);
-    }
     Ok(())
 }
 
@@ -617,7 +623,27 @@ pub(crate) fn reclaim(env: &mut Env<'_>, at: u32, length: u32) -> Result<(), Mem
         let range = lent.range();
         range.start < whole.end && whole.start < range.end
     };
-    let mut kept = Vec::new();
+    let mut single_kept = None;
+    let mut kept_count = 0usize;
+    for lent in realm.lent.borrow().iter() {
+        if lent.kept && within(lent) {
+            single_kept = Some((lent.at, lent.length));
+            kept_count += 1;
+        }
+    }
+    if kept_count == 0 {
+        realm.lent.borrow_mut().retain(|lent| !within(lent));
+        return Ok(());
+    }
+    if kept_count == 1
+        && let Some((at, length)) = single_kept
+    {
+        realm.mirroring.set(MirrorOp::CopyOut);
+        let result = env.cpu.map(at, length, Prot::RW);
+        realm.lent.borrow_mut().retain(|lent| !within(lent));
+        return result;
+    }
+    let mut kept = Vec::with_capacity(kept_count);
     for lent in realm.lent.borrow().iter() {
         if lent.kept && within(lent) {
             kept.push((lent.at, vec![0; lent.length as usize]));

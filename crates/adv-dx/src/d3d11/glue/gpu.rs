@@ -527,6 +527,15 @@ pub(super) fn wait_staging(
     Ok(())
 }
 
+pub(super) fn clear_staging_pending(env: &mut Env<'_>, pointer: u32, subresource: u32) {
+    let table = table(env);
+    table
+        .get_mut(&mut env.sys.objects, pointer)
+        .unwrap()
+        .pending()
+        .remove(&subresource);
+}
+
 fn pixel_region(
     image: &adv_gpu::Image,
     texture: Texture,
@@ -627,7 +636,7 @@ pub(super) fn download(
     subresource: u32,
     shadow: Shadow,
     parts: &[Rect],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let Shadow {
         base,
         layout,
@@ -656,7 +665,7 @@ pub(super) fn download(
             }
         }
         shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
-        return Ok(());
+        return Ok(false);
     }
     let physical_unit = match (backing, resource) {
         (Backing::Image(image), Resource::Texture(texture)) => {
@@ -809,6 +818,13 @@ pub(super) fn download(
         execution.gpu.count_readback(readback_bytes);
         let _ = readback_bytes;
         let mut packed = Vec::new();
+        let needs_row_convert = depth_stencil.is_some()
+            || matches!(
+                (backing, resource),
+                (Backing::Image(image), Resource::Texture(_))
+                    if physical_unit != unit
+                        || image.desc().format == adv_gpu::Format::Abgr4Unorm
+            );
         for (index, plan) in plans.iter().enumerate() {
             let buffer = shared_buffer.as_ref().unwrap_or_else(|| &buffers[index]);
             let readback = buffer.mapped().unwrap();
@@ -816,6 +832,18 @@ pub(super) fn download(
             // allocation lives through all copies into the guest shadow.
             let bytes = unsafe { readback.as_ref() };
             let rect = plan.rect;
+            if !needs_row_convert
+                && rect.x == 0
+                && plan.pitch == layout.row_pitch()
+                && plan.transfer_row == plan.pitch
+            {
+                let src = plan.depth_offset as usize;
+                let dst = layout.slice(base, slice) + rect.y * layout.row_pitch();
+                let len = (u64::from(rect.h) * u64::from(plan.pitch)) as usize;
+                cpu.write(dst, &bytes[src..src + len])
+                    .map_err(|_| Error::InvalidArgument)?;
+                continue;
+            }
             for line in 0..rect.h {
                 let src = (plan.depth_offset + u64::from(line) * u64::from(plan.pitch)) as usize;
                 let dst = layout.slice(base, slice)
@@ -844,9 +872,11 @@ pub(super) fn download(
                 cpu.write(dst, row).map_err(|_| Error::InvalidArgument)?;
             }
         }
+        shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
+        return Ok(true);
     }
     shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
-    Ok(())
+    Ok(false)
 }
 
 mod depth_stencil;
