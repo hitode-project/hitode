@@ -11,6 +11,7 @@ use adv_device::surface::{MemoryOperations, PresentedFrames, Snapshot, SurfaceSt
 use adv_machine::amd64::{PAGE, RX, Stack64, Stop64};
 use adv_machine::{Clock, Machine, layout::PARK_ADDR};
 use adv_pe::Pe64Image;
+use std::rc::Rc;
 
 use crate::user::{input, surface::FUNCS as SURFACE_FUNCS};
 
@@ -162,6 +163,7 @@ impl World {
         let mut guest = Machine64::new(0x1000);
         let provider = Provider {
             memory,
+            caller: |_| None,
             completed: |_, _| None,
         };
         let drivers = install(&mut guest, &mut env(&mut services), provider).unwrap();
@@ -766,6 +768,35 @@ fn a_call_from_the_host_reaches_the_guests_user32() {
         returned = Some(value);
     }
     assert_eq!(returned, Some(7));
+}
+
+/// The process's memory where a call that runs has it.
+struct Held(Rc<RefCell<SparseMemory>>);
+
+// spec: WINE-GFX-10
+#[test]
+fn window_pixels_are_in_reach_while_a_call_has_the_process_memory() {
+    let mut world = World::new();
+    let at = world.data;
+    let copy = |world: &mut World| {
+        crate::guest::with_pixels(&mut env(&mut world.services), |_, _, memory| {
+            memory.writable_wide(at, 6)?;
+            memory.write_wide(at, b"pixels")?;
+            memory.copy_wide(at, PIXELS.into(), 6)?;
+            Ok(memory.read_wide(PIXELS.into(), 6)?.into_owned())
+        })
+    };
+    assert_eq!(copy(&mut world).unwrap_err(), NOT_LENT);
+
+    let memory = std::mem::replace(&mut world.guest.vm.memory, SparseMemory::new(0));
+    let held = Rc::new(RefCell::new(memory));
+    world.services.ext.insert(Held(held.clone()));
+    let provider = world.services.ext.get_mut::<Provider>();
+    provider.caller = |ext| Some(ext.get::<Held>().0.clone());
+    assert_eq!(copy(&mut world).unwrap(), b"pixels");
+    let mut bytes = [0; 6];
+    held.borrow().read(at, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"pixels");
 }
 
 // spec: WINE-UI-7 WINE-UI-9 WINE-UI-10

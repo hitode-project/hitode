@@ -317,15 +317,17 @@ pub(crate) fn with_pixels<R>(
     if !wide(env.ext) {
         return run(env.ext, env.context, &mut low);
     }
-    let mut vm = env.ext.get_mut::<Wide>().take_vm()?;
-    let result = run(
-        env.ext,
-        env.context,
-        &mut win64::Pixels {
-            low,
-            high: &mut vm.memory,
-        },
-    );
+    let mut vm = match env.ext.get_mut::<Wide>().take_vm() {
+        Ok(vm) => vm,
+        Err(error) => {
+            // The window services also run within a call that has the memory.
+            let caller = (provider.caller)(env.ext).ok_or(error)?;
+            let high = win64::High::Caller(&caller);
+            return run(env.ext, env.context, &mut win64::Pixels { low, high });
+        }
+    };
+    let high = win64::High::Lent(&mut vm.memory);
+    let result = run(env.ext, env.context, &mut win64::Pixels { low, high });
     env.ext.get_mut::<Wide>().put_vm(vm);
     result
 }

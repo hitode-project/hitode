@@ -10,6 +10,7 @@
 //! [`preempted`] when it takes the CPU from a thread that did not wait, and
 //! [`start_desktop`] where win32u would start explorer.
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -17,7 +18,7 @@ use std::ops::Range;
 use adv_abi::dll64::ModuleImage64;
 use adv_abi::{Env, Handler, Outcome};
 use adv_cpu::amd64::Access;
-use adv_cpu::backend::Guest;
+use adv_cpu::backend::{Backend, Guest};
 use adv_cpu::{GuestAbi, GuestVa};
 use adv_device::surface::{MemoryView, SurfaceMemory};
 use adv_machine::amd64::{
@@ -25,7 +26,7 @@ use adv_machine::amd64::{
 };
 use adv_machine::outcome::{Continuation, Resume, WakeReason};
 use adv_machine::sched::Wait;
-use adv_machine::{CtxId, Ext};
+use adv_machine::{CtxId, Ext, Machine};
 use adv_nt::process::Started;
 
 use crate::Provider;
@@ -203,7 +204,23 @@ pub(crate) fn reserve(vm: &mut Vm64, bytes: u32, range: Range<u64>) -> Result<u6
 /// surfaces the services' own machine holds, below.
 pub(crate) struct Pixels<'a> {
     pub low: MemoryView<'a, dyn Guest + 'a>,
-    pub high: &'a mut SparseMemory,
+    pub high: High<'a>,
+}
+
+/// The process's memory, which the driver has or a call that is running.
+pub(crate) enum High<'a> {
+    Lent(&'a mut SparseMemory),
+    /// Borrowed for each access alone: the pixels below may lie there too.
+    Caller(&'a RefCell<SparseMemory>),
+}
+
+impl High<'_> {
+    fn with<T>(&self, run: impl FnOnce(&SparseMemory) -> T) -> T {
+        match self {
+            Self::Lent(memory) => run(memory),
+            Self::Caller(memory) => run(&memory.borrow()),
+        }
+    }
 }
 
 impl SurfaceMemory for Pixels<'_> {
@@ -225,17 +242,18 @@ impl SurfaceMemory for Pixels<'_> {
         }
         let mut bytes = vec![0; len];
         self.high
-            .read(addr, &mut bytes)
+            .with(|memory| memory.read(addr, &mut bytes))
             .map_err(|e| format!("window pixels: {e:?}"))?;
         Ok(bytes.into())
     }
     fn write_wide(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         match u32::try_from(addr) {
             Ok(addr) => self.low.write(addr, data),
-            Err(_) => self
-                .high
-                .write(addr, data)
-                .map_err(|e| format!("window pixels: {e:?}")),
+            Err(_) => match &mut self.high {
+                High::Lent(memory) => memory.write(addr, data),
+                High::Caller(memory) => memory.borrow_mut().write(addr, data),
+            }
+            .map_err(|e| format!("window pixels: {e:?}")),
         }
     }
     fn writable_wide(&self, addr: u64, len: usize) -> Result<(), String> {
@@ -243,7 +261,7 @@ impl SurfaceMemory for Pixels<'_> {
             Ok(addr) => self.low.writable(addr, len),
             Err(_) => self
                 .high
-                .check(addr, len, Access::Write)
+                .with(|memory| memory.check(addr, len, Access::Write))
                 .map_err(|e| format!("window pixels: {e:?}")),
         }
     }
@@ -319,11 +337,30 @@ pub fn bind_win32u(ext: &mut Ext, export: impl Fn(&[u8]) -> Option<GuestVa>) -> 
 /// [`crate::user`] needs that reads window pixels or makes a guest call.
 /// A guest call it asks for is [`take_call`]'s.
 pub fn lend<R>(vm: &mut Vm64, env: &mut Env<'_>, run: impl FnOnce(&mut Env<'_>) -> R) -> R {
-    let wide = env.ext.get_mut::<Wide>();
+    lend_to(vm, env, |env| env.ext, run)
+}
+
+/// [`lend`] to the services' whole machine, which goes on with calls that
+/// waited, such as a Direct3D one that shows a window.
+pub fn lend_machine<B: Backend, R>(
+    vm: &mut Vm64,
+    services: &mut Machine<B>,
+    run: impl FnOnce(&mut Machine<B>) -> R,
+) -> R {
+    lend_to(vm, services, |services| &mut services.ext, run)
+}
+
+fn lend_to<T, R>(
+    vm: &mut Vm64,
+    services: &mut T,
+    ext: impl for<'a> Fn(&'a mut T) -> &'a mut Ext,
+    run: impl FnOnce(&mut T) -> R,
+) -> R {
+    let wide = ext(services).get_mut::<Wide>();
     let spare = wide.spare.take().expect("AMD64 memory is lent already");
     wide.vm = Some(std::mem::replace(vm, spare));
-    let result = run(env);
-    let wide = env.ext.get_mut::<Wide>();
+    let result = run(services);
+    let wide = ext(services).get_mut::<Wide>();
     let lent = wide.vm.take().expect("a lent address space came back");
     wide.spare = Some(std::mem::replace(vm, lent));
     result

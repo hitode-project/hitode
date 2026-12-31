@@ -191,6 +191,7 @@ pub fn install<B: Backend>(
     }
     let provider = adv_drv::Provider {
         memory: guest_memory,
+        caller: adv_dx::win64::caller_memory,
         completed: crate::graphics::frame_completed,
     };
     adv_drv::media::install(machine)?;
