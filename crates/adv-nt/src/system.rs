@@ -990,7 +990,7 @@ fn handle_information(
 }
 
 /// The guest has one processor group; each processor is a separate core.
-fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
+pub(crate) fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
     let relation = if relation == 0xffff {
         u32::MAX
     } else {

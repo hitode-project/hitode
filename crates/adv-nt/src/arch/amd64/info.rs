@@ -132,6 +132,19 @@ pub(super) fn service(
                 }
                 return status::check(code);
             }
+            73 => {
+                // SYSTEM_LOGICAL_PROCESSOR_INFORMATION widens the affinity
+                // mask and aligns the relation-specific union to offset 16.
+                let records = crate::system::logical_processors(false, u32::MAX);
+                let records = records.as_chunks::<24>().0;
+                let mut native = vec![[0; 32]; records.len()];
+                for (src, dst) in records.iter().zip(&mut native) {
+                    dst[..4].copy_from_slice(&src[..4]);
+                    dst[8..12].copy_from_slice(&src[4..8]);
+                    dst[16..].copy_from_slice(&src[8..]);
+                }
+                return result(process, mem, a[1], a[2] as u32, a[3], native.as_flattened());
+            }
             2 | 8 | 23 | 28 | 35 | 44 | 58 | 102 | 103 | 1000 => return shared(process, env, mem),
             _ => return Err(status::INVALID_INFO_CLASS.into()),
         };

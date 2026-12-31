@@ -1516,7 +1516,7 @@ mod launch {
         }
     }
 
-    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15, WINE-GFX-1, GFX-DDRAW-13, GFX-DXGI-5
+    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15, WINE-GFX-1, GFX-DDRAW-13, GFX-DXGI-5, WINE-SES-4
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn wine_loader_runs_native_threads_messages_and_directx() {

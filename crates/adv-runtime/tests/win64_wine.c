@@ -61,6 +61,24 @@ static int alert_pair(void)
     return 0;
 }
 
+static int topology(void)
+{
+    DWORD bytes = 0;
+    if (GetLogicalProcessorInformation(NULL, &bytes) || GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        !bytes || bytes % sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION)) return 12;
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION *records = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (!records || !GetLogicalProcessorInformation(records, &bytes)) return 13;
+    ULONG_PTR cores = 0, package = 0;
+    for (DWORD i = 0; i < bytes / sizeof(*records); i++) {
+        if (records[i].Relationship == RelationProcessorCore)
+            cores |= records[i].ProcessorMask;
+        if (records[i].Relationship == RelationProcessorPackage)
+            package = records[i].ProcessorMask;
+    }
+    HeapFree(GetProcessHeap(), 0, records);
+    return cores == 0xff && package == cores ? 0 : 14;
+}
+
 int main(void)
 {
     HANDLE file = CreateFileA("wine64-probe.txt", GENERIC_WRITE, 0, NULL,
@@ -77,6 +95,7 @@ int main(void)
     if (!create || FAILED(create(NULL, &sound, NULL)) || !sound) return 3;
     IDirectSound_Release(sound);
     FreeLibrary(module);
-    int result = suspended_start();
+    int result = topology();
+    if (!result) result = suspended_start();
     return result ? result : alert_pair();
 }
