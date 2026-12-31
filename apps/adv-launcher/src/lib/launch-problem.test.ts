@@ -71,7 +71,7 @@ test("failures and nonzero status retain a symptom without creating a crash arch
 
 // spec: REPORT-SAVE-4
 test("a rejected start retains the repair choice without reusing a previous run", () => {
-  for (const recovery of ["permission", "access", "missing", "registry", { id: "vc140-mfc", name: "MFC", dll: "mfc140.dll" }] as const) {
+  for (const recovery of ["permission", "access", "missing", "registry", "restart", { id: "wine-x64", name: "Wine x86_64" }, { id: "vc140-mfc", name: "MFC", dll: "mfc140.dll" }] as const) {
     assert.deepEqual(startProblem("local", recovery), { reason: "local", recovery, summary: null, situation: "no_start" });
   }
   for (const recovery of ["save-tx", "save-conflict", "sync-error"] as const) {
@@ -81,7 +81,7 @@ test("a rejected start retains the repair choice without reusing a previous run"
 
 // spec: REPORT-SAVE-4
 test("only an exit with a confirmed crash capture opens feedback automatically", () => {
-  for (const repair of ["permission", "missing", "access", "registry", "sync-error", "save-tx", "save-conflict"] as const) {
+  for (const repair of ["permission", "missing", "access", "registry", "restart", "sync-error", "save-tx", "save-conflict"] as const) {
     assert.equal(problemRoute("g1", startProblem("local", repair)).name, "recovery");
   }
   for (const event of [
