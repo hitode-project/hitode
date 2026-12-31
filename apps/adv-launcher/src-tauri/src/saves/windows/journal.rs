@@ -153,6 +153,17 @@ fn interesting(game_local: bool, name: &str, attributed: bool) -> bool {
             | "reg"
             | "lnk"
             | "url"
+            | "exe"
+            | "dll"
+            | "ocx"
+            | "msi"
+            | "sys"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "com"
+            | "scr"
     ) || file == "nvapptimestamps"
         || file.starts_with('.')
     {
@@ -161,13 +172,18 @@ fn interesting(game_local: bool, name: &str, attributed: bool) -> bool {
     matches!(
         ext,
         "sav" | "save" | "rpgsave" | "rmmzsave" | "rvdata2" | "lsd" | "ksd" | "asd"
-    ) || ((matches!(ext, "dat" | "bin" | "json" | "ini" | "cfg" | "")
-        || ext.chars().all(|c| c.is_ascii_digit()))
-        && (attributed
-            || is_known_save_dir_name(parent)
+    ) || (attributed
+        && (ext.contains("sav")
             || stem.starts_with("save")
             || stem.starts_with("slot")
-            || matches!(stem, "global" | "systemsave" | "persistent" | "gamedata")))
+            || matches!(stem, "resume" | "quicksave" | "autosave")))
+        || ((matches!(ext, "dat" | "bin" | "json" | "ini" | "cfg" | "")
+            || ext.chars().all(|c| c.is_ascii_digit()))
+            && (attributed
+                || is_known_save_dir_name(parent)
+                || stem.starts_with("save")
+                || stem.starts_with("slot")
+                || matches!(stem, "global" | "systemsave" | "persistent" | "gamedata")))
 }
 
 impl Permissions {

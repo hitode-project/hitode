@@ -34,39 +34,112 @@ pub(super) fn private_parent(anchor: Anchor, path: &str) -> bool {
     }
 }
 
+const MAX_UNWRITTEN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_AUTO_DIR_BYTES: u64 = 64 * 1024 * 1024;
+
 fn save_like_sibling(file: &str) -> bool {
     if file.is_empty() || file.starts_with('.') {
         return false;
     }
     let lower = file.to_ascii_lowercase();
-    let (stem, ext) = lower.rsplit_once('.').unwrap_or((&lower, ""));
-    if stem.is_empty() || matches!(lower.as_str(), "desktop.ini" | "thumbs.db") {
+    if matches!(lower.as_str(), "desktop.ini" | "thumbs.db") {
         return false;
     }
-    matches!(
+    let Some((stem, ext)) = lower.rsplit_once('.') else {
+        return true;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    // Mirror Wine's `is_safe_save_directory`: inside a dedicated save folder,
+    // allow engine-specific save extensions and thumbnails while strictly
+    // rejecting executables, game archives/media/shaders, scripts and temp logs.
+    !matches!(
         ext,
-        "" | "sav"
-            | "save"
-            | "rpgsave"
-            | "rmmzsave"
-            | "rvdata2"
-            | "lsd"
-            | "ksd"
-            | "asd"
-            | "dat"
-            | "bin"
-            | "json"
-            | "ini"
-            | "cfg"
-            | "gdt"
-            | "sdt"
-            | "sav2"
-    ) || ext.bytes().all(|c| c.is_ascii_digit())
-        || (matches!(ext, "bmp" | "png" | "jpg")
-            && (stem.starts_with("save")
-                || stem.starts_with("slot")
-                || stem.starts_with("thumb")
-                || stem.starts_with("qsave")))
+        "exe"
+            | "dll"
+            | "ocx"
+            | "msi"
+            | "sys"
+            | "so"
+            | "dylib"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "com"
+            | "scr"
+            | "cpl"
+            | "ax"
+            | "asi"
+            | "flt"
+            | "jar"
+            | "reg"
+            | "lnk"
+            | "url"
+            | "ttf"
+            | "otf"
+            | "ttc"
+            | "fon"
+            | "woff"
+            | "woff2"
+            | "xp3"
+            | "arc"
+            | "pck"
+            | "pak"
+            | "ypf"
+            | "cpk"
+            | "rpa"
+            | "nsa"
+            | "sar"
+            | "ns2"
+            | "pfs"
+            | "pack"
+            | "int"
+            | "iso"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "ogg"
+            | "wav"
+            | "mp3"
+            | "flac"
+            | "opus"
+            | "wma"
+            | "mpg"
+            | "mpeg"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "wmv"
+            | "ogv"
+            | "webm"
+            | "omv"
+            | "hlsl"
+            | "fx"
+            | "cso"
+            | "spv"
+            | "ks"
+            | "tjs"
+            | "lua"
+            | "py"
+            | "rpy"
+            | "rpyc"
+            | "js"
+            | "ts"
+            | "html"
+            | "htm"
+            | "pdf"
+            | "tmp"
+            | "temp"
+            | "log"
+            | "dmp"
+            | "mdmp"
+            | "etl"
+            | "lock"
+            | "lck"
+            | "part"
+    )
 }
 
 fn safe_auto_registry_vendor(key: &str) -> bool {
@@ -124,12 +197,11 @@ fn eligible_file(roots: &save_sets::HostRoots<'_>, anchor: Anchor, path: &str) -
     })
 }
 
-fn eligible_sibling(roots: &save_sets::HostRoots<'_>, anchor: Anchor, path: &str) -> bool {
-    let Some(file) = resolve(anchor, path, roots.game_folder) else {
-        return false;
-    };
-    fs::symlink_metadata(file)
-        .is_ok_and(|m| m.is_file() && !reparse(&m) && m.len() <= save_sets::MAX_BLOB_BYTES as u64)
+fn eligible_sibling(roots: &save_sets::HostRoots<'_>, anchor: Anchor, path: &str) -> Option<u64> {
+    let file = resolve(anchor, path, roots.game_folder)?;
+    let meta = fs::symlink_metadata(file).ok()?;
+    (meta.is_file() && !reparse(&meta) && meta.len() <= MAX_UNWRITTEN_FILE_BYTES)
+        .then_some(meta.len())
 }
 
 // Never turn a single observed write into a grant for mixed or non-save
@@ -151,6 +223,7 @@ fn exclusive_dir(
     };
     let mut seen_writes = 0;
     let mut total = 0;
+    let mut total_bytes = 0u64;
     for item in items {
         let Ok(item) = item else { return false };
         let Some(name) = item.file_name().to_str().map(str::to_owned) else {
@@ -165,18 +238,27 @@ fn exclusive_dir(
             if !eligible_file(roots, anchor, &rel) {
                 return false;
             }
+            if let Some(len) = resolve(anchor, &rel, roots.game_folder)
+                .and_then(|p| fs::symlink_metadata(p).ok())
+                .map(|m| m.len())
+            {
+                total_bytes = total_bytes.saturating_add(len);
+            }
             seen_writes += 1;
         } else if allow_save_siblings
             && save_like_sibling(&name)
             && !is_ignored(profile, anchor, &rel)
-            && eligible_sibling(roots, anchor, &rel)
+            && let Some(len) = eligible_sibling(roots, anchor, &rel)
         {
-            continue;
+            total_bytes = total_bytes.saturating_add(len);
+            if total_bytes > MAX_AUTO_DIR_BYTES {
+                return false;
+            }
         } else {
             return false;
         }
     }
-    seen_writes == writes.len()
+    seen_writes == writes.len() && (!allow_save_siblings || total_bytes <= MAX_AUTO_DIR_BYTES)
 }
 
 struct Adoption<'a> {
@@ -196,7 +278,13 @@ impl Adoption<'_> {
                         && (!loc.enabled
                             || loc.shared_split
                             || (ci_eq(&loc.path, path) && loc.kind != kind)))
-                        || (ci_is_under(&loc.path, path) && !ci_eq(&loc.path, path)))
+                        || (ci_is_under(&loc.path, path)
+                            && !ci_eq(&loc.path, path)
+                            && (kind != LocationKind::Directory
+                                || loc.kind != LocationKind::File
+                                || loc.source != TrackSource::Auto
+                                || !loc.enabled
+                                || loc.shared_split)))
             })
             || self
                 .profile
@@ -237,12 +325,21 @@ impl Adoption<'_> {
         });
         let dedicated_save_dir =
             named || in_saved_games || (anchor != Anchor::GameDir && private_parent(anchor, dir));
+        let has_non_absorbable_child = self.local.files.iter().any(|f| {
+            f.anchor == anchor
+                && ci_is_under(&f.path, dir)
+                && (f.kind != LocationKind::File
+                    || !self.profile.locations.iter().any(|loc| {
+                        loc.anchor == anchor
+                            && loc.kind == LocationKind::File
+                            && loc.source == TrackSource::Auto
+                            && loc.enabled
+                            && !loc.shared_split
+                            && ci_eq(&loc.path, &f.path)
+                    }))
+        });
         if private_parent(anchor, dir)
-            && !self
-                .local
-                .files
-                .iter()
-                .any(|f| f.anchor == anchor && ci_is_under(&f.path, dir))
+            && !has_non_absorbable_child
             && (named || in_saved_games || (has_slot && (suggested || files.len() > 1)))
             && exclusive_dir(
                 self.roots,
@@ -334,10 +431,15 @@ impl Evidence {
         if self.writes.len() <= 64 {
             for (anchor, path) in &self.writes {
                 let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let covered_by_dir = local.files.iter().any(|f| {
+                    f.anchor == *anchor
+                        && f.kind == LocationKind::Directory
+                        && ci_is_under(path, &f.path)
+                });
                 if (*anchor != Anchor::GameDir
                     && save_sets::validate_portable_location(*anchor, parent).is_err())
                     || is_ignored(profile, *anchor, path)
-                    || local.allows(*anchor, path, LocationKind::File)
+                    || covered_by_dir
                     || !eligible_file(roots, *anchor, path)
                 {
                     continue;

@@ -118,6 +118,9 @@ fn dedicated_save_dir_with_prior_slots_auto_adopts_but_mixed_assets_fall_back() 
     for name in [
         "Save001",
         "Save001GS",
+        "Save001.png",
+        "Resume.TitleSave-WillPlus",
+        "Save001.TitleSave-WillPlus",
         "System.dat",
         "MessageFlag.dat",
         "Save000",
@@ -130,18 +133,35 @@ fn dedicated_save_dir_with_prior_slots_auto_adopts_but_mixed_assets_fall_back() 
         "savedata/Save000",
         "savedata/Save000GS",
     ]);
-    let profile = SaveProfile::default();
+    // Previously auto-tracked loose files inside the same dedicated save folder
+    // should consolidate cleanly into the parent directory on the next run.
+    let mut profile = SaveProfile::default();
     let mut local = Permissions::default();
+    for loose in ["savedata/Save000", "savedata/Save000GS"] {
+        local.set_file(anchor, loose, Some(LocationKind::File));
+        profile.locations.push(crate::saves::TrackedLocation {
+            anchor,
+            path: loose.into(),
+            kind: LocationKind::File,
+            source: TrackSource::Auto,
+            enabled: true,
+            observed_files: vec![loose.into()],
+            last_seen_at: 1,
+            write_count: 1,
+            shared_split: false,
+        });
+    }
     local.journal.push(TrackedCandidate {
         anchor,
-        path: "savedata/Save000".into(),
-        kind: LocationKind::File,
+        path: "savedata".into(),
+        kind: LocationKind::Directory,
         reason: CandidateReason::GameWrite,
         last_seen_at: 1,
     });
     let mut obs = Observation::default();
     evidence.adopt(&roots, "game", &[], &profile, &mut local, &mut obs);
     assert!(local.allows(anchor, "savedata", LocationKind::Directory));
+    assert_eq!(local.files.len(), 1);
     assert!(local.journal.is_empty());
     assert_eq!(obs.entries.len(), 1);
     assert_eq!(obs.entries[0].path, "savedata");
@@ -149,13 +169,14 @@ fn dedicated_save_dir_with_prior_slots_auto_adopts_but_mixed_assets_fall_back() 
 
     // Adding a non-save executable prevents directory adoption and falls back to slots.
     fs::write(dir.join("helper.exe"), b"bin").unwrap();
+    let fresh_profile = SaveProfile::default();
     let mut mixed_local = Permissions::default();
     let mut mixed_obs = Observation::default();
     evidence.adopt(
         &roots,
         "game",
         &[],
-        &profile,
+        &fresh_profile,
         &mut mixed_local,
         &mut mixed_obs,
     );
