@@ -15,7 +15,7 @@ mod credentials;
 mod ctrl_lock;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod dictionary;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(not(windows))]
 mod distribution;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod drive;

@@ -344,7 +344,7 @@ export const messages: Record<string, [string, string]> = {
   "需要 {0} 运行库（缺少 {1}）": ["Requires {0} runtime (missing {1})", "{0} ランタイムが必要です（{1} がありません）"],
   "从微软官方获取并安装到共享环境，所有游戏只需一次。": ["Downloads from Microsoft and installs into the shared environment once for all games.", "Microsoft 公式から取得して共有環境にインストールします。全ゲーム共通で一度だけです。"],
   "从 WineHQ 官方获取（约 38 MB），所有游戏只需一次。": ["Downloads from WineHQ (about 38 MB), once for all games.", "WineHQ 公式から取得します（約 38 MB）。全ゲーム共通で一度だけです。"],
-  "从 Hitode 的 GitHub 发布页获取（约 30 MB），所有游戏只需一次。64 位游戏使用独立的 C 盘，不影响其他游戏。": ["Downloads from Hitode's GitHub releases (about 30 MB), once for all games. 64-bit games use their own drive C:, so other games are unaffected.", "Hitode の GitHub リリースから取得します（約 30 MB）。全ゲーム共通で一度だけです。64 ビットのゲームは専用の C ドライブを使うため、ほかのゲームには影響しません。"],
+  "从 Hitode 的 GitHub 发布页获取（约 34 MB），所有游戏只需一次。64 位游戏使用独立的 C 盘，不影响其他游戏。": ["Downloads from Hitode's GitHub releases (about 34 MB), once for all games. 64-bit games use their own drive C:, so other games are unaffected.", "Hitode の GitHub リリースから取得します（約 34 MB）。全ゲーム共通で一度だけです。64 ビットのゲームは専用の C ドライブを使うため、ほかのゲームには影響しません。"],
   "正在安装运行库": ["Installing runtime", "ランタイムをインストール中"],
   "安装并启动": ["Install and Launch", "インストールして起動"],
   "从本地导入…": ["Import from File…", "ファイルからインポート…"],

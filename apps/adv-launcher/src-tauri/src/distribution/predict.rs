@@ -1,31 +1,40 @@
 //! Best-effort import hints. Only read headers, descriptors and DLL names.
 //! The ordinary loader still decides which image supplies each import.
-use adv_pe::{Pe, dir};
+use adv_pe::{Pe, Pe64Headers, dir};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-pub(super) fn imports(path: &Path) -> Vec<String> {
-    let mut result = Vec::new();
+/// Whether the program is a 64-bit one, and the DLLs it names.
+pub(super) fn imports(path: &Path) -> (bool, Vec<String>) {
+    let (mut wide, mut result) = (false, Vec::new());
     let Ok(file) = File::open(path) else {
-        return result;
+        return (wide, result);
     };
     let mut header = Vec::new();
     if (&file).take(65536).read_to_end(&mut header).is_err() {
-        return result;
+        return (wide, result);
     }
-    let Ok(pe) = Pe::parse_headers(&header) else {
-        return result;
-    };
+    let (sections, base, dirs);
+    if let Ok(pe) = Pe::parse_headers(&header) {
+        dirs = [dir::IMPORT, dir::DELAY_IMPORT].map(|kind| pe.dir(kind));
+        (sections, base) = (pe.sections, pe.image_base);
+    } else if let Ok(pe) = Pe64Headers::parse(&header) {
+        wide = true;
+        dirs = [dir::IMPORT, dir::DELAY_IMPORT].map(|kind| pe.dirs[kind]);
+        // Delayed imports of 64-bit programs never use addresses.
+        (sections, base) = (pe.sections, 0);
+    } else {
+        return (wide, result);
+    }
     let offset = |rva: u32| {
-        pe.sections.iter().find_map(|s| {
+        sections.iter().find_map(|s| {
             let delta = rva.checked_sub(s.virtual_address)?;
             (delta < s.raw_size).then_some(u64::from(s.raw_offset) + u64::from(delta))
         })
     };
-    for (kind, stride, field) in [(dir::IMPORT, 20, 12), (dir::DELAY_IMPORT, 32, 4)] {
-        let table = pe.dir(kind);
+    for (table, delayed, stride, field) in [(dirs[0], false, 20, 12), (dirs[1], true, 32, 4)] {
         if !table.is_present() {
             continue;
         }
@@ -44,8 +53,8 @@ pub(super) fn imports(path: &Path) -> Vec<String> {
             if name == 0 {
                 break;
             }
-            if kind == dir::DELAY_IMPORT && record[0] & 1 == 0 {
-                let Some(rva) = name.checked_sub(pe.image_base) else {
+            if delayed && record[0] & 1 == 0 {
+                let Some(rva) = name.checked_sub(base) else {
                     continue;
                 };
                 name = rva;
@@ -62,7 +71,7 @@ pub(super) fn imports(path: &Path) -> Vec<String> {
             }
         }
     }
-    result
+    (wide, result)
 }
 
 // spec: HOST-SES-15
@@ -94,8 +103,9 @@ fn imports_are_hints_for_normal_and_delayed_dlls() {
     bytes[dir..dir + 4].copy_from_slice(&start.to_le_bytes());
     bytes[dir + 4..dir + 8].copy_from_slice(&64u32.to_le_bytes());
     std::fs::write(&path, &bytes).unwrap();
-    assert_eq!(imports(&path), ["first.dll", "second.dll"]);
+    let names = ["first.dll", "second.dll"].map(str::to_owned).to_vec();
+    assert_eq!(imports(&path), (false, names));
     std::fs::write(&path, &bytes[..64]).unwrap();
-    assert!(imports(&path).is_empty());
+    assert_eq!(imports(&path), (false, Vec::new()));
     std::fs::remove_file(path).unwrap();
 }

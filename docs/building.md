@@ -84,7 +84,9 @@ No page fault or ordinary file read runs a decoder. The installation stays
 locked for the process lifetime. At the next process start, a cache over
 80 MiB can reclaim cold files toward 70 MiB, keeping startup files, the
 requested working set and verified files marked read-only by the guest.
-The player replaces damaged read-only cache entries before starting Wine.
+With the [Win64 layer](#wine-media-distribution) installed the limits are 192 and
+176 MiB. The player replaces damaged read-only cache entries before starting
+Wine.
 
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.

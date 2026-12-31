@@ -27,7 +27,7 @@
   const SOURCES: Record<ComponentId, string> = {
     "vc140-mfc": "从微软官方获取并安装到共享环境，所有游戏只需一次。",
     "wine-mono": "从 WineHQ 官方获取（约 38 MB），所有游戏只需一次。",
-    "wine-x64": "从 Hitode 的 GitHub 发布页获取（约 30 MB），所有游戏只需一次。64 位游戏使用独立的 C 盘，不影响其他游戏。",
+    "wine-x64": "从 Hitode 的 GitHub 发布页获取（约 34 MB），所有游戏只需一次。64 位游戏使用独立的 C 盘，不影响其他游戏。",
   };
   let registryFile = $state("");
   let error = $state("");

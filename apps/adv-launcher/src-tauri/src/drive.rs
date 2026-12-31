@@ -94,7 +94,8 @@ pub(crate) fn prepare_wine(
     game: Option<&str>,
     exe: Option<&Path>,
 ) -> Result<(), String> {
-    crate::distribution::prepare_for(data, game, exe)?;
+    let layer = on_win64.then(|| components::x64_dir(data).join("layer"));
+    crate::distribution::prepare_for(data, game, exe, layer.as_deref())?;
     if on_win64 {
         let id = crate::distribution::current_id().ok_or("no bundled Wine")?;
         win64::assemble(data, id)?;

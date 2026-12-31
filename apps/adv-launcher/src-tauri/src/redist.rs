@@ -8,7 +8,7 @@
 //! own CRT symlinks untouched keeps native-body identity bindings intact and
 //! avoids running heavy Windows bootstrapper installers across macOS, iOS and
 //! Android. The others are archives that [`components`] unpacks beside Wine.
-mod archive;
+pub(crate) mod archive;
 pub(crate) mod components;
 pub(crate) mod win64;
 
@@ -52,7 +52,7 @@ const WINE_X64_URL: &str = match option_env!("HITODE_WINE_X64_URL") {
 };
 const WINE_X64_SHA256: &str = match option_env!("HITODE_WINE_X64_SHA256") {
     Some(digest) => digest,
-    None => "8acf66143bd0aadfcb89f57958921891e5e1d1d2e4211858ca763d03a834cbb9",
+    None => "2d9d00e96e8f8e4cae8d4bae21dba759983310c47793ebc7e2c376fd6660760d",
 };
 
 /// A runtime component the launcher can install.

@@ -14,7 +14,7 @@ const MAX_NAME_BYTES: usize = 1024;
 /// Zeros that fill the last tape record, far above the usual 10 KiB.
 const MAX_TRAILER_BYTES: u64 = 64 * 1024;
 /// The largest preset's 64 MiB dictionary and its decoder.
-const MAX_DECODER_KIB: u32 = 80 * 1024;
+pub const MAX_DECODER_KIB: u32 = 80 * 1024;
 
 /// What an archive may unpack to. Members that only describe others count too:
 /// they cost the same work.
@@ -34,7 +34,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 /// The path of a member below the target folder, with `/` between its parts;
 /// None for the archive's own root. Windows separators, drive letters and
 /// streams are refused too, as the guest sees these files.
-fn relative(name: &str) -> io::Result<Option<String>> {
+pub fn relative(name: &str) -> io::Result<Option<String>> {
     let refused = || invalid(format!("the archive holds an unsafe path: {name:?}"));
     if name.len() > MAX_NAME_BYTES
         || name.starts_with('/')
@@ -134,6 +134,27 @@ fn extended(mut records: &[u8]) -> io::Result<(Option<String>, Option<u64>)> {
         records = &records[length..];
     }
     Ok((path, size))
+}
+
+/// The contents of the file `name`, the first member of the xz stream that
+/// `input` starts with. Reads that stream to its end and nothing after it.
+pub fn first(input: impl Read, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+    let mut input = lzma_rust2::XzReader::new_mem_limit(input, false, MAX_DECODER_KIB);
+    let mut header = [0; BLOCK];
+    input.read_exact(&mut header)?;
+    check_sum(&header)?;
+    let size = octal(&header[124..136])?;
+    if text(&header[..100])? != name || header[156] != b'0' || size > limit {
+        return Err(invalid(format!("the archive does not start with {name}")));
+    }
+    let mut bytes = vec![0; size as usize];
+    input.read_exact(&mut bytes)?;
+    // The other members describe folders; the end checks what was read.
+    let rest = io::copy(&mut (&mut input).take(limit + 1), &mut io::sink())?;
+    if rest > limit {
+        return Err(invalid("the archive unpacks to more than expected"));
+    }
+    Ok(bytes)
 }
 
 /// Unpacks the `.tar.xz` stream `input` into the empty folder `out` and
