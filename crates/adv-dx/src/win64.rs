@@ -18,10 +18,10 @@ pub(crate) mod bridge;
 mod lens;
 mod realm;
 
-pub use bridge::{CallerMemory, caller_memory};
+pub use bridge::{CallerMemory, GuestArgument, call_guest, caller_memory};
 #[cfg(feature = "gpu")]
 pub(crate) use realm::has_ended;
-pub use realm::reserve_realm;
+pub use realm::{DcPixels, reserve_realm};
 pub(crate) use realm::{
     Interfaces, Loan, SURFACES, describe_surface, forget, has_context, holds_surfaces, interfaces,
     is_wide, keep_exact_deadline, lend, lend_direct, mapped, mirror_resident, named, reclaim,

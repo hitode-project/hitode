@@ -569,6 +569,57 @@ fn thunk_at(address: u32) -> Option<u32> {
     (offset % THUNK_STRIDE == 0 && thunk < THUNK_CAP).then_some(thunk)
 }
 
+/// Pixels lent to a Wine memory DC. A cancelled guest call drops its loan
+/// without needing the caller's address space back.
+pub struct DcPixels {
+    realm: Rc<Realm>,
+    at: u32,
+    length: u32,
+}
+
+impl DcPixels {
+    pub fn lend(env: &mut Env<'_>, surface: crate::interop::DcSurface) -> Result<Self, String> {
+        let at = surface.pixels;
+        let length = surface
+            .pitch
+            .checked_mul(surface.height)
+            .ok_or("DC size overflow")?;
+        lend(
+            env,
+            Loan {
+                owner: at,
+                at,
+                length,
+                read: true,
+                written: true,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            realm: env.ext.get::<Rc<Realm>>().clone(),
+            at,
+            length,
+        })
+    }
+
+    pub fn address(&self) -> u64 {
+        self.realm.wide(self.at)
+    }
+
+    pub fn reclaim(self, env: &mut Env<'_>) -> Result<(), String> {
+        reclaim(env, self.at, self.length).map_err(|error| error.to_string())
+    }
+}
+
+impl Drop for DcPixels {
+    fn drop(&mut self) {
+        self.realm
+            .lent
+            .borrow_mut()
+            .retain(|loan| loan.owner != self.at);
+    }
+}
+
 pub(crate) fn is_wide(ext: &Ext) -> bool {
     ext.try_get::<Rc<Realm>>().is_some()
 }

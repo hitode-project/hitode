@@ -670,7 +670,7 @@ pub(crate) fn modules(memory: &SparseMemory, peb: u64) -> impl Iterator<Item = u
 /// The base of the loaded module `name`, from the module list of the PEB at
 /// `peb`. As in [`adv_nt::process::module_base`], a module of the system
 /// directory goes before a namesake beside the program.
-pub(crate) fn module_base(memory: &SparseMemory, peb: u64, name: &str) -> Option<u64> {
+pub fn module_base(memory: &SparseMemory, peb: u64, name: &str) -> Option<u64> {
     let system = format!("\\windows\\system32\\{}", name.to_ascii_lowercase());
     let mut fallback = None;
     for entry in modules(memory, peb) {
@@ -694,7 +694,7 @@ pub(crate) fn module_base(memory: &SparseMemory, peb: u64, name: &str) -> Option
 
 /// The address of export `name` of the PE32+ image at `base`, or None for a
 /// forwarder.
-pub(crate) fn module_export(memory: &SparseMemory, base: u64, name: &str) -> Option<u64> {
+pub fn module_export(memory: &SparseMemory, base: u64, name: &str) -> Option<u64> {
     let rva = |at: u64| word(memory, base.checked_add(at)?).map(u32::from_le_bytes);
     let nt = u64::from(rva(0x3c)?);
     // The export directory, first in the optional header's table, and the

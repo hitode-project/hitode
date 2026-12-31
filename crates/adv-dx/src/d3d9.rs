@@ -2114,9 +2114,17 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
         thunk: 0,
     };
     let readback = readback::pump(&mut env);
-    dc::reap_cancelled(&mut env);
+    dc::reap_cancelled(&mut env, crate::win64::has_ended);
     update_texture::reap_cancelled(&mut env);
     Ok(readback || progress)
+}
+/// A Win64 thread has no machine context for the pump to reap. Retire
+/// interrupted calls before its slot is reused. Published DCs belong to
+/// their surfaces and can still be released by another thread.
+pub fn abandon_thread(env: &mut Env<'_>) {
+    let context = env.context;
+    readback::abandon_thread(env);
+    dc::reap_cancelled(env, |_, id| id == context);
 }
 /// Process stop cancels map ownership and closes internal wait handles. Accepted
 /// fence tasks still finish on the one service before the host window is destroyed.

@@ -439,6 +439,9 @@ impl Host {
         let tls = elf
             .init_thread(&mut machine)
             .map_err(|e| format!("ELF64 TLS: {e:?}"))?;
+        services
+            .ext
+            .insert(super::super::dc64::Dcs::new(process.peb.0));
         let provider = *services.ext.get::<adv_drv::Provider>();
         let drivers =
             adv_drv::win64::install(&mut machine, &mut service_env(&mut services, 0), provider)?;

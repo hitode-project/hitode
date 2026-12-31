@@ -42,6 +42,11 @@ int main(void) {
     }
     ((DWORD *)desc.lpSurface)[0] = 0xff39a572;
     if (IDirectDrawSurface_Unlock(surface, desc.lpSurface)) return 12;
+    HDC dc = (HDC)(UINT_PTR)-1;
+    if (IDirectDrawSurface_GetDC(surface, &dc) || !dc || (UINT_PTR)dc >> 32) return 14;
+    if (GetPixel(dc, 3, 2) != RGB(0x39, 0xa5, 0x72)) return 15;
+    if (SetPixel(dc, 3, 2, RGB(0x78, 0x12, 0xef)) == CLR_INVALID) return 16;
+    if (IDirectDrawSurface_ReleaseDC(surface, dc) || GetObjectType(dc)) return 17;
     offscreen(&desc, 9, 7);
     if (IDirectDraw_CreateSurface(dd, &desc, &dest, 0) || !dest) {
         return 5;
@@ -60,7 +65,7 @@ int main(void) {
     if (IDirectDrawSurface_Lock(dest, 0, &desc, DDLOCK_WAIT, 0) || !desc.lpSurface) {
         return 7;
     }
-    if ((((DWORD *)((BYTE *)desc.lpSurface + 4 * desc.lPitch))[5] & 0x00ffffff) != 0x0039a572) {
+    if ((((DWORD *)((BYTE *)desc.lpSurface + 4 * desc.lPitch))[5] & 0x00ffffff) != 0x007812ef) {
         return 8;
     }
     if (IDirectDrawSurface_Unlock(dest, desc.lpSurface)) return 13;

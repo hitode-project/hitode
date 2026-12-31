@@ -15,10 +15,22 @@ static int present(HWND hwnd, D3DCOLOR color, BOOL keep)
         .SwapEffect = D3DSWAPEFFECT_DISCARD, .hDeviceWindow = hwnd,
         .Windowed = TRUE, .PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE,
     };
+    if (!keep) params.Flags = D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
     if (!api) return 11;
     if (FAILED(IDirect3D9_CreateDevice(api, 0, D3DDEVTYPE_HAL, hwnd,
                D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device))) return 12;
     if (FAILED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, color, 1, 0))) return 13;
+    if (!keep) {
+        IDirect3DSurface9 *back;
+        HDC dc = (HDC)(UINT_PTR)-1;
+        if (FAILED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back))) return 21;
+        if (FAILED(IDirect3DSurface9_GetDC(back, &dc)) || !dc || (UINT_PTR)dc >> 32) return 22;
+        if (GetPixel(dc, 37, 19) != RGB(165, 29, 103)) return 23;
+        if (SetPixel(dc, 37, 19, RGB(17, 93, 221)) != RGB(17, 93, 221)) return 24;
+        if (FAILED(IDirect3DSurface9_ReleaseDC(back, dc))) return 25;
+        if (GetObjectType(dc)) return 26;
+        IDirect3DSurface9_Release(back);
+    }
     if (FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 14;
     if (keep) return 0;
     IDirect3DDevice9_Release(device);

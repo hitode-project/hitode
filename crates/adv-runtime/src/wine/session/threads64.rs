@@ -223,6 +223,9 @@ impl Session64 {
         adv_dx::win64::abandon(&mut services.ext, teb);
         driver::abandon(&mut services.ext, id as u32);
         let mut env = service_env(&mut services, id as u32);
+        super::super::dc64::abandon(&mut env);
+        #[cfg(feature = "gpu")]
+        adv_dx::d3d9::abandon_thread(&mut env);
         let _ = amd64::complete_io(
             &mut self.process,
             &mut env,

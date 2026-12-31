@@ -3,8 +3,8 @@
 //! and DXGI surfaces use memory DCs that Wine's GDI draws into.
 //!
 //! A surface's DC comes from `D3DKMTCreateDCFromMemory` over the surface's
-//! own pixels, called through the IAT of the front's image so that a guest
-//! hook sees it. Window geometry comes from the user driver in `adv_drv`.
+//! own pixels. Win32 fronts import GDI through their IAT. Win64 fronts call
+//! the guest's GDI exports. Window geometry comes from the user driver in `adv_drv`.
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -25,6 +25,7 @@ pub use adv_drv::codec::vorbisfile;
 pub use video::media_diagnostics;
 
 mod class;
+mod dc64;
 mod dmsynth;
 mod fonts;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
@@ -724,18 +725,27 @@ fn import<const IMAGE: usize>(env: &mut Env<'_>, name: &str) -> Result<Import, S
         .ok_or_else(|| format!("{image} does not import {name}"))
 }
 
-/// Memory DCs whose GDI calls go through front `IMAGE`'s IAT.
+/// Memory DCs for front `IMAGE`, which imports GDI through its IAT on Win32.
 fn memory_dc<const IMAGE: usize>() -> MemoryDc {
     MemoryDc {
         create: create::<IMAGE>,
-        flush: |env, _, _, then| match import::<IMAGE>(env, "GdiFlush") {
-            Ok(flush) => flush.call(env, [], |env, _| then(env, Ok(()))),
-            Err(error) => then(env, Err(error)),
+        flush: |env, dc, _, then| {
+            if env.ext.try_get::<dc64::Dcs>().is_some() {
+                return dc64::flush(env, dc, then);
+            }
+            match import::<IMAGE>(env, "GdiFlush") {
+                Ok(flush) => flush.call(env, [], |env, _| then(env, Ok(()))),
+                Err(error) => then(env, Err(error)),
+            }
         },
         release: release::<IMAGE>,
         // Without guest code the GDI objects stay until the process ends.
         discard: |env, dc| {
-            env.ext.get_or_default::<Dcs>().bitmaps.remove(&dc);
+            if let Some(dcs) = env.ext.try_get_mut::<dc64::Dcs>() {
+                dcs.discard(dc);
+            } else {
+                env.ext.get_or_default::<Dcs>().bitmaps.remove(&dc);
+            }
         },
     }
 }
@@ -749,6 +759,9 @@ fn create<const IMAGE: usize>(env: &mut Env<'_>, surface: DcSurface, then: DcCre
         PixelFormat::Rgb555 => 24,
         other => return then(env, Err(format!("no memory DC for {other:?} surfaces"))),
     };
+    if env.ext.try_get::<dc64::Dcs>().is_some() {
+        return dc64::create(env, surface, format, then);
+    }
     let device = env.ext.get_or_default::<Dcs>().device;
     if device != 0 {
         return create_from_memory::<IMAGE>(env, device, format, surface, then);
@@ -822,6 +835,9 @@ fn create_from_memory<const IMAGE: usize>(
 }
 
 fn release<const IMAGE: usize>(env: &mut Env<'_>, dc: u32, then: DcFinished) -> Outcome {
+    if env.ext.try_get::<dc64::Dcs>().is_some() {
+        return dc64::release(env, dc, then);
+    }
     let Some(bitmap) = env.ext.get_or_default::<Dcs>().bitmaps.remove(&dc) else {
         return then(env, Err(format!("{dc:#x} is not a lent memory DC")));
     };

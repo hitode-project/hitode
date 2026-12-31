@@ -208,7 +208,7 @@ const DISCARD: u32 = 0x2000;
 const READ_ONLY: u32 = 0x10;
 
 /// The storage the buffer, surface or texture level a method is called on is
-/// locked at. That a device context draws to is the machine's, not the caller's.
+/// locked at. A device context manages its own loan until ReleaseDC.
 fn locked(env: &Env<'_>) -> Option<Loan> {
     let this = env.arg(0);
     if let Some(buffer) = buffers::buffer(env, this) {

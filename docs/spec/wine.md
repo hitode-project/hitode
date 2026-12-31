@@ -355,10 +355,12 @@ Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the ho
 
 ## Graphics
 
-### WINE-GFX-1 DirectDraw memory DCs
+### WINE-GFX-1 Surface memory DCs
 
-**Rule**: On the Wine userland, a DirectDraw surface's DC MUST come from `D3DKMTCreateDCFromMemory` over the surface's own pixels, size, pitch and format. The call MUST go through the DirectDraw image's IAT. ReleaseDC MUST call `GdiFlush` and then `D3DKMTDestroyDCFromMemory` the same way.
+**Rule**: On the Wine userland, a DirectDraw surface's DC MUST come from `D3DKMTCreateDCFromMemory` over the surface's own pixels, size, pitch and format. Win32 MUST call through the DirectDraw image's IAT. ReleaseDC MUST call `GdiFlush` and then `D3DKMTDestroyDCFromMemory`.
 **Verification**: Test
+
+Win64 DirectDraw, Direct3D 9 and DXGI surface DCs MUST use the guest process's GDI exports, including their forwarders. GDI MUST see the surface pixels until release, and the surface MUST retain GDI writes after release.
 
 ### WINE-GFX-2 Presented GDI drawing
 
@@ -386,7 +388,7 @@ Explorer's desktop thread enters the driver directly, outside the game's `RtlUse
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
-**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's and export `DebugSetMute` as a no-op with no arguments. Its surface DCs MUST be memory DCs that call GDI through its own IAT. A presented back buffer MUST reach the presenter.
+**Rule**: Our Direct3D 9 MUST load as a PE image in place of Wine's and export `DebugSetMute` as a no-op with no arguments. Its surface DCs MUST use memory DCs as in WINE-GFX-1, with Win32 GDI calls through Direct3D 9's own IAT. A presented back buffer MUST reach the presenter.
 Child processes MUST defer native GPU presentation to the session's consumer before drawing.
 **Verification**: Test
 

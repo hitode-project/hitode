@@ -1352,6 +1352,20 @@ fn release_transfer(
         }
     }
 }
+pub(super) fn abandon_thread(env: &mut Env<'_>) {
+    let context = env.context;
+    let cancelled: Vec<_> = env
+        .ext
+        .get_mut::<State>()
+        .transfers
+        .extract_if(.., |transfer| {
+            !transfer.detached && transfer.context == context
+        })
+        .collect();
+    for transfer in cancelled {
+        cleanup(env, transfer);
+    }
+}
 pub(super) fn cancel_pending(env: &mut Env<'_>) {
     for transfer in std::mem::take(&mut env.ext.get_mut::<State>().transfers) {
         cleanup(env, transfer);

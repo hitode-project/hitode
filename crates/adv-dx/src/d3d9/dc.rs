@@ -386,13 +386,13 @@ fn retire(env: &mut Env<'_>, owner: Id) {
     drop_ref(env, lease.owner);
     drop_ref(env, lease.device);
 }
-pub(super) fn reap_cancelled(env: &mut Env<'_>) {
+pub(super) fn reap_cancelled(env: &mut Env<'_>, ended: impl Fn(&adv_machine::Sys, u32) -> bool) {
     let cancelled: Vec<_> = env
         .ext
         .get::<State>()
         .dcs
         .iter()
-        .filter(|l| l.phase != Phase::Active && crate::win64::has_ended(env.sys, l.context))
+        .filter(|l| l.phase != Phase::Active && ended(env.sys, l.context))
         .map(|l| l.owner)
         .collect();
     for owner in cancelled {

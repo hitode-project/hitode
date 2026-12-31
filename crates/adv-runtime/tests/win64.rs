@@ -1092,14 +1092,14 @@ mod launch {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn native_window_input() {
         isolated("launch::native_window_input_child");
     }
 
-    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     #[ignore = "Wine owns process-global server state"]
@@ -1197,12 +1197,11 @@ mod launch {
             );
             if session
                 .capture(|frame| {
-                    frame
-                        .bgra
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|p| p[..3] == [103, 29, 165])
+                    frame.bgra.as_chunks::<4>().0.windows(3).any(|p| {
+                        p[0][..3] == [103, 29, 165]
+                            && p[1][..3] == [221, 93, 17]
+                            && p[2][..3] == [103, 29, 165]
+                    })
                 })
                 .unwrap()
             {
@@ -1517,7 +1516,7 @@ mod launch {
         }
     }
 
-    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15
+    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15, WINE-GFX-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn wine_loader_runs_native_threads_messages_and_directx() {
@@ -1538,7 +1537,7 @@ mod launch {
                 .arg("-o")
                 .arg(&exe);
             if name == "win64_ddraw" {
-                compiler.arg("-lddraw");
+                compiler.args(["-lddraw", "-lgdi32"]);
             }
             assert!(compiler.status().unwrap().success(), "compiling {name}");
             let config = Config {

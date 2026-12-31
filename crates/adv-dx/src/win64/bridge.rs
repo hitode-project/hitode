@@ -54,6 +54,8 @@ pub(super) const LONGEST_NAME: usize = 0x1_0000;
 /// A call that asks [`transfer`] to go on with one [set aside](set_aside). Its
 /// argument tells which.
 const SET_ASIDE: u32 = u32::MAX;
+/// A call whose full-width target and argument are in [`Bridge::guest`].
+const GUEST_CALL: u32 = u32::MAX - 1;
 /// The answer of every front that has no memory left.
 const OUT_OF_MEMORY: u32 = 0x8007_000e;
 
@@ -84,6 +86,9 @@ struct Bridge {
     pending: Vec<Pending>,
     /// The frame of a handler that asked for a guest call.
     calling: Option<Frame>,
+    /// The caller's stack top while the handler has its address space.
+    rsp: u64,
+    guest: Option<GuestCall>,
     /// The arena from each of these up is in use, for as long as it has an owner.
     held: Vec<Weak<u32>>,
     /// Calls whose wait is over, until they are settled.
@@ -102,6 +107,52 @@ pub type CallerMemory = Rc<RefCell<GuestAddressSpace>>;
 /// The caller's address space, while a handler has the machine.
 pub fn caller_memory(ext: &Ext) -> Option<CallerMemory> {
     ext.try_get::<Bridge>()?.caller.clone()
+}
+
+struct GuestCall {
+    code: u64,
+    argument: u64,
+    rsp: u64,
+}
+
+/// Call a Windows function from a bridged handler. A record is passed by
+/// address on the caller's stack and remains readable when the call returns.
+pub fn call_guest(
+    env: &mut Env<'_>,
+    code: u64,
+    argument: GuestArgument<'_>,
+    then: impl FnOnce(&mut Env<'_>, u32, u64) -> Outcome + 'static,
+) -> Outcome {
+    let bridge = env.ext.get_mut::<Bridge>();
+    let mut rsp = bridge.rsp;
+    let argument = match argument {
+        GuestArgument::Value(value) => value,
+        GuestArgument::Record(words) => {
+            let bytes = bytemuck::cast_slice(words);
+            let Some(at) = rsp.checked_sub(bytes.len() as u64) else {
+                return fault(MemoryError::AddressOverflow);
+            };
+            rsp = at & !15;
+            let space = bridge.caller.as_ref().unwrap();
+            if let Err(error) = space.borrow_mut().write(rsp, bytes) {
+                return fault(error);
+            }
+            rsp
+        }
+    };
+    bridge.guest = Some(GuestCall {
+        code,
+        argument,
+        rsp,
+    });
+    Outcome::call(GUEST_CALL, [], move |env, result| {
+        then(env, result.value(), argument)
+    })
+}
+
+pub enum GuestArgument<'a> {
+    Value(u64),
+    Record(&'a [u64]),
 }
 
 impl Bridge {
@@ -298,7 +349,9 @@ struct Lending<'a> {
 
 impl<'a> Lending<'a> {
     fn new(host: &'a mut dyn Host, realm: &'a Realm, esp: Option<u32>) -> Self {
+        let rsp = host.invocation().state.regs[Gpr::Rsp as usize];
         let bridge = host.env().ext.get_or_default::<Bridge>();
+        bridge.rsp = rsp;
         let arena = bridge.arena;
         let space = bridge.spare.take();
         let space = space.unwrap_or_else(|| Rc::new(RefCell::new(GuestAddressSpace::new(0))));
@@ -886,6 +939,12 @@ pub(super) fn transfer(host: &mut dyn Host, outcome: Outcome) -> Result<Transfer
         (proxies.slot(target), interface, proxies.is_callback(target))
     };
     let code = match (slot, interface, &frame) {
+        _ if target == GUEST_CALL => {
+            let call = host.env().ext.get_mut::<Bridge>().guest.take().unwrap();
+            rsp = call.rsp;
+            arguments.push(call.argument);
+            call.code
+        }
         (Some(_), Some(0), _) => {
             // Nothing counts the references of a null pointer.
             let outcome = proceed(host, frame, then, 1);
