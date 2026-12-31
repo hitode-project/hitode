@@ -1139,17 +1139,7 @@ impl Op {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let lhs = state.xmm[index];
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
-                let mut out = [0u8; 16];
-                for i in 0..4 {
-                    let off = i * 4;
-                    let a0 = i32::from(i16::from_le_bytes([lhs[off], lhs[off + 1]]));
-                    let a1 = i32::from(i16::from_le_bytes([lhs[off + 2], lhs[off + 3]]));
-                    let b0 = i32::from(i16::from_le_bytes([rhs[off], rhs[off + 1]]));
-                    let b1 = i32::from(i16::from_le_bytes([rhs[off + 2], rhs[off + 3]]));
-                    let sum = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
-                    out[off..off + 4].copy_from_slice(&sum.to_le_bytes());
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = madd_words(lhs, rhs);
                 Ok(())
             }
             Self::MulDwordsToQwords { signed } => {
@@ -1181,15 +1171,7 @@ impl Op {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let lhs = state.xmm[index];
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
-                let mut out = [0u8; 16];
-                for lane in 0..2 {
-                    let base = lane * 8;
-                    let sum: u64 = (0..8)
-                        .map(|i| u64::from(lhs[base + i].abs_diff(rhs[base + i])))
-                        .sum();
-                    out[base..base + 8].copy_from_slice(&sum.to_le_bytes());
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = sum_abs_diff(lhs, rhs);
                 Ok(())
             }
             Self::PackedExtend {
@@ -1338,6 +1320,32 @@ fn execute_half_move(
         }
     }
     Ok(())
+}
+
+fn madd_words(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..4 {
+        let off = i * 4;
+        let a0 = i32::from(i16::from_le_bytes([lhs[off], lhs[off + 1]]));
+        let a1 = i32::from(i16::from_le_bytes([lhs[off + 2], lhs[off + 3]]));
+        let b0 = i32::from(i16::from_le_bytes([rhs[off], rhs[off + 1]]));
+        let b1 = i32::from(i16::from_le_bytes([rhs[off + 2], rhs[off + 3]]));
+        let sum = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
+        out[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+    }
+    out
+}
+
+fn sum_abs_diff(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for lane in 0..2 {
+        let base = lane * 8;
+        let sum: u64 = (0..8)
+            .map(|i| u64::from(lhs[base + i].abs_diff(rhs[base + i])))
+            .sum();
+        out[base..base + 8].copy_from_slice(&sum.to_le_bytes());
+    }
+    out
 }
 
 fn apply_packed_int(lhs: [u8; 16], rhs: [u8; 16], op: PackedIntOp, width: usize) -> [u8; 16] {

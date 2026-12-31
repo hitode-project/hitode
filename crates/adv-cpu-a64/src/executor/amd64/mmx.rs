@@ -1,13 +1,16 @@
 //! MMX values stay in the canonical x87 image, so x87 value exits, FXSAVE
 //! and fault recovery need no second copy. Lane operations run at XMM width
 //! on zero-extended operands.
-use super::{A, integer, madd_bytes, packed_shift};
+use super::{
+    A, B, absolute, horizontal, integer, madd_bytes, mask_bits, packed_shift, shuffle,
+    shuffle_bytes, sign_lanes, sum_abs_diff,
+};
 use crate::{
     asm::Label,
     encode::{
         self as a,
         Arr::{self, *},
-        Logic, Narrowing, Permute, Reg,
+        Logic, Narrowing, Permute, Reg, Same,
         Size::{W, X},
         VMem, VReg,
     },
@@ -49,6 +52,12 @@ impl Lower<'_> {
             return false;
         }
         let op = i.mnemonic();
+        if op == M::Maskmovq {
+            // Each selected byte has its own permission check, and all of
+            // them precede the first write. The checked owner does both.
+            self.a.b(exact);
+            return true;
+        }
         // The entry frame keeps the state pointer at the stack top.
         self.a.emit_all(&[
             a::ldr(X, STATE, Reg::ZR, 0),
@@ -87,6 +96,15 @@ impl Lower<'_> {
                 let access = self.accesses.last_mut().unwrap();
                 access.next = Some(i.next_ip());
                 access.commit = Some(enter);
+            } else if matches!(op, M::Pextrw | M::Pmovmskb) {
+                let dst = pinned(gpr(dest).index);
+                self.a.emit(a::vldur(VMem::D, D, REGS, from));
+                if op == M::Pextrw {
+                    let lane = u32::from(i.immediate8() & 3);
+                    self.a.emit(a::vumov(1, dst, D, lane));
+                } else {
+                    mask_bits(&mut self.a, D, false, dst);
+                }
             } else if dest.is_xmm() {
                 self.a
                     .emit(a::vldur(VMem::D, xmm(dest.number()), REGS, from));
@@ -103,7 +121,15 @@ impl Lower<'_> {
     fn mmx_result(&mut self, i: &Instruction, exact: Label) {
         let op = i.mnemonic();
         let source = i.op1_register();
-        let count = (i.op1_kind() == K::Immediate8).then(|| u32::from(i.immediate8()));
+        let into = a::vldur(VMem::D, D, REGS, slot(i.op0_register().number()));
+        let control = u32::from(i.immediate8());
+        if op == M::Pinsrw {
+            self.source(i, 1, r(0));
+            self.a
+                .emit_all(&[into, a::vins_general(1, D, control & 3, r(0))]);
+            return;
+        }
+        let count = (i.op1_kind() == K::Immediate8).then_some(control);
         let s = if source.is_mm() {
             self.a
                 .emit(a::vldur(VMem::D, S, REGS, slot(source.number())));
@@ -131,7 +157,12 @@ impl Lower<'_> {
             return;
         }
         let a = &mut self.a;
-        a.emit(a::vldur(VMem::D, D, REGS, slot(i.op0_register().number())));
+        a.emit(into);
+        if matches!(op, M::Phaddw | M::Phaddd) {
+            let arr = if op == M::Phaddw { H4 } else { S2 };
+            a.emit(a::vsame(Same::Addp, arr, D, D, s));
+            return;
+        }
         if let Some((op, arr)) = integer(op) {
             a.emit(a::vsame(op, arr, D, D, s));
             return;
@@ -154,10 +185,36 @@ impl Lower<'_> {
                 a::vshrn(H4, D, A, 16),
             ]),
             M::Pmaddubsw => madd_bytes(a, D, s),
-            M::Packuswb => a.emit_all(&[
-                a::vins(3, D, 1, s, 0),
-                a::vnarrow(Narrowing::Sqxtun, B8, D, D),
+            M::Pmulhrsw => a.emit_all(&[
+                a::vmull(true, H4, A, D, s),
+                a::vshrn(H4, D, A, 15) | 1 << 11, // rshrn
             ]),
+            M::Pmaddwd => a.emit_all(&[
+                a::vmull(true, H4, A, D, s),
+                a::vsame(Same::Addp, S4, D, A, A),
+            ]),
+            M::Pmuludq => a.emit(a::vmull(false, S2, D, D, s)),
+            M::Packsswb | M::Packssdw | M::Packuswb => {
+                let (narrow, arr) = match op {
+                    M::Packsswb => (Narrowing::Sqxtn, B8),
+                    M::Packssdw => (Narrowing::Sqxtn, H4),
+                    _ => (Narrowing::Sqxtun, B8),
+                };
+                a.emit_all(&[a::vins(3, D, 1, s, 0), a::vnarrow(narrow, arr, D, D)]);
+            }
+            M::Psadbw => sum_abs_diff(a, D, s),
+            M::Pshufw => shuffle(a, M::Pshuflw, D, s, control),
+            M::Pshufb => shuffle_bytes(a, 0x87, D, s),
+            M::Palignr if control >= 16 => a.emit(a::vzero(true, D)),
+            M::Palignr => a.emit_all(&[
+                a::vmov(false, A, s),
+                a::vins(3, A, 1, D, 0),
+                a::vzero(true, B),
+                a::vext(D, A, B, control),
+            ]),
+            M::Pabsb | M::Pabsw | M::Pabsd => a.emit(absolute(op, D, s)),
+            M::Psignb | M::Psignw | M::Psignd => sign_lanes(a, op, D, s),
+            M::Phaddsw | M::Phsubw | M::Phsubd | M::Phsubsw => horizontal(a, op, false, D, s),
             M::Punpcklbw | M::Punpckhbw => a.emit(interleave(op == M::Punpckhbw, B8, s)),
             M::Punpcklwd | M::Punpckhwd => a.emit(interleave(op == M::Punpckhwd, H4, s)),
             M::Punpckldq | M::Punpckhdq => a.emit(interleave(op == M::Punpckhdq, S2, s)),

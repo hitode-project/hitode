@@ -97,18 +97,13 @@ pub enum LegacyValue {
     X87(Instruction, crate::floating::ValueInstruction, Option<u16>),
     Fx(Instruction),
     Segment(Instruction),
-    Emms(u64),
 }
 
 impl LegacyValue {
     pub fn supports(i: &Instruction) -> bool {
         matches!(
             i.mnemonic(),
-            Mnemonic::Emms
-                | Mnemonic::Fxsave
-                | Mnemonic::Fxsave64
-                | Mnemonic::Fxrstor
-                | Mnemonic::Fxrstor64
+            Mnemonic::Fxsave | Mnemonic::Fxsave64 | Mnemonic::Fxrstor | Mnemonic::Fxrstor64
         ) || (i.mnemonic() == Mnemonic::Mov
             && (is_segment(i.op0_register()) || is_segment(i.op1_register())))
             || crate::floating::ValueInstruction::amd64_x87(i).is_some()
@@ -116,7 +111,6 @@ impl LegacyValue {
 
     pub fn decode(i: &Instruction, bytes: &[u8]) -> Option<Self> {
         Some(match i.mnemonic() {
-            Mnemonic::Emms => Self::Emms(i.next_ip()),
             Mnemonic::Fxsave | Mnemonic::Fxsave64 | Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => {
                 Self::Fx(*i)
             }
@@ -147,10 +141,6 @@ impl LegacyValue {
             }
             Self::Segment(i) => {
                 state.execute_sreg_mov(i, Some(space))?;
-            }
-            Self::Emms(next) => {
-                state.x87_tag = 0xffff;
-                state.rip = *next;
             }
         }
         Ok(())
@@ -284,11 +274,6 @@ impl ScalarState {
         }
         if let Operation::Simd(op) = operation {
             op.execute(self, insn, space)?;
-            self.rip = insn.next_ip();
-            return Ok(ScalarStep::Advanced);
-        }
-        if insn.mnemonic() == M::Emms {
-            self.x87_tag = 0xffff;
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
@@ -2974,6 +2959,7 @@ mod tests {
         assert_eq!(state.rflags & IF, IF);
     }
 
+    // spec: EXEC-AMD64-62
     #[test]
     fn cpuid_and_rdtsc_write_the_amd64_profile_and_a_monotonic_timestamp() {
         let mut state = ScalarState::new(0x1_0000);
@@ -3031,7 +3017,7 @@ mod tests {
         assert_ne!(features & (1 << 4), 0, "tsc");
         assert_ne!(features & (1 << 8), 0, "cx8");
         assert_ne!(features & (1 << 15), 0, "cmov");
-        assert_eq!(features & (1 << 23), 0, "mmx");
+        assert_ne!(features & (1 << 23), 0, "mmx");
         assert_ne!(features & (1 << 24), 0, "fxsr");
         assert_ne!(features & (1 << 25), 0, "sse");
         assert_ne!(features & (1 << 26), 0, "sse2");

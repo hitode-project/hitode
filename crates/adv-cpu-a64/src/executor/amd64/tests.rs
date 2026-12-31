@@ -2661,70 +2661,132 @@ fn call_first_inlines_after_both_entries_and_rechecks_the_slot_leaf_and_tail() {
     }
 }
 
-/// Every register-or-memory MMX form of `0f OP /r`, by its memory width.
-const MMX_LANES: [(u8, u64); 54] = [
-    (0x60, 4), // punpcklbw
-    (0x61, 4), // punpcklwd
-    (0x62, 4), // punpckldq
-    (0x64, 8), // pcmpgtb
-    (0x65, 8), // pcmpgtw
-    (0x66, 8), // pcmpgtd
-    (0x67, 8), // packuswb
-    (0x68, 8), // punpckhbw
-    (0x69, 8), // punpckhwd
-    (0x6a, 8), // punpckhdq
-    (0x6f, 8), // movq
-    (0x74, 8), // pcmpeqb
-    (0x75, 8), // pcmpeqw
-    (0x76, 8), // pcmpeqd
-    (0xd1, 8), // psrlw
-    (0xd2, 8), // psrld
-    (0xd3, 8), // psrlq
-    (0xd4, 8), // paddq
-    (0xd5, 8), // pmullw
-    (0xd8, 8), // psubusb
-    (0xd9, 8), // psubusw
-    (0xda, 8), // pminub
-    (0xdb, 8), // pand
-    (0xdc, 8), // paddusb
-    (0xdd, 8), // paddusw
-    (0xde, 8), // pmaxub
-    (0xdf, 8), // pandn
-    (0xe0, 8), // pavgb
-    (0xe1, 8), // psraw
-    (0xe2, 8), // psrad
-    (0xe3, 8), // pavgw
-    (0xe4, 8), // pmulhuw
-    (0xe5, 8), // pmulhw
-    (0xe8, 8), // psubsb
-    (0xe9, 8), // psubsw
-    (0xea, 8), // pminsw
-    (0xeb, 8), // por
-    (0xec, 8), // paddsb
-    (0xed, 8), // paddsw
-    (0xee, 8), // pmaxsw
-    (0xef, 8), // pxor
-    (0xf1, 8), // psllw
-    (0xf2, 8), // pslld
-    (0xf3, 8), // psllq
-    (0xf8, 8), // psubb
-    (0xf9, 8), // psubw
-    (0xfa, 8), // psubd
-    (0xfb, 8), // psubq
-    (0xfc, 8), // paddb
-    (0xfd, 8), // paddw
-    (0xfe, 8), // paddd
-    (0x04, 8), // pmaddubsw, behind the 38 escape
-    (0x6e, 4), // movd from memory
-    (0x7f, 8), // movq store
+/// `0f OP /r` forms over a register or eight bytes of memory.
+const MMX_LANES: [u8; 53] = [
+    0x63, // packsswb
+    0x64, // pcmpgtb
+    0x65, // pcmpgtw
+    0x66, // pcmpgtd
+    0x67, // packuswb
+    0x68, // punpckhbw
+    0x69, // punpckhwd
+    0x6a, // punpckhdq
+    0x6b, // packssdw
+    0x6f, // movq
+    0x74, // pcmpeqb
+    0x75, // pcmpeqw
+    0x76, // pcmpeqd
+    0xd1, // psrlw
+    0xd2, // psrld
+    0xd3, // psrlq
+    0xd4, // paddq
+    0xd5, // pmullw
+    0xd8, // psubusb
+    0xd9, // psubusw
+    0xda, // pminub
+    0xdb, // pand
+    0xdc, // paddusb
+    0xdd, // paddusw
+    0xde, // pmaxub
+    0xdf, // pandn
+    0xe0, // pavgb
+    0xe1, // psraw
+    0xe2, // psrad
+    0xe3, // pavgw
+    0xe4, // pmulhuw
+    0xe5, // pmulhw
+    0xe8, // psubsb
+    0xe9, // psubsw
+    0xea, // pminsw
+    0xeb, // por
+    0xec, // paddsb
+    0xed, // paddsw
+    0xee, // pmaxsw
+    0xef, // pxor
+    0xf1, // psllw
+    0xf2, // pslld
+    0xf3, // psllq
+    0xf4, // pmuludq
+    0xf5, // pmaddwd
+    0xf6, // psadbw
+    0xf8, // psubb
+    0xf9, // psubw
+    0xfa, // psubd
+    0xfb, // psubq
+    0xfc, // paddb
+    0xfd, // paddw
+    0xfe, // paddd
 ];
 
-fn mmx_code(opcode: u8, modrm: u8) -> Vec<u8> {
-    if opcode == 4 {
-        vec![0x0f, 0x38, opcode, modrm]
-    } else {
-        vec![0x0f, opcode, modrm]
+/// `0f 38 OP /r` forms, all with an eight-byte source.
+const MMX_SSSE3: [u8; 15] = [
+    0x00, // pshufb
+    0x01, // phaddw
+    0x02, // phaddd
+    0x03, // phaddsw
+    0x04, // pmaddubsw
+    0x05, // phsubw
+    0x06, // phsubd
+    0x07, // phsubsw
+    0x08, // psignb
+    0x09, // psignw
+    0x0a, // psignd
+    0x0b, // pmulhrsw
+    0x1c, // pabsb
+    0x1d, // pabsw
+    0x1e, // pabsd
+];
+
+/// Bytes around the ModRM byte and the exact width of the memory operand.
+struct Mmx {
+    opcode: Vec<u8>,
+    immediate: Option<u8>,
+    width: u64,
+    store: bool,
+}
+
+impl Mmx {
+    fn code(&self, modrm: u8) -> Vec<u8> {
+        let mut code = self.opcode.clone();
+        code.push(modrm);
+        code.extend(self.immediate);
+        code
     }
+}
+
+/// Every MMX form that takes a memory operand.
+fn mmx_forms() -> Vec<Mmx> {
+    let form = |opcode: &[u8], immediate, width, store| Mmx {
+        opcode: opcode.to_vec(),
+        immediate,
+        width,
+        store,
+    };
+    let mut forms = Vec::new();
+    for opcode in MMX_LANES {
+        forms.push(form(&[0x0f, opcode], None, 8, false));
+    }
+    for opcode in MMX_SSSE3 {
+        forms.push(form(&[0x0f, 0x38, opcode], None, 8, false));
+    }
+    // punpcklbw, punpcklwd, punpckldq, movd load
+    for opcode in [0x60, 0x61, 0x62, 0x6e] {
+        forms.push(form(&[0x0f, opcode], None, 4, false));
+    }
+    for selector in [0x00, 0x1b, 0x4e, 0xe4, 0xff] {
+        forms.push(form(&[0x0f, 0x70], Some(selector), 8, false)); // pshufw
+    }
+    for bytes in [0, 1, 7, 8, 9, 15, 16, 255] {
+        forms.push(form(&[0x0f, 0x3a, 0x0f], Some(bytes), 8, false)); // palignr
+    }
+    for lane in [0, 1, 2, 3, 0xfe] {
+        forms.push(form(&[0x0f, 0xc4], Some(lane), 2, false)); // pinsrw
+    }
+    forms.push(form(&[0x0f, 0x7e], None, 4, true)); // movd store
+    forms.push(form(&[0x48, 0x0f, 0x7e], None, 8, true)); // movq store
+    forms.push(form(&[0x0f, 0x7f], None, 8, true)); // movq store
+    forms.push(form(&[0x0f, 0xe7], None, 8, true)); // movntq
+    forms
 }
 
 /// Lane extremes, shift counts around every lane width, and mixed bytes.
@@ -2772,12 +2834,21 @@ fn check_mmx(e: &mut Amd64Executor, oracle: &mut Amd64Executor, what: &str) {
 #[test]
 fn mmx_lanes_match_the_interpreter_without_fallback() {
     let mut cases = Vec::new();
-    for (opcode, _) in MMX_LANES.into_iter().filter(|&(op, _)| op != 0x6e) {
-        // mm0,mm1; mm0,mm0; mm6,mm3; mm0,[rdi]
+    for form in mmx_forms() {
+        // mm0,mm1; mm0,mm0; mm6,mm3; mm0,[rdi]. PINSRW and MOVD take a GPR,
+        // and MOVNTQ has no register form.
         for modrm in [0xc1, 0xc0, 0xf3, 0x07] {
-            cases.push(mmx_code(opcode, modrm));
+            if form.opcode[1] != 0xe7 || modrm == 0x07 {
+                cases.push(form.code(modrm));
+            }
         }
     }
+    for lane in [0, 1, 2, 3, 0xfe] {
+        cases.push(vec![0x0f, 0xc5, 0xc1, lane]); // pextrw eax,mm1
+        cases.push(vec![0x4c, 0x0f, 0xc5, 0xc9, lane]); // pextrw r9,mm1
+    }
+    cases.push(vec![0x0f, 0xd7, 0xc1]); // pmovmskb eax,mm1
+    cases.push(vec![0x4c, 0x0f, 0xd7, 0xc9]); // pmovmskb r9,mm1
     for (opcode, extension) in [
         (0x71, 2),
         (0x71, 4),
@@ -2801,6 +2872,10 @@ fn mmx_lanes_match_the_interpreter_without_fallback() {
                 for right in MMX_VALUES {
                     for cpu in [&mut e, &mut oracle] {
                         seed_mmx(&mut cpu.state, left, right);
+                        cpu.state.regs[0] = left;
+                        cpu.state.regs[1] = right;
+                        cpu.state.regs[3] = !right;
+                        cpu.state.regs[9] = u64::MAX;
                         cpu.state.regs[7] = DATA + 3;
                         cpu.memory.write(DATA + 3, &right.to_le_bytes()).unwrap();
                     }
@@ -2877,9 +2952,10 @@ fn mmx_moves_and_emms_match_the_interpreter_without_fallback() {
 #[test]
 fn mmx_operand_faults_leave_x87_state_untouched() {
     for profile in profiles() {
-        for (opcode, width) in MMX_LANES {
+        for form in mmx_forms() {
             // Behind a committed prefix: inc rax; OP mm0,[rdi]
-            let code = [vec![0x48, 0xff, 0xc0], mmx_code(opcode, 0x07)].concat();
+            let code = [vec![0x48, 0xff, 0xc0], form.code(0x07)].concat();
+            let width = form.width;
             let sparse = G + (2 << 20);
             for (at, writable) in [
                 (SP - width + 1, true),
@@ -2888,7 +2964,7 @@ fn mmx_operand_faults_leave_x87_state_untouched() {
                 (DATA, false),
                 (sparse, false),
             ] {
-                if !writable && opcode != 0x7f {
+                if !writable && !form.store {
                     continue;
                 }
                 let mut e = executor(&code);
@@ -2906,7 +2982,7 @@ fn mmx_operand_faults_leave_x87_state_untouched() {
                     seed_mmx(&mut cpu.state, 0x0123_4567_89ab_cdef, 0xa5a5_5a5a_c3c3_3c3c);
                     cpu.state.regs[7] = at;
                 }
-                let what = format!("{profile} {opcode:x} {at:x}");
+                let what = format!("{profile} {code:x?} {at:x}");
                 let mut tier0 = adv_cpu_core::amd64::Tier0::default();
                 assert_eq!(tier0.step(&mut oracle.state, &mut oracle.memory), None);
                 let before = oracle.state.clone();
@@ -2925,7 +3001,7 @@ fn mmx_operand_faults_leave_x87_state_untouched() {
                 seed_mmx(&mut cpu.state, 0x0123_4567_89ab_cdef, 0xa5a5_5a5a_c3c3_3c3c);
                 cpu.state.regs[7] = SP - width;
             }
-            let what = format!("{profile} {opcode:x} page end");
+            let what = format!("{profile} {code:x?} page end");
             check_mmx(&mut e, &mut oracle, &what);
             check_mmx(&mut e, &mut oracle, &what);
         }
@@ -2936,13 +3012,17 @@ fn mmx_operand_faults_leave_x87_state_untouched() {
 #[test]
 fn pending_x87_exception_stops_native_mmx_before_its_operand() {
     for profile in profiles() {
-        // paddb mm0,mm1; movq mm0,[rdi]; movq [rdi],mm0; emms
-        for code in [
-            &[0x0f, 0xfc, 0xc1][..],
-            &[0x0f, 0x6f, 7],
-            &[0x0f, 0x7f, 7],
-            &[0x0f, 0x77],
-        ] {
+        let mut cases: Vec<_> = mmx_forms().iter().map(|form| form.code(0x07)).collect();
+        cases.push(vec![0x0f, 0xfc, 0xc1]); // paddb mm0,mm1
+        cases.push(vec![0x0f, 0x71, 0xd0, 1]); // psrlw mm0,1
+        cases.push(vec![0x0f, 0x7e, 0xc0]); // movd eax,mm0
+        cases.push(vec![0x0f, 0xc5, 0xc1, 1]); // pextrw eax,mm1,1
+        cases.push(vec![0x0f, 0xd7, 0xc1]); // pmovmskb eax,mm1
+        cases.push(vec![0xf2, 0x0f, 0xd6, 0xc1]); // movdq2q mm0,xmm1
+        cases.push(vec![0xf3, 0x0f, 0xd6, 0xc1]); // movq2dq xmm0,mm1
+        cases.push(vec![0x0f, 0xf7, 0xc1]); // maskmovq mm0,mm1
+        cases.push(vec![0x0f, 0x77]); // emms
+        for code in &cases {
             let mut e = executor(code);
             let mut oracle = executor(code);
             e.code.native.features = Some(profile);
@@ -3000,23 +3080,134 @@ fn promoted_mmx_loop_blends_pixels_and_returns_to_x87() {
     );
 }
 
-// spec: EXEC-AMD64-62, A64-AMD64-1
+// spec: EXEC-AMD64-62, A64-AMD64-3
 #[test]
-fn mmx_store_over_the_next_instruction_commits_its_x87_state() {
-    // movq [rip],mm0 replaces `add eax,1` and five more bytes.
-    let code = [
-        0x0f, 0x7f, 0x05, 0, 0, 0, 0, 0x83, 0xc0, 0x01, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+fn promoted_mmx_extension_loop_matches_the_interpreter() {
+    let mut code = vec![
+        0x0f, 0x6f, 0x06, // head: movq mm0,[rsi]
+        0x0f, 0x70, 0xc8, 0x1b, // pshufw mm1,mm0,1bh
+        0x0f, 0xf5, 0xc2, // pmaddwd mm0,mm2
+        0x0f, 0xf5, 0xca, // pmaddwd mm1,mm2
+        0x0f, 0x6b, 0xc1, // packssdw mm0,mm1
+        0x0f, 0x38, 0x1d, 0xc8, // pabsw mm1,mm0
+        0x0f, 0x63, 0xc1, // packsswb mm0,mm1
+        0x0f, 0x3a, 0x0f, 0xc1, 3, // palignr mm0,mm1,3
+        0x0f, 0x38, 0x00, 0xc3, // pshufb mm0,mm3
+        0x0f, 0xf6, 0xcb, // psadbw mm1,mm3
+        0x0f, 0xc4, 0xc1, 2, // pinsrw mm0,ecx,2
+        0x0f, 0xd7, 0xd0, // pmovmskb edx,mm0
+        0x0f, 0xfe, 0xe1, // paddd mm4,mm1
+        0x0f, 0xe7, 0x07, // movntq [rdi],mm0
+        0x48, 0x83, 0xc6, 0x08, // add rsi,8
+        0x48, 0x83, 0xc7, 0x08, // add rdi,8
+        0x48, 0xff, 0xc9, // dec rcx
     ];
+    let back = code.len() as u8 + 2;
+    code.extend([0x75, back.wrapping_neg()]); // jnz head
+    code.extend([0x0f, 0x77, 0xd9, 0xe8, 0xcc]); // emms; fld1; int3
     workload(
         &code,
         |e| {
-            // add eax,2; nop; nop; int3
-            seed_mmx(
-                &mut e.state,
-                u64::from_le_bytes([0x83, 0xc0, 2, 0x90, 0x90, 0xcc, 0xcc, 0xcc]),
-                0,
-            );
+            e.state.regs[6] = DATA;
+            e.state.regs[7] = DATA + 0x4000;
+            e.state.regs[1] = 400;
+            seed_mmx(&mut e.state, 0x0018_fff0_0010_800c, 0x0102_8408_1007_4080);
+            let input: Vec<u8> = (0..3200u32).map(|n| ((n * 73) >> 3) as u8).collect();
+            e.memory.write(DATA, &input).unwrap();
         },
         &[],
     );
+}
+
+/// `add eax,2; nop; nop; int3` replaces `add eax,1` and what follows it.
+const REWRITE: [u8; 8] = [0x83, 0xc0, 2, 0x90, 0x90, 0xcc, 0xcc, 0xcc];
+
+// spec: EXEC-AMD64-62, A64-AMD64-1
+#[test]
+fn mmx_stores_over_the_next_instruction_commit_their_x87_state() {
+    // movd, movq (both encodings) and movntq to [rip], which is what follows.
+    for store in [
+        &[0x0f, 0x7e, 0x05][..],
+        &[0x48, 0x0f, 0x7e, 0x05],
+        &[0x0f, 0x7f, 0x05],
+        &[0x0f, 0xe7, 0x05],
+    ] {
+        let mut code = [store, &[0; 4], &[0x83, 0xc0, 1]].concat();
+        code.extend([0xcc; 8]);
+        workload(
+            &code,
+            |e| seed_mmx(&mut e.state, u64::from_le_bytes(REWRITE), 0),
+            &[],
+        );
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-1
+#[test]
+fn maskmovq_matches_the_interpreter_and_checks_every_selected_byte_first() {
+    let bytes = 0x8877_6655_4433_2211;
+    let sparse = G + (2 << 20);
+    for profile in profiles() {
+        for (code, gs) in [
+            (&[0x0f, 0xf7, 0xc1][..], 0),    // maskmovq mm0,mm1
+            (&[0x65, 0x0f, 0xf7, 0xc1], 16), // gs:
+        ] {
+            for mask in [
+                0,
+                u64::MAX,
+                0x80,
+                0x8000_0000_0000_0000,
+                0x7f80_ff00_0180_7fff,
+                0x0000_0000_8080_8080,
+            ] {
+                for at in [DATA + 3, SP - 8, SP - 4, SP - 1, SP, sparse, sparse + 4092] {
+                    let mut e = executor(code);
+                    let mut oracle = executor(code);
+                    e.code.native.features = Some(profile);
+                    for cpu in [&mut e, &mut oracle] {
+                        cpu.memory
+                            .map_zeroed(sparse, 4096, Prot::RW.into())
+                            .unwrap();
+                        seed_mmx(&mut cpu.state, bytes, mask);
+                        cpu.state.gs_base = gs;
+                        cpu.state.regs[7] = at - gs;
+                    }
+                    let before = e.state.clone();
+                    let what = format!("{profile} {code:x?} {mask:x} {at:x}");
+                    let expected = adv_cpu_core::amd64::Tier0::default()
+                        .step(&mut oracle.state, &mut oracle.memory);
+                    assert_eq!(e.step(), expected, "{what}");
+                    assert_eq!(e.state, oracle.state, "{what}");
+                    assert_eq!(e.interpreter_fallbacks(), 0, "{what}");
+                    if expected.is_some() {
+                        assert_eq!(e.state, before, "{what}");
+                    }
+                    for page in [DATA, SP - 4096, sparse] {
+                        let mut stored = [[0; 4096]; 2];
+                        e.memory.read(page, &mut stored[0]).unwrap();
+                        oracle.memory.read(page, &mut stored[1]).unwrap();
+                        assert!(stored[0] == stored[1], "{what}");
+                    }
+                }
+            }
+        }
+        // Selected bytes over the next instruction retire the old code.
+        let mut code = vec![0x0f, 0xf7, 0xc1, 0x83, 0xc0, 1];
+        code.extend([0xcc; 8]);
+        let mut e = executor(&code);
+        let mut oracle = executor(&code);
+        e.code.native.features = Some(profile);
+        for cpu in [&mut e, &mut oracle] {
+            seed_mmx(&mut cpu.state, u64::from_le_bytes(REWRITE), u64::MAX);
+            cpu.state.regs[7] = G + 3;
+        }
+        let mut tier0 = adv_cpu_core::amd64::Tier0::default();
+        for _ in 0..4 {
+            assert_eq!(tier0.step(&mut oracle.state, &mut oracle.memory), None);
+            assert_eq!(e.step(), None);
+            assert_eq!(e.state, oracle.state);
+        }
+        assert_eq!(e.state.regs[0], 2);
+        assert_eq!(e.interpreter_fallbacks(), 0);
+    }
 }

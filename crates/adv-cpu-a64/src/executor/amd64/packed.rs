@@ -169,6 +169,63 @@ fn packed_shift(a: &mut Asm, op: M, d: VReg, s: VReg, count: Option<u32>) {
     }
 }
 
+/// `mask` keeps the index bits and the zeroing bit of each control byte.
+fn shuffle_bytes(a: &mut Asm, mask: u16, d: VReg, s: VReg) {
+    a.emit_all(&[
+        a::movz(W, r(0), mask, 0),
+        a::vdup(B16, A, r(0)),
+        a::vlogic(Logic::And, true, A, A, s),
+        a::vtbl(true, 1, d, d, A),
+    ]);
+}
+
+fn absolute(op: M, d: VReg, s: VReg) -> u32 {
+    let log = match op {
+        M::Pabsb => 0,
+        M::Pabsw => 1,
+        _ => 2,
+    };
+    0x4e20_b800 | log << 22 | s.number() << 5 | d.number()
+}
+
+fn sum_abs_diff(a: &mut Asm, d: VReg, s: VReg) {
+    a.emit_all(&[
+        a::vsame(Same::Uabd, B16, A, d, s),
+        a::vaddlp(B16, A, A),
+        a::vaddlp(H8, A, A),
+        a::vaddlp(S4, d, A),
+    ]);
+}
+
+fn horizontal(a: &mut Asm, op: M, full: bool, d: VReg, s: VReg) {
+    let arr = Arr::new(if op == M::Phsubd { 2 } else { 1 }, full);
+    let f = match op {
+        M::Phaddsw => Same::Sqadd,
+        M::Phsubsw => Same::Sqsub,
+        _ => Same::Sub,
+    };
+    a.emit_all(&[
+        a::vpermute(Permute::Uzp1, arr, A, d, s),
+        a::vpermute(Permute::Uzp2, arr, B, d, s),
+        a::vsame(f, arr, d, A, B),
+    ]);
+}
+
+fn sign_lanes(a: &mut Asm, op: M, d: VReg, s: VReg) {
+    let arr = match op {
+        M::Psignb => B16,
+        M::Psignw => H8,
+        _ => S4,
+    };
+    a.emit_all(&[
+        a::vzero(true, A),
+        a::vsame(Same::Cmgt, arr, B, s, A),
+        a::vsame(Same::Cmgt, arr, C, A, s),
+        a::vsame(Same::Sub, arr, A, C, B),
+        a::vsame(Same::Mul, arr, d, d, A),
+    ]);
+}
+
 fn madd_bytes(a: &mut Asm, d: VReg, s: VReg) {
     let tmp = VReg::new(4);
     // The even and odd bytes form unsigned and signed halfwords.
@@ -400,12 +457,7 @@ impl Lower<'_> {
             }
             M::Pshufb => {
                 let s = self.vector_source(i, 16, true);
-                self.a.emit_all(&[
-                    a::movz(W, r(0), 0x8f, 0),
-                    a::vdup(B16, A, r(0)),
-                    a::vlogic(Logic::And, true, A, A, s),
-                    a::vtbl(true, 1, d, d, A),
-                ]);
+                shuffle_bytes(&mut self.a, 0x8f, d, s);
             }
             M::Punpcklbw
             | M::Punpckhbw
@@ -548,13 +600,7 @@ impl Lower<'_> {
             }
             M::Pabsb | M::Pabsw | M::Pabsd => {
                 let s = self.vector_source(i, 16, true);
-                let log = match op {
-                    M::Pabsb => 0,
-                    M::Pabsw => 1,
-                    _ => 2,
-                };
-                self.a
-                    .emit(0x4e20_b800 | log << 22 | s.number() << 5 | d.number());
+                self.a.emit(absolute(op, d, s));
             }
             M::Packsswb | M::Packssdw | M::Packuswb | M::Packusdw => {
                 let s = self.vector_source(i, 16, true);
@@ -572,12 +618,7 @@ impl Lower<'_> {
             }
             M::Psadbw => {
                 let s = self.vector_source(i, 16, true);
-                self.a.emit_all(&[
-                    a::vsame(Same::Uabd, B16, A, d, s),
-                    a::vaddlp(B16, A, A),
-                    a::vaddlp(H8, A, A),
-                    a::vaddlp(S4, d, A),
-                ]);
+                sum_abs_diff(&mut self.a, d, s);
             }
             M::Ptest => {
                 let s = self.vector_source(i, 16, true);
@@ -595,33 +636,12 @@ impl Lower<'_> {
                 }
             }
             M::Phsubw | M::Phsubd | M::Phsubsw | M::Phaddsw => {
-                let arr = if op == M::Phsubd { S4 } else { H8 };
                 let s = self.vector_source(i, 16, true);
-                let f = match op {
-                    M::Phaddsw => Same::Sqadd,
-                    M::Phsubsw => Same::Sqsub,
-                    _ => Same::Sub,
-                };
-                self.a.emit_all(&[
-                    a::vpermute(Permute::Uzp1, arr, A, d, s),
-                    a::vpermute(Permute::Uzp2, arr, B, d, s),
-                    a::vsame(f, arr, d, A, B),
-                ]);
+                horizontal(&mut self.a, op, true, d, s);
             }
             M::Psignb | M::Psignw | M::Psignd => {
-                let arr = match op {
-                    M::Psignb => B16,
-                    M::Psignw => H8,
-                    _ => S4,
-                };
                 let s = self.vector_source(i, 16, true);
-                self.a.emit_all(&[
-                    a::vzero(true, A),
-                    a::vsame(Same::Cmgt, arr, B, s, A),
-                    a::vsame(Same::Cmgt, arr, C, A, s),
-                    a::vsame(Same::Sub, arr, A, C, B),
-                    a::vsame(Same::Mul, arr, d, d, A),
-                ]);
+                sign_lanes(&mut self.a, op, d, s);
             }
             _ => return false,
         }
