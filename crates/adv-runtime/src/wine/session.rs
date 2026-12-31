@@ -13,11 +13,14 @@ mod files;
 mod fonts;
 mod fronts64;
 pub use fronts64::Win64Options;
+mod family;
 mod host;
 mod hotpatch;
 mod installed;
+mod interactive;
 mod locale;
 mod migration;
+use family::Mixed;
 pub use migration::migrate_prefix_to_win64;
 mod probes;
 mod registry;
@@ -207,7 +210,36 @@ pub struct Session64 {
     /// The frame whose presentation ends the run.
     pause_at: Option<u64>,
     services: Rc<RefCell<Machine<Cpu>>>,
+    shared: Shared,
+    mixed: Option<Mixed>,
+    family_slice: bool,
+    suspended: bool,
+    time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    idle_until: Option<Option<u64>>,
+    pub processes_spawned: u32,
+    root: Option<Box<NativeRoot>>,
+}
+
+struct NativeRoot {
+    settings: Settings,
+    fonts: fonts::Fonts,
+    system: locale::SystemState,
     _lease: host::Lease,
+}
+
+impl Drop for Session64 {
+    fn drop(&mut self) {
+        if let Some(root) = &mut self.root {
+            let mut services = self.services.borrow_mut();
+            // The last native thread already closed its Wine channel. Restore
+            // both sets of registry values over the host's temporary connection.
+            root.system.saved.append(&mut root.fonts.saved);
+            if let Err(error) = root.system.restore(&self.shared, &mut services.sys.clock) {
+                eprintln!("{error}");
+            }
+        }
+    }
 }
 
 fn service_env(owner: &mut Machine<Cpu>, context: u32) -> adv_machine::Env<'_> {
@@ -275,14 +307,36 @@ impl Session64 {
     }
 
     pub fn run(&mut self) -> Stop {
+        let deadline = self.deadline();
+        let stop = if self.mixed.is_some() {
+            self.run_mixed(deadline)
+        } else {
+            let result = self.run_one(deadline);
+            if !self
+                .services
+                .borrow()
+                .ext
+                .get::<process::Children>()
+                .pending
+                .is_empty()
+            {
+                self.run_mixed(deadline)
+            } else {
+                result
+            }
+        };
+        self.checkpoint_saves();
+        stop
+    }
+
+    fn run_one(&mut self, deadline: Option<Instant>) -> Stop {
         if let Some(error) = &self.failed {
             return Stop::Failed(error.clone());
         }
         if let Some(code) = self.finished {
             return Stop::Exited(code);
         }
-        let result = self.run_frame(self.deadline());
-        self.checkpoint_saves();
+        let result = self.run_frame(deadline);
         let code = match result {
             Ok(FrameExit64::Returned) => self.machine.state.regs[0] as u32,
             Ok(FrameExit64::Terminated(code)) => return Stop::Exited(code),
@@ -394,6 +448,7 @@ impl Foreground {
 
 pub struct Session {
     pub machine: Machine<Cpu>,
+    mixed: Option<Mixed>,
     /// The original guest PID, independent of which window is in front.
     pub main_process: u32,
     pub failed_process: Option<u32>,
@@ -1382,7 +1437,13 @@ impl Session {
         }
         adv_nt::identity::note_ntdll(&mut machine, &config.dist.join(NTDLL), &ntdll);
         shared.id.set(started.thread.unix_pid);
-        machine.ext.insert(process::Children::default());
+        machine
+            .ext
+            .insert(if dist_arch(config.dist) == PrefixArch::Win64 {
+                process::Children::unified()
+            } else {
+                process::Children::default()
+            });
         machine.ext.insert(shared.clone());
         // Attach the write journal AFTER startup, font setup and COM activation
         // so Hitode's own prefix preparations never enter the session log (WINE-SES-16).
@@ -1401,6 +1462,7 @@ impl Session {
             (None, None)
         };
         Ok(Session {
+            mixed: None,
             main_process: machine.sys.pid,
             machine,
             failed_process: None,
@@ -1460,6 +1522,9 @@ impl Session {
 
     /// Stop the host audio callback before suspending the family's clocks and PCM.
     pub fn set_suspended(&mut self, suspended: bool) {
+        if let Some(mixed) = &mut self.mixed {
+            mixed.suspended(suspended);
+        }
         let set = |machine: &mut Machine<Cpu>| {
             if suspended {
                 machine.sys.clock.pause();
@@ -1482,7 +1547,22 @@ impl Session {
         {
             return Stop::Failed(error);
         }
-        let result = self.run_family_inner(until, stop_frame);
+        let mut result = if self.mixed.is_some() {
+            self.run_mixed(until, stop_frame)
+        } else {
+            self.run_family_inner(until, stop_frame)
+        };
+        if self.mixed.is_none()
+            && self
+                .machine
+                .ext
+                .get::<process::Children>()
+                .pending
+                .iter()
+                .any(|child| child.machine != adv_nt::server::MACHINE_I386)
+        {
+            result = self.run_mixed(until, stop_frame);
+        }
         if matches!(result, Stop::Failed(_)) {
             self.failed_process = Some(self.machine.sys.pid);
         }
@@ -1517,6 +1597,15 @@ impl Session {
                 && let Err(error) = self.spawn_children()
             {
                 return Stop::Failed(error);
+            }
+            if !self
+                .machine
+                .ext
+                .get::<process::Children>()
+                .pending
+                .is_empty()
+            {
+                return Stop::Paused;
             }
             // Kernel readiness wakes the session even while guest threads stay
             // ready; step the server now so ready descriptors are neither
@@ -1676,6 +1765,15 @@ impl Session {
                 && let Err(error) = self.spawn_children()
             {
                 return Stop::Failed(error);
+            }
+            if !self
+                .machine
+                .ext
+                .get::<process::Children>()
+                .pending
+                .is_empty()
+            {
+                return Stop::Paused;
             }
             // Server pipes wake waiting clients; parked clients do no guest work.
             let ids: Vec<_> = {
@@ -1858,137 +1956,9 @@ impl Session {
         Ok(())
     }
 
-    fn spawn_children(&mut self) -> Result<(), String> {
-        let pending = &mut self.machine.ext.get_mut::<process::Children>().pending;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        for child in std::mem::take(pending) {
-            let shared = self.shared.process();
-            let image = child.image;
-            let (connection, registered) = Connection::from_socket(
-                child.socket,
-                &mut shared.clone(),
-                Time::now(&mut self.machine.sys.clock),
-            )
-            .map_err(|e| e.to_string())?;
-            self.processes_spawned = self.processes_spawned.saturating_add(1);
-            // spec: PROC-CLOCK-2
-            // This family stays in real time even after its children exit.
-            self.machine.set_time_skip_source(None);
-            for machine in self.shared.driver.borrow_mut().parked.values_mut() {
-                machine.set_time_skip_source(None);
-            }
-            let c = &self.settings;
-            let config = Config {
-                dist: &c.dist,
-                prefix: &c.prefix,
-                drive: None,
-                locale: c.locale,
-                fonts: &c.fonts,
-                exe: Some(Path::new(&image)),
-                width: c.width,
-                height: c.height,
-                jit: c.jit,
-                debug: &c.debug,
-                stdout: None,
-            };
-            shared.id.set(registered.unix_pid);
-            let mut machine = new_machine(
-                &config,
-                &c.drive,
-                self.machine.sys.clock.clone(),
-                &self.wake,
-                &self.audio,
-                registered.pid,
-            )?;
-            self.fonts.configure(&mut machine)?;
-            adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&self.machine.ext));
-            machine.inherit_policy(&self.machine);
-            if self.machine.cpu.executor().tier1_only() {
-                machine.cpu.executor_mut().use_tier1_only();
-            }
-            if let Some(vsync) = self
-                .machine
-                .ext
-                .try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
-            {
-                machine.ext.insert(vsync.clone());
-            }
-            machine
-                .ext
-                .insert(self.shared.driver.borrow().mounts.clone());
-            machine
-                .cpu
-                .set_background_sender(self.machine.cpu.background_sender()?)
-                .map_err(|e| e.to_string())?;
-            #[cfg(feature = "gpu")]
-            {
-                adv_dx::d3d9::fork_host_state(&self.machine.ext, &mut machine.ext)?;
-                adv_dx::d3d11::fork_gpu(&self.machine.ext, &mut machine, self.wake.clone())?;
-            }
-            // Captures read the foreground machine's frames through the host GPU.
-            #[cfg(feature = "gpu")]
-            if let Some(waker) = self.machine.ext.try_get::<adv_device::frame::Waker>() {
-                machine.ext.insert(waker.clone());
-            }
-            // Until foreground handoff, a child queues frames for the session's
-            // consumer; Snapshot cannot present native GPU frames directly.
-            machine
-                .ext
-                .get_mut::<SurfaceStore>()
-                .set_deferred_presentation(true)?;
-            machine.ext.insert(self.milestones.clone());
-            machine.ext.get_mut::<SurfaceStore>().milestones = Some(self.milestones.clone());
-            machine.ext.insert(c.hotpatch.clone());
-            let startup = Startup {
-                image: &image,
-                command_line: "",
-                directory: "",
-                environment: &[],
-                locale: c.locale,
-                profile: &c.profile,
-                debug: &c.debug,
-                stdin: None,
-                stdout: None,
-                stderr: None,
-                graphics_driver: super::GRAPHICS_DRIVER,
-                fonts: &c.fonts,
-            };
-            adv_drv::codec::vorbisfile::prepare(
-                &mut machine.ext,
-                &c.prefix.join("dosdevices"),
-                startup.image,
-            );
-            process::start_connected(
-                &mut machine,
-                &c.ntdll,
-                &c.apisets,
-                &startup,
-                &c.prefix,
-                Box::new(shared.clone()),
-                (connection, registered),
-            )
-            .map_err(|e| e.to_string())?;
-            self.system.apply_process(&mut machine, startup.image)?;
-            adv_nt::identity::note_ntdll(&mut machine, &c.dist.join(NTDLL), &c.ntdll);
-            machine
-                .ext
-                .insert(self.machine.ext.get::<process::Children>().fork());
-            machine.ext.insert(shared.clone());
-            machine.ext.insert(self.stub_gaps.clone());
-            machine.ext.insert(self.wine_logs.clone());
-            machine.ext.insert(self.links.clone());
-            if let Some(journal) = &self.write_journal {
-                machine.ext.insert(journal.clone());
-            }
-            self.shared
-                .driver
-                .borrow_mut()
-                .parked
-                .insert(shared.id.get(), machine);
-        }
-        Ok(())
+    /// Interpreter fallbacks of AMD64 processes in this family.
+    pub fn interpreter_fallbacks(&self) -> u64 {
+        self.mixed.as_ref().map_or(0, Mixed::fallbacks)
     }
 
     pub fn control_metrics(&self) -> &ControlMetrics {
@@ -2048,200 +2018,6 @@ impl Session {
             use crate::Engine;
             budget.reset(total, self.machine.cpu.frame_counters());
         }
-    }
-
-    /// Post input in coordinates of the last presented frame on the guest's
-    /// screen, as [`Self::input_at`] does.
-    pub fn input(&mut self, message: u32, wparam: u32, lparam: u32) -> Result<(), String> {
-        self.input_at(crate::Pointer::Screen, message, wparam, lparam)
-    }
-
-    /// Post host input, its mouse points relative to `pointer`, and wake the
-    /// guest through Wine's queue fd, including when every thread waits. A
-    /// press, or the host window's restore, brings back a window the guest
-    /// minimized, as its taskbar button would.
-    pub fn input_at(
-        &mut self,
-        pointer: crate::Pointer,
-        message: u32,
-        wparam: u32,
-        lparam: u32,
-    ) -> Result<(), String> {
-        self.input_at_queued(pointer, message, wparam, lparam)
-            .map(|_| ())
-    }
-
-    /// Like [`Self::input_at`], returning `true` when an input event was
-    /// actually queued into `adv_drv` for `ProcessEvents`.
-    pub fn input_at_queued(
-        &mut self,
-        pointer: crate::Pointer,
-        message: u32,
-        wparam: u32,
-        lparam: u32,
-    ) -> Result<bool, String> {
-        self.interrupt_repeat();
-        self.machine.sys.schedule_trace.event(
-            "input",
-            0,
-            message.into(),
-            wparam.into(),
-            lparam.into(),
-        );
-        if (message, wparam) == (0x104, 0x0d)
-            && lparam & 0x6000_0000 == 0x2000_0000
-            && let Some(window) = adv_drv::user::input::presented_window(&self.machine.ext)
-            && adv_dx::dxgi::has_swap_chain(&self.machine.ext, window)
-            && self
-                .machine
-                .visit_context(None, |env| adv_dx::dxgi::alt_enter(env, window))?
-        {
-            self.poke()?;
-            return Ok(false);
-        }
-        let restoring = matches!((message, wparam), (5, 0) | (0x201 | 0x204, _));
-        let queued = if !(restoring && project::restore(&mut self.machine.ext)) {
-            adv_drv::user::input::post_queued(
-                &mut self.machine.ext,
-                pointer,
-                message,
-                wparam,
-                lparam,
-            )?
-        } else {
-            false
-        };
-        self.poke()?;
-        Ok(queued)
-    }
-
-    /// Whether a queued `WM_MOUSEMOVE` has not yet been drained by `ProcessEvents`.
-    pub fn mouse_move_pending(&self) -> bool {
-        adv_drv::user::input::mouse_move_pending(&self.machine.ext)
-    }
-
-    /// Whether a queued mouse-button input has not yet been drained by `ProcessEvents`.
-    pub fn mouse_button_pending(&self) -> bool {
-        adv_drv::user::input::mouse_button_pending(&self.machine.ext)
-    }
-
-    fn interrupt_repeat(&mut self) {
-        #[cfg(feature = "gpu")]
-        adv_dx::d3d9::interrupt_repeat(&mut self.machine.sys, &mut self.machine.ext);
-    }
-
-    /// Wake the guest for what the driver queued.
-    fn poke(&mut self) -> Result<(), String> {
-        self.machine.visit_context(None, adv_nt::server::run)?;
-        self.wake.signal();
-        Ok(())
-    }
-
-    fn queued(&mut self, queued: bool) -> bool {
-        queued && self.poke().is_ok()
-    }
-
-    /// Committed IME text for the presented window; returns the characters
-    /// queued.
-    pub fn text(&mut self, text: &str) -> usize {
-        self.interrupt_repeat();
-        let typed = adv_drv::user::input::text(&mut self.machine.ext, text);
-        if self.poke().is_ok() { typed } else { 0 }
-    }
-
-    /// Release what the host holds down, as when its window loses focus.
-    pub fn release_input(&mut self) -> usize {
-        self.interrupt_repeat();
-        let released = adv_drv::user::input::release(&mut self.machine.ext);
-        if self.poke().is_ok() { released } else { 0 }
-    }
-
-    /// Deliver releases consumed by the host popup before answering it.
-    pub fn release_mouse_buttons(&mut self, popup: u32, pressed: u32) -> Result<(), String> {
-        if adv_drv::user::input::release_mouse_buttons(&mut self.machine.ext, popup, pressed)? {
-            self.poke()?;
-        }
-        Ok(())
-    }
-
-    /// Ask the presented window to close.
-    pub fn close(&mut self) -> bool {
-        let queued = project::close(&mut self.machine.ext);
-        self.queued(queued)
-    }
-
-    /// The host application gained or lost activation.
-    pub fn activate(&mut self, active: bool) -> bool {
-        #[cfg(feature = "gpu")]
-        if let Some(draw) = self
-            .machine
-            .ext
-            .try_get_mut::<adv_dx::ddraw::front::State>()
-        {
-            draw.set_application_active(active);
-        }
-        let queued = project::activate(&mut self.machine.ext, active);
-        self.queued(queued)
-    }
-
-    /// Puts the disc in `image` in drive `letter`, as a player swaps discs
-    /// (WINE-SES-13). Paths opened from then on read the new disc; files
-    /// already open keep the one they were opened on.
-    pub fn change_disc(&mut self, letter: char, image: &Path) -> Result<(), String> {
-        let letter = letter.to_ascii_uppercase();
-        let volume = files::disc(letter, image, files::codepage(self.settings.locale))?;
-        let root = self
-            .shared
-            .driver
-            .borrow()
-            .mounts
-            .change(letter, volume)
-            .map_err(|e| e.to_string())?;
-        let device = self
-            .settings
-            .prefix
-            .join("dosdevices")
-            .join(format!("{}:", letter.to_ascii_lowercase()));
-        link(&root, &device)
-    }
-
-    /// Read the guest's windows again for the native views below.
-    pub fn refresh_ui(&mut self) {
-        let queued = project::refresh(&mut self.machine.ext);
-        self.queued(queued);
-    }
-
-    pub fn dialogs(&self) -> crate::DialogSet {
-        project::dialogs(&self.machine.ext)
-    }
-
-    pub fn dialog_event(&mut self, event: crate::DialogEvent) -> bool {
-        self.interrupt_repeat();
-        let queued = project::dialog_event(&mut self.machine.ext, event);
-        self.queued(queued)
-    }
-
-    pub fn menu_bar(&self) -> crate::MenuBar {
-        project::menu_bar(&self.machine.ext)
-    }
-
-    pub fn menu_event(&mut self, event: crate::MenuEvent) -> bool {
-        self.interrupt_repeat();
-        let queued = project::menu_event(&mut self.machine.ext, event);
-        self.queued(queued)
-    }
-
-    pub fn input_view(&self) -> crate::InputView {
-        project::view(&self.machine.ext)
-    }
-
-    pub fn window_at(&self, x: i32, y: i32) -> Option<crate::WindowView> {
-        project::window_at(&self.machine.ext, x, y)
-    }
-
-    /// Whether the guest minimized the presented window.
-    pub fn minimized(&self) -> bool {
-        project::minimized(&self.machine.ext)
     }
 
     /// The first module in the program's static import closure that neither
@@ -2327,12 +2103,12 @@ impl Session {
 
     /// The window surfaces text records can land in, by their pixels' address.
     pub fn window_planes(&self) -> Vec<WindowPlane> {
-        adv_drv::user::window_planes(&self.machine.ext)
+        self.with_ext(adv_drv::user::window_planes)
     }
 
     /// Frames presented so far.
     pub fn presented_frames(&self) -> u64 {
-        self.machine.ext.get::<SurfaceStore>().stats.presentations
+        self.with_ext(|ext| ext.get::<SurfaceStore>().stats.presentations)
     }
 
     pub fn audio_stream(&self) -> adv_device::AudioStream {
@@ -2347,6 +2123,16 @@ impl Session {
     /// Take the latest presented frame into [`Session::frame`], reading a
     /// native one back from the GPU.
     pub fn capture(&mut self) -> Result<(), String> {
+        if let Some(front) = self.mixed.as_mut().and_then(Mixed::front_mut) {
+            let out = &mut self.machine.ext.get_mut::<SurfaceStore>().presenter;
+            return front.capture(|frame| {
+                out.width = frame.width;
+                out.height = frame.height;
+                out.frames = frame.frames;
+                out.bgra.clone_from(&frame.bgra);
+                out.damage.clone_from(&frame.damage);
+            });
+        }
         capture(&mut self.machine)
     }
 

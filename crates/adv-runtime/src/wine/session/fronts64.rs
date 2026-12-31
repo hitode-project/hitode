@@ -16,6 +16,10 @@ pub struct Win64Options<'a> {
     pub session: SessionOptions,
     pub frames: Option<(crate::FrameProducer, WakeEvent)>,
     pub graphics: bool,
+    /// Live skip intent, with the same startup-poll argument as Machine.
+    pub time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    /// Held host input prevents a clock jump even before guest delivery.
+    pub held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(feature = "gpu")]
     pub gpu: Option<adv_device::gpu::Gpu>,
     /// What the host wakes an idle session with. Otherwise it has one of its own.
@@ -30,6 +34,8 @@ impl From<SessionOptions> for Win64Options<'_> {
             session,
             frames: None,
             graphics: false,
+            time_skip: None,
+            held_input: None,
             #[cfg(feature = "gpu")]
             gpu: None,
             wake: None,
@@ -63,6 +69,7 @@ pub(super) struct Fronts {
     pub modules: PathBuf,
     pub identities: PathBuf,
     pub symbols: HashMap<u64, String>,
+    pub font_queries: BTreeMap<GuestVa, super::super::fonts::native64::Kind>,
     pub comparators: HashMap<u64, GuestVa>,
     pub ntdll: BTreeMap<String, GuestVa>,
     pub(super) direct: BTreeMap<u64, GuestVa>,
@@ -88,7 +95,7 @@ pub(super) struct Workers {
 }
 
 impl Workers {
-    pub fn start(machine: &mut Machine<Cpu>, wake: &WakeEvent) -> Result<Self, String> {
+    pub fn start(machine: &mut Machine<Cpu>, wake: &WakeEvent, root: bool) -> Result<Self, String> {
         let mut builder = background::Builder::new(wake.clone())
             .map_err(|e| e.to_string())?
             .with_work_policy(background::WorkPolicy::responsive(256));
@@ -105,12 +112,14 @@ impl Workers {
         machine.cpu.set_background_sender(cpu.clone())?;
         #[cfg(feature = "gpu")]
         adv_dx::d3d9::set_background(&mut machine.ext, cpu, wake.clone());
-        machine
-            .ext
-            .get::<adv_device::AudioControl>()
-            .stream()
-            .set_waker(wake.clone())
-            .map_err(|_| "audio wake already installed")?;
+        if root {
+            machine
+                .ext
+                .get::<adv_device::AudioControl>()
+                .stream()
+                .set_waker(wake.clone())
+                .map_err(|_| "audio wake already installed")?;
+        }
         Ok(Self {
             io,
             files: Default::default(),
@@ -130,12 +139,7 @@ pub(super) struct Saves {
 
 impl Session64 {
     pub fn frames_presented(&self) -> u64 {
-        self.services
-            .borrow()
-            .ext
-            .get::<SurfaceStore>()
-            .stats
-            .presentations
+        self.with_ext(|ext| ext.get::<SurfaceStore>().stats.presentations)
     }
 
     pub fn audio_stream(&self) -> adv_device::AudioStream {
@@ -148,7 +152,20 @@ impl Session64 {
 
     /// Show `take` the latest presented frame, read back from the GPU if native.
     pub fn capture<T>(&mut self, take: impl FnOnce(&crate::Snapshot) -> T) -> Result<T, String> {
+        if let Some(front) = self.mixed.as_mut().and_then(Mixed::front_mut) {
+            return front.capture(take);
+        }
         let services = &mut *self.services.borrow_mut();
+        let mut env = service_env(services, self.current as u32);
+        adv_drv::win64::with_pixels(&mut self.machine.vm, &mut env, |ext, _, memory| {
+            let surfaces = ext.get_mut::<SurfaceStore>();
+            #[cfg(feature = "gpu")]
+            let result = surfaces.flush(memory, adv_device::surface::FlushReason::Immediate);
+            #[cfg(not(feature = "gpu"))]
+            let result = surfaces.capture_latest(memory);
+            result.map(|_| ())
+        })?;
+        #[cfg(feature = "gpu")]
         capture(services)?;
         Ok(take(&services.ext.get::<SurfaceStore>().presenter))
     }
@@ -156,6 +173,10 @@ impl Session64 {
     /// Stop or resume the clock and the PCM of a process that is not run
     /// meanwhile. The host stops its audio callback first.
     pub fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        if let Some(mixed) = &mut self.mixed {
+            mixed.suspended(suspended);
+        }
         let services = &mut *self.services.borrow_mut();
         if suspended {
             services.sys.clock.pause();
@@ -575,7 +596,7 @@ impl Session64 {
                 .unix
                 .pop()
                 .ok_or("unexpected Unix return")?;
-            returned.resume(&mut self.machine, call)?;
+            returned.resume(self, call)?;
             return Ok(true);
         }
         if self.fronts.dx.contains_key(&entry) {

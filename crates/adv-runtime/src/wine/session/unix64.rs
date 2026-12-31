@@ -6,7 +6,7 @@ use adv_unix::sysv64::{self, Call, Class};
 /// Work to perform on the original SysV frame after the PE call returns.
 pub(super) enum Return {
     Value,
-    Syscall(u64),
+    Syscall(u64, Option<Box<FontQuery>>),
     Freed,
     String {
         bytes: Vec<u8>,
@@ -17,20 +17,22 @@ pub(super) enum Return {
 }
 
 impl Return {
-    pub(super) fn resume(self, m: &mut Machine64, call: Call) -> Result<(), String> {
-        let pc = if let Self::Syscall(pc) = self {
-            Some(pc)
-        } else {
-            None
+    pub(super) fn resume(self, session: &mut Session64, call: Call) -> Result<(), String> {
+        let pc = match &self {
+            Self::Syscall(pc, _) => Some(*pc),
+            _ => None,
         };
-        call.resume(m, pc)
+        call.resume(&mut session.machine, pc)
             .map_err(|e| format!("Unix return: {e:?}"))?;
-        self.complete(m)
+        if let Self::Syscall(_, Some(query)) = self {
+            return query.resume(session);
+        }
+        self.complete(&mut session.machine)
     }
 
     fn complete(self, m: &mut Machine64) -> Result<(), String> {
         match self {
-            Self::Value | Self::Syscall(_) => (),
+            Self::Value | Self::Syscall(..) => (),
             Self::Freed => m.state.regs[0] = 0,
             Self::String { bytes, output } => {
                 let block = m.state.regs[0];
@@ -49,6 +51,100 @@ impl Return {
                         success.into()
                     };
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Query the real DC and font object through win32u, without mirroring the
+// GDI handle table or retaining an HDC after Wine releases it.
+pub(super) struct FontQuery {
+    kind: super::super::fonts::native64::Kind,
+    args: [u64; 8],
+    font: bool,
+}
+
+impl FontQuery {
+    fn resume(mut self: Box<Self>, session: &mut Session64) -> Result<(), String> {
+        let m = &mut session.machine;
+        if !self.font && m.state.regs[0] != 0 {
+            self.font = true;
+            m.state.regs[1] = m.state.regs[0];
+            m.state.regs[2] = 92;
+            m.state.regs[4] -= 96;
+            m.state.regs[8] = m.state.regs[4];
+            let entry = session
+                .elf
+                .export(b"NtGdiExtGetObjectW")
+                .ok_or("missing NtGdiExtGetObjectW")?;
+            return session.call_win32u(entry, 3, Some(self));
+        }
+        let ptr = m.state.regs[4];
+        if self.font {
+            m.state.regs[4] += 96;
+        }
+        let mut services = session.services.borrow_mut();
+        let mut env = service_env(&mut services, session.current as u32);
+        m.state.regs[0] = self
+            .kind
+            .result(&mut env, m, &mut session.process, &self.args, ptr)
+            .into();
+        Ok(())
+    }
+}
+
+impl Session64 {
+    pub(super) fn win32k(&mut self, entry: GuestVa, count: usize) -> Result<(), String> {
+        let Some(&kind) = self.fronts.font_queries.get(&entry) else {
+            return self.call_win32u(entry, count, None);
+        };
+        let mut args = [0; 8];
+        for (i, arg) in args.iter_mut().take(count).enumerate() {
+            *arg = self
+                .machine
+                .argument(i)
+                .map_err(|e| format!("font query: {e:?}"))?;
+        }
+        let entry = self
+            .elf
+            .export(b"NtGdiGetDCObject")
+            .ok_or("missing NtGdiGetDCObject")?;
+        self.machine.state.regs[2] = 0xa0000; // NTGDI_OBJ_FONT
+        self.call_win32u(
+            entry,
+            2,
+            Some(Box::new(FontQuery {
+                kind,
+                args,
+                font: false,
+            })),
+        )
+    }
+
+    fn call_win32u(
+        &mut self,
+        entry: GuestVa,
+        count: usize,
+        query: Option<Box<FontQuery>>,
+    ) -> Result<(), String> {
+        let pc = self.machine.state.rip;
+        let call = Call::enter(
+            &mut self.machine,
+            entry,
+            self.fronts.returned,
+            &vec![Class::Integer; count],
+            false,
+        );
+        match call {
+            Ok(call) => self.threads[self.current]
+                .unix
+                .push((call, Return::Syscall(pc, query))),
+            Err(_) => {
+                if query.is_some_and(|q| q.font) {
+                    self.machine.state.regs[4] += 96;
+                }
+                self.machine.state.regs[0] = adv_nt::status::ACCESS_VIOLATION.into()
             }
         }
         Ok(())
@@ -118,10 +214,21 @@ impl Session64 {
             return Ok(None);
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
-        self.elf
+        let base = self
+            .elf
             .load_unixlib(&mut self.machine, name, &bytes, &mut self.fronts.symbols)
-            .map(Some)
-            .map_err(|e| format!("{name}: {e}"))
+            .map_err(|e| format!("{name}: {e}"))?;
+        if name == "win32u.so" {
+            for (name, kind) in super::super::fonts::native64::Kind::EXPORTS {
+                if let Some(entry) = self.elf.symbol(base, name) {
+                    self.fronts.font_queries.insert(entry, kind);
+                }
+            }
+            adv_drv::win64::bind_win32u(&mut self.services.borrow_mut().ext, |name| {
+                self.elf.symbol(base, name)
+            })?;
+        }
+        Ok(Some(base))
     }
 
     pub(super) fn unix_import(&mut self, entry: u64) -> Result<(), String> {

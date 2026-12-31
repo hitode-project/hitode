@@ -20,6 +20,61 @@ fn result(
     Ok(process.write_guest(mem, at, data)?)
 }
 
+pub(super) fn clock(
+    process: &mut Process64,
+    env: &mut Env<'_>,
+    machine: &mut Machine64,
+    name: &str,
+    a: &Args,
+) -> Result<Action, Error> {
+    let qpc = name == "NtQueryPerformanceCounter";
+    let counter = a[0];
+    let frequency = if qpc { a[1] } else { 0 };
+    if qpc && (counter | frequency) & 3 != 0 {
+        return Err(0x8000_0002.into());
+    }
+    let mem = &mut machine.vm.memory;
+    output(mem, counter, 8)?;
+    if frequency != 0 {
+        output(mem, frequency, 8)?;
+    }
+    let sample = move |env: &mut Env<'_>| {
+        if qpc {
+            crate::system::performance_counter(env)
+        } else {
+            env.sys.clock.system_time()
+        }
+    };
+    let hz = crate::system::TICKS_PER_SECOND.to_le_bytes();
+    if let Outcome::Block {
+        wait,
+        then,
+        allow_time_skip,
+    } = adv_machine::clock::poll_clock(env, |_, _| Outcome::Return(0))
+    {
+        // The caller must observe the wake time, including a skipped tick.
+        return Ok(Action::Wait(
+            wait,
+            Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                let mut writes = vec![(counter, sample(env).to_le_bytes().to_vec())];
+                if frequency != 0 {
+                    writes.push((frequency, hz.to_vec()));
+                }
+                bridge::defer_writes(env, writes);
+                outcome
+            }),
+            allow_time_skip,
+        ));
+    }
+    process.write_guest(mem, counter, &sample(env).to_le_bytes())?;
+    if frequency != 0 {
+        process.write_guest(mem, frequency, &hz)?;
+    }
+    machine.state.regs[0] = 0;
+    Ok(Action::Resume)
+}
+
 pub(super) fn service(
     process: &mut Process64,
     env: &mut Env<'_>,
@@ -36,26 +91,6 @@ pub(super) fn service(
             Outcome::Fail(reason) => Err(Error::Unsupported(reason)),
             _ => Err(status::NOT_SUPPORTED.into()),
         };
-    if name == "NtQueryPerformanceCounter" {
-        if (a[0] | a[1]) & 3 != 0 {
-            return Err(0x8000_0002.into());
-        }
-        if a[1] != 0 {
-            output(mem, a[1], 8)?;
-        }
-        process.write_guest(
-            mem,
-            a[0],
-            &crate::system::performance_counter(env).to_le_bytes(),
-        )?;
-        if a[1] != 0 {
-            process.write_guest(mem, a[1], &crate::system::TICKS_PER_SECOND.to_le_bytes())?;
-        }
-        return Ok(());
-    }
-    if name == "NtQuerySystemTime" {
-        return Ok(process.write_guest(mem, a[0], &env.sys.clock.system_time().to_le_bytes())?);
-    }
     let (handle, class) = (a[0] as u32, a[1] as u32);
     if name == "NtQuerySystemInformation" {
         let mut data = [0u8; 64];

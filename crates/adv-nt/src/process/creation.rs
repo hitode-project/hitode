@@ -15,10 +15,12 @@ use std::rc::Rc;
 pub struct Child {
     pub socket: UnixStream,
     pub image: String,
+    pub machine: u16,
 }
 
 pub struct Children {
     pub pending: Vec<Child>,
+    amd64: bool,
     live: Rc<Cell<usize>>,
     total: Rc<Cell<usize>>,
 }
@@ -26,15 +28,26 @@ impl Default for Children {
     fn default() -> Self {
         Self {
             pending: vec![],
+            amd64: false,
             live: Rc::new(Cell::new(1)),
             total: Rc::new(Cell::new(1)),
         }
     }
 }
 impl Children {
+    pub fn unified() -> Self {
+        Self {
+            amd64: true,
+            ..Self::default()
+        }
+    }
+    pub(crate) fn available(&self) -> bool {
+        self.live.get() < 8 && self.total.get() < 128
+    }
     pub fn fork(&self) -> Self {
         Self {
             pending: vec![],
+            amd64: self.amd64,
             live: self.live.clone(),
             total: self.total.clone(),
         }
@@ -49,11 +62,18 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         return Outcome::Return(status::NOT_SUPPORTED);
     }
     let children = env.ext.get::<Children>();
-    if children.live.get() >= 8 || children.total.get() >= 128 {
+    if !children.available() {
         return Outcome::Return(status::NO_MEMORY);
     }
     let result = prepare(env, args);
-    let (info, process, thread, pid, tid, image_info) = match result {
+    let Created {
+        info,
+        process,
+        thread,
+        pid,
+        tid,
+        pe_info,
+    } = match result {
         Ok(value) => value,
         Err(error) => return status::finish(Err(error)),
     };
@@ -61,23 +81,14 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     Outcome::host_request(move |env| {
         crate::sync::wait_then(env, info, move |env, code| {
             let result = (|| {
-                status::check(code)?;
-                let mut request = protocol::GetNewProcessInfoRequest {
-                    info,
-                    ..Default::default()
-                };
-                let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-                status::check(reply.header.error)?;
-                if reply.success == 0 {
-                    return Err((reply.exit_code as u32).max(1).into());
-                }
+                check_startup(env, info, code)?;
                 let list = args[10];
                 let count = read_u32(env, list)?.saturating_sub(4) / 16;
                 for index in 0..count {
                     let at = list + 4 + index * 16;
                     let output = match read_u32(env, at)? {
                         0x10003 => [pid.to_le_bytes(), tid.to_le_bytes()].concat(),
-                        6 => image_info.to_vec(),
+                        6 => section::image_information(&pe_info).to_vec(),
                         _ => continue,
                     };
                     let len = (read_u32(env, at + 4)? as usize).min(output.len());
@@ -101,9 +112,30 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })
 }
 
+pub(crate) fn check_startup(env: &mut Env<'_>, info: u32, code: u32) -> Result<(), Error> {
+    status::check(code)?;
+    let mut request = protocol::GetNewProcessInfoRequest {
+        info,
+        ..Default::default()
+    };
+    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
+    if reply.success == 0 {
+        return Err((reply.exit_code as u32).max(1).into());
+    }
+    Ok(())
+}
+
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 4;
 
-type Created = (u32, u32, u32, u32, u32, [u8; 48]);
+pub(crate) struct Created {
+    pub info: u32,
+    pub process: u32,
+    pub thread: u32,
+    pub pid: u32,
+    pub tid: u32,
+    pub pe_info: [u8; section::PE_IMAGE_INFO_SIZE],
+}
 
 fn prepare(env: &mut Env<'_>, args: &[u32]) -> Result<Created, Error> {
     let [
@@ -184,7 +216,7 @@ struct Request {
 /// command line, directory and environment. The copy inherits no handles.
 pub(crate) fn respawn(env: &mut Env<'_>) -> Result<(), Error> {
     let children = env.ext.try_get::<Children>().ok_or(status::NOT_SUPPORTED)?;
-    if children.live.get() >= 8 || children.total.get() >= 128 {
+    if !children.available() {
         return Err(status::NO_MEMORY.into());
     }
     let params = read_u32(env, env.sys.peb + super::peb::PROCESS_PARAMETERS)?;
@@ -195,7 +227,12 @@ pub(crate) fn respawn(env: &mut Env<'_>) -> Result<(), Error> {
         thread_access: 0x001f_ffff,
         ..Request::default()
     };
-    let (info, process, thread, ..) = launch(env, image, params, &request)?;
+    let Created {
+        info,
+        process,
+        thread,
+        ..
+    } = launch(env, image, params, &request)?;
     for handle in [info, process, thread] {
         server::close(env, handle)?;
     }
@@ -208,18 +245,47 @@ fn launch(
     params: u32,
     request: &Request,
 ) -> Result<Created, Error> {
-    let &Request {
-        process_access,
-        thread_access,
-        process_attr,
-        thread_attr,
-        flags,
-        thread_flags,
-        parent,
-        token,
-    } = request;
+    let pe_info = inspect(env, &mut image)?;
+    let (startup, environment) = crate::params::serialize_startup(env, params, &image)?;
+    let attributes = |address| {
+        if address == 0 {
+            Ok(Attributes {
+                root: 0,
+                attributes: 0,
+                name: None,
+                security: vec![],
+            })
+        } else {
+            Attributes::read(env, address)
+        }
+    };
+    let process_attr = attributes(request.process_attr)?;
+    let thread_attr = attributes(request.thread_attr)?;
+    start(
+        env,
+        image,
+        pe_info,
+        &Launch {
+            process_access: request.process_access,
+            thread_access: request.thread_access,
+            flags: request.flags,
+            thread_flags: request.thread_flags,
+            parent: request.parent,
+            token: request.token,
+            process_attr: process_attr.wire(),
+            thread_attr: thread_attr.wire(),
+            startup,
+            environment,
+        },
+    )
+}
+
+pub(crate) fn inspect(
+    env: &mut Env<'_>,
+    image: &mut String,
+) -> Result<[u8; section::PE_IMAGE_INFO_SIZE], Error> {
     if !image.starts_with(r"\??\") {
-        image = format!(r"\??\{image}");
+        *image = format!(r"\??\{image}");
     }
     let file = file::open_path(env, image.encode_utf16().collect(), 0x80100000, 5, 0x60)?;
     let mapping = section::create_mapping(env, 0xf001f, None, 0, 0x20, 0x1000000, file);
@@ -235,29 +301,51 @@ fn launch(
     server::close(env, mapping)?;
     status::check(answer?.0.header.error)?;
     let machine = section::ImageInfo::parse(&pe_info).machine;
-    // Only i386 children have a scheduler. Refuse unsupported images before
-    // allocating a server process, passing descriptors or charging the quota.
     match machine {
         server::MACHINE_I386 => (),
+        section::MACHINE_AMD64 if env.ext.get::<Children>().amd64 => (),
         section::MACHINE_AMD64 => return Err(status::NOT_SUPPORTED.into()),
         _ => return Err(status::INVALID_IMAGE_FORMAT.into()),
     }
-    let image_info = section::image_information(&pe_info);
-    let (startup, environment) = crate::params::serialize_startup(env, params, &image)?;
-    let attributes = |address| {
-        if address == 0 {
-            Ok(Attributes {
-                root: 0,
-                attributes: 0,
-                name: None,
-                security: vec![],
-            })
-        } else {
-            Attributes::read(env, address)
-        }
-    };
-    let process_attr = attributes(process_attr)?;
-    let thread_attr = attributes(thread_attr)?;
+    Ok(pe_info)
+}
+
+pub(crate) struct Launch {
+    pub process_access: u32,
+    pub thread_access: u32,
+    pub flags: u32,
+    pub thread_flags: u32,
+    pub parent: u32,
+    pub token: u32,
+    pub process_attr: Vec<u8>,
+    pub thread_attr: Vec<u8>,
+    pub startup: Vec<u8>,
+    pub environment: Vec<u8>,
+}
+
+pub(crate) fn start(
+    env: &mut Env<'_>,
+    image: String,
+    pe_info: [u8; section::PE_IMAGE_INFO_SIZE],
+    request: &Launch,
+) -> Result<Created, Error> {
+    let machine = section::ImageInfo::parse(&pe_info).machine;
+    let &Launch {
+        process_access,
+        thread_access,
+        flags,
+        thread_flags,
+        parent,
+        token,
+        ..
+    } = request;
+    let Launch {
+        process_attr,
+        thread_attr,
+        startup,
+        environment,
+        ..
+    } = request;
     let (socket, other) = UnixStream::pair().map_err(|_| status::NO_MEMORY)?;
     server::pass_fd(env, other.as_raw_fd())?;
     let mut request = protocol::NewProcessRequest {
@@ -276,7 +364,7 @@ fn launch(
     let (process, _) = server::request(
         env,
         &mut request,
-        &[&process_attr.wire(), &startup, &environment],
+        &[process_attr, startup, environment],
         &mut [],
     )?;
     let thread = status::check(process.header.error)
@@ -288,7 +376,7 @@ fn launch(
                 request_fd: -1,
                 ..Default::default()
             };
-            let (thread, _) = server::request(env, &mut request, &[&thread_attr.wire()], &mut [])?;
+            let (thread, _) = server::request(env, &mut request, &[thread_attr], &mut [])?;
             status::check(thread.header.error)?;
             Ok(thread)
         })
@@ -305,14 +393,15 @@ fn launch(
     children.total.set(children.total.get() + 1);
     children.pending.push(Child {
         socket,
+        machine,
         image: image.trim_start_matches(r"\??\").to_owned(),
     });
-    Ok((
-        process.info,
-        process.handle,
-        thread.handle,
-        process.pid,
-        thread.tid,
-        image_info,
-    ))
+    Ok(Created {
+        info: process.info,
+        process: process.handle,
+        thread: thread.handle,
+        pid: process.pid,
+        tid: thread.tid,
+        pe_info,
+    })
 }

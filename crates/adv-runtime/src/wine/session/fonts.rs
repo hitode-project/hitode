@@ -5,6 +5,7 @@
 //! keys name elsewhere, those the game ships in its directory for players to
 //! install, and those the player imports. Native GDI reads them once, at
 //! session start, as Windows does at logon.
+use super::locale::SavedSetting;
 use super::*;
 use adv_device::text::{FontReplacements, Overrides, Text, family_key};
 
@@ -104,7 +105,7 @@ pub(super) struct Fonts {
     dosdevices: PathBuf,
     overrides: crate::FontOverrides,
     locale: u32,
-    saved: Vec<SavedSetting>,
+    pub(super) saved: Vec<SavedSetting>,
     catalog: Rc<FontReplacements>,
     /// The font files every process of the session added without `FR_PRIVATE`.
     public: super::super::fonts::SharedPublic,
@@ -114,11 +115,6 @@ pub(super) struct Fonts {
 #[derive(Default)]
 pub(super) struct Catalog {
     fonts: BTreeMap<(String, PathBuf), Rc<FontReplacements>>,
-}
-struct SavedSetting {
-    key: String,
-    name: String,
-    value: Option<(u32, Vec<u8>)>,
 }
 fn text(directories: Option<&[PathBuf]>, windows: &Path) -> Text {
     match directories {

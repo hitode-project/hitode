@@ -16,6 +16,8 @@ mod eudc;
 mod kerning;
 mod layout;
 mod logical;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub(super) mod native64;
 mod paint;
 mod placement;
 mod rectangle;
@@ -368,13 +370,7 @@ fn metrics_w(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> i32 {
     let request = font_request(env, dc.0);
     match env.ext.get_mut::<Fonts>().text.unicode_metrics(&request) {
         Ok((metrics, characters)) => {
-            let common = pack_metrics(&metrics);
-            let mut bytes = [0; 60];
-            bytes[..44].copy_from_slice(&common[..44]);
-            for (index, character) in characters.into_iter().enumerate() {
-                bytes[44 + index * 2..46 + index * 2].copy_from_slice(&character.to_le_bytes());
-            }
-            bytes[52..57].copy_from_slice(&common[48..53]);
+            let bytes = wide_metrics(&metrics, characters);
             if env.cpu.write(output.addr(), &bytes).is_err() {
                 set_last_error(env, 87);
                 return 0;
@@ -1019,6 +1015,17 @@ fn encode_family(value: Family) -> u8 {
         Family::Reserved(value) => value,
     }
 }
+fn wide_metrics(metrics: &text::TextMetrics, characters: [u16; 4]) -> [u8; 60] {
+    let common = pack_metrics(metrics);
+    let mut bytes = [0; 60];
+    bytes[..44].copy_from_slice(&common[..44]);
+    for (index, character) in characters.into_iter().enumerate() {
+        bytes[44 + index * 2..46 + index * 2].copy_from_slice(&character.to_le_bytes());
+    }
+    bytes[52..57].copy_from_slice(&common[48..53]);
+    bytes
+}
+
 fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
     let mut bytes = [0; 56];
     for (i, value) in [

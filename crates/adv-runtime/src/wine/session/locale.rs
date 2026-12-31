@@ -90,10 +90,10 @@ impl RegionalProfile {
     }
 }
 
-struct SavedSetting {
-    key: String,
-    name: String,
-    value: Option<(u32, Vec<u8>)>,
+pub(super) struct SavedSetting {
+    pub key: String,
+    pub name: String,
+    pub value: Option<(u32, Vec<u8>)>,
 }
 
 /// Per-session registry overrides, restored when the session drops.
@@ -102,7 +102,7 @@ pub(super) struct SystemState {
     /// The user's region and interface language.
     region: RegionalProfile,
     windows: Windows,
-    saved: Vec<SavedSetting>,
+    pub(super) saved: Vec<SavedSetting>,
 }
 
 impl SystemState {

@@ -685,17 +685,22 @@ mod launch {
         ));
     }
 
-    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    #[test]
-    fn wine_loader_runs_native_threads_messages_and_directx() {
-        use adv_runtime::wine::session::SessionOptions;
-        use std::path::Path;
+    fn isolated(test: &str) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test}: {status}");
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn native_wine() -> Option<(std::path::PathBuf, u32)> {
         let dist = wine::dist();
         let modules = dist.join("lib/wine/x86_64-windows");
         if !modules.try_exists().unwrap() {
             eprintln!("skipped Win64 loader probes for i386-only Wine distribution");
-            return;
+            return None;
         }
         let bytes =
             fs::read(modules.join("ntdll.dll")).expect("Win64 distribution needs ntdll.dll");
@@ -707,6 +712,353 @@ mod launch {
             .expect("Win64 ntdll.dll must export LdrInitializeThunk");
         let adv_pe::ExportTarget::Rva(rva) = loader.target else {
             panic!("forwarded LdrInitializeThunk")
+        };
+        Some((dist, rva))
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn compile(name: &str, arch: &str, exe: &std::path::Path) {
+        let mut cc = std::process::Command::new(format!("{arch}-w64-mingw32-gcc"));
+        cc.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{name}.c")))
+            .arg("-o")
+            .arg(exe)
+            .arg("-lgdi32")
+            .arg("-mwindows");
+        if cfg!(feature = "gpu") && name == "win64_window" {
+            cc.args(["-DPROBE_D3D9", "-ld3d9"]);
+        }
+        assert!(cc.status().unwrap().success(), "compiling {name}");
+    }
+
+    // spec: WINE-SYS-4, WINE-SES-12, NT-PROC-2, PROC-ISO-1, PROC-CLOCK-2, A64-AMD64-1
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn mixed_process_startup() {
+        isolated("launch::mixed_process_startup_child");
+    }
+
+    // spec: WINE-SYS-4, WINE-SES-12, NT-PROC-2, PROC-ISO-1, PROC-CLOCK-2, A64-AMD64-1
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn mixed_process_startup_child() {
+        use adv_runtime::wine::session::SessionOptions;
+        let Some((dist, _)) = native_wine() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("adv-family64-{}", std::process::id()));
+        let game = root.join("game");
+        fs::create_dir_all(game.join("work")).unwrap();
+        let mut host = Host::default();
+        compile("win64_family", "i686", &game.join("probe32.exe"));
+        compile("win64_family", "x86_64", &game.join("probe64.exe"));
+        for (parent, args, expected) in [
+            (64, "32", 0),
+            (32, "64", 0),
+            (64, "64", 0),
+            (64, "32 handoff", 73),
+        ] {
+            let exe = game.join(format!("probe{parent}.exe"));
+            let config = Config {
+                dist: &dist,
+                prefix: &root.join("prefix"),
+                drive: None,
+                locale: 0x409,
+                fonts: "",
+                exe: Some(&exe),
+                width: 640,
+                height: 480,
+                jit: true,
+                debug: "",
+                stdout: None,
+            };
+            let options = SessionOptions {
+                main_arguments: args.into(),
+                ..Default::default()
+            };
+            let budget = Duration::from_secs(180);
+            let (stop, count, fallbacks) = if parent == 64 {
+                let mut session = host
+                    .start_amd64_with_options(&config, options, |_, _| Ok(()))
+                    .unwrap();
+                session.machine.set_execution_budget(Some(budget));
+                (
+                    session.run(),
+                    session.processes_spawned,
+                    session.interpreter_fallbacks(),
+                )
+            } else {
+                let mut session = host
+                    .start(
+                        &config,
+                        adv_sync::WakeEvent::new().unwrap(),
+                        &options,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                (
+                    session.run(Instant::now() + budget),
+                    session.processes_spawned,
+                    session.interpreter_fallbacks(),
+                )
+            };
+            assert!(
+                matches!(stop,Stop::Exited(code) if code==expected),
+                "{parent} -> {args}: {stop:?} count {count}"
+            );
+            assert_eq!(count, 2);
+            assert_eq!(fallbacks, 0);
+            assert_eq!(fs::read(game.join("result")).unwrap(), b"child");
+            fs::remove_file(game.join("result")).unwrap();
+        }
+
+        // A timed delay can skip only after the host releases its input.
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let held = Arc::new(AtomicBool::new(true));
+        let mut options = adv_runtime::wine::session::Win64Options::from(SessionOptions {
+            main_arguments: "delay".into(),
+            ..Default::default()
+        });
+        options.time_skip = Some(Arc::new(|_| true));
+        let state = held.clone();
+        options.held_input = Some(Arc::new(move || state.load(Ordering::Acquire)));
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&game.join("probe64.exe")),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut session = host
+            .start_amd64_with_options(&config, options, |_, _| Ok(()))
+            .unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(2)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Paused), "{stop:?}");
+        held.store(false, Ordering::Release);
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0)), "time skip: {stop:?}");
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        drop(session);
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn native_window_input() {
+        isolated("launch::native_window_input_child");
+    }
+
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn native_window_input_child() {
+        let Some((dist, _)) = native_wine() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("adv-window64-{}", std::process::id()));
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        let exe = game.join("window.exe");
+        compile("win64_window", "x86_64", &exe);
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x409,
+            fonts: adv_runtime::wine::session::HOST_FONTS,
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        let options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+        #[cfg(feature = "gpu")]
+        let display = adv_device::gpu::test_support::request(false).unwrap();
+        #[cfg(feature = "gpu")]
+        let options = {
+            let mut options = options;
+            options.gpu = Some(display.fork().unwrap());
+            options
+        };
+        let mut session = host
+            .start_amd64_with_options(&config, options, |_, _| Ok(()))
+            .unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_millis(150)));
+        let until = Instant::now() + Duration::from_secs(180);
+        loop {
+            let stop = session.run_ui();
+            assert!(matches!(stop, Stop::Paused), "{stop:?}");
+            if session.frames_presented() != 0
+                && session
+                    .capture(|frame| {
+                        frame
+                            .bgra
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|p| p[..3] == [133, 87, 42])
+                    })
+                    .unwrap()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "no painted frame, threads={} planes={:?} pc={:#x}",
+                session.thread_count(),
+                session.window_planes64(),
+                session.machine.state.rip
+            );
+        }
+        assert!(session.thread_count() >= 2);
+        assert!(
+            session
+                .window_planes64()
+                .iter()
+                .any(|plane| plane.pixels > u32::MAX as u64)
+        );
+        assert!(
+            session
+                .elf
+                .unix_tables()
+                .any(|(name, _)| name == "win32u.so")
+        );
+        session.input(0x100, 0x11, 0x001d0001).unwrap();
+        session.input(0x101, 0x11, 0xc01d0001).unwrap();
+        assert_eq!(session.text("Z"), 1);
+        session.input(0x201, 1, 17 << 16 | 13).unwrap();
+        session.input(0x202, 0, 17 << 16 | 13).unwrap();
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(30)));
+        #[cfg(feature = "gpu")]
+        loop {
+            let stop = session.run_ui();
+            assert!(
+                matches!(stop, Stop::Paused),
+                "before Direct3D present: {stop:?}"
+            );
+            if session
+                .capture(|frame| {
+                    frame
+                        .bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[..3] == [103, 29, 165])
+                })
+                .unwrap()
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+        }
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        drop(session);
+
+        for name in ["wineadv.drv", "wineadvaudio.drv"] {
+            for (directory, kind) in [("system32", 0x20bu16), ("syswow64", 0x10bu16)] {
+                let path = config
+                    .prefix
+                    .join("drive_c/windows")
+                    .join(directory)
+                    .join(name);
+                let bytes = fs::read(path).unwrap();
+                let pe = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+                assert_eq!(&bytes[pe + 24..pe + 26], &kind.to_le_bytes());
+                assert_eq!(&bytes[0x40..0x51], b"Wine builtin DLL\0");
+            }
+        }
+
+        // A WoW64 launcher can leave a native GUI as the only live process.
+        fs::create_dir_all(game.join("work")).unwrap();
+        fs::rename(&exe, game.join("probe64.exe")).unwrap();
+        compile("win64_family", "i686", &exe);
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        let options = adv_runtime::wine::session::SessionOptions {
+            main_arguments: "64 handoff".into(),
+            ..Default::default()
+        };
+        let mut launcher = host
+            .start(&config, wake.clone(), &options, |machine| {
+                #[cfg(feature = "gpu")]
+                {
+                    machine.ext.insert(display.waker());
+                    adv_runtime::wine::session::Session::attach_gpu(
+                        machine,
+                        display.fork().unwrap(),
+                        wake,
+                    )?;
+                }
+                #[cfg(not(feature = "gpu"))]
+                let _ = machine;
+                Ok(())
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(180);
+        loop {
+            let stop = launcher.run_ui(until);
+            assert!(matches!(stop, Stop::Paused), "{stop:?}");
+            if launcher.presented_frames() > 0 {
+                launcher.capture().unwrap();
+                if launcher
+                    .frame()
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[..3] == [133, 87, 42])
+                {
+                    break;
+                }
+            }
+            assert!(Instant::now() < until, "missing child frame");
+        }
+        assert_eq!(launcher.processes_spawned, 2);
+        assert_ne!(launcher.input_view().top, 0);
+        launcher.input(0x100, 0x11, 0x001d0001).unwrap();
+        launcher.input(0x101, 0x11, 0xc01d0001).unwrap();
+        assert_eq!(launcher.text("Z"), 1);
+        launcher.input(0x201, 1, 17 << 16 | 13).unwrap();
+        launcher.input(0x202, 0, 17 << 16 | 13).unwrap();
+        let stop = launcher.run(until);
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+        assert_eq!(launcher.interpreter_fallbacks(), 0);
+        drop(launcher);
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn wine_loader_runs_native_threads_messages_and_directx() {
+        use adv_runtime::wine::session::SessionOptions;
+        use std::path::Path;
+        let Some((dist, rva)) = native_wine() else {
+            return;
         };
         let root = std::env::temp_dir().join(format!("adv-loader64-{}", std::process::id()));
         let game = root.join("game");

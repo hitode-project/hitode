@@ -349,6 +349,7 @@ fn message(
     Ok(Action::Wait(
         Wait::Object { handle, deadline },
         Box::new(move |_, _| Outcome::Return(number)),
+        false,
     ))
 }
 
@@ -434,8 +435,7 @@ pub struct Callback {
 }
 
 impl Callback {
-    /// KeUserModeCallback enters from SysV. The returned data is still on
-    /// the same stack when its caller resumes.
+    /// KeUserModeCallback enters from SysV, below its red zone.
     pub fn start(
         m: &mut Machine64,
         thread: &mut Thread64,
@@ -485,11 +485,20 @@ impl Callback {
             length,
         })
     }
-    pub fn finish(self, process: &mut Process64, m: &mut Machine64, ptr: u64, len: u32, code: u32) {
+    pub fn finish(
+        self,
+        process: &mut Process64,
+        m: &mut Machine64,
+        thread: &mut Thread64,
+        ptr: u64,
+        len: u32,
+        code: u32,
+    ) {
         m.state = self.saved;
+        let data = thread.callback_data(&mut m.vm, ptr, len);
         let mem = &mut m.vm.memory;
         let written = write(mem, m.state.gs_base, &self.exception_list.to_le_bytes())
-            .and_then(|_| process.write_guest(mem, self.result, &ptr.to_le_bytes()))
+            .and_then(|_| process.write_guest(mem, self.result, &data?.to_le_bytes()))
             .and_then(|_| process.write_guest(mem, self.length, &len.to_le_bytes()));
         m.state.regs[0] = written.err().unwrap_or(code).into();
     }

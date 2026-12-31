@@ -6,6 +6,37 @@ use super::*;
 use crate::object::{IoWrites, read_bytes, write_bytes};
 use adv_cpu::backend::Prot;
 
+// The wait continuation owns no guest memory. Publish its outputs when the
+// same thread reacquires its address space, just like a deferred IO_STATUS_BLOCK.
+#[derive(Default)]
+struct Completions(std::collections::HashMap<u32, Vec<(u64, Vec<u8>)>>);
+
+pub(super) fn defer_writes(env: &mut Env<'_>, writes: Vec<(u64, Vec<u8>)>) {
+    env.ext
+        .get_or_default::<Completions>()
+        .0
+        .insert(env.context, writes);
+}
+
+fn finish(
+    process: &mut Process64,
+    env: &mut Env<'_>,
+    mem: &mut SparseMemory,
+    cancel: bool,
+) -> Result<(), Status> {
+    if let Some(writes) = env
+        .ext
+        .try_get_mut::<Completions>()
+        .and_then(|c| c.0.remove(&env.context))
+        && !cancel
+    {
+        for (ptr, bytes) in writes {
+            process.write_guest(mem, ptr, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
 enum CopyBack {
     Bytes(u32),
     Read { io: u32, capacity: u32 },
@@ -611,6 +642,9 @@ pub fn complete_io(
     terminal: bool,
     cancel: bool,
 ) -> Result<(), Status> {
+    if terminal || cancel {
+        finish(process, env, mem, cancel)?;
+    }
     file::sync_write(env, process, mem)?;
     let Some(list) = env.ext.try_get_mut::<PendingIo>() else {
         return Ok(());

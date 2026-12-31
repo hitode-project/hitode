@@ -1,0 +1,104 @@
+/* A visible window painted by win32u and driven through the display fd. */
+#include <windows.h>
+
+#ifdef PROBE_D3D9
+#include <d3d9.h>
+
+static int present(HWND hwnd)
+{
+    IDirect3D9 *api = Direct3DCreate9(D3D_SDK_VERSION);
+    IDirect3DDevice9 *device;
+    D3DPRESENT_PARAMETERS params = {
+        .BackBufferWidth = 320, .BackBufferHeight = 200,
+        .BackBufferFormat = D3DFMT_X8R8G8B8, .BackBufferCount = 1,
+        .SwapEffect = D3DSWAPEFFECT_DISCARD, .hDeviceWindow = hwnd,
+        .Windowed = TRUE, .PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE,
+    };
+    if (!api) return 11;
+    if (FAILED(IDirect3D9_CreateDevice(api, 0, D3DDEVTYPE_HAL, hwnd,
+               D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device))) return 12;
+    if (FAILED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET,
+                                     D3DCOLOR_XRGB(165, 29, 103), 1, 0))) return 13;
+    if (FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 14;
+    IDirect3DDevice9_Release(device);
+    IDirect3D9_Release(api);
+    return 0;
+}
+#endif
+
+static unsigned received;
+
+static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
+{
+    switch (msg) {
+    case WM_NCCREATE:
+        if (((CREATESTRUCTW *)l)->style != (WS_POPUP | WS_VISIBLE)) ExitProcess(7);
+        break;
+    case WM_PAINT: {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT rect;
+        GetClientRect(hwnd, &rect);
+        HBRUSH brush = CreateSolidBrush(RGB(42, 87, 133));
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (w == VK_CONTROL) received |= 1;
+        break;
+    case WM_CHAR:
+        if (w == L'Z') received |= 2;
+        break;
+    case WM_LBUTTONDOWN:
+        received |= 4;
+        break;
+    case WM_LBUTTONUP:
+        received |= 8;
+        break;
+    }
+    if (received == 15) PostQuitMessage(0);
+    return DefWindowProcW(hwnd, msg, w, l);
+}
+
+int main(void)
+{
+    WNDCLASSW cls = { .lpfnWndProc = proc, .hInstance = GetModuleHandleW(NULL),
+                      .lpszClassName = L"WindowProbe" };
+    if (!RegisterClassW(&cls)) return 1;
+    HWND hwnd = CreateWindowW(cls.lpszClassName, L"Window", WS_POPUP | WS_VISIBLE,
+                              20, 30, 320, 200, NULL, NULL, cls.hInstance, NULL);
+    if (!hwnd) return 2;
+    if (!GetModuleHandleW(L"wineadv.drv")) return 3;
+    if (!IsWindowVisible(hwnd)) return 5;
+    if (!LoadLibraryW(L"wineadvaudio.drv")) return 6;
+    HDC dc = GetDC(hwnd);
+    HFONT font = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                             DEFAULT_PITCH, L"MS Gothic");
+    HGDIOBJ previous = SelectObject(dc, font);
+    TEXTMETRICW tm;
+    SIZE size;
+    WCHAR face[LF_FACESIZE];
+    WORD glyphs[2];
+    if (!GetTextMetricsW(dc, &tm) || tm.tmHeight <= 0) return 8;
+    if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &size) || size.cx <= 0 || size.cy <= 0) return 9;
+    if (!GetTextFaceW(dc, LF_FACESIZE, face) || !face[0]) return 10;
+    if (GetGlyphIndicesW(dc, L"\x6f22\x5b57", 2, glyphs, 0) != 2) return 15;
+    SelectObject(dc, previous);
+    DeleteObject(font);
+    ReleaseDC(hwnd, dc);
+    UpdateWindow(hwnd);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (received != 15) return 4;
+#ifdef PROBE_D3D9
+    return present(hwnd);
+#else
+    return 0;
+#endif
+}

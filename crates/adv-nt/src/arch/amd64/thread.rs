@@ -87,7 +87,9 @@ impl Spawn {
             .prepare_thread(vm, 0, exit, a[8], a[9], self.ceiling)
             .map_err(|_| status::NO_MEMORY)?;
         state.rip = a[4];
-        if let Some((loader, start)) = p.loader {
+        if a[6] & u64::from(crate::thread::THREAD_CREATE_FLAGS_SKIP_LOADER_INIT) == 0
+            && let Some((loader, start)) = p.loader
+        {
             thread
                 .initialize_loader(vm, &mut state, loader, start, a[5])
                 .map_err(|_| status::NO_MEMORY)?;
@@ -216,11 +218,12 @@ pub(super) fn control(
     }
     let target =
         if handle == crate::thread::CURRENT_THREAD || handle == 0 && name == "NtTerminateThread" {
-            env.context
+            Some(env.context)
         } else {
-            crate::thread::context_of(env, handle)?.ok_or(status::NOT_SUPPORTED)?
+            crate::thread::context_of(env, handle)?
         };
     if name == "NtTerminateThread" {
+        let target = target.ok_or(status::NOT_SUPPORTED)?;
         terminate(env, handle, a[1] as u32)?;
         return Ok(Action::ExitThread(target, a[1] as u32));
     }
@@ -235,7 +238,9 @@ pub(super) fn control(
         status::check(r.header.error)?;
         (
             r.count,
-            if r.count == 0 {
+            if r.count == 0
+                && let Some(target) = target
+            {
                 Action::Suspend(target)
             } else {
                 Action::Resume
@@ -249,7 +254,9 @@ pub(super) fn control(
         status::check(r.header.error)?;
         (
             r.count,
-            if r.count == 1 {
+            if r.count == 1
+                && let Some(target) = target
+            {
                 Action::ResumeThread(target)
             } else {
                 Action::Resume

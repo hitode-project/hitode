@@ -9,7 +9,7 @@
 
 #[path = "arch/amd64/process.rs"]
 pub mod amd64;
-mod creation;
+pub(crate) mod creation;
 mod desktop_tls;
 pub use desktop_tls::init_desktop_tls;
 pub mod signals;
@@ -434,7 +434,7 @@ fn main_image_layout(
     (range, stack)
 }
 
-const DISPLAY_DEVICE: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000";
+pub(crate) const DISPLAY_DEVICE: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Video\{00000000-0000-0000-0000-000000000000}\0000";
 
 pub fn start<B: Backend>(
     machine: &mut Machine<B>,
@@ -992,8 +992,8 @@ pub struct Desktop(pub fn(&mut Env<'_>, Started) -> adv_machine::Outcome);
 const PARAMS_IMAGE: u32 = 0x38;
 const PARAMS_COMMAND_LINE: u32 = 0x40;
 
-/// NtCreateUserProcess(*process, *thread, ..., params, ...): a machine runs
-/// one process, so creating another fails as on a system that refuses it.
+/// NtCreateUserProcess starts a child on the session's server. The runtime
+/// creates a separate machine for the child between execution slices.
 /// When win32u starts explorer for its desktop, [`Desktop`] first makes the
 /// desktop here, which win32u's next request then finds.
 pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
@@ -1009,18 +1009,21 @@ pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outc
     }
     // Decline Wine's automatic postmortem debugger. Its filter then exits
     // with the original exception status, including the WINE-SRC-6 retry path.
-    if text(PARAMS_IMAGE)
-        .to_ascii_lowercase()
-        .ends_with("\\winedbg.exe")
-        && let Some((_, args)) = text(PARAMS_COMMAND_LINE).rsplit_once(" --auto ")
-        && let [pid, event] = args.split_ascii_whitespace().collect::<Vec<_>>().as_slice()
-        && pid.parse::<u32>() == Ok(env.sys.pid)
-        && event.parse::<i32>().is_ok()
-    {
+    if auto_debugger(&text(PARAMS_IMAGE), &text(PARAMS_COMMAND_LINE), env.sys.pid) {
         crate::exception::postmortem(env);
         return refuse(env);
     }
     creation::create(env, args)
+}
+
+pub(crate) fn auto_debugger(image: &str, command: &str, current: u32) -> bool {
+    image.to_ascii_lowercase().ends_with("\\winedbg.exe")
+        && command.rsplit_once(" --auto ").is_some_and(|(_, args)| {
+            let mut fields = args.split_ascii_whitespace();
+            fields.next().and_then(|s| s.parse::<u32>().ok()) == Some(current)
+                && fields.next().is_some_and(|s| s.parse::<i32>().is_ok())
+                && fields.next().is_none()
+        })
 }
 
 fn read_unicode_string(cpu: &dyn Guest, at: u32) -> Option<String> {

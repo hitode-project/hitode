@@ -108,10 +108,12 @@ An image that other memory displaces from that base MUST be relocated to its vie
 
 ### WINE-SYS-4 One process per machine
 
-**Rule**: `NtCreateUserProcess` MUST fail with `STATUS_NOT_SUPPORTED`. Calls on the current process MUST accept its server handles as well as its pseudo-handle.
+**Rule**: `NtCreateUserProcess` MUST start supported children in separate machines on the family's Wine server and return `STATUS_NOT_SUPPORTED` for unsupported architectures.
+Server startup MUST preserve command lines, working directories, environments and inherited handles, and process waits MUST expose the exact exit code.
+Calls on the current process MUST accept its server handles as well as its pseudo-handle.
 **Verification**: Test
 
-win32u creates the process's own desktop window, as Wine does when explorer cannot start.
+A unified distribution supports i386 and AMD64 children from either kind of parent. The executable selects the child's machine type. The driver starts the desktop thread in the requesting process when win32u asks to start explorer for the desktop.
 
 ### WINE-SYS-6 Display driver
 

@@ -217,8 +217,12 @@ fn map_image(
     pe: &[u8],
 ) -> Result<Mapped, Error> {
     let fd = server::handle_fd(env, m.handle)?;
-    let bytes =
-        volume::read_all(&volume::mounts(env), fd.fd).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let path = section::file_path(fd.fd);
+    let bytes = match path.as_ref().and_then(|p| process.builtins.get(p)) {
+        Some(image) => image.clone(),
+        None => volume::read_all(&volume::mounts(env), fd.fd)
+            .map_err(|_| status::INVALID_IMAGE_FORMAT)?,
+    };
     let image = adv_pe::Pe64Image::parse(&bytes).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
     let size = u64::from(image.mapped_size());
     if m.offset >= size {
@@ -326,14 +330,19 @@ fn map_image(
     }
     let code = result?;
     if m.offset == 0 {
-        section_view.image = section::file_path(fd.fd);
+        section_view.image = path;
     }
     if let Some(path) = &section_view.image
-        && let Some(name) = path
-            .with_extension("so")
-            .file_name()
-            .and_then(|s| s.to_str())
-        && let Some(&table) = process.unix_names.get(&name.to_ascii_lowercase())
+        && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && let Some(&table) = process
+            .unix_names
+            .get(&name.to_ascii_lowercase())
+            .or_else(|| {
+                let so = path.with_extension("so");
+                process
+                    .unix_names
+                    .get(&so.file_name()?.to_str()?.to_ascii_lowercase())
+            })
     {
         process.register_unix_table(base, table);
     }
@@ -352,6 +361,17 @@ fn map_image(
         code,
         action,
     })
+}
+
+pub(super) fn image_information(pe: &[u8]) -> [u8; 64] {
+    let mut out = [0; 64];
+    let base = u64::from_le_bytes(pe[..8].try_into().unwrap());
+    let entry = u32::from_le_bytes(pe[32..36].try_into().unwrap());
+    out[..8].copy_from_slice(&base.wrapping_add(u64::from(entry)).to_le_bytes());
+    out[8..12].copy_from_slice(&pe[44..48]);
+    out[16..32].copy_from_slice(&pe[16..32]);
+    out[32..].copy_from_slice(&section::image_information(pe)[16..]);
+    out
 }
 
 fn query(
@@ -380,12 +400,7 @@ fn query(
         if info.flags & SEC_IMAGE == 0 {
             return Err(0xc000_0049.into());
         }
-        let base = u64::from_le_bytes(pe[..8].try_into().unwrap());
-        let entry = u32::from_le_bytes(pe[32..36].try_into().unwrap());
-        out[..8].copy_from_slice(&base.wrapping_add(u64::from(entry)).to_le_bytes());
-        out[8..12].copy_from_slice(&pe[44..48]);
-        out[16..32].copy_from_slice(&pe[16..32]);
-        out[32..].copy_from_slice(&section::image_information(&pe)[16..]);
+        out = image_information(&pe);
     }
     p.write_guest(mem, a[2], &out[..len as usize])?;
     if a[4] != 0 {

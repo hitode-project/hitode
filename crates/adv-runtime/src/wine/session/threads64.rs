@@ -1,6 +1,7 @@
 //! A single execution owner. Wine's Link holds the per-slot channels, and
 //! each parked slot owns both segment bases and the full architectural state.
 use super::*;
+use adv_drv::win64::{self as driver, Flow};
 use adv_machine::{Continuation, Outcome, Resume, Wait, WakeReason, amd64::Context64};
 use adv_nt::{
     dispatch::amd64::{self, Action, file, thread::Suspension},
@@ -46,7 +47,8 @@ enum State64 {
     Boundary(Stop64, bool),
     Ready,
     /// A wait of a system call, or of the DirectX method at an address.
-    Waiting(Wait, Continuation, Option<u64>),
+    Waiting(Wait, Continuation, Option<u64>, bool),
+    Driver(Wait, bool),
     Exited,
 }
 
@@ -70,8 +72,13 @@ pub(super) struct ThreadSlot64 {
 }
 
 impl ThreadSlot64 {
-    pub(super) fn wait(&mut self, wait: Wait, then: Continuation, front: Option<u64>) {
-        self.state = State64::Waiting(wait, then, front);
+    pub(super) fn wait(&mut self, wait: Wait, then: Continuation, front: Option<u64>, skip: bool) {
+        self.state = State64::Waiting(wait, then, front, skip);
+    }
+    pub(super) fn suspend_start(&mut self, services: &mut Machine<Cpu>) -> Result<(), String> {
+        self.signal_wait = amd64::thread::suspend_signal(&mut service_env(services, 0))
+            .map_err(|e| format!("suspended startup: {e:?}"))?;
+        Ok(())
     }
     pub(super) fn main() -> Self {
         Self {
@@ -93,7 +100,7 @@ impl Session64 {
         self.live.get()
     }
     pub fn interpreter_fallbacks(&self) -> u64 {
-        self.machine.interpreter_fallbacks()
+        self.machine.interpreter_fallbacks() + self.mixed.as_ref().map_or(0, Mixed::fallbacks)
     }
 
     fn switch_to(&mut self, id: usize) -> Result<(), String> {
@@ -214,6 +221,7 @@ impl Session64 {
         let mut services = self.services.borrow_mut();
         // Callbacks of its DirectX calls that will not return.
         adv_dx::win64::abandon(&mut services.ext, teb);
+        driver::abandon(&mut services.ext, id as u32);
         let mut env = service_env(&mut services, id as u32);
         let _ = amd64::complete_io(
             &mut self.process,
@@ -225,9 +233,8 @@ impl Session64 {
         amd64::win32k::retire(&mut env);
         amd64::thread::take_apc(&mut env);
         server::disconnect_thread(&mut env, id as u32);
-        let pid = self._lease.0.id.get();
-        self._lease
-            .0
+        let pid = self.shared.id.get();
+        self.shared
             .driver
             .borrow_mut()
             .signals
@@ -257,10 +264,42 @@ impl Session64 {
         Ok(())
     }
 
+    fn driver_flow(&mut self, flow: Flow) -> Result<bool, String> {
+        match flow {
+            Flow::Run => return Ok(false),
+            Flow::Block {
+                wait,
+                allow_time_skip,
+            } => self.threads[self.current].state = State64::Driver(wait, allow_time_skip),
+            Flow::HostRequest => {
+                self.threads[self.current].state = State64::Driver(Wait::Yield, false)
+            }
+            Flow::ExitThread(code) => {
+                amd64::thread::terminate(
+                    &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                    adv_nt::thread::CURRENT_THREAD,
+                    code,
+                )
+                .map_err(|e| format!("driver thread exit: {e:?}"))?;
+                return self.action(Action::ExitThread(self.current as u32, code));
+            }
+            Flow::ExitProcess(code) => self.terminate(code)?,
+        }
+        Ok(true)
+    }
+
     fn action(&mut self, action: Action) -> Result<bool, String> {
         let current = self.current;
         match action {
             Action::Resume => return Ok(false),
+            Action::Desktop => {
+                let flow = driver::start_desktop(
+                    &mut self.machine,
+                    &mut service_env(&mut self.services.borrow_mut(), current as u32),
+                    Box::new(|_| Outcome::Return(status::NOT_SUPPORTED)),
+                )?;
+                return self.driver_flow(flow);
+            }
             Action::Image { base, path, bytes } => {
                 self.bind_image(base, &path, &bytes)?;
                 return Ok(false);
@@ -288,25 +327,19 @@ impl Session64 {
                 return Ok(false);
             }
             Action::Win32k { entry, count } => {
-                let pc = self.machine.state.rip;
-                let call = adv_unix::sysv64::Call::enter(
-                    &mut self.machine,
-                    entry,
-                    self.fronts.returned,
-                    &vec![adv_unix::sysv64::Class::Integer; count],
-                    false,
-                );
-                match call {
-                    Ok(call) => self.threads[current]
-                        .unix
-                        .push((call, unix64::Return::Syscall(pc))),
-                    Err(_) => self.machine.state.regs[0] = status::ACCESS_VIOLATION.into(),
-                }
+                self.win32k(entry, count)?;
                 return Ok(false);
             }
             Action::CallbackReturn { ptr, len, status } => {
                 if let Some(callback) = self.threads[current].callbacks.pop() {
-                    callback.finish(&mut self.process, &mut self.machine, ptr, len, status);
+                    callback.finish(
+                        &mut self.process,
+                        &mut self.machine,
+                        &mut self.thread,
+                        ptr,
+                        len,
+                        status,
+                    );
                 } else {
                     self.machine.state.regs[0] = 0xc0000258;
                 }
@@ -330,7 +363,7 @@ impl Session64 {
                 return Ok(false);
             }
             Action::Yield => {}
-            Action::Wait(wait, then) => self.threads[current].wait(wait, then, None),
+            Action::Wait(wait, then, skip) => self.threads[current].wait(wait, then, None, skip),
             Action::File(request) => {
                 let (target, run) = request.begin();
                 let recv = self.submit_file(run)?;
@@ -525,10 +558,9 @@ impl Session64 {
     }
 
     fn signals(&mut self) -> Result<(), String> {
-        let pid = self._lease.0.id.get();
+        let pid = self.shared.id.get();
         let signals: Vec<_> = self
-            ._lease
-            .0
+            .shared
             .driver
             .borrow_mut()
             .signals
@@ -637,7 +669,7 @@ impl Session64 {
                     State64::Exited | State64::File | State64::Stopping(_) => continue,
                     State64::Boundary(..) if self.workers.files.busy() => continue,
                     State64::Ready | State64::Boundary(..) => None,
-                    State64::Waiting(wait, ..) => {
+                    State64::Driver(wait, _) | State64::Waiting(wait, ..) => {
                         let (reason, until) = match wait {
                             Wait::Yield => (Some(WakeReason::Timeout), None),
                             Wait::Until(t) | Wait::ClockPoll(t) => (None, Some(*t)),
@@ -667,7 +699,21 @@ impl Session64 {
                     }
                 };
                 if let Some(reason) = wake {
-                    let State64::Waiting(_, then, front) =
+                    if matches!(slot.state, State64::Driver(..)) {
+                        slot.state = State64::Ready;
+                        drop(services);
+                        self.switch_to(id)?;
+                        let flow = driver::resume(
+                            &mut self.machine,
+                            &mut service_env(&mut self.services.borrow_mut(), id as u32),
+                            reason,
+                        )?;
+                        if self.driver_flow(flow)? && self.finished.is_none() {
+                            continue 'select;
+                        }
+                        return Ok(true);
+                    }
+                    let State64::Waiting(_, then, front, _) =
                         std::mem::replace(&mut slot.state, State64::Ready)
                     else {
                         unreachable!()
@@ -710,8 +756,12 @@ impl Session64 {
                                 self.machine.state.regs[0] = code.into();
                             }
                         }
-                        Outcome::Block { wait, then, .. } => {
-                            slot.wait(wait, then, None);
+                        Outcome::Block {
+                            wait,
+                            then,
+                            allow_time_skip,
+                        } => {
+                            slot.wait(wait, then, None, allow_time_skip);
                             next = Some(services.sys.clock.now_us());
                             continue;
                         }
@@ -727,18 +777,84 @@ impl Session64 {
             let now = services.sys.clock.now_us();
             drop(services);
             let server = self
-                ._lease
-                .0
+                .shared
                 .driver
                 .borrow()
                 .guest_deadline
                 .map(|ticks| ticks.div_ceil(10));
             let until = next.into_iter().chain(server).min();
+            if self.family_slice {
+                self.idle_until = Some(until);
+                return Ok(false);
+            }
+            if let Some(at) = until
+                && at > now
+                && self.skip_idle(at, next)
+            {
+                continue;
+            }
             let delay = until.map(|t| Duration::from_micros(t.saturating_sub(now)));
             let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
             let timeout = delay.into_iter().chain(remaining).min();
-            self.wake.wait(timeout).map_err(|e| e.to_string())?;
+            self.services.borrow_mut().sys.clock.begin_wait(until);
+            let result = self.wake.wait(timeout);
+            self.services.borrow_mut().sys.clock.begin_work();
+            result.map_err(|e| e.to_string())?;
         }
+    }
+
+    /// Called only after every thread has been polled and none can run.
+    fn skip_idle(&self, at: u64, next: Option<u64>) -> bool {
+        let Some(source) = &self.time_skip else {
+            return false;
+        };
+        let mut services = self.services.borrow_mut();
+        if self.suspended
+            || self.family_slice
+            || self.workers.files.busy()
+            || self.wake.frontend_pending()
+            || services.sys.frame_pacer_input_held()
+            || adv_drv::user::input::held(&services.ext)
+            || self.held_input.as_ref().is_some_and(|held| held())
+        {
+            return false;
+        }
+        let mut startup_poll = services.sys.completed_frames == 0;
+        // A nearer server timer (for example the display tick) shortens
+        // the jump without changing which guest wait authorizes it.
+        let mut eligible = false;
+        for slot in &self.threads {
+            let (wait, allowed) = match &slot.state {
+                State64::Exited => continue,
+                State64::Driver(wait, allowed) | State64::Waiting(wait, _, _, allowed) => {
+                    (wait, *allowed)
+                }
+                _ => return false,
+            };
+            startup_poll &= matches!(wait, Wait::ClockPoll(_));
+            let deadline = match wait {
+                Wait::Until(t) | Wait::ClockPoll(t) => Some(*t),
+                Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
+                Wait::Yield => None,
+            };
+            eligible |= allowed
+                && deadline.is_some()
+                && deadline == next
+                && slot.suspended.is_none()
+                && !slot.signal_wait;
+        }
+        if !eligible || !source(startup_poll) {
+            return false;
+        }
+        let sys = &mut services.sys;
+        let delta = at.saturating_sub(sys.clock.now_us());
+        if delta == 0 || !source(startup_poll) {
+            return false;
+        }
+        sys.clock.epoch_us += delta;
+        sys.scheduling.active_time_skips += 1;
+        sys.scheduling.active_time_skip_us += delta;
+        true
     }
 
     fn notify(&mut self, reason: u32, index: usize) -> Result<(), String> {
@@ -771,12 +887,18 @@ impl Session64 {
             if let Some(code) = self.finished {
                 return Ok(FrameExit64::Terminated(code));
             }
-            if self.pauses(deadline) {
+            let pause = self.pauses(deadline);
+            let expired = Instant::now() >= turn;
+            if !schedule && (pause || expired) {
+                self.frame_boundary(self.current, true)?;
+            }
+            if pause {
                 self.reschedule = true;
                 return Ok(FrameExit64::Paused);
             }
             if schedule
-                || Instant::now() >= turn
+                || expired
+                || self.threads[self.current].signal_wait
                 || self.threads[self.current].suspended.is_some()
                 || !matches!(self.threads[self.current].state, State64::Ready)
             {
@@ -840,6 +962,18 @@ impl Session64 {
                 schedule = true;
                 continue;
             }
+            let running = self.current;
+            if matches!(stop, Stop64::HostCall(_)) {
+                let flow = driver::handle(
+                    &mut self.machine,
+                    &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                )?;
+                if let Some(flow) = flow {
+                    schedule = self.driver_flow(flow)?;
+                    self.frame_boundary(running, schedule)?;
+                    continue;
+                }
+            }
             match stop {
                 Stop64::HostCall(0) if self.machine.state.rip == self.exit.0 + 1 => {
                     if let Some(n) = self.threads[self.current].notification.take() {
@@ -896,6 +1030,19 @@ impl Session64 {
                         self.machine.state.regs[0] = code.into();
                     }
                     schedule = self.action(action)?;
+                    if schedule
+                        && !self
+                            .services
+                            .borrow()
+                            .ext
+                            .get::<process::Children>()
+                            .pending
+                            .is_empty()
+                    {
+                        self.reschedule = true;
+                        self.frame_boundary(running, schedule)?;
+                        return Ok(FrameExit64::Paused);
+                    }
                 }
                 _ => {
                     if !self
@@ -912,6 +1059,52 @@ impl Session64 {
                     }
                 }
             }
+            self.frame_boundary(running, schedule)?;
         }
+    }
+
+    fn frame_boundary(&mut self, running: usize, schedule: bool) -> Result<(), String> {
+        if running != self.current || self.finished.is_some() {
+            return Ok(());
+        }
+        let mut services = self.services.borrow_mut();
+        let mut env = service_env(&mut services, running as u32);
+        match self.threads[running].state {
+            State64::Ready if schedule => driver::preempted(&mut self.machine.vm, &mut env)?,
+            State64::Driver(..) | State64::Waiting(..) | State64::File => {
+                let outcome =
+                    driver::lend(&mut self.machine.vm, &mut env, adv_drv::user::flush_on_wait);
+                let outcome = match outcome {
+                    None => {
+                        let frame = driver::with_pixels(
+                            &mut self.machine.vm,
+                            &mut env,
+                            |ext, context, memory| {
+                                let store = ext.get_mut::<SurfaceStore>();
+                                let flushed = store.flush_context(
+                                    context,
+                                    memory,
+                                    adv_device::surface::FlushReason::Wait,
+                                )?;
+                                Ok(flushed.then_some(store.stats.presentations))
+                            },
+                        )?;
+                        frame.and_then(|serial| super::super::frame_completed(&mut env, serial))
+                    }
+                    other => other,
+                };
+                match outcome {
+                    None => (),
+                    Some(Outcome::Fail(error)) => return Err(error),
+                    Some(Outcome::ExitProcess(code)) => {
+                        drop(services);
+                        self.terminate(code)?;
+                    }
+                    Some(_) => return Err("unexpected frame completion".into()),
+                }
+            }
+            _ => (),
+        }
+        Ok(())
     }
 }

@@ -319,6 +319,11 @@ impl Queue {
 #[derive(Default)]
 struct Held(BTreeSet<u32>);
 
+/// Whether an input press still awaits its release.
+pub fn held(ext: &Ext) -> bool {
+    ext.try_get::<Held>().is_some_and(|held| !held.0.is_empty())
+}
+
 #[derive(Default)]
 struct Queues(HashMap<CtxId, Queue>);
 

@@ -2,6 +2,7 @@
 //! bytes. The common services take the same number of slots on AMD64.
 //! SYSCALL has replaced RCX with the return PC, leaving argument zero in R10.
 mod bridge;
+mod creation;
 pub use bridge::complete_io;
 pub mod file;
 mod info;
@@ -46,6 +47,7 @@ pub enum Action {
         len: u32,
         status: u32,
     },
+    Desktop,
     Resume,
     Tls {
         zero: bool,
@@ -53,7 +55,7 @@ pub enum Action {
         len: u32,
     },
     Yield,
-    Wait(adv_machine::Wait, adv_machine::Continuation),
+    Wait(adv_machine::Wait, adv_machine::Continuation, bool),
     SpawnThread(Box<thread::Spawn>),
     File(Box<file::Request>),
     Suspend(u32),
@@ -171,7 +173,11 @@ pub fn syscall(
                 if test != 0 {
                     match crate::sync::test_alert(env, &[]) {
                         Outcome::Return(code) => status::check(code)?,
-                        Outcome::Block { wait, then, .. } => return Ok(Action::Wait(wait, then)),
+                        Outcome::Block {
+                            wait,
+                            then,
+                            allow_time_skip,
+                        } => return Ok(Action::Wait(wait, then, allow_time_skip)),
                         Outcome::Fail(e) => return Err(Error::Unsupported(e)),
                         _ => return Err(status::NOT_SUPPORTED.into()),
                     }
@@ -243,7 +249,7 @@ pub fn syscall(
                 machine.state.regs[0] = 0;
                 return Ok(Action::Yield);
             }
-            "NtCreateUserProcess" => return Err(status::NOT_SUPPORTED.into()),
+            "NtCreateUserProcess" => return creation::create(env, &mut machine.vm.memory, &a),
             "NtTerminateProcess" => {
                 let handle = a[0] as u32;
                 if handle != 0 {
@@ -305,9 +311,10 @@ pub fn syscall(
             | "NtGetNlsSectionPtr" => {
                 section::service(env, &mut machine.vm, process, name, &a)?;
             }
-            "NtQueryPerformanceCounter"
-            | "NtQuerySystemTime"
-            | "NtQuerySystemInformation"
+            "NtQueryPerformanceCounter" | "NtQuerySystemTime" => {
+                return info::clock(process, env, machine, name, &a);
+            }
+            "NtQuerySystemInformation"
             | "NtQueryInformationThread"
             | "NtQueryInformationProcess"
             | "NtQueryInformationToken"
@@ -321,8 +328,12 @@ pub fn syscall(
                     bridge::call(process, env, &mut machine.vm.memory, number, &a[..count])?;
                 match outcome {
                     Outcome::Return(code) => status::check(code)?,
-                    Outcome::Block { wait, then, .. } => {
-                        return Ok(Action::Wait(wait, then));
+                    Outcome::Block {
+                        wait,
+                        then,
+                        allow_time_skip,
+                    } => {
+                        return Ok(Action::Wait(wait, then, allow_time_skip));
                     }
                     Outcome::Fail(error) => return Err(Error::Unsupported(error)),
                     _ => return Err(Error::Unsupported("unsupported continuation".into())),

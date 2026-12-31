@@ -138,7 +138,7 @@ impl Session64 {
             }
         };
         while let Some(outcome) = pending {
-            let (wait, then): (_, Continuation) = match outcome {
+            let (wait, then, skip): (_, Continuation, bool) = match outcome {
                 Outcome::Fail(error) => return Err(error),
                 Outcome::Defer { then } => {
                     let result = then(&mut host.env());
@@ -154,17 +154,21 @@ impl Session64 {
                     pending = win64::settle(&mut host, result);
                     continue;
                 }
-                Outcome::Block { wait, then, .. } if scheduled => (wait, then),
+                Outcome::Block {
+                    wait,
+                    then,
+                    allow_time_skip,
+                } if scheduled => (wait, then, allow_time_skip),
                 // The scheduler serves the host between any two threads.
                 Outcome::HostRequest { then } if scheduled => {
-                    (Wait::Yield, Box::new(move |env, _| then(env)))
+                    (Wait::Yield, Box::new(move |env, _| then(env)), false)
                 }
                 _ => {
                     let name = &host.owner.sys.thunks.get(front.thunk).name;
                     return Err(format!("unsupported Win64 continuation in {name}"));
                 }
             };
-            self.threads[self.current].wait(wait, then, Some(entry));
+            self.threads[self.current].wait(wait, then, Some(entry), skip);
             return Ok(());
         }
         Ok(())

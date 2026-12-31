@@ -75,9 +75,6 @@ impl Host {
         options: impl Into<Win64Options<'a>>,
         prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
     ) -> Result<Session64, String> {
-        use adv_cpu::GuestVa;
-        use adv_nt::image64::Images64;
-        use adv_pe::{ExportTarget, Pe64Image, dir, file_flags};
         let native_options = options.into();
         let options = native_options.session;
 
@@ -91,7 +88,164 @@ impl Host {
             None => config.exe.ok_or("missing AMD64 executable")?,
         };
         let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        let image = Pe64Image::parse(&bytes).map_err(|e| e.to_string())?;
+        let (prefix, drive, lock) = self.prefix(config)?;
+        if prefix_arch(&prefix)? != PrefixArch::Win64 {
+            return Err("AMD64 requires a #arch=win64 prefix".into());
+        }
+        let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
+        let prepared = files::prepare(config, &options, &prefix)?;
+        lease.0.driver.borrow_mut().mounts = prepared.mounts.clone();
+        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
+        let (connection, first) = Connection::connect(&socket, &mut lease.0, Time::now(&mut clock))
+            .map_err(|e| e.to_string())?;
+        lease.0.id.set(first.unix_pid);
+        let wake = native_options
+            .wake
+            .map_or_else(WakeEvent::new, Ok)
+            .map_err(|e| e.to_string())?;
+        let mut services = new_machine(
+            &Config {
+                jit: false,
+                ..*config
+            },
+            &drive,
+            clock.clone(),
+            &wake,
+            &adv_device::AudioControl::new(true),
+            first.pid,
+        )?;
+        let mut fonts = self.fonts.prepare(config, &prefix, &drive, &options)?;
+        services.ext.insert(prepared.mounts);
+        let program = options.program.as_ref();
+        let output = program.and_then(|p| p.output);
+        let startup = Startup {
+            image: &prepared.image,
+            command_line: &prepared.command_line,
+            directory: &prepared.start,
+            environment: ENVIRONMENT,
+            locale: config.locale,
+            profile: &options.profile,
+            debug: config.debug,
+            stdin: program.and_then(|p| p.input),
+            stdout: output.or(config.stdout),
+            stderr: output,
+            graphics_driver: super::super::GRAPHICS_DRIVER,
+            fonts: config.fonts,
+        };
+        let notify = wake.clone();
+        lease
+            .0
+            .driver
+            .borrow_mut()
+            .server
+            .set_waker(Box::new(move || notify.signal()));
+        let workers = fronts64::Workers::start(&mut services, &wake, true)?;
+        if let Some(configure) = native_options.configure {
+            configure(&mut services)?;
+        }
+        #[cfg(feature = "gpu")]
+        let has_gpu = native_options.gpu.is_some();
+        #[cfg(not(feature = "gpu"))]
+        let has_gpu = false;
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = native_options.gpu {
+            if services.ext.try_get::<adv_device::frame::Waker>().is_none() {
+                services.ext.insert(gpu.waker());
+            }
+            Session::attach_gpu(&mut services, gpu, wake.clone())?;
+        }
+        let journal: adv_nt::journal::SharedJournal = Rc::default();
+        services.ext.insert(journal.clone());
+        let mut context = SaveTrackingContext::new(
+            prepared.game_dir,
+            drive.clone(),
+            options.install_dir.clone(),
+            prepared.replaced_files,
+        );
+        context.arch = PrefixArch::Win64;
+        let saves = Some(fronts64::Saves {
+            journal,
+            context,
+            checkpoint: RefCell::default(),
+            cloned: Cell::default(),
+        });
+        services.ext.insert(process::Children::unified());
+        services.ext.insert(lease.0.clone());
+        let milestones = std::sync::Arc::new(adv_device::Milestones::default());
+        services.ext.insert(milestones.clone());
+        services.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
+        let settings = Settings {
+            exe: prepared.host_image,
+            dist: config.dist.to_owned(),
+            prefix: prefix.clone(),
+            drive: drive.clone(),
+            locale: config.locale,
+            profile: options.profile.clone(),
+            fonts: config.fonts.to_owned(),
+            debug: config.debug.to_owned(),
+            width: config.width,
+            height: config.height,
+            jit: config.jit,
+            ntdll: std::fs::read(config.dist.join(NTDLL)).map_err(|e| e.to_string())?,
+            apisets: std::fs::read(config.dist.join(MODULES).join("apisetschema.dll"))
+                .map_err(|e| e.to_string())?,
+            hotpatch: Default::default(),
+        };
+        let mut session = Self::native_process(
+            config,
+            &drive,
+            &prefix,
+            &bytes,
+            &startup,
+            (connection, first),
+            services,
+            workers,
+            wake,
+            native_options.graphics || has_gpu,
+            native_options.frames,
+            prepare,
+        )?;
+        session.time_skip = native_options.time_skip;
+        session.held_input = native_options.held_input;
+        let mut system = locale::SystemState::new(config.locale, &options.profile);
+        {
+            let mut services = session.services.borrow_mut();
+            fonts.install(&mut services)?;
+            fonts.apply(&mut services)?;
+            system.apply(&mut services)?;
+            system.apply_process(&mut services, startup.image)?;
+        }
+        session.saves = saves;
+        session.root = Some(Box::new(NativeRoot {
+            settings,
+            fonts,
+            system,
+            _lease: lease,
+        }));
+        Ok(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn native_process(
+        config: &Config<'_>,
+        drive: &Path,
+        prefix: &Path,
+        bytes: &[u8],
+        startup: &Startup<'_>,
+        (connection, first): (Connection, adv_nt::server::FirstThread),
+        mut services: Machine<Cpu>,
+        workers: fronts64::Workers,
+        wake: WakeEvent,
+        graphics: bool,
+        frames: Option<(crate::FrameProducer, WakeEvent)>,
+        prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
+    ) -> Result<Session64, String> {
+        use adv_cpu::GuestVa;
+        use adv_nt::image64::Images64;
+        use adv_pe::{ExportTarget, Pe64Image, dir, file_flags};
+        let shared = services.ext.get::<Shared>().clone();
+        let mut clock = services.sys.clock.clone();
+        let image = Pe64Image::parse(bytes).map_err(|e| e.to_string())?;
         if image.is_dll() || image.headers().entry_rva == 0 {
             return Err("expected a PE32+ executable with an entry point".into());
         }
@@ -117,14 +271,6 @@ impl Host {
         if !ntdll.is_dll() {
             return Err("expected an AMD64 ntdll DLL".into());
         }
-        let (prefix, drive, lock) = self.prefix(config)?;
-        if prefix_arch(&prefix)? != PrefixArch::Win64 {
-            return Err("AMD64 requires a #arch=win64 prefix".into());
-        }
-        let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
-        let prepared = files::prepare(config, &options, &prefix)?;
-        lease.0.driver.borrow_mut().mounts = prepared.mounts.clone();
-        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
         // Claim the fixed page before a relocated DLL can span it at the top of a 2 GiB view.
         let shared_data =
             adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
@@ -183,10 +329,6 @@ impl Host {
         {
             return Err("KiUserExceptionDispatcher is not executable".into());
         }
-        let (mut connection, first) =
-            Connection::connect(&socket, &mut lease.0, Time::now(&mut clock))
-                .map_err(|e| e.to_string())?;
-        lease.0.id.set(first.unix_pid);
         let mut process = Process64::new_in_session(
             &mut machine.vm,
             images,
@@ -269,33 +411,27 @@ impl Host {
         let tls = elf
             .init_thread(&mut machine)
             .map_err(|e| format!("ELF64 TLS: {e:?}"))?;
-        let mut done = adv_nt::protocol::InitProcessDoneRequest {
-            teb: thread.teb.0,
-            peb: process.peb.0,
-            ..Default::default()
-        };
-        let (reply, _) = connection
-            .request(&mut lease.0, Time::now(&mut clock), &mut done, &[], &mut [])
-            .map_err(|e| e.to_string())?;
-        if reply.header.error != 0 {
-            return Err(format!("init_process_done: {:#x}", reply.header.error));
+        let provider = *services.ext.get::<adv_drv::Provider>();
+        let drivers =
+            adv_drv::win64::install(&mut machine, &mut service_env(&mut services, 0), provider)?;
+        process.name_unix_table(drivers.audio.name(), drivers.audio_table);
+        for image in [drivers.user, drivers.audio] {
+            // The i386 builtin installer targets syswow64 on this drive.
+            let path = drive.join("windows/system32").join(image.name());
+            let mut bytes = image.bytes().to_vec();
+            let signature = b"Wine builtin DLL\0";
+            bytes[0x40..0x40 + signature.len()].copy_from_slice(signature);
+            if path.is_symlink() || !std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.to_string()),
+                }
+                std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                adv_wineserver::names_changed();
+            }
+            process.bind_builtin(path.canonicalize().map_err(|e| e.to_string())?, bytes);
         }
-        let wake = native_options
-            .wake
-            .map_or_else(WakeEvent::new, Ok)
-            .map_err(|e| e.to_string())?;
-        let mut services = new_machine(
-            &Config {
-                jit: false,
-                ..*config
-            },
-            &drive,
-            clock.clone(),
-            &wake,
-            &adv_device::AudioControl::new(true),
-            first.pid,
-        )?;
-        services.ext.insert(prepared.mounts);
         use adv_nt::dispatch::amd64::win32k;
         services.ext.insert(win32k::Display {
             size: (config.width, config.height),
@@ -313,76 +449,45 @@ impl Host {
         });
         services.ext.insert(adv_nt::server::Link::new(
             connection,
-            Box::new(lease.0.clone()),
+            Box::new(shared.clone()),
             Time::now(&mut clock),
             0,
             first.tid,
             &mut services.sys,
         ));
-        let region = options.profile.region.unwrap_or(config.locale);
-        adv_nt::nls::set_locales(&mut services.ext, config.locale, region);
-        let program = options.program.as_ref();
-        let output = program.and_then(|p| p.output);
-        let startup = Startup {
-            image: &prepared.image,
-            command_line: &prepared.command_line,
-            directory: &prepared.start,
-            environment: ENVIRONMENT,
-            locale: config.locale,
-            profile: &options.profile,
-            debug: config.debug,
-            stdin: program.and_then(|p| p.input),
-            stdout: output.or(config.stdout),
-            stderr: output,
-            graphics_driver: super::super::GRAPHICS_DRIVER,
-            fonts: config.fonts,
-        };
+        adv_nt::nls::set_locales(
+            &mut services.ext,
+            config.locale,
+            startup.profile.region.unwrap_or(config.locale),
+        );
         process
             .install_parameters(
                 &mut machine.vm,
                 &mut service_env(&mut services, 0),
-                &startup,
+                startup,
+                first.info_size,
             )
             .map_err(|e| format!("process parameters: {e:?}"))?;
-        let notify = wake.clone();
-        lease
-            .0
-            .driver
-            .borrow_mut()
-            .server
-            .set_waker(Box::new(move || notify.signal()));
-        let workers = fronts64::Workers::start(&mut services, &wake)?;
-        if let Some(configure) = native_options.configure {
-            configure(&mut services)?;
+        let mut done = adv_nt::protocol::InitProcessDoneRequest {
+            teb: thread.teb.0,
+            peb: process.peb.0,
+            ..Default::default()
+        };
+        let (reply, _) =
+            adv_nt::server::request(&mut service_env(&mut services, 0), &mut done, &[], &mut [])
+                .map_err(|e| format!("init_process_done: {e:?}"))?;
+        if reply.header.error != 0 {
+            return Err(format!("init_process_done: {:#x}", reply.header.error));
         }
-        #[cfg(feature = "gpu")]
-        let has_gpu = native_options.gpu.is_some();
-        #[cfg(not(feature = "gpu"))]
-        let has_gpu = false;
-        #[cfg(feature = "gpu")]
-        if let Some(gpu) = native_options.gpu {
-            Session::attach_gpu(&mut services, gpu, wake.clone())?;
+        let mut main = ThreadSlot64::main();
+        if reply.suspend != 0 {
+            main.suspend_start(&mut services)?;
         }
-        let journal: adv_nt::journal::SharedJournal = Rc::default();
-        services.ext.insert(journal.clone());
-        let mut context = SaveTrackingContext::new(
-            prepared.game_dir,
-            drive,
-            options.install_dir,
-            prepared.replaced_files,
-        );
-        context.arch = PrefixArch::Win64;
-        let saves = Some(fronts64::Saves {
-            journal,
-            context,
-            checkpoint: RefCell::default(),
-            cloned: Cell::default(),
-        });
         let mut session = Session64 {
             fronts,
             workers,
-            saves,
-            threads: vec![ThreadSlot64::main()],
+            saves: None,
+            threads: vec![main],
             current: 0,
             live: Rc::new(Cell::new(1)),
             wake,
@@ -401,10 +506,18 @@ impl Host {
             interruptible: false,
             pause_at: None,
             services: Rc::new(RefCell::new(services)),
-            _lease: lease,
+            shared,
+            root: None,
+            mixed: None,
+            family_slice: false,
+            suspended: false,
+            time_skip: None,
+            held_input: None,
+            idle_until: None,
+            processes_spawned: 1,
         };
-        if native_options.graphics || native_options.frames.is_some() || has_gpu {
-            session.install_win64_fronts(native_options.frames)?;
+        if graphics || frames.is_some() {
+            session.install_win64_fronts(frames)?;
         } else {
             session.install_imports(false)?;
         }

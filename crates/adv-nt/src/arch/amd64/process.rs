@@ -36,6 +36,7 @@ pub struct Process64 {
     pub(crate) loader: Option<(GuestVa, GuestVa)>,
     pub(crate) views: BTreeMap<GuestVa, crate::dispatch::amd64::section::View>,
     pub(crate) unix_tables: BTreeMap<GuestVa, GuestVa>,
+    pub(crate) builtins: BTreeMap<std::path::PathBuf, Vec<u8>>,
     pub(crate) unix_names: BTreeMap<String, GuestVa>,
     pub(crate) private: BTreeMap<GuestVa, u32>,
     space: u64,
@@ -59,6 +60,7 @@ pub struct Thread64 {
     pub xstate: Vec<u8>,
     pub(crate) x87: X87State,
     pub(crate) frames: Vec<Continuation>,
+    callback_result: Option<(GuestVa, u64)>,
     allocations: Vec<GuestVa>,
 }
 
@@ -66,6 +68,12 @@ impl Process64 {
     pub fn register_unix_table(&mut self, base: GuestVa, table: GuestVa) {
         self.unix_tables.insert(base, table);
     }
+    /// Generated PE stubs contain this machine's thunk addresses. The prefix
+    /// is shared, but another process may have allocated different addresses.
+    pub fn bind_builtin(&mut self, path: std::path::PathBuf, image: Vec<u8>) {
+        self.builtins.insert(path, image);
+    }
+
     pub fn name_unix_table(&mut self, name: &str, table: GuestVa) {
         self.unix_names.insert(name.to_ascii_lowercase(), table);
     }
@@ -165,6 +173,7 @@ impl Process64 {
             loader: None,
             views: BTreeMap::new(),
             unix_tables: BTreeMap::new(),
+            builtins: BTreeMap::new(),
             unix_names: BTreeMap::new(),
             private: BTreeMap::new(),
             space: vm.memory.id(),
@@ -357,6 +366,7 @@ impl Process64 {
                     xstate: Vec::new(),
                     x87: X87State::default(),
                     frames: Vec::new(),
+                    callback_result: None,
                     allocations: std::mem::take(&mut allocations),
                 },
             ))
@@ -412,6 +422,43 @@ impl Thread64 {
         Ok(())
     }
 
+    // Wine normally consumes callback results on a separate Unix stack. Our
+    // SysV caller shares RSP with the dispatcher and can overwrite the reply
+    // in its very next call (notably WM_NCCREATE and WM_WINDOWPOSCHANGING).
+    pub(crate) fn callback_data(
+        &mut self,
+        vm: &mut Vm64,
+        ptr: u64,
+        len: u32,
+    ) -> Result<u64, Status> {
+        if len == 0 || ptr < self.stack.bottom.0 || ptr >= self.stack.top.0 {
+            return Ok(ptr);
+        }
+        vm.memory
+            .check(ptr, len as usize, Access::Read)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let size = u64::from(len).next_multiple_of(PAGE);
+        let dest = match self.callback_result {
+            Some((base, cap)) if cap >= size => base,
+            old => {
+                let base = vm
+                    .allocate(Placement::ApertureTopDown, size)
+                    .map_err(|_| status::NO_MEMORY)?;
+                if let Some((prev, _)) = old {
+                    let _ = vm.unmap(prev);
+                }
+                self.callback_result = Some((base, size));
+                base
+            }
+        };
+        let mut bytes = vec![0; len as usize];
+        vm.memory
+            .read(ptr, &mut bytes)
+            .and_then(|_| vm.memory.write(dest.0, &bytes))
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+        Ok(dest.0)
+    }
+
     /// Drop the stack, TEB, static TLS vector and all its per-image blocks.
     pub fn retire<C>(mut self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
         self.release(machine)
@@ -425,6 +472,9 @@ impl Thread64 {
             machine.state.gs_base = 0;
         }
         let mut result = Ok(());
+        if let Some((base, _)) = self.callback_result.take() {
+            result = machine.vm.unmap(base);
+        }
         for base in self.allocations.drain(..) {
             result = result.and(machine.vm.unmap(base));
         }
@@ -474,6 +524,7 @@ pub(crate) mod tests {
             loader: None,
             views: BTreeMap::new(),
             unix_tables: BTreeMap::new(),
+            builtins: BTreeMap::new(),
             unix_names: BTreeMap::new(),
             private: BTreeMap::new(),
             space: vm.memory.id(),
@@ -514,6 +565,7 @@ pub(crate) mod tests {
             xstate: Vec::new(),
             x87: X87State::default(),
             frames: Vec::new(),
+            callback_result: None,
             allocations: Vec::new(),
         };
         (machine, process, thread)
