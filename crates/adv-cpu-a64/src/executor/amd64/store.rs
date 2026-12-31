@@ -4,6 +4,7 @@ use super::{
     abi,
     compile::{Compiler64, Job},
     fault::{self, Site},
+    kernels::Kernel,
     offload::{OffloadPlan, Outcome, Pool},
     shadow::{Fiber, SLOTS, Target},
     tier1, tier2,
@@ -11,7 +12,7 @@ use super::{
 use crate::{
     cache::CodeCache,
     encode::{self as a, Reg, Size::X},
-    translate::front::amd64::{Instruction, trace},
+    translate::front::amd64::Instruction,
 };
 use adv_cpu_core::{
     HostFeatures,
@@ -43,6 +44,8 @@ struct Entry {
     body: usize,
     region: Option<Box<Region>>,
     promotion: Promotion,
+    /// Index into the kernels of this code generation.
+    kernel: Option<usize>,
     count: u64,
     checked: bool,
 }
@@ -119,12 +122,18 @@ pub(super) struct Store {
     pool: Option<Pool>,
     pub offloaded_loop_runs: u64,
     pub offloaded_iterations: u64,
+    pub kernel_runs: u64,
+    pub kernel_iterations: u64,
     pub features: Option<HostFeatures>,
     values: FxHashMap<u64, SimdValue>,
     legacy: FxHashMap<u64, LegacyValue>,
     unavailable: bool,
     identity: (u64, u64),
     entries: FxHashMap<u64, Entry>,
+    // Emitted code names these by address until the cache is retired. The
+    // boxes keep them in place while the list grows.
+    #[allow(clippy::vec_box)]
+    kernels: Vec<Box<Kernel>>,
     prefixes: FxHashMap<(u64, u64), usize>,
     incoming: FxHashMap<u64, Vec<Patch>>,
     sites: Vec<Site>,
@@ -175,6 +184,7 @@ impl Store {
         if let Some(cache) = &mut self.cache {
             cache.truncate(0)
         }
+        self.kernels.clear();
     }
 
     pub fn ready(&self, memory: &SparseMemory, rip: u64) -> bool {
@@ -231,6 +241,13 @@ impl Store {
         }
     }
 
+    /// Leave the region alone, to compare it with its kernel.
+    #[cfg(test)]
+    pub fn detach_kernel(&mut self, rip: u64) {
+        let entry = self.entries.get_mut(&rip).unwrap();
+        assert!(entry.kernel.take().is_some());
+    }
+
     #[cfg(test)]
     pub fn finish_compilation(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -249,7 +266,7 @@ impl Store {
         fuel: u64,
     ) -> Option<()> {
         let rip = state.rip;
-        let mut insns = trace(memory, rip);
+        let (mut insns, kernel) = Kernel::discover(memory, rip);
         let prefix = insns.len() as u64 > fuel;
         insns.truncate(fuel as usize);
         if insns.is_empty() {
@@ -285,7 +302,7 @@ impl Store {
         } else {
             None
         };
-        let unit = tier1::compile_site(
+        let mut unit = tier1::compile_site(
             &insns,
             memory.aperture().map(Into::into),
             self.features.unwrap_or_else(HostFeatures::get),
@@ -294,6 +311,12 @@ impl Store {
             checked || prefix,
             calls,
         );
+        let kernel = kernel.filter(|_| !prefix).map(|mut kernel| {
+            kernel.counter = counter;
+            let kernel = Box::new(kernel);
+            kernel.attach(&mut unit, rip);
+            kernel
+        });
         let cache = self.cache.as_mut()?;
         let Some(root) = append(cache, &mut self.sites, &self.soft, &unit) else {
             self.clear();
@@ -333,6 +356,10 @@ impl Store {
         if counter == self.counters.len() {
             self.counters.push(0);
         }
+        let kernel = kernel.map(|kernel| {
+            self.kernels.push(kernel);
+            self.kernels.len() - 1
+        });
         self.entries.insert(
             rip,
             Entry {
@@ -341,6 +368,7 @@ impl Store {
                 body,
                 region: None,
                 promotion,
+                kernel,
                 count,
                 checked,
             },
@@ -391,16 +419,12 @@ impl Store {
         self.drain();
         let rip = state.rip;
         let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
-        let Some(Entry {
-            region: Some(region),
-            counter,
-            ..
-        }) = self.entries.get_mut(&rip)
-        else {
+        let Some(entry) = self.entries.get_mut(&rip) else {
             return self.serial(memory, state, fuel);
         };
-        let counter = *counter;
-        if let Some(plan) = &mut region.plan
+        let counter = entry.counter;
+        if let Some(region) = &mut entry.region
+            && let Some(plan) = &mut region.plan
             && let Some(outcome) = plan.run(
                 (region.root, region.strip.as_ref().map(|s| s.offset)),
                 memory,
@@ -431,7 +455,19 @@ impl Store {
             }
             return Run::Complete;
         }
-        if let Some(strip) = &region.strip
+        if let Some(kernel) = entry.kernel
+            && let Some(iterations) = self.kernels[kernel].run(memory, state, fuel)
+        {
+            self.kernel_runs += 1;
+            self.kernel_iterations += iterations;
+            self.counters[counter] =
+                self.counters[counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
+            // Compiled code finishes scratch state and flags in this slice.
+            let used = iterations * entry.count;
+            return self.serial(memory, state, fuel - used);
+        }
+        if let Some(region) = &entry.region
+            && let Some(strip) = &region.strip
             && !region.plan.as_ref().is_some_and(OffloadPlan::lease_backoff)
             && let Some(iterations) = strip.run(region.root, memory, state, fuel)
         {
@@ -531,6 +567,8 @@ impl Store {
         }
         runtime.fp.fold(state);
         let remaining = runtime.remaining;
+        self.kernel_runs += runtime.kernel_runs;
+        self.kernel_iterations += runtime.kernel_iterations;
         fiber.finish(runtime);
         if result == abi::GUARD {
             if !self.entries[&state.rip].checked {

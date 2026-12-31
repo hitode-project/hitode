@@ -45,6 +45,14 @@ impl Amd64Cpu {
         self.executor.offloaded_iterations()
     }
 
+    pub fn kernel_runs(&self) -> u64 {
+        self.executor.kernel_runs()
+    }
+
+    pub fn kernel_iterations(&self) -> u64 {
+        self.executor.kernel_iterations()
+    }
+
     #[cfg(unix)]
     pub fn with_aperture(
         max_pages: usize,

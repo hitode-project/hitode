@@ -12,6 +12,8 @@ mod abi;
 #[cfg(native)]
 mod compile;
 #[cfg(native)]
+mod dataflow;
+#[cfg(native)]
 mod fault;
 #[cfg(native)]
 mod flags;
@@ -19,6 +21,10 @@ mod flags;
 mod fp;
 #[cfg(native)]
 mod integer;
+#[cfg(all(native, test))]
+mod kernel_tests;
+#[cfg(native)]
+mod kernels;
 #[cfg(native)]
 mod lower;
 #[cfg(native)]
@@ -199,6 +205,30 @@ impl Amd64Executor {
         #[cfg(native)]
         {
             self.code.native.offloaded_iterations
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    /// Slices in which a whole-loop NEON kernel ran.
+    pub fn kernel_runs(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.kernel_runs
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    /// Guest iterations that NEON kernels completed.
+    pub fn kernel_iterations(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.kernel_iterations
         }
         #[cfg(not(native))]
         {

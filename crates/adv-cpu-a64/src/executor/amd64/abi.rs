@@ -96,6 +96,36 @@ pub(super) fn enter(a: &mut Asm, guest: u64) {
     transfer(a, true);
 }
 
+/// Call `f(state, runtime, fuel, argument) -> remaining fuel` between two
+/// linked bodies. The guest registers live in the state during the call. The
+/// flags compare the remaining fuel with the fuel before it.
+pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
+    // The registers of the first three guest integers survive the call.
+    let (fpcr, fpsr, fuel) = (pinned(0), pinned(1), pinned(2));
+    a.emit(a::ldr(X, STATE, SP, 0));
+    transfer(a, false);
+    a.emit_all(&[
+        a::mrs_fpcr(fpcr),
+        a::mrs_fpsr(fpsr),
+        a::msr_fpcr(Reg::ZR),
+        a::mov(X, fuel, FUEL),
+        a::mov(X, r(0), STATE),
+        a::mov(X, r(1), RUN),
+        a::mov(X, r(2), FUEL),
+    ]);
+    imm(a, r(3), argument);
+    imm(a, r(4), f as u64);
+    a.emit_all(&[
+        a::blr(r(4)),
+        a::msr_fpcr(fpcr),
+        a::msr_fpsr(fpsr),
+        a::mov(X, FUEL, r(0)),
+        a::cmp(X, FUEL, fuel, Lsl, 0),
+        a::ldr(X, STATE, SP, 0),
+    ]);
+    transfer(a, true);
+}
+
 pub(super) fn leave(a: &mut Asm) {
     a.emit(a::ldp(X, Index::Post, STATE, Reg::ZR, SP, 16));
     transfer(a, false);

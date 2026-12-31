@@ -20,6 +20,8 @@ use std::mem::offset_of;
 
 pub(super) struct Link {
     pub offset: usize,
+    /// The exit to the owner that serves until the edge is linked.
+    pub cold: usize,
     pub veneer: usize,
     pub target: u64,
     pub call: bool,
@@ -599,12 +601,14 @@ pub(super) fn compile_site(
     for e in edges {
         l.a.bind(e.label);
         let offset = e.offset;
+        let cold = l.a.offset();
         imm(&mut l.a, NEXT, e.target);
         l.a.b(exit);
         let veneer = l.a.offset();
         l.a.emit_all(&[a::NOP; 3]);
         links.push(Link {
             offset,
+            cold,
             veneer,
             target: e.target,
             call: e.call,
