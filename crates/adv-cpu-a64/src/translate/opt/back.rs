@@ -8,6 +8,8 @@ mod batch;
 
 use super::computation::rows::Domain;
 use crate::translate::lower::resident::Counter;
+#[cfg(native)]
+pub(crate) mod amd64;
 mod cost;
 mod flags;
 mod inline;
@@ -347,7 +349,8 @@ fn lower_form(
     let func = &selected;
     let mut asm = Asm::new();
     let (mut e, exit, miss, cold, spill_cells, spills, vector_spills) = loop {
-        let allocation = alloc::allocate(func, inline.is_some(), resident, &batches);
+        let profile = alloc::Profile::i386(inline.is_some(), resident, !batches.is_empty());
+        let allocation = alloc::allocate(func, profile, &batches);
         let (mut e, exit, miss, cold) = emit(
             func,
             &allocation,
@@ -518,23 +521,8 @@ pub(crate) fn assert_no_fp_state(words: &[u32]) {
     }
 }
 
-/// Emits the form into `asm`, returning its emitter and exit label.
-fn emit<'a>(
-    func: &'a Func,
-    allocation: &alloc::Allocation,
-    mut asm: Asm,
-    inline: Option<(&Assumed, &[Source])>,
-    (resident, count_entries, domain): (bool, bool, Option<(&'a Domain, bool)>),
-    batches: &[loops::Batch],
-) -> (Emitter<'a>, Label, Option<Label>, Option<Label>) {
-    let flags = super::recovery::lower_flags(
-        &allocation.flag_defs,
-        &allocation.defs,
-        &allocation.locations,
-    );
-    let blocks = func.blocks.iter().map(|_| asm.label()).collect();
-    let cold = func.records.iter().map(|_| asm.label()).collect();
-    let cold_detail = resident.then(|| func.records.iter().map(|_| asm.label()).collect());
+/// Whether nothing but a branch reads each value.
+fn branch_only(func: &Func) -> Vec<bool> {
     let mut branch_only = vec![true; func.types.len()];
     for v in func
         .blocks
@@ -549,6 +537,20 @@ fn emit<'a>(
     {
         branch_only[v.0 as usize] = false;
     }
+    branch_only
+}
+
+/// Emits the form into `asm`, returning its emitter and exit label.
+fn emit<'a>(
+    func: &'a Func,
+    allocation: &alloc::Allocation,
+    mut asm: Asm,
+    inline: Option<(&Assumed, &[Source])>,
+    (resident, count_entries, domain): (bool, bool, Option<(&'a Domain, bool)>),
+    batches: &[loops::Batch],
+) -> (Emitter<'a>, Label, Option<Label>, Option<Label>) {
+    let cold_detail = resident.then(|| func.records.iter().map(|_| asm.label()).collect());
+    let branch_only = branch_only(func);
     // Keep values in V registers: when `Extract32` feeds only a same-block
     // 4-byte `Op::Store` (with no intervening write to the source vector
     // register), store directly from the V lane via `vstr_reg(VMem::S, ...)`.
@@ -932,12 +934,7 @@ fn emit<'a>(
     }
 
     let mut e = Emitter {
-        func,
-        asm,
-        blocks,
-        cold,
         cold_detail,
-        failures: Vec::new(),
         normal: if inline.is_some() {
             vec![[None; 2]; func.records.len()]
         } else {
@@ -949,69 +946,23 @@ fn emit<'a>(
         domain_miss,
         domain_fallback,
         probation,
-        entry_words: 0,
-        body: 0,
-        exit_words: 0,
-        iteration: cost::Iteration::default(),
-        fact_misses: Vec::new(),
-        environment: Vec::new(),
-        domain_guard_misses: vec![None; func.domain_guards.len()],
-        domain_sensors: Vec::new(),
-        domain_misses_slot: None,
-        domain_guard_words: vec![0; func.domain_guards.len()],
-        checked_accesses: Vec::new(),
-        page_cross: None,
-        page_crossings: Vec::new(),
         batch_backedges,
-        guest_eip: 0,
-        locations: allocation.locations.clone(),
-        defs: allocation.defs.clone(),
-        flags,
-        sites: Vec::new(),
-        marks: Vec::new(),
-        region: RecordId(0),
-        checkpoints: Vec::new(),
-        fp_checks: Vec::new(),
-        fp_validate_checks: Vec::new(),
-        invalid_ints: Vec::new(),
-        mxcsr_guards: Vec::new(),
         live_mxcsr,
-        has_afp,
-        has_frintts: features.contains(adv_cpu_core::HostFeatures::FRINTTS),
         has_directed_rounding,
-        uses_fp_state: false,
-        modifies_fpcr: false,
         can_use_afp_sse,
         func_uses_afp_sse,
         all_sse_ops_afp,
         x87_shared,
-        x87_open: false,
-        fpsr_quiet: false,
-        fpsr_committed: false,
         store_only_extract32,
         mul_elem_dup,
         folded_addr_inst,
         fpsr_deferred_ops,
         fp_validate_strategies,
-        cur_block_idx: 0,
-        cur_inst_idx: 0,
-        edges: Vec::new(),
-        links: Vec::new(),
-        transitions: Vec::new(),
-        unpriced: Vec::new(),
-        reciprocals: Vec::new(),
-        reciprocal_division: false,
-        class_prices: Vec::new(),
-        counters: Vec::new(),
         count_entries,
         mmx_miss,
         domain,
         row_strip,
-        row_budget: None,
-        row_price: None,
-        row_sample: None,
-        row_failures: Vec::new(),
-        split: None,
+        ..Emitter::new(func, allocation, asm, features)
     };
     let first = func.blocks[0].head.unwrap().record;
     // spec: A64-OPT-7
@@ -1622,6 +1573,99 @@ impl CheckedEmitter for Emitter<'_> {
 }
 
 impl<'a> Emitter<'a> {
+    /// An emitter of a form that no other code enters, with its accesses
+    /// through the alias view, no checks to share and nothing emitted yet.
+    fn new(
+        func: &'a Func,
+        allocation: &alloc::Allocation,
+        mut asm: Asm,
+        features: adv_cpu_core::HostFeatures,
+    ) -> Self {
+        let n = func.types.len();
+        Self {
+            func,
+            blocks: func.blocks.iter().map(|_| asm.label()).collect(),
+            cold: func.records.iter().map(|_| asm.label()).collect(),
+            asm,
+            cold_detail: None,
+            failures: Vec::new(),
+            normal: Vec::new(),
+            resident: false,
+            guard_band: false,
+            env_miss: None,
+            domain_miss: None,
+            domain_fallback: None,
+            probation: None,
+            entry_words: 0,
+            body: 0,
+            exit_words: 0,
+            iteration: cost::Iteration::default(),
+            fact_misses: Vec::new(),
+            environment: Vec::new(),
+            domain_guard_misses: vec![None; func.domain_guards.len()],
+            domain_sensors: Vec::new(),
+            domain_misses_slot: None,
+            domain_guard_words: vec![0; func.domain_guards.len()],
+            checked_accesses: Vec::new(),
+            page_cross: None,
+            page_crossings: Vec::new(),
+            batch_backedges: vec![None; func.blocks.len()],
+            guest_eip: 0,
+            locations: allocation.locations.clone(),
+            defs: allocation.defs.clone(),
+            flags: super::recovery::lower_flags(
+                &allocation.flag_defs,
+                &allocation.defs,
+                &allocation.locations,
+            ),
+            sites: Vec::new(),
+            marks: Vec::new(),
+            region: RecordId(0),
+            checkpoints: Vec::new(),
+            fp_checks: Vec::new(),
+            fp_validate_checks: Vec::new(),
+            invalid_ints: Vec::new(),
+            mxcsr_guards: Vec::new(),
+            live_mxcsr: false,
+            has_afp: features.contains(adv_cpu_core::HostFeatures::AFP),
+            has_frintts: features.contains(adv_cpu_core::HostFeatures::FRINTTS),
+            has_directed_rounding: false,
+            uses_fp_state: false,
+            modifies_fpcr: false,
+            can_use_afp_sse: false,
+            func_uses_afp_sse: false,
+            all_sse_ops_afp: false,
+            x87_shared: false,
+            x87_open: false,
+            fpsr_quiet: false,
+            fpsr_committed: false,
+            store_only_extract32: vec![false; n],
+            mul_elem_dup: vec![None; n],
+            folded_addr_inst: vec![false; n],
+            fpsr_deferred_ops: Default::default(),
+            fp_validate_strategies: Default::default(),
+            cur_block_idx: 0,
+            cur_inst_idx: 0,
+            edges: Vec::new(),
+            links: Vec::new(),
+            transitions: Vec::new(),
+            unpriced: Vec::new(),
+            reciprocals: Vec::new(),
+            reciprocal_division: false,
+            class_prices: Vec::new(),
+            counters: Vec::new(),
+            count_entries: false,
+            mmx_miss: None,
+            domain: None,
+            row_strip: None,
+            row_budget: None,
+            row_price: None,
+            row_sample: None,
+            row_failures: Vec::new(),
+            split: None,
+        }
+    }
+
     fn data_view(&self) -> Reg {
         if self.resident { WINDOW } else { ALIAS }
     }

@@ -71,6 +71,11 @@ impl Asm {
         self.labels[label.0] = Some(self.words.len());
     }
 
+    /// Whether an unresolved branch or address names the label.
+    pub fn refers(&self, label: Label) -> bool {
+        self.fixups.iter().any(|&(_, to, _)| to == label)
+    }
+
     fn refer(&mut self, label: Label, fixup: Fixup) {
         self.fixups.push((self.words.len(), label, fixup));
         self.words.push(0);

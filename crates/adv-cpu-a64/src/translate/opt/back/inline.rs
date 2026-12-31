@@ -592,7 +592,7 @@ impl Emitter<'_> {
             self.keeps_unmapped_flags(ir.eflags.expect("normal exit has EFLAGS")),
         );
         for group in &record.flag_groups {
-            self.exit_flag_group(group);
+            self.exit_flag_group(group, FLAGS);
         }
         self.parallel_moves(
             record
@@ -709,7 +709,8 @@ impl Emitter<'_> {
         }
     }
 
-    fn exit_flag_group(&mut self, group: &FlagGroup<Host>) {
+    /// Replaces the group's bits of the EFLAGS in `flags`.
+    pub(super) fn exit_flag_group(&mut self, group: &FlagGroup<Host>, flags: Reg) {
         let done = self.asm.label();
         let mut arms = group.arms.iter().peekable();
         while let Some((tag, expr)) = arms.next() {
@@ -733,7 +734,7 @@ impl Emitter<'_> {
             for bit in [0, 2, 4, 6, 7, 11] {
                 if group.mask & (1 << bit) != 0 {
                     self.exit_flag_bit(expr, bit);
-                    self.asm.emit(bfi(W, FLAGS, T, bit, 1));
+                    self.asm.emit(bfi(W, flags, T, bit, 1));
                 }
             }
             if arms.peek().is_some() {
@@ -1058,7 +1059,7 @@ pub(super) fn guest(i: u8) -> Reg {
     Reg::new(19 + i)
 }
 
-fn numeric(location: Location<Host>) -> Host {
+pub(super) fn numeric(location: Location<Host>) -> Host {
     match location {
         Location::At(host) | Location::Recipe(Recipe::Eflags(host)) => host,
         Location::Constant(bits) => Host::Constant(u128::from(bits)),

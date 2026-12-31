@@ -37,6 +37,8 @@ mod offload;
 mod packed;
 #[cfg(native)]
 mod shadow;
+#[cfg(all(native, test))]
+mod ssa_tests;
 #[cfg(native)]
 mod store;
 #[cfg(native)]

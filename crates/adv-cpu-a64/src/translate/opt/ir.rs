@@ -22,7 +22,6 @@ pub(crate) enum Arch {
     #[default]
     I386,
     // The AMD64 front end builds these forms.
-    #[cfg_attr(not(test), allow(dead_code))]
     Amd64,
 }
 
@@ -38,14 +37,12 @@ impl Arch {
 
 /// The width of address arithmetic before a segment base is added. An AMD64
 /// instruction with an address-size prefix wraps at 32 bits.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddrWidth {
     Bits32,
     Bits64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl AddrWidth {
     fn ty(self) -> Type {
         match self {
@@ -1046,7 +1043,6 @@ pub(crate) enum Source {
     X87C1,
     FsBase,
     /// The AMD64 GS base. The i386 front end has no such source.
-    #[cfg_attr(not(test), allow(dead_code))]
     GsBase,
     /// Dynamic guest MXCSR (used to pass runtime sticky bits without specialization), I32.
     Mxcsr,

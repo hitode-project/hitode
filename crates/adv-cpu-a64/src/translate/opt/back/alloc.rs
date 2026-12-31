@@ -27,25 +27,52 @@ pub(super) struct Allocation {
     pub flag_defs: Vec<usize>,
 }
 
-// spec: A64-OPT-6, A64-OPT-7
-pub(super) fn allocate(
-    func: &Func,
-    inline: bool,
-    resident: bool,
-    batches: &[loops::Batch],
-) -> Allocation {
-    // Resident access and probation calls use LR while allocated values are live.
-    let reserved = |r| {
-        [9, 16, 17, 18, 28, 29].contains(&r)
-            || (inline || !batches.is_empty()) && r <= 5
-            || resident && matches!(r, 27 | 30)
+/// The host registers a form's values may take.
+#[derive(Clone, Copy)]
+pub(super) struct Profile {
+    /// General registers that emission or the owner keeps, by number.
+    reserved: u32,
+    /// Values may take the vector registers below this one.
+    vectors: u8,
+    /// A scalar SSE operation's cold check reads the original inputs.
+    checks_inputs: bool,
+}
+
+impl Profile {
+    /// Seventeen general and twenty-seven vector registers. x0-x5, x16 and
+    /// x17 are scratch, x9 counts, and the owner keeps x18 and x27-x30.
+    #[cfg(native)]
+    pub const AMD64: Self = Self {
+        reserved: 0x3f | 1 << 9 | 7 << 16 | 0xf << 27,
+        vectors: E.number() as u8,
+        checks_inputs: false,
     };
+
+    pub fn i386(inline: bool, resident: bool, batched: bool) -> Self {
+        let mut reserved = 1 << 9 | 7 << 16 | 3 << 28;
+        if inline || batched {
+            reserved |= 0x3f;
+        }
+        // Resident access and probation calls use LR while allocated values
+        // are live.
+        if resident {
+            reserved |= 1 << 27 | 1 << 30;
+        }
+        let vectors = if inline { E.number() as u8 } else { 29 };
+        Self {
+            reserved,
+            vectors: if batched { vectors.min(16) } else { vectors },
+            checks_inputs: resident,
+        }
+    }
+}
+
+// spec: A64-OPT-6, A64-OPT-7
+pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) -> Allocation {
+    let reserved = |r: u8| profile.reserved >> r & 1 != 0;
     let n = func.types.len();
     let mut operations = vec![None; n];
-    let mut vectors = if inline { E.number() as u8 } else { 29 };
-    if !batches.is_empty() {
-        vectors = vectors.min(16);
-    }
+    let mut vectors = profile.vectors;
     let mut constants = vec![None; n];
     let mut hints = vec![Vec::new(); n];
     for data in &func.blocks {
@@ -168,7 +195,8 @@ pub(super) fn allocate(
             if !matches!(op, Op::Flags { kind, .. } if !kind.floating()) {
                 for v in op.uses() {
                     // Scalar SSE cold checks still need the original inputs.
-                    let position = position + usize::from(resident && matches!(op, Op::Fp32(..)));
+                    let position =
+                        position + usize::from(profile.checks_inputs && matches!(op, Op::Fp32(..)));
                     let is_fp_zero_imm = constants[v.0 as usize].is_some_and(|bits| match *op {
                         Op::Flags { kind, width, b, .. } if kind.floating() && b == v => {
                             let single = kind != super::FlagKind::X87CompareFold && width == 32;
@@ -543,7 +571,7 @@ mod tests {
         let exit_id = func.record(exit_rec);
         func.end(b0, End::Exit(exit_id));
 
-        let alloc = allocate(&func, true, true, &[]);
+        let alloc = allocate(&func, Profile::i386(true, true, false), &[]);
         let dead_snap_loc = alloc.locations[dead_snap.0 as usize];
         let dead_alu_loc = alloc.locations[dead_alu.0 as usize];
         assert!(matches!(dead_snap_loc, Host::Spill(..)));
@@ -596,7 +624,7 @@ mod tests {
         let exit_id = func.record(exit_rec);
         func.end(b0, End::Exit(exit_id));
 
-        let alloc = allocate(&func, true, true, &[]);
+        let alloc = allocate(&func, Profile::i386(true, true, false), &[]);
         let dead_loc = alloc.locations[dead.0 as usize];
         let const_loc = alloc.locations[c.0 as usize];
         assert!(matches!(dead_loc, Host::Register(_)));
