@@ -85,7 +85,7 @@ entries! {
     CreateImageView:4, DestroyImageView:3, CreateSampler:4, DestroySampler:3,
     CreateCommandPool:4, ResetCommandPool:3, DestroyCommandPool:3, AllocateCommandBuffers:3,
     FreeCommandBuffers:4, BeginCommandBuffer:2, EndCommandBuffer:1, ResetCommandBuffer:2,
-    CmdCopyBuffer:5, CmdCopyBufferToImage:6, CmdCopyImageToBuffer:6, CmdCopyImage:7,
+    CmdUpdateBuffer:5, CmdCopyBuffer:5, CmdCopyBufferToImage:6, CmdCopyImageToBuffer:6, CmdCopyImage:7,
     CmdExecuteCommands:3, CmdPipelineBarrier:10, CmdClearColorImage:6, CmdBeginRendering:2, CmdBeginRenderingKHR:2,
     CmdEndRendering:1, CmdEndRenderingKHR:1, CmdSetViewport:4, CmdSetScissor:4,
     CmdBindPipeline:3, CmdDraw:5, CmdDrawIndexed:6, CmdBindIndexBuffer:4,

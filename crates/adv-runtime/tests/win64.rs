@@ -3612,7 +3612,7 @@ mod launch {
         );
         a.mov(rbx, h).unwrap();
         a.mov(rcx, qword_ptr(rbx + 128)).unwrap();
-        for (i, value) in [-0.8f32, -0.8, 0.8, -0.8, 0., 0.8].into_iter().enumerate() {
+        for (i, value) in [-0.8f32, -0.8, 0.8, -0.8, 0., -0.8].into_iter().enumerate() {
             a.mov(dword_ptr(rcx + i as i32 * 4), value.to_bits())
                 .unwrap();
         }
@@ -3633,6 +3633,14 @@ mod launch {
             &[h + 80, h + 136, h + 144, 1, p + 1424],
             &[0, 1, 2]
         );
+        // Record the last coordinate, then overwrite its source before submit.
+        call!(
+            "vkCmdUpdateBuffer",
+            &[h + 80, h + 144, 20, 4, p + 1624],
+            &[0, 1]
+        );
+        a.mov(rax, p + 1624).unwrap();
+        a.mov(dword_ptr(rax), (-0.8f32).to_bits()).unwrap();
         call!("vkCmdBindVertexBuffers", &[h + 80, 0, 1, h + 144, p], &[0]);
         call!("vkCmdBeginRenderingKHR", &[h + 80, p + 928], &[0]);
         call!("vkCmdBindPipeline", &[h + 80, 0, h + 72], &[0, 2]);
@@ -3678,6 +3686,7 @@ mod launch {
         m.vm.memory.write(p + 1552, b"vkQueuePresentKHR\0").unwrap();
         write_words(m, h + 8, &[1]);
         write_words(m, h + 48, &[2]);
+        write_words(m, p + 1624, &[0.8f32.to_bits()]);
         write_words(m, p + 1600, &[0, 1f32.to_bits(), 0, 1f32.to_bits()]);
         write_words(m, p + 96, &[2, 44, 0, 32, 32, 1, 16]);
         write_words(m, p + 192, &[1, 44]);

@@ -440,6 +440,20 @@ impl State {
                     }
                     CmdResetQueryPool => Cmd::Reset(p, q as u32, out as u32),
                     CmdWriteTimestamp => Cmd::Timestamp(q, out as u32),
+                    CmdUpdateBuffer => {
+                        if out > 65536 || (q | out) & 3 != 0 {
+                            return Err(Error::Status(-8));
+                        }
+                        let destination = r.range(p, q, out)?;
+                        let source = self.gpu.capture_window(out as u32, |bytes| -> Vk {
+                            m.read(t, bytes)?;
+                            Ok(())
+                        })?;
+                        Cmd::Transfer(Box::new(Transfer::CopyBufferWindow {
+                            source: BufferWindow::Captured(source),
+                            destination: destination.into(),
+                        }))
+                    }
                     CmdCopyBuffer => {
                         for i in 0..out as u32 {
                             let at = t + 24 * u64::from(i);
