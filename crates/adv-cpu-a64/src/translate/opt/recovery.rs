@@ -215,7 +215,8 @@ pub(crate) struct X87<L> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Record<L> {
-    pub eip: u32,
+    /// The guest PC: EIP or RIP.
+    pub eip: u64,
     /// Instructions charged to the countdown and not retired at `eip`: the
     /// trace's `owed` at a head, its `unused` after an instruction.
     pub refund: u32,
@@ -493,7 +494,7 @@ pub(crate) fn materialize(
             cpu.eflags = cpu.eflags & !group.mask | group.bits(|v| values.get(v));
         }
     }
-    cpu.eip = record.eip;
+    cpu.eip = super::ir::pc32(record.eip);
     if let Some(x87) = &record.x87 {
         materialize_x87(x87, &values, cpu);
     }

@@ -1394,7 +1394,7 @@ fn emit<'a>(
     }
     if let Some(label) = e.mmx_miss {
         e.asm.bind(label);
-        e.count(func.records[first.0 as usize].eip, Counter::MmxMiss);
+        e.count(pc32(func.records[first.0 as usize].eip), Counter::MmxMiss);
         e.asm.b(miss.unwrap());
     }
     for &(_, _, label) in &e.counters {
@@ -1534,7 +1534,7 @@ struct Emitter<'a> {
     blocks: Vec<Label>,
     cold: Vec<Label>,
     cold_detail: Option<Vec<Label>>,
-    failures: Vec<(Label, RecordId, ResidentCold, u32)>,
+    failures: Vec<(Label, RecordId, ResidentCold, u64)>,
     normal: Vec<[Option<Label>; 2]>,
     resident: bool,
     guard_band: bool,
@@ -1556,7 +1556,7 @@ struct Emitter<'a> {
     page_cross: Option<RecordId>,
     page_crossings: Vec<resident::PageCrossing>,
     batch_backedges: Vec<Option<(Block, Label)>>,
-    guest_eip: u32,
+    guest_eip: u64,
     locations: Vec<Host>,
     defs: Vec<Option<Op>>,
     flags: Vec<FlagRecipe>,
@@ -1654,7 +1654,10 @@ impl<'a> Emitter<'a> {
     fn begin_body(&mut self, record: RecordId, count_entries: bool) {
         let start = self.asm.offset();
         if count_entries {
-            self.count(self.func.records[record.0 as usize].eip, Counter::Entry);
+            self.count(
+                pc32(self.func.records[record.0 as usize].eip),
+                Counter::Entry,
+            );
             let entries = offset_of!(Runtime, resident_entry_counter) as u32;
             self.asm.emit_all(&[
                 ldr(X, U, RT, entries),
@@ -1715,10 +1718,10 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn mark(&mut self, part: Part, eip: u32) {
+    fn mark(&mut self, part: Part, pc: u64) {
         self.marks.push(Mark {
             offset: self.asm.offset() as u32,
-            eip,
+            eip: pc32(pc),
             part,
         });
     }
@@ -1924,11 +1927,11 @@ impl<'a> Emitter<'a> {
         self.failure(self.region, ResidentCold::Validation)
     }
 
-    fn cold_exit(&mut self, record: RecordId, reason: ResidentCold, pc: u32) {
+    fn cold_exit(&mut self, record: RecordId, reason: ResidentCold, pc: u64) {
         let index = record.0 as usize;
         let target = if let Some(detail) = &self.cold_detail {
             let target = detail[index];
-            self.imm(U, (reason as u64) << 32 | u64::from(pc));
+            self.imm(U, (reason as u64) << 32 | u64::from(pc32(pc)));
             target
         } else {
             self.cold[index]
@@ -2592,16 +2595,16 @@ impl<'a> Emitter<'a> {
         self.site_with_pair(checked, None);
     }
 
-    fn site_with_pair(&mut self, checked: bool, pair_second: Option<(u32, i32)>) {
+    fn site_with_pair(&mut self, checked: bool, pair_second: Option<(u64, i32)>) {
         let record = &self.func.records[self.region.0 as usize];
         self.sites.push((
             self.asm.offset(),
             Site {
-                eip: if self.resident {
+                eip: pc32(if self.resident {
                     self.guest_eip
                 } else {
                     record.eip
-                },
+                }),
                 refund: record.refund,
                 sense: Sense::Subtraction,
                 carry: Carry::Host,
@@ -2612,7 +2615,9 @@ impl<'a> Emitter<'a> {
                 simd_dirty: 0,
                 resume: 0,
                 opt_record: Some(self.region.0),
-                pair_second: if self.resident { pair_second } else { None },
+                pair_second: pair_second
+                    .filter(|_| self.resident)
+                    .map(|(pc, offset)| (pc32(pc), offset)),
             },
         ));
     }
@@ -3951,7 +3956,7 @@ impl<'a> Emitter<'a> {
         addr: Value,
         channels: u8,
         double: bool,
-        pc: u32,
+        pc: u64,
         outs: &[Option<Value>],
     ) {
         self.guest_eip = pc;

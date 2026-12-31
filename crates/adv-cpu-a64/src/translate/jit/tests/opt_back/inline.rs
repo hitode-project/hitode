@@ -620,7 +620,7 @@ fn opt_inline_negative_countdown_takes_the_tier1_budget_exit() {
     let entry = f.record(r.clone());
     let block = f.block(Some(Head { record: entry }));
     r.eflags = Some(Location::Constant(u64::from(cpu.eflags)));
-    r.eip = successor;
+    r.eip = successor.into();
     let exit = f.record(r);
     f.end(block, End::Exit(exit));
 
@@ -774,7 +774,7 @@ fn check_snapshots(h: &mut Harness, func: &Func, assumed: &Assumed, cpu: &CpuSta
     run.code.push(0);
     for ((mark, id), &link) in exits.iter().zip(ids).zip(&lowered.links) {
         let record = &lowered.records[id.0 as usize];
-        assert_eq!(record.eip, mark.eip);
+        assert_eq!(record.eip, u64::from(mark.eip));
         let target = run.target + mark.offset as usize;
         run.code[jump / 4] = b(target as i32 - jump as i32);
 

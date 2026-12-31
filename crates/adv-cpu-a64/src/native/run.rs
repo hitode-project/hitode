@@ -468,7 +468,12 @@ impl Native {
             };
             (refund, eip, ResidentCold::HostFault, site.checked)
         } else {
-            (refund, record.eip, ResidentCold::Other, false)
+            (
+                refund,
+                crate::translate::opt::ir::pc32(record.eip),
+                ResidentCold::Other,
+                false,
+            )
         }
     }
 }

@@ -813,7 +813,7 @@ fn build_trace(
         .enumerate()
         .map(|(i, model)| {
             let block = func.block(None);
-            func.blocks[block.0 as usize].pcs.push(insts[i].pc);
+            func.blocks[block.0 as usize].pcs.push(insts[i].pc.into());
             shapes.state(&mut func, block, (i, model), &live.entry[i])
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -821,7 +821,7 @@ fn build_trace(
     func.calls = insts
         .iter()
         .filter(|inst| matches!(inst.op, decode::Op::Call(_) | decode::Op::Ret(_)))
-        .map(|inst| inst.pc)
+        .map(|inst| inst.pc.into())
         .collect();
     func.entry = entry_sources.into_iter().chain(entry_cells).collect();
     let mut f = Front {
@@ -1007,7 +1007,7 @@ impl Front<'_> {
                     value,
                     after,
                     checked: self.checked.is_some_and(|checked| checked(inst.pc)),
-                    pc: inst.pc,
+                    pc: inst.pc.into(),
                     scope: self.scope_access.and_then(|access| access[i]),
                 },
             );
@@ -1160,7 +1160,7 @@ impl Front<'_> {
             ty,
             width,
             addr,
-            pc,
+            pc: pc.into(),
             scope: self.scope_access.and_then(|access| access[self.index]),
             checked: self.checked.is_some_and(|checked| checked(pc)),
             clock: inst.op.reads_clock(),
@@ -1272,7 +1272,7 @@ impl Front<'_> {
             (live.reg(bit) && self.live.kept >> bit & 1 == 0).then_some(Location::At(v))
         };
         let record = IrRecord {
-            eip,
+            eip: eip.into(),
             refund,
             regs: std::array::from_fn(|r| held(r, self.state.regs[r])),
             eflags: Some(Location::Recipe(Recipe::Eflags(self.state.flags))),

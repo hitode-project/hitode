@@ -8,7 +8,7 @@ pub(in crate::translate::opt) mod slp;
 use super::{
     BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
     MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp, VecUnary,
-    affine, disjoint_ranges, facts,
+    affine, disjoint_ranges, facts, pc32,
 };
 use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
@@ -1771,7 +1771,7 @@ fn hoist(
                     && every[b]
                     && !(before_effect && invariant(load, op))
                     && movable[addr.0 as usize]
-                    && !(resident.refused)(pc)
+                    && !(resident.refused)(pc32(pc))
                     && let Some(&i) = loads.get(&load)
                 {
                     let stores = conflicts(i, addr, width).map(|&(addr, width, _)| (addr, width));
@@ -1803,6 +1803,7 @@ fn hoist(
                     && (before_effect && invariant(r, op) || kept.contains(&r))
                     && movable[addr.0 as usize]
                 {
+                    let pc = pc32(pc);
                     let (base, start) = address(&defs, addr);
                     let span = PlainRead {
                         base,
@@ -2567,8 +2568,8 @@ fn store_guards(func: &mut Func, loads: &BTreeMap<Value, usize>, resident: &Resi
         }
         _ => None,
     };
-    let frame = |eip: Option<u32>| {
-        eip.and_then(|pc| resident.frame_reads.get(&pc))
+    let frame = |eip: Option<u64>| {
+        eip.and_then(|pc| resident.frame_reads.get(&pc32(pc)))
             .into_iter()
             .flatten()
             .map(|&(offset, width)| ((esp, offset as u32), width, None))

@@ -43,7 +43,7 @@ pub(crate) fn verify(func: &Func) -> Result<(), Error> {
     if let Some(b) = blocks.iter().position(|b| b.end == End::Unset) {
         return Err(Error::Shape(Block(b as u32)));
     }
-    let sources = func.entry.iter().map(|s| s.ty());
+    let sources = func.entry.iter().map(|s| s.ty_for(func.arch));
     if !sources.eq(blocks[0].params.iter().map(|&p| func.ty(p))) {
         return Err(Error::Type(Block(0)));
     }

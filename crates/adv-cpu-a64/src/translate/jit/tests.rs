@@ -2788,7 +2788,7 @@ pub(in crate::translate) mod opt_back {
             let params = sources.iter().map(|s| f.param(b, s.ty())).collect();
             let flags = f.param(b, Type::Flags);
             f.record(Record {
-                eip: CODE,
+                eip: CODE.into(),
                 refund: 0,
                 regs: [None; 8],
                 eflags: Some(Location::At(flags)),
@@ -2804,7 +2804,7 @@ pub(in crate::translate) mod opt_back {
 
         fn state_at(f: &Func, eip: u32, result: Value) -> IrRecord {
             let mut state = f.records[0].clone();
-            state.eip = eip;
+            state.eip = eip.into();
             state.regs[0] = Some(Location::At(result));
             state
         }
@@ -3017,7 +3017,7 @@ pub(in crate::translate) mod opt_back {
                     width: 4,
                     addr,
                     checked,
-                    pc,
+                    pc: pc.into(),
                     clock: false,
                 },
             )
@@ -3041,7 +3041,7 @@ pub(in crate::translate) mod opt_back {
                     value,
                     after,
                     checked,
-                    pc: CODE + 6,
+                    pc: u64::from(CODE + 6),
                 },
             );
         }
@@ -3450,8 +3450,8 @@ pub(in crate::translate) mod opt_back {
             let (mut f, head, p) = start(&[Source::Reg(0)]);
             f.head_exit = Some(head);
             let slow = f.block(None);
-            f.blocks[head.0 as usize].pcs.push(CODE);
-            f.blocks[slow.0 as usize].pcs.push(CODE + 4);
+            f.blocks[head.0 as usize].pcs.push(CODE.into());
+            f.blocks[slow.0 as usize].pcs.push((CODE + 4).into());
             let flags = f.blocks[0].params[1];
             f.end(
                 head,
@@ -3692,7 +3692,7 @@ pub(in crate::translate) mod opt_back {
 
     fn record(eip: u32) -> IrRecord {
         IrRecord {
-            eip,
+            eip: eip.into(),
             refund: 0,
             regs: [Some(Location::Constant(0)); 8],
             eflags: Some(Location::Constant(0x202)),
@@ -4143,7 +4143,7 @@ pub(in crate::translate) mod opt_back {
         if let Some(l) = r.eflags {
             assert_eq!(got.cpu.eflags, locate(l) as u32, "eflags");
         }
-        assert_eq!(got.cpu.eip, r.eip);
+        assert_eq!(u64::from(got.cpu.eip), r.eip);
         assert_eq!(got.cpu.x87.top(), x87.top as usize);
         assert_eq!(got.cpu.x87.control, x87.control);
         for i in 0..8 {

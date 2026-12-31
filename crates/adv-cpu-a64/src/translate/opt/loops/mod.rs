@@ -401,7 +401,7 @@ fn discover(func: &Func, defs: &Defs) -> Vec<(u32, Result<Loop, Reject>)> {
         .filter_map(|(head, edges)| {
             let &(latch, edge, target) = edges.first()?;
             let record = func.blocks[edge.block.0 as usize].head.unwrap().record;
-            let pc = func.records[record.0 as usize].eip;
+            let pc = pc32(func.records[record.0 as usize].eip);
             let shape = if edges.len() == 1 {
                 classify(func, defs, &incoming, head, latch, edge, target)
             } else {
@@ -559,7 +559,9 @@ fn classify(
 
     Ok(Loop {
         head: Block(head as u32),
-        eip: func.records[func.blocks[edge.block.0 as usize].head.unwrap().record.0 as usize].eip,
+        eip: pc32(
+            func.records[func.blocks[edge.block.0 as usize].head.unwrap().record.0 as usize].eip,
+        ),
         latch: Block(latch as u32),
         latch_taken,
         blocks,

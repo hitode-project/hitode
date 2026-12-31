@@ -16,7 +16,7 @@ impl Front<'_> {
         }
         if let (Some(src), D::Call(bits) | D::Jmp(bits)) = (inst.expects, inst.op) {
             let value = self.src(src)?;
-            let pc = inst.pc;
+            let pc = inst.pc.into();
             self.func.push(self.block, Op::Expect { value, bits, pc });
         }
         let eax_before = self.state.regs[0];
@@ -26,7 +26,7 @@ impl Front<'_> {
         );
         let result = self.instruction_body(inst);
         if locked && let Some((width, addr, _)) = self.pending_store {
-            let pc = inst.pc;
+            let pc = inst.pc.into();
             self.func.push(self.block, Op::Private { addr, width, pc });
         }
         if result.is_ok() && !is_fnstsw_ax && self.state.regs[0] != eax_before {
@@ -315,7 +315,7 @@ impl Front<'_> {
                 }
                 let value = self.pop()?;
                 if let (false, Mode::Inline(bits)) = (known, inst.mode) {
-                    let pc = inst.pc;
+                    let pc = inst.pc.into();
                     self.func.push(self.block, Op::Expect { value, bits, pc });
                 }
                 if release != 0 {
@@ -681,7 +681,7 @@ impl Front<'_> {
         };
         let low = self.value(Op::IntUnary(narrow, quotient));
         let value = self.int(IntOp::Xor, quotient, low);
-        let pc = self.unit.trace.insts[self.index].pc;
+        let pc = self.unit.trace.insts[self.index].pc.into();
         self.func
             .push(self.block, Op::Expect { value, bits: 0, pc });
         let remainder = self.value(Op::Remainder {

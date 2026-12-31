@@ -487,7 +487,7 @@ struct MemLane {
     addr: Value,
     base: Value,
     offset: i32,
-    pc: u32,
+    pc: u64,
     load_idx: usize,
 }
 
@@ -590,7 +590,7 @@ struct StridedSlot {
     offset: i32,
     channels: u8,
     addr: Value,
-    pc: u32,
+    pc: u64,
 }
 
 /// Checks whether `lanes` are strided memory loads with stride `k * elem` (`k in 1..=4`).
@@ -1387,7 +1387,7 @@ pub(in crate::translate::opt) fn run(func: &mut Func) -> bool {
                         vec_inputs[s] = Some(v);
                     } else if (2..=4).contains(&channels) {
                         // Look for sibling slots belonging to the same AoS struct.
-                        let mut members: Vec<(usize, i32, Value, u32)> = vec![(s, off0, addr0, pc)];
+                        let mut members: Vec<(usize, i32, Value, u64)> = vec![(s, off0, addr0, pc)];
                         for other in s + 1..n_slots {
                             if vec_inputs[other].is_none()
                                 && let Some(StridedSlot {

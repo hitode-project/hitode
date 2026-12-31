@@ -77,6 +77,7 @@ fn params(func: &Func, at: &CpuState, memory: &mut Memory) -> Vec<u128> {
         .map(|s| match *s {
             Source::Reg(i) => u128::from(at.regs[i as usize]),
             Source::FsBase => u128::from(at.fs_base),
+            Source::GsBase => unreachable!("i386 source"),
             Source::Mxcsr => u128::from(at.mxcsr),
             Source::Eflags => u128::from(at.eflags),
             Source::X87Ip => u128::from(at.x87.ip),
@@ -152,7 +153,7 @@ fn compare(code: &[u8], at: &CpuState, initialize: impl Fn(&mut Memory), fail: b
     for _ in 0..retired {
         assert_eq!(interpreter.step(&mut cpu, &mut reference), Step::Executed);
     }
-    assert_eq!(cpu.eip, record.eip, "retirement");
+    assert_eq!(u64::from(cpu.eip), record.eip, "retirement");
     // An exit leaves the registers it does not hold at their entry values.
     let exit = matches!(run.outcome, eval::Outcome::Exit(_));
     for (i, loc) in record.regs.iter().enumerate() {
@@ -1364,7 +1365,7 @@ fn worker_loop_checkpoints_record_changed_registers() {
         .iter()
         .filter_map(|b| b.head)
         .map(|h| &func.records[h.record.0 as usize])
-        .find(|r| r.eip == CODE)
+        .find(|r| r.eip == u64::from(CODE))
         .expect("loop head");
     assert!(head.regs[0].is_some(), "a recalled worker exposes EAX");
     assert_eq!(head.regs[3], None, "EBX keeps its entry value");
@@ -2335,7 +2336,7 @@ fn an_inlined_call_push_resumes_at_the_callee() {
     let eips: Vec<_> = built.func.records.iter().map(|r| r.eip).collect();
     // The push's record is the only one at the callee entry, which
     // continues the push's region.
-    assert!(eips.contains(&target), "{eips:x?}");
+    assert!(eips.contains(&u64::from(target)), "{eips:x?}");
 }
 
 // spec: A64-OPT-2, A64-OPT-9
@@ -2388,14 +2389,14 @@ fn resident_accepts_unproved_pointer_reads_and_indexed_stores() {
             assert_eq!(
                 count(
                     &built,
-                    |op| matches!(op, Op::Load { checked: true, pc, .. } | Op::Store { checked: true, pc, .. } if *pc == checked_pc)
+                    |op| matches!(op, Op::Load { checked: true, pc, .. } | Op::Store { checked: true, pc, .. } if *pc == u64::from(checked_pc))
                 ),
                 1
             );
             assert_eq!(
                 count(
                     &built,
-                    |op| matches!(op, Op::Load { checked: false, pc, .. } if *pc == CODE)
+                    |op| matches!(op, Op::Load { checked: false, pc, .. } if *pc == u64::from(CODE))
                 ),
                 1
             );
@@ -2425,7 +2426,7 @@ fn resident_hoists_only_with_entry_page_facts_within_budget() {
             let sites: Vec<_> = entry
                 .iter()
                 .filter_map(|(_, op)| match op {
-                    Op::Load { pc, .. } => Some(*pc),
+                    Op::Load { pc, .. } => Some(pc32(*pc)),
                     _ => None,
                 })
                 .collect();
@@ -2493,7 +2494,7 @@ fn resident_page_cross_checks_overlap_in_the_current_region() {
                 panic!("{:?}", run.outcome)
             };
             let record = &built.func.records[region.0 as usize];
-            assert_eq!(record.eip, CODE);
+            assert_eq!(record.eip, u64::from(CODE));
             assert_eq!(run.charged - i64::from(record.refund), 0);
         }
     }
@@ -2626,7 +2627,7 @@ fn resident_ebp_cells_survive_an_indexed_store_until_it_aliases() {
                 }
                 eval::Outcome::Fail(id) if destination != DATA => {
                     let record = &built.func.records[id.0 as usize];
-                    assert_eq!(record.eip, unit.trace.insts[3].pc);
+                    assert_eq!(record.eip, u64::from(unit.trace.insts[3].pc));
                     assert_eq!(run.charged - i64::from(record.refund), 3);
                 }
                 other => panic!("{other:?}"),
@@ -4929,7 +4930,7 @@ fn string_loads_assume_a_clear_direction_flag() {
     while cpu.eip != CODE + code.len() as u32 {
         assert_eq!(interpreter.step(&mut cpu, &mut expected), Step::Executed);
     }
-    assert_eq!(built.func.records[exit.0 as usize].eip, cpu.eip);
+    assert_eq!(built.func.records[exit.0 as usize].eip, u64::from(cpu.eip));
     let output = |memory: &mut Memory| {
         let mut out = [0; 20];
         memory.read_into(DATA + 256, &mut out).unwrap();

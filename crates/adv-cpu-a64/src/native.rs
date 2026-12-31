@@ -4872,7 +4872,7 @@ mod tests {
         use crate::translate::opt::ir::{End, FpOp, Func, Head, Op, Source, Type};
         use crate::translate::opt::recovery::{IrRecord, Location};
         let empty_record = |eip: u32| IrRecord {
-            eip,
+            eip: eip.into(),
             refund: 0,
             regs: [None; 8],
             eflags: None,

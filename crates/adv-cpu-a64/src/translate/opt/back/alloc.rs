@@ -482,7 +482,7 @@ mod tests {
 
     fn empty_record(eip: u32) -> IrRecord {
         IrRecord {
-            eip,
+            eip: eip.into(),
             refund: 0,
             regs: [None; 8],
             eflags: None,
