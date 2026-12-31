@@ -9,13 +9,15 @@
 //! cells are reused once their values are dead.
 
 use super::{
-    D, E, End, F, Func, Host, Op, RecordId, Reg, T, Type, VReg, Value, VecOp, W, X, int_immediate,
-    loops,
+    D, E, End, F, Func, Fused, Host, IntUnary, Op, RecordId, Reg, T, Type, VReg, Value, VecOp, W,
+    X, int_immediate, loops,
 };
 use std::collections::BTreeSet;
 
 pub(super) struct Allocation {
     pub locations: Vec<Host>,
+    /// Values that take the location of another and need no code.
+    pub shared: Vec<bool>,
     pub regions: Vec<RecordId>,
     pub spill_cells: usize,
     /// Values spilled due to register pressure (excludes `Op::Snapshot`).
@@ -36,17 +38,25 @@ pub(super) struct Profile {
     vectors: u8,
     /// A scalar SSE operation's cold check reads the original inputs.
     checks_inputs: bool,
+    /// A value that repeats a register's bits shares it. See [`repeats`].
+    shares: bool,
+    /// Loads and stores may fail, and their record is read then.
+    faults: bool,
 }
 
 impl Profile {
     /// Seventeen general and twenty-seven vector registers. x0-x5, x16 and
     /// x17 are scratch, x9 counts, and the owner keeps x18 and x27-x30.
     #[cfg(native)]
-    pub const AMD64: Self = Self {
-        reserved: 0x3f | 1 << 9 | 7 << 16 | 0xf << 27,
-        vectors: E.number() as u8,
-        checks_inputs: false,
-    };
+    pub fn amd64(recoverable: bool) -> Self {
+        Self {
+            reserved: 0x3f | 1 << 9 | 7 << 16 | 0xf << 27,
+            vectors: E.number() as u8,
+            checks_inputs: false,
+            shares: true,
+            faults: recoverable,
+        }
+    }
 
     pub fn i386(inline: bool, resident: bool, batched: bool) -> Self {
         let mut reserved = 1 << 9 | 7 << 16 | 3 << 28;
@@ -63,6 +73,8 @@ impl Profile {
             reserved,
             vectors: if batched { vectors.min(16) } else { vectors },
             checks_inputs: resident,
+            shares: false,
+            faults: true,
         }
     }
 }
@@ -71,6 +83,11 @@ impl Profile {
 pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) -> Allocation {
     let reserved = |r: u8| profile.reserved >> r & 1 != 0;
     let n = func.types.len();
+    let shared = if profile.shares {
+        repeats(func)
+    } else {
+        (0..n).collect()
+    };
     let mut operations = vec![None; n];
     let mut vectors = profile.vectors;
     let mut constants = vec![None; n];
@@ -115,8 +132,8 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
                     .iter()
                     .zip(&target.args)
                 {
-                    hints[p.0 as usize].push(a);
-                    hints[a.0 as usize].push(p);
+                    hints[shared[p.0 as usize]].push(a);
+                    hints[shared[a.0 as usize]].push(p);
                 }
             }
         }
@@ -170,7 +187,8 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
             let mut leaves = Vec::new();
             super::super::recovery::leaves_of(v, &operations, immediate, &mut leaves);
             for (v, immediate) in leaves {
-                let i = v.0 as usize;
+                let i = shared[v.0 as usize];
+                let v = Value(i as u32);
                 ends[i] = ends[i].max(pos);
                 hot[i] |= warm && !(immediate && constants[i].is_some());
                 weight[i] += if warm { scale } else { 0 };
@@ -220,7 +238,8 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
                     );
                 }
             }
-            if op.can_fail() {
+            let access = matches!(op, Op::Load { .. } | Op::Store { .. });
+            if op.can_fail() && (profile.faults || !access) {
                 let record = match op {
                     Op::FrameDisjoint { record, .. } => *record,
                     _ => region,
@@ -324,6 +343,9 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
         Host::Spill(cell, func.types[i])
     };
     for i in order {
+        if shared[i] != i {
+            continue;
+        }
         active.retain(|&(end, ..)| end >= starts[i]);
         if matches!(operations[i], Some(Op::Snapshot(_))) {
             locations[i] = spill(i, &mut cells);
@@ -344,7 +366,7 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
         let class = |loc: Host| matches!(loc, Host::Vector(_)) == vector;
         let preferences = hints[i]
             .iter()
-            .filter_map(|v| match locations[v.0 as usize] {
+            .filter_map(|v| match locations[shared[v.0 as usize]] {
                 Host::Register(r) if !vector => Some(r.number() as u8),
                 Host::Vector(r) if vector => Some(r.number() as u8),
                 _ => None,
@@ -420,7 +442,11 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
             locations[i] = Host::Register(Reg::new(r));
         }
     }
+    for i in 0..n {
+        locations[i] = locations[shared[i]];
+    }
     Allocation {
+        shared: (0..n).map(|i| shared[i] != i).collect(),
         locations,
         regions,
         spill_cells: slots as usize,
@@ -429,6 +455,63 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
         defs: operations,
         flag_defs,
     }
+}
+
+/// The value whose register each value may share, by index. A 32-bit result
+/// of integer code leaves the upper half of its register clear, so extending
+/// it changes no bit. The low half of a 64-bit value is that value where only
+/// operations on 32 bits read it.
+fn repeats(func: &Func) -> Vec<usize> {
+    let n = func.types.len();
+    let mut clear = vec![false; n];
+    let mut whole = vec![false; n];
+    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
+    for (result, op) in insts() {
+        let low = matches!(
+            op,
+            Op::Int(..) | Op::IntUnary(..) | Op::Fused(_) | Op::Test { .. } | Op::Load { .. }
+        );
+        if let Some(v) = result {
+            clear[v.0 as usize] = low && func.ty(*v) == Type::I32;
+        }
+        let narrow = match op {
+            Op::Int(..) | Op::Flags { .. } | Op::Store { .. } => true,
+            Op::Fused(fused) => !matches!(fused, Fused::Choose { .. }),
+            Op::IntUnary(op, _) => *op != IntUnary::Widen,
+            _ => false,
+        };
+        if !narrow {
+            for v in op.uses() {
+                whole[v.0 as usize] = true;
+            }
+        }
+    }
+    for block in &func.blocks {
+        for v in block.end.targets().flat_map(|t| &t.args) {
+            whole[v.0 as usize] = true;
+        }
+    }
+    let mut from: Vec<_> = (0..n).collect();
+    for (result, op) in insts() {
+        if let (Some(v), Op::IntUnary(op, a)) = (result, op) {
+            let (v, a) = (v.0 as usize, a.0 as usize);
+            let same = match op {
+                IntUnary::Widen => clear[a],
+                IntUnary::Low32 => !whole[v],
+                _ => false,
+            };
+            if same {
+                from[v] = a;
+            }
+        }
+    }
+    let root = |mut i: usize| {
+        while from[i] != i {
+            i = from[i];
+        }
+        i
+    };
+    (0..n).map(root).collect()
 }
 
 /// Blocks in reverse postorder from block 0, the order positions follow:
@@ -633,5 +716,45 @@ mod tests {
             const_loc, dead_loc,
             "constant {c:?} must not be assigned the register written by unused def {dead:?}"
         );
+    }
+    // spec: A64-OPT-6
+    #[test]
+    fn a_value_shares_only_a_register_with_its_bits() {
+        let mut func = Func::default();
+        let head = func.record(empty_record(0x1000));
+        let block = func.block(Some(Head { record: head }));
+        let next = func.block(None);
+        let wide = func.param(block, Type::I64);
+        let narrow = func.param(block, Type::I32);
+        let carried = func.param(next, Type::I32);
+        let mut unary = |op, x| func.push(block, Op::IntUnary(op, x)).unwrap();
+        let read = unary(IntUnary::Low32, wide);
+        let extended = unary(IntUnary::Low32, wide);
+        let passed = unary(IntUnary::Low32, wide);
+        let sum = unary(IntUnary::Not, read);
+        // The low half has the upper one beside it, and clears it here.
+        let cleared = unary(IntUnary::Widen, extended);
+        let same = unary(IntUnary::Widen, sum);
+        let unknown = unary(IntUnary::Widen, narrow);
+        func.end(
+            block,
+            End::Jump(super::super::Target {
+                block: next,
+                args: vec![passed],
+                charge: 0,
+            }),
+        );
+        let shared = repeats(&func);
+        for (v, root) in [
+            (read, wide),
+            (extended, extended),
+            (passed, passed),
+            (cleared, extended),
+            (same, sum),
+            (unknown, unknown),
+            (carried, carried),
+        ] {
+            assert_eq!(shared[v.0 as usize], root.0 as usize, "{v:?}");
+        }
     }
 }

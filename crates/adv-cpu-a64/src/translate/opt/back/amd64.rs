@@ -82,7 +82,7 @@ pub(crate) fn lower_amd64(
     }
     let selected = select::select(func, &[]);
     debug_assert_eq!(verify(&selected), Ok(()));
-    let allocation = alloc::allocate(&selected, alloc::Profile::AMD64, &[]);
+    let allocation = alloc::allocate(&selected, alloc::Profile::amd64(config.recoverable), &[]);
     let mut asm = Asm::new();
     let (words, sites) = loop {
         let mut e = Emitter::new(&selected, &allocation, asm, features);
@@ -232,7 +232,8 @@ impl Emitter<'_> {
                 i += 1;
                 let folded = matches!(op, Op::Test { .. })
                     && result.is_some_and(|v| branch_only[v.0 as usize]);
-                if !folded {
+                let shared = result.is_some_and(|v| allocation.shared[v.0 as usize]);
+                if !folded && !shared {
                     self.op(result, op);
                 }
             }
