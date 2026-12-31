@@ -1001,30 +1001,42 @@ impl GuestAddressSpace {
         Ok(())
     }
 
-    /// Copy between open portions of the native view. Mixed host pages,
-    /// watched writes and sparse mappings require the checked page path.
+    // Mixed host pages, watched writes and sparse mappings require the
+    // checked page path. Validate every chunk before returning a pointer.
     #[cfg(unix)]
-    pub fn try_copy_direct(&mut self, target: u64, source: u64, len: usize) -> bool {
-        let Some(window) = &self.aperture else {
+    fn direct_operand(&self, at: u64, len: usize, access: crate::GuestAccess) -> Option<*mut u8> {
+        let window = self.aperture.as_ref()?;
+        let start = window.offset(GuestVa(at), len)?;
+        let mut pos = start;
+        while pos < start + len {
+            let key = pos & !(CHUNK - 1);
+            let end = (start + len).min(key + CHUNK);
+            let view = window.chunks.get(&key)?.view.direct_fault_view()?;
+            if !view.window_allows(pos - key, end - pos, access) {
+                return None;
+            }
+            pos = end;
+        }
+        Some(window.host.as_ptr().wrapping_add(start))
+    }
+
+    /// Fill an open portion of the native view in one operation.
+    #[cfg(unix)]
+    pub fn try_fill_direct(&mut self, target: u64, value: u8, len: usize) -> bool {
+        let Some(dst) = self.direct_operand(target, len, crate::GuestAccess::Write) else {
             return false;
         };
-        let operand = |at, access| {
-            let start = window.offset(GuestVa(at), len)?;
-            let mut pos = start;
-            while pos < start + len {
-                let key = pos & !(CHUNK - 1);
-                let end = (start + len).min(key + CHUNK);
-                let view = window.chunks.get(&key)?.view.direct_fault_view()?;
-                if !view.window_allows(pos - key, end - pos, access) {
-                    return None;
-                }
-                pos = end;
-            }
-            Some(window.host.as_ptr().wrapping_add(start))
-        };
+        // SAFETY: the exclusive borrow keeps the whole checked span writable.
+        unsafe { std::ptr::write_bytes(dst, value, len) };
+        true
+    }
+
+    /// Copy between open portions of the native view.
+    #[cfg(unix)]
+    pub fn try_copy_direct(&mut self, target: u64, source: u64, len: usize) -> bool {
         let (Some(src), Some(dst)) = (
-            operand(source, crate::GuestAccess::Read),
-            operand(target, crate::GuestAccess::Write),
+            self.direct_operand(source, len, crate::GuestAccess::Read),
+            self.direct_operand(target, len, crate::GuestAccess::Write),
         ) else {
             return false;
         };
@@ -1510,7 +1522,13 @@ mod tests {
         let mut result = [0; 4];
         m.read(middle - 1, &mut result).unwrap();
         assert_eq!(result, [1, 2, 3, 4]);
+        assert!(m.try_fill_direct(middle - 1, 7, PAGE_SIZE));
+        m.read(middle - 1, &mut result).unwrap();
+        assert_eq!(result, [7; 4]);
         m.protect(middle, PAGE, Permissions::default()).unwrap();
+        assert!(!m.try_fill_direct(middle - 1, 0, PAGE_SIZE));
+        m.read(middle - 1, &mut result[..1]).unwrap();
+        assert_eq!(result[0], 7);
         assert!(!m.try_copy_direct(middle - 1, offset, PAGE_SIZE));
         m.unmap(offset + PAGE, len - 2 * PAGE).unwrap();
         m.map_zeroed(offset + PAGE, len - 2 * PAGE, RW).unwrap();

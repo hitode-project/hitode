@@ -114,6 +114,10 @@ fn memmove(memory: &mut Memory64<'_>, [target, source, length, ..]: [u64; 7]) ->
 fn memset(memory: &mut Memory64<'_>, [target, value, length, ..]: [u64; 7]) -> Result<u64, Stop> {
     let length = whole(length)?;
     memory.check(target, length, Access::Write)?;
+    #[cfg(unix)]
+    if length >= PAGE && memory.space.try_fill_direct(target, value as u8, length) {
+        return Ok(target);
+    }
     let filled = [value as u8; PAGE];
     for start in (0..length).step_by(PAGE) {
         let count = (length - start).min(PAGE);
