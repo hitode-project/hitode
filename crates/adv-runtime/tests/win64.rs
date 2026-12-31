@@ -2760,10 +2760,22 @@ mod launch {
             ],
             &[],
         );
+        invoke(
+            &mut a,
+            "NtQueryInformationThread",
+            &[u64::MAX - 1, 12, DATA + 8, 4, 0],
+            &[],
+        );
         invoke(&mut a, "NtSuspendThread", &[DATA, 0], &[0]);
         invoke(&mut a, "NtYieldExecution", &[], &[]);
         invoke(&mut a, "NtTerminateThread", &[DATA, 0], &[0]);
         invoke(&mut a, "NtYieldExecution", &[], &[]);
+        invoke(
+            &mut a,
+            "NtQueryInformationThread",
+            &[u64::MAX - 1, 12, DATA + 12, 4, 0],
+            &[],
+        );
         a.mov(eax, 93).unwrap();
         a.add(rsp, 104).unwrap();
         a.ret().unwrap();
@@ -2776,6 +2788,8 @@ mod launch {
             .set_execution_budget(Some(Duration::from_secs(2)));
         let stop = session.run();
         assert!(matches!(stop, Stop::Exited(93)), "{stop:?}");
+        assert_eq!(word(&session.machine, DATA + 8), 0);
+        assert_eq!(word(&session.machine, DATA + 12), 1);
         assert_eq!(session.thread_count(), 0);
         assert_eq!(session.interpreter_fallbacks(), 0);
     }

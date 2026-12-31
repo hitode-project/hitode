@@ -97,12 +97,12 @@ The token integrity query returns Wine's fixed high mandatory label.
 
 ### NT-PROC-1 Registry hive operations
 
-**Rule**: Registry rename, transacted opens, and hive operations MUST follow Wine's argument checks and server requests. Hive files MUST use the guest's file handles.
+**Rule**: Registry rename, change notifications, transacted opens, and hive operations MUST follow Wine's argument checks and server requests. Hive files MUST use the guest's file handles.
 **Verification**: Test
 
 ### NT-PROC-2 Process and thread operations
 
-**Rule**: Process enumeration, session queries, `ThreadZeroTlsCell`, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
+**Rule**: Process enumeration, session queries, `ThreadAmILastThread`, `ThreadZeroTlsCell`, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
 **Verification**: Test
 
 `ThreadZeroTlsCell` (class 10) on the current thread clears the selected TLS slot in every live thread of the process.

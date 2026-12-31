@@ -474,7 +474,7 @@ pub(super) fn service(
             return shared(process, env, mem);
         }
         "NtQueryObject" if matches!(class, 0 | 4) => return shared(process, env, mem),
-        "NtQueryInformationThread" if matches!(class, 1 | 14 | 16 | 17) => {
+        "NtQueryInformationThread" if matches!(class, 1 | 12 | 14 | 16 | 17) => {
             return shared(process, env, mem);
         }
         "NtQueryInformationProcess" if matches!(class, 4 | 12 | 18 | 22 | 24 | 31 | 34) => {
