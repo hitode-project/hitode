@@ -1297,8 +1297,97 @@ pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+fn is_reference_save_dir_name(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    if lower.contains("100%")
+        || lower.contains("全cg")
+        || lower.contains("全回想")
+        || lower.contains("全剧情")
+        || lower.contains("全劇情")
+        || lower.contains("全结局")
+        || lower.contains("全結局")
+        || lower.contains("全解锁")
+        || lower.contains("全解鎖")
+        || lower.contains("全收集")
+        || lower.contains("全通")
+        || lower.contains("全開放")
+        || lower.contains("全解放")
+        || lower.contains("通关")
+        || lower.contains("通關")
+        || lower.contains("完美")
+        || lower.contains("回想")
+        || lower.contains("攻略")
+        || lower.contains("特典")
+        || lower.contains("福利")
+        || lower.contains("备份")
+        || lower.contains("備份")
+        || lower.contains("原版")
+        || lower.contains("初始")
+        || lower.contains("参考")
+        || lower.contains("參考")
+        || lower.contains("赠品")
+        || lower.contains("贈品")
+        || lower.contains("附带")
+        || lower.contains("附帶")
+        || lower.contains("附赠")
+        || lower.contains("附贈")
+        || lower.contains("クリア")
+        || lower.contains("コンプ")
+        || lower.contains("おまけ")
+        || lower.contains("オマケ")
+        || lower.contains("バックアップ")
+        || lower.contains("予備")
+        || lower.contains("初期")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            matches!(
+                token,
+                "cg" | "allcg"
+                    | "fullcg"
+                    | "cgsave"
+                    | "cgsaves"
+                    | "allcgsave"
+                    | "fullcgsave"
+                    | "backup"
+                    | "backups"
+                    | "bak"
+                    | "backupsave"
+                    | "savebackup"
+                    | "savebak"
+                    | "clear"
+                    | "cleared"
+                    | "clearsave"
+                    | "complete"
+                    | "completed"
+                    | "completesave"
+                    | "fullsave"
+                    | "omake"
+                    | "bonus"
+                    | "extra"
+                    | "gallery"
+                    | "unlock"
+                    | "unlocked"
+                    | "100pct"
+                    | "100percent"
+                    | "old"
+                    | "oldsave"
+                    | "saveold"
+                    | "orig"
+                    | "original"
+            )
+        })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
 pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
     let leaf = name.rsplit('/').next().unwrap_or(name);
+    if is_reference_save_dir_name(leaf) {
+        return false;
+    }
     if leaf.contains("存档") || leaf.contains("存檔") || leaf.contains("セーブ") {
         return true;
     }
@@ -3323,6 +3412,24 @@ mod tests {
         fs::create_dir_all(game_dir.join("SaveData")).unwrap();
         fs::write(game_dir.join("demo_inst.xml"), "<xml/>").unwrap();
         fs::create_dir_all(drive_c.join("users/player/AppData/Roaming/SilkysPlus/demo")).unwrap();
+
+        // Populated bonus/reference CG save folders must never be probed or
+        // shadow an empty real `SaveData` folder.
+        for ignored in [
+            "全CG存档",
+            "通关存档",
+            "allcg_save",
+            "savedata_backup",
+            "クリアセーブ",
+        ] {
+            let dir = game_dir.join(ignored);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("slot01.sav"), b"bonus").unwrap();
+        }
+        assert!(is_known_save_dir_name("汉化存档"));
+        assert!(is_known_save_dir_name("Documents/Studio/Clear/savedata"));
+        assert!(!is_known_save_dir_name("全CG存档"));
+        assert!(!is_known_save_dir_name("FullCG_SaveData"));
 
         let probed = static_candidates(&game_dir, "demo.exe", &drive_c, 42);
         assert_eq!(probed.len(), 2);

@@ -1085,11 +1085,102 @@ fn is_transient_noise_ext(ext: &str) -> bool {
     )
 }
 
+/// Reference, full-CG, clear and backup save folders distributed beside a game
+/// are not active engine save directories and should not be auto-probed or
+/// auto-rolled up by name alone.
+fn is_reference_save_dir_name(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    if lower.contains("100%")
+        || lower.contains("全cg")
+        || lower.contains("全回想")
+        || lower.contains("全剧情")
+        || lower.contains("全劇情")
+        || lower.contains("全结局")
+        || lower.contains("全結局")
+        || lower.contains("全解锁")
+        || lower.contains("全解鎖")
+        || lower.contains("全收集")
+        || lower.contains("全通")
+        || lower.contains("全開放")
+        || lower.contains("全解放")
+        || lower.contains("通关")
+        || lower.contains("通關")
+        || lower.contains("完美")
+        || lower.contains("回想")
+        || lower.contains("攻略")
+        || lower.contains("特典")
+        || lower.contains("福利")
+        || lower.contains("备份")
+        || lower.contains("備份")
+        || lower.contains("原版")
+        || lower.contains("初始")
+        || lower.contains("参考")
+        || lower.contains("參考")
+        || lower.contains("赠品")
+        || lower.contains("贈品")
+        || lower.contains("附带")
+        || lower.contains("附帶")
+        || lower.contains("附赠")
+        || lower.contains("附贈")
+        || lower.contains("クリア")
+        || lower.contains("コンプ")
+        || lower.contains("おまけ")
+        || lower.contains("オマケ")
+        || lower.contains("バックアップ")
+        || lower.contains("予備")
+        || lower.contains("初期")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            matches!(
+                token,
+                "cg" | "allcg"
+                    | "fullcg"
+                    | "cgsave"
+                    | "cgsaves"
+                    | "allcgsave"
+                    | "fullcgsave"
+                    | "backup"
+                    | "backups"
+                    | "bak"
+                    | "backupsave"
+                    | "savebackup"
+                    | "savebak"
+                    | "clear"
+                    | "cleared"
+                    | "clearsave"
+                    | "complete"
+                    | "completed"
+                    | "completesave"
+                    | "fullsave"
+                    | "omake"
+                    | "bonus"
+                    | "extra"
+                    | "gallery"
+                    | "unlock"
+                    | "unlocked"
+                    | "100pct"
+                    | "100percent"
+                    | "old"
+                    | "oldsave"
+                    | "saveold"
+                    | "orig"
+                    | "original"
+            )
+        })
+}
+
 /// Returns `true` when the leaf directory name unambiguously denotes a save
 /// folder (e.g. `savedata`, `savedatacn`, `save_cn`, `svdata`, `userdata`,
 /// `krkr_savedata`, `存档`, `セーブデータ`).
 pub fn is_known_save_dir_name(rel_dir: &str) -> bool {
     let leaf = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
+    if is_reference_save_dir_name(leaf) {
+        return false;
+    }
     if leaf.contains("存档") || leaf.contains("存檔") || leaf.contains("セーブ") {
         return true;
     }
@@ -2453,6 +2544,19 @@ mod tests {
         assert!(!is_known_save_dir_name("saving"));
         assert!(!is_known_save_dir_name("savior"));
         assert!(!is_known_save_dir_name("canvas"));
+        assert!(!is_known_save_dir_name("全CG存档"));
+        assert!(!is_known_save_dir_name("全cg存檔"));
+        assert!(!is_known_save_dir_name("通关存档"));
+        assert!(!is_known_save_dir_name("完美存档"));
+        assert!(!is_known_save_dir_name("100%存档"));
+        assert!(!is_known_save_dir_name("备份存档"));
+        assert!(!is_known_save_dir_name("クリアセーブ"));
+        assert!(!is_known_save_dir_name("バックアップセーブ"));
+        assert!(!is_known_save_dir_name("allcg_save"));
+        assert!(!is_known_save_dir_name("FullCG_SaveData"));
+        assert!(!is_known_save_dir_name("savedata_backup"));
+        assert!(!is_known_save_dir_name("save_bak"));
+        assert!(is_known_save_dir_name("Documents/Studio/Clear/savedata"));
 
         let root = unique_dir("savedatacn");
         let game = root.join("game");

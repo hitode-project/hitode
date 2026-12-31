@@ -933,7 +933,7 @@ Try existing permissions and observers first. After access denial, request Windo
 
 During local discovery, a layout can suggest grouping a directory only if all its files were independently observed. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. The observer MUST leave newly discovered registry keys for local review.
 
-New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. Vendor names alone MUST NOT exclude saves inside the game folder. This filter does not revoke manual permissions.
+New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. Vendor names alone MUST NOT exclude saves inside the game folder. Static probes and name-based grouping MUST skip reference, full-CG, clear and backup save folders by default. This filter does not revoke manual permissions.
 
 A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 
