@@ -698,6 +698,7 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 
 - It runs on the game's prefix, discs and program folder, or with no program folder, as a disc's setup does.
 - It starts in its image's directory unless another is given.
+- On a Win64 prefix its image can be a 64-bit one on any drive, a disc included.
 - A host image in the program folder or on drive C: keeps that path; any other takes the next free drive letter.
 - Asked for output, it receives standard output and error, with empty input.
 
@@ -714,7 +715,7 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 
 ### WINE-SES-14 Installed programs
 
-**Rule**: A host MUST list the programs whose uninstall entries on the prefix name a folder on drive C:, with that folder on the host. The folder MUST come from `InstallLocation`, else `DisplayIcon`, else `UninstallString`. Drive C: itself, its Windows folder and `C:\Program Files` MUST NOT be listed as a program's folder.
+**Rule**: A host MUST list the programs whose uninstall entries on the prefix name a folder on drive C:, with that folder on the host. The folder MUST come from `InstallLocation`, else `DisplayIcon`, else `UninstallString`. Drive C: itself, its Windows folder and its `Program Files` folders MUST NOT be listed as a program's folder.
 **Verification**: Test
 
 > Note: A setup told to install outside the chosen folder leaves its game elsewhere on drive C:, and its uninstall entry says where.
@@ -723,6 +724,8 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 
 **Rule**: With a chosen install folder, a new folder at the root of drive C: MUST lie in that folder. It MUST keep its `C:\` path in later sessions, for opens and for the names handles report. Wine's folders and names the prefix already holds at that root MUST stay in the prefix.
 **Verification**: Test
+
+The chosen folder itself is `C:\Program Files`. On a Win64 prefix, 32-bit setups install to `C:\Program Files (x86)`, which is the folder of that name inside the chosen one.
 
 > Note: Some setups install to a fixed folder at the root of the Windows drive instead of Program Files.
 

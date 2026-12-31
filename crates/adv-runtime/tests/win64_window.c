@@ -4,7 +4,8 @@
 #ifdef PROBE_D3D9
 #include <d3d9.h>
 
-static int present(HWND hwnd)
+/* With `keep` the device goes on showing the frame. */
+static int present(HWND hwnd, D3DCOLOR color, BOOL keep)
 {
     IDirect3D9 *api = Direct3DCreate9(D3D_SDK_VERSION);
     IDirect3DDevice9 *device;
@@ -17,12 +18,28 @@ static int present(HWND hwnd)
     if (!api) return 11;
     if (FAILED(IDirect3D9_CreateDevice(api, 0, D3DDEVTYPE_HAL, hwnd,
                D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device))) return 12;
-    if (FAILED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET,
-                                     D3DCOLOR_XRGB(165, 29, 103), 1, 0))) return 13;
+    if (FAILED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, color, 1, 0))) return 13;
     if (FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 14;
+    if (keep) return 0;
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(api);
     return 0;
+}
+
+/* Direct3D draws both windows before anything else does, one over the other. */
+static int unpainted(void)
+{
+    WNDCLASSW cls = { .lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL),
+                      .lpszClassName = L"Unpainted" };
+    if (!RegisterClassW(&cls)) return 1;
+    HWND base = CreateWindowW(cls.lpszClassName, L"Base", WS_POPUP | WS_VISIBLE,
+                              20, 30, 320, 200, NULL, NULL, cls.hInstance, NULL);
+    int result = present(base, D3DCOLOR_XRGB(165, 29, 103), TRUE);
+    if (result) return result;
+    HWND over = CreateWindowW(cls.lpszClassName, L"Over", WS_POPUP | WS_VISIBLE,
+                              60, 60, 100, 80, base, NULL, cls.hInstance, NULL);
+    result = present(over, D3DCOLOR_XRGB(12, 200, 90), TRUE);
+    return result ? 20 + result : 0;
 }
 #endif
 
@@ -64,6 +81,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 
 int main(int argc, char **argv)
 {
+#ifdef PROBE_D3D9
+    if (argc == 2 && !strcmp(argv[1], "unpainted")) return unpainted();
+#endif
     /* After launcher handoff, keep a windowless helper alive past WM_QUIT. */
     if (argc == 3) {
         WCHAR path[MAX_PATH], command[] = L"window.exe hidden";
@@ -117,7 +137,7 @@ int main(int argc, char **argv)
     }
     if (received != 15) return 4;
 #ifdef PROBE_D3D9
-    return present(hwnd);
+    return present(hwnd, D3DCOLOR_XRGB(165, 29, 103), FALSE);
 #else
     return 0;
 #endif

@@ -635,7 +635,7 @@ impl Session64 {
             }
             let mut next = None;
             let mut services = self.services.borrow_mut();
-            serve(&mut services)?;
+            driver::lend_machine(&mut self.machine.vm, &mut services, serve)?;
             server::run(&mut service_env(&mut services, self.current as u32));
             drop(services);
             self.signals()?;

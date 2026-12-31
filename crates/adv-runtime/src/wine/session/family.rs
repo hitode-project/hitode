@@ -126,19 +126,7 @@ impl Factory<'_> {
         machine.ext.insert(shared.clone());
         if let Some(workers) = workers {
             let mounts = machine.ext.get::<adv_nt::file::volume::Mounts>();
-            let devices = c.prefix.join("dosdevices");
-            let name = format!(r"\??\{image}").encode_utf16().collect::<Vec<_>>();
-            let lookup = mounts
-                .lookup(&devices, &name)
-                .unwrap_or_else(|| adv_nt::path::lookup(&devices, &name));
-            let Ok(adv_nt::path::Lookup::Found(path)) = lookup else {
-                return Err(format!("cannot open child image {image}"));
-            };
-            let file = std::fs::File::open(mounts.replacement(&path).unwrap_or(path))
-                .map_err(|e| e.to_string())?;
-            let bytes =
-                adv_nt::file::volume::read_all(mounts, std::os::fd::AsRawFd::as_raw_fd(&file))
-                    .map_err(|e| e.to_string())?;
+            let bytes = files::read_image(mounts, &c.prefix, &image)?;
             let mut session = Box::new(Host::native_process(
                 &config,
                 &c.drive,

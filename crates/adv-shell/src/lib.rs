@@ -14,7 +14,7 @@ pub use adv_device::android_asset;
 pub use arch::{
     GuestArch, MISSING_WINE_X64, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute,
     WIN64_DIST_MANIFEST_PATH, check_win64_wine_dist, inspect_pe_bytes, inspect_pe_file,
-    route_target,
+    launch_arch, route_target,
 };
 pub use code_cache::{
     CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,
@@ -40,7 +40,8 @@ pub use adv_runtime::wine::session::{
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
     find_ci_child, game_fonts, is_known_save_dir_name, is_rollup_save_dir_name,
     is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
-    prefix_fonts, server_started as wine_server_started, validate_save_registry_root,
+    prefix_fonts, server_installation as wine_server_installation,
+    server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use adv_runtime::{check_sound_bank, system_font_families};
@@ -1006,7 +1007,7 @@ fn debug_hotkey(keys: &adv_sync::input::KeyState, message: u32, key: u32) -> boo
 
 /// What `info` reports about this session; fixed for its lifetime.
 fn debug_info(options: &Options, windowed: bool) -> String {
-    let guest_arch = arch::inspect_target_arch(options).map_or("unknown", GuestArch::as_str);
+    let guest_arch = arch::launch_arch(options).map_or("unknown", GuestArch::as_str);
     format!(
         "pid={}\nstack={}\nbuild={}\nplatform={}-{}\nguest_arch={}\nmedia={}\ngpu={}\nwindow={}\nexe={}\ndata_dir={}\nstarted_unix_us={}",
         std::process::id(),
@@ -1666,7 +1667,9 @@ fn write_report(path: &std::path::Path, report: &str, cpu: &impl Engine) -> Resu
     cpu.write_report_extras(path)
 }
 
-fn run(options: Options) -> Result<u8, String> {
+/// Runs `options` on this thread, as the command-line shell does, and returns
+/// the program's exit code. A process can serve only one Wine prefix.
+pub fn run(options: Options) -> Result<u8, String> {
     if options.frame_budget && !options.headless {
         return Err("--frame-budget requires headless execution".into());
     }

@@ -9,6 +9,13 @@ pub struct Host {
     pub(super) fonts: fonts::Catalog,
 }
 
+/// The installation that this process's Wine server runs, once it does.
+static INSTALLATION: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn server_installation() -> Option<&'static Path> {
+    INSTALLATION.get().map(PathBuf::as_path)
+}
+
 struct Binding {
     prefix: PathBuf,
     dist: PathBuf,
@@ -83,17 +90,31 @@ impl Host {
             return Err("AMD64 requires both x86_64-windows and i386-windows Wine modules".into());
         }
         let exe = match options.program.as_ref().map(|program| &program.image) {
-            Some(Image::Host(path)) => path.as_path(),
-            Some(Image::Guest(_)) => return Err("AMD64 startup requires a host image".into()),
-            None => config.exe.ok_or("missing AMD64 executable")?,
+            Some(Image::Host(path)) => Some(path.as_path()),
+            Some(Image::Guest(_)) => None,
+            None => Some(config.exe.ok_or("missing AMD64 executable")?),
         };
-        let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        // One of Wine's own programs may not have its contents yet.
+        let host_bytes = exe
+            .map(|exe| {
+                let mut bytes = Vec::new();
+                adv_nt::file::bundled::open(exe)
+                    .and_then(|mut file| std::io::Read::read_to_end(&mut file, &mut bytes))
+                    .map(|_| bytes)
+                    .map_err(|e| format!("{}: {e}", exe.display()))
+            })
+            .transpose()?;
         let (prefix, drive, lock) = self.prefix(config)?;
         if prefix_arch(&prefix)? != PrefixArch::Win64 {
             return Err("AMD64 requires a #arch=win64 prefix".into());
         }
         let (mut lease, socket, mut clock) = self.boot_server(config, &prefix, &drive, lock)?;
         let prepared = files::prepare(config, &options, &prefix)?;
+        let bytes = match host_bytes {
+            Some(bytes) => bytes,
+            // A guest path names a program on a disc or in the prefix.
+            None => files::read_image(&prepared.mounts, &prefix, &prepared.image)?,
+        };
         lease.0.driver.borrow_mut().mounts = prepared.mounts.clone();
         clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
         let (connection, first) = Connection::connect(&socket, &mut lease.0, Time::now(&mut clock))
@@ -812,6 +833,7 @@ impl Host {
             )
             .map_err(|e| e.to_string())?;
             server.keep_alive();
+            let _ = INSTALLATION.set(config.dist.to_owned());
             let input = server.input_generation();
             self.binding = Some(Binding {
                 prefix: config.prefix.to_owned(),

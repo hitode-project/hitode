@@ -18,6 +18,7 @@ pub(crate) mod bridge;
 mod lens;
 mod realm;
 
+pub use bridge::{CallerMemory, caller_memory};
 #[cfg(feature = "gpu")]
 pub(crate) use realm::has_ended;
 pub use realm::reserve_realm;

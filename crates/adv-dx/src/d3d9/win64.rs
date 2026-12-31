@@ -392,7 +392,10 @@ fn present_device(
     match regions(call, named) {
         Ok(regions) => {
             let window = Handle(handle(window));
-            present_with_flags(&mut call.env(), key(this), regions, window, flags)
+            // Showing the window may take pixels GDI drew in the caller's memory.
+            bridge::with_storage(call, |env| {
+                present_with_flags(env, key(this), regions, window, flags)
+            })
         }
         Err(code) => Outcome::Return(code),
     }
@@ -445,7 +448,9 @@ fn present_chain(
     match regions(call, (source, destination, dirty)) {
         Ok(regions) => {
             let window = Handle(handle(window));
-            swapchain::present_regions(&mut call.env(), key(this), regions, window, flags)
+            bridge::with_storage(call, |env| {
+                swapchain::present_regions(env, key(this), regions, window, flags)
+            })
         }
         Err(code) => Outcome::Return(code),
     }

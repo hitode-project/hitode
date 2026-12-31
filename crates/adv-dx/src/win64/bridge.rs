@@ -90,7 +90,18 @@ struct Bridge {
     aside: Vec<(u32, Frame, Rest)>,
     next_aside: u32,
     /// What stands in for the caller's address space while a [`Lens`] has it.
-    spare: Option<GuestAddressSpace>,
+    spare: Option<CallerMemory>,
+    /// The caller's address space meanwhile.
+    caller: Option<CallerMemory>,
+}
+
+/// The address space of a call's process while its handler runs. Borrow it for
+/// one access at a time: the handler's own accesses do so too.
+pub type CallerMemory = Rc<RefCell<GuestAddressSpace>>;
+
+/// The caller's address space, while a handler has the machine.
+pub fn caller_memory(ext: &Ext) -> Option<CallerMemory> {
+    ext.try_get::<Bridge>()?.caller.clone()
 }
 
 impl Bridge {
@@ -277,7 +288,7 @@ fn stack(host: &mut dyn Host) -> Stack {
 struct Lending<'a> {
     host: &'a mut dyn Host,
     realm: &'a Realm,
-    space: Option<GuestAddressSpace>,
+    space: CallerMemory,
     esp: u32,
     /// The context whose stack bounds wait here.
     context: usize,
@@ -289,9 +300,10 @@ impl<'a> Lending<'a> {
     fn new(host: &'a mut dyn Host, realm: &'a Realm, esp: Option<u32>) -> Self {
         let bridge = host.env().ext.get_or_default::<Bridge>();
         let arena = bridge.arena;
-        let spare = bridge.spare.take();
-        let spare = spare.unwrap_or_else(|| GuestAddressSpace::new(0));
-        let space = Some(std::mem::replace(host.invocation().space, spare));
+        let space = bridge.spare.take();
+        let space = space.unwrap_or_else(|| Rc::new(RefCell::new(GuestAddressSpace::new(0))));
+        bridge.caller = Some(space.clone());
+        std::mem::swap(host.invocation().space, &mut *space.borrow_mut());
         let env = host.env();
         let saved = env.cpu.reg(Reg::Esp);
         let mut lending = Self {
@@ -327,9 +339,9 @@ impl Drop for Lending<'_> {
         self.host.env().cpu.set_reg(Reg::Esp, self.esp);
         self.exchange();
         self.realm.seeing.set(self.seeing);
-        let space = self.space.take().unwrap();
-        let spare = std::mem::replace(self.host.invocation().space, space);
-        self.host.env().ext.get_mut::<Bridge>().spare = Some(spare);
+        std::mem::swap(self.host.invocation().space, &mut *self.space.borrow_mut());
+        let bridge = self.host.env().ext.get_mut::<Bridge>();
+        bridge.spare = bridge.caller.take();
     }
 }
 
@@ -346,7 +358,7 @@ fn on_stack<T>(
     let env = host.env();
     let mut lens = Lens {
         inner: env.cpu,
-        space: space.as_mut().unwrap(),
+        space,
         windows,
         realm,
     };
@@ -376,7 +388,7 @@ pub(crate) fn beside_storage<T>(call: &mut Call<'_>, body: impl FnOnce(&mut Env<
 }
 
 /// Run `body` with the storage in reach that the caller has mapped, for entries
-/// that map or unmap some.
+/// that map or unmap some, and with [`caller_memory`], for those that present.
 pub(crate) fn with_storage<T>(call: &mut Call<'_>, body: impl FnOnce(&mut Env<'_>) -> T) -> T {
     let (realm, thunk) = {
         let env = call.env();

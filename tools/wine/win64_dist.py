@@ -5,10 +5,11 @@ or pack its Win64 layer for the launcher to download."""
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
-import io
 import json
 import lzma
+import os
 import re
 import stat
 import struct
@@ -18,6 +19,10 @@ import tempfile
 from pathlib import Path
 
 PINS = Path(__file__).resolve().parent.parent / "release" / "wine.json"
+# Which modules a session may need at once: the same for both halves of Wine.
+LAYOUT = (
+    Path(__file__).resolve().parents[2] / "apps/adv-launcher/src-tauri/build/layout.rs"
+)
 WINDOWS64 = "lib/wine/x86_64-windows"
 WINDOWS = WINDOWS64
 WINDOWS32 = "lib/wine/i386-windows"
@@ -34,6 +39,16 @@ MANIFEST = "win64-dist.json"
 # else of a unified distribution is already bundled with the player.
 X64_LAYER = (WINDOWS64, UNIX64, f"{IDENTITY}/x86_64-windows", PREFIX_TEMPLATE)
 X64_MANIFEST = f"{MANIFEST_DIR}/wine-x64.json"
+# Opening a deferred module decodes its block up to that module.
+X64_BLOCK_BYTES = 8 << 20
+# Versions of the same library, which compress to little when they share a block.
+X64_FAMILIES = (
+    r"d3dx9_",
+    r"d3dx1[01]|d3dcompiler_|d3dcsx",
+    r"msvc|vcruntime|concrt|vcomp|atl",
+    r"xaudio|xact|x3daudio|xapofx",
+    r"msxml|mshtml|ieframe|jscript|vbscript|wininet|urlmon|iertutil|inetc",
+)
 PE_EXTENSIONS = {
     ".acm",
     ".ax",
@@ -447,10 +462,122 @@ def folders(root: Path, folder: Path):
             yield from folders(root, path)
 
 
+def pinned_roots() -> set[str]:
+    """The modules that the launcher unpacks at once of the bundled half."""
+    text = LAYOUT.read_text(encoding="utf-8")
+    roots = set()
+    for name in ("CORE", "SHELL", "FRONTS", "INTERACTIVE", "ORIGINALS"):
+        found = re.search(rf'^const {name}: &str =\s*"([^"]+)";', text, re.MULTILINE)
+        if found is None:
+            raise ValueError(f"{LAYOUT.name}: no {name} modules")
+        roots.update(found.group(1).split())
+    return roots
+
+
+def pe_imports(data: bytes) -> list[str]:
+    """The lowercase names of the DLLs a PE32+ image imports at load time."""
+    try:
+        header = struct.unpack_from("<I", data, 60)[0]
+        sections, optional = struct.unpack_from("<H12xH", data, header + 6)
+        if struct.unpack_from("<H", data, header + 24)[0] != 0x020B:
+            return []
+        directories, _, _, table = struct.unpack_from("<IIII", data, header + 24 + 108)
+        if directories < 2 or table == 0:
+            return []
+        spans = [
+            struct.unpack_from("<IIII", data, header + 24 + optional + 40 * i + 8)
+            for i in range(sections)
+        ]
+
+        def offset(rva: int) -> int:
+            for virtual, start, size, raw in spans:
+                if start <= rva < start + max(virtual, size):
+                    return rva - start + raw
+            raise ValueError("an import outside the image")
+
+        names = []
+        at = offset(table)
+        while name := struct.unpack_from("<I", data, at + 12)[0]:
+            start = offset(name)
+            names.append(data[start : data.index(b"\0", start)].decode("ascii").lower())
+            at += 20
+        return names
+    except struct.error as error:
+        raise ValueError(f"damaged import table: {error}") from None
+
+
+def closure(roots, deps: list[list[int]]) -> set[int]:
+    todo, found = list(roots), set()
+    while todo:
+        index = todo.pop()
+        if index not in found:
+            found.add(index)
+            todo.extend(deps[index])
+    return found
+
+
+def x64_layout(root: Path, files: list[dict]) -> tuple[list[dict], list[list[int]]]:
+    """Mark what must be readable before the first program starts, and group the
+    files into blocks that decode on their own."""
+    modules = {
+        row["path"].removeprefix(f"{WINDOWS64}/").lower(): index
+        for index, row in enumerate(files)
+        if row["path"].startswith(f"{WINDOWS64}/")
+    }
+    deps: list[list[int]] = [[] for _ in files]
+    for index in modules.values():
+        path = root / files[index]["path"]
+        if path.suffix.lower() in PE_EXTENSIONS:
+            try:
+                names = pe_imports(path.read_bytes())
+            except ValueError as error:
+                raise ValueError(f"{files[index]['path']}: {error}") from None
+            deps[index] = sorted({modules[name] for name in names if name in modules})
+    # Hosts read everything but the modules directly.
+    pinned = set(range(len(files))) - set(modules.values())
+    pinned |= closure((modules[name] for name in pinned_roots() if name in modules), deps)
+    votes = [0] * len(files)
+    for index in modules.values():
+        for used in closure([index], deps):
+            votes[used] += 1
+
+    def family(index: int) -> tuple:
+        path = Path(files[index]["path"])
+        name = path.name.lower()
+        kinds = (i for i, start in enumerate(X64_FAMILIES) if re.match(start, name))
+        return (
+            index not in pinned,
+            path.parts[:3],
+            path.suffix.lower() != ".dll",
+            next(kinds, len(X64_FAMILIES)) if index not in pinned else 0,
+        )
+
+    # Within a block, what many modules need comes first.
+    order = sorted(range(len(files)), key=lambda i: (family(i), -votes[i], files[i]["path"]))
+    blocks: list[list[int]] = []
+    group, size = None, 0
+    for index in order:
+        length = files[index]["bytes"]
+        if family(index) != group or size + length > X64_BLOCK_BYTES:
+            blocks.append([])
+            group, size = family(index), 0
+        blocks[-1].append(index)
+        size += length
+    rows = [
+        {**row, "pinned": index in pinned, "deps": deps[index]}
+        for index, row in enumerate(files)
+    ]
+    return rows, blocks
+
+
 def pack_x64(root: Path, record: dict, output: Path) -> Path:
     """Pack the Win64 layer of a unified distribution whose manifest lists that
     layer as it is; files elsewhere, such as an added Wine Mono, do not matter.
-    The same files give the same archive, whatever their times, owners and modes."""
+    The same files give the same archive, whatever their times, owners and modes.
+
+    The archive is a tar file in several xz streams. The first stream holds the
+    manifest and the folders, each further one whole members, so the launcher
+    can unpack one block without the others."""
     output = output.resolve(strict=True)
     if output == root or root in output.parents:
         raise ValueError("write the archive outside the distribution")
@@ -458,54 +585,84 @@ def pack_x64(root: Path, record: dict, output: Path) -> Path:
         raise ValueError("pack-x64 needs a unified distribution with a prefix template")
     layer = [directory(root, name) for name in X64_LAYER]
     prefixes = tuple(f"{name}/" for name in X64_LAYER)
+
     def layered(record: dict) -> dict:
         files = [row for row in record["files"] if row["path"].startswith(prefixes)]
         return {**record, "files": files}
 
     record = layered(record)
     same_record(layered(saved_manifest(root)), record)
-    files = record["files"]
-    manifest = {
-        "schema": 1,
-        "component": "wine-x64",
-        "wine": record["wine"],
-        "source_archive_sha256": record["source_archive_sha256"],
-        "files": files,
-    }
+    files, blocks = x64_layout(root, record["files"])
     names = {path.relative_to(root).as_posix() for top in layer for path in folders(root, top)}
     for name in X64_LAYER:
         names.update(parent.as_posix() for parent in Path(name).parents if parent.name)
 
-    archive = output / f"hitode-wine-x64-{record['wine']}.tar.xz"
-
-    def member(name: str, kind: bytes, size: int = 0) -> tarfile.TarInfo:
+    def member(name: str, kind: bytes, data: bytes = b"") -> bytes:
         info = tarfile.TarInfo(name)
         info.type = kind
-        info.size = size
+        info.size = len(data)
         info.mode = 0o755 if kind == tarfile.DIRTYPE else 0o644
-        return info
+        # One header block for each member, which a longer format does not keep.
+        return info.tobuf(tarfile.USTAR_FORMAT) + data + bytes(-len(data) % tarfile.BLOCKSIZE)
 
-    # The branch filter makes x86 calls to one target look alike.
-    filters = [
-        {"id": lzma.FILTER_X86},
-        {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME},
-    ]
+    def compress(data: bytes) -> bytes:
+        # The branch filter makes x86 calls to one target look alike.
+        filters = [
+            {"id": lzma.FILTER_X86},
+            {
+                "id": lzma.FILTER_LZMA2,
+                "preset": 9 | lzma.PRESET_EXTREME,
+                "dict_size": min(max(len(data), 1 << 16), 8 << 20),
+            },
+        ]
+        return lzma.compress(data, check=lzma.CHECK_CRC64, filters=filters)
+
+    def block(indices: list[int]) -> bytes:
+        members = []
+        for index in indices:
+            row = files[index]
+            data = (root / row["path"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                raise ValueError(f"{row['path']}: changed while packing")
+            members.append(member(row["path"], tarfile.REGTYPE, data))
+        if indices is blocks[-1]:
+            members.append(bytes(2 * tarfile.BLOCKSIZE))
+        return compress(b"".join(members))
+
+    archive = output / f"hitode-wine-x64-{record['wine']}.tar.xz"
     with tempfile.NamedTemporaryFile(dir=output, prefix=".wine-x64-", delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            with (
-                lzma.open(stream, "wb", check=lzma.CHECK_CRC64, filters=filters) as packed,
-                tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as tar,
-            ):
-                for name in sorted(names):
-                    tar.addfile(member(name, tarfile.DIRTYPE))
-                text = (json.dumps(manifest, indent=2) + "\n").encode()
-                tar.addfile(member(X64_MANIFEST, tarfile.REGTYPE, len(text)), io.BytesIO(text))
-                for row in files:
-                    data = (root / row["path"]).read_bytes()
-                    if hashlib.sha256(data).hexdigest() != row["sha256"]:
-                        raise ValueError(f"{row['path']}: changed while packing")
-                    tar.addfile(member(row["path"], tarfile.REGTYPE, len(data)), io.BytesIO(data))
+            # Each block needs about 100 MiB to compress.
+            with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+                packed = list(pool.map(block, blocks))
+            ranges, start = [], 0
+            for indices, data in zip(blocks, packed):
+                ranges.append(
+                    {
+                        "start": start,
+                        "bytes": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "files": indices,
+                    }
+                )
+                start += len(data)
+            manifest = {
+                "schema": 2,
+                "component": "wine-x64",
+                "wine": record["wine"],
+                "source_archive_sha256": record["source_archive_sha256"],
+                "folders": sorted(names),
+                "files": files,
+                # Where each block starts, counted from the end of this stream.
+                "blocks": ranges,
+            }
+            text = (json.dumps(manifest, separators=(",", ":")) + "\n").encode()
+            head = [member(X64_MANIFEST, tarfile.REGTYPE, text)]
+            head.extend(member(name, tarfile.DIRTYPE) for name in sorted(names))
+            stream.write(compress(b"".join(head)))
+            for data in packed:
+                stream.write(data)
             stream.close()
             temporary.chmod(0o644)
             temporary.replace(archive)

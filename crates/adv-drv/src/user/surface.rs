@@ -1264,6 +1264,7 @@ mod tests {
         }
         m.ext.insert(crate::Provider {
             memory,
+            caller: |_| None,
             completed: |_, _| None,
         });
         m.ext
@@ -1350,6 +1351,7 @@ mod tests {
         m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
         m.ext.insert(crate::Provider {
             memory,
+            caller: |_| None,
             completed: |_, _| None,
         });
         let mut frames = adv_device::surface::PresentedFrames::new();
@@ -1477,6 +1479,7 @@ mod tests {
         m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
         m.ext.insert(crate::Provider {
             memory,
+            caller: |_| None,
             completed: |_, _| None,
         });
         let mut store = SurfaceStore::new(4, 2, 0x500000, 65536, Snapshot::default()).unwrap();
@@ -1637,6 +1640,7 @@ mod tests {
         m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
         m.ext.insert(crate::Provider {
             memory,
+            caller: |_| None,
             completed: |_, _| None,
         });
         m.ext.insert(input::Presentation::default());
@@ -1876,6 +1880,7 @@ mod tests {
             };
         m.ext.insert(crate::Provider {
             memory,
+            caller: |_| None,
             completed: |_, _| None,
         });
         let store = SurfaceStore::new(64, 4, 0x500000, 65536, Snapshot::default()).unwrap();
@@ -1998,6 +2003,7 @@ mod tests {
         m.ext.insert(store);
         m.ext.insert(crate::Provider {
             memory: |cpu| memory(cpu),
+            caller: |_| None,
             completed: |_, _| None,
         });
         m.ext.insert(Presentation::default());

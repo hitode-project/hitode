@@ -1066,6 +1066,10 @@ mod launch {
             .err()
             .unwrap();
         assert!(error.starts_with("restart_required:wine-prefix"), "{error}");
+        assert_eq!(
+            adv_runtime::wine::session::server_installation(),
+            Some(dist.as_path())
+        );
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1262,6 +1266,75 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
         assert_eq!(launcher.interpreter_fallbacks(), 0);
         drop(launcher);
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-GFX-10
+    #[cfg(all(feature = "gpu", not(any(target_os = "ios", target_os = "android"))))]
+    #[test]
+    fn direct3d_shows_windows_nothing_has_painted() {
+        isolated("launch::unpainted_windows_child");
+    }
+
+    // spec: WINE-GFX-10
+    #[cfg(all(feature = "gpu", not(any(target_os = "ios", target_os = "android"))))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn unpainted_windows_child() {
+        let Some((dist, _)) = native_wine() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("adv-unpainted64-{}", std::process::id()));
+        let exe = root.join("game/window.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        compile("win64_window", "x86_64", &exe);
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        let display = adv_device::gpu::test_support::request(false).unwrap();
+        let mut options = adv_runtime::wine::session::SessionOptions {
+            main_arguments: "unpainted".into(),
+            ..Default::default()
+        }
+        .with_graphics();
+        options.gpu = Some(display.fork().unwrap());
+        let mut session = host
+            .start_amd64_with_options(&config, options, |_, _| Ok(()))
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(120);
+        let mut shown = false;
+        loop {
+            match session.run_ui() {
+                Stop::Paused => assert!(Instant::now() < until),
+                // The probe checks what each Present returns.
+                Stop::Exited(0) => break,
+                stop => panic!("{stop:?}"),
+            }
+            if session.frames_presented() != 0 {
+                shown |= session
+                    .capture(|frame| {
+                        let mut pixels = frame.bgra.as_chunks::<4>().0.iter();
+                        pixels.any(|p| p[..3] == [103, 29, 165])
+                    })
+                    .unwrap();
+            }
+        }
+        assert!(shown);
+        // The second window shows as a plane of a frame of its own.
+        assert_eq!(session.frames_presented(), 2);
+        drop(session);
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

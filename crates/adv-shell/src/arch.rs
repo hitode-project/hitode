@@ -7,11 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(not(host_view))]
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+#[cfg(host_view)]
+use std::path::PathBuf;
 
-use crate::{Options, ProgramImage};
+use crate::{Options, Program, ProgramImage};
 
 const MACHINE_I386: u16 = 0x014c;
 const MACHINE_AMD64: u16 = 0x8664;
@@ -377,7 +380,16 @@ fn validate_section_table(
 /// PE signature + COFF header first, computes the exact optional-header + section
 /// table span, and reads only those required bytes.
 pub fn inspect_pe_file(path: &Path) -> std::io::Result<Result<PeMetadata, PeInspectionError>> {
-    let mut file = File::open(path)?;
+    #[cfg(host_view)]
+    let file = adv_runtime::wine::session::open_system_file(path)?;
+    #[cfg(not(host_view))]
+    let file = File::open(path)?;
+    inspect_pe(file)
+}
+
+fn inspect_pe(
+    mut file: impl Read + Seek,
+) -> std::io::Result<Result<PeMetadata, PeInspectionError>> {
     let mut buffer = Vec::new();
     (&mut file)
         .take(INITIAL_HEADER_READ as u64)
@@ -468,13 +480,61 @@ pub(crate) fn host_target_path(options: &Options) -> Option<&Path> {
     }
 }
 
-/// Classifies the host executable configured in `options` and selects the session route.
+/// The host file of a program on a drive other than a disc: on drive C:, or
+/// beside the game when its path is relative. Names match in any case.
+#[cfg(host_view)]
+fn guest_host_path(options: &Options, path: &str) -> Option<PathBuf> {
+    let (mut found, rest) = match path.get(..3) {
+        Some(drive) if drive.eq_ignore_ascii_case(r"C:\") => {
+            let drive = match (&options.wine_drive, &options.wine_prefix) {
+                (Some(drive), _) => drive.clone(),
+                (None, prefix) => prefix.as_ref()?.join("drive_c"),
+            };
+            (drive, &path[3..])
+        }
+        _ if path.contains(':') || path.starts_with('\\') => return None,
+        _ => (options.exe.as_ref()?.parent()?.to_owned(), path),
+    };
+    for part in rest.split('\\').filter(|part| !part.is_empty()) {
+        found = adv_runtime::wine::session::find_ci_child(&found, part)?;
+    }
+    Some(found)
+}
+
+/// Reads the headers of a program that the guest names, such as a disc's setup.
+#[cfg(host_view)]
+fn inspect_guest(options: &Options, path: &str) -> Option<PeMetadata> {
+    let disc = path.as_bytes().get(1) == Some(&b':');
+    let image = options.cdroms.iter().find(|(letter, _)| {
+        disc && path.starts_with(|first: char| first.eq_ignore_ascii_case(letter))
+    });
+    let inspected = match image {
+        Some((letter, image)) => {
+            let letter = letter.to_ascii_uppercase();
+            let disc = adv_runtime::disc::Disc::open(image, letter).ok()?;
+            inspect_pe(disc.file(path).ok()?)
+        }
+        None => inspect_pe_file(&guest_host_path(options, path)?),
+    };
+    inspected.ok()?.ok()
+}
+
+#[cfg(not(host_view))]
+fn inspect_guest(_: &Options, _: &str) -> Option<PeMetadata> {
+    None
+}
+
+/// Classifies the executable configured in `options` and selects the session route.
 ///
-/// Missing files, guest disc paths, and batch scripts remain on the existing
-/// Win32 path so their error handling and `cmd.exe` behavior stay unchanged.
+/// Missing files and batch scripts remain on the existing Win32 path so their
+/// error handling and `cmd.exe` behavior stay unchanged. So does every guest
+/// path but that of a 64-bit program: the guest's loader reports the others.
 pub fn route_target(options: &Options) -> Result<TargetRoute, String> {
     let Some(path) = host_target_path(options) else {
-        return Ok(TargetRoute::Win32(None));
+        return Ok(match inspect_target_pe(options) {
+            Some(meta) if meta.arch == GuestArch::Amd64 && !meta.is_dll => TargetRoute::Win64(meta),
+            _ => TargetRoute::Win32(None),
+        });
     };
     let inspection = match inspect_pe_file(path) {
         Ok(result) => result,
@@ -502,12 +562,19 @@ pub fn route_target(options: &Options) -> Result<TargetRoute, String> {
 
 /// Best-effort PE metadata inspection of the configured launch target for diagnostics and reports.
 pub(crate) fn inspect_target_pe(options: &Options) -> Option<PeMetadata> {
-    let path = host_target_path(options)?;
-    inspect_pe_file(path).ok()?.ok()
+    if let Some(Program {
+        image: ProgramImage::Guest(path),
+        ..
+    }) = &options.program
+    {
+        return inspect_guest(options, path);
+    }
+    inspect_pe_file(host_target_path(options)?).ok()?.ok()
 }
 
-/// Best-effort architecture classification of the configured launch target for diagnostics.
-pub(crate) fn inspect_target_arch(options: &Options) -> Option<GuestArch> {
+/// The architecture of the program that `options` start; None when its file
+/// does not tell.
+pub fn launch_arch(options: &Options) -> Option<GuestArch> {
     inspect_target_pe(options).map(|meta| meta.arch)
 }
 
@@ -1092,7 +1159,13 @@ pub(crate) fn win64_dist_error(meta: &PeMetadata, i386_only: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Options, Program, ProgramImage};
+
+    mod optical {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../adv-runtime/tests/fixtures/optical.rs"
+        ));
+    }
 
     fn synthetic_pe32(machine: u16, magic: u16, subsystem: u16, characteristics: u16) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x200];
@@ -1330,6 +1403,56 @@ mod tests {
             dir.join("data"),
         );
         assert_eq!(route_target(&guest_opts).unwrap(), TargetRoute::Win32(None));
+
+        // The width of a program the guest names shows as soon as a file does.
+        let drive = dir.join("drive");
+        std::fs::create_dir_all(drive.join("Tools")).unwrap();
+        std::fs::copy(&amd64_path, drive.join("Tools/Wide.exe")).unwrap();
+        std::fs::copy(&x86_path, drive.join("Tools/Narrow.exe")).unwrap();
+        for (path, wide) in [
+            (r"C:\tools\WIDE.EXE", true),
+            (r"C:\tools\narrow.exe", false),
+            (r"C:\tools\absent.exe", false),
+            (r"E:\tools\wide.exe", false), // privacy: allow authored guest path
+            ("GAME64.EXE", true),
+            ("game32.exe", false),
+        ] {
+            let mut opts = Options::new(x86_path.clone(), dir.join("data"));
+            opts.wine_drive = Some(drive.clone());
+            opts.program = Some(Program {
+                image: ProgramImage::Guest(path.into()),
+                arguments: String::new(),
+            });
+            let route = route_target(&opts).unwrap();
+            assert_eq!(matches!(route, TargetRoute::Win64(_)), wide, "{path}");
+            assert_eq!(launch_arch(&opts) == Some(GuestArch::Amd64), wide, "{path}");
+        }
+
+        let disc = dir.join("setup.iso");
+        std::fs::write(
+            &disc,
+            optical::with_modules(&[
+                ("SETUP.EXE", std::fs::read(&amd64_path).unwrap()),
+                ("OLD.EXE", std::fs::read(&x86_path).unwrap()),
+            ]),
+        )
+        .unwrap();
+        for (path, wide) in [
+            (r"E:\setup.exe", true),   // privacy: allow authored guest path
+            (r"e:\SETUP.EXE", true),   // privacy: allow authored guest path
+            (r"E:\old.exe", false),    // privacy: allow authored guest path
+            (r"E:\absent.exe", false), // privacy: allow authored guest path
+            (r"D:\setup.exe", false),  // privacy: allow authored guest path
+        ] {
+            let setup = Program {
+                image: ProgramImage::Guest(path.into()),
+                arguments: String::new(),
+            };
+            let mut opts = Options::program(setup, dir.join("data"));
+            opts.cdroms = vec![('E', disc.clone())];
+            let route = route_target(&opts).unwrap();
+            assert_eq!(matches!(route, TargetRoute::Win64(_)), wide, "{path}");
+        }
 
         let missing_opts = Options::new(dir.join("missing.exe"), dir.join("data"));
         assert_eq!(

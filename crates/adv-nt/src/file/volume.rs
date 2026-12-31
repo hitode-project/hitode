@@ -103,9 +103,11 @@ impl Identity {
 
 /// The host folder behind `C:\Program Files`. A folder the player chose
 /// also holds the folders setups make at the root of drive C:, which a
-/// record in it names for later sessions (WINE-SES-15).
+/// record in it names for later sessions (WINE-SES-15). 32-bit programs on a
+/// Win64 prefix have [`PROGRAM_FILES_X86`] instead, a folder inside it.
 pub struct Install {
     folder: PathBuf,
+    win64: bool,
     /// Names at the root of the prefix's drive C:, which stay there.
     kept: Vec<String>,
     /// Root folders of drive C: that lie in the chosen folder.
@@ -113,13 +115,14 @@ pub struct Install {
 }
 /// Lists, one per line, the root folders of drive C: a chosen folder holds.
 const RECORD: &str = ".hitode-drive-c";
+pub const PROGRAM_FILES_X86: &str = "Program Files (x86)";
 /// Wine's own folders at the root of drive C:, before wineboot makes them.
 const SYSTEM: [&str; 5] = [
     "windows",
     "users",
     "ProgramData",
     "Program Files",
-    "Program Files (x86)",
+    PROGRAM_FILES_X86,
 ];
 
 /// `component` names `long` itself or its short name.
@@ -131,8 +134,9 @@ fn names(component: &str, long: &str) -> bool {
 }
 
 impl Install {
-    /// The folder the player chose, over the prefix's drive C: at `drive_c`.
-    pub fn chosen(folder: PathBuf, drive_c: &Path) -> Self {
+    /// The folder the player chose, over drive C: at `drive_c` of a prefix that
+    /// is `win64` or not.
+    pub fn chosen(folder: PathBuf, drive_c: &Path, win64: bool) -> Self {
         let mut kept: Vec<String> = SYSTEM.iter().map(|name| (*name).to_owned()).collect();
         kept.extend(
             std::fs::read_dir(drive_c)
@@ -149,6 +153,7 @@ impl Install {
             .collect();
         Self {
             folder,
+            win64,
             kept,
             moved: RefCell::new(moved),
         }
@@ -158,7 +163,10 @@ impl Install {
     }
     /// The root folder of drive C: named `first` lies in the chosen folder.
     pub fn holds_root(&self, first: &str) -> bool {
-        self.moved.borrow().iter().any(|moved| names(first, moved))
+        self.holds_x86(first) || self.moved.borrow().iter().any(|moved| names(first, moved))
+    }
+    fn holds_x86(&self, first: &str) -> bool {
+        self.win64 && names(first, PROGRAM_FILES_X86)
     }
     /// The host path of `C:\{first}\{tail}` when this folder holds it. A
     /// new root folder is recorded before it is made; a name the folder holds
@@ -166,6 +174,14 @@ impl Install {
     fn host(&self, first: &str, tail: &str) -> Option<PathBuf> {
         if names(first, "Program Files") {
             return Some(self.folder.join(tail));
+        }
+        if self.holds_x86(first) {
+            let folder = self.folder.join(PROGRAM_FILES_X86);
+            // Programs expect it to be there, as they do its 64-bit namesake.
+            if !folder.is_dir() {
+                std::fs::create_dir_all(&folder).ok()?;
+            }
+            return Some(folder.join(tail));
         }
         if first.is_empty() || self.kept.iter().any(|kept| names(first, kept)) {
             return None;
@@ -906,7 +922,7 @@ mod tests {
         let (drive_c, folder) = (root.join("drive_c"), root.join("chosen"));
         std::fs::create_dir_all(drive_c.join("Old")).unwrap();
         std::fs::create_dir_all(folder.join("Vendor")).unwrap();
-        let install = Install::chosen(folder.clone(), &drive_c);
+        let install = Install::chosen(folder.clone(), &drive_c, false);
         // Program Files, by its long or short name.
         let short = String::from_utf16_lossy(&path::short_name(
             &"Program Files".encode_utf16().collect::<Vec<_>>(),
@@ -916,7 +932,7 @@ mod tests {
         }
         // Wine's folders, the prefix's own root names and Program Files'
         // folders stay where they are.
-        for kept in ["windows", "old", "vendor", ""] {
+        for kept in ["windows", "old", "vendor", PROGRAM_FILES_X86, ""] {
             assert_eq!(install.host(kept, "x"), None, "{kept}");
         }
         assert_eq!(
@@ -929,7 +945,7 @@ mod tests {
         );
         std::fs::create_dir_all(folder.join("Studio")).unwrap();
         // A later session names both folders as their setups did.
-        let later = Install::chosen(folder.clone(), &drive_c);
+        let later = Install::chosen(folder.clone(), &drive_c, false);
         assert_eq!(later.host("STUDIO", "b"), Some(folder.join("STUDIO/b")));
         assert_eq!(
             later.dos(&folder.join("Studio/a.txt")).as_deref(),
@@ -940,6 +956,35 @@ mod tests {
             Some(r"C:\Program Files\Vendor\game.exe")
         );
         assert_eq!(later.dos(&folder).as_deref(), Some(r"C:\Program Files"));
+
+        // 32-bit programs of a Win64 prefix keep apart from 64-bit ones.
+        std::fs::create_dir_all(drive_c.join(PROGRAM_FILES_X86)).unwrap();
+        let wide = Install::chosen(folder.clone(), &drive_c, true);
+        let narrow = folder.join(PROGRAM_FILES_X86);
+        let short = String::from_utf16_lossy(&path::short_name(
+            &PROGRAM_FILES_X86.encode_utf16().collect::<Vec<_>>(),
+        ));
+        for name in ["program files (X86)", short.as_str()] {
+            assert_eq!(wide.host(name, "Vendor"), Some(narrow.join("Vendor")));
+        }
+        assert!(narrow.is_dir());
+        assert_eq!(
+            wide.host("Program Files", "Vendor"),
+            Some(folder.join("Vendor"))
+        );
+        for (host, dos) in [
+            (narrow.clone(), r"C:\Program Files (x86)"),
+            (
+                narrow.join("Vendor/game.exe"),
+                r"C:\Program Files (x86)\Vendor\game.exe",
+            ),
+        ] {
+            assert_eq!(wide.dos(&host).as_deref(), Some(dos));
+        }
+        assert_eq!(
+            std::fs::read_to_string(folder.join(RECORD)).unwrap(),
+            "Studio\n"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

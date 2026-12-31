@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import struct
@@ -29,7 +30,9 @@ from win64_dist import (  # noqa: E402
     UNIX64,
     WINDOWS32,
     WINDOWS64,
+    X64_BLOCK_BYTES,
     X64_MANIFEST,
+    pinned_roots,
 )
 
 SCRIPT = Path(__file__).with_name("win64_dist.py")
@@ -50,6 +53,21 @@ def pe_header(machine=0x8664, magic=0x020B, *, optional_size=None, sections=1, t
     if truncate_to is not None:
         return bytes(head[:truncate_to])
     return bytes(head)
+
+
+def pe_importing(*names):
+    """A PE32+ image whose only section is its import table."""
+    head = bytearray(pe_header())
+    base = 0x1000
+    struct.pack_into("<I", head, 64 + 24 + 108, 16)
+    struct.pack_into("<II", head, 64 + 24 + 112 + 8, base, 20 * (len(names) + 1))
+    table, text = bytearray(), bytearray()
+    for name in names:
+        table += struct.pack("<IIIII", 0, 0, 0, base + 20 * (len(names) + 1) + len(text), 0)
+        text += name.encode() + b"\0"
+    data = bytes(table) + bytes(20) + bytes(text)
+    struct.pack_into("<IIII", head, 64 + 24 + 240 + 8, len(data), base, len(data), len(head))
+    return bytes(head) + data
 
 
 def pe32_header(*, optional_size=224, sections=1, truncate_to=None):
@@ -416,6 +434,71 @@ class Win64DistributionTests(unittest.TestCase):
         (self.root / WINDOWS64 / "ntdll.dll").chmod(0o755)
         self.ok("pack-x64", str(output))
         self.assertEqual(archive.read_bytes(), first)
+
+    def test_pack_x64_defers_whole_blocks_of_modules_no_startup_needs(self):
+        self.populate_wow64()
+        write_prefix_template(self.root)
+        identity = self.root / IDENTITY / "x86_64-windows" / "ntdll.dll.tsv"
+        identity.parent.mkdir(parents=True)
+        identity.write_text("0123456789abcdef\n", encoding="utf-8")
+        modules = {
+            "evr.dll": pe_importing("KERNEL32.dll", "Direct.DLL", "absent.dll"),
+            "Direct.dll": pe_importing("indirect.dll"),
+            "indirect.dll": pe_importing(),
+            "cold.dll": pe_importing("ntdll.dll", "colder.dll"),
+            "colder.dll": pe_importing(),
+            "large.dll": pe_importing() + bytes(X64_BLOCK_BYTES),
+        }
+        for name, data in modules.items():
+            (self.root / WINDOWS64 / name).write_bytes(data)
+        self.ok("create")
+        output = self.root.parent / "out"
+        output.mkdir()
+        self.ok("pack-x64", str(output))
+        (archive,) = output.iterdir()
+
+        packed = archive.read_bytes()
+        streams = []
+        while packed:
+            stream = lzma.LZMADecompressor()
+            data = stream.decompress(packed)
+            streams.append((packed[: len(packed) - len(stream.unused_data)], data))
+            packed = stream.unused_data
+        size = int(streams[0][1][124:135], 8)
+        record = json.loads(streams[0][1][512 : 512 + size])
+        files, blocks = record["files"], record["blocks"]
+        name = {row["path"].rpartition("/")[2]: i for i, row in enumerate(files)}
+        self.assertEqual(record["schema"], 2)
+        self.assertIn(PREFIX_TEMPLATE, record["folders"])
+
+        # What Wine's startup and the host read, with all that it imports.
+        self.assertIn("evr.dll", pinned_roots())
+        for row in files:
+            module = row["path"].startswith(f"{WINDOWS64}/")
+            deferred = row["path"].rpartition("/")[2] in ("cold.dll", "colder.dll", "large.dll")
+            self.assertEqual(row["pinned"], not deferred, row["path"])
+            self.assertTrue(module or row["pinned"])
+        self.assertEqual(
+            files[name["evr.dll"]]["deps"], sorted([name["kernel32.dll"], name["Direct.dll"]])
+        )
+
+        # Every further stream is one block of whole members.
+        self.assertEqual(len(streams), len(blocks) + 1)
+        self.assertEqual(sorted(i for b in blocks for i in b["files"]), list(range(len(files))))
+        start = 0
+        for block, (raw, data) in zip(blocks, streams[1:]):
+            self.assertEqual((block["start"], block["bytes"]), (start, len(raw)))
+            self.assertEqual(block["sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(len({files[i]["pinned"] for i in block["files"]}), 1)
+            start += len(raw)
+            at = 0
+            for i in block["files"]:
+                at += 512
+                contents = data[at : at + files[i]["bytes"]]
+                self.assertEqual(files[i]["sha256"], hashlib.sha256(contents).hexdigest())
+                at += -(-len(contents) // 512) * 512
+            self.assertEqual(data[at:], bytes(1024) if block is blocks[-1] else b"")
+        self.assertGreater(len([b for b in blocks if not files[b["files"][0]]["pinned"]]), 1)
 
     def test_pack_x64_refuses_other_layouts_changed_files_and_its_own_folder(self):
         self.ok("create")

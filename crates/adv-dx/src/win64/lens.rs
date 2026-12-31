@@ -201,7 +201,8 @@ struct Span {
 /// The guest as a handler sees it whose caller is a 64-bit process.
 pub(super) struct Lens<'a> {
     pub inner: &'a mut dyn Guest,
-    pub space: &'a mut GuestAddressSpace,
+    /// Borrowed for each access alone, as window composition reads it too.
+    pub space: &'a RefCell<GuestAddressSpace>,
     pub windows: &'a Windows,
     pub realm: &'a Realm,
 }
@@ -307,7 +308,10 @@ impl Lens<'_> {
             return Ok(value);
         }
         let mut bytes = [0; 8];
-        self.space.read(span.wide, &mut bytes).map_err(drop)?;
+        self.space
+            .borrow()
+            .read(span.wide, &mut bytes)
+            .map_err(drop)?;
         let wide = u64::from_le_bytes(bytes);
         let narrow = match span.field {
             Field::Same(_) | Field::Stored => unreachable!(),
@@ -329,7 +333,7 @@ impl Lens<'_> {
 
     fn dword(&self, wide: u64) -> Reached<u32> {
         let mut bytes = [0; 4];
-        self.space.read(wide, &mut bytes).map_err(drop)?;
+        self.space.borrow().read(wide, &mut bytes).map_err(drop)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
@@ -391,7 +395,7 @@ impl Lens<'_> {
         match window.layout {
             Layout::Bytes => {
                 let at = self.bytes(window, address, out.len())?;
-                self.space.read(at, out).map_err(drop)
+                self.space.borrow().read(at, out).map_err(drop)
             }
             Layout::Owned(index) => {
                 let owned = self.windows.owned.borrow();
@@ -404,7 +408,7 @@ impl Lens<'_> {
                 for span in self.spans(window, address, out.len())? {
                     let out = &mut out[span.offset..][..span.length];
                     if let (Field::Same(_), false) = (span.field, span.size) {
-                        self.space.read(span.wide, out).map_err(drop)?;
+                        self.space.borrow().read(span.wide, out).map_err(drop)?;
                         continue;
                     }
                     let value = self.narrowed(window, &span)?;
@@ -429,9 +433,9 @@ impl Lens<'_> {
         match window.layout {
             Layout::Bytes => {
                 let at = self.bytes(window, address, data.len())?;
-                let checked = self.space.check(at, data.len(), Access::Write);
+                let checked = self.space.borrow().check(at, data.len(), Access::Write);
                 checked.map_err(drop)?;
-                self.space.write(at, data).map_err(drop)
+                self.space.borrow_mut().write(at, data).map_err(drop)
             }
             Layout::Owned(index) => {
                 let mut owned = self.windows.owned.borrow_mut();
@@ -457,11 +461,11 @@ impl Lens<'_> {
                     writes.push((span.wide, self.widened(window, &span, &value[..whole])));
                 }
                 for (at, bytes) in &writes {
-                    let checked = self.space.check(*at, bytes.len(), Access::Write);
+                    let checked = self.space.borrow().check(*at, bytes.len(), Access::Write);
                     checked.map_err(drop)?;
                 }
                 for (at, bytes) in &writes {
-                    self.space.write(*at, bytes).map_err(drop)?;
+                    self.space.borrow_mut().write(*at, bytes).map_err(drop)?;
                 }
                 Ok(())
             }
@@ -469,7 +473,7 @@ impl Lens<'_> {
     }
 
     fn reaches(&self, window: &Window, address: u32, length: usize, access: Access) -> bool {
-        let check = |at, length| self.space.check(at, length, access).is_ok();
+        let check = |at, length| self.space.borrow().check(at, length, access).is_ok();
         match window.layout {
             Layout::Bytes => self
                 .bytes(window, address, length)
@@ -545,7 +549,7 @@ impl Guest for Lens<'_> {
             let buf = &mut buf[range];
             if lent {
                 let len = length(buf.len());
-                let read = self.space.read(MIRROR + u64::from(at), buf);
+                let read = self.space.borrow().read(MIRROR + u64::from(at), buf);
                 read.map_err(|_| MemFault { addr: at, len })?;
             } else {
                 self.inner.read(at, buf)?;
@@ -567,7 +571,7 @@ impl Guest for Lens<'_> {
             let data = &data[range];
             if lent {
                 let len = length(data.len());
-                let written = self.space.write(MIRROR + u64::from(at), data);
+                let written = self.space.borrow_mut().write(MIRROR + u64::from(at), data);
                 written.map_err(|_| MemFault { addr: at, len })?;
             } else {
                 self.inner.write(at, data)?;
@@ -632,7 +636,9 @@ impl Guest for Lens<'_> {
     fn map(&mut self, addr: u32, size: u32, prot: Prot) -> Result<(), MemFault> {
         if self.realm.mirroring.take() {
             let len = size;
-            let mapped = self.realm.map_mirror(self.space, addr, size);
+            let mapped = self
+                .realm
+                .map_mirror(&mut self.space.borrow_mut(), addr, size);
             return mapped.map_err(|_| MemFault { addr, len });
         }
         self.inner.map(addr, size, prot)

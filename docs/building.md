@@ -67,7 +67,9 @@ in the launcher.
 
 Before first use the player validates every stream on a background thread.
 It keeps startup modules, host DLL originals, common device dependencies, Unix
-libraries, NLS, identity tables and prefix resources available. It also keeps
+libraries, NLS, identity tables and prefix resources available. The media front
+reads the original `evr.dll` during startup even when the game imports no video
+modules. The player also keeps
 `imm32`, `windowscodecs`, `devenum`, `winegstreamer`, `mf`, `d2d1` and their
 static dependencies ready so first input, image transitions and video playback
 can use them without synchronous extraction. Other modules start as sparse
@@ -80,8 +82,11 @@ module history before releasing the game lease. Background writers serialize
 access to the history file and save the latest completed sessions.
 No page fault or ordinary file read runs a decoder. The installation stays
 locked for the process lifetime. At the next process start, a cache over
-80 MiB can reclaim cold files toward 70 MiB, keeping startup files and the
-requested working set.
+80 MiB can reclaim cold files toward 70 MiB, keeping startup files, the
+requested working set and verified files marked read-only by the guest.
+With the [Win64 layer](#wine-media-distribution) installed the limits are 192 and
+176 MiB. The player replaces damaged read-only cache entries before starting
+Wine.
 
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
@@ -296,9 +301,23 @@ python3 tools/wine/win64_dist.py pack-x64 DIST OUT
 `OUT/hitode-wine-x64-<version>.tar.xz` holds what the i386 distribution lacks:
 `lib/wine/x86_64-windows`, `lib/wine/x86_64-unix`,
 `share/hitode/identity/x86_64-windows` and the `#arch=win64` prefix template in
-`share/hitode/prefix`. `share/hitode/wine-x64.json` lists every file with its
-size and SHA-256. The same files give the same archive. The command prints the
-archive's size and SHA-256.
+`share/hitode/prefix`. The same files give the same archive. The command prints
+the archive's size and SHA-256.
+
+The archive is an ordinary tar file in several xz streams. The first stream
+holds the folders and `share/hitode/wine-x64.json`, which lists every file with
+its size and SHA-256 and every other stream with its range, SHA-256 and files.
+Each other stream is a block of whole files that decodes on its own. The packer
+pins the modules that [layout.rs](../apps/adv-launcher/src-tauri/build/layout.rs)
+names for the i386 half, their static dependencies and everything that is not a
+Windows module. Pinned files and deferred ones never share a block.
+
+The launcher keeps the archive beside the files. Installation checks each
+block's digest, unpacks the pinned files and leaves the other modules sparse,
+as for the bundled half. The first open of such a module, by a program or by
+the host through the combined installation's links, unpacks it and its
+dependencies. The layer has a limit of its own: beyond its pinned files it keeps
+128 MiB of the others, and reclaims them toward 112 MiB.
 
 To publish it, upload the archive to a release and set the launcher's
 [pinned URL and SHA-256](configuration.md#environment-variables). The template
