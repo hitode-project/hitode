@@ -1279,6 +1279,7 @@ impl Front<'_> {
             flag_groups: Vec::new(),
             xmm: std::array::from_fn(|r| held(8 + r, self.state.xmm[r])),
             mmx: std::array::from_fn(|r| held(16 + r, self.state.mmx[r])),
+            upper: None,
             mmx_meta: self.assumed.mmx.then(|| {
                 if self.state.mmx_meta_bits.1 == u32::MAX {
                     Location::Constant(u64::from(self.state.mmx_meta_bits.0))

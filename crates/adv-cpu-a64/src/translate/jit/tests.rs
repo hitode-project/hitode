@@ -2797,6 +2797,7 @@ pub(in crate::translate) mod opt_back {
                 xmm: [None; 8],
                 mmx: [None; 8],
                 mmx_meta: None,
+                upper: None,
                 frame: vec![],
             });
             (f, b, params)
@@ -3709,6 +3710,7 @@ pub(in crate::translate) mod opt_back {
             xmm: [Some(Location::Constant(0)); 8],
             mmx: [Some(Location::Constant(0)); 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         }
     }

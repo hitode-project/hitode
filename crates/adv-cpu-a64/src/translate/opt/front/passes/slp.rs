@@ -122,6 +122,7 @@ fn prod_records_rewritable(func: &Func, prod: Value, inline: &[bool]) -> bool {
             .chain([&rec.eflags, &rec.mmx_meta])
             .chain(&rec.xmm)
             .chain(&rec.mmx)
+            .chain(rec.upper.iter().flat_map(|upper| upper.locations()))
             .flatten()
             .chain(rec.frame.iter().map(|(_, _, loc)| loc))
             .any(|loc| loc_uses(*loc, prod))
@@ -171,6 +172,7 @@ fn mid_records_rewritable(
             .chain([&rec.eflags, &rec.mmx_meta])
             .chain(&rec.xmm)
             .chain(&rec.mmx)
+            .chain(rec.upper.iter().flat_map(|upper| upper.locations()))
             .flatten()
             .chain(rec.frame.iter().map(|(_, _, loc)| loc))
             .any(|loc| loc_uses(*loc, mid))
@@ -1730,6 +1732,7 @@ mod tests {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: vec![],
         };
         record.regs[0] = Some(Location::At(value));

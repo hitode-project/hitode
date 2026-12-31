@@ -1956,6 +1956,7 @@ mod tests {
             xmm: [None; 8],
             mmx: [None; 8],
             mmx_meta: None,
+            upper: None,
             frame: Vec::new(),
         }
     }

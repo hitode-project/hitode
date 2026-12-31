@@ -1120,7 +1120,8 @@ pub(crate) struct Func {
     pub head_exit: Option<Block>,
     /// Registers (bits 0–7), XMM registers (bits 8–15) and MMX registers
     /// (bits 16–23) the form never writes: records leave them at their entry
-    /// values.
+    /// values. An AMD64 form has registers at bits 0–15 and XMM registers at
+    /// bits 16–31.
     pub kept: u32,
     /// Charged heads in resident forms leave through complete records.
     pub resident: bool,

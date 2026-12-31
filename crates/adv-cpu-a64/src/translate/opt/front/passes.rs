@@ -303,6 +303,7 @@ fn substitute(record: &mut IrRecord, map: impl Fn(Value) -> Value) {
                 .iter_mut()
                 .chain([&mut x.c1, &mut x.ip, &mut x.opcode])
         }))
+        .chain(record.upper.iter_mut().flat_map(|u| u.locations_mut()))
         .flatten()
         .chain(record.frame.iter_mut().map(|(_, _, loc)| loc))
     {

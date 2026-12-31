@@ -404,10 +404,9 @@ pub(super) fn recognize(
             .iter()
             .filter_map(|b| func.blocks[b.0 as usize].head)
             .any(|head| {
-                func.records[head.record.0 as usize]
-                    .xmm
-                    .iter()
-                    .any(Option::is_some)
+                let record = &func.records[head.record.0 as usize];
+                let upper = record.upper.iter().flat_map(|upper| &upper.xmm);
+                record.xmm.iter().chain(upper).any(Option::is_some)
             })
     {
         return None;
