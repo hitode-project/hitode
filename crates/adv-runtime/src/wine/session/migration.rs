@@ -174,14 +174,39 @@ fn internal_drive(prefix: &Path) -> io::Result<()> {
     Ok(())
 }
 
+struct OfflineLock {
+    server: Option<File>,
+    directory: File,
+}
+
+impl Drop for OfflineLock {
+    fn drop(&mut self) {
+        // Release the inner server byte-range lock before the outer directory
+        // flock; explicit LOCK_UN avoids transient EWOULDBLOCK if a sibling
+        // thread is mid-spawn with a CLOEXEC copy of the directory descriptor.
+        drop(self.server.take());
+        let _ = self.directory.unlock();
+    }
+}
+
 /// Match the provisioning directory lock and Wine's server byte-range lock.
-fn offline_lock(prefix: &Path) -> io::Result<(File, File)> {
+fn offline_lock(prefix: &Path) -> io::Result<OfflineLock> {
     let directory = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(prefix)?;
     directory.try_lock()?;
-    Ok((server_lock(prefix, &directory)?, directory))
+    let server = match server_lock(prefix, &directory) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let _ = directory.unlock();
+            return Err(err);
+        }
+    };
+    Ok(OfflineLock {
+        server: Some(server),
+        directory,
+    })
 }
 
 pub(super) fn server_lock(prefix: &Path, directory: &File) -> io::Result<File> {
