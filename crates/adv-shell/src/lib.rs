@@ -40,8 +40,7 @@ pub use adv_runtime::wine::session::{
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
     find_ci_child, game_fonts, is_known_save_dir_name, is_rollup_save_dir_name,
     is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
-    prefix_fonts, server_installation as wine_server_installation,
-    server_started as wine_server_started, validate_save_registry_root,
+    prefix_fonts, server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use adv_runtime::{check_sound_bank, system_font_families};
@@ -1256,7 +1255,7 @@ fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Opti
         return Some(("loader", "wine_dist_missing_win64", Some("0x8664".into())));
     }
     if lower.contains("amd64 requires a #arch=win64 prefix")
-        || lower.contains("wine prefix architecture differs")
+        || lower.contains("expected a #arch=win64 wine prefix")
     {
         return Some(("loader", "wine_prefix_arch_mismatch", Some("0x8664".into())));
     }
@@ -1894,7 +1893,7 @@ fn report_failures_are_classified_without_host_text() {
         )
     );
     let prefix_mismatch = report_failure(
-        Some("Wine prefix architecture differs from the installation. Migrate a win32 prefix offline before using a unified installation."),
+        Some("expected a #arch=win64 Wine prefix"),
         None,
         None,
         None,

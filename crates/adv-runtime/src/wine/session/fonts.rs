@@ -273,7 +273,7 @@ impl Catalog {
         });
         // Wine's own fonts stand in for the Windows ones the host lacks, as
         // its font engine did before the native bodies replaced it.
-        let windows = config.dist.join("share/wine/fonts");
+        let windows = dist_part(config.dist, "share/wine/fonts");
         let key = (config.fonts.to_owned(), windows.clone());
         let catalog = if let Some(catalog) = self.fonts.get(&key) {
             catalog.clone()

@@ -26,7 +26,6 @@ const PUBLISHED: u32 = 0o600;
 static STATE: Mutex<State> = Mutex::new(State {
     bundled: None,
     layer: None,
-    hooked: false,
 });
 
 pub(crate) fn path(data: &Path) -> PathBuf {
@@ -134,17 +133,37 @@ fn lock(root: &Path) -> io::Result<File> {
 // Only an opaque profile key and numeric package IDs are retained.
 type History = Vec<(u64, Vec<usize>)>;
 
-/// What this process prepared. The hook that fills a deferred file knows only
-/// the files that existed when the first session started.
+/// What this process prepared. The bundled half stays until the app ends; the
+/// layer may be installed, replaced and removed between sessions.
 struct State {
     bundled: Option<Cache>,
     layer: Option<Cache>,
-    hooked: bool,
 }
 
 impl State {
     fn caches(&mut self) -> impl Iterator<Item = &mut Cache> {
         self.bundled.iter_mut().chain(&mut self.layer)
+    }
+
+    fn prepare_layer(
+        &mut self,
+        layer: &Path,
+        game: Option<u64>,
+        predicted: &[String],
+    ) -> Result<(), String> {
+        prepare_cache(&mut self.layer, layer, game, predicted, || {
+            let archive = File::open(layer.with_file_name(components::X64_ARCHIVE))?;
+            Ok(Image::layer(archive)?.0)
+        })
+    }
+
+    /// Lets the next session ask for the deferred files there are now.
+    fn announce(&mut self) {
+        let files: Vec<_> = self
+            .caches()
+            .flat_map(|cache| cache.deferred.keys().copied())
+            .collect();
+        adv_nt::file::bundled::install(on_open, mapped, files.into_iter());
     }
 }
 
@@ -245,7 +264,7 @@ impl Cache {
                 Err(e) => return Err(e),
             }
         }
-        // Only once per process, before the first server can own a handle.
+        // Before the first session can own a handle to any of these files.
         cache.trim(&wanted, &allocated);
         let existing: HashSet<_> = cache.deferred.values().copied().collect();
         for (id, f) in files.iter().enumerate() {
@@ -493,13 +512,22 @@ pub(crate) fn persist_history() {
     }
 }
 
+/// What [`prepare_for`] does for the layer, in a build without a bundled Wine.
+#[cfg(test)]
+pub(crate) fn prepare_layer_in(layer: &Path) -> Result<(), String> {
+    let mut state = STATE.lock().unwrap();
+    state.prepare_layer(layer, None, &[])?;
+    state.announce();
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn prepare_in(data: &Path) -> Result<PathBuf, String> {
     prepare_for(data, None, None, None)
 }
 
-/// Unpacks the bundled Wine for a session, as far as it needs it now. A
-/// session on the Win64 prefix also needs its `layer` (HOST-LIB-16).
+/// Unpacks the bundled Wine for a session, as far as it needs it now, and the
+/// installed Win64 `layer` with it (HOST-LIB-16).
 pub(crate) fn prepare_for(
     data: &Path,
     game: Option<&str>,
@@ -513,30 +541,14 @@ pub(crate) fn prepare_for(
     {
         let mut state = STATE.lock().unwrap();
         let state = &mut *state;
-        if layer.is_some() && state.layer.is_none() && state.hooked {
-            return Err(
-                "restart_required:wine-prefix: Wine started before the 64-bit component was ready"
-                    .into(),
-            );
-        }
         prepare_cache(&mut state.bundled, &root, game, hints(false), || {
-            // The 32-bit games in between keep what 64-bit ones share.
+            // 32-bit games keep what 64-bit ones share.
             Image::bundled(components::Package::WineX64.version(data).is_some())
         })?;
         if let Some(layer) = layer {
-            prepare_cache(&mut state.layer, layer, game, hints(true), || {
-                let archive = File::open(layer.with_file_name(components::X64_ARCHIVE))?;
-                Ok(Image::layer(archive)?.0)
-            })?;
+            state.prepare_layer(layer, game, hints(true))?;
         }
-        if !state.hooked {
-            let files: Vec<_> = state
-                .caches()
-                .flat_map(|cache| cache.deferred.keys().copied())
-                .collect();
-            adv_nt::file::bundled::install(on_open, mapped, files.into_iter());
-            state.hooked = true;
-        }
+        state.announce();
     }
     let runtime_root = data.join("runtime");
     #[cfg(target_os = "ios")]
@@ -574,7 +586,7 @@ pub(crate) fn unpack_layer(image: Image, root: &Path) -> io::Result<()> {
 }
 
 /// Lets go of the Win64 layer, which is about to be replaced or removed.
-/// Requires that no Wine server uses it.
+/// Requires that no session runs.
 pub(crate) fn forget_layer() {
     STATE.lock().unwrap().layer = None;
 }

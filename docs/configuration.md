@@ -299,6 +299,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_TIER1_CENSUS` | Diagnostic | Off; census of x87 exact-path forms |
 | `ADV_VERIFY_FRAMES` | Diagnostic | Off; `1` executes full D3D9 and D3D11 frames and asynchronously compares pixels outside computed damage with the previous readback |
 | `ADV_WINE_DIST` | Build / Fixture | The Wine installation bundled with the player; required for playable builds; `tools/macos/package_launcher.py` downloads the pinned build when unset. PE32+ (AMD64) executables require a unified Win64+WoW64 distribution with both `lib/wine/x86_64-windows` and `lib/wine/i386-windows` modules. Wine tests fail when it is unset or incomplete |
+| `ADV_WINE_BUNDLED_DIST` | Fixture | Unset. An i386-only installation, beside a unified one in `ADV_WINE_DIST`, for the `win64` test that adds and removes the 64-bit half between sessions |
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Base ID `org.hitode.launcher`. Set by `package_launcher.py --side-by-side`. Debug builds append `.dev` |
@@ -369,8 +370,8 @@ Launcher defaults are [separate](#runtime).
   `.mdf`, `.cue`, `.ccd`, `.mds` or `.nrg` images.
 - `--program` accepts a host file or a DOS path on a mounted disc. With an
   EXE it uses the same drives. Without one, `--codepage auto` reads the program.
-- `--install-dir` redirects `C:\Program Files` to a host directory in place. On a
-  Win64 prefix, its folder `Program Files (x86)` is the C: folder of that name.
+- `--install-dir` redirects `C:\Program Files` to a host directory in place. Its
+  folder `Program Files (x86)` is the C: folder of that name.
   Children inherit the mappings. Omitting them next run restores the prefix.
 
 ## Cargo features

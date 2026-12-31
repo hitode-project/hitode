@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 pub const DIR: &str = "components";
 const STAGING: &str = ".staging-";
@@ -47,6 +48,14 @@ pub fn mono_dir(data: &Path) -> PathBuf {
 
 pub fn x64_dir(data: &Path) -> PathBuf {
     data.join(DIR).join("wine-x64")
+}
+
+static INSTALLED: RwLock<()> = RwLock::new(());
+
+/// Keeps the installed components as they are. For work on Wine that holds no
+/// activity lease, as a background save sync reads the registry.
+pub fn hold() -> RwLockReadGuard<'static, ()> {
+    INSTALLED.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether `path` is `folder`, inside it, or one of its parents.
@@ -92,6 +101,7 @@ impl Package {
                 let (target, new) = self.target(data, &staging);
                 let parent = target.parent().ok_or("a component needs a folder")?;
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                let _alone = INSTALLED.write().unwrap_or_else(PoisonError::into_inner);
                 if self == Self::WineX64 {
                     crate::distribution::forget_layer();
                 }
@@ -142,6 +152,7 @@ impl Package {
         if !crate::game_storage::real_directory(&folder)? {
             return Ok(());
         }
+        let _alone = INSTALLED.write().unwrap_or_else(PoisonError::into_inner);
         if self == Self::WineX64 {
             crate::distribution::forget_layer();
         }

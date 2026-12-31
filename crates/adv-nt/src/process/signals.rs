@@ -183,8 +183,8 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
             }
             env.ext.get_mut::<Signals>().0.insert(context, suspended);
         } else {
-            if size >= 64 + 1720 {
-                context::from_server(&reply_data[64..], &mut suspended.image);
+            if let Some(wire) = reply_data.get(64..size).and_then(context::i386_of) {
+                context::from_server(wire, &mut suspended.image);
             }
             if let Some((_, return_address)) = suspended.initial {
                 resume_initial_frame(env, context, &suspended.image, return_address)?;

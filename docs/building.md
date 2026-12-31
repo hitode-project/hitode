@@ -291,6 +291,13 @@ python3 tools/wine/win64_dist.py verify DIST
 python3 tools/wine/win64_dist.py verify --layout unified --require-prefix-template DIST
 ```
 
+Test a unified distribution next to the i386 one that the player bundles:
+
+```sh
+ADV_WINE_DIST=DIST ADV_WINE_BUNDLED_DIST=I386_DIST \
+  cargo test -p adv-runtime --features gpu,media --test win64
+```
+
 The player bundles only the i386 distribution and offers the Win64 layer as a
 download. Pack that layer from a unified distribution:
 

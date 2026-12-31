@@ -400,7 +400,10 @@ fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<
     if let Some(base) = hold {
         env.sys.vm.release_reservation(base);
     }
-    let view = section::map_image(env, mapping);
+    let view = match section::image_machine(env, mapping) {
+        Ok(section::MACHINE_AMD64) => Err(status::INVALID_IMAGE_WIN_64.into()),
+        _ => section::map_image(env, mapping),
+    };
     server::close(env, mapping).map_err(|error| failed("main image", error))?;
     let view = view.map_err(|error| failed("main image view", error))?;
     if view.info.image_charact & IMAGE_FILE_DLL != 0 {

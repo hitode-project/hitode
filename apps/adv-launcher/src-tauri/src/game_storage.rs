@@ -152,9 +152,6 @@ fn prune_import_staging(imports_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The shared Wine prefix and the Win64 one beside it.
-const PREFIXES: [&str; 2] = ["wine", "wine64-prefix"];
-
 /// Removes crashed Wine mount temporary directories (`wine/.hitode-files-*`) without following symlinks.
 fn prune_wine_mount_temps(wine_dir: &Path) -> io::Result<()> {
     if !real_directory(wine_dir)? {
@@ -217,9 +214,7 @@ fn clear_caches(
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     let _ = current_runtime_id;
     prune_import_staging(&data_dir.join("imports"))?;
-    for prefix in PREFIXES {
-        prune_wine_mount_temps(&data_dir.join(prefix))?;
-    }
+    prune_wine_mount_temps(&data_dir.join("wine"))?;
     #[cfg(not(windows))]
     crate::redist::components::prune(data_dir)?;
     let models = data_dir.join(crate::cover_upscale::MODELS_DIR);
@@ -242,9 +237,7 @@ fn run_startup_maintenance(
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     let _ = current_runtime_id;
     let _ = prune_import_staging(&data_dir.join("imports"));
-    for prefix in PREFIXES {
-        let _ = prune_wine_mount_temps(&data_dir.join(prefix));
-    }
+    let _ = prune_wine_mount_temps(&data_dir.join("wine"));
     #[cfg(not(windows))]
     let _ = crate::redist::components::prune(data_dir);
     let _ = clear_legacy_gpu_caches(&data_dir.join("games"));
@@ -522,7 +515,7 @@ fn measure_storage(
                     // The rest is what an interrupted installation left.
                     cache_bytes = cache_bytes.saturating_add(all.saturating_sub(used));
                 }
-                Some(name) if kind.is_dir() && PREFIXES.contains(&name) => {
+                Some("wine") if kind.is_dir() => {
                     for child in fs::read_dir(&path)? {
                         let child = child?;
                         let c_kind = child.file_type()?;
@@ -600,9 +593,7 @@ fn measure_storage(
     }
 
     if let Some(documents) = ios_documents {
-        for drive in ["C", "C64"] {
-            env_bytes = env_bytes.saturating_add(real_dir_bytes(&documents.join(drive))?);
-        }
+        env_bytes = env_bytes.saturating_add(real_dir_bytes(&documents.join("C"))?);
         screenshots_bytes =
             screenshots_bytes.saturating_add(real_dir_bytes(&documents.join("Screenshots"))?);
     }
@@ -1431,7 +1422,7 @@ mod tests {
             fs::create_dir_all(layer.join("unified")).unwrap();
             fs::create_dir_all(data.join("components/mono/wine-mono-10.4.1")).unwrap();
             fs::create_dir_all(data.join("components/.staging-wine-x64")).unwrap();
-            fs::create_dir_all(data.join("wine64-prefix/.hitode-files-7")).unwrap();
+            fs::create_dir_all(data.join("wine.win32")).unwrap();
             let runtime = data.join("runtime/current");
             std::os::unix::fs::symlink(runtime, layer.join("unified/i386")).unwrap();
             fs::write(layer.join("ntdll.dll"), vec![0u8; 21]).unwrap();
@@ -1442,11 +1433,10 @@ mod tests {
             .unwrap();
             fs::write(data.join("components/.staging-wine-x64/a"), vec![0u8; 23]).unwrap();
             fs::write(data.join("components/.download-wine-mono"), vec![0u8; 24]).unwrap();
-            fs::write(data.join("wine64-prefix/system.reg"), vec![0u8; 26]).unwrap();
-            fs::write(data.join("wine64-prefix/.hitode-files-7/a"), vec![0u8; 27]).unwrap();
+            fs::write(data.join("wine.win32/system.reg"), vec![0u8; 26]).unwrap();
             let with = measure_storage(&data, &cache, None, Some("current")).unwrap();
             assert_eq!(with.env_bytes, summary.env_bytes + 21 + 22 + 26);
-            assert_eq!(with.cache_bytes, summary.cache_bytes + 23 + 24 + 27);
+            assert_eq!(with.cache_bytes, summary.cache_bytes + 23 + 24);
             let sizes: Vec<_> = with.components.iter().map(|c| (c.id, c.bytes)).collect();
             assert_eq!(sizes, [("wine-mono", 22), ("wine-x64", 21)]);
             run_startup_maintenance(
@@ -1458,8 +1448,7 @@ mod tests {
             assert!(layer.join("ntdll.dll").is_file());
             assert!(!data.join("components/.staging-wine-x64").exists());
             assert!(!data.join("components/.download-wine-mono").exists());
-            assert!(!data.join("wine64-prefix/.hitode-files-7").exists());
-            assert!(data.join("wine64-prefix/system.reg").is_file());
+            assert!(data.join("wine.win32/system.reg").is_file());
             // Put back what the maintenance clears for the checks below.
             fs::create_dir_all(data.join("games/g1/debug")).unwrap();
             fs::create_dir_all(data.join("games/g1/artifacts/gpu")).unwrap();

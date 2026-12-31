@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { componentForDll, componentName, missingRuntimeComponent, needsRestart } from "./redist.ts";
+import { componentForDll, componentName, missingRuntimeComponent } from "./redist.ts";
 
 const mfc = { id: "vc140-mfc", name: "Microsoft Visual C++ 2015–2022" };
 const mono = { id: "wine-mono", name: "Wine Mono" };
@@ -28,12 +28,6 @@ test("missingRuntimeComponent reads the host errors that name a component", () =
     "failed: missing_component:wine-x64",
     "other error",
   ]) assert.equal(missingRuntimeComponent(other), null, other);
-});
-
-// spec: HOST-LIB-16
-test("needsRestart recognizes a run that needs another process", () => {
-  assert.equal(needsRestart("restart_required:wine-prefix: this process runs another prefix"), true);
-  assert.equal(needsRestart("missing_component:wine-x64: this program needs it"), false);
 });
 
 test("componentName falls back to the ID", () => {

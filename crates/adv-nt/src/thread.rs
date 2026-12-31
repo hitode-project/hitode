@@ -411,12 +411,20 @@ pub fn set_context(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let flags = u32::from_le_bytes(image[..4].try_into().unwrap()) | 0x10000;
         image[..4].copy_from_slice(&flags.to_le_bytes());
         let wire = crate::context::to_server(&image);
+        // A win64 server takes the native registers first, of which a 32-bit
+        // caller sets none.
+        let native = crate::context::empty(crate::section::MACHINE_AMD64);
+        let native = if env.ext.try_get::<process::Wow64>().is_some() {
+            &native[..]
+        } else {
+            &[]
+        };
         let mut request = crate::protocol::SetThreadContextRequest {
             handle: args[0],
             ..Default::default()
         };
         return status::finish(
-            server::request(env, &mut request, &[&wire], &mut [])
+            server::request(env, &mut request, &[native, &wire], &mut [])
                 .and_then(|(reply, _)| status::check(reply.header.error)),
         );
     }

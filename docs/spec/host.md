@@ -242,7 +242,7 @@ Streams of the bundled Wine are decoded completely. Those of a downloaded Win64 
 
 ### HOST-SES-15 Deferred Wine files
 
-**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while the installation is in use.
+**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while a session uses the installation.
 **Verification**: Test
 
 This covers the bundled Wine and the downloaded Win64 half (HOST-LIB-15), each with a size limit of its own. Reclamation also spares verified files that the guest marked read-only, and preparation replaces damaged ones. Both limits are higher while the Win64 half is installed.
@@ -364,7 +364,7 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 
 ### HOST-LIB-9 Missing modules
 
-**Rule**: A program that ends with `STATUS_DLL_NOT_FOUND` MUST fail its launch with the first module in its static import closure that is missing. The closure MUST follow modules beside the program, and the launcher MUST word the error for the player. When a known redistributable supplies that module, the launcher MUST offer one-step installation into `system32` without overwriting Wine CRT modules.
+**Rule**: A program that ends with `STATUS_DLL_NOT_FOUND` MUST fail its launch with the first module in its static import closure that is missing. The closure MUST follow modules beside the program, and the launcher MUST word the error for the player. When a known redistributable supplies that module, the launcher MUST offer one-step installation into `syswow64` without overwriting Wine CRT modules.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
@@ -422,7 +422,7 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 **Applies to**: Launcher
 **Verification**: Test
 
-The Win64 prefix is measured and cleaned together with the shared one.
+The backup of an upgraded win32 prefix (WINE-SES-3) counts as temporary: it goes only when the player cleans temporary files.
 
 ### HOST-LIB-15 Downloadable components
 
@@ -432,23 +432,19 @@ The Win64 prefix is measured and cleaned together with the shared one.
 
 | Component | Publisher | Folder in the app data directory |
 | --- | --- | --- |
-| `vc140-mfc` | Microsoft | None: its DLLs go into `system32` (HOST-LIB-9) |
+| `vc140-mfc` | Microsoft | None: its DLLs go into `syswow64` (HOST-LIB-9) |
 | `wine-mono` | WineHQ | `components/mono` |
 | `wine-x64` | Hitode's GitHub Releases | `components/wine-x64` |
 
-A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version, block digests and startup files that it lists. Its archive stays installed, and the modules that startup does not need stay deferred (HOST-SES-15). Runtime cleanup MUST NOT remove installed components. The player can uninstall or replace either, except the Win64 half once this process runs Wine on it, which needs a restart first.
+A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version, block digests and startup files that it lists. Its archive stays installed, and the modules that startup does not need stay deferred (HOST-SES-15). Runtime cleanup MUST NOT remove installed components. The player can install, replace or uninstall either whenever no session runs, without a restart.
 
-### HOST-LIB-16 Win64 prefix
+### HOST-LIB-16 64-bit programs
 
-**Rule**: 64-bit programs MUST run on a Win64 prefix of their own, and the prefix that 32-bit games share MUST NOT change its architecture. Without the Win64 half their launch MUST fail with `missing_component:wine-x64`, for which the launcher offers installation and a retry. A game whose 32-bit launcher starts a 64-bit program MUST use the Win64 prefix from its next launch on.
+**Rule**: 32-bit and 64-bit programs MUST run on the player's one prefix (WINE-SES-1), on both halves of Wine whenever the Win64 half is installed. Without it, a launch that needs it MUST fail with `missing_component:wine-x64`, for which the launcher offers installation and a retry. Installing, replacing or removing it MUST take effect at the next launch in the same process, and MUST keep the prefix.
 **Applies to**: Launcher, macOS, iOS and Android
 **Verification**: Test
 
-The Win64 prefix is `wine64-prefix` beside the shared one, and starts empty: what a 32-bit launcher saved on the shared drive C: stays there. On iOS its drive C: is `C64` in the app's Documents. Its Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of the bundled one.
-
-A disc's 64-bit setup runs on the Win64 prefix too. The game it installs stays there, even a 32-bit one.
-
-One process serves one prefix (WINE-SES-9). A launch that needs the other one MUST fail with `restart_required:wine-prefix`, for which the launcher asks the player to reopen it.
+This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
 
 ### HOST-RUN-1 Presentation controls
 

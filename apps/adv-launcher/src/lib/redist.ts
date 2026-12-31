@@ -38,8 +38,3 @@ export function missingRuntimeComponent(message: string): RuntimeComponent | nul
   const entry = COMPONENTS.find((entry) => entry.id === id);
   return entry ? { id: entry.id, name: entry.name } : null;
 }
-
-/** Whether the host can continue only in a new process, as its Wine server keeps one prefix. */
-export function needsRestart(message: string): boolean {
-  return message.startsWith("restart_required:");
-}

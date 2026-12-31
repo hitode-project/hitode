@@ -308,6 +308,11 @@ impl Drop for Namespace {
 /// Within drivers, only the etc subdirectory is shared.
 pub const WOW64_SHARED_DIRECTORIES: &[&str] = &["spool", "catroot", "catroot2", "logfiles"];
 
+/// Whether 32-bit programs find `path` of system32 in syswow64.
+pub fn redirects_system32(path: &str) -> bool {
+    redirected_system("system32", path).is_some()
+}
+
 fn redirected_system(system: &str, suffix: &str) -> Option<&'static str> {
     if system.eq_ignore_ascii_case("sysnative") {
         return Some("system32");

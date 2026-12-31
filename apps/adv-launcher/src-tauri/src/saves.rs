@@ -2,7 +2,7 @@
 //! cross-game shared-prefix arbitration (HOST-SAVE-6).
 
 use crate::library::{self, Library, LibraryGame};
-use crate::save_sets::drive_c_for;
+use crate::save_sets::drive_c_of;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -1718,7 +1718,7 @@ pub(crate) fn record_observation(
     let work_key = game
         .and_then(crate::metadata::Key::of)
         .map(crate::metadata::Key::into_string);
-    let drive_c = game.map(|g| drive_c_for(app, g)).unwrap_or_default();
+    let drive_c = game.map(|_| drive_c_of(app)).unwrap_or_default();
     let roots = game.map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g));
     let is_active_target = set_id.is_none()
         || crate::save_sets::active_set_id(&data_dir, game_id).as_deref() == set_id;
@@ -1924,7 +1924,7 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
         let target = lib.metadata_target(&game_id).map_err(|e| e.to_string())?;
         (target, lib.games.clone())
     };
-    let drive_c = drive_c_for(&app, &game);
+    let drive_c = drive_c_of(&app);
     let shared_drive_c = shared_drive_c(&app);
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2131,10 +2131,7 @@ async fn add_manual_location_impl(
         .iter()
         .find(|g| g.id == game_id)
         .cloned();
-    let drive_c = game
-        .as_ref()
-        .map(|g| drive_c_for(&app, g))
-        .unwrap_or_default();
+    let drive_c = game.as_ref().map(|_| drive_c_of(&app)).unwrap_or_default();
     let clean = sanitize_rel_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
@@ -2287,7 +2284,7 @@ pub async fn reveal_save_location(
         let lib = state.lock().unwrap();
         lib.metadata_target(&game_id).map_err(|e| e.to_string())?
     };
-    let drive_c = drive_c_for(&app, &game);
+    let drive_c = drive_c_of(&app);
     let host = resolve_host_path(
         anchor,
         &path,

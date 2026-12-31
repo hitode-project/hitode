@@ -20,7 +20,7 @@ pub(super) fn activate<B: Backend>(
     main: adv_machine::CtxId,
 ) -> Result<(), String> {
     machine.visit_context(Some(main), |env| {
-        let key = r"\Registry\Machine\Software\Classes\CLSID\{DB05EA35-0329-4D4B-A53A-6DEAD03D3852}\InprocServer32";
+        let key = r"\Registry\Machine\Software\Classes\Wow6432Node\CLSID\{DB05EA35-0329-4D4B-A53A-6DEAD03D3852}\InprocServer32";
         adv_nt::registry::set_volatile_string(env, key, "", MODULES[0])
             .and_then(|()| adv_nt::registry::set_volatile_string(env, key, "ThreadingModel", "Both"))
             .map_err(|error| format!("XAudio2 debug class: {error:?}"))

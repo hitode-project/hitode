@@ -1,16 +1,12 @@
-//! Where 64-bit programs run: on a Wine installation made of the bundled i386
-//! half and the downloaded Win64 layer, with a prefix of its own. The prefix
-//! that 32-bit games share never changes its architecture.
+//! The Wine installation of a player who has the Win64 layer: the bundled i386
+//! half and the downloaded layer as one. Every game runs on it then, on the
+//! same prefix as without it.
 use super::components::{Package, X64_LAYER, remove, swap, x64_dir};
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-/// The prefix beside `wine`, in the app's data folder.
-pub const PREFIX: &str = "wine64-prefix";
-/// In a game's data folder: a program of the game needs the Win64 prefix.
-const MARKER: &str = "win64";
 /// Records which bundled runtime a view links.
 const VIEW_ID: &str = ".runtime";
 /// What the view takes from the bundled runtime as a whole.
@@ -22,65 +18,16 @@ fn view(data: &Path) -> PathBuf {
     x64_dir(data).join("unified")
 }
 
-/// Whether this process's Wine server runs on the Win64 layer, whose files it
-/// keeps open until the app ends.
-pub fn in_use(data: &Path) -> bool {
-    let view = view(data);
-    adv_shell::wine_server_installation().is_some_and(|running| {
-        running == view
-            || matches!((running.canonicalize(), view.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    })
-}
-
-pub(super) fn missing() -> String {
+pub fn missing() -> String {
     format!(
         "{}this program needs the 64-bit Wine component",
         adv_shell::MISSING_WINE_X64
     )
 }
 
-fn is_amd64(program: &Path) -> bool {
-    matches!(
-        adv_shell::inspect_pe_file(program),
-        Ok(Ok(meta)) if meta.arch == adv_shell::GuestArch::Amd64
-    )
-}
-
-/// Whether a game with this data folder runs on the Win64 prefix. Its programs
-/// say so themselves, except for a 32-bit launcher of a 64-bit game.
-pub fn needed<'a>(game_data: &Path, programs: impl IntoIterator<Item = &'a Path>) -> bool {
-    game_data.join(MARKER).is_file() || programs.into_iter().any(is_amd64)
-}
-
-/// Keeps a game on the Win64 prefix, whatever its programs say.
-pub fn mark(game_data: &Path) {
-    if let Err(error) =
-        fs::create_dir_all(game_data).and_then(|()| fs::write(game_data.join(MARKER), []))
-    {
-        log::warn!("win64 marker: {error}");
-    }
-}
-
-/// Notes a run that ended because its launcher started a 64-bit program, so
-/// the game's next run uses the Win64 prefix. Returns the error to show.
-pub fn settle(data: &Path, game: &str, error: String) -> String {
-    if !error.starts_with(adv_shell::MISSING_WINE_X64) {
-        return error;
-    }
-    mark(&data.join("games").join(game));
-    if Package::WineX64.version(data).is_some() {
-        // The run was on the other prefix, which this process keeps serving.
-        return "restart_required:wine-prefix: the game continues on the 64-bit Wine prefix".into();
-    }
-    error
-}
-
-/// The combined installation, which [`assemble`] makes.
-pub fn distribution(data: &Path) -> Result<PathBuf, String> {
-    if Package::WineX64.version(data).is_none() {
-        return Err(missing());
-    }
-    Ok(view(data))
+/// The combined installation, which [`assemble`] makes. None without the layer.
+pub fn distribution(data: &Path) -> Option<PathBuf> {
+    Package::WineX64.version(data).map(|_| view(data))
 }
 
 /// A link from `name` in the view to `target`, seen from the folder `up`
@@ -96,7 +43,7 @@ fn link(view: &Path, name: &str, up: usize, target: &str) -> io::Result<()> {
 /// unpacked. It holds links only, relative ones as iOS moves the app's folder.
 /// It has no distribution manifest: that lists files of one build.
 pub fn assemble(data: &Path, id: &str) -> Result<(), String> {
-    let view = distribution(data)?;
+    let view = distribution(data).ok_or_else(missing)?;
     if !fs::read(view.join(VIEW_ID)).is_ok_and(|known| known == id.as_bytes()) {
         assemble_view(data, &view, id).map_err(|e| format!("prepare the Win64 layer: {e}"))?;
     }
@@ -136,54 +83,13 @@ mod tests {
     use super::super::components::tests::{COLD, HIVE, data_dir, install_x64};
     use super::*;
 
-    fn pe(machine: u16, magic: u16) -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x400];
-        bytes[..2].copy_from_slice(b"MZ");
-        bytes[0x3c] = 0x80;
-        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
-        bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
-        bytes[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
-        bytes[0x98..0x9a].copy_from_slice(&magic.to_le_bytes());
-        bytes[0x98 + 56..0x98 + 60].copy_from_slice(&0x1000u32.to_le_bytes());
-        bytes
-    }
-
-    // spec: HOST-LIB-16
-    #[test]
-    fn games_move_to_the_win64_prefix_by_their_programs_or_after_a_refusal() {
-        let data = data_dir("route");
-        let (narrow, wide) = (data.join("narrow.exe"), data.join("wide.exe"));
-        fs::write(&narrow, pe(0x14c, 0x10b)).unwrap();
-        fs::write(&wide, pe(0x8664, 0x20b)).unwrap();
-        let game = data.join("games/launcher");
-        let absent = data.join("absent.exe");
-        assert!(!needed(&game, [narrow.as_path(), &absent]));
-        assert!(needed(&game, [narrow.as_path(), &wide]));
-        let setup = data.join("games/setup");
-        mark(&setup);
-        assert!(needed(&setup, [narrow.as_path()]));
-
-        let other = "missing_dll:mscoree.dll".to_owned();
-        assert_eq!(settle(&data, "launcher", other.clone()), other);
-        assert!(!needed(&game, [narrow.as_path()]));
-        let refused = missing();
-        assert!(refused.starts_with("missing_component:wine-x64: "));
-        assert_eq!(settle(&data, "launcher", refused.clone()), refused);
-        assert!(needed(&game, [narrow.as_path()]));
-        assert!(!needed(&data.join("games/other"), [narrow.as_path()]));
-
-        // With the layer there already, only another process can use it.
-        install_x64(&data);
-        assert!(settle(&data, "launcher", refused).starts_with("restart_required:wine-prefix"));
-        fs::remove_dir_all(data).unwrap();
-    }
-
     // spec: HOST-LIB-16
     #[test]
     fn the_combined_installation_links_both_halves_and_follows_the_runtime() {
         let data = data_dir("view");
+        assert_eq!(distribution(&data), None);
         assert!(
-            distribution(&data)
+            assemble(&data, "new")
                 .unwrap_err()
                 .starts_with("missing_component:wine-x64")
         );
@@ -222,8 +128,6 @@ mod tests {
             // The template comes from the layer: the bundled one is win32.
             assert_eq!(read("share/hitode/prefix/system.reg"), HIVE.as_bytes());
         }
-        // Making the view starts nothing, so the layer can still be replaced.
-        assert!(!in_use(&data));
         // A view that cannot be made anew leaves the one from before.
         assert!(assemble(&data, "absent").is_err());
         let kept = fs::read(view.join("lib/wine/i386-windows/ntdll.dll"));
@@ -249,7 +153,7 @@ mod tests {
         fs::remove_dir_all(moved).unwrap();
     }
 
-    /// One process has one hook for deferred files: runs `test` in its own.
+    /// One process has one source of deferred files: runs `test` in its own.
     fn isolated(test: &str) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--ignored", "--nocapture"])
@@ -262,6 +166,61 @@ mod tests {
         eprint!("{text}");
     }
 
+    // spec: HOST-LIB-15, HOST-LIB-16, HOST-SES-15
+    #[test]
+    fn a_layer_comes_changes_and_goes_in_one_process() {
+        isolated("redist::win64::tests::layer_lifecycle_child");
+    }
+
+    // spec: HOST-LIB-15, HOST-LIB-16, HOST-SES-15
+    #[test]
+    #[ignore = "owns the process-global source of deferred files"]
+    fn layer_lifecycle_child() {
+        use std::os::unix::fs::MetadataExt;
+        let data = data_dir("lifecycle");
+        for name in ["lib/wine/i386-windows/ntdll.dll", "share/hitode/identity/a"] {
+            let path = data.join("runtime/id").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "i386").unwrap();
+        }
+        let open = |path: &Path| -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut adv_nt::file::bundled::open(path)?, &mut bytes)?;
+            Ok(bytes)
+        };
+        let view = x64_dir(&data).join("unified");
+        let mut layers = std::collections::HashSet::new();
+        // Installed after sessions without it, replaced, then installed anew.
+        for replaced in [false, true, false] {
+            let layer = install_x64(&data);
+            crate::distribution::prepare_layer_in(&layer).unwrap();
+            assemble(&data, "id").unwrap();
+            assert_eq!(distribution(&data).as_deref(), Some(view.as_path()));
+            for (name, contents) in COLD {
+                let path = view.join("lib/wine/x86_64-windows").join(name);
+                let meta = path.metadata().unwrap();
+                if name == COLD[0].0 {
+                    assert_eq!(meta.mode() & 0o777, 0o200);
+                    layers.insert((meta.dev(), meta.ino()));
+                }
+                assert_eq!(open(&path).unwrap(), contents);
+            }
+            // The files of a session that ended may still be open.
+            let held = fs::File::open(view.join("lib/wine/x86_64-windows/ntdll.dll")).unwrap();
+            if !replaced {
+                continue;
+            }
+            Package::WineX64.uninstall(&data).unwrap();
+            assert_eq!(distribution(&data), None);
+            assert!(!x64_dir(&data).exists());
+            assert_eq!(held.metadata().unwrap().nlink(), 0);
+            let bundled = data.join("runtime/id/lib/wine/i386-windows/ntdll.dll");
+            assert_eq!(open(&bundled).unwrap(), b"i386");
+        }
+        assert!(layers.len() > 1);
+        fs::remove_dir_all(data).unwrap();
+    }
+
     // spec: HOST-LIB-16, HOST-SES-15, NT-FILE-5
     #[test]
     fn both_halves_of_the_view_fill_in_deferred_modules_on_first_open() {
@@ -270,7 +229,7 @@ mod tests {
 
     // spec: HOST-LIB-16, HOST-SES-15, NT-FILE-5
     #[test]
-    #[ignore = "owns the process-global hook for deferred files"]
+    #[ignore = "owns the process-global source of deferred files"]
     fn deferred_modules_through_the_view_child() {
         use std::os::unix::fs::MetadataExt;
         let Some(id) = crate::distribution::current_id() else {
@@ -348,18 +307,24 @@ mod tests {
         crate::distribution::persist_history();
         assert!(layer.join(".history").is_file());
 
-        // Replaced after the hook learned its files, the layer needs a restart.
-        assert!(!in_use(&data));
+        // Replaced in the same process, the layer's new files are known too.
         install_x64(&data);
-        let error = crate::distribution::prepare_for(&data, Some("game"), None, Some(&layer));
-        assert!(
-            error
-                .unwrap_err()
-                .starts_with("restart_required:wine-prefix")
-        );
-        crate::distribution::prepare_for(&data, Some("game"), None, None).unwrap();
+        assert!(!view.exists());
+        crate::distribution::prepare_for(&data, Some("game"), None, Some(&layer)).unwrap();
+        assemble(&data, id).unwrap();
+        assert_eq!(state(&other).0, 0o200);
+        assert_eq!(read(&other), COLD[2].1);
+        // Removed, it leaves the bundled half as it was, until it is back.
+        let last = deferred("i386-windows").pop().unwrap();
+        let last = last.canonicalize().unwrap();
         Package::WineX64.uninstall(&data).unwrap();
         assert!(!x64_dir(&data).exists());
+        crate::distribution::prepare_for(&data, Some("game"), None, None).unwrap();
+        assert!(read(&last).starts_with(b"MZ"));
+        install_x64(&data);
+        crate::distribution::prepare_for(&data, Some("game"), None, Some(&layer)).unwrap();
+        assemble(&data, id).unwrap();
+        assert_eq!(read(&spare), COLD[3].1);
         fs::remove_dir_all(data).unwrap();
     }
 
@@ -382,10 +347,7 @@ mod tests {
         crate::distribution::prepare_for(&data, Some("probe"), exe.as_deref(), Some(&layer))
             .unwrap();
         assemble(&data, crate::distribution::current_id().unwrap()).unwrap();
-        assert!(!in_use(&data));
         assert_eq!(adv_shell::run(options).unwrap(), code);
-        // Only now can the layer no longer be replaced.
-        assert!(in_use(&data));
         assert!(crate::distribution::finish_session("probe"));
         crate::distribution::persist_history();
     }
@@ -459,7 +421,7 @@ mod tests {
             ]
             .map(str::to_owned)
             .to_vec();
-            args.push(text(data.join(PREFIX)));
+            args.push(text(data.join("wine")));
             args.extend(["--wine".to_owned(), text(x64_dir(&data).join("unified"))]);
             args.extend(["--data-dir".to_owned(), text(data.join("games/probe"))]);
             if program.starts_with("C:") {

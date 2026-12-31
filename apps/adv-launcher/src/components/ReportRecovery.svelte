@@ -2,7 +2,6 @@
   import { onDestroy } from "svelte";
   import { androidStorage } from "../lib/android-access.svelte";
   import { inTauri } from "../lib/bridge";
-  import { device } from "../lib/device.svelte";
   import { failures } from "../lib/failures.svelte";
   import { importRuntimeComponent, installRuntimeComponent, libraryInspect, pickComponentFile } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
@@ -12,7 +11,6 @@
   import { openIssueTemplate, type ReportForm } from "../lib/report-form.svelte";
   import type { ComponentId } from "../lib/redist";
   import { recoverPendingTransaction } from "../lib/saves.svelte";
-  import { wineEnv } from "../lib/wine-env.svelte";
   import Icon from "./Icon.svelte";
 
   let { gameId, problem, form, recovering = $bindable(false) }: {
@@ -27,7 +25,7 @@
   const SOURCES: Record<ComponentId, string> = {
     "vc140-mfc": "从微软官方获取并安装到共享环境，所有游戏只需一次。",
     "wine-mono": "从 WineHQ 官方获取（约 38 MB），所有游戏只需一次。",
-    "wine-x64": "从 Hitode 的 GitHub 发布页获取（约 34 MB），所有游戏只需一次。64 位游戏使用独立的 C 盘，不影响其他游戏。",
+    "wine-x64": "从 Hitode 的 GitHub 发布页获取（约 34 MB），所有游戏只需一次。64 位游戏与其他游戏共用同一个 C 盘。",
   };
   let registryFile = $state("");
   let error = $state("");
@@ -72,7 +70,7 @@
   async function importComponent(id: ComponentId) {
     const path = await pickComponentFile();
     if (!path || !active) return false;
-    await importRuntimeComponent(id, path, gameId);
+    await importRuntimeComponent(id, path);
     return true;
   }
 </script>
@@ -90,8 +88,6 @@
   </div>
   {#if typeof recovery === "object"}
     <small>{t(recovering ? "正在安装运行库" : SOURCES[recovery.id])}</small>
-  {:else if recovery === "restart"}
-    <small>{t("32 位与 64 位游戏的运行环境不能在同一次运行中切换。请重新打开 Hitode，再启动这个游戏。")}</small>
   {:else if recovery === "sync-error"}
     <small>{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</small>
   {:else if recovery === "save-tx"}
@@ -110,12 +106,8 @@
   <div class="actions">
     {#if typeof recovery === "object"}
       {@const id = recovery.id}
-      <button class="secondary" disabled={busy} onclick={() => repair(() => installRuntimeComponent(id, gameId))}>{t("安装并启动")}</button>
+      <button class="secondary" disabled={busy} onclick={() => repair(() => installRuntimeComponent(id))}>{t("安装并启动")}</button>
       <button class="secondary" disabled={busy} onclick={() => repair(() => importComponent(id))}>{t("从本地导入…")}</button>
-    {:else if recovery === "restart"}
-      {#if device.platform === "macos"}
-        <button class="secondary" disabled={busy} onclick={() => wineEnv.restart().catch((e) => { error = String(e); })}>{t("立即重启")}</button>
-      {/if}
     {:else if recovery === "permission"}
       <button class="secondary" disabled={busy} onclick={() => repair(() => androidStorage.request())}>{t("去授权")}</button>
     {:else if recovery === "missing" || recovery === "access"}
@@ -130,7 +122,7 @@
     {:else if registryFile}
       <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-run", gameId })}>{t("脚本与注册表…")}</button>
     {/if}
-    {#if !form && !retryOnly && recovery !== "save-tx" && recovery !== "restart"}{@render retryButton()}{/if}
+    {#if !form && !retryOnly && recovery !== "save-tx"}{@render retryButton()}{/if}
     {#if problem.situation === "no_start"}
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "game-settings", gameId })}>{t("此游戏的设置…")}</button>
     {/if}

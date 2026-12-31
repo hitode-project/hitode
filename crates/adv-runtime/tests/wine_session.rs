@@ -125,7 +125,7 @@ fn sequential_sessions_child() {
             .unwrap();
         {
             use std::os::unix::fs::MetadataExt;
-            let system = prefix.join("drive_c/windows/system32");
+            let system = prefix.join("drive_c/windows/syswow64");
             let files = ["ntdll.dll", "ddraw.dll", "winmm.dll"]
                 .map(|name| std::fs::symlink_metadata(system.join(name)).unwrap().ino());
             if let Some(installed) = installed {

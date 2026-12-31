@@ -2,26 +2,43 @@
 use super::*;
 
 /// The Wine environment of an execution owner. A host runs sessions sequentially
-/// against one installation and prefix, without restarting Wine's global server.
+/// against one prefix, without restarting Wine's global server. The
+/// installation can gain, change or lose its 64-bit half between sessions.
 #[derive(Default)]
 pub struct Host {
     binding: Option<Binding>,
     pub(super) fonts: fonts::Catalog,
 }
 
-/// The installation that this process's Wine server runs, once it does.
-static INSTALLATION: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-pub fn server_installation() -> Option<&'static Path> {
-    INSTALLATION.get().map(PathBuf::as_path)
-}
-
 struct Binding {
     prefix: PathBuf,
-    dist: PathBuf,
+    dist: Installation,
     drive: PathBuf,
     driver: Rc<RefCell<Driver>>,
     booted: bool,
+    /// Whether the registry has the 64-bit keys of `dist`.
+    seeded: bool,
+}
+
+/// The files behind an installation's path. A player can install, replace or
+/// remove the 64-bit half between two sessions without changing the path.
+#[derive(Debug, PartialEq, Eq)]
+struct Installation {
+    path: PathBuf,
+    halves: [Option<(u64, u64, i64, i64)>; 2],
+}
+
+impl Installation {
+    fn of(dist: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            path: dist.to_owned(),
+            halves: [MODULES, MODULES64].map(|modules| {
+                let meta = dist.join(modules).join("ntdll.dll").metadata().ok()?;
+                Some((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+            }),
+        }
+    }
 }
 
 impl Host {
@@ -32,16 +49,24 @@ impl Host {
         let drive = config
             .drive
             .map_or_else(|| config.prefix.join("drive_c"), Path::to_owned);
+        let dist = Installation::of(config.dist);
         if self
             .binding
             .as_ref()
-            .is_some_and(|binding| binding.drive == drive)
+            .is_some_and(|binding| binding.drive == drive && binding.dist == dist)
         {
             Ok((config.prefix.to_owned(), drive, None))
         } else {
             let (prefix, prepared, lock) = prefix(config, self.binding.is_some())?;
             if let Some(binding) = &mut self.binding {
                 binding.drive = drive;
+                if binding.dist != dist {
+                    // Links can lead to other files under the same names.
+                    adv_nt::identity::forget_tables();
+                    adv_wineserver::names_changed();
+                    binding.dist = dist;
+                    binding.seeded = false;
+                }
             }
             Ok((prefix, prepared, Some(lock)))
         }
@@ -53,6 +78,29 @@ impl Host {
 
     pub(super) fn finish_boot(&mut self) {
         self.binding.as_mut().unwrap().booted = true;
+    }
+
+    /// Give the running registry the 64-bit keys of an installation that it
+    /// did not start with (WINE-SES-3).
+    fn seed(
+        &mut self,
+        config: &Config<'_>,
+        socket: &Path,
+        shared: &Shared,
+        time: Time,
+    ) -> Result<(), String> {
+        let binding = self.binding.as_mut().unwrap();
+        if !binding.seeded && dist_arch(config.dist) == PrefixArch::Win64 {
+            registry::seed_native(
+                &config.dist.join(TEMPLATE),
+                socket,
+                &mut shared.clone(),
+                time,
+            )
+            .map_err(|e| format!("64-bit registry: {e}"))?;
+        }
+        binding.seeded = true;
+        Ok(())
     }
 
     pub fn start(
@@ -678,7 +726,7 @@ impl Host {
         audio: &adv_device::AudioControl,
     ) -> Result<(), String> {
         if self.booted() {
-            return Ok(());
+            return self.seed(config, socket, shared, Time::now(clock));
         }
         let process_config = Config {
             fonts: "",
@@ -741,7 +789,7 @@ impl Host {
         }
         drop(boot);
         self.finish_boot();
-        Ok(())
+        self.seed(config, socket, shared, Time::now(clock))
     }
 
     /// Runs `work` against the booted prefix server while no session runs:
@@ -795,18 +843,18 @@ impl Host {
                 (&ntdll, &apisets),
                 &audio,
             )?;
+        } else {
+            self.seed(config, &socket, &lease.0, Time::now(&mut clock))?;
         }
         Ok((lease, socket, clock))
     }
 
     pub(super) fn check(&self, config: &Config<'_>) -> Result<(), String> {
         if let Some(binding) = &self.binding {
-            if binding.prefix != config.prefix || binding.dist != config.dist {
-                // The server serves one prefix for the life of its process.
-                return Err(
-                    "restart_required:wine-prefix: this process already runs another Wine prefix"
-                        .into(),
-                );
+            // The server serves one prefix for the life of its process. The
+            // installation can change, which it only reads when it starts.
+            if binding.prefix != config.prefix {
+                return Err("this process already runs another Wine prefix".into());
             }
             if Rc::strong_count(&binding.driver) != 1 {
                 return Err("a Wine session is already running".into());
@@ -825,11 +873,14 @@ impl Host {
     ) -> Result<Shared, String> {
         if self.binding.is_none() {
             let time = GuestClock(Cell::new(Time::now(clock)));
+            // Name the bundled half, which a later session cannot remove.
+            let nls = dist_part(config.dist, NLS);
+            let install = nls.ancestors().nth(3).unwrap_or(config.dist);
             let mut server = Server::start_with_arch(
                 &adv_wineserver::Config {
                     prefix: config.prefix.to_owned(),
                     server_dir: config.prefix.join("server"),
-                    install: config.dist.to_owned(),
+                    install: install.to_owned(),
                     debug: 0,
                 },
                 &time,
@@ -837,15 +888,15 @@ impl Host {
             )
             .map_err(|e| e.to_string())?;
             server.keep_alive();
-            let _ = INSTALLATION.set(config.dist.to_owned());
             let input = server.input_generation();
             self.binding = Some(Binding {
                 prefix: config.prefix.to_owned(),
-                dist: config.dist.to_owned(),
+                dist: Installation::of(config.dist),
                 drive: config
                     .drive
                     .map_or_else(|| config.prefix.join("drive_c"), Path::to_owned),
                 booted: false,
+                seeded: false,
                 driver: Rc::new(RefCell::new(Driver {
                     server,
                     clock: time,

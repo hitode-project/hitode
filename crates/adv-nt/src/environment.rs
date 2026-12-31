@@ -165,13 +165,26 @@ impl Environment {
                 ("Public", &["PUBLIC"]),
             ],
         )?;
-        // An i386 prefix has no "(x86)" directories.
+        // A 32-bit program on a win64 prefix has "(x86)" directories. Its ntdll
+        // would choose them itself if it knew of the 64-bit side.
+        let wow64 = env.ext.try_get::<crate::process::Wow64>().is_some();
         self.add_values(
             env,
             CURRENT_VERSION,
             &[
-                ("ProgramFilesDir", &["ProgramFiles"]),
-                ("CommonFilesDir", &["CommonProgramFiles"]),
+                ("ProgramFilesDir", &["ProgramFiles", "ProgramW6432"]),
+                (
+                    "CommonFilesDir",
+                    &["CommonProgramFiles", "CommonProgramW6432"],
+                ),
+                (
+                    "ProgramFilesDir (x86)",
+                    &["ProgramFiles(x86)", "ProgramFiles"][..1 + usize::from(wow64)],
+                ),
+                (
+                    "CommonFilesDir (x86)",
+                    &["CommonProgramFiles(x86)", "CommonProgramFiles"][..1 + usize::from(wow64)],
+                ),
             ],
         )?;
         self.add_values(
@@ -274,7 +287,7 @@ fn trim(units: &[u16]) -> &[u16] {
 }
 
 fn open(env: &mut Env<'_>, path: &str) -> Result<Option<u32>, Error> {
-    match registry::open_for_reading(env, 0, path) {
+    match registry::open_platform(env, path) {
         Ok(key) => Ok(Some(key)),
         Err(Error::Status(_)) => Ok(None),
         Err(error) => Err(error),

@@ -1,5 +1,5 @@
-//! Notices when a program on a Win32 prefix starts a 64-bit one, which needs
-//! the Win64 Wine layer.
+//! Notices when a program starts a 64-bit one while the installation has only
+//! the i386 half of Wine.
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -7,9 +7,7 @@ use std::sync::LazyLock;
 use adv_cpu::backend::Reg;
 use adv_machine::{Env, HostFn, Outcome, Resolver as _};
 use adv_nt::dispatch::{MODULE, SYSCALL};
-
-/// What a Win32 prefix's server answers for a PE32+ image.
-const STATUS_INVALID_IMAGE_WIN_64: u32 = 0xc000_035a;
+use adv_nt::status::INVALID_IMAGE_WIN_64;
 
 static CREATE_USER_PROCESS: LazyLock<u32> = LazyLock::new(|| {
     adv_nt::syscalls::SYSCALLS
@@ -24,10 +22,10 @@ static DISPATCHER: LazyLock<HostFn> = LazyLock::new(|| {
         .expect("the NT platform has a system call dispatcher")
 });
 
-/// Whether starting a session failed because its program is a 64-bit image on
-/// a Win32 prefix.
+/// Whether starting a session failed because its program is a 64-bit image
+/// and the installation has only the i386 half of Wine.
 pub fn is_wide_image_error(error: &str) -> bool {
-    error.ends_with(&format!("status {STATUS_INVALID_IMAGE_WIN_64:#x}"))
+    error.ends_with(&format!("status {INVALID_IMAGE_WIN_64:#x}"))
 }
 
 /// Set for the whole family once one of its programs was refused.
@@ -41,7 +39,7 @@ impl Refused {
 
     fn observe(&self, number: u32, outcome: &Outcome) {
         if number == *CREATE_USER_PROCESS
-            && matches!(outcome, Outcome::Return(STATUS_INVALID_IMAGE_WIN_64))
+            && matches!(outcome, Outcome::Return(INVALID_IMAGE_WIN_64))
         {
             self.0.set(true);
         }
@@ -81,16 +79,13 @@ mod tests {
             (*CREATE_USER_PROCESS, Outcome::Return(0xc000_007b)),
             (
                 *CREATE_USER_PROCESS + 1,
-                Outcome::Return(STATUS_INVALID_IMAGE_WIN_64),
+                Outcome::Return(INVALID_IMAGE_WIN_64),
             ),
         ] {
             refused.observe(number, &outcome);
         }
         assert!(!family.get());
-        refused.observe(
-            *CREATE_USER_PROCESS,
-            &Outcome::Return(STATUS_INVALID_IMAGE_WIN_64),
-        );
+        refused.observe(*CREATE_USER_PROCESS, &Outcome::Return(INVALID_IMAGE_WIN_64));
         assert!(family.get());
     }
 }

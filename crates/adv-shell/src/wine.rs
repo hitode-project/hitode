@@ -2242,7 +2242,7 @@ pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
         );
         if let Some(registry) = registry {
             eprintln!(
-                "wine: the script wrote {} registry entries, {} mirrored from WOW6432Node",
+                "wine: the script wrote {} registry entries, {} of them for 32-bit programs",
                 registry.entries, registry.normalized_wow64
             );
         }

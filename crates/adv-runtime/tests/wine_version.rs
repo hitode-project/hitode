@@ -45,7 +45,7 @@ fn version_dll_exports_and_handle_queries() {
     };
     let mut session =
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
-    let system = root.join("prefix/drive_c/windows/system32");
+    let system = root.join("prefix/drive_c/windows/syswow64");
     assert!(
         !system.join("version.dll").is_symlink(),
         "version.dll must replace the prefix symlink"

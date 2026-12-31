@@ -13,6 +13,7 @@ use adv_os::nls::Codec;
 use std::collections::BTreeSet;
 
 pub(super) const WOW64_ROOT: &str = r"\Registry\Machine\Software\WOW6432Node";
+const MACHINE: &str = r"\Registry\Machine\";
 pub(super) const SOFTWARE_ROOT: &str = r"\Registry\Machine\Software";
 
 /// Summary of a completed registry restore operation.
@@ -20,7 +21,7 @@ pub(super) const SOFTWARE_ROOT: &str = r"\Registry\Machine\Software";
 pub struct RegistryReport {
     /// Registry values or keys written, deleted, or observed as changed.
     pub entries: usize,
-    /// Entries normalized or mirrored from 64-bit `WOW6432Node` to `SOFTWARE`.
+    /// Those of the entries that the 32-bit view of `HKLM\Software` holds.
     pub normalized_wow64: usize,
 }
 
@@ -98,8 +99,8 @@ pub(super) fn export_trees(
         let user_key = client
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
-        let arch = prefix_arch(config.prefix)?;
-        let legacy = arch == PrefixArch::Win32;
+        let arch = PrefixArch::Win64;
+        let other_view = runs_i386(config);
         let mut out = BTreeMap::new();
         for logical in logical_keys {
             let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
@@ -113,7 +114,9 @@ pub(super) fn export_trees(
             let mut snapshot = client
                 .snapshot(&primary_nt)
                 .map_err(|e| format!("export registry {logical}: {e:?}"))?;
-            if legacy && snapshot.is_empty() && !is_hkcu {
+            // A 32-bit program's plain key names its own view. Save sets from
+            // before every prefix was a win64 one hold such names.
+            if other_view && snapshot.is_empty() && !is_hkcu && !is_wow64(&rest) {
                 let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
                 snapshot = client
                     .snapshot(&wow64_nt)
@@ -139,6 +142,53 @@ pub(super) fn export_trees(
     })
 }
 
+/// Records which 64-bit template the registry has.
+const NATIVE_TEMPLATE: (&str, &str) = (r"\Registry\Machine\Software\Wine\Hitode", "Win64Template");
+
+/// Adds the 64-bit keys of an installation's template that the running
+/// registry lacks. A prefix made without the 64-bit half has those that both
+/// halves share; the rest, such as 64-bit type libraries, come with it. Keys
+/// that exist keep their values.
+pub(super) fn seed_native(
+    template: &Path,
+    socket: &Path,
+    shared: &mut Shared,
+    time: Time,
+) -> Result<(), String> {
+    let path = template.join("system.reg");
+    let hive = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mark = adv_nt::identity::fnv1a64(&hive).to_le_bytes();
+    let (mut connection, _) =
+        adv_nt::server::Connection::connect(socket, shared, time).map_err(|e| e.to_string())?;
+    let mut client = RegistryClient::new(&mut connection, shared, time);
+    let (key, name) = NATIVE_TEMPLATE;
+    let known = client.snapshot(key).map_err(|e| format!("{key}: {e:?}"))?;
+    if known
+        .get("")
+        .and_then(|values| values.get(name))
+        .is_some_and(|(_, data)| data == &mark)
+    {
+        return Ok(());
+    }
+    for (path, values) in migration::native_keys(&hive) {
+        let path = format!(r"\Registry\Machine\{path}");
+        let fail = |e| format!("{path}: {e:?}");
+        if client.has_key(&path).map_err(fail)? {
+            continue;
+        }
+        client.create_key(&path).map_err(fail)?;
+        for (name, kind, data) in values {
+            client
+                .set_value(&path, &name, kind as i32, &data)
+                .map_err(fail)?;
+        }
+    }
+    const REG_BINARY: i32 = 3;
+    client
+        .set_value(key, name, REG_BINARY, &mark)
+        .map_err(|e| format!("{key}: {e:?}"))
+}
+
 /// Replaces `managed_roots` in the host's Wine prefix with `trees`, leaving all
 /// unrelated and system registry subtrees untouched.
 pub(super) fn restore_trees(
@@ -158,8 +208,8 @@ pub(super) fn restore_trees(
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
 
-        let arch = prefix_arch(config.prefix)?;
-        let legacy = arch == PrefixArch::Win32;
+        let arch = PrefixArch::Win64;
+        let other_view = runs_i386(config);
         // 1. Delete existing managed subtrees before writing replacements.
         let mut to_clear: Vec<&String> = managed_roots.iter().collect();
         for root in trees.keys() {
@@ -170,7 +220,7 @@ pub(super) fn restore_trees(
                 to_clear.push(root);
             }
         }
-        for logical in to_clear {
+        for logical in to_clear.iter().copied() {
             let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
                 continue;
             };
@@ -179,57 +229,87 @@ pub(super) fn restore_trees(
             } else {
                 format!("{SOFTWARE_ROOT}\\{rest}")
             };
-            let mut primary_had_entries = false;
-            if !is_protected_root(&nt_path, &user_key) {
-                if legacy && !is_hkcu {
-                    primary_had_entries =
-                        client.snapshot(&nt_path).is_ok_and(|snap| !snap.is_empty());
-                }
-                client
-                    .delete_key_tree(&nt_path)
-                    .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
-            }
-            // Mirror `export_trees`: only clear WOW6432Node when the native 32-bit
-            // tree had no entries, so a populated WOW64 view is never wiped without
-            // having been backed up.
-            if legacy && !is_hkcu && !primary_had_entries {
-                let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
-                if !is_protected_root(&wow64_nt, &user_key) {
-                    let _ = client.delete_key_tree(&wow64_nt);
+            let nt_other = format!("{WOW64_ROOT}\\{rest}");
+            // Mirror `export_trees`, which reads the 32-bit view only when the
+            // native one is empty: a 32-bit view holding anything else than the
+            // native one has not been backed up under this name.
+            let clear_other = other_view && !is_hkcu && !is_wow64(&rest) && {
+                let own = client
+                    .snapshot(&nt_path)
+                    .map_err(|e| format!("read registry {logical}: {e:?}"))?;
+                own.is_empty()
+                    || client
+                        .snapshot(&nt_other)
+                        .map_err(|e| format!("read wow64 registry {logical}: {e:?}"))?
+                        == own
+            };
+            for path in std::iter::once(&nt_path).chain(clear_other.then_some(&nt_other)) {
+                if !is_protected_root(path, &user_key) {
+                    client
+                        .delete_key_tree(path)
+                        .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
                 }
             }
         }
 
-        // 2. Materialize target subtrees deterministically.
+        // 2. Materialize target subtrees deterministically. A 32-bit program's
+        // plain key may name either view, so it fills both; keys that name the
+        // 32-bit view follow and replace their part of it.
         let mut written = 0usize;
-        for (logical, tree) in trees {
-            let Some((is_hkcu, rest)) = save_registry_root(logical, arch) else {
-                continue;
-            };
-            let base_nt = if is_hkcu {
+        let empty = RegistryTree::new();
+        let mut wanted: Vec<(&String, &RegistryTree)> = trees.iter().collect();
+        if other_view {
+            wanted.extend(
+                to_clear
+                    .iter()
+                    .filter(|root| !trees.contains_key(**root))
+                    .map(|root| (*root, &empty)),
+            );
+        }
+        let mut wanted: Vec<_> = wanted
+            .into_iter()
+            .filter_map(|(logical, tree)| {
+                let (is_hkcu, rest) = save_registry_root(logical, arch)?;
+                Some((!is_hkcu && is_wow64(&rest), is_hkcu, rest, logical, tree))
+            })
+            .collect();
+        wanted.sort_by_key(|(explicit, ..)| *explicit);
+        for (explicit, is_hkcu, rest, logical, tree) in wanted {
+            let mut bases = vec![if is_hkcu {
                 format!("{user_key}\\Software\\{rest}")
             } else {
                 format!("{SOFTWARE_ROOT}\\{rest}")
-            };
-            for (subkey, values) in tree {
-                let full_nt = if subkey.is_empty() {
-                    base_nt.clone()
+            }];
+            if other_view && !is_hkcu {
+                if explicit {
+                    if !is_protected_root(&bases[0], &user_key) {
+                        client
+                            .delete_key_tree(&bases[0])
+                            .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
+                    }
                 } else {
-                    format!("{base_nt}\\{subkey}")
-                };
-                client
-                    .create_key(&full_nt)
-                    .map_err(|e| format!("create registry {logical}\\{subkey}: {e:?}"))?;
-                if values.is_empty() {
-                    written += 1;
-                } else {
+                    bases.push(format!("{WOW64_ROOT}\\{rest}"));
+                }
+            }
+            for (view, base_nt) in bases.iter().enumerate() {
+                for (subkey, values) in tree {
+                    let full_nt = if subkey.is_empty() {
+                        base_nt.clone()
+                    } else {
+                        format!("{base_nt}\\{subkey}")
+                    };
+                    client
+                        .create_key(&full_nt)
+                        .map_err(|e| format!("create registry {logical}\\{subkey}: {e:?}"))?;
                     for val in values {
                         client
                             .set_value(&full_nt, &val.name, val.kind as i32, &val.data)
                             .map_err(|e| {
                                 format!("write registry {logical}\\{subkey}\\{}: {e:?}", val.name)
                             })?;
-                        written += 1;
+                    }
+                    if view == 0 {
+                        written += values.len().max(1);
                     }
                 }
             }
@@ -243,7 +323,6 @@ pub(super) fn restore_trees(
 enum RegAction {
     CreateKey {
         path: String,
-        wow64: bool,
     },
     DeleteKey {
         path: String,
@@ -253,7 +332,6 @@ enum RegAction {
         name: String,
         kind: i32,
         data: Vec<u8>,
-        wow64: bool,
     },
     DeleteValue {
         key: String,
@@ -268,6 +346,32 @@ fn codepage_for_locale(locale: u32) -> u32 {
         0x404 => 950,
         _ => 1252,
     }
+}
+
+fn is_wow64(rest: &str) -> bool {
+    let first = rest.split('\\').next().unwrap_or_default();
+    first.eq_ignore_ascii_case("WOW6432Node")
+}
+
+fn is_wow64_path(path: &str) -> bool {
+    path.get(..SOFTWARE_ROOT.len())
+        .is_some_and(|root| root.eq_ignore_ascii_case(SOFTWARE_ROOT))
+        && is_wow64(path[SOFTWARE_ROOT.len()..].trim_start_matches('\\'))
+}
+
+/// Whether the session's program is a 32-bit one, whose plain keys name the
+/// 32-bit view.
+fn runs_i386(config: &Config<'_>) -> bool {
+    let machine = config.exe.and_then(|exe| {
+        use std::io::Read;
+        let mut head = Vec::new();
+        let file = std::fs::File::open(exe).ok()?;
+        file.take(4096).read_to_end(&mut head).ok()?;
+        let at = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        let header = head.get(at..at.checked_add(6)?)?;
+        header.strip_prefix(b"PE\0\0").map(<[u8]>::to_vec)
+    });
+    machine.is_some_and(|machine| machine == 0x14cu16.to_le_bytes())
 }
 
 /// Whether `path` names a script `cmd.exe` runs.
@@ -293,7 +397,7 @@ pub(super) fn settle(
     watch: &RegistryWatch,
 ) -> Result<RegistryReport, String> {
     host.serve(config, |socket, shared, time| {
-        sync_and_count(socket, shared, time, &watch.0, prefix_arch(config.prefix)?)
+        sync_and_count(socket, shared, time, &watch.0)
     })
 }
 
@@ -309,7 +413,7 @@ pub(super) fn import_reg(
     let raw = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let codepage = codepage_for_locale(config.locale);
     host.serve(config, |socket, shared, time| {
-        let actions = parse_reg(&raw, codepage, prefix_arch(config.prefix)?)?;
+        let actions = parse_reg(&raw, codepage)?;
         let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
             .map_err(|e| format!("registry connection: {e}"))?;
         let mut client = RegistryClient::new(&mut connection, shared, time);
@@ -317,6 +421,16 @@ pub(super) fn import_reg(
             .user_key()
             .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
 
+        // A file made for a 32-bit program names keys as that program does.
+        let narrow = runs_i386(config);
+        let resolve = |path: &str| {
+            let path = resolve_nt_path(path, &user_key)?;
+            let own = path
+                .strip_prefix(MACHINE)
+                .filter(|_| narrow)
+                .and_then(migration::wow64_key);
+            Some(own.map_or(path, |key| format!("{MACHINE}{key}")))
+        };
         let mut report = RegistryReport::default();
         let mut keys_with_values = BTreeSet::new();
         for action in &actions {
@@ -327,8 +441,8 @@ pub(super) fn import_reg(
 
         for action in actions {
             match action {
-                RegAction::CreateKey { path, wow64 } => {
-                    let Some(nt_path) = resolve_nt_path(&path, &user_key) else {
+                RegAction::CreateKey { path } => {
+                    let Some(nt_path) = resolve(&path) else {
                         continue;
                     };
                     client
@@ -337,13 +451,13 @@ pub(super) fn import_reg(
                     // Count empty keys only; keys with values count their values instead.
                     if !keys_with_values.contains(&path.to_ascii_lowercase()) {
                         report.entries += 1;
-                        if wow64 {
+                        if is_wow64_path(&nt_path) {
                             report.normalized_wow64 += 1;
                         }
                     }
                 }
                 RegAction::DeleteKey { path } => {
-                    let Some(nt_path) = resolve_nt_path(&path, &user_key) else {
+                    let Some(nt_path) = resolve(&path) else {
                         continue;
                     };
                     if is_protected_root(&nt_path, &user_key) {
@@ -361,21 +475,20 @@ pub(super) fn import_reg(
                     name,
                     kind,
                     data,
-                    wow64,
                 } => {
-                    let Some(nt_path) = resolve_nt_path(&key, &user_key) else {
+                    let Some(nt_path) = resolve(&key) else {
                         continue;
                     };
                     client
                         .set_value(&nt_path, &name, kind, &data)
                         .map_err(|e| format!("set value {key}\\{name}: {e:?}"))?;
                     report.entries += 1;
-                    if wow64 {
+                    if is_wow64_path(&nt_path) {
                         report.normalized_wow64 += 1;
                     }
                 }
                 RegAction::DeleteValue { key, name } => {
-                    let Some(nt_path) = resolve_nt_path(&key, &user_key) else {
+                    let Some(nt_path) = resolve(&key) else {
                         continue;
                     };
                     if client
@@ -393,7 +506,7 @@ pub(super) fn import_reg(
 }
 
 struct WatchedSnapshot {
-    wow64: TreeSnapshot,
+    wow64_vendor: BTreeMap<String, TreeSnapshot>,
     hklm_vendor: BTreeMap<String, TreeSnapshot>,
     hkcu_vendor: BTreeMap<String, TreeSnapshot>,
 }
@@ -418,14 +531,12 @@ fn snapshot_watched(
         .map_err(|e| format!("registry snapshot: {e}"))?;
     let mut client = RegistryClient::new(&mut connection, shared, time);
     let user_key = client.user_key().map_err(|e| format!("user key: {e:?}"))?;
-    let wow64 = client
-        .snapshot(WOW64_ROOT)
-        .map_err(|e| format!("snapshot WOW6432Node: {e:?}"))?;
+    let wow64_vendor = snapshot_filtered_software(&mut client, WOW64_ROOT)?;
     let hklm_vendor = snapshot_filtered_software(&mut client, SOFTWARE_ROOT)?;
     let hkcu_vendor = snapshot_filtered_software(&mut client, &format!(r"{user_key}\Software"))?;
     drop(connection);
     Ok(WatchedSnapshot {
-        wow64,
+        wow64_vendor,
         hklm_vendor,
         hkcu_vendor,
     })
@@ -492,70 +603,22 @@ fn sync_and_count(
     shared: &mut Shared,
     time: Time,
     before: &WatchedSnapshot,
-    arch: PrefixArch,
 ) -> Result<RegistryReport, String> {
     let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
         .map_err(|e| format!("registry sync: {e}"))?;
     let mut client = RegistryClient::new(&mut connection, shared, time);
     let user_key = client.user_key().map_err(|e| format!("user key: {e:?}"))?;
-    let mut after_wow64 = client
-        .snapshot(WOW64_ROOT)
-        .map_err(|e| format!("snapshot WOW6432Node: {e:?}"))?;
+    let after_wow64 = snapshot_filtered_software(&mut client, WOW64_ROOT)?;
     let after_hklm = snapshot_filtered_software(&mut client, SOFTWARE_ROOT)?;
     let after_hkcu = snapshot_filtered_software(&mut client, &format!(r"{user_key}\Software"))?;
-
-    let mut report = RegistryReport::default();
-    report.entries += diff_vendor_maps(&before.hklm_vendor, &after_hklm);
-    report.entries += diff_vendor_maps(&before.hkcu_vendor, &after_hkcu);
-
-    // The view root itself is not a vendor entry.
-    after_wow64.remove("");
-    if arch == PrefixArch::Win64 {
-        report.entries += diff_tree_count(&before.wow64, &after_wow64);
-        return Ok(report);
-    }
-    // Mirror any new or modified WOW6432Node entries onto 32-bit HKLM\SOFTWARE.
-    for (subkey, values) in &after_wow64 {
-        let target = format!("{SOFTWARE_ROOT}\\{subkey}");
-        let prev = before.wow64.get(subkey);
-        let mut wrote_any = false;
-        for (name, (kind, data)) in values {
-            if prev.and_then(|p| p.get(name)) == Some(&(*kind, data.clone())) {
-                continue;
-            }
-            client
-                .set_value(&target, name, *kind as i32, data)
-                .map_err(|e| format!("mirror WOW6432Node\\{subkey}\\{name}: {e:?}"))?;
-            wrote_any = true;
-            report.normalized_wow64 += 1;
-            // Count toward entries if not already counted via HKLM\Software.
-            let top = subkey
-                .split('\\')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let already_in_hklm = after_hklm
-                .get(&top)
-                .and_then(|tree| {
-                    let rest = subkey.split_once('\\').map_or("", |(_, r)| r);
-                    tree.get(rest)
-                })
-                .and_then(|vals| vals.get(name))
-                == Some(&(*kind, data.clone()));
-            if !already_in_hklm {
-                report.entries += 1;
-            }
-        }
-        if !wrote_any && prev.is_none() && values.is_empty() {
-            client
-                .create_key(&target)
-                .map_err(|e| format!("mirror WOW6432Node\\{subkey}: {e:?}"))?;
-            report.normalized_wow64 += 1;
-            report.entries += 1;
-        }
-    }
     drop(connection);
-    Ok(report)
+    let normalized_wow64 = diff_vendor_maps(&before.wow64_vendor, &after_wow64);
+    Ok(RegistryReport {
+        entries: normalized_wow64
+            + diff_vendor_maps(&before.hklm_vendor, &after_hklm)
+            + diff_vendor_maps(&before.hkcu_vendor, &after_hkcu),
+        normalized_wow64,
+    })
 }
 
 fn decode_text(bytes: &[u8], codepage: u32) -> String {
@@ -596,7 +659,7 @@ fn encode_utf16_nul(text: &str) -> Vec<u8> {
     out
 }
 
-fn parse_reg(bytes: &[u8], codepage: u32, arch: PrefixArch) -> Result<Vec<RegAction>, String> {
+fn parse_reg(bytes: &[u8], codepage: u32) -> Result<Vec<RegAction>, String> {
     let text = decode_text(bytes, codepage);
     let raw_lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut index = 0;
@@ -642,7 +705,7 @@ fn parse_reg(bytes: &[u8], codepage: u32, arch: PrefixArch) -> Result<Vec<RegAct
     }
 
     let mut actions = Vec::new();
-    let mut current_key: Option<(String, bool)> = None;
+    let mut current_key: Option<String> = None;
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with(';') {
@@ -650,20 +713,18 @@ fn parse_reg(bytes: &[u8], codepage: u32, arch: PrefixArch) -> Result<Vec<RegAct
         }
         if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if let Some(removed) = inner.strip_prefix('-') {
-                let (normalized, _) = normalize_key_path(removed.trim(), arch);
-                actions.push(RegAction::DeleteKey { path: normalized });
+                actions.push(RegAction::DeleteKey {
+                    path: normalize_key_path(removed.trim()),
+                });
                 current_key = None;
             } else {
-                let (normalized, wow64) = normalize_key_path(inner.trim(), arch);
-                actions.push(RegAction::CreateKey {
-                    path: normalized.clone(),
-                    wow64,
-                });
-                current_key = Some((normalized, wow64));
+                let path = normalize_key_path(inner.trim());
+                actions.push(RegAction::CreateKey { path: path.clone() });
+                current_key = Some(path);
             }
             continue;
         }
-        let Some((ref key, wow64)) = current_key else {
+        let Some(ref key) = current_key else {
             continue;
         };
         let Some((name, rhs)) = split_reg_assignment(trimmed) else {
@@ -682,7 +743,6 @@ fn parse_reg(bytes: &[u8], codepage: u32, arch: PrefixArch) -> Result<Vec<RegAct
             name,
             kind,
             data,
-            wow64,
         });
     }
     Ok(actions)
@@ -793,22 +853,9 @@ fn ansi_bytes_to_utf16le(bytes: &[u8], codepage: u32) -> Vec<u8> {
 
 /// Normalizes `HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\<subpath>` onto 32-bit
 /// `HKEY_LOCAL_MACHINE\SOFTWARE\<subpath>` for Hitode's `win32` Wine prefix.
-fn normalize_key_path(path: &str, arch: PrefixArch) -> (String, bool) {
+fn normalize_key_path(path: &str) -> String {
     let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty()).collect();
-    if arch == PrefixArch::Win32
-        && parts.len() >= 4
-        && (parts[0].eq_ignore_ascii_case("HKEY_LOCAL_MACHINE")
-            || parts[0].eq_ignore_ascii_case("HKLM"))
-        && parts[1].eq_ignore_ascii_case("SOFTWARE")
-        && parts[2].eq_ignore_ascii_case("WOW6432Node")
-    {
-        let mut normalized = Vec::with_capacity(parts.len() - 1);
-        normalized.push("HKEY_LOCAL_MACHINE");
-        normalized.push("SOFTWARE");
-        normalized.extend_from_slice(&parts[3..]);
-        return (normalized.join("\\"), true);
-    }
-    (parts.join("\\"), false)
+    parts.join("\\")
 }
 
 fn resolve_nt_path(path: &str, user_key: &str) -> Option<String> {
@@ -1096,15 +1143,8 @@ mod tests {
                 &42u32.to_le_bytes(),
             )
             .unwrap();
-        let report = sync_and_count(
-            &socket,
-            &mut shared,
-            time,
-            &before,
-            prefix_arch(&prefix_dir).unwrap(),
-        )
-        .unwrap();
-        assert_eq!((report.entries, report.normalized_wow64), (1, 0));
+        let report = sync_and_count(&socket, &mut shared, time, &before).unwrap();
+        assert_eq!((report.entries, report.normalized_wow64), (1, 1));
         assert!(
             RegistryClient::new(&mut conn, &mut shared, time)
                 .snapshot(&format!(r"{SOFTWARE_ROOT}\Studio"))
@@ -1138,7 +1178,7 @@ mod tests {
         )
         .unwrap();
         let report = host.import_registry(&config, &file).unwrap();
-        assert_eq!((report.entries, report.normalized_wow64), (6, 0));
+        assert_eq!((report.entries, report.normalized_wow64), (6, 5));
         let apps = host.installed(&config, &SessionOptions::default()).unwrap();
         let folders = drive.canonicalize().unwrap().join("Apps");
         assert_eq!(
@@ -1187,12 +1227,46 @@ mod tests {
             .unwrap();
         pair.remove(&keys[0]);
         assert_eq!(host.export_registry_trees(&config, &both).unwrap(), pair);
+        // A 32-bit program's plain key, as save sets of a win32 prefix hold it,
+        // reaches the program's own view.
+        let exe = root.join("game.exe");
+        let mut image = vec![0u8; 0x80];
+        image[0x3c] = 0x40;
+        image[0x40..0x46].copy_from_slice(b"PE\0\0\x4c\x01");
+        fs::write(&exe, image).unwrap();
+        let narrow = Config {
+            exe: Some(&exe),
+            ..config
+        };
+        let plain = [both[0].clone()];
+        let old = BTreeMap::from([(plain[0].clone(), saved[&keys[0]].clone())]);
+        host.restore_registry_trees(&narrow, &plain, &old).unwrap();
+        assert_eq!(host.export_registry_trees(&config, &keys).unwrap(), saved);
+        assert_eq!(host.export_registry_trees(&narrow, &plain).unwrap(), old);
+        // What the program then writes is tracked in its view, and wins over
+        // the copy in the native one.
+        let mut newer = old.clone();
+        newer.insert(keys[0].clone(), pair[&both[0]].clone());
+        host.restore_registry_trees(&narrow, &both, &newer).unwrap();
+        assert_eq!(host.export_registry_trees(&narrow, &both).unwrap(), newer);
+        host.restore_registry_trees(&narrow, &both, &old).unwrap();
+        assert_eq!(host.export_registry_trees(&narrow, &both).unwrap(), old);
+        host.restore_registry_trees(&narrow, &plain, &BTreeMap::new())
+            .unwrap();
+        // Nor does it reach the native view through a file made for it.
+        fs::write(
+            &file,
+            "Windows Registry Editor Version 5.00\n[HKLM\\Software\\Patch]\n\"Done\"=dword:1\n",
+        )
+        .unwrap();
+        let report = host.import_registry(&narrow, &file).unwrap();
+        assert_eq!((report.entries, report.normalized_wow64), (1, 1));
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn parses_v5_utf16le_and_normalizes_wow6432node() {
+    fn parses_v5_utf16le_and_keeps_wow6432node() {
         let text = concat!(
             "Windows Registry Editor Version 5.00\r\n",
             "\r\n",
@@ -1209,64 +1283,54 @@ mod tests {
         for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        let unified = parse_reg(&bytes, 936, PrefixArch::Win64).unwrap();
-        assert!(
-            matches!(&unified[0], RegAction::CreateKey { path, wow64: false }
-            if path == r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game")
-        );
-        let actions = parse_reg(&bytes, 936, PrefixArch::Win32).unwrap();
+        let actions = parse_reg(&bytes, 936).unwrap();
         assert_eq!(actions.len(), 7);
         assert_eq!(
             actions[0],
             RegAction::CreateKey {
-                path: r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\Game".into(),
-                wow64: true,
+                path: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game".into(),
             }
         );
         assert_eq!(
             actions[1],
             RegAction::SetValue {
-                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\Game".into(),
+                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game".into(),
                 name: String::new(),
                 kind: 1,
                 data: encode_utf16_nul(r"Default\Path"),
-                wow64: true,
             }
         );
         assert_eq!(
             actions[2],
             RegAction::SetValue {
-                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\Game".into(),
+                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game".into(),
                 name: "InstallDir".into(),
                 kind: 1,
                 data: encode_utf16_nul(r"D:\Game\"), // privacy: allow authored guest drive path
-                wow64: true,
             }
         );
         assert_eq!(
             actions[3],
             RegAction::SetValue {
-                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\Game".into(),
+                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game".into(),
                 name: "Flag".into(),
                 kind: 4,
                 data: 1u32.to_le_bytes().to_vec(),
-                wow64: true,
             }
         );
         assert_eq!(
             actions[4],
             RegAction::SetValue {
-                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\Game".into(),
+                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game".into(),
                 name: "Blob".into(),
                 kind: 3,
                 data: vec![0x01, 0x02, 0x03, 0xff],
-                wow64: true,
             }
         );
         assert_eq!(
             actions[5],
             RegAction::DeleteValue {
-                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\Game".into(),
+                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Vendor\Game".into(),
                 name: "RemoveMe".into(),
             }
         );
@@ -1289,7 +1353,7 @@ mod tests {
         );
         let units: Vec<u16> = text.encode_utf16().collect();
         let (gbk, _) = codec.from_utf16(936, &units);
-        let actions = parse_reg(&gbk, 936, PrefixArch::Win32).unwrap();
+        let actions = parse_reg(&gbk, 936).unwrap();
         assert_eq!(
             actions[1],
             RegAction::SetValue {
@@ -1297,7 +1361,6 @@ mod tests {
                 name: "路径".into(),
                 kind: 1,
                 data: encode_utf16_nul(r"D:\游戏"), // privacy: allow authored guest drive path
-                wow64: false,
             }
         );
         assert_eq!(
@@ -1307,7 +1370,6 @@ mod tests {
                 name: "Expand".into(),
                 kind: 2,
                 data: encode_utf16_nul(r"D:\"), // privacy: allow authored guest drive path
-                wow64: false,
             }
         );
     }

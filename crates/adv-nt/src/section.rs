@@ -124,6 +124,18 @@ pub fn image_information(pe_info: &[u8]) -> [u8; IMAGE_INFORMATION_SIZE] {
 
 pub const IMAGE_INFORMATION_SIZE: usize = 0x30;
 
+/// The machine of the image that the section `mapping` holds.
+pub(crate) fn image_machine(env: &mut Env<'_>, mapping: u32) -> Result<u16, Error> {
+    let mut request = GetMappingInfoRequest {
+        handle: mapping,
+        ..Default::default()
+    };
+    let mut pe_info = [0; PE_IMAGE_INFO_SIZE];
+    let (reply, _) = server::request(env, &mut request, &[], &mut pe_info)?;
+    status::check(reply.header.error)?;
+    Ok(ImageInfo::parse(&pe_info).machine)
+}
+
 /// A mapped image view.
 pub struct View {
     pub base: u32,

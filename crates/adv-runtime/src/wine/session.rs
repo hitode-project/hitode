@@ -3,8 +3,8 @@
 //!
 //! The prefix keeps Wine's state between runs. A new one starts from the
 //! installation's prefix template, what `wineboot --init` makes of an empty
-//! prefix. Its system32 links to the Wine installation's modules, as a prefix
-//! holds them. Outside drive C:, the program directory appears as `Games` on
+//! prefix. Every prefix is a Win64 one: syswow64 links to the installation's
+//! i386 modules, and system32 to the 64-bit ones while it has them. Outside drive C:, the program directory appears as `Games` on
 //! D: or the next letter free of optical mounts. A Host boots the prefix server once
 //! and keeps its volatile state between games. Game fonts are installed
 //! after wineboot has finished.
@@ -44,7 +44,7 @@ pub use debug::{
 };
 pub use files::{is_mono_runtime, resolve_guest_c_path};
 pub use fonts::{game_fonts, prefix_fonts};
-pub use host::{Host, server_installation};
+pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;
 pub use registry::{
@@ -71,7 +71,7 @@ pub fn notify_names_changed() {
 
 use adv_drv::user::project;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -770,6 +770,7 @@ impl Progress for Shared {
 const TEMPLATE: &str = "share/hitode/prefix";
 const MODULES: &str = "lib/wine/i386-windows";
 const MODULES64: &str = "lib/wine/x86_64-windows";
+const NLS: &str = "share/wine/nls";
 const HIVES: [&str; 3] = ["system.reg", "user.reg", "userdef.reg"];
 const NTDLL: &str = "lib/wine/i386-windows/ntdll.dll";
 /// How long wineboot may take.
@@ -780,6 +781,16 @@ fn dist_arch(dist: &Path) -> PrefixArch {
         PrefixArch::Win64
     } else {
         PrefixArch::Win32
+    }
+}
+
+/// `name` in `dist`. A distribution can link its halves from other folders.
+/// The prefix links the files there, which outlive the combined distribution.
+fn dist_part(dist: &Path, name: &str) -> PathBuf {
+    let path = dist.join(name);
+    match (dist.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(real)) if real != root.join(name) => real,
+        _ => path,
     }
 }
 
@@ -802,23 +813,6 @@ fn prefix_arch(prefix: &Path) -> Result<PrefixArch, String> {
     }
     // Wine treats an unmarked existing system hive as win32.
     Ok(PrefixArch::Win32)
-}
-
-/// Copy the template's files and directories under `from` to `to`.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let target = to.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)
-                .map_err(|e| format!("{}: {e}", target.display()))?;
-        }
-    }
-    Ok(())
 }
 
 /// Link `target` to `source`, retaining an existing matching link. A stale
@@ -884,6 +878,9 @@ fn prefix(
             config.dist.display()
         ));
     }
+    if !owns_server {
+        migration::upgrade(&prefix, config.drive, config.dist)?;
+    }
     let process = PREFIX_ACCESS.lock().map_err(|e| e.to_string())?;
     // A different host may have started the server while we waited. Keep
     // the exclusion check and all prefix mutations under the same lock.
@@ -910,43 +907,20 @@ fn prefix(
         _directory: directory,
         _process: process,
     };
-    let arch = dist_arch(config.dist);
     if prefix.join("system.reg").exists() {
-        if prefix_arch(&prefix)? != arch {
-            return Err("Wine prefix architecture differs from the installation. Migrate a win32 prefix offline before using a unified installation.".into());
+        if prefix_arch(&prefix)? != PrefixArch::Win64 {
+            return Err("expected a #arch=win64 Wine prefix".into());
         }
     } else {
-        for file in HIVES {
-            std::fs::copy(template.join(file), prefix.join(file))
-                .map_err(|e| format!("{}: {e}", prefix.join(file).display()))?;
-            if arch == PrefixArch::Win64 {
-                migration::upgrade_hive(&prefix.join(file))?;
-            }
-        }
+        migration::create_hives(&template, &prefix)?;
     }
     std::fs::create_dir_all(&drive).map_err(|e| format!("{}: {e}", drive.display()))?;
-    let template_drive = template.join("drive_c");
-    if template_drive.is_dir() {
-        let entries = std::fs::read_dir(&template_drive)
-            .map_err(|e| format!("{}: {e}", template_drive.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let target = drive.join(entry.file_name());
-            if target.exists() {
-                continue;
-            }
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                copy_tree(&entry.path(), &target)?;
-            } else {
-                std::fs::copy(entry.path(), &target)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-            }
-        }
-    }
+    install_template(&template.join("drive_c"), &drive)?;
     ensure_user_temp(&drive)?;
     let windows = drive.join("windows");
     for directory in [
         windows.join("system32"),
+        windows.join("syswow64"),
         windows.join("globalization/sorting"),
         prefix.join("dosdevices"),
     ] {
@@ -956,11 +930,12 @@ fn prefix(
         Some(drive) => link(drive, &prefix.join("dosdevices/c:"))?,
         None => link(Path::new("../drive_c"), &prefix.join("dosdevices/c:"))?,
     }
-    link_modules(config.dist, &windows, arch)?;
+    link_modules(config.dist, &windows)?;
     // The modules wine.inf installs as copies elsewhere in drive_c.
     let links = template.join("links.tsv");
     let links = std::fs::read_to_string(&links).map_err(|e| format!("{}: {e}", links.display()))?;
-    link_template(config.dist, &drive, &links, arch)?;
+    let linked = link_template(config.dist, &drive, &links)?;
+    retire_links(&prefix.join(TEMPLATE_LINKS), &drive, &linked)?;
     ensure_documents(&drive)?;
     super::dmsynth::ensure_gm_dls(&drive)?;
     Ok((prefix, drive, lock))
@@ -986,15 +961,127 @@ fn link_module(source: &Path, target: &Path) -> Result<(), String> {
     link(source, target)
 }
 
-fn link_template(dist: &Path, drive: &Path, links: &str, arch: PrefixArch) -> Result<(), String> {
+/// Where the drive's 32-bit programs find `path` of a template made for
+/// win32, when that is not where 64-bit ones do.
+fn wow64_path(path: &str) -> Option<String> {
+    let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+    let below = |folder: &str| {
+        Some(if rest.is_empty() {
+            folder.to_owned()
+        } else {
+            format!("{folder}/{rest}")
+        })
+    };
+    if first.eq_ignore_ascii_case("Program Files") {
+        return below(adv_nt::file::volume::PROGRAM_FILES_X86);
+    }
+    let (second, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    if !first.eq_ignore_ascii_case("windows")
+        || !second.eq_ignore_ascii_case("system32")
+        || !adv_nt::file::volume::redirects_system32(&rest.replace('/', r"\"))
+    {
+        return None;
+    }
+    Some(if rest.is_empty() {
+        format!("{first}/syswow64")
+    } else {
+        format!("{first}/syswow64/{rest}")
+    })
+}
+
+/// Copy what the template's drive holds and `drive` does not. Another
+/// distribution's template can add files to a drive that exists already.
+fn install_template(template: &Path, drive: &Path) -> Result<(), String> {
+    // Only a unified template already tells both views apart.
+    let wide = template.join("windows/syswow64").is_dir();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        let from = template.join(&folder);
+        let Ok(entries) = std::fs::read_dir(&from) else {
+            continue;
+        };
+        let target = (!wide)
+            .then(|| wow64_path(&folder))
+            .flatten()
+            .unwrap_or_else(|| folder.clone());
+        // Match the names Windows matches, on hosts that tell case apart.
+        let mut directory = drive.to_owned();
+        for part in target.split('/').filter(|part| !part.is_empty()) {
+            directory = find_ci_child(&directory, part).unwrap_or_else(|| directory.join(part));
+            if !directory.is_dir() {
+                std::fs::create_dir_all(&directory)
+                    .map_err(|e| format!("{}: {e}", directory.display()))?;
+                adv_wineserver::names_changed();
+            }
+        }
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or("template file name")?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                // A profile belongs to the player once it exists.
+                if folder.is_empty()
+                    && name.eq_ignore_ascii_case("users")
+                    && find_ci_child(drive, name).is_some()
+                {
+                    continue;
+                }
+                folders.push(if folder.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{folder}/{name}")
+                });
+            } else if directory.join(name).symlink_metadata().is_err()
+                && find_ci_child(&directory, name).is_none()
+            {
+                let target = directory.join(name);
+                std::fs::copy(entry.path(), &target)
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
+                adv_wineserver::names_changed();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The links of the last template, relative to drive C:, one per line.
+const TEMPLATE_LINKS: &str = ".hitode-links";
+
+/// Remove the links an earlier distribution's template made and the current
+/// one does not, and record the current ones.
+fn retire_links(record: &Path, drive: &Path, linked: &BTreeSet<String>) -> Result<(), String> {
+    let text = linked
+        .iter()
+        .flat_map(|path| [path.as_str(), "\n"])
+        .collect::<String>();
+    let before = std::fs::read_to_string(record).unwrap_or_default();
+    if before == text {
+        return Ok(());
+    }
+    for path in before.lines().filter(|path| !linked.contains(*path)) {
+        if path.split('/').all(|part| !matches!(part, "" | "." | "..")) {
+            remove_module_link(&drive.join(path))?;
+        }
+    }
+    std::fs::write(record, text).map_err(|e| format!("{}: {e}", record.display()))
+}
+
+/// Link the modules `links` names and return where.
+fn link_template(dist: &Path, drive: &Path, links: &str) -> Result<BTreeSet<String>, String> {
+    let (narrow, native) = (dist_part(dist, MODULES), dist_part(dist, MODULES64));
+    let mut linked = BTreeSet::new();
+    let mut place = |source: &Path, path: &str| {
+        linked.insert(path.to_owned());
+        link_module(source, &drive.join(path))
+    };
     for line in links.lines() {
         let invalid = || format!("links.tsv: {line}");
         let (path, module) = line.split_once('\t').ok_or_else(invalid)?;
         let path = path.strip_prefix("drive_c/").ok_or_else(invalid)?;
         let (directory, name) = match module.split_once('/') {
-            Some(("x86_64-windows", name)) => (MODULES64, name),
-            Some(("i386-windows", name)) => (MODULES, name),
-            None => (MODULES, module),
+            Some(("x86_64-windows", name)) => (&native, name),
+            Some(("i386-windows", name)) => (&narrow, name),
+            None => (&narrow, module),
             _ => return Err(invalid()),
         };
         if matches!(name, "" | ".")
@@ -1004,60 +1091,73 @@ fn link_template(dist: &Path, drive: &Path, links: &str, arch: PrefixArch) -> Re
         {
             return Err(invalid());
         }
-        let source = dist.join(directory).join(name);
-        let target = drive.join(path);
-        // An unqualified entry comes from a win32 template. Its system
-        // directory denotes the redirected view even on a unified install.
-        const SYSTEM: &str = "windows/system32/";
+        let source = directory.join(name);
+        // An unqualified entry comes from a win32 template, whose system and
+        // program folders are those that 32-bit programs see.
         if module == name
-            && arch == PrefixArch::Win64
-            && path
-                .get(..SYSTEM.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(SYSTEM))
+            && let Some(wow) = wow64_path(path)
         {
-            link_module(
-                &source,
-                &drive.join("windows/syswow64").join(&path[SYSTEM.len()..]),
-            )?;
-            let native = dist.join(MODULES64).join(name);
+            place(&source, &wow)?;
+            let native = native.join(name);
             if native.is_file() {
-                link_module(&native, &target)?;
+                place(&native, path)?;
             } else {
-                remove_module_link(&target)?;
+                remove_module_link(&drive.join(path))?;
             }
         } else {
-            link_module(&source, &target)?;
+            place(&source, path)?;
         }
     }
-    Ok(())
+    Ok(linked)
 }
 
-fn link_modules(dist: &Path, windows: &Path, arch: PrefixArch) -> Result<(), String> {
-    let sources = if arch == PrefixArch::Win64 {
-        &[
-            (MODULES64, "system32"),
-            (MODULES, "syswow64"),
-            ("share/wine/nls", "system32"),
-            ("share/wine/nls", "syswow64"),
-        ][..]
-    } else {
-        &[(MODULES, "system32"), ("share/wine/nls", "system32")][..]
-    };
-    for &(directory, system) in sources {
-        let entries = std::fs::read_dir(dist.join(directory))
-            .map_err(|e| format!("{}: {e}", dist.join(directory).display()))?;
+/// Whether a prefix link leads into the system folders of a distribution.
+fn is_dist_link(target: &Path) -> bool {
+    target.parent().is_some_and(|folder| {
+        [MODULES, MODULES64, NLS]
+            .iter()
+            .any(|name| folder.ends_with(name))
+    })
+}
+
+/// Link both system folders to `dist` and drop the links to modules that it
+/// does not have, such as all 64-bit ones when it has only the i386 half.
+fn link_modules(dist: &Path, windows: &Path) -> Result<(), String> {
+    let mut wanted = [BTreeSet::new(), BTreeSet::new()];
+    let folders = ["system32", "syswow64"];
+    let mut sources = vec![(MODULES, 1), (NLS, 0), (NLS, 1)];
+    if dist_arch(dist) == PrefixArch::Win64 {
+        sources.push((MODULES64, 0));
+    }
+    for (directory, view) in sources {
+        let directory = dist_part(dist, directory);
+        let entries =
+            std::fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
-            let target = if name == "sortdefault.nls" {
-                if system == "syswow64" {
-                    continue;
+            let source = directory.join(&name);
+            if name == "sortdefault.nls" {
+                if view == 0 {
+                    link_module(&source, &windows.join("globalization/sorting").join(name))?;
                 }
-                windows.join("globalization/sorting").join(name)
-            } else {
-                windows.join(system).join(name)
-            };
-            link_module(&entry.path(), &target)?;
+                continue;
+            }
+            link_module(&source, &windows.join(folders[view]).join(&name))?;
+            wanted[view].insert(name);
+        }
+    }
+    for (folder, wanted) in folders.iter().zip(wanted) {
+        let folder = windows.join(folder);
+        let entries =
+            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !wanted.contains(&entry.file_name())
+                && std::fs::read_link(entry.path()).is_ok_and(|target| is_dist_link(&target))
+            {
+                remove_module_link(&entry.path())?;
+            }
         }
     }
     Ok(())
@@ -2294,13 +2394,7 @@ mod link_tests {
             ("windows/command/a.dll", "a.dll", super::MODULES),
         ];
         for (path, module, directory) in entries {
-            super::link_template(
-                &dist,
-                &drive,
-                &format!("drive_c/{path}\t{module}\n"),
-                super::PrefixArch::Win64,
-            )
-            .unwrap();
+            super::link_template(&dist, &drive, &format!("drive_c/{path}\t{module}\n")).unwrap();
             assert_eq!(
                 fs::read_link(drive.join(path)).unwrap(),
                 dist.join(directory).join("a.dll")
@@ -2309,14 +2403,11 @@ mod link_tests {
         let bare = "drive_c/windows/system32/wbem/b.dll\ta.dll";
         let native = drive.join("windows/system32/wbem/b.dll");
         let wow = drive.join("windows/syswow64/wbem/b.dll");
-        super::link_template(&dist, &drive, bare, super::PrefixArch::Win32).unwrap();
-        assert_eq!(fs::read_to_string(&native).unwrap(), super::MODULES);
-        assert!(!wow.is_symlink());
-        super::link_template(&dist, &drive, bare, super::PrefixArch::Win64).unwrap();
+        super::link_template(&dist, &drive, bare).unwrap();
         assert_eq!(fs::read_to_string(&native).unwrap(), super::MODULES64);
         assert_eq!(fs::read_to_string(&wow).unwrap(), super::MODULES);
         fs::remove_file(dist.join(super::MODULES64).join("a.dll")).unwrap();
-        super::link_template(&dist, &drive, bare, super::PrefixArch::Win64).unwrap();
+        super::link_template(&dist, &drive, bare).unwrap();
         assert!(!native.is_symlink());
         assert_eq!(fs::read_to_string(&wow).unwrap(), super::MODULES);
 
@@ -2333,7 +2424,7 @@ mod link_tests {
         for (target, _) in &targets {
             std::os::unix::fs::symlink("stale", target).unwrap();
         }
-        super::link_template(&dist, &drive, dxgi, super::PrefixArch::Win64).unwrap();
+        super::link_template(&dist, &drive, dxgi).unwrap();
         for (target, directory) in targets {
             if cfg!(feature = "gpu") {
                 assert_eq!(fs::read_to_string(target).unwrap(), directory);
@@ -2350,14 +2441,9 @@ mod link_tests {
             "i386-windows/",
         ] {
             assert!(
-                super::link_template(
-                    &dist,
-                    &drive,
-                    &format!("drive_c/windows/a.dll\t{module}"),
-                    super::PrefixArch::Win64
-                )
-                .unwrap_err()
-                .contains("links.tsv")
+                super::link_template(&dist, &drive, &format!("drive_c/windows/a.dll\t{module}"),)
+                    .unwrap_err()
+                    .contains("links.tsv")
             );
         }
         fs::remove_dir_all(root).unwrap();
@@ -2501,7 +2587,7 @@ mod link_tests {
         let (_, drive, _) = super::prefix(&config, false).unwrap();
         assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
         assert!(drive.join("users/Player/Documents").is_dir());
-        let system32 = drive.join("windows/system32");
+        let system32 = drive.join("windows/syswow64");
         assert!(system32.join("ntdll.dll").symlink_metadata().is_ok());
         let dxgi = system32.join("dxgi.dll");
         let check_dxgi = || {

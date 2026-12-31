@@ -612,16 +612,20 @@ The recipe installs patched `mciwave.dll` and XAudio2 modules for the MCI positi
 ### WINE-SES-10 Sequential sessions
 
 **Rule**: Sequential sessions on one host MUST share their prefix server while owning separate guest machines and mount sources. Ending a session MUST release every guest process and save registry changes before another session starts. Failed startup and forced stops MUST leave the host reusable.
+The next session MAY run on another installation. Its modules and registry keys MUST be in place before that session starts, without a restart of the server or changes to what programs wrote. Links to modules that the installation lacks MUST go.
 **Verification**: Test
+
+An installation comes in two kinds: the i386 half of Wine alone, or both halves. The server keeps using the NLS files of the first one, so that folder stays in place.
 
 ### WINE-SES-1 Shared prefix
 
-**Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and support writes in place.
+**Rule**: Every game MUST run on the player's one prefix, kept between runs, with drive C: inside it or where the embedder places it. A host MUST provision system32 and syswow64, the template's module links and its own host modules on the drive C: a session uses. The program directory MUST keep its path on drive C: and support writes in place.
 External game directories MUST appear under `Games` on the first free drive from D: onward. File handles MUST report that same path. The temporary drive root MUST reject writes.
 Process startup MUST register the prefix's drive letters in the server namespace.
 **Verification**: Test
 
-Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) stay omitted from system32; refreshing an older prefix removes stale symlinks while leaving regular files intact.
+The prefix is a Win64 one on either kind of installation (WINE-SES-3, WINE-SES-10).
+Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) stay omitted from both system folders; refreshing an older prefix removes stale symlinks while leaving regular files intact.
 
 ### WINE-SES-2 Host wakes
 
@@ -633,11 +637,14 @@ A front end input wake MUST return control to the front end at the next session 
 
 ### WINE-SES-3 Provisioned prefix
 
-**Rule**: A host MUST provision a new prefix from the installation's template, `share/hitode/prefix`, before starting its server. On drive C, prefix preparation MUST create missing `users/Player/AppData/Local/Temp` and `users/Player/Documents` directories without replacing files or following profile symlinks.
+**Rule**: A host MUST provision a new prefix, always a Win64 one, from the installation's template, `share/hitode/prefix`, before starting its server. On drive C, prefix preparation MUST create missing `users/Player/AppData/Local/Temp` and `users/Player/Documents` directories without replacing files or following profile symlinks.
+A win32 prefix from an earlier version MUST become a Win64 one before its server starts, on either kind of installation. It MUST keep its files, registry values and a backup of the registry, and an interrupted conversion MUST finish at the next start.
 A host MUST run `wineboot.exe --restart` successfully once on its server before discovering game fonts and starting games. A process MUST start with its own variables, then those Wine's `add_registry_environment` adds.
 **Verification**: Test
 
 `tools/wine/prefix-template.sh` makes the template with standard Wine's `wineboot --init`. The restart creates the volatile keys and known DLLs for the server's lifetime. RunOnce and pending rename operations run at that boot boundary. The template is a distribution artifact, made where standard Wine runs, and not part of the repository.
+
+What a win32 prefix holds becomes the 32-bit view of the Win64 one: `system32` moves to `syswow64`, and `HKLM\Software` keys to `Wow6432Node`. Files that programs own, `C:\Program Files` included, stay where they are. The backup is the folder `<prefix>.win32`. It holds the whole prefix where files can be cloned.
 
 The Documents directory lets `CSIDL_PERSONAL` resolve without a create request.
 The transient boot machine uses Tier-1 translation. Its policy is independent of the application's resident optimization and computation policy.
@@ -688,7 +695,7 @@ Both loaders MUST see the same read-only Wine Mono runtime at `C:\windows\mono\m
 
 ### WINE-SES-11 Registry restoration
 
-**Rule**: Registry restoration MUST persist `.reg` imports and `.bat` scripts on the shared prefix with the game's drive layout and code page. Imports and scripts MUST map `WOW6432Node` keys to 32-bit `SOFTWARE`. A script MUST run as a guest program (WINE-SES-12), as the list below requires.
+**Rule**: Registry restoration MUST persist `.reg` imports and `.bat` scripts on the shared prefix with the game's drive layout and code page. For a 32-bit game, plain machine keys and `WOW6432Node` ones MUST both reach what 32-bit programs read. A script MUST run as a guest program (WINE-SES-12), as the list below requires.
 **Verification**: Test
 
 - `cmd.exe` runs it from its own path, reading a copy without its elevation and pauses.
@@ -703,7 +710,7 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 
 - It runs on the game's prefix, discs and program folder, or with no program folder, as a disc's setup does.
 - It starts in its image's directory unless another is given.
-- On a Win64 prefix its image can be a 64-bit one on any drive, a disc included.
+- With both halves of Wine its image can be a 64-bit one on any drive, a disc included.
 - A host image in the program folder or on drive C: keeps that path; any other takes the next free drive letter.
 - Asked for output, it receives standard output and error, with empty input.
 
@@ -730,7 +737,7 @@ IL-only PE32+ executables without a native entry point MUST start through Wine's
 **Rule**: With a chosen install folder, a new folder at the root of drive C: MUST lie in that folder. It MUST keep its `C:\` path in later sessions, for opens and for the names handles report. Wine's folders and names the prefix already holds at that root MUST stay in the prefix.
 **Verification**: Test
 
-The chosen folder itself is `C:\Program Files`. On a Win64 prefix, 32-bit setups install to `C:\Program Files (x86)`, which is the folder of that name inside the chosen one.
+The chosen folder itself is `C:\Program Files`. 32-bit setups install to `C:\Program Files (x86)`, which is the folder of that name inside the chosen one.
 
 > Note: Some setups install to a fixed folder at the root of the Windows drive instead of Program Files.
 

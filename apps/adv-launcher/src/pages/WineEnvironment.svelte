@@ -9,7 +9,7 @@
   import { revealDrive } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { componentName, needsRestart } from "../lib/redist";
+  import { componentName } from "../lib/redist";
   import { storageSize } from "../lib/storage";
   import { wineEnv, type WineCleanupTarget } from "../lib/wine-env.svelte";
 
@@ -26,7 +26,7 @@
     {
       id: "temp",
       title: "临时文件",
-      desc: "清理安装器与程序残留的 windows/temp、users/*/Temp 及临时挂载目录",
+      desc: "清理安装器与程序残留的 windows/temp、users/*/Temp 、临时挂载目录，以及旧版本环境升级时留下的备份",
       badge: "安全",
       badgeKind: "safe",
     },
@@ -75,7 +75,7 @@
   let driveFonts = $state(0);
   const COMPONENT_USES: Record<string, string> = {
     "wine-mono": "运行 .NET 程序",
-    "wine-x64": "运行 64 位游戏；卸载后保留它们的 C 盘和存档",
+    "wine-x64": "运行 64 位游戏；卸载后保留 C 盘和存档",
   };
   const components = $derived(gameStorage.summary?.components ?? []);
 
@@ -220,7 +220,7 @@
       await gameStorage.removeComponent(component.id);
       notice = t("已卸载 {0}，释放 {1}。需要时可以重新安装。", componentName(component.id), storageSize(component.bytes));
     } catch (error) {
-      problem = needsRestart(String(error)) ? t("本次运行已使用这个组件，请重新打开 Hitode 后再卸载。") : String(error);
+      problem = String(error);
     } finally {
       busy = false;
     }

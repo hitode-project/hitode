@@ -26,6 +26,11 @@ const TIME_ZONE_INFO_KEY: &str =
 
 const NT_VERSION_KEY: &str = r"\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion";
 const VERSION_KEY: &str = r"\Registry\Machine\Software\Microsoft\Windows\CurrentVersion";
+/// Those of 32-bit programs.
+const NT_VERSION_KEY32: &str =
+    r"\Registry\Machine\Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion";
+const VERSION_KEY32: &str =
+    r"\Registry\Machine\Software\Wow6432Node\Microsoft\Windows\CurrentVersion";
 
 const REG_SZ: i32 = 1;
 const REG_DWORD: i32 = 4;
@@ -303,7 +308,7 @@ fn set_version(
     // Windows 10 still names itself 6.3 here.
     let version = if modern { (6, 3) } else { (major, minor) };
     let build = build.to_string();
-    for (key, name, value) in [
+    let values = [
         (
             NT_VERSION_KEY,
             "CurrentVersion",
@@ -354,7 +359,16 @@ fn set_version(
                 .then(|| windows.product_name().to_owned())
                 .and_then(text),
         ),
-    ] {
+    ];
+    let narrow = values.clone().map(|(key, name, value)| {
+        let key = if key == NT_VERSION_KEY {
+            NT_VERSION_KEY32
+        } else {
+            VERSION_KEY32
+        };
+        (key, name, value)
+    });
+    for (key, name, value) in values.into_iter().chain(narrow) {
         let present = adv_nt::registry::platform_value(env, key, name)?;
         let same = match (&present, &value) {
             (Some((kind, data)), Some((wanted, bytes))) => *kind as i32 == *wanted && data == bytes,

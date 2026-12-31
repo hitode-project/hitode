@@ -168,7 +168,6 @@ impl Component {
                 install_from_bundle(dlls, &bundle, system)
             }
             Payload::Archive(package, digest) => {
-                refuse_in_use(*package, data)?;
                 std::fs::create_dir_all(data.join(components::DIR)).map_err(|e| e.to_string())?;
                 let path = components::download(data, self.id);
                 let result = (|| {
@@ -199,7 +198,6 @@ impl Component {
         match &self.payload {
             Payload::Dlls(dlls) => import_from_path(dlls, source, system),
             Payload::Archive(package, _) => {
-                refuse_in_use(*package, data)?;
                 // Opening a pipe would wait for its writer.
                 let regular = |meta: std::io::Result<std::fs::Metadata>| {
                     let meta = meta.map_err(|e| e.to_string())?;
@@ -219,14 +217,6 @@ impl Component {
             }
         }
     }
-}
-
-/// The Wine server holds the Win64 layer's files until the app ends.
-fn refuse_in_use(package: Package, data: &Path) -> Result<(), String> {
-    if package == Package::WineX64 && win64::in_use(data) {
-        return Err("restart_required:wine-x64: a 64-bit program ran on this component".into());
-    }
-    Ok(())
 }
 
 /// Writes at most `limit` bytes of `input` to `output`; returns their SHA-256.
@@ -609,16 +599,13 @@ fn extract_from_cabinet(
     Ok(true)
 }
 
-fn install_files(
-    system32: &Path,
-    files: &BTreeMap<String, Vec<u8>>,
-) -> Result<Vec<String>, String> {
-    std::fs::create_dir_all(system32).map_err(|e| e.to_string())?;
+fn install_files(system: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(system).map_err(|e| e.to_string())?;
     let pid = std::process::id();
     let mut installed = Vec::with_capacity(files.len());
     for (name, bytes) in files {
-        let target = system32.join(name);
-        let temp = system32.join(format!(".{name}.{pid}.tmp"));
+        let target = system.join(name);
+        let temp = system.join(format!(".{name}.{pid}.tmp"));
         if let Err(error) = std::fs::write(&temp, bytes) {
             let _ = std::fs::remove_file(&temp);
             return Err(format!("failed to write {name}: {error}"));
@@ -635,7 +622,7 @@ fn install_files(
 pub fn install_from_bundle(
     component: &Dlls,
     bundle: &[u8],
-    system32: &Path,
+    system: &Path,
 ) -> Result<Vec<String>, String> {
     let files = extract_from_bundle(bundle, component)?;
     if !files.contains_key(component.required) {
@@ -644,13 +631,13 @@ pub fn install_from_bundle(
             component.required
         ));
     }
-    install_files(system32, &files)
+    install_files(system, &files)
 }
 
 pub fn import_from_path(
     component: &Dlls,
     source: &Path,
-    system32: &Path,
+    system: &Path,
 ) -> Result<Vec<String>, String> {
     let meta = std::fs::metadata(source).map_err(|e| e.to_string())?;
     if meta.len() as usize > MAX_BUNDLE_BYTES {
@@ -685,42 +672,32 @@ pub fn import_from_path(
         }
         let mut files = BTreeMap::new();
         files.insert(name, bytes);
-        return install_files(system32, &files);
+        return install_files(system, &files);
     }
-    install_from_bundle(component, &bytes, system32)
+    install_from_bundle(component, &bytes, system)
 }
 
-/// Where 32-bit DLLs go: the system directory of the prefix the game runs on,
-/// or of the one that 32-bit games share.
+/// Where 32-bit DLLs go. A win32 prefix from an earlier version takes them
+/// from there when it next starts and becomes win64.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-fn system_dir(app: &tauri::AppHandle, game: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let game = game
-        .map(|id| crate::save_sets::lookup_game(app, id))
-        .transpose()?;
-    let win64 = game.is_some_and(|game| crate::drive::on_win64(app, &game));
-    Ok(crate::drive::drive_of(app, win64)
-        .map_err(|e| e.to_string())?
-        .join(if win64 {
-            "windows/syswow64"
-        } else {
-            "windows/system32"
-        }))
+fn system_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let drive = crate::drive::drive(app).map_err(|e| e.to_string())?;
+    Ok(drive.join("windows/syswow64"))
 }
 
 /// Downloads component `id` from its publisher and installs it: DLLs into the
-/// system directory of `game_id`'s prefix, others beside the bundled Wine.
+/// prefix's system directory, others beside the bundled Wine.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 #[tauri::command]
 pub async fn install_runtime_component(
     app: tauri::AppHandle,
     id: String,
-    game_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
     let activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let system = system_dir(&app, game_id.as_deref())?;
+    let system = system_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         // The work goes on when its caller does not wait for it.
         let _activity = activity;
@@ -738,13 +715,12 @@ pub async fn import_runtime_component(
     app: tauri::AppHandle,
     id: String,
     path: String,
-    game_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
     let activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let system = system_dir(&app, game_id.as_deref())?;
+    let system = system_dir(&app)?;
     let source = std::path::PathBuf::from(path);
     tauri::async_runtime::spawn_blocking(move || {
         let _activity = activity;
@@ -777,7 +753,6 @@ pub async fn remove_runtime_component(app: tauri::AppHandle, id: String) -> Resu
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _activity = activity;
-        refuse_in_use(*package, &data)?;
         package.uninstall(&data).map_err(|e| e.to_string())
     })
     .await

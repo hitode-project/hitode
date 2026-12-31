@@ -312,13 +312,8 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
             text
         };
 
-    // On a Win64 prefix a 32-bit setup has places of its own.
-    let wow64 = dist.join("lib/wine/x86_64-windows").try_exists().unwrap();
-    let software = if wow64 {
-        r"Software\\Wow6432Node"
-    } else {
-        "Software"
-    };
+    // A 32-bit setup has places of its own.
+    let software = r"Software\\Wow6432Node";
     let mut host = Host::default();
     // First in the prefix, then in a folder the player chose.
     for install_dir in [None, Some(root.join("chosen"))] {
@@ -342,11 +337,9 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
             text.contains("stage_exit=0") && text.contains("msiexec=ok"),
             "{text}"
         );
-        let programs = match (&install_dir, wow64) {
-            (None, false) => prefix.join("drive_c/Program Files"),
-            (None, true) => prefix.join("drive_c/Program Files (x86)"),
-            (Some(folder), false) => folder.clone(),
-            (Some(folder), true) => folder.join("Program Files (x86)"),
+        let programs = match &install_dir {
+            None => prefix.join("drive_c/Program Files (x86)"),
+            Some(folder) => folder.join("Program Files (x86)"),
         };
         let installed = programs.join("Probe Vendor/Probe Game");
         assert_eq!(

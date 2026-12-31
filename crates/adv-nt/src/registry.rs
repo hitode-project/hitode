@@ -149,7 +149,12 @@ fn read_value(env: &mut Env<'_>, key: u32, name: &[u8], limit: usize) -> Result<
     Ok(value)
 }
 
+/// STATUS_PREDEFINED_HANDLE
+const PREDEFINED_HANDLE: u32 = 0x4000_0016;
 const REG_OPTION_VOLATILE: u32 = 1;
+/// Names a key as given, whichever machine's process asks. The platform's own
+/// settings name the view they mean.
+const KEY_WOW64_64KEY: u32 = 0x100;
 const REG_SZ: i32 = 1;
 const KEY_SET_VALUE: u32 = 2;
 const KEY_CREATE_SUB_KEY: u32 = 4;
@@ -208,11 +213,12 @@ pub fn set_volatile_value(
             name: Some(element.encode_utf16().collect()),
         };
         let mut request = CreateKeyRequest {
-            access: if last {
-                KEY_SET_VALUE
-            } else {
-                KEY_CREATE_SUB_KEY
-            },
+            access: KEY_WOW64_64KEY
+                | if last {
+                    KEY_SET_VALUE
+                } else {
+                    KEY_CREATE_SUB_KEY
+                },
             options: if last { REG_OPTION_VOLATILE } else { 0 },
             ..Default::default()
         };
@@ -242,13 +248,19 @@ pub fn set_volatile_value(
     set
 }
 
+/// Opens the key at the full path `key` in the view that the path names.
+pub(crate) fn open_platform(env: &mut Env<'_>, key: &str) -> Result<u32, Error> {
+    let path = bytes(&key.encode_utf16().collect::<Vec<_>>());
+    open_named(env, 0, KEY_READ | KEY_WOW64_64KEY, 0, &path)
+}
+
 /// Read a platform-owned setting before a temporary host override.
 pub fn platform_value(
     env: &mut Env<'_>,
     key: &str,
     name: &str,
 ) -> Result<Option<(u32, Vec<u8>)>, Error> {
-    let hkey = match open_for_reading(env, 0, key) {
+    let hkey = match open_platform(env, key) {
         Ok(key) => key,
         Err(Error::Status(status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND)) => {
             return Ok(None);
@@ -270,7 +282,7 @@ pub fn delete_platform_value(env: &mut Env<'_>, key: &str, name: &str) -> Result
     let hkey = open_named(
         env,
         0,
-        KEY_SET_VALUE,
+        KEY_SET_VALUE | KEY_WOW64_64KEY,
         0,
         &bytes(&key.encode_utf16().collect::<Vec<_>>()),
     )?;
@@ -1135,6 +1147,19 @@ impl<'a> Client<'a> {
             hkey = reply.hkey;
         }
         Ok(hkey)
+    }
+
+    /// Whether the registry has `key`.
+    pub fn has_key(&mut self, key: &str) -> Result<bool, Error> {
+        match self.open_key(0, KEY_READ, key) {
+            Ok(hkey) => self.close(hkey).map(|()| true),
+            // Performance data has keys that only the system opens.
+            Err(Error::Status(PREDEFINED_HANDLE)) => Ok(true),
+            Err(Error::Status(status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND)) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Creates a persistent registry key and any missing parents.

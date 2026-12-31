@@ -314,7 +314,7 @@ pub(crate) fn inspect(
     match machine {
         server::MACHINE_I386 => (),
         section::MACHINE_AMD64 if env.ext.get::<Children>().amd64 => (),
-        section::MACHINE_AMD64 => return Err(status::NOT_SUPPORTED.into()),
+        section::MACHINE_AMD64 => return Err(status::INVALID_IMAGE_WIN_64.into()),
         _ => return Err(status::INVALID_IMAGE_FORMAT.into()),
     }
     Ok(pe_info)

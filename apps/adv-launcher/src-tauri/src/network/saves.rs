@@ -1098,7 +1098,7 @@ fn exchange(
     let result = (|| {
         let origin = super::game(&home, copy)?;
         let game = save_sets::lookup_game(app, game)?;
-        let drive_c = save_sets::drive_c_for(app, &game);
+        let drive_c = save_sets::drive_c_of(app);
         let store = network().open_within(&home, copy, &origin)?;
         save_sets::with_registry_io(app, &home.0, &game, |registry| {
             Exchange {

@@ -9,16 +9,14 @@ use std::path::{Path, PathBuf};
 
 use adv_abi::dll::ModuleImage;
 
-/// Host fronts are i386 PE images. Select their view from the native
-/// ntdll link provisioned for this drive, including externally placed drives.
+/// Host fronts are i386 PE images. Select their view from the i386 ntdll
+/// link provisioned for this drive, including externally placed drives.
 pub fn system_directory(drive: &Path) -> PathBuf {
-    let system = drive.join("windows/system32");
-    if std::fs::read_link(system.join("ntdll.dll"))
-        .is_ok_and(|path| path.ends_with("x86_64-windows/ntdll.dll"))
-    {
-        drive.join("windows/syswow64")
+    let wow = drive.join("windows/syswow64");
+    if wow.join("ntdll.dll").symlink_metadata().is_ok() {
+        wow
     } else {
-        system
+        drive.join("windows/system32")
     }
 }
 

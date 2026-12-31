@@ -533,7 +533,8 @@ mod offline {
             if hive == "system.reg" {
                 expected = expected.replace(r"Software\\Studio", r"Software\\Wow6432Node\\Studio");
             }
-            assert_eq!(fs::read_to_string(prefix.join(hive)).unwrap(), expected);
+            let converted = fs::read_to_string(prefix.join(hive)).unwrap();
+            assert!(converted.starts_with(&expected), "{converted}");
             assert_eq!(fs::read_to_string(backup.join(hive)).unwrap(), old);
         }
         for (dir, modules) in [("system32", MODULES64), ("syswow64", MODULES)] {
@@ -781,6 +782,9 @@ mod launch {
         if cfg!(feature = "gpu") && name == "win64_window" {
             cc.args(["-DPROBE_D3D9", "-ld3d9"]);
         }
+        if name == "win64_parts" {
+            cc.args(["-ld3d9", "-lole32", "-lstrmiids", "-luuid"]);
+        }
         assert!(cc.status().unwrap().success(), "compiling {name}");
     }
 
@@ -990,18 +994,305 @@ mod launch {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The i386 half of an installation, as the app bundles it. The bundled
+    /// one has a win32 template, which `ADV_WINE_BUNDLED_DIST` can supply.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn bundled(unified: &std::path::Path) -> std::path::PathBuf {
+        std::env::var_os("ADV_WINE_BUNDLED_DIST").map_or_else(|| unified.to_owned(), Into::into)
+    }
+
+    /// Make `view` an installation of `bundled`'s i386 half and, if given, the
+    /// 64-bit half of `layer`, out of links as the app does.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn assemble(
+        view: &std::path::Path,
+        bundled: &std::path::Path,
+        layer: Option<&std::path::Path>,
+    ) {
+        for folder in ["lib/wine", "share/hitode/identity"] {
+            fs::create_dir_all(view.join(folder)).unwrap();
+        }
+        let link = |from: &std::path::Path, name: &str| {
+            symlink(from.join(name), view.join(name)).unwrap();
+        };
+        for name in ["lib/wine/i386-windows", "lib/wine/i386-unix"] {
+            link(bundled, name);
+        }
+        let template = layer.unwrap_or(bundled);
+        link(template, "share/wine");
+        link(template, "share/hitode/prefix");
+        for entry in fs::read_dir(bundled.join("share/hitode/identity")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let name = entry.file_name().into_string().unwrap();
+                link(bundled, &format!("share/hitode/identity/{name}"));
+            }
+        }
+        if let Some(layer) = layer {
+            for name in [
+                "lib/wine/x86_64-windows",
+                "lib/wine/x86_64-unix",
+                "share/hitode/identity/x86_64-windows",
+            ] {
+                link(layer, name);
+            }
+        }
+    }
+
+    /// Run the program at `exe`, of the given width, to its exit code.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn exit_code(host: &mut Host, config: &Config<'_>, wide: bool, args: &str) -> (u32, u32) {
+        use adv_runtime::wine::session::SessionOptions;
+        let options = SessionOptions {
+            main_arguments: args.into(),
+            ..Default::default()
+        };
+        let budget = Duration::from_secs(90);
+        let (stop, refused) = if wide {
+            let mut session = host
+                .start_amd64_with_options(config, options.with_graphics(), |_, _| Ok(()))
+                .unwrap();
+            session.machine.set_execution_budget(Some(budget));
+            (session.run(), None)
+        } else {
+            let mut session = host
+                .start(
+                    config,
+                    adv_sync::WakeEvent::new().unwrap(),
+                    &options,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let stop = session.run(Instant::now() + budget);
+            (stop, session.frames_since_refused_child())
+        };
+        let Stop::Exited(code) = stop else {
+            panic!("{:?} {args}: {stop:?}", config.exe);
+        };
+        (code, u32::from(refused.is_some()))
+    }
+
+    // spec: WINE-SES-1, WINE-SES-3, WINE-SES-10, PROC-CREATE-6
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn the_64_bit_half_comes_and_goes_between_sessions() {
+        isolated("launch::the_64_bit_half_comes_and_goes_child");
+    }
+
+    // spec: WINE-SES-1, WINE-SES-3, WINE-SES-10, PROC-CREATE-6
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn the_64_bit_half_comes_and_goes_child() {
+        let Some((layer, _)) = native_wine() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("adv-hot64-{}", std::process::id()));
+        let (game, prefix) = (root.join("game"), root.join("wine"));
+        fs::create_dir_all(game.join("work")).unwrap();
+        compile("win64_parts", "i686", &game.join("parts32.exe"));
+        compile("win64_parts", "x86_64", &game.join("parts64.exe"));
+        compile("win64_family", "i686", &game.join("probe32.exe"));
+        compile("win64_family", "x86_64", &game.join("probe64.exe"));
+        let (narrow, view) = (root.join("bundled"), root.join("unified"));
+        assemble(&narrow, &bundled(&layer), None);
+        let mut host = Host::default();
+        let run = |host: &mut Host, dist: &std::path::Path, name: &str, args: &str| {
+            let exe = game.join(name);
+            let config = Config {
+                dist,
+                prefix: &prefix,
+                drive: None,
+                locale: 0x409,
+                fonts: "",
+                exe: Some(&exe),
+                width: 640,
+                height: 480,
+                jit: true,
+                debug: "",
+                stdout: None,
+            };
+            exit_code(host, &config, name.contains("64"), args)
+        };
+        let system = prefix.join("drive_c/windows/system32");
+        let save = prefix.join("drive_c/users/save.dat");
+
+        // The bundled half alone: 32-bit programs run and 64-bit ones do not.
+        assert_eq!(run(&mut host, &narrow, "parts32.exe", ""), (101, 0));
+        fs::write(&save, b"slot").unwrap();
+        let (code, refused) = run(&mut host, &narrow, "probe32.exe", "64");
+        assert!(code != 0 && refused == 1, "{code}");
+        assert!(!system.join("ntdll.dll").exists());
+
+        // The same process, prefix and launcher, once the layer is there.
+        assemble(&view, &narrow, Some(&layer));
+        assert_eq!(run(&mut host, &view, "probe32.exe", "64"), (0, 0));
+        assert_eq!(run(&mut host, &view, "parts64.exe", ""), (101, 0));
+        assert_eq!(run(&mut host, &view, "probe64.exe", "32"), (0, 0));
+        assert_eq!(run(&mut host, &view, "parts32.exe", ""), (102, 0));
+
+        // Without the layer again, whose files are gone.
+        fs::remove_dir_all(&view).unwrap();
+        assert_eq!(run(&mut host, &narrow, "parts32.exe", ""), (103, 0));
+        assert!(system.join("ntdll.dll").symlink_metadata().is_err());
+        let (code, refused) = run(&mut host, &narrow, "probe32.exe", "64");
+        assert!(code != 0 && refused == 1, "{code}");
+
+        // Another build of the layer at the same path.
+        let newer = root.join("newer");
+        let modules = newer.join("lib/wine/x86_64-windows");
+        fs::create_dir_all(&modules).unwrap();
+        for entry in fs::read_dir(layer.join("lib/wine/x86_64-windows")).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), modules.join(entry.file_name())).unwrap();
+        }
+        symlink(
+            layer.join("lib/wine/x86_64-unix"),
+            newer.join("lib/wine/x86_64-unix"),
+        )
+        .unwrap();
+        symlink(layer.join("share"), newer.join("share")).unwrap();
+        for (runs, source) in [(2, &layer), (3, &newer), (4, &layer)] {
+            assemble(&view, &narrow, Some(source));
+            let config_runs = run(&mut host, &view, "parts64.exe", "");
+            assert_eq!(config_runs, (100 + runs, 0));
+            assert_eq!(
+                fs::canonicalize(system.join("ntdll.dll")).unwrap(),
+                fs::canonicalize(source.join("lib/wine/x86_64-windows/ntdll.dll")).unwrap()
+            );
+            fs::remove_dir_all(&view).unwrap();
+        }
+
+        // The Wine programs of the layer run on the prefix as well.
+        assemble(&view, &narrow, Some(&layer));
+        if layer.join("share/wine/mono").is_dir() {
+            managed_threads(
+                &mut host,
+                &Config {
+                    dist: &view,
+                    prefix: &prefix,
+                    drive: None,
+                    locale: 0x409,
+                    fonts: "",
+                    exe: None,
+                    width: 640,
+                    height: 480,
+                    jit: true,
+                    debug: "",
+                    stdout: None,
+                },
+            );
+        }
+        assert_eq!(fs::read(&save).unwrap(), b"slot");
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-SES-1, WINE-SES-3
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn an_older_prefix_becomes_win64_with_its_saves() {
+        for test in ["inside", "outside"] {
+            isolated(&format!("launch::an_older_prefix_{test}"));
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn an_older_prefix_inside() {
+        older_prefix(false);
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn an_older_prefix_outside() {
+        older_prefix(true);
+    }
+
+    /// A win32 prefix of the bundled installation, with drive C: inside it or
+    /// elsewhere, runs its game after the upgrade as before.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn older_prefix(outside: bool) {
+        let dist = bundled(&wine::dist());
+        let template = dist.join("share/hitode/prefix");
+        let hive = fs::read_to_string(template.join("system.reg")).unwrap();
+        if !hive.contains("#arch=win32") {
+            eprintln!("skipped: the installation's template is a win64 one");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("adv-older-{}", std::process::id()));
+        let (game, prefix) = (root.join("game"), root.join("wine"));
+        let inside = prefix.join("drive_c");
+        let drive = if outside {
+            root.join("C")
+        } else {
+            inside.clone()
+        };
+        let system = drive.join("windows/system32");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+        let link = if outside { "../../C" } else { "../drive_c" };
+        symlink(link, prefix.join("dosdevices/c:")).unwrap();
+        for module in fs::read_dir(dist.join("lib/wine/i386-windows")).unwrap() {
+            let module = module.unwrap();
+            symlink(module.path(), system.join(module.file_name())).unwrap();
+        }
+        fs::write(system.join("plugin.dll"), b"installed").unwrap();
+        fs::create_dir_all(drive.join("Program Files/Studio")).unwrap();
+        fs::write(drive.join("Program Files/Studio/save.dat"), b"slot").unwrap();
+        for name in ["user.reg", "userdef.reg"] {
+            fs::copy(template.join(name), prefix.join(name)).unwrap();
+        }
+        let save = "\n[Software\\\\Studio\\\\Parts] 1\n\"Runs\"=dword:00000007\n";
+        fs::write(prefix.join("system.reg"), hive + save).unwrap();
+        compile("win64_parts", "i686", &game.join("parts32.exe"));
+        let exe = game.join("parts32.exe");
+        let config = Config {
+            dist: &dist,
+            prefix: &prefix,
+            drive: outside.then_some(drive.as_path()),
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        assert_eq!(exit_code(&mut host, &config, false, ""), (108, 0));
+        assert_eq!(exit_code(&mut host, &config, false, ""), (109, 0));
+        drop(host);
+        let system = fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(system.contains("#arch=win64"));
+        for (path, expected) in [
+            ("Program Files/Studio/save.dat", "slot"),
+            ("windows/syswow64/plugin.dll", "installed"),
+        ] {
+            assert_eq!(fs::read_to_string(drive.join(path)).unwrap(), expected);
+        }
+        let backup = fs::read_to_string(root.join("wine.win32/system.reg")).unwrap();
+        assert!(backup.contains("#arch=win32") && backup.contains(save));
+        assert_eq!(inside.exists(), !outside);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // spec: PROC-CREATE-6
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
-    fn a_win32_prefix_reports_its_refused_64_bit_child() {
-        isolated("launch::a_win32_prefix_reports_its_refused_64_bit_child_child");
+    fn a_prefix_without_the_64_bit_half_reports_its_refused_child() {
+        isolated("launch::a_prefix_without_the_64_bit_half_reports_its_refused_child_child");
     }
 
     // spec: PROC-CREATE-6
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     #[ignore = "Wine owns process-global server state"]
-    fn a_win32_prefix_reports_its_refused_64_bit_child_child() {
+    fn a_prefix_without_the_64_bit_half_reports_its_refused_child_child() {
         use adv_runtime::wine::session::SessionOptions;
         let dist = wine::dist();
         if dist.join("lib/wine/x86_64-windows").try_exists().unwrap() {
@@ -1083,11 +1374,7 @@ mod launch {
             )
             .err()
             .unwrap();
-        assert!(error.starts_with("restart_required:wine-prefix"), "{error}");
-        assert_eq!(
-            adv_runtime::wine::session::server_installation(),
-            Some(dist.as_path())
-        );
+        assert!(error.contains("another Wine prefix"), "{error}");
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }
@@ -3776,7 +4063,6 @@ mod launch {
         for hive in ["system.reg", "user.reg", "userdef.reg"] {
             fs::copy(actual.join(hive), template.join(hive)).unwrap();
         }
-        let win32 = "WINE REGISTRY Version 2\n\n#arch=win32\n";
         let mut links = fs::read_to_string(actual.join("links.tsv")).unwrap();
         links.push_str(concat!(
             "drive_c/windows/system32/sub/legacy.dll\tntdll.dll\n",
@@ -3808,14 +4094,6 @@ mod launch {
             0xc8, 0xc3,
         ]);
         fs::write(&exe, file).unwrap();
-        fs::create_dir_all(&prefix).unwrap();
-        fs::write(prefix.join("system.reg"), win32).unwrap();
-        assert!(host.start_amd64(&config, |_, _| unreachable!()).is_err());
-        assert_eq!(
-            fs::read_to_string(prefix.join("system.reg")).unwrap(),
-            win32
-        );
-        fs::remove_file(prefix.join("system.reg")).unwrap();
         let unix = GuestVa(PREFERRED + 0x10000);
         let mut session = host
             .start_amd64(&config, |m, elf| {

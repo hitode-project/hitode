@@ -777,7 +777,9 @@ fn failed_child_creation_preserves_handles(
             ];
             for _ in 0..130 {
                 match create_user_process(env, &args) {
-                    Outcome::Return(code) => assert_eq!(code, crate::status::NOT_SUPPORTED),
+                    Outcome::Return(code) => {
+                        assert_eq!(code, crate::status::INVALID_IMAGE_WIN_64);
+                    }
                     _ => panic!("unexpected child startup"),
                 }
             }

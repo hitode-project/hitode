@@ -400,12 +400,6 @@ pub(crate) fn finished(
     if crate::distribution::finish_session(&id) {
         tauri::async_runtime::spawn_blocking(crate::distribution::persist_history);
     }
-    let result = result.map_err(|mut error| {
-        if let Ok(data) = window.app_handle().path().app_data_dir() {
-            error.message = crate::redist::win64::settle(&data, &id, error.message);
-        }
-        error
-    });
     let saves = match &result {
         Ok(finished) => finished.saves.clone(),
         Err(error) => error.saves.as_deref().cloned(),
@@ -716,8 +710,7 @@ impl Playback {
             });
         }
         options.install_dir = program_files;
-        crate::drive::apply(app, &data_dir, &mut options)?;
-        let on_win64 = options.wine.is_some();
+        crate::drive::apply(app, &mut options)?;
         if let Ok(cache_root) = app.path().app_cache_dir() {
             // tools/dev.py opts in just this launcher process via adb run-as.
             #[cfg(all(target_os = "android", debug_assertions))]
@@ -734,7 +727,7 @@ impl Playback {
         let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let game = id.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::drive::prepare_wine(&app_data, on_win64, Some(&game), prediction.as_deref())
+            crate::drive::prepare_wine(&app_data, Some(&game), prediction.as_deref())
         })
         .await
         .map_err(|e| e.to_string())??;
