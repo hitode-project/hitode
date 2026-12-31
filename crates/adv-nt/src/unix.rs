@@ -64,6 +64,25 @@ fn parse_wine_log_tag(line: &str) -> Option<(&'static str, &str, &str)> {
     (ok(channel, 32) && ok(func, 64)).then_some((level, channel, func))
 }
 
+fn log_debug(env: &Env<'_>, bytes: &[u8]) {
+    let line = String::from_utf8_lossy(bytes);
+    let trimmed = line.trim_end();
+    log::warn!(target: "wine", "{trimmed}");
+    if let Some(counts) = env
+        .ext
+        .try_get::<std::rc::Rc<std::cell::RefCell<WineLogCounts>>>()
+        && let Some((level, channel, func)) = parse_wine_log_tag(trimmed)
+    {
+        let mut counts = counts.borrow_mut();
+        let key = (level.to_owned(), channel.to_owned(), func.to_owned());
+        if let Some(n) = counts.entries.get_mut(&key) {
+            *n = n.saturating_add(1);
+        } else if counts.entries.len() < 64 {
+            counts.entries.insert(key, 1);
+        }
+    }
+}
+
 /// Wine's debug output, which ntdll.so writes to standard error; here it
 /// goes to the host log. `struct wine_dbg_write_params { str, len }`.
 fn debug_write(env: &mut Env<'_>, params: u32) -> Outcome {
@@ -76,22 +95,7 @@ fn debug_write(env: &mut Env<'_>, params: u32) -> Outcome {
     })();
     match text {
         Ok(bytes) => {
-            let line = String::from_utf8_lossy(&bytes);
-            let trimmed = line.trim_end();
-            log::warn!(target: "wine", "{trimmed}");
-            if let Some(counts) = env
-                .ext
-                .try_get::<std::rc::Rc<std::cell::RefCell<WineLogCounts>>>()
-                && let Some((level, channel, func)) = parse_wine_log_tag(trimmed)
-            {
-                let mut counts = counts.borrow_mut();
-                let key = (level.to_owned(), channel.to_owned(), func.to_owned());
-                if let Some(n) = counts.entries.get_mut(&key) {
-                    *n = n.saturating_add(1);
-                } else if counts.entries.len() < 64 {
-                    counts.entries.insert(key, 1);
-                }
-            }
+            log_debug(env, &bytes);
             Outcome::Return(bytes.len() as u32)
         }
         Err(error) => Outcome::Fail(format!("debug output: {error}")),
@@ -263,7 +267,7 @@ pub fn call64(
             let ptr = u64::from_le_bytes(read(mem, args)?);
             let len = u32::from_le_bytes(read(mem, args + 8)?);
             let bytes = buffer(ptr, len as usize)?;
-            log::warn!(target:"wine","{}",String::from_utf8_lossy(&bytes).trim_end());
+            log_debug(env, &bytes);
             Ok(len)
         }
         WINE_SERVER_CALL => {

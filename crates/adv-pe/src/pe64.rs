@@ -223,6 +223,7 @@ pub struct Pe64Fixup {
 #[derive(Debug)]
 pub struct Pe64Image<'a> {
     headers: Pe64Headers,
+    il_only: bool,
     preferred_image_base: u64,
     image_base: u64,
     mapped_size: u32,
@@ -232,7 +233,42 @@ pub struct Pe64Image<'a> {
 impl<'a> Pe64Image<'a> {
     /// Build the preferred-base layout, without applying fixups or resolving imports.
     pub fn parse(file: &'a [u8]) -> Result<Self> {
-        let headers = Pe64Headers::parse(file)?;
+        Self::layout(file, Pe64Headers::parse(file)?, false)
+    }
+
+    /// Map an IL-only PE32 assembly in a 64-bit address space. Keep the
+    /// original bytes so ntdll can widen the optional header in place.
+    pub fn parse_il_only_pe32(file: &'a [u8]) -> Result<Self> {
+        let pe = crate::Pe::parse_headers(file)?;
+        let coff = CoffHeader::parse(file)?;
+        let headers = Pe64Headers {
+            characteristics: pe.characteristics,
+            timestamp: pe.timestamp,
+            image_base: pe.image_base.into(),
+            entry_rva: pe.entry_rva,
+            size_of_image: pe.size_of_image,
+            size_of_headers: pe.size_of_headers,
+            section_alignment: pe.section_alignment,
+            file_alignment: pe.file_alignment,
+            subsystem: pe.subsystem,
+            dll_characteristics: pe.dll_characteristics,
+            stack_reserve: pe.stack_reserve.into(),
+            stack_commit: pe.stack_commit.into(),
+            heap_reserve: pe.heap_reserve.into(),
+            heap_commit: pe.heap_commit.into(),
+            nt_headers: pe.nt_headers,
+            dirs: pe.dirs,
+            sections: pe.sections,
+            section_table_end: coff.section_table_end(coff.optional_end()?)?,
+        };
+        let image = Self::layout(file, headers, true)?;
+        if !image.is_il_only() {
+            return Err(PeError::NotAmd64(pe.machine));
+        }
+        Ok(image)
+    }
+
+    fn layout(file: &'a [u8], headers: Pe64Headers, pe32: bool) -> Result<Self> {
         let preferred_image_base = headers.image_base;
         let mapped_size = round_page(headers.size_of_image)?;
         preferred_image_base
@@ -305,13 +341,16 @@ impl<'a> Pe64Image<'a> {
                 })?;
             previous_end = end;
         }
-        Ok(Self {
+        let mut image = Self {
             headers,
+            il_only: false,
             preferred_image_base,
             image_base: preferred_image_base,
             mapped_size,
             regions,
-        })
+        };
+        image.il_only = image.read_il_only(pe32);
+        Ok(image)
     }
 
     pub fn headers(&self) -> &Pe64Headers {
@@ -338,6 +377,27 @@ impl<'a> Pe64Image<'a> {
 
     pub fn is_dll(&self) -> bool {
         self.headers.characteristics & file_flags::DLL != 0
+    }
+
+    /// IL-only images start through mscoree even without a native entry.
+    pub fn is_il_only(&self) -> bool {
+        self.il_only
+    }
+
+    // Wine's load_clr_header accepts runtime 2.5 and later. For PE32
+    // assemblies is_com_ilonly also accepts a full older CLR header.
+    fn read_il_only(&self, pe32: bool) -> bool {
+        let clr = self.headers.dirs[dir::CLR];
+        if clr.rva == 0 || clr.size < 20 {
+            return false;
+        }
+        self.initialized_bytes(clr.rva, 20).is_ok_and(|header| {
+            let major = u16::from_le_bytes([header[4], header[5]]);
+            let minor = u16::from_le_bytes([header[6], header[7]]);
+            header[16] & 1 != 0
+                && ((major, minor) >= (2, 5)
+                    || (pe32 && clr.size >= 72 && self.initialized_bytes(clr.rva, 72).is_ok()))
+        })
     }
 
     /// Plan fixups for `base` and record `base` as this image's active load base

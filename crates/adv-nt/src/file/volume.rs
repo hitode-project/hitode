@@ -214,6 +214,9 @@ pub struct Mounts(Rc<Namespace>, bool);
 struct Namespace {
     registered: Cell<bool>,
     install: Option<Install>,
+    mono: Option<PathBuf>,
+    fonts: RefCell<HashMap<String, PathBuf>>,
+    font_names: RefCell<HashMap<PathBuf, String>>,
     game: Option<GameDrive>,
     root: Option<PathBuf>,
     /// A drive's medium changes in place (WINE-SES-13); open files keep theirs.
@@ -301,6 +304,9 @@ impl Mounts {
             Rc::new(Namespace {
                 registered: Cell::new(false),
                 install,
+                mono: None,
+                fonts: RefCell::default(),
+                font_names: RefCell::default(),
                 game: None,
                 root,
                 volumes: RefCell::new(BTreeMap::new()),
@@ -316,6 +322,38 @@ impl Mounts {
     /// the same mounts while opening native system32 files.
     pub fn enable_wow64(&mut self) {
         self.1 = true;
+    }
+
+    /// Both mscoree builds look for the same runtime below the Windows directory.
+    pub fn attach_mono(&mut self, folder: PathBuf) {
+        Rc::get_mut(&mut self.0)
+            .expect("mounts precede process startup")
+            .mono = Some(folder);
+    }
+
+    pub fn mono_runtime(&self) -> Option<&Path> {
+        self.0.mono.as_deref()
+    }
+
+    /// WPF turns DirectWrite file names into URIs. A host font outside all
+    /// drives needs a DOS name, since the Unix device is not a URI authority.
+    pub fn font_path(&self, devices: &Path, file: &Path) -> String {
+        let nt = self.nt_name(devices, file);
+        if !nt.starts_with(r"\??\unix\") {
+            return nt.trim_start_matches(r"\??\").to_owned();
+        }
+        let mut fonts = self.0.fonts.borrow_mut();
+        let ext = file.extension().unwrap_or_default().to_string_lossy();
+        let name = format!(
+            r"windows\fonts\hitode\{}.{}",
+            fonts.len(),
+            ext.to_ascii_lowercase()
+        );
+        let path = path::resolve(file);
+        fonts.insert(name.clone(), path.clone());
+        let dos = format!(r"C:\{name}");
+        self.0.font_names.borrow_mut().insert(path, dos.clone());
+        dos
     }
 
     /// Publish this namespace once, shared by wineboot, the game and its children.
@@ -475,11 +513,32 @@ impl Mounts {
             return None;
         }
         let letter = drive.as_bytes()[0].to_ascii_uppercase() as char;
-        if self.1
-            && letter == 'C'
+        if letter == 'C'
             && let Some((windows, tail)) = rest.trim_start_matches('\\').split_once('\\')
             && windows.eq_ignore_ascii_case("windows")
         {
+            if tail
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(r"fonts\"))
+                && let Some(file) = self.0.fonts.borrow().get(&rest.to_ascii_lowercase())
+            {
+                return Some(Ok(Lookup::Found(file.clone())));
+            }
+            if let Some(mono) = &self.0.mono {
+                let mut parts = tail.splitn(3, '\\');
+                if parts.next()?.eq_ignore_ascii_case("mono")
+                    && parts.next()?.eq_ignore_ascii_case("mono-2.0")
+                {
+                    return Some(path::lookup_under(
+                        mono.clone(),
+                        parts.next().unwrap_or_default(),
+                        false,
+                    ));
+                }
+            }
+            if !self.1 {
+                return None;
+            }
             let (system, suffix) = tail.split_at(tail.find('\\').unwrap_or(tail.len()));
             let target = redirected_system(system, suffix)?;
             return Some(path::lookup_under(
@@ -625,6 +684,12 @@ impl Mounts {
             .game
             .as_ref()
             .is_some_and(|game| host.starts_with(&game.root))
+            || self.0.font_names.borrow().contains_key(host)
+            || self
+                .0
+                .mono
+                .as_ref()
+                .is_some_and(|root| host.starts_with(root))
             || self
                 .0
                 .volumes
@@ -646,6 +711,15 @@ impl Mounts {
             return format!(r"\??\{dos}");
         }
         let resolved = path::resolve(host);
+        if let Some(name) = self.0.font_names.borrow().get(&resolved) {
+            return format!(r"\??\{name}");
+        }
+        if let Some(mono) = &self.0.mono
+            && let Ok(relative) = resolved.strip_prefix(mono)
+        {
+            let tail = relative.to_string_lossy().replace('/', "\\");
+            return format!(r"\??\C:\windows\mono\mono-2.0\{tail}");
+        }
         if let Some(name) = self.disc_name(&resolved) {
             return name;
         }
@@ -867,6 +941,32 @@ mod tests {
         );
         assert_eq!(later.dos(&folder).as_deref(), Some(r"C:\Program Files"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // spec: WINE-SES-8
+    #[test]
+    fn host_fonts_keep_one_read_only_dos_path_across_processes() {
+        let root = std::env::temp_dir().join(format!("adv-font-path-{}", std::process::id()));
+        let devices = root.join("dosdevices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let font = root.join("test.ttc");
+        std::fs::write(&font, []).unwrap();
+        let mounts = Mounts::default();
+        let dos = mounts.font_path(&devices, &font);
+        assert!(dos.starts_with(r"C:\windows\fonts\"));
+        let mut child = mounts.clone();
+        child.enable_wow64();
+        assert_eq!(child.font_path(&devices, &font), dos);
+        let nt = format!(r"\??\{dos}")
+            .to_uppercase()
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let Some(Ok(Lookup::Found(path))) = child.lookup(&devices, &nt) else {
+            panic!("font is not visible to the child");
+        };
+        assert_eq!(path, font.canonicalize().unwrap());
+        assert!(child.read_only(&path));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // spec: NT-FILE-5

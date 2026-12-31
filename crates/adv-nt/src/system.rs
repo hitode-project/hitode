@@ -809,23 +809,45 @@ fn process_information(
     size: u32,
     returned: u32,
 ) -> Result<(), Error> {
+    let (bytes, length, code) = process_list(env, class, u64::from(info), size, false)?;
+    if !bytes.is_empty() {
+        write_bytes(env, info, &bytes)?;
+    }
+    if returned != 0 {
+        write_u32(env, returned, length)?;
+    }
+    status::check(code)
+}
+
+/// Convert Wine's packed process list to the caller's SYSTEM_PROCESS_INFORMATION
+/// layout. The name buffer follows the array of thread records in each entry.
+pub(crate) fn process_list(
+    env: &mut Env<'_>,
+    class: u32,
+    info: u64,
+    size: u32,
+    native: bool,
+) -> Result<(Vec<u8>, u32, u32), Error> {
     let mut request = crate::protocol::ListProcessesRequest::default();
     let mut buffer = vec![0; size as usize];
     let (reply, _) = crate::server::request(env, &mut request, &[], &mut buffer)?;
-    let thread_size = if class == 57 { 96 } else { 64 };
+    let (header, thread_size, base_size) = match (native, class == 57) {
+        (false, false) => (184, 64, 248),
+        (false, true) => (184, 96, 248),
+        (true, false) => (256, 80, 336),
+        (true, true) => (256, 136, 336),
+    };
     if reply.header.error != 0 {
-        if returned != 0 {
-            let length = if reply.header.error == status::INFO_LENGTH_MISMATCH {
-                248 * reply.process_count as u32
-                    + (reply.total_name_len + reply.process_count as u32) * 2
-                    + reply.total_thread_count as u32 * thread_size
-            } else {
-                0
-            };
-            write_u32(env, returned, length)?;
-        }
-        return Err(reply.header.error.into());
+        let length = if reply.header.error == status::INFO_LENGTH_MISMATCH {
+            base_size * reply.process_count as u32
+                + (reply.total_name_len + reply.process_count as u32) * 2
+                + reply.total_thread_count as u32 * thread_size
+        } else {
+            0
+        };
+        return Ok((Vec::new(), length, reply.header.error));
     }
+    let mut output = Vec::new();
     let word = |at: usize| u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap());
     let mut pos = 0usize;
     let mut length = 0u32;
@@ -842,7 +864,8 @@ fn process_information(
             .rposition(|pair| *pair == [b'\\', 0])
             .map_or(0, |index| index + 1);
         let name: Vec<u8> = name[last..].iter().flatten().copied().collect();
-        let proc_length = (248 + threads * thread_size + name.len() as u32 + 2).next_multiple_of(8);
+        let proc_length =
+            (base_size + threads * thread_size + name.len() as u32 + 2).next_multiple_of(8);
         let mut bytes = vec![0; proc_length as usize];
         let put = |bytes: &mut [u8], offset: usize, value: u32| {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes())
@@ -852,53 +875,65 @@ fn process_information(
         }
         put(&mut bytes, 4, threads);
         bytes[32..40].copy_from_slice(&buffer[start..start + 8]);
-        for (offset, value) in [
-            (64, word(start + 16)),
-            (68, pid),
-            (72, word(start + 24)),
-            (76, word(start + 32)),
-            (80, word(start + 28)),
-        ] {
-            put(&mut bytes, offset, value);
+        let fields = if native {
+            [72, 80, 88, 96, 100]
+        } else {
+            [64, 68, 72, 76, 80]
+        };
+        for (offset, src) in fields.into_iter().zip([16, 20, 24, 32, 28]) {
+            put(&mut bytes, offset, word(start + src));
         }
         pos = (start + 40 + name_length).next_multiple_of(8);
         for j in 0..threads {
-            let output = 184 + j as usize * thread_size as usize;
+            let output = (header + j * thread_size) as usize;
             bytes[output + 16..output + 24].copy_from_slice(&buffer[pos..pos + 8]);
-            for (offset, value) in [
-                (32, pid),
-                (36, word(pos + 8)),
-                (40, word(pos + 16)),
-                (44, word(pos + 12)),
-            ] {
+            let fields = if native {
+                [40, 48, 56, 60]
+            } else {
+                [32, 36, 40, 44]
+            };
+            for (offset, value) in
+                fields
+                    .into_iter()
+                    .zip([pid, word(pos + 8), word(pos + 16), word(pos + 12)])
+            {
                 put(&mut bytes, output + offset, value);
             }
             if class == 57 {
-                put(&mut bytes, output + 72, word(pos + 32));
-                put(&mut bytes, output + 76, word(pos + 24));
+                if native {
+                    bytes[output + 96..output + 104].copy_from_slice(&buffer[pos + 32..pos + 40]);
+                    bytes[output + 104..output + 112].copy_from_slice(&buffer[pos + 24..pos + 32]);
+                } else {
+                    put(&mut bytes, output + 72, word(pos + 32));
+                    put(&mut bytes, output + 76, word(pos + 24));
+                }
             }
             pos += 40;
         }
-        let name_at = 184 + threads * thread_size;
+        let name_at = header + threads * thread_size;
         put(
             &mut bytes,
             56,
             name.len() as u32 | ((name.len() as u32 + 2) << 16),
         );
-        put(&mut bytes, 60, info + length + name_at);
+        let address = info.wrapping_add(u64::from(length + name_at));
+        if native {
+            bytes[64..72].copy_from_slice(&address.to_le_bytes());
+        } else {
+            put(&mut bytes, 60, address as u32);
+        }
         bytes[name_at as usize..name_at as usize + name.len()].copy_from_slice(&name);
         if length + proc_length <= size {
-            write_bytes(env, info + length, &bytes)?;
+            output.extend_from_slice(&bytes);
         }
         length += proc_length;
     }
-    if returned != 0 {
-        write_u32(env, returned, length)?;
-    }
-    if length > size {
-        return Err(status::INFO_LENGTH_MISMATCH.into());
-    }
-    Ok(())
+    let code = if length > size {
+        status::INFO_LENGTH_MISMATCH
+    } else {
+        0
+    };
+    Ok((output, length, code))
 }
 
 /// The server's handle list, translated to either NT handle-information layout.

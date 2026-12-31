@@ -103,6 +103,7 @@ A patch carries a test that fails without it, and adds no private interface betw
 Writable shared PE sections MUST retain shared backing across image views and report read-write protection with their original execute permission.
 A view of an image without dynamic relocation MUST preserve the file's preferred base and unrelocated contents for the loader.
 A further view of an image at its server-assigned dynamic base MUST retain that base in its headers and fixups.
+The native loader MUST receive IL-only PE32 assembly views with their original headers and the machine-type warning it uses to widen them.
 An image that other memory displaces from that base MUST be relocated to its view's address before its code is bound.
 **Verification**: Test
 
@@ -110,6 +111,7 @@ An image that other memory displaces from that base MUST be relocated to its vie
 
 **Rule**: `NtCreateUserProcess` MUST start supported children in separate machines on the family's Wine server and return `STATUS_NOT_SUPPORTED` for unsupported architectures.
 Server startup MUST preserve command lines, working directories, environments and inherited handles, and process waits MUST expose the exact exit code.
+The server MUST know the main image of each process so both NT and Win32 image name queries can retrieve it.
 Calls on the current process MUST accept its server handles as well as its pseudo-handle.
 **Verification**: Test
 
@@ -247,6 +249,7 @@ The host owns text services under WINE-UNIX-6.
 ### WINE-UNIX-6 Host font frontend
 
 **Rule**: Host font services MUST own font data, text layout, text composition, and DirectWrite glyphs. Wine's font module and FreeType paths MUST remain dormant. Every face MUST appear as TrueType to the guest.
+DirectWrite MUST render a face that fits the font resource budget even when its collection exceeds the budget.
 Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 **Verification**: Test
 
@@ -668,12 +671,14 @@ Installed font files come in this priority order:
 ### WINE-SES-8 Host font choices
 
 **Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering, follow child processes, and leave later sessions unaffected. DirectWrite MUST replace a chosen family it lacks with the target GDI uses.
+Host font files exposed to DirectWrite outside the guest drives MUST have stable, read-only DOS names across the family.
 A choice MUST apply once, so its target is never replaced again. A choice MUST NOT apply when an installed file holding its target also holds the requested family.
 **Verification**: Test
 
 ### WINE-SES-9 Mounted file ownership
 
 **Rule**: Wine sessions MUST apply disc image mounts and installation-directory mappings before process startup. Files, directories, sections, children, and volume queries MUST retain the same mounted backing. Reused prefixes MUST NOT retain removed host mappings.
+Both loaders MUST see the same read-only Wine Mono runtime at `C:\windows\mono\mono-2.0` when installed there or supplied under `share/wine/mono` in the distribution. The session MUST NOT copy the runtime into the prefix or require it for native programs.
 **Verification**: Test
 
 ### WINE-SES-11 Registry restoration
@@ -688,6 +693,7 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 ### WINE-SES-12 Guest programs
 
 **Rule**: A session MUST be able to start a guest program in place of its game, as the list below requires. What the program installs on drive C:, and the registry and shell links it writes, MUST hold in the next session. Children it stages and waits for MUST run to their end.
+IL-only PE32+ executables without a native entry point MUST start through Wine's loader and mscoree, including when launched as children. An absent native entry point on an unmanaged executable MUST still fail startup.
 **Verification**: Test
 
 - It runs on the game's prefix, discs and program folder, or with no program folder, as a disc's setup does.

@@ -65,6 +65,28 @@ pub struct Thread64 {
 }
 
 impl Process64 {
+    /// The native VM already contains the image. Register the same view before
+    /// init_process_done so the server can answer process image name queries.
+    pub fn register_image(
+        &self,
+        env: &mut adv_machine::Env<'_>,
+        path: &str,
+        image: &adv_pe::Pe64Image<'_>,
+    ) -> Result<(), status::Error> {
+        let mapping = super::main_section(env, path)?;
+        let mut request = crate::protocol::MapImageViewRequest {
+            mapping,
+            base: self.image_base.0,
+            size: u64::from(image.mapped_size()),
+            entry: image.headers().entry_rva,
+            machine: crate::section::MACHINE_AMD64,
+            ..Default::default()
+        };
+        let result = crate::server::request(env, &mut request, &[], &mut []);
+        crate::server::close(env, mapping)?;
+        status::check(result?.0.header.error)
+    }
+
     pub fn register_unix_table(&mut self, base: GuestVa, table: GuestVa) {
         self.unix_tables.insert(base, table);
     }

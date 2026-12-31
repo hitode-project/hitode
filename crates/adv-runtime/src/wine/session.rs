@@ -259,6 +259,25 @@ enum FrameExit64 {
 }
 
 impl Session64 {
+    pub fn missing_dotnet_runtime(&self, exit_code: Option<u32>) -> bool {
+        let services = self.services.borrow();
+        let counts = services
+            .ext
+            .get::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>();
+        has_missing_dotnet_log(&counts.borrow())
+            || (matches!(exit_code, Some(u32::MAX | 0xc000_0135))
+                && self
+                    .process
+                    .images
+                    .view(self.process.image_base)
+                    .is_some_and(|v| v.il_only)
+                && !services
+                    .ext
+                    .get::<adv_nt::file::volume::Mounts>()
+                    .mono_runtime()
+                    .is_some_and(|root| root.join("bin/libmono-2.0-x86_64.dll").is_file()))
+    }
+
     pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
         self.machine.observed_entries()
     }
@@ -502,6 +521,8 @@ impl Drop for Session {
 }
 
 struct Settings {
+    time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The started image on the host, when it has one.
     exe: Option<PathBuf>,
     dist: PathBuf,
@@ -1509,6 +1530,8 @@ impl Session {
             finished: None,
             idle: BTreeMap::new(),
             settings: Settings {
+                time_skip: None,
+                held_input: None,
                 exe: prepared.host_image,
                 dist: config.dist.to_owned(),
                 prefix: prefix.clone(),
@@ -2071,6 +2094,12 @@ impl Session {
             return true;
         }
         exit_code == Some(u32::MAX)
+            && !self
+                .machine
+                .ext
+                .get::<adv_nt::file::volume::Mounts>()
+                .mono_runtime()
+                .is_some_and(|root| root.join("bin/libmono-2.0-x86.dll").is_file())
             && self
                 .settings
                 .exe

@@ -1,5 +1,6 @@
 /* Build at both widths. Check the server startup block from inside the child. */
 #include <windows.h>
+#include <tlhelp32.h>
 #include <wchar.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -100,6 +101,21 @@ static int sync_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN64
+    WCHAR actual[MAX_PATH], module[MAX_PATH];
+    DWORD length = MAX_PATH;
+    if (!GetModuleFileNameW(NULL, module, MAX_PATH) ||
+        !QueryFullProcessImageNameW(GetCurrentProcess(), 0, actual, &length) ||
+        length != wcslen(module) || _wcsicmp(actual, module)) return 27;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W entry = { .dwSize = sizeof(entry) };
+    BOOL found = Process32FirstW(snapshot, &entry);
+    while (found && entry.th32ProcessID != GetCurrentProcessId())
+        found = Process32NextW(snapshot, &entry);
+    CloseHandle(snapshot);
+    if (!found || !entry.cntThreads || _wcsicmp(entry.szExeFile, wcsrchr(module, L'\\') + 1))
+        return 28;
+#endif
     if (argc == 3 && !strcmp(argv[1], "child")) return child();
     if (argc == 2 && !strcmp(argv[1], "delay")) {
         ULONGLONG start = GetTickCount64();
@@ -107,6 +123,15 @@ int main(int argc, char **argv)
         return GetTickCount64() - start >= 29990 ? 0 : 25;
     }
     if (argc < 2) return 10;
+    if (!strcmp(argv[1], "delay32") || !strcmp(argv[1], "delay64")) {
+        STARTUPINFOW si = { .cb = sizeof(si) };
+        PROCESS_INFORMATION pi;
+        WCHAR command[] = L"probe delay";
+        if (!CreateProcessW(argv[1][5] == '3' ? L"probe32.exe" : L"probe64.exe",
+                            command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+            return 1000 + GetLastError();
+        return 26;
+    }
     if (!strcmp(argv[1], "siblings")) {
         char *first[] = { argv[0], "sync64" };
         char *second[] = { argv[0], "sync32" };

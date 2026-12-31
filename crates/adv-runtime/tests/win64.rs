@@ -96,6 +96,42 @@ fn word(m: &Machine64, at: u64) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+fn managed_executable() -> Vec<u8> {
+    let mut file = executable();
+    let oh = 0x98;
+    file[oh + 16..oh + 20].fill(0);
+    let directory = oh + 112 + 8 * dir::CLR;
+    file[directory..directory + 4].copy_from_slice(&0x3100u32.to_le_bytes());
+    file[directory + 4..directory + 8].copy_from_slice(&72u32.to_le_bytes());
+    file[0x500..0x504].copy_from_slice(&72u32.to_le_bytes());
+    file[0x504..0x508].copy_from_slice(&[2, 0, 5, 0]);
+    file[0x510] = 1; // COMIMAGE_FLAGS_ILONLY
+    file
+}
+
+// spec: WINE-SYS-3
+#[test]
+fn only_managed_pe32_sections_can_use_the_native_clr_loader() {
+    let mut file = managed_executable();
+    let oh = 0x98;
+    file[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+    file[0x94..0x96].copy_from_slice(&224u16.to_le_bytes());
+    file[oh..oh + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+    file[oh + 28..oh + 32].copy_from_slice(&0x400000u32.to_le_bytes());
+    file.copy_within(oh + 108..oh + 320, oh + 92);
+    file[0x506] = 0; // Older IL-only libraries use runtime 2.0.
+    let image = Pe64Image::parse_il_only_pe32(&file).unwrap();
+    let mut machine = Machine64::new(32);
+    let mut images = Images64::default();
+    let view = images
+        .map(&mut machine.vm, &image, Placement::Fixed(GuestVa(BASE)))
+        .unwrap();
+    assert!(view.il_only);
+    assert_eq!(word(&machine, BASE + oh as u64) as u16, 0x10b);
+    file[0x510] = 0;
+    assert!(Pe64Image::parse_il_only_pe32(&file).is_err());
+}
+
 // spec: NT-PROC-2, NT-SYS-7, WINE-THR-5
 #[test]
 fn pe32_plus_dispatches_a_guest_fault_and_continues_to_exit() {
@@ -865,6 +901,58 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0)), "time skip: {stop:?}");
         assert_eq!(session.interpreter_fallbacks(), 0);
         drop(session);
+        // Hand off to the only remaining process. Its 30-second delay must
+        // use the same live host intent regardless of which loader it used.
+        for (parent, child) in [(64, 32), (32, 64), (64, 64)] {
+            let exe = game.join(format!("probe{parent}.exe"));
+            let config = Config {
+                exe: Some(&exe),
+                ..config
+            };
+            let options = SessionOptions {
+                main_arguments: format!("delay{child}"),
+                ..Default::default()
+            };
+            let budget = Duration::from_secs(8);
+            held.store(true, Ordering::Release);
+            let state = held.clone();
+            let input = Arc::new(move || state.load(Ordering::Acquire));
+            let stop = if parent == 64 {
+                let mut options = adv_runtime::wine::session::Win64Options::from(options);
+                options.time_skip = Some(Arc::new(|_| true));
+                options.held_input = Some(input);
+                let mut session = host
+                    .start_amd64_with_options(&config, options, |_, _| Ok(()))
+                    .unwrap();
+                session
+                    .machine
+                    .set_execution_budget(Some(Duration::from_secs(2)));
+                assert!(matches!(session.run(), Stop::Paused));
+                held.store(false, Ordering::Release);
+                session.machine.set_execution_budget(Some(budget));
+                session.run()
+            } else {
+                let mut session = host
+                    .start(
+                        &config,
+                        adv_sync::WakeEvent::new().unwrap(),
+                        &options,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                session.set_time_skip_source(Some(Arc::new(|_| true)), Some(input));
+                assert!(matches!(
+                    session.run(Instant::now() + Duration::from_secs(2)),
+                    Stop::Paused
+                ));
+                held.store(false, Ordering::Release);
+                session.run(Instant::now() + budget)
+            };
+            assert!(
+                matches!(stop, Stop::Exited(0)),
+                "{parent} -> {child}: {stop:?}"
+            );
+        }
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1063,6 +1151,148 @@ mod launch {
         drop(launcher);
         drop(host);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-SYS-4, WINE-SES-12
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn clr_entry_starts_in_ntdll_without_executing_the_image_headers() {
+        isolated("launch::clr_entry_child");
+    }
+
+    // spec: WINE-SYS-4, WINE-SES-12
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn clr_entry_child() {
+        let Some((dist, loader)) = native_wine() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("adv-clr64-{}", std::process::id()));
+        let exe = root.join("game/probe.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        let mut file = managed_executable();
+        fs::write(&exe, &file).unwrap();
+        let session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+        let pc = GuestVa(session.machine.state.rip);
+        assert_eq!(
+            pc.0,
+            session.machine.vm.region(pc).0.unwrap().0 + u64::from(loader)
+        );
+        let view = session.process.images.view(GuestVa(PREFERRED)).unwrap();
+        assert!(view.il_only);
+        assert_eq!(view.entry, view.base);
+        assert_eq!(view.protection(view.entry), Some(memory::PAGE_READONLY));
+        drop(session);
+        file[0x510] = 0;
+        fs::write(&exe, file).unwrap();
+        assert!(matches!(host.start_amd64(&config, |_, _| Ok(())), Err(e) if e.contains("entry")));
+        if fs::read_dir(dist.join("share/wine/mono"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.path().join("lib/mono/4.5/mcs.exe").is_file())
+        {
+            managed_threads(&mut host, &config);
+        }
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-SYS-4, WINE-SES-9, WINE-SES-12, NT-PROC-2
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn managed_threads(host: &mut Host, config: &Config<'_>) {
+        use adv_runtime::wine::session::{Image, Program, SessionOptions};
+        let drive = config.prefix.join("drive_c");
+        fs::write(
+            drive.join("probe.cs"),
+            r#"
+            using System;
+            using System.Threading;
+            class Program {
+                public static int Main() {
+                    var ready = new ManualResetEvent(false);
+                    var worker = new Thread(() => ready.Set());
+                    worker.Start();
+                    if (!ready.WaitOne(5000)) return 1;
+                    worker.Join();
+                    return 40 + IntPtr.Size;
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        let budget = Duration::from_secs(180);
+        for (platform, expected) in [("anycpu", 44), ("x64", 48)] {
+            let mut compiler = Program::new(Image::Guest(
+                r"C:\windows\mono\mono-2.0\lib\mono\4.5\mcs.exe".into(),
+            ));
+            compiler.arguments =
+                format!(r"-nologo -platform:{platform} -out:C:\{platform}.exe C:\probe.cs");
+            let options = SessionOptions {
+                program: Some(compiler),
+                ..Default::default()
+            };
+            let mut compiler = host
+                .start(
+                    &Config {
+                        exe: None,
+                        ..*config
+                    },
+                    adv_sync::WakeEvent::new().unwrap(),
+                    &options,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let stop = compiler.run(Instant::now() + budget);
+            assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+            drop(compiler);
+
+            let exe = drive.join(format!("{platform}.exe"));
+            let config = Config {
+                exe: Some(&exe),
+                ..*config
+            };
+            let stop = if platform == "x64" {
+                // mcs emits a native stub even on AMD64. Exercise pure IL startup.
+                let mut bytes = fs::read(&exe).unwrap();
+                let entry =
+                    Pe64Image::parse(&bytes).unwrap().headers().nt_headers as usize + 24 + 16;
+                bytes[entry..entry + 4].fill(0);
+                fs::write(&exe, bytes).unwrap();
+                let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+                session.machine.set_execution_budget(Some(budget));
+                session.run()
+            } else {
+                let mut session = host
+                    .start(
+                        &config,
+                        adv_sync::WakeEvent::new().unwrap(),
+                        &SessionOptions::default(),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                session.run(Instant::now() + budget)
+            };
+            assert!(
+                matches!(stop, Stop::Exited(code) if code == expected),
+                "{platform}: {stop:?}"
+            );
+        }
     }
 
     // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15

@@ -27,6 +27,7 @@ impl From<MemoryError> for Error {
 pub struct View {
     pub base: GuestVa,
     pub entry: GuestVa,
+    pub il_only: bool,
     pub tls: Option<Pe64Tls>,
     pub subsystem: u16,
     pub(crate) space: u64,
@@ -188,9 +189,18 @@ fn map_view(
     mut shared: Option<&mut SharedMapper<'_>>,
 ) -> Result<(View, Option<TlsTemplate>), Error> {
     let headers = image.headers();
-    let fixups = image.relocations_for(base.0)?;
-    let tls = image.tls_at(base.0)?;
-    let functions = image.runtime_functions()?;
+    let il_only = image.is_il_only();
+    // ntdll replaces the IL startup stub. Its native fixups and directories
+    // may be for i386 even in an AMD64 process.
+    let (fixups, tls, functions) = if il_only {
+        (Vec::new(), None, Vec::new())
+    } else {
+        (
+            image.relocations_for(base.0)?,
+            image.tls_at(base.0)?,
+            image.runtime_functions()?,
+        )
+    };
     // The parser checks ordering and nonempty extents. Binary search also
     // requires a unique containing record for every instruction.
     if functions
@@ -305,6 +315,7 @@ fn map_view(
         View {
             base,
             entry: GuestVa(base.0 + u64::from(headers.entry_rva)),
+            il_only,
             tls,
             space: vm.memory.id(),
             subsystem: headers.subsystem,

@@ -116,6 +116,9 @@ impl Host {
         )?;
         let fonts = self.fonts.prepare(config, &prefix, &drive, &options)?;
         services.ext.insert(prepared.mounts);
+        services.ext.insert(Rc::new(
+            RefCell::new(adv_nt::unix::WineLogCounts::default()),
+        ));
         let program = options.program.as_ref();
         let output = program.and_then(|p| p.output);
         let startup = Startup {
@@ -175,6 +178,8 @@ impl Host {
         services.ext.insert(milestones.clone());
         services.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
         let settings = Settings {
+            time_skip: native_options.time_skip.clone(),
+            held_input: native_options.held_input.clone(),
             exe: prepared.host_image,
             dist: config.dist.to_owned(),
             prefix: prefix.clone(),
@@ -246,8 +251,8 @@ impl Host {
         let shared = services.ext.get::<Shared>().clone();
         let mut clock = services.sys.clock.clone();
         let image = Pe64Image::parse(bytes).map_err(|e| e.to_string())?;
-        if image.is_dll() || image.headers().entry_rva == 0 {
-            return Err("expected a PE32+ executable with an entry point".into());
+        if image.is_dll() {
+            return Err("expected a PE32+ executable".into());
         }
         let base = GuestVa(image.preferred_image_base());
         let mut machine = Machine64::with_adaptive_aperture(1 << 20)
@@ -256,11 +261,13 @@ impl Host {
         let view = images
             .map(&mut machine.vm, &image, Placement::Fixed(base))
             .map_err(|e| e.to_string())?;
-        if !machine
-            .vm
-            .memory
-            .page_permissions(view.entry.0)
-            .is_some_and(|p| p.execute)
+        if !view.il_only
+            && (image.headers().entry_rva == 0
+                || !machine
+                    .vm
+                    .memory
+                    .page_permissions(view.entry.0)
+                    .is_some_and(|p| p.execute))
         {
             return Err("PE32+ entry is not executable".into());
         }
@@ -468,6 +475,11 @@ impl Host {
                 first.info_size,
             )
             .map_err(|e| format!("process parameters: {e:?}"))?;
+        if loader.is_some() {
+            process
+                .register_image(&mut service_env(&mut services, 0), startup.image, &image)
+                .map_err(|e| format!("main image view: {e:?}"))?;
+        }
         let mut done = adv_nt::protocol::InitProcessDoneRequest {
             teb: thread.teb.0,
             peb: process.peb.0,

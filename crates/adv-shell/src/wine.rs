@@ -450,6 +450,14 @@ fn session_options(options: &Options) -> SessionOptions {
     }
 }
 
+fn held_input(keys: &Arc<KeyState>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let keys = keys.clone();
+    Arc::new(move || {
+        keys.any_pressed()
+            && (0..256).any(|vk| !matches!(vk, 0x11 | 0xa2 | 0xa3) && keys.get(vk) & 0x80 != 0)
+    })
+}
+
 fn start(
     environment: &mut WineHost,
     options: &Options,
@@ -469,6 +477,7 @@ fn start(
         Some(libc::STDOUT_FILENO),
     );
     let gpu_wake = wake.clone();
+    let skip = options.time_skip_source(&wake, keys);
     let codec_kernels = options.codec_kernels;
     let fonts = session_options(options);
     let startup_code_index = prepare_session_code_index(options);
@@ -479,7 +488,7 @@ fn start(
         }
         Session::install_codec_kernels(machine, codec_kernels);
         machine.cpu.set_background_sender(host.background)?;
-        options.configure_machine(machine, &wake, keys)?;
+        options.configure_machine(machine)?;
         install_session_code_index(machine, warm_observer.as_ref(), startup_code_index);
         if let Some(pacer) = host.pacer {
             if let Some(vsync) = &pacer.vsync {
@@ -497,6 +506,7 @@ fn start(
 
         Ok(())
     })?;
+    session.set_time_skip_source(skip, Some(held_input(keys)));
     attach_target_code_index_hooks(&mut session);
     Ok(session)
 }
@@ -512,6 +522,7 @@ fn display_timings_requested(options: &Options) -> bool {
 /// What a Win64 session gets from the shell: the GPU it draws with, the display
 /// it presents to and the event that wakes it.
 struct Host64 {
+    keys: Arc<KeyState>,
     capture: Option<adv_device::frame::Waker>,
     gpu: Option<adv_device::gpu::Gpu>,
     vsync: Option<Arc<adv_sync::vsync::Vsync>>,
@@ -521,6 +532,7 @@ struct Host64 {
 }
 
 impl Host64 {
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     fn headless(options: &Options) -> Result<Self, String> {
         let wake = WakeEvent::new().map_err(|e| e.to_string())?;
         let mut startup = crate::display::headless(
@@ -535,6 +547,7 @@ impl Host64 {
         let display = startup.start()?;
         let gpu = options.headless_gpu.then(|| display.fork()).transpose();
         Ok(Self {
+            keys: Arc::default(),
             capture: Some(display.waker()),
             gpu: gpu.map_err(|e| e.to_string())?,
             vsync: None,
@@ -547,6 +560,7 @@ impl Host64 {
         options: &Options,
         worker: &mut frontend::Worker,
         wake: WakeEvent,
+        keys: Arc<KeyState>,
     ) -> Result<Self, String> {
         let gpu = worker.display.take().map(|mut startup| {
             if options.tuning.is_some_and(|t| t.damage_overlay) {
@@ -559,6 +573,7 @@ impl Host64 {
         });
         let gpu = gpu.transpose()?;
         Ok(Self {
+            keys,
             capture: gpu.as_ref().map(|gpu| gpu.waker()),
             gpu,
             vsync: worker.vsync.take(),
@@ -572,6 +587,8 @@ impl Host64 {
         let (capture, vsync) = (self.capture.take(), self.vsync.take());
         Win64Options {
             graphics: true,
+            time_skip: options.time_skip_source(&self.wake, &self.keys),
+            held_input: Some(held_input(&self.keys)),
             gpu: self.gpu.take(),
             wake: Some(self.wake.clone()),
             configure: Some(Box::new(move |services| {
@@ -597,6 +614,7 @@ struct Ended64 {
     summary: adv_report::RunSummary,
     #[cfg(test)]
     code_index: crate::CodeIndexTelemetry,
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     frames: u64,
     saves: Option<PendingSaves>,
 }
@@ -1715,7 +1733,7 @@ fn run_amd64_session(
         &prefix,
         &debug,
         codepage,
-        "",
+        adv_runtime::wine::session::HOST_FONTS,
         worker.is_none().then_some(libc::STDOUT_FILENO),
     );
     // Support both `--exe` and `--program <host-pe64.exe>` launch paths.
@@ -1774,6 +1792,16 @@ fn run_amd64_session(
     let mut suspension = super::Suspension::default();
     let mut frames = Frames64::default();
     let mut slices: u64 = 0;
+    let keys = &host.keys;
+    let mut control = options
+        .control_stdin
+        .then(|| control::Control::start(wake.clone(), keys.clone()))
+        .transpose()
+        .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    let auto_delay = options
+        .auto_dialog_ms
+        .map(|ms| Duration::from_millis(ms.into()));
+    let mut auto = AutoDialog::default();
 
     'run: loop {
         wake.clear_frontend();
@@ -1825,8 +1853,48 @@ fn run_amd64_session(
                         let saved = session.capture(|frame| save_frame(&path, frame));
                         let _ = reply.send(saved.flatten());
                     }
-                    window::Event::Text(_, reply) => {
-                        let _ = reply.send(0);
+                    window::Event::Input {
+                        message,
+                        wparam,
+                        lparam,
+                    }
+                    | window::Event::WindowInput {
+                        message,
+                        wparam,
+                        lparam,
+                        ..
+                    } => {
+                        let pointer = match event {
+                            window::Event::WindowInput { window, .. } => {
+                                adv_runtime::Pointer::Window(window)
+                            }
+                            _ => adv_runtime::Pointer::Frame,
+                        };
+                        if matches!(message, 0x201..=0x208) {
+                            frontend::update_keys(keys, message, wparam, lparam);
+                        }
+                        session
+                            .input_at(pointer, message, wparam, lparam)
+                            .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+                    }
+                    window::Event::Text(text, reply) => {
+                        let _ = reply.send(session.text(&text));
+                    }
+                    window::Event::FocusLost => {
+                        keys.release_all();
+                        session.release_input();
+                    }
+                    window::Event::Menu(event) => {
+                        session.menu_event(event);
+                    }
+                    window::Event::Dialog(event) => {
+                        session.dialog_event(event);
+                    }
+                    #[cfg(target_os = "macos")]
+                    window::Event::PopupMouseButtons { window, pressed } => {
+                        session
+                            .release_mouse_buttons(window, pressed)
+                            .map_err(|e| RunError::from_message(e, started.elapsed()))?;
                     }
                     window::Event::Disc(_, _, reply) => {
                         let _ = reply.send(Err(
@@ -1842,6 +1910,42 @@ fn run_amd64_session(
             }
         }
 
+        if worker.is_some() || control.is_some() || auto_delay.is_some() {
+            session.refresh_ui();
+        }
+        if let Some(worker) = worker.as_mut() {
+            let bar = session.menu_bar();
+            if worker.needs_menu(bar.key) {
+                worker.publish_menu(bar);
+            }
+            worker.publish_dialogs(session.dialogs());
+        }
+        if let Some(controller) = control.as_mut() {
+            for command in controller.drain() {
+                let close = matches!(command, control::Command::Close);
+                let result = match command {
+                    control::Command::Capture(path) => session
+                        .capture(|frame| save_frame(&path, frame))
+                        .flatten()
+                        .map(|_| format!("capture {}", path.display())),
+                    control::Command::Memory(..)
+                    | control::Command::Report(_)
+                    | control::Command::ResetMetrics
+                    | control::Command::AwaitFrame(_)
+                    | control::Command::Resume => Err("unsupported Win64 control command".into()),
+                    command => answer(&mut session, command, frames.presented),
+                };
+                control::acknowledge(result);
+                if close {
+                    user_closed = true;
+                    outcome.reason = "host_window_closed";
+                    break 'run;
+                }
+            }
+        }
+        if let Some(delay) = auto_delay {
+            auto.answer(delay, &mut session, Instant::now());
+        }
         if suspension.paused {
             wake.wait(None)
                 .map_err(|e| RunError::from_message(e.to_string(), started.elapsed()))?;
@@ -1875,6 +1979,9 @@ fn run_amd64_session(
         } else {
             session.run()
         };
+        if let Some(controller) = control.as_mut() {
+            controller.after_guest_step(!wake.frontend_pending());
+        }
         slices = slices.saturating_add(1);
         frames.observe(session.frames_presented());
         let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
@@ -1893,6 +2000,16 @@ fn run_amd64_session(
                 break 'run;
             }
         }
+    }
+
+    if !user_closed
+        && !user_force_closed
+        && frames.presented == 0
+        && outcome.failure.is_none()
+        && outcome.exit_code.is_some_and(|code| code != 0)
+        && session.missing_dotnet_runtime(outcome.exit_code)
+    {
+        outcome.failure = Some("missing_dll:mscoree.dll".into());
     }
 
     let code_index_telemetry = {
@@ -1958,12 +2075,14 @@ fn run_amd64_session(
         summary,
         #[cfg(test)]
         code_index: code_index_telemetry,
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         frames: frames.presented,
         saves: session.take_save_journal(),
     })
 }
 
 /// Windowed Win64 Wine session, which presents on the UI's GPU.
+#[allow(clippy::too_many_arguments)]
 fn run_execution_amd64(
     environment: &mut WineHost,
     options: &Options,
@@ -1971,12 +2090,13 @@ fn run_execution_amd64(
     meta: &crate::PeMetadata,
     mut worker: frontend::Worker,
     wake: WakeEvent,
+    keys: Arc<KeyState>,
     started: Instant,
 ) -> Result<Finished, RunError> {
     crate::arch::check_win64_wine_dist(dist, meta)
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     super::panic_report::watch(options, true);
-    let host = Host64::windowed(options, &mut worker, wake)
+    let host = Host64::windowed(options, &mut worker, wake, keys)
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     let ended = run_amd64_session(
         environment,
@@ -2090,7 +2210,16 @@ pub(super) fn run_execution(
     {
         crate::TargetRoute::Win32(_) => {}
         crate::TargetRoute::Win64(meta) => {
-            return run_execution_amd64(environment, options, dist, &meta, worker, wake, started);
+            return run_execution_amd64(
+                environment,
+                options,
+                dist,
+                &meta,
+                worker,
+                wake,
+                keys,
+                started,
+            );
         }
     }
     super::panic_report::watch(options, true);
@@ -2169,7 +2298,7 @@ struct AutoDialog {
 }
 
 impl AutoDialog {
-    fn answer(&mut self, delay: Duration, session: &mut Session, now: Instant) {
+    fn answer(&mut self, delay: Duration, session: &mut impl ControlSession, now: Instant) {
         let set = session.dialogs();
         self.seen
             .retain(|hwnd, _| set.dialogs.iter().any(|dialog| dialog.target.hwnd == *hwnd));
@@ -3141,7 +3270,23 @@ fn drive(
                             metrics.first_frame_seconds = None;
                             Ok(format!("reset-metrics start_frame={serial}"))
                         }
-                        command => answer(&mut session, command),
+                        control::Command::Capture(path) => session
+                            .capture()
+                            .and_then(|()| save_frame(&path, session.frame()))
+                            .map(|_| format!("capture {}", path.display())),
+                        control::Command::Memory(address, len) => {
+                            session.inspect_memory(address, len).map(|bytes| {
+                                let hex = bytes
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect::<String>();
+                                format!("memory {address:#010x} {hex}")
+                            })
+                        }
+                        command => {
+                            let frames = session.presented_frames();
+                            answer(&mut session, command, frames)
+                        }
                     };
                     control::acknowledge(result);
                     if close {
@@ -3787,11 +3932,43 @@ fn position(x: i16, y: i16) -> u32 {
     u32::from(x as u16) | u32::from(y as u16) << 16
 }
 
+// Both widths route these operations to the family's foreground process.
+macro_rules! controls {
+    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+        trait ControlSession {
+            $(fn $name(&mut self $(, $arg: $ty)*) -> $ret;)*
+        }
+        impl ControlSession for Session {
+            $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { Session::$name(self $(, $arg)*) })*
+        }
+        impl ControlSession for Session64 {
+            $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { Session64::$name(self $(, $arg)*) })*
+        }
+    };
+}
+controls! {
+    fn input(&mut self, message: u32, wparam: u32, lparam: u32) -> Result<(), String>;
+    fn input_at(&mut self, pointer: adv_runtime::Pointer, message: u32, wparam: u32, lparam: u32) -> Result<(), String>;
+    fn text(&mut self, text: &str) -> usize;
+    fn activate(&mut self, active: bool) -> bool;
+    fn input_view(&mut self) -> adv_runtime::InputView;
+    fn window_at(&mut self, x: i32, y: i32) -> Option<adv_runtime::WindowView>;
+    fn dialogs(&mut self) -> DialogSet;
+    fn dialog_event(&mut self, event: DialogEvent) -> bool;
+    fn menu_bar(&mut self) -> adv_runtime::MenuBar;
+    fn menu_event(&mut self, event: adv_runtime::MenuEvent) -> bool;
+    fn close(&mut self) -> bool;
+}
+
 /// One control command against the session.
-fn answer(session: &mut Session, command: control::Command) -> Result<String, String> {
+fn answer<S: ControlSession>(
+    session: &mut S,
+    command: control::Command,
+    frames: u64,
+) -> Result<String, String> {
     use control::Command;
-    let targeted = |session: &Session| session.input_view().top != 0;
-    let post = |session: &mut Session, message, wparam, lparam| {
+    let targeted = |session: &mut S| session.input_view().top != 0;
+    let post = |session: &mut S, message, wparam, lparam| {
         targeted(session) && session.input(message, wparam, lparam).is_ok()
     };
     match command {
@@ -3899,7 +4076,7 @@ fn answer(session: &mut Session, command: control::Command) -> Result<String, St
             let view = session.input_view();
             Ok(format!(
                 "windows {{\"frames\": {}, \"top\": {}, \"focus\": {}, \"active\": {}, \"capture\": {}, \"windows\": [{}]}}",
-                session.presented_frames(),
+                frames,
                 view.top,
                 view.focus,
                 view.active,
@@ -3997,23 +4174,17 @@ fn answer(session: &mut Session, command: control::Command) -> Result<String, St
                 ))
             }
         }
-        Command::Capture(path) => {
-            session.capture()?;
-            save_frame(&path, session.frame()).map(|_| format!("capture {}", path.display()))
-        }
         Command::Close => {
             session.close();
             Ok("close".into())
         }
         Command::Error(error) => Err(error),
-        Command::Memory(address, len) => session.inspect_memory(address, len).map(|bytes| {
-            let hex = bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            format!("memory {address:#010x} {hex}")
-        }),
-        Command::Report(_) | Command::ResetMetrics | Command::AwaitFrame(_) | Command::Resume => {
+        Command::Capture(_)
+        | Command::Memory(..)
+        | Command::Report(_)
+        | Command::ResetMetrics
+        | Command::AwaitFrame(_)
+        | Command::Resume => {
             unreachable!("run-loop command")
         }
     }
@@ -5620,7 +5791,8 @@ mod tests {
         options.codepage = Some(1252);
         options.wine_prefix = Some(prefix);
         options.report = Some(report_path.clone());
-        options.seconds = Some(if mode == "timeout" { 0.05 } else { 20.0 });
+        // The unified distribution runs Wine's loader before the helper loop.
+        options.seconds = Some(if mode == "timeout" { 0.5 } else { 20.0 });
         options.warm_code_index_observer = Some(Arc::new(move |hints| {
             observer_sink.lock().unwrap().push(hints.clone());
         }));

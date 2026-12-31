@@ -154,7 +154,13 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
     let mut result = [0; 40];
     loop {
         let wire = context::to_server(&suspended.image);
-        let data = if suspended.sent { &[][..] } else { &wire[..] };
+        // An AnyCPU process has no i386 context slot on a native server.
+        // Its register image stays with the suspended machine context.
+        let data = if suspended.sent || env.ext.try_get::<crate::section::AnyCpu>().is_some() {
+            &[][..]
+        } else {
+            &wire[..]
+        };
         let mut request = protocol::SelectRequest {
             prev_apc: previous,
             flags: 2,

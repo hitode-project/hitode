@@ -33,7 +33,7 @@ const SECTION_MAP_EXECUTE: u32 = 0x0008;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const IMAGE_NOT_AT_BASE: Status = 0x4000_0003;
-const IMAGE_MACHINE_TYPE_MISMATCH: Status = 0x4000_002e;
+pub(crate) const IMAGE_MACHINE_TYPE_MISMATCH: Status = 0x4000_000e;
 const SECTION_NOT_IMAGE: Status = 0xc000_0049;
 const MAPPED_ALIGNMENT: Status = 0xc000_0220;
 /// Views of data sections start at multiples of this.
@@ -42,6 +42,11 @@ const MACHINE_I386: u16 = 0x014c;
 pub(crate) const MACHINE_AMD64: u16 = 0x8664;
 const MACHINE_ARM64: u16 = 0xaa64;
 const IMAGE_DYNAMICALLY_RELOCATED: u8 = 0x04;
+const COMPLUS_NATIVE_READY: u8 = 0x01;
+
+/// The server selected its native architecture for an AnyCPU executable,
+/// while the process is running through the i386 loader.
+pub(crate) struct AnyCpu;
 
 /// The parts of `struct pe_image_info` the platform reads.
 pub struct ImageInfo {
@@ -933,7 +938,19 @@ fn map_image_inner(
         ..Default::default()
     };
     let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-    if reply.header.error != 0 && reply.header.error != IMAGE_NOT_AT_BASE {
+    // For an AnyCPU main image the server selects its native machine.
+    // The WoW64 process still uses its i386 loader and i386 DLL views.
+    if reply.header.error == IMAGE_MACHINE_TYPE_MISMATCH
+        && info.machine == MACHINE_I386
+        && env.ext.try_get::<crate::process::Wow64>().is_some()
+    {
+        if info.image_flags & COMPLUS_NATIVE_READY != 0 && info.image_charact & file_flags::DLL == 0
+        {
+            env.ext.insert(AnyCpu);
+        } else if env.ext.try_get::<AnyCpu>().is_none() {
+            return Err(reply.header.error.into());
+        }
+    } else if reply.header.error != 0 && reply.header.error != IMAGE_NOT_AT_BASE {
         return Err(reply.header.error.into());
     }
     for (rva, size) in builtin_code(&file, &pe) {

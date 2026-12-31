@@ -46,6 +46,7 @@ pub mod dir {
     pub const BOUND_IMPORT: usize = 11;
     pub const IAT: usize = 12;
     pub const DELAY_IMPORT: usize = 13;
+    pub const CLR: usize = 14;
 }
 
 /// `IMAGE_FILE_*` characteristics.
