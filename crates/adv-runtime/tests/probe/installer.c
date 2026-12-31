@@ -88,8 +88,10 @@ static int setup(const WCHAR *self, const WCHAR *root)
 static int stage(const WCHAR *root)
 {
     WCHAR files[MAX_PATH], target[MAX_PATH], source[MAX_PATH], game[MAX_PATH], lnk[MAX_PATH];
+    BOOL wow64 = FALSE;
+    IsWow64Process(GetCurrentProcess(), &wow64);
     check("program_files", SHGetFolderPathW(NULL, CSIDL_PROGRAM_FILES, NULL, 0, files) == S_OK &&
-          !lstrcmpiW(files + 1, L":\\Program Files"));
+          !lstrcmpiW(files + 1, wow64 ? L":\\Program Files (x86)" : L":\\Program Files"));
     swprintf(target, MAX_PATH, L"%ls\\Probe Vendor\\Probe Game", files);
     check("create_directory", SHCreateDirectoryExW(NULL, target, NULL) == ERROR_SUCCESS);
     swprintf(source, MAX_PATH, L"%lsGAME.EXE", root);

@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 const UNINSTALL: &str = r"Microsoft\Windows\CurrentVersion\Uninstall";
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
+const PROGRAM_FILES: &str = r"C:\Program Files";
+/// Where a Win64 prefix keeps 32-bit programs.
+const PROGRAM_FILES_X86: &str = r"C:\Program Files (x86)";
 
 /// A program a setup registered for removal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,13 +34,14 @@ pub(super) fn installed(
         let user = client.user_key().map_err(|e| format!("user key: {e:?}"))?;
         let mut entries = Vec::new();
         let mut roots = vec![
-            format!(r"{SOFTWARE_ROOT}\{UNINSTALL}"),
-            format!(r"{user}\Software\{UNINSTALL}"),
+            (format!(r"{SOFTWARE_ROOT}\{UNINSTALL}"), PROGRAM_FILES),
+            (format!(r"{user}\Software\{UNINSTALL}"), PROGRAM_FILES),
         ];
         if prefix_arch(config.prefix)? == PrefixArch::Win64 {
-            roots.push(format!(r"{WOW64_ROOT}\{UNINSTALL}"));
+            // Only 32-bit setups write here.
+            roots.push((format!(r"{WOW64_ROOT}\{UNINSTALL}"), PROGRAM_FILES_X86));
         }
-        for root in roots {
+        for (root, program_files) in roots {
             // A prefix no setup has written to has no such key.
             let Ok(tree) = client.snapshot(&root) else {
                 continue;
@@ -58,6 +62,7 @@ pub(super) fn installed(
                     .or_else(|| text("DisplayIcon").and_then(|icon| directory(&icon)))
                     .or_else(|| text("UninstallString").and_then(|command| directory(&command)));
                 if let Some(location) = location {
+                    let location = expand(&location, program_files);
                     entries.push((text("DisplayName").unwrap_or(key), location));
                 }
             }
@@ -112,22 +117,33 @@ fn directory(command: &str) -> Option<String> {
     Some(path[..path.rfind('\\')?].to_owned())
 }
 
+/// `location` with the folder behind the variable it starts with. A setup's
+/// `%ProgramFiles%` is `program_files`.
+fn expand(location: &str, program_files: &str) -> String {
+    let location = location.trim();
+    for (variable, folder) in [
+        ("%ProgramFiles%", program_files),
+        ("%ProgramFiles(x86)%", PROGRAM_FILES_X86),
+        ("%ProgramW6432%", PROGRAM_FILES),
+    ] {
+        if let Some((start, rest)) = location.split_at_checked(variable.len())
+            && start.eq_ignore_ascii_case(variable)
+        {
+            return format!("{folder}{rest}");
+        }
+    }
+    location.to_owned()
+}
+
 /// The host folder behind a DOS folder on drive C:, matched without case as
-/// Windows names it. Drive C: itself, its Windows folder and `C:\Program
-/// Files` are where everything lies, so they name no program.
+/// Windows names it. Drive C: itself, its Windows folder and both `Program
+/// Files` folders are where everything lies, so they name no program.
 fn host_folder(
     dos: &str,
     drive_c: &Path,
     chosen: Option<&adv_nt::file::volume::Install>,
 ) -> Option<PathBuf> {
-    let mut dos = dos.trim().trim_end_matches('\\').to_owned();
-    const PROGRAM_FILES: &str = "%ProgramFiles%";
-    if dos
-        .get(..PROGRAM_FILES.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(PROGRAM_FILES))
-    {
-        dos = format!(r"C:\Program Files{}", &dos[PROGRAM_FILES.len()..]);
-    }
+    let dos = dos.trim().trim_end_matches('\\');
     if !dos
         .get(..3)
         .is_some_and(|drive| drive.eq_ignore_ascii_case(r"C:\"))
@@ -138,7 +154,10 @@ fn host_folder(
         .split('\\')
         .filter(|part| !part.is_empty())
         .collect();
-    if parts.is_empty() || parts[0].eq_ignore_ascii_case("windows") {
+    if parts.is_empty()
+        || parts[0].eq_ignore_ascii_case("windows")
+        || dos.eq_ignore_ascii_case(PROGRAM_FILES_X86)
+    {
         return None;
     }
     let mut folder = drive_c.to_owned();
@@ -212,14 +231,35 @@ mod tests {
             host_folder(r"C:\Program Files\vendor\game", &drive_c, Some(&custom)),
             Some(folder.join("Vendor/Game"))
         );
-        assert_eq!(
-            host_folder(r"%ProgramFiles%\Vendor\Game", &drive_c, Some(&custom)),
-            Some(folder.join("Vendor/Game"))
-        );
+        let narrow = drive_c.join("Program Files (x86)/Old Game");
+        std::fs::create_dir_all(&narrow).unwrap();
+        for (location, program_files, found) in [
+            (r"%programfiles%\Vendor\Game", PROGRAM_FILES, "Vendor/Game"),
+            (
+                r"%ProgramW6432%\Vendor\Game",
+                PROGRAM_FILES_X86,
+                "Vendor/Game",
+            ),
+        ] {
+            assert_eq!(
+                host_folder(&expand(location, program_files), &drive_c, Some(&custom)),
+                Some(folder.join(found))
+            );
+        }
+        for (location, program_files) in [
+            (r"%ProgramFiles%\Old Game", PROGRAM_FILES_X86),
+            (r"%ProgramFiles(x86)%\Old Game\", PROGRAM_FILES),
+        ] {
+            assert_eq!(
+                host_folder(&expand(location, program_files), &drive_c, Some(&custom)),
+                Some(narrow.clone())
+            );
+        }
         for nothing in [
             r"C:\",
             r"C:\windows",
             r"C:\Program Files",
+            r"c:\program files (x86)\",
             r"C:\Games\Missing",
         ] {
             assert_eq!(

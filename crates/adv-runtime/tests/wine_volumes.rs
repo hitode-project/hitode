@@ -364,7 +364,17 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
         text.contains("stage_exit=0") && text.contains("msiexec=ok"),
         "{text}"
     );
-    let installed = prefix.join("drive_c/Program Files/Probe Vendor/Probe Game");
+    // On a Win64 prefix a 32-bit setup has places of its own.
+    let wow64 = dist.join("lib/wine/x86_64-windows").try_exists().unwrap();
+    let (program_files, software) = if wow64 {
+        ("Program Files (x86)", r"Software\\Wow6432Node")
+    } else {
+        ("Program Files", "Software")
+    };
+    let installed = prefix
+        .join("drive_c")
+        .join(program_files)
+        .join("Probe Vendor/Probe Game");
     assert_eq!(
         std::fs::read(installed.join("readme.txt")).unwrap(),
         b"from a cabinet"
@@ -375,12 +385,12 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
     );
     let system = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
     assert!(
-        system.contains(r"[Software\\Probe Vendor\\Probe Game]"),
+        system.contains(&format!(r"[{software}\\Probe Vendor\\Probe Game]")),
         "{system}"
     );
-    assert!(
-        system.contains(r"[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProbeGame]")
-    );
+    assert!(system.contains(&format!(
+        r"[{software}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProbeGame]"
+    )));
     // Its uninstall entry tells where it went.
     let config = Config {
         dist: &dist,
