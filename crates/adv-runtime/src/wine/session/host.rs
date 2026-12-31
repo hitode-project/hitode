@@ -110,12 +110,7 @@ impl Host {
         {
             return Err("PE32+ entry is not executable".into());
         }
-        let callbacks = view
-            .tls
-            .map(|tls| image.tls_callbacks_at(&tls, base.0))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
+        let tls = view.tls;
         let path = config.dist.join(MODULES64).join("ntdll.dll");
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let ntdll = Pe64Image::parse(&bytes).map_err(|e| format!("AMD64 ntdll: {e}"))?;
@@ -161,7 +156,12 @@ impl Host {
             .map_err(|e| format!("AMD64 ntdll: {e}"))?;
         let native_base = native.base;
         let mut fronts = fronts64::Fronts {
-            imports: image.imports().map_err(|e| e.to_string())?,
+            identities: config.dist.join("share/hitode/identity/x86_64-windows"),
+            modules: config
+                .dist
+                .join(MODULES64)
+                .canonicalize()
+                .map_err(|e| e.to_string())?,
             ..Default::default()
         };
         for export in ntdll.exports().map_err(|e| e.to_string())? {
@@ -199,12 +199,13 @@ impl Host {
         let mut elf = Elf64Session::default();
         let exit = machine
             .vm
-            .install_thunks(&[0, 1, 2, 3, 4])
+            .install_thunks(&[0, 1, 2, 3, 4, 5])
             .map_err(|e| format!("AMD64 exit: {e:?}"))?;
         fronts.unix = GuestVa(exit.0 + 2);
         fronts.returned = GuestVa(exit.0 + 4);
         fronts.register = GuestVa(exit.0 + 6);
         fronts.callback = GuestVa(exit.0 + 8);
+        fronts.once = GuestVa(exit.0 + 10);
         elf.define(b"KeAddSystemServiceTable", fronts.register);
         elf.define(b"KeUserModeCallback", fronts.callback);
         prepare(&mut machine, &mut elf)?;
@@ -231,6 +232,37 @@ impl Host {
                 .write(slot.0, &fronts.unix.0.to_le_bytes())
                 .map_err(|e| format!("Unix dispatcher: {e:?}"))?;
         }
+        let loader = fronts
+            .ntdll
+            .get("LdrInitializeThunk")
+            .zip(fronts.ntdll.get("RtlUserThreadStart"));
+        let callbacks = if let Some((&loader, &start)) = loader {
+            let schema = config.dist.join(MODULES64).join("apisetschema.dll");
+            let bytes = std::fs::read(&schema).map_err(|e| format!("{}: {e}", schema.display()))?;
+            process.install_loader(&mut machine.vm, loader, start, &bytes)?;
+            let vm = &mut machine.vm;
+            let code = [0x0f, 0x05, 0xc3, 0x90]; // syscall; ret
+            fronts.syscall = vm
+                .allocate(Placement::ApertureTopDown, 4096)
+                .map_err(|e| format!("syscall dispatcher: {e:?}"))?;
+            vm.memory
+                .write(fronts.syscall.0, &code)
+                .and_then(|_| vm.protect(fronts.syscall, 4096, adv_machine::amd64::RX))
+                .map_err(|e| format!("syscall dispatcher: {e:?}"))?;
+            if let Some(slot) = fronts.ntdll.get("__wine_syscall_dispatcher") {
+                vm.memory
+                    .write(slot.0, &fronts.syscall.0.to_le_bytes())
+                    .map_err(|e| format!("syscall dispatcher: {e:?}"))?;
+            }
+            Vec::new()
+        } else {
+            // Standalone images without Wine's loader use the session's import and TLS setup.
+            fronts.imports = image.imports().map_err(|e| e.to_string())?;
+            tls.map(|tls| image.tls_callbacks_at(&tls, base.0))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default()
+        };
         let thread = process
             .start_thread(&mut machine, first.tid, exit)
             .map_err(|e| format!("TEB64: {e:?}"))?;
@@ -375,6 +407,13 @@ impl Host {
             session.install_win64_fronts(native_options.frames)?;
         } else {
             session.install_imports(false)?;
+        }
+        if session.fronts.syscall.0 != 0 {
+            session.bind_image(
+                native_base,
+                &session.fronts.modules.join("ntdll.dll"),
+                &bytes,
+            )?;
         }
         let deadline = session.deadline();
         for callback in callbacks {

@@ -24,6 +24,7 @@ mod registry;
 pub mod saves;
 mod threads64;
 mod thunks;
+mod unix64;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;

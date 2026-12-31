@@ -298,6 +298,15 @@ impl crate::process::amd64::Process64 {
         startup: &Startup<'_>,
     ) -> Result<(), crate::status::Error> {
         use crate::{environment::Environment, memory, server, status};
+        if self.peb32.is_none() {
+            let app_name = startup.image.rsplit(['\\', '/']).next().unwrap_or_default();
+            vm.memory
+                .write(
+                    self.peb.0 + 0x2000,
+                    &crate::debug::table(startup.debug, app_name, 0x1000),
+                )
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+        }
         let mut environment = Environment::new(startup.environment);
         environment.add_dynamic();
         environment.add_registry(env)?;

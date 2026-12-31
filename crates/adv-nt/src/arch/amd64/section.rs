@@ -62,12 +62,14 @@ fn mapping(
     Ok((reply, info))
 }
 
-fn map(
-    env: &mut Env<'_>,
-    vm: &mut Vm64,
-    process: &mut Process64,
-    m: Map,
-) -> Result<(GuestVa, u64, u32), Error> {
+struct Mapped {
+    base: GuestVa,
+    size: u64,
+    code: u32,
+    action: Action,
+}
+
+fn map(env: &mut Env<'_>, vm: &mut Vm64, process: &mut Process64, m: Map) -> Result<Mapped, Error> {
     if !m.base.is_multiple_of(GRANULE) || !m.offset.is_multiple_of(GRANULE) {
         return Err(0xc000_0220.into());
     }
@@ -91,7 +93,7 @@ fn map_data(
     m: Map,
     section_size: u64,
     flags: u32,
-) -> Result<(GuestVa, u64, u32), Error> {
+) -> Result<Mapped, Error> {
     section::check_protection(env, m.handle, m.protection)?;
     let access = view_access(m.protection)?;
     let perms = permissions(m.protection)?;
@@ -193,7 +195,12 @@ fn map_data(
             crate::journal::on_map_writable_section(env, None, crate::journal::fd_file_id(fd.fd));
         }
         process.views.insert(base, view);
-        Ok((base, rounded, 0))
+        Ok(Mapped {
+            base,
+            size: rounded,
+            code: 0,
+            action: Action::Resume,
+        })
     })();
     if result.is_err() {
         vm.unmap(base).map_err(|_| status::NOT_MAPPED_VIEW)?;
@@ -208,7 +215,7 @@ fn map_image(
     m: &Map,
     shared: u32,
     pe: &[u8],
-) -> Result<(GuestVa, u64, u32), Error> {
+) -> Result<Mapped, Error> {
     let fd = server::handle_fd(env, m.handle)?;
     let bytes =
         volume::read_all(&volume::mounts(env), fd.fd).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
@@ -318,7 +325,10 @@ fn map_image(
             .map_err(|_| status::NOT_MAPPED_VIEW)?;
     }
     let code = result?;
-    if let Some(path) = section::file_path(fd.fd)
+    if m.offset == 0 {
+        section_view.image = section::file_path(fd.fd);
+    }
+    if let Some(path) = &section_view.image
         && let Some(name) = path
             .with_extension("so")
             .file_name()
@@ -327,8 +337,21 @@ fn map_image(
     {
         process.register_unix_table(base, table);
     }
+    let action = match &section_view.image {
+        Some(path) if process.loader.is_some() => Action::Image {
+            base,
+            path: path.clone(),
+            bytes,
+        },
+        _ => Action::Resume,
+    };
     process.views.insert(base, section_view);
-    Ok((base, size, code))
+    Ok(Mapped {
+        base,
+        size,
+        code,
+        action,
+    })
 }
 
 fn query(
@@ -379,7 +402,7 @@ pub(super) fn service(
     a: &Args,
 ) -> Result<(), Error> {
     match name {
-        "NtQuerySection" => return query(p, env, &mut vm.memory, a),
+        "NtQuerySection" => query(p, env, &mut vm.memory, a),
         "NtAreMappedFilesTheSame" => {
             let base = |address| -> Result<u64, Status> {
                 let (base, _) = vm.region(GuestVa(address));
@@ -393,7 +416,7 @@ pub(super) fn service(
             if base1 == base2 {
                 return Ok(());
             }
-            return status::check(
+            status::check(
                 env.request(&mut IsSameMappingRequest {
                     base1,
                     base2,
@@ -401,7 +424,7 @@ pub(super) fn service(
                 })?
                 .header
                 .error,
-            );
+            )
         }
         "NtUnmapViewOfSection" => {
             resolve_process(env, p.pid, a[0] as u32)?;
@@ -416,7 +439,7 @@ pub(super) fn service(
                     .error,
                 )?;
             }
-            return Ok(p.nt_unmap_view_of_section(vm, base)?);
+            Ok(p.nt_unmap_view_of_section(vm, base)?)
         }
         "NtInitializeNlsFiles" | "NtGetNlsSectionPtr" => {
             use crate::nls;
@@ -453,7 +476,11 @@ pub(super) fn service(
                 },
             );
             server::close(env, handle)?;
-            let (at, len, _) = result?;
+            let Mapped {
+                base: at,
+                size: len,
+                ..
+            } = result?;
             p.write_guest(&mut vm.memory, base, &at.0.to_le_bytes())?;
             if size != 0 {
                 p.write_guest(&mut vm.memory, size, &len.to_le_bytes())?;
@@ -461,10 +488,20 @@ pub(super) fn service(
             if init {
                 p.write_guest(&mut vm.memory, a[1], &nls::system_locale(env).to_le_bytes())?;
             }
-            return Ok(());
+            Ok(())
         }
-        _ => {}
+        _ => unreachable!(),
     }
+}
+
+pub(super) fn map_view(
+    env: &mut Env<'_>,
+    m: &mut Machine64,
+    p: &mut Process64,
+    name: &str,
+    a: &Args,
+) -> Result<Action, Error> {
+    let vm = &mut m.vm;
     resolve_process(env, p.pid, a[1] as u32)?;
     let base = wide(&vm.memory, a[2])?;
     let (off, size, kind, prot, limits, commit, machine) = if name == "NtMapViewOfSectionEx" {
@@ -496,10 +533,16 @@ pub(super) fn service(
         protection: prot as u32,
         limits,
     };
-    let (at, len, code) = map(env, vm, p, req)?;
+    let Mapped {
+        base: at,
+        size: len,
+        code,
+        action,
+    } = map(env, vm, p, req)?;
     p.write_guest(&mut vm.memory, a[2], &at.0.to_le_bytes())?;
     p.write_guest(&mut vm.memory, size, &len.to_le_bytes())?;
-    status::check(code)
+    m.state.regs[0] = code.into();
+    Ok(action)
 }
 
 // Wine protocol 930, get_mapping_committed_range / add_mapping_committed_range.

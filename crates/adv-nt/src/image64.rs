@@ -35,6 +35,7 @@ pub struct View {
     pub stack_commit: u64,
     functions: Vec<Pe64RuntimeFunction>,
     protections: BTreeMap<u64, u32>,
+    relays: Option<GuestVa>,
 }
 
 impl View {
@@ -158,6 +159,9 @@ impl Images64 {
             return Err(MemoryError::InvalidPageRange);
         }
         vm.unmap(base)?;
+        if let Some(relays) = view.relays {
+            vm.unmap(relays)?;
+        }
         if let Some(slot) = view.slot {
             self.templates[slot] = None;
             while self.templates.last().is_some_and(Option::is_none) {
@@ -309,7 +313,116 @@ fn map_view(
             stack_commit: headers.stack_commit,
             functions,
             protections,
+            relays: None,
         },
         template,
     ))
+}
+
+impl Images64 {
+    /// Redirect export slots, leaving the original functions executable for
+    /// body declines. PE export RVAs are only 32 bits, even in a PE32+ DLL.
+    pub fn bind_exports(
+        &mut self,
+        vm: &mut Vm64,
+        base: GuestVa,
+        bindings: &[(u32, GuestVa)],
+    ) -> Result<(), MemoryError> {
+        use adv_machine::amd64::{GRANULE, RX};
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let view = self
+            .views
+            .get_mut(&base)
+            .ok_or(MemoryError::Unmapped(base.0))?;
+        let size = bindings.len() as u64 * 16;
+        let relays = vm.reserve_in(
+            Placement::BottomUp,
+            size,
+            base.0..base.0 + (1 << 32),
+            GRANULE,
+        )?;
+        view.relays = Some(relays);
+        vm.commit(relays, size, RW)?;
+        for (index, &(_, target)) in bindings.iter().enumerate() {
+            let at = relays.0 + index as u64 * 16;
+            // jmp qword ptr [rip+2], with an aligned absolute destination
+            vm.memory.write(at, &[0xff, 0x25, 2, 0, 0, 0])?;
+            vm.memory.write(at + 8, &target.0.to_le_bytes())?;
+        }
+        vm.protect(relays, size, RX)?;
+        for (index, &(slot, _)) in bindings.iter().enumerate() {
+            let address = base.0 + u64::from(slot);
+            let page = GuestVa(address & !(PAGE - 1));
+            let perm = vm
+                .memory
+                .page_permissions(address)
+                .ok_or(MemoryError::Unmapped(address))?;
+            vm.protect(page, PAGE, RW)?;
+            let rva = (relays.0 - base.0 + index as u64 * 16) as u32;
+            let result = vm.memory.write(address, &rva.to_le_bytes());
+            vm.protect(page, PAGE, perm)?;
+            result?;
+        }
+        Ok(())
+    }
+}
+
+/// Named exports whose bodies match the installed AMD64 identity table.
+pub fn exports(
+    table: &std::path::Path,
+    bytes: &[u8],
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, u32, u32)>, PeError> {
+    use crate::identity::{self, fnv1a64};
+    let image = Pe64Image::parse(bytes)?;
+    let headers = image.headers();
+    let Some(table) = identity::load(table)
+        .filter(|t| t.header == fnv1a64(&bytes[..headers.size_of_headers as usize]))
+    else {
+        return Ok(Vec::new());
+    };
+    let exports = image.exports()?;
+    if exports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let relocations = if headers.dirs[adv_pe::dir::BASERELOC].is_present()
+        && headers.characteristics & adv_pe::file_flags::RELOCS_STRIPPED == 0
+    {
+        image.relocations_for(headers.image_base ^ 0x10000)?
+    } else {
+        Vec::new()
+    };
+    let mut directory = [0; 40];
+    image.read(headers.dirs[adv_pe::dir::EXPORT].rva, &mut directory)?;
+    let ordinal = u32::from_le_bytes(directory[16..20].try_into().unwrap());
+    let functions = u32::from_le_bytes(directory[28..32].try_into().unwrap());
+    let mut result = Vec::new();
+    for export in exports {
+        if let (Some(name), adv_pe::ExportTarget::Rva(rva)) = (export.name, export.target)
+            && wanted(&name)
+            && let Some(f) = table.at(rva).filter(|f| f.rva == rva)
+        {
+            let mut code = vec![0; f.size as usize];
+            image.read(rva, &mut code)?;
+            // The distribution records relocation slots as zero, including
+            // slots which only partially overlap this function.
+            for fixup in &relocations {
+                let start = fixup.rva.saturating_sub(rva);
+                let end = (fixup.rva + 8).saturating_sub(rva).min(f.size);
+                if start < end {
+                    code[start as usize..end as usize].fill(0);
+                }
+            }
+            if fnv1a64(&code) as u32 == f.hash {
+                result.push((
+                    name,
+                    functions + 4 * (u32::from(export.ordinal) - ordinal),
+                    rva,
+                ));
+            }
+        }
+    }
+    Ok(result)
 }

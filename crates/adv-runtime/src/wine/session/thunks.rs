@@ -128,6 +128,10 @@ impl Session64 {
             thunk: front.thunk,
             methods: &self.fronts.bindings,
         };
+        let legacy = settled.is_none()
+            && win64::is_own_call(host.call.state)
+            && host.owner.sys.thunks.get(front.thunk).name == "DirectDrawCreate";
+        let output = host.call.state.regs[2];
         let mut pending = match settled {
             Some(outcome) => win64::settle(&mut host, outcome),
             None => {
@@ -166,6 +170,26 @@ impl Session64 {
             };
             self.threads[self.current].wait(wait, then, Some(entry));
             return Ok(());
+        }
+        if legacy && host.call.state.regs[0] as u32 == 0 {
+            // A legacy IDirectDraw starts in windowless normal mode. Tail
+            // call its own SetCooperativeLevel(NULL, DDSCL_NORMAL) so the
+            // bridge sees the same interface and frame as an explicit call.
+            let read = |at| {
+                let mut bytes = [0; 8];
+                host.call
+                    .space
+                    .read(at, &mut bytes)
+                    .map_err(|e| format!("DirectDrawCreate: {e:?}"))?;
+                Ok::<_, String>(u64::from_le_bytes(bytes))
+            };
+            let device = read(output)?;
+            let table = read(device)?;
+            host.call.state.rip = read(table + 20 * 8)?;
+            host.call.state.regs[4] -= 8;
+            host.call.state.regs[1] = device;
+            host.call.state.regs[2] = 0;
+            host.call.state.regs[8] = 8;
         }
         Ok(())
     }

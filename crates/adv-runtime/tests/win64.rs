@@ -300,7 +300,7 @@ fn nested_nt_continue_can_resume_the_outer_sysv_dispatch() {
 fn failed_guard_growth_and_thread_retirement_preserve_vm_ownership() {
     let file = executable();
     let image = Pe64Image::parse(&file).unwrap();
-    let mut m = Machine64::new(10);
+    let mut m = Machine64::new(14);
     let mut images = Images64::default();
     images
         .map(&mut m.vm, &image, Placement::Fixed(GuestVa(BASE)))
@@ -683,6 +683,84 @@ mod launch {
             env!("CARGO_MANIFEST_DIR"),
             "/../adv-nt/tests/common/wine.rs"
         ));
+    }
+
+    // spec: NT-PROC-2, WINE-SES-1, WINE-UNIX-1, WINE-SYS-9, A64-AMD64-1
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn wine_loader_starts_pe64_and_loads_a_directsound_front() {
+        use adv_runtime::wine::session::SessionOptions;
+        use std::path::Path;
+        let dist = wine::dist();
+        let dll = dist.join("lib/wine/x86_64-windows/ntdll.dll");
+        if !dll.is_file() {
+            return;
+        }
+        let bytes = fs::read(dll).unwrap();
+        let ntdll = Pe64Image::parse(&bytes).unwrap();
+        let exports = ntdll.exports().unwrap();
+        let Some(loader) = exports
+            .iter()
+            .find(|e| e.name.as_deref() == Some("LdrInitializeThunk"))
+        else {
+            return;
+        };
+        let adv_pe::ExportTarget::Rva(rva) = loader.target else {
+            panic!("forwarded LdrInitializeThunk")
+        };
+        let root = std::env::temp_dir().join(format!("adv-loader64-{}", std::process::id()));
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        let exe = game.join("win64_wine.exe");
+        let status = std::process::Command::new("x86_64-w64-mingw32-gcc")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/win64_wine.c"))
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = Host::default();
+        let mut session = host
+            .start_amd64_with_options(
+                &config,
+                SessionOptions::default().with_graphics(),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let pc = GuestVa(session.machine.state.rip);
+        assert_eq!(
+            pc.0,
+            session.machine.vm.region(pc).0.unwrap().0 + u64::from(rva)
+        );
+        session
+            .machine
+            .set_execution_budget(Some(Duration::from_secs(90)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        assert_eq!(fs::read(game.join("wine64-probe.txt")).unwrap(), b"ok");
+        assert!(
+            session
+                .elf
+                .unix_tables()
+                .any(|(name, _)| name == "win32u.so")
+        );
+        drop(session);
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn service(name: &str) -> u32 {

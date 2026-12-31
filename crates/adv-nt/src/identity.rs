@@ -85,7 +85,7 @@ impl Table {
 static TABLES: LazyLock<Mutex<HashMap<PathBuf, Option<Arc<Table>>>>> =
     LazyLock::new(Default::default);
 
-fn load(path: &Path) -> Option<Arc<Table>> {
+pub(crate) fn load(path: &Path) -> Option<Arc<Table>> {
     let mut tables = TABLES.lock().unwrap_or_else(|p| p.into_inner());
     tables
         .entry(path.to_owned())

@@ -9,6 +9,9 @@ pub struct Window {
     pub outer: [i32; 4],
     pub origin: (i32, i32),
 }
+/// The window the server assigned to this session's desktop.
+pub struct Desktop(pub u32);
+
 pub struct Display {
     pub size: (u32, u32),
     pub foreground: fn(&Ext) -> Option<u32>,

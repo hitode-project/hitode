@@ -87,7 +87,13 @@ impl Spawn {
             .prepare_thread(vm, 0, exit, a[8], a[9], self.ceiling)
             .map_err(|_| status::NO_MEMORY)?;
         state.rip = a[4];
-        state.regs[1] = a[5];
+        if let Some((loader, start)) = p.loader {
+            thread
+                .initialize_loader(vm, &mut state, loader, start, a[5])
+                .map_err(|_| status::NO_MEMORY)?;
+        } else {
+            state.regs[1] = a[5];
+        }
         Ok(Context64::new(vm, state.capture_architecture(), thread))
     }
 

@@ -261,6 +261,32 @@ impl Session64 {
         let current = self.current;
         match action {
             Action::Resume => return Ok(false),
+            Action::Image { base, path, bytes } => {
+                self.bind_image(base, &path, &bytes)?;
+                return Ok(false);
+            }
+            Action::UnixLibrary {
+                base,
+                image,
+                output,
+            } => {
+                self.machine.state.regs[0] = match self.load_unix(&image)? {
+                    Ok(table) => {
+                        self.process.register_unix_table(base, table);
+                        self.process
+                            .write_guest(
+                                &mut self.machine.vm.memory,
+                                output,
+                                &table.0.to_le_bytes(),
+                            )
+                            .err()
+                            .unwrap_or(0)
+                            .into()
+                    }
+                    Err(status) => status.into(),
+                };
+                return Ok(false);
+            }
             Action::Win32k { entry, count } => {
                 let pc = self.machine.state.rip;
                 let call = adv_unix::sysv64::Call::enter(
@@ -843,7 +869,9 @@ impl Session64 {
                     .map_err(|e| format!("thread return: {e:?}"))?;
                     schedule = self.action(Action::ExitThread(self.current as u32, code))?;
                 }
-                Stop64::HostCall(id) if self.handle_thunk(id)? => {}
+                Stop64::HostCall(id) if self.handle_thunk(id)? => {
+                    schedule = std::mem::take(&mut self.reschedule);
+                }
                 Stop64::Budget => schedule = true,
                 Stop64::Syscall(number) => {
                     let action = amd64::syscall(

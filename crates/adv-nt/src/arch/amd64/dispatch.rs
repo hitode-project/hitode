@@ -27,6 +27,16 @@ use adv_machine::{
 };
 
 pub enum Action {
+    Image {
+        base: GuestVa,
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+    },
+    UnixLibrary {
+        base: GuestVa,
+        image: std::path::PathBuf,
+        output: u64,
+    },
     Win32k {
         entry: GuestVa,
         count: usize,
@@ -265,13 +275,30 @@ pub fn syscall(
             | "NtFlushInstructionCache"
             | "NtAllocateVirtualMemoryEx" => {
                 resolve_process(env, process.pid, a[0] as u32)?;
+                if name == "NtQueryVirtualMemory"
+                    && a[2] as u32 == crate::unixlib::MEMORY_WINE_UNIX_FUNCS
+                    && a[4] == 8
+                    && !process.unix_tables.contains_key(&GuestVa(a[1]))
+                    && let Some(image) = process
+                        .views
+                        .get(&GuestVa(a[1]))
+                        .and_then(|v| v.image.as_ref())
+                {
+                    output(&machine.vm.memory, a[3], 8)?;
+                    return Ok(Action::UnixLibrary {
+                        base: GuestVa(a[1]),
+                        image: image.clone(),
+                        output: a[3],
+                    });
+                }
                 if !section::commit_if_reserved(env, &mut machine.vm, process, name, &a)? {
                     virtual_memory::memory_service(machine, process, name, &a)?;
                 }
             }
-            "NtMapViewOfSection"
-            | "NtMapViewOfSectionEx"
-            | "NtQuerySection"
+            "NtMapViewOfSection" | "NtMapViewOfSectionEx" => {
+                return section::map_view(env, machine, process, name, &a);
+            }
+            "NtQuerySection"
             | "NtUnmapViewOfSection"
             | "NtAreMappedFilesTheSame"
             | "NtInitializeNlsFiles"

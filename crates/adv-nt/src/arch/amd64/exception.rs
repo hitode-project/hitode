@@ -256,6 +256,28 @@ impl Thread64 {
             }
             _ => return Ok(false),
         };
+        // Wine protects user pointers in Unix libraries with _setjmp. An
+        // access violation returns there after ordinary stack growth failed.
+        if code == ACCESS_VIOLATION && machine.abi == GuestAbi::SysV64 && self.unix_jump != 0 {
+            let mut buf = [0; 64];
+            machine
+                .vm
+                .memory
+                .read(std::mem::take(&mut self.unix_jump), &mut buf)
+                .map_err(|_| Failure {
+                    status: ACCESS_VIOLATION,
+                    exception: code,
+                })?;
+            for (i, bytes) in [3, 5, 12, 13, 14, 15, RSP]
+                .into_iter()
+                .zip(buf.as_chunks::<8>().0)
+            {
+                machine.state.regs[i] = u64::from_le_bytes(*bytes);
+            }
+            machine.state.rip = u64::from_le_bytes(buf[56..].try_into().unwrap());
+            machine.state.regs[0] = 1;
+            return Ok(true);
+        }
         let state = self.capture(&machine.state);
         let record = Record {
             code,

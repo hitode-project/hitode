@@ -295,6 +295,7 @@ pub(super) fn call(
         | "NtGetCurrentProcessorNumber"
         | "NtFlushProcessWriteBuffers"
         | "NtRaiseHardError" => {}
+        "NtGetNextThread" => f.handle(5)?,
         "NtDuplicateObject" => f.handle(3)?,
         "NtOpenProcess" | "NtOpenThread" => {
             f.handle(0)?;
@@ -325,6 +326,14 @@ pub(super) fn call(
         | "NtOpenSection" => {
             f.handle(0)?;
             f.attributes(2)?;
+            // The prefix's i386 wineboot populated KnownDlls with PE32 images.
+            // Let the native loader search the process's own system directory.
+            if name == "NtOpenDirectoryObject"
+                && let Some(path) = crate::object::Attributes::read(f.env, f.slots[2])?.name
+                && String::from_utf16_lossy(&path).eq_ignore_ascii_case(r"\KnownDlls")
+            {
+                return Err(status::OBJECT_NAME_NOT_FOUND.into());
+            }
             match name {
                 "NtCreateKey" => {
                     f.slots[4] = f.string(a[4], false)?;

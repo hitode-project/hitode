@@ -343,11 +343,14 @@ impl ApiSetHost {
 /// it.
 /// apisetschema.dll's `.apiset` section, when it holds a version 6 map.
 fn api_set_map(dll: &[u8]) -> Result<&[u8], Error> {
-    let invalid = || Error::Context("apisetschema.dll holds no API set map".into());
     let pe =
         Pe::parse(dll).map_err(|error| Error::Context(format!("apisetschema.dll: {error}")))?;
-    let section = pe
-        .sections
+    api_set_section(dll, &pe.sections)
+}
+
+fn api_set_section<'a>(dll: &'a [u8], sections: &[adv_pe::Section]) -> Result<&'a [u8], Error> {
+    let invalid = || Error::Context("apisetschema.dll holds no API set map".into());
+    let section = sections
         .iter()
         .find(|section| section.name == ".apiset")
         .ok_or_else(invalid)?;

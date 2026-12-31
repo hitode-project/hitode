@@ -4,6 +4,8 @@
 
 mod bridge;
 pub use bridge::Call;
+mod printf;
+pub use printf::{snprintf, string};
 
 /// An asynchronous dispatcher interrupting Unix code must leave these bytes
 /// immediately below the interrupted RSP intact. A synchronous call may use them.

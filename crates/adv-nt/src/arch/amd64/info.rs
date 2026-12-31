@@ -28,7 +28,6 @@ pub(super) fn service(
     a: &[u64],
 ) -> Result<(), Error> {
     let name = SYSCALLS[number].0;
-    let (handle, class) = (a[0] as u32, a[1] as u32);
     let shared =
         |process: &mut Process64, env: &mut Env<'_>, mem: &mut SparseMemory| match bridge::call(
             process, env, mem, number, a,
@@ -57,6 +56,7 @@ pub(super) fn service(
     if name == "NtQuerySystemTime" {
         return Ok(process.write_guest(mem, a[0], &env.sys.clock.system_time().to_le_bytes())?);
     }
+    let (handle, class) = (a[0] as u32, a[1] as u32);
     if name == "NtQuerySystemInformation" {
         let mut data = [0u8; 64];
         let size = match handle {
@@ -86,7 +86,7 @@ pub(super) fn service(
                 }
                 a[2] as u32 as usize
             }
-            2 | 8 | 23 | 28 | 35 | 44 | 58 | 102 | 103 => return shared(process, env, mem),
+            2 | 8 | 23 | 28 | 35 | 44 | 58 | 102 | 103 | 1000 => return shared(process, env, mem),
             _ => return Err(status::INVALID_INFO_CLASS.into()),
         };
         return result(process, mem, a[1], a[2] as u32, a[3], &data[..size]);
@@ -137,6 +137,31 @@ pub(super) fn service(
     }
     let mut data = [0; 48];
     let size = match name {
+        "NtQueryInformationProcess" if class == 37 => {
+            resolve_process(env, process.pid, handle)?;
+            let base = process.image_base;
+            let view = process
+                .images
+                .view(base)
+                .ok_or(status::INVALID_IMAGE_FORMAT)?;
+            let nt = base.0 + u64::from(word(mem, base.0 + 0x3c)?);
+            let headers = read::<112>(mem, nt)?;
+            let optional = &headers[24..];
+            let mut image = [0; 64];
+            image[..8].copy_from_slice(&view.entry.0.to_le_bytes());
+            image[16..24].copy_from_slice(&view.stack_reserve.to_le_bytes());
+            image[24..32].copy_from_slice(&view.stack_commit.to_le_bytes());
+            image[32..34].copy_from_slice(&view.subsystem.to_le_bytes());
+            image[36..38].copy_from_slice(&optional[50..52]); // Subsystem minor, major
+            image[38..40].copy_from_slice(&optional[48..50]);
+            image[40..44].copy_from_slice(&optional[40..44]); // OS major, minor
+            image[44..46].copy_from_slice(&headers[22..24]);
+            image[46..48].copy_from_slice(&optional[70..72]);
+            image[48..50].copy_from_slice(&headers[4..6]);
+            image[50] = u8::from(optional[4..8] != [0; 4]);
+            image[60..64].copy_from_slice(&optional[64..68]);
+            return result(process, mem, at, len, a[4], &image);
+        }
         "NtQueryInformationProcess" if matches!(class, 0 | 7 | 21 | 26) => {
             let r = env.request(&mut GetProcessInfoRequest {
                 handle,

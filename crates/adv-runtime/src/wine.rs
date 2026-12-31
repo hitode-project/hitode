@@ -512,6 +512,13 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
         // win32u numbers monitors from 1, and the driver reports one.
         monitor: 1,
         window: |ext, objects, hwnd, windowed_reset| {
+            use adv_nt::dispatch::amd64::win32k;
+            if ext
+                .try_get::<win32k::Desktop>()
+                .is_some_and(|desktop| desktop.0 == hwnd)
+            {
+                return Some(ext.get::<win32k::Display>().size);
+            }
             if let Some(saved) = windowed_reset
                 .and_then(|owner| ext.try_get::<D3d9Fullscreen>()?.0.get(&owner))
                 .filter(|saved| saved.hwnd == hwnd && saved.needs_restore(ext))

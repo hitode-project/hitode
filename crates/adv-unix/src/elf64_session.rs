@@ -63,7 +63,7 @@ struct Template {
 #[derive(Default)]
 pub struct Elf64Session {
     modules: BTreeMap<String, GuestVa>,
-    unix_tables: BTreeMap<String, GuestVa>,
+    symbols: BTreeMap<GuestVa, BTreeMap<Vec<u8>, GuestVa>>,
     exports: BTreeMap<Vec<u8>, Definition>,
     templates: Vec<Template>,
     alignment: u64,
@@ -73,10 +73,17 @@ impl Elf64Session {
     /// Each Wine Unix library exports the same symbol. Retain the defining
     /// object as well as its process-wide ELF symbol resolution order.
     pub fn unix_tables(&self) -> impl Iterator<Item = (&str, GuestVa)> {
-        self.unix_tables
-            .iter()
-            .map(|(name, &table)| (name.as_str(), table))
+        self.modules.iter().filter_map(|(name, &base)| {
+            self.symbol(base, b"__wine_unix_call_funcs")
+                .map(|table| (name.as_str(), table))
+        })
     }
+
+    /// Look up an address in a particular ELF object, as for dlsym(handle, name).
+    pub fn symbol(&self, base: GuestVa, name: &[u8]) -> Option<GuestVa> {
+        self.symbols.get(&base)?.get(name).copied()
+    }
+
     /// Supply a process-owned entry for imports of subsequently loaded objects.
     pub fn define(&mut self, name: &[u8], entry: GuestVa) {
         self.exports
@@ -98,13 +105,56 @@ impl Elf64Session {
         name: &str,
         file: &[u8],
         placement: Placement,
-        mut lookup: impl FnMut(Symbol<'_>) -> Option<Definition>,
+        lookup: impl FnMut(Symbol<'_>) -> Option<Definition>,
     ) -> Result<GuestVa, LoadError> {
         if let Some(&bias) = self.modules.get(name) {
             return Ok(bias);
         }
-        let vm = &mut machine.vm;
+        self.load_image(machine, name, elf64_image::load(file)?, placement, lookup)
+    }
+
+    /// Resolve undefined imports through per-symbol SysV thunks. The guest
+    /// objects already loaded retain priority over the host adapters.
+    pub fn load_unixlib<C: Cpu64>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        name: &str,
+        file: &[u8],
+        thunks: &mut std::collections::HashMap<u64, String>,
+    ) -> Result<GuestVa, LoadError> {
+        if let Some(&base) = self.modules.get(name) {
+            return Ok(base);
+        }
         let image = elf64_image::load(file)?;
+        let undefined: Vec<_> = image
+            .symbols
+            .iter()
+            .filter(|s| s.section == 0 && s.binding == 1 && !self.exports.contains_key(s.name))
+            .map(|s| s.name)
+            .collect();
+        let mut imports = BTreeMap::new();
+        if !undefined.is_empty() {
+            let base = machine.vm.install_thunks(&vec![0; undefined.len()])?;
+            for (i, symbol) in undefined.into_iter().enumerate() {
+                let at = base.0 + i as u64 * 2;
+                imports.insert(symbol, Definition::Address(at));
+                thunks.insert(at, String::from_utf8_lossy(symbol).into_owned());
+            }
+        }
+        self.load_image(machine, name, image, Placement::ApertureTopDown, |s| {
+            imports.get(s.name).copied()
+        })
+    }
+
+    fn load_image<C: Cpu64>(
+        &mut self,
+        machine: &mut Machine64<C>,
+        name: &str,
+        image: elf64_image::Image<'_>,
+        placement: Placement,
+        mut lookup: impl FnMut(Symbol<'_>) -> Option<Definition>,
+    ) -> Result<GuestVa, LoadError> {
+        let vm = &mut machine.vm;
         if image.symbols.iter().any(|s| s.kind == 10) {
             return Err(Error::Invalid("unsupported GNU IFUNC").into());
         }
@@ -217,15 +267,14 @@ impl Elf64Session {
             machine.vm.unmap(bias)?;
             return Err(error);
         }
-        if let Some((_, Definition::Address(address))) = exports
-            .iter()
-            .find(|(name, _)| name == b"__wine_unix_call_funcs")
-        {
-            self.unix_tables.insert(name.to_owned(), GuestVa(*address));
-        }
+        let mut symbols = BTreeMap::new();
         for (name, definition) in exports {
+            if let Definition::Address(addr) = definition {
+                symbols.insert(name.clone(), GuestVa(addr));
+            }
             self.exports.entry(name).or_insert(definition);
         }
+        self.symbols.insert(bias, symbols);
         self.modules.insert(name.to_owned(), bias);
         Ok(bias)
     }

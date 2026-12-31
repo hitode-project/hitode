@@ -33,6 +33,7 @@ pub struct Process64 {
     pub images: Images64,
     pub image_base: GuestVa,
     pub pid: u32,
+    pub(crate) loader: Option<(GuestVa, GuestVa)>,
     pub(crate) views: BTreeMap<GuestVa, crate::dispatch::amd64::section::View>,
     pub(crate) unix_tables: BTreeMap<GuestVa, GuestVa>,
     pub(crate) unix_names: BTreeMap<String, GuestVa>,
@@ -54,6 +55,7 @@ pub struct Thread64 {
     space: u64,
     pub stack: Stack64,
     pub debug: [u64; 6],
+    pub unix_jump: u64,
     pub xstate: Vec<u8>,
     pub(crate) x87: X87State,
     pub(crate) frames: Vec<Continuation>,
@@ -100,7 +102,7 @@ impl Process64 {
         let (placement, size) = if wow64 {
             (Placement::BottomUp, PAGE * 2)
         } else {
-            (Placement::ApertureTopDown, PAGE)
+            (Placement::ApertureTopDown, 3 * PAGE)
         };
         let peb = vm
             .allocate(placement, size)
@@ -125,7 +127,10 @@ impl Process64 {
                 _ => continue,
             };
             let bytes = value.to_le_bytes();
-            let width = if guest == peb::IMAGE_BASE_ADDRESS {
+            let width = if matches!(
+                guest,
+                peb::IMAGE_BASE_ADDRESS | peb::ACTIVE_PROCESS_AFFINITY_MASK
+            ) {
                 8
             } else {
                 4
@@ -141,18 +146,59 @@ impl Process64 {
                     .map_err(|_| status::ACCESS_VIOLATION)?;
             }
         }
+        for (offset, size) in [
+            (0xc8, 0x10_0000u64),
+            (0xd0, 0x1_0000),
+            (0xd8, 0x1_0000),
+            (0xe0, 0x1000),
+        ] {
+            vm.memory
+                .write(peb.0 + offset, &size.to_le_bytes())
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+        }
         Ok(Self {
             peb,
             peb32,
             images,
             image_base,
             pid,
+            loader: None,
             views: BTreeMap::new(),
             unix_tables: BTreeMap::new(),
             unix_names: BTreeMap::new(),
             private: BTreeMap::new(),
             space: vm.memory.id(),
         })
+    }
+
+    pub fn install_loader(
+        &mut self,
+        vm: &mut Vm64,
+        loader: GuestVa,
+        start: GuestVa,
+        dll: &[u8],
+    ) -> Result<(), String> {
+        self.loader = Some((loader, start));
+        let pe = adv_pe::Pe64Headers::parse(dll).map_err(|e| e.to_string())?;
+        let map = super::api_set_section(dll, &pe.sections).map_err(|e| e.to_string())?;
+        let size = map.len() as u64;
+        let base = vm
+            .allocate(Placement::ApertureTopDown, size)
+            .map_err(|e| format!("{e:?}"))?;
+        vm.memory
+            .write(base.0, map)
+            .and_then(|_| {
+                vm.protect(
+                    base,
+                    size,
+                    adv_machine::amd64::Permissions {
+                        write: false,
+                        ..adv_machine::amd64::RW
+                    },
+                )
+            })
+            .and_then(|_| vm.memory.write(self.peb.0 + 0x68, &base.0.to_le_bytes()))
+            .map_err(|e| format!("ApiSetMap: {e:?}"))
     }
 
     /// Start at the mapped entry with a return thunk and four home slots.
@@ -162,7 +208,7 @@ impl Process64 {
         tid: u32,
         return_to: GuestVa,
     ) -> Result<Thread64, MemoryError> {
-        let (state, thread) = self.prepare_thread(
+        let (mut state, thread) = self.prepare_thread(
             &mut machine.vm,
             tid,
             return_to,
@@ -170,6 +216,9 @@ impl Process64 {
             0,
             adv_machine::amd64::USER_END,
         )?;
+        if let Some((loader, start)) = self.loader {
+            thread.initialize_loader(&mut machine.vm, &mut state, loader, start, self.peb.0)?;
+        }
         machine.state = state;
         Ok(thread)
     }
@@ -207,6 +256,13 @@ impl Process64 {
         } else {
             commit
         };
+        // Wine's signal_start_thread clears the 15 pages below the
+        // CONTEXT in one ascending REP STOS, past a single guard page.
+        let commit = if self.loader.is_some() {
+            commit.max(16 * PAGE)
+        } else {
+            commit
+        };
         let reserve = if reserve == 0 {
             image.stack_reserve
         } else {
@@ -227,7 +283,7 @@ impl Process64 {
             let teb = if self.peb32.is_some() {
                 vm.allocate(Placement::BottomUp, 3 * PAGE)?
             } else {
-                vm.allocate(Placement::ApertureTopDown, 2 * PAGE)?
+                vm.allocate(Placement::ApertureTopDown, 4 * PAGE)?
             };
             allocations.push(teb);
             let teb32 = self.peb32.map(|_| GuestVa(teb.0 + 2 * PAGE));
@@ -252,7 +308,7 @@ impl Process64 {
             }
             let tls = &self.images.templates;
             let mut vector = 0;
-            if !tls.is_empty() {
+            if self.loader.is_none() && !tls.is_empty() {
                 let slots = vm.allocate(Placement::ApertureTopDown, tls.len() as u64 * 8)?;
                 allocations.push(slots);
                 vector = slots.0;
@@ -273,6 +329,11 @@ impl Process64 {
                 (0x48, u64::from(tid)),
                 (0x58, vector),
                 (0x60, self.peb.0),
+                (0x298, teb.0 + 0x298), // ActivationContextStack.FrameListCache
+                (0x2a0, teb.0 + 0x298),
+                (0x2c8, teb.0 + 0x290),
+                (0x1258, u64::from(super::STATIC_UNICODE_BUFFER_SIZE) << 16),
+                (0x1260, teb.0 + 0x1268),
                 (0x1478, stack.bottom.0 - PAGE),
             ] {
                 vm.memory.write(teb.0 + offset, &value.to_le_bytes())?;
@@ -292,6 +353,7 @@ impl Process64 {
                     space: self.space,
                     stack,
                     debug: [0; 6],
+                    unix_jump: 0,
                     xstate: Vec::new(),
                     x87: X87State::default(),
                     frames: Vec::new(),
@@ -309,6 +371,29 @@ impl Process64 {
 }
 
 impl Thread64 {
+    /// Wine enters LdrInitializeThunk with the context NtContinue will restore.
+    pub(crate) fn initialize_loader(
+        &self,
+        vm: &mut Vm64,
+        state: &mut Amd64State,
+        loader: GuestVa,
+        start: GuestVa,
+        argument: u64,
+    ) -> Result<(), MemoryError> {
+        use crate::context::amd64::{self, CONTEXT_ALL};
+        let mut initial = self.capture(state);
+        initial.regs[1] = state.rip;
+        initial.regs[2] = argument;
+        initial.rip = start.0;
+        let context = (state.regs[RSP] - amd64::SIZE as u64) & !15;
+        vm.memory
+            .write(context, &amd64::encode(&initial, CONTEXT_ALL).unwrap())?;
+        state.rip = loader.0;
+        state.regs[1] = context;
+        state.regs[RSP] = context - 40;
+        Ok(())
+    }
+
     /// Drop the stack, TEB, static TLS vector and all its per-image blocks.
     pub fn retire<C>(mut self, machine: &mut Machine64<C>) -> Result<(), MemoryError> {
         self.release(machine)
@@ -368,6 +453,7 @@ pub(crate) mod tests {
             images: Images64::default(),
             image_base: GuestVa(0),
             pid: 1,
+            loader: None,
             views: BTreeMap::new(),
             unix_tables: BTreeMap::new(),
             unix_names: BTreeMap::new(),
@@ -406,6 +492,7 @@ pub(crate) mod tests {
                 top: GuestVa(base + GRANULE),
             },
             debug: [0; 6],
+            unix_jump: 0,
             xstate: Vec::new(),
             x87: X87State::default(),
             frames: Vec::new(),

@@ -121,18 +121,35 @@ pub(super) fn memory_service(
                 .ok_or(0xc000_0135u32)?;
             return process.write_guest(&mut machine.vm.memory, r9, &table.0.to_le_bytes());
         }
-        if r8 as u32 != 0 {
-            return Err(status::INVALID_INFO_CLASS);
-        }
         let (length, returned) = (a[4], a[5]);
-        if length < 48 {
-            return Err(status::INFO_LENGTH_MISMATCH);
-        }
-        let info = process.nt_query_virtual_memory(&machine.vm, rdx)?.encode();
+        let mut info = [0; 48];
+        let size = match r8 as u32 {
+            0 => {
+                if length < 48 {
+                    return Err(status::INFO_LENGTH_MISMATCH);
+                }
+                info = process.nt_query_virtual_memory(&machine.vm, rdx)?.encode();
+                48
+            }
+            6 => {
+                // MemoryImageInformation
+                if length < 24 {
+                    return Err(status::INFO_LENGTH_MISMATCH);
+                }
+                let (base, end) = machine.vm.region(GuestVa(rdx));
+                let base = base
+                    .filter(|&base| process.images.view(base).is_some())
+                    .ok_or(status::INVALID_ADDRESS)?;
+                info[..8].copy_from_slice(&base.0.to_le_bytes());
+                info[8..16].copy_from_slice(&(end.0 - base.0).to_le_bytes());
+                24
+            }
+            _ => return Err(status::INVALID_INFO_CLASS),
+        };
         let memory = &mut machine.vm.memory;
-        process.write_guest(memory, r9, &info)?;
+        process.write_guest(memory, r9, &info[..size])?;
         if returned != 0 {
-            process.write_guest(memory, returned, &(info.len() as u64).to_le_bytes())?;
+            process.write_guest(memory, returned, &(size as u64).to_le_bytes())?;
         }
         return Ok(());
     }

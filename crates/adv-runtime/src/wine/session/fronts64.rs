@@ -60,15 +60,22 @@ impl SessionOptions {
 #[derive(Default)]
 pub(super) struct Fronts {
     pub imports: Vec<ImportModule>,
+    pub modules: PathBuf,
+    pub identities: PathBuf,
+    pub symbols: HashMap<u64, String>,
+    pub comparators: HashMap<u64, GuestVa>,
     pub ntdll: BTreeMap<String, GuestVa>,
     pub(super) direct: BTreeMap<u64, GuestVa>,
     /// DirectX methods and exports by the address of their trap.
     pub(super) dx: HashMap<u64, thunks::Front>,
     pub(super) bindings: BTreeMap<(String, String), GuestVa>,
     pub unix: GuestVa,
+    pub syscall: GuestVa,
     pub returned: GuestVa,
     pub register: GuestVa,
     pub callback: GuestVa,
+    pub once: GuestVa,
+    pub locks: HashMap<u64, (usize, u32)>,
 }
 
 pub(super) struct Workers {
@@ -263,6 +270,59 @@ impl Session64 {
         .map_err(|e| format!("Unix call: {e:?}"))?;
         self.threads[self.current].unix.push((call, None));
         Ok(())
+    }
+
+    pub(super) fn bind_image(
+        &mut self,
+        base: GuestVa,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if path.parent() != Some(&self.fronts.modules) {
+            return Ok(());
+        }
+        let module = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let dx = is_front(&module);
+        if !dx
+            && !matches!(
+                module.as_str(),
+                "msvcrt.dll" | "ucrtbase.dll" | "ntdll.dll" | "kernel32.dll" | "kernelbase.dll"
+            )
+        {
+            return Ok(());
+        }
+        let table = self.fronts.identities.join(format!("{module}.tsv"));
+        let exports = adv_nt::image64::exports(&table, bytes, |name| {
+            if dx {
+                adv_dx::win64::lookup(&module, name).is_some()
+            } else {
+                !answers_differently(&module, name) && direct::lookup(name).is_some()
+            }
+        })
+        .map_err(|e| format!("{module}: {e}"))?;
+        let mut bindings = Vec::new();
+        for (name, slot, rva) in exports {
+            let original = GuestVa(base.0 + u64::from(rva));
+            let target = if dx {
+                let Some(target) = self.win64_import(&module, &name, None)? else {
+                    continue;
+                };
+                target
+            } else {
+                let body = direct::lookup(&name).unwrap();
+                self.register_direct(self.fronts.direct.len() as u32, body, original)
+                    .map_err(|e| format!("{module}!{name}: {e:?}"))?
+            };
+            bindings.push((slot, target));
+        }
+        self.process
+            .images
+            .bind_exports(&mut self.machine.vm, base, &bindings)
+            .map_err(|e| format!("{module}: {e:?}"))
     }
 
     /// Bind supported imports, retaining executable Wine entries for body declines.
@@ -518,6 +578,36 @@ impl Session64 {
         if self.fronts.dx.contains_key(&entry) {
             self.machine.state.rip = entry;
             self.run_front(entry, None)?;
+            return Ok(true);
+        }
+        if entry == self.fronts.once.0 {
+            let m = &mut self.machine;
+            let mut ptr = [0; 8];
+            m.vm.memory
+                .read(m.state.regs[4], &mut ptr)
+                .and_then(|_| {
+                    m.vm.memory
+                        .write(u64::from_le_bytes(ptr), &2u32.to_le_bytes())
+                })
+                .map_err(|e| format!("pthread_once: {e:?}"))?;
+            m.state.regs[4] += 8;
+            m.state.regs[0] = 0;
+            return Ok(true);
+        }
+        if let Some(&target) = self.fronts.comparators.get(&entry) {
+            let call = adv_unix::sysv64::Call::enter(
+                &mut self.machine,
+                target,
+                self.fronts.returned,
+                &[adv_unix::sysv64::Class::Integer; 2],
+                false,
+            )
+            .map_err(|e| format!("qsort comparator: {e:?}"))?;
+            self.threads[self.current].unix.push((call, None));
+            return Ok(true);
+        }
+        if self.fronts.symbols.contains_key(&entry) {
+            self.unix_import(entry)?;
             return Ok(true);
         }
         self.machine.dispatch_host_call(id)

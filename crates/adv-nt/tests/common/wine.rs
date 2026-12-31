@@ -13,7 +13,11 @@ pub fn dist() -> PathBuf {
         .expect("ADV_WINE_DIST is not set: Wine tests need an installation (docs/building.md)");
     for required in [
         "lib/wine/i386-windows/ntdll.dll",
-        "lib/wine/i386-windows/LunaHook32.dll",
+        if dist.join("lib/wine/x86_64-windows/ntdll.dll").is_file() {
+            "lib/wine/x86_64-windows/apisetschema.dll"
+        } else {
+            "lib/wine/i386-windows/LunaHook32.dll"
+        },
         "lib/wine/i386-unix/win32u.so",
         "share/hitode/identity/ntdll.dll.tsv",
         "share/hitode/prefix/system.reg",

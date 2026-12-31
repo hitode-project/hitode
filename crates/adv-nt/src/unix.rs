@@ -231,7 +231,7 @@ fn forward(env: &mut Env<'_>, request: u32) -> Result<u32, String> {
 }
 
 /// Native __server_request_info aligns the reply pointer and uses two
-/// 64-bit fields per vector. The request and reply wire format is shared.
+/// fields per vector (an aligned pointer and a 32-bit data size). The request and reply wire format is shared.
 pub fn call64(
     env: &mut Env<'_>,
     mem: &mut adv_machine::amd64::SparseMemory,
@@ -256,6 +256,9 @@ pub fn call64(
         Ok::<_, u32>(bytes)
     };
     match code {
+        // No Unix frame. STATUS_UNSUCCESSFUL tells virtual_unwind to use
+        // RtlVirtualUnwind2 for the PE frame (including leaf functions).
+        1 => Ok(0xc000_0001),
         WINE_DBG_WRITE => {
             let ptr = u64::from_le_bytes(read(mem, args)?);
             let len = u32::from_le_bytes(read(mem, args + 8)?);
@@ -277,7 +280,7 @@ pub fn call64(
             for i in 0..u64::from(count) {
                 let ptr = start + 16 + i * 16;
                 let addr = u64::from_le_bytes(read(mem, ptr)?);
-                let len = u64::from_le_bytes(read(mem, ptr + 8)?);
+                let len = u32::from_le_bytes(read(mem, ptr + 8)?);
                 data.push(if len != 0 {
                     buffer(addr, len as usize)?
                 } else {
@@ -299,6 +302,13 @@ pub fn call64(
             if fixed[..4] == [0; 4] {
                 use crate::dispatch::amd64::win32k::window_owner;
                 match request {
+                    Some(&"get_desktop_window") => {
+                        let hwnd = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
+                        if hwnd != 0 {
+                            env.ext
+                                .insert(crate::dispatch::amd64::win32k::Desktop(hwnd));
+                        }
+                    }
                     Some(&"create_window") => window_owner(
                         env,
                         u32::from_le_bytes(fixed[8..12].try_into().unwrap()),
