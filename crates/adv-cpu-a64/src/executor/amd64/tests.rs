@@ -3442,23 +3442,36 @@ fn promoted_mmx_conversion_loop_matches_the_interpreter() {
 // spec: A64-CTL-13, A64-AMD64-1, A64-MEM-5
 #[test]
 fn overflow_relocates_a_blocked_amd64_cache_and_preserves_fault_recovery() {
-    let mut e = executor(&[
-        0x48, 0x83, 0xc0, 0x01, // add rax, 1
-        0x48, 0x8b, 0x19, // mov rbx, [rcx]
-        0x90, // nop
-    ]);
-    e.state.regs[1] = DATA;
-    e.memory.write(DATA, &0x1234_5678u64.to_le_bytes()).unwrap();
-    assert_eq!(e.dispatch(1), None);
-    assert!(e.code.native.completed);
-    assert_eq!(e.state.regs[0], 1);
-
-    let initial_len = e.code.native.cache_mut().unwrap().len();
-    let initial_base = e.code.native.cache_mut().unwrap().base();
+    let start = || {
+        let mut e = executor(&[
+            0x48, 0x83, 0xc0, 0x01, // add rax, 1
+            0x48, 0x8b, 0x19, // mov rbx, [rcx]
+            0x90, // nop
+        ]);
+        e.state.regs[1] = DATA;
+        e.memory.write(DATA, &0x1234_5678u64.to_le_bytes()).unwrap();
+        assert_eq!(e.dispatch(1), None);
+        assert!(e.code.native.completed);
+        assert_eq!(e.state.regs[0], 1);
+        e
+    };
     // Block in-place growth with an adjacent pool lease, mirroring a long-lived
-    // sibling process occupying the next slot in the shared prepared pool.
-    let _blocker = crate::cache::CodeCache::with_limit(initial_len, initial_len, initial_len)
-        .expect("adjacent pool lease");
+    // sibling process occupying the next slot in the shared prepared pool. A
+    // lease takes the first hole, which other tests may leave anywhere, so keep
+    // each pair that is apart and try the next place.
+    let mut apart = Vec::new();
+    let (mut e, initial_len, initial_base, _blocker) = loop {
+        let mut e = start();
+        let cache = e.code.native.cache_mut().unwrap();
+        let (len, base) = (cache.len(), cache.base());
+        let blocker = crate::cache::CodeCache::with_limit(len, len, len).expect("pool lease");
+        if blocker.base() == base + len {
+            break (e, len, base, blocker);
+        }
+        apart.push((e, blocker));
+        assert!(apart.len() < 16);
+    };
+    drop(apart);
 
     // Exhaust the current lease so the next placement must roll over.
     {
