@@ -265,6 +265,14 @@ impl Nt {
         self.sync_objects.raw(handle).is_some()
     }
 
+    pub(super) fn server_wait_poll_state(&self, handles: &[u64]) -> Option<(u64, bool)> {
+        self.sync_objects.server_wait_poll_state(handles)
+    }
+
+    pub(super) fn note_sync_global_change(&mut self) {
+        self.sync_objects.note_global_signal();
+    }
+
     pub(super) fn is_local_event(&self, handle: u64) -> bool {
         self.sync_objects.is_local_event(handle)
     }
@@ -400,6 +408,7 @@ impl Nt {
             let status = client.close_handle(raw).map_err(|e| e.to_string())?;
             if status & 0x8000_0000 == 0 {
                 self.sync_objects.remove(handle);
+                self.sync_objects.note_global_signal();
             }
             return Ok(status);
         }

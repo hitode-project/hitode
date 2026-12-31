@@ -539,7 +539,7 @@ The host reads parents and styles first. It skips layout, font and control queri
 
 ### WINE-AUD-3 Period waits
 
-**Rule**: A stream's timer loop MUST wait on the machine clock and signal its event each period. Releasing the stream MUST end its timer thread. The default device period MUST be 20 ms, so clients that queue three periods hold 60 ms across host callback bursts.
+**Rule**: A stream's timer loop MUST wait on the machine clock and signal its event each period. Stopping playback MUST leave the event timer running without consuming more samples, while releasing the stream MUST end its timer thread. The default device period MUST be 20 ms, so clients that queue three periods hold 60 ms across host callback bursts.
 **Verification**: Test
 
 ### WINE-AUD-4 Session output

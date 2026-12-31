@@ -76,6 +76,8 @@ pub(super) struct PendingWait {
     pub wait_all: bool,
     pub alertable: bool,
     pub deadline: Option<Instant>,
+    pub server_poll_token: Option<u64>,
+    pub server_poll_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +124,11 @@ pub(super) enum ThreadStatus {
         wait: PendingWait,
         wake_mask: u32,
         tid: u32,
+    },
+    /// Cooperatively waiting on a DXGI swap-chain pacing deadline; RIP stays on
+    /// the Present thunk so the call retries once `until` elapses.
+    WaitingModern {
+        until: Instant,
     },
     Exited(u32),
 }
@@ -548,7 +555,9 @@ impl ThreadTable {
                 continue;
             }
             let d = match &slot.status {
-                ThreadStatus::Sleeping { until, .. } => Some(*until),
+                ThreadStatus::Sleeping { until, .. } | ThreadStatus::WaitingModern { until } => {
+                    Some(*until)
+                }
                 ThreadStatus::Waiting(w) => w.deadline,
                 ThreadStatus::WaitingMsgWait { wait, .. } => wait.deadline,
                 ThreadStatus::WaitingKeyed { deadline, .. }
@@ -633,6 +642,10 @@ impl ThreadTable {
                         slot.status = ThreadStatus::Ready;
                         woke = true;
                     }
+                }
+                ThreadStatus::WaitingModern { until } if now >= *until => {
+                    slot.status = ThreadStatus::Ready;
+                    woke = true;
                 }
                 _ => {}
             }

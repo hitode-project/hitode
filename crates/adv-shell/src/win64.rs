@@ -348,6 +348,8 @@ fn run_wine_session(
     if !options.headless {
         return run_wine_windowed(options, exe, &dist, &prefix, limit, _audio);
     }
+    // HOST-SES-13 also applies to the headless execution owner.
+    let _execution = adv_sync::interactive::enter(adv_sync::interactive::Role::Execution);
     let auto_host = wine64_minimal_host(options);
     let (res, frame) = run_wine_with_options(
         exe,
@@ -510,6 +512,8 @@ fn run_wine_windowed(
     let worker = std::thread::Builder::new()
         .name("win64-wine".into())
         .spawn(move || {
+            // The Wine64 worker owns guest execution, including software decoding.
+            let _execution = adv_sync::interactive::enter(adv_sync::interactive::Role::Execution);
             let wake_cb = completion.1.clone();
             let _completion = completion;
             let display_gpu = match startup.start() {

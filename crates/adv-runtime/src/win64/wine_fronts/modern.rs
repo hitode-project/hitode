@@ -107,6 +107,14 @@ struct StagedBuf {
     heap: bool,
 }
 
+/// Result of a cooperative modern-graphics dispatch: either the call completed
+/// with a Win64 return value or it needs the caller thread to yield until the
+/// swap-chain pacing deadline expires and retry.
+pub(in crate::win64) enum ModernOutcome {
+    Return(u64),
+    YieldUntil(std::time::Instant),
+}
+
 pub(super) struct Runtime {
     machine: Machine<JitCpu>,
     wake: adv_sync::WakeEvent,
@@ -123,6 +131,8 @@ pub(super) struct Runtime {
     caller: Option<String>,
     wait_deadline: Option<std::time::Instant>,
     host_closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    allow_yield: bool,
+    yield_until: Option<std::time::Instant>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -322,6 +332,8 @@ impl Runtime {
             caller: None,
             wait_deadline: None,
             host_closed: None,
+            allow_yield: false,
+            yield_until: None,
         })
     }
 
@@ -382,6 +394,28 @@ impl Runtime {
     }
 
     fn invoke(&mut self, face: &str, method: &str, args: Vec<u32>) -> Result<u64, String> {
+        match self.invoke_inner(face, method, args, false)? {
+            ModernOutcome::Return(v) => Ok(v),
+            ModernOutcome::YieldUntil(_) => unreachable!("non-yielding invoke returned YieldUntil"),
+        }
+    }
+
+    fn invoke_yielding(
+        &mut self,
+        face: &str,
+        method: &str,
+        args: Vec<u32>,
+    ) -> Result<ModernOutcome, String> {
+        self.invoke_inner(face, method, args, self.allow_yield)
+    }
+
+    fn invoke_inner(
+        &mut self,
+        face: &str,
+        method: &str,
+        args: Vec<u32>,
+        cooperative_wait: bool,
+    ) -> Result<ModernOutcome, String> {
         let dll = face_dll(face);
         let name = if face.is_empty() {
             method.to_owned()
@@ -419,9 +453,11 @@ impl Runtime {
                             .visit_context(None, |env| then(env, Resume::Returned(n)))?;
                         continue;
                     }
-                    return Ok(n.into());
+                    return Ok(ModernOutcome::Return(n.into()));
                 }
-                Outcome::ReturnF32(v) if continuations.is_empty() => return Ok(v.to_bits().into()),
+                Outcome::ReturnF32(v) if continuations.is_empty() => {
+                    return Ok(ModernOutcome::Return(v.to_bits().into()));
+                }
                 Outcome::Fail(e) => return Err(e),
                 Outcome::Call {
                     target, args, then, ..
@@ -457,7 +493,7 @@ impl Runtime {
                         .as_ref()
                         .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
                     {
-                        return Ok(0);
+                        return Ok(ModernOutcome::Return(0));
                     }
                     if self
                         .wait_deadline
@@ -475,8 +511,21 @@ impl Runtime {
                         adv_machine::Wait::Until(deadline) => {
                             let now = self.machine.sys.clock.now_us();
                             if deadline > now {
-                                let wait_us = (deadline - now).min(16_000);
-                                std::thread::sleep(std::time::Duration::from_micros(wait_us));
+                                let wait_us = deadline - now;
+                                if cooperative_wait && continuations.is_empty() {
+                                    // Yield only this guest thread until the pacing deadline so
+                                    // runnable worker threads, audio periods, and host input keep
+                                    // running on the shared host thread instead of sleeping here.
+                                    return Ok(ModernOutcome::YieldUntil(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_micros(
+                                                wait_us.saturating_add(1),
+                                            ),
+                                    ));
+                                }
+                                std::thread::sleep(std::time::Duration::from_micros(
+                                    wait_us.min(16_000),
+                                ));
                             }
                             WakeReason::Timeout
                         }
@@ -2444,8 +2493,8 @@ impl Runtime {
                 if hwnd64 != 0 {
                     let _ = self.sync_window(f, hwnd64);
                 }
-                let hr = if method == "Present" {
-                    self.invoke(SWAP_CHAIN, method, vec![id, a[1] as u32, a[2] as u32])?
+                let outcome = if method == "Present" {
+                    self.invoke_yielding(SWAP_CHAIN, method, vec![id, a[1] as u32, a[2] as u32])?
                 } else {
                     if a[3] == 0 {
                         return Ok(POINTER);
@@ -2458,11 +2507,18 @@ impl Runtime {
                     let mut raw32 = [0u8; 16];
                     raw32[0..4].copy_from_slice(&raw64[0..4]);
                     self.machine.cpu.write(p + 64, &raw32).map_err(err)?;
-                    self.invoke(
+                    self.invoke_yielding(
                         SWAP_CHAIN,
                         method,
                         vec![id, a[1] as u32, a[2] as u32, p + 64],
                     )?
+                };
+                let hr = match outcome {
+                    ModernOutcome::Return(hr) => hr,
+                    ModernOutcome::YieldUntil(until) => {
+                        self.yield_until = Some(until);
+                        return Ok(0);
+                    }
                 };
                 if hr == 0 && (a[2] as u32 & 1) == 0 {
                     if f.native_present {
@@ -2698,6 +2754,7 @@ impl Fronts {
         self.modern_host_closed = closed;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::win64) fn modern_call(
         &mut self,
         m: &mut GuestAddressSpace,
@@ -2714,9 +2771,40 @@ impl Fronts {
         runtime.caller = caller.map(str::to_string);
         runtime.wait_deadline = self.modern_wait_deadline;
         runtime.host_closed = self.modern_host_closed.clone();
+        runtime.allow_yield = false;
+        runtime.yield_until = None;
         let result = runtime.call(self, m, face, method, a, xmm);
         self.modern = Some(runtime);
         result
+    }
+
+    pub(in crate::win64) fn modern_call_cooperative(
+        &mut self,
+        m: &mut GuestAddressSpace,
+        face: &str,
+        method: &str,
+        a: &[u64; 12],
+        xmm: &[u32; 4],
+        caller: Option<&str>,
+    ) -> Result<ModernOutcome, String> {
+        let mut runtime = match self.take_or_init_modern() {
+            Ok(rt) => rt,
+            Err(hr) => return Ok(ModernOutcome::Return(hr)),
+        };
+        runtime.caller = caller.map(str::to_string);
+        runtime.wait_deadline = self.modern_wait_deadline;
+        runtime.host_closed = self.modern_host_closed.clone();
+        runtime.allow_yield = true;
+        runtime.yield_until = None;
+        let result = runtime.call(self, m, face, method, a, xmm);
+        let yield_until = runtime.yield_until.take();
+        runtime.allow_yield = false;
+        self.modern = Some(runtime);
+        match (result, yield_until) {
+            (Ok(_), Some(until)) => Ok(ModernOutcome::YieldUntil(until)),
+            (Ok(hr), None) => Ok(ModernOutcome::Return(hr)),
+            (Err(e), _) => Err(e),
+        }
     }
 
     pub(super) fn modern_create_swap_chain(
@@ -3321,5 +3409,108 @@ mod tests {
             ),
             0
         );
+    }
+
+    // spec: EXEC-AMD64-73
+    #[test]
+    fn cooperative_present_yields_on_pacing_deadline_and_completes_on_retry() {
+        let (mut m, mut f) = fronts_with_memory(GuestAddressSpace::new_windowed(8192));
+        let rw = Permissions {
+            read: true,
+            write: true,
+            execute: false,
+        };
+        m.map_zeroed(0x2_0000, PAGE * 4, rw).unwrap();
+        let hwnd = f
+            .create_window(&mut m, &args(&[0, 0, 0, 0, 0, 0, 16, 12]))
+            .unwrap();
+        let mut dev_args = [0u64; 12];
+        dev_args[1] = 1; // D3D_DRIVER_TYPE_HARDWARE
+        dev_args[6] = 7; // D3D11_SDK_VERSION
+        dev_args[7] = 0x2_0000;
+        dev_args[8] = 0x2_0008;
+        dev_args[9] = 0x2_0010;
+        assert_eq!(
+            f.modern_call(&mut m, "", "D3D11CreateDevice", &dev_args, &[0; 4], None)
+                .unwrap(),
+            0
+        );
+        let device = read_u64(&m, 0x2_0000).unwrap();
+        let iid_factory = 0x2_0400;
+        m.write(iid_factory, &IID_IDXGIFACTORY1).unwrap();
+        let factory_out = 0x2_0420;
+        assert_eq!(
+            f.dxgi_call(
+                &mut m,
+                "CreateDXGIFactory1",
+                &args(&[iid_factory, factory_out]),
+            )
+            .unwrap(),
+            0
+        );
+        let factory = read_u64(&m, factory_out).unwrap();
+        let sc_desc = 0x2_0500;
+        m.write(sc_desc, &16u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 4, &12u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 8, &60u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 12, &1u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 16, &87u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 28, &1u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 36, &32u32.to_le_bytes()).unwrap();
+        m.write(sc_desc + 40, &1u32.to_le_bytes()).unwrap();
+        write_u64(&mut m, sc_desc + 48, hwnd).unwrap();
+        m.write(sc_desc + 56, &1u32.to_le_bytes()).unwrap();
+        let sc_out = 0x2_0580;
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                factory,
+                slot_index("IDXGIFactory7", "CreateSwapChain"),
+                &[device, sc_desc, sc_out],
+            ),
+            0
+        );
+        let swap_chain = read_u64(&m, sc_out).unwrap();
+        // Set frame latency to 1 so the second back-to-back vsync Present hits pacing.
+        let mut present_args = [0u64; 12];
+        present_args[0] = swap_chain;
+        present_args[1] = 1; // SyncInterval = 1
+        present_args[2] = 0; // Flags = 0
+
+        let mut yielded_until = None;
+        for _ in 0..8 {
+            match f
+                .modern_call_cooperative(
+                    &mut m,
+                    SWAP_CHAIN,
+                    "Present",
+                    &present_args,
+                    &[0; 4],
+                    None,
+                )
+                .unwrap()
+            {
+                ModernOutcome::Return(hr) => assert_eq!(hr, 0),
+                ModernOutcome::YieldUntil(until) => {
+                    yielded_until = Some(until);
+                    break;
+                }
+            }
+        }
+        let until = yielded_until.expect("back-to-back vsync Present must yield cooperatively");
+        let presented_before_retry = f.presented();
+        let wait = until.saturating_duration_since(std::time::Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        match f
+            .modern_call_cooperative(&mut m, SWAP_CHAIN, "Present", &present_args, &[0; 4], None)
+            .unwrap()
+        {
+            ModernOutcome::Return(hr) => assert_eq!(hr, 0),
+            ModernOutcome::YieldUntil(_) => panic!("retry after pacing deadline must complete"),
+        }
+        assert_eq!(f.presented(), presented_before_retry + 1);
     }
 }

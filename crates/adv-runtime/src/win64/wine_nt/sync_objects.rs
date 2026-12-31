@@ -37,6 +37,8 @@ struct LocalEvent {
 struct Object {
     raw: u32,
     kind: Kind,
+    shared: bool,
+    epoch: u64,
 }
 
 pub(super) struct Objects {
@@ -46,6 +48,8 @@ pub(super) struct Objects {
     local_event_aliases: HashMap<u64, u64>,
     closed_local_roots: std::collections::HashSet<u64>,
     next: u64,
+    next_epoch: u64,
+    global_epoch: u64,
 }
 impl Default for Objects {
     fn default() -> Self {
@@ -56,6 +60,8 @@ impl Default for Objects {
             local_event_aliases: HashMap::new(),
             closed_local_roots: std::collections::HashSet::new(),
             next: 0x7000_0000,
+            next_epoch: 1,
+            global_epoch: 1,
         }
     }
 }
@@ -144,14 +150,60 @@ impl Objects {
         );
         Some(handle)
     }
-    fn remember(&mut self, raw: u32, kind: Kind) -> Option<u64> {
+    fn remember(&mut self, raw: u32, kind: Kind, shared: bool) -> Option<u64> {
         if raw == 0 || self.next >= 0x8000_0000 {
             return None;
         }
         let handle = self.next;
         self.next += 4;
-        self.entries.insert(handle, Object { raw, kind });
+        self.entries.insert(
+            handle,
+            Object {
+                raw,
+                kind,
+                shared,
+                epoch: self.global_epoch,
+            },
+        );
         Some(handle)
+    }
+
+    pub(super) fn note_signal(&mut self, handle: u64) {
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        if let Some(obj) = self.entries.get_mut(&handle) {
+            if obj.shared {
+                self.global_epoch = self.next_epoch;
+            } else {
+                obj.epoch = self.next_epoch;
+            }
+        } else {
+            self.global_epoch = self.next_epoch;
+        }
+    }
+
+    pub(super) fn note_global_signal(&mut self) {
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        self.global_epoch = self.next_epoch;
+    }
+
+    /// Returns `(epoch_token, needs_periodic_poll)` when every handle in
+    /// `handles` is a server-backed sync object.
+    pub(super) fn server_wait_poll_state(&self, handles: &[u64]) -> Option<(u64, bool)> {
+        if handles.is_empty() {
+            return None;
+        }
+        let mut token = self.global_epoch;
+        let mut periodic = false;
+        for &h in handles {
+            let obj = self.entries.get(&h)?;
+            if obj.epoch > token {
+                token = obj.epoch;
+            }
+            if matches!(obj.kind, Kind::Timer | Kind::Pipe) {
+                periodic = true;
+            }
+        }
+        Some((token, periodic))
     }
     fn expect(&self, handle: u64, kind: Kind) -> Result<u32, u32> {
         self.entries
@@ -324,6 +376,7 @@ impl Nt {
         if let Ok(Some(Ok(_))) =
             client.inproc_operation(raw, 2, 2, adv_nt::ntsync::EVENT_SET, [0; 2])
         {
+            self.sync_objects.note_signal(handle);
             return true;
         }
         let mut request = EventOpRequest {
@@ -331,12 +384,17 @@ impl Nt {
             op: 1,
             ..Default::default()
         };
-        matches!(
+        let ok = matches!(
             client.call(&mut request, &[], &mut []),
             Ok(reply) if success(reply.header.error)
-        )
+        );
+        if ok {
+            self.sync_objects.note_signal(handle);
+        }
+        ok
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_sync(
         &mut self,
         m: &mut GuestAddressSpace,
@@ -345,6 +403,7 @@ impl Nt {
         code: u32,
         raw: u32,
         kind: Kind,
+        shared: bool,
     ) -> Result<u32, String> {
         if !success(code) {
             return Ok(code);
@@ -352,7 +411,7 @@ impl Nt {
         if raw == 0 {
             return Ok(status::INVALID_HANDLE);
         }
-        let Some(local) = self.sync_objects.remember(raw, kind) else {
+        let Some(local) = self.sync_objects.remember(raw, kind, shared) else {
             client.close_handle(raw).map_err(io_error)?;
             return Ok(status::NO_MEMORY);
         };
@@ -418,6 +477,7 @@ impl Nt {
             reply.header.error,
             reply.handle,
             Kind::Pipe,
+            true,
         )?;
         write_u32(m, a[3], code)?;
         if success(code) {
@@ -461,13 +521,22 @@ impl Nt {
                 attributes.name_bytes()
             };
             let access = a[1] as u32;
+            let shared = !create || attributes.name.is_some();
             macro_rules! open {
                 ($request:expr,$kind:expr) => {{
                     let mut request = $request;
                     let reply = client
                         .call(&mut request, &[&data], &mut [])
                         .map_err(io_error)?;
-                    self.publish_sync(m, client, a[0], reply.header.error, reply.handle, $kind)
+                    self.publish_sync(
+                        m,
+                        client,
+                        a[0],
+                        reply.header.error,
+                        reply.handle,
+                        $kind,
+                        shared,
+                    )
                 }};
             }
             return match name {
@@ -582,6 +651,7 @@ impl Nt {
                 {
                     return match res {
                         Ok(value) => {
+                            self.sync_objects.note_signal(a[0]);
                             if a[1] != 0 {
                                 write_u32(m, a[1], 1u32.wrapping_sub(value[1]))?;
                             }
@@ -595,8 +665,11 @@ impl Nt {
                     ..Default::default()
                 };
                 let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
-                if success(reply.header.error) && a[1] != 0 {
-                    write_u32(m, a[1], 1u32.wrapping_sub(reply.prev_count))?;
+                if success(reply.header.error) {
+                    self.sync_objects.note_signal(a[0]);
+                    if a[1] != 0 {
+                        write_u32(m, a[1], 1u32.wrapping_sub(reply.prev_count))?;
+                    }
                 }
                 Ok(reply.header.error)
             }
@@ -614,6 +687,7 @@ impl Nt {
                 {
                     return match res {
                         Ok(value) => {
+                            self.sync_objects.note_signal(a[0]);
                             if a[2] != 0 {
                                 write_u32(m, a[2], value[0])?;
                             }
@@ -628,8 +702,11 @@ impl Nt {
                     ..Default::default()
                 };
                 let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
-                if success(reply.header.error) && a[2] != 0 {
-                    write_u32(m, a[2], reply.prev_count)?;
+                if success(reply.header.error) {
+                    self.sync_objects.note_signal(a[0]);
+                    if a[2] != 0 {
+                        write_u32(m, a[2], reply.prev_count)?;
+                    }
                 }
                 Ok(reply.header.error)
             }
@@ -652,9 +729,12 @@ impl Nt {
                     ..Default::default()
                 };
                 let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
-                if success(reply.header.error) && a[6] != 0 {
-                    m.write(a[6], &[u8::from(reply.signaled != 0)])
-                        .map_err(|e| format!("{e:?}"))?;
+                if success(reply.header.error) {
+                    self.sync_objects.note_global_signal();
+                    if a[6] != 0 {
+                        m.write(a[6], &[u8::from(reply.signaled != 0)])
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
                 }
                 Ok(reply.header.error)
             }
@@ -800,6 +880,7 @@ impl Nt {
                         reply.header.error,
                         reply.handle,
                         Kind::Event,
+                        attributes.name.is_some(),
                     );
                 }
                 if let Some(ref raw_name) = attributes.name {
@@ -857,6 +938,7 @@ impl Nt {
                         reply.header.error,
                         reply.handle,
                         Kind::Event,
+                        true,
                     );
                 }
                 let Some(ref raw_name) = attributes.name else {
@@ -919,6 +1001,9 @@ impl Nt {
                 {
                     return match res {
                         Ok(value) => {
+                            if op != 2 {
+                                self.sync_objects.note_signal(a[0]);
+                            }
                             if has_prev && a[1] != 0 {
                                 write_u32(m, a[1], value[0])?;
                             }
@@ -933,8 +1018,13 @@ impl Nt {
                     ..Default::default()
                 };
                 let reply = client.call(&mut request, &[], &mut []).map_err(io_error)?;
-                if success(reply.header.error) && has_prev && a[1] != 0 {
-                    write_u32(m, a[1], reply.state as u32)?;
+                if success(reply.header.error) {
+                    if op != 2 {
+                        self.sync_objects.note_signal(a[0]);
+                    }
+                    if has_prev && a[1] != 0 {
+                        write_u32(m, a[1], reply.state as u32)?;
+                    }
                 }
                 Ok(reply.header.error)
             }
@@ -1067,14 +1157,17 @@ impl Nt {
             .map_err(io_error)?;
         if options & 1 != 0 {
             self.sync_objects.remove(handle);
+        } else if let Some(entry) = self.sync_objects.entries.get_mut(&handle) {
+            entry.shared = true;
         }
         if !success(code) {
             return Ok(Some((code, 0)));
         }
-        let Some(new_handle) = self.sync_objects.remember(new_raw, obj.kind) else {
+        let Some(new_handle) = self.sync_objects.remember(new_raw, obj.kind, true) else {
             let _ = client.close_handle(new_raw);
             return Ok(Some((status::NO_MEMORY, 0)));
         };
+        self.sync_objects.note_global_signal();
         Ok(Some((status::SUCCESS, new_handle)))
     }
 }
@@ -1335,7 +1428,7 @@ mod tests {
         )
         .unwrap();
         let mut objects = Objects::default();
-        let timer = objects.remember(0x40, Kind::Timer).unwrap();
+        let timer = objects.remember(0x40, Kind::Timer, false).unwrap();
         (m, objects, [timer, 0, 0x2000, 16, 0x2020, 0, 0, 0])
     }
 
@@ -1381,7 +1474,7 @@ mod tests {
     #[test]
     fn query_timer_refuses_unknown_clock_and_bad_guest_buffers_without_writing() {
         let (mut m, mut objects, a) = timer_query_fixture();
-        let mutex = objects.remember(0x44, Kind::Mutex).unwrap();
+        let mutex = objects.remember(0x44, Kind::Mutex, false).unwrap();
         m.write(0x2000, &[0xaa; 16]).unwrap();
         write_u32(&mut m, 0x2020, 0xdead_beef).unwrap();
         for (index, value, expected) in [
@@ -1453,8 +1546,8 @@ mod tests {
         )
         .unwrap();
         let mut objects = Objects::default();
-        let root = objects.remember(0x44, Kind::Directory).unwrap();
-        let other = objects.remember(0x48, Kind::Mutex).unwrap();
+        let root = objects.remember(0x44, Kind::Directory, true).unwrap();
+        let other = objects.remember(0x48, Kind::Mutex, false).unwrap();
         assert_ne!(root, 0x44);
         assert_ne!(root, other);
         let (attrs, unicode, name) = (0x2000, 0x2080, 0x2100);
@@ -1532,5 +1625,61 @@ mod tests {
         );
         assert_eq!(calls, 2);
         assert!(poll_wait(Some(0), || Err("asynchronous reply".into())).is_err());
+    }
+
+    // spec: EXEC-AMD64-69
+    #[test]
+    fn wait_poll_state_tracks_local_and_shared_signal_epochs() {
+        let mut objects = Objects::default();
+        let local_a = objects.remember(0x10, Kind::Event, false).unwrap();
+        let local_b = objects.remember(0x14, Kind::Mutex, false).unwrap();
+        let shared_c = objects.remember(0x18, Kind::Semaphore, true).unwrap();
+        let timer_d = objects.remember(0x1c, Kind::Timer, false).unwrap();
+
+        assert_eq!(objects.server_wait_poll_state(&[0x9999]), None);
+        let (tok_a0, periodic_a) = objects.server_wait_poll_state(&[local_a]).unwrap();
+        let (tok_b0, periodic_b) = objects.server_wait_poll_state(&[local_b]).unwrap();
+        let (tok_c0, periodic_c) = objects.server_wait_poll_state(&[shared_c]).unwrap();
+        let (_, periodic_d) = objects.server_wait_poll_state(&[timer_d]).unwrap();
+        assert!(!periodic_a && !periodic_b && !periodic_c);
+        assert!(periodic_d, "timers must keep periodic server polling");
+
+        // Signaling an unshared handle updates only waiters on that handle.
+        objects.note_signal(local_a);
+        assert_ne!(
+            objects.server_wait_poll_state(&[local_a]).unwrap().0,
+            tok_a0
+        );
+        assert_eq!(
+            objects.server_wait_poll_state(&[local_b]).unwrap().0,
+            tok_b0
+        );
+        assert_eq!(
+            objects.server_wait_poll_state(&[shared_c]).unwrap().0,
+            tok_c0
+        );
+
+        // Signaling a shared handle advances the global epoch so waiters on
+        // shared or duplicated handles re-poll.
+        let tok_a1 = objects.server_wait_poll_state(&[local_a]).unwrap().0;
+        objects.note_signal(shared_c);
+        assert_ne!(
+            objects.server_wait_poll_state(&[shared_c]).unwrap().0,
+            tok_c0
+        );
+        let tok_a2 = objects.server_wait_poll_state(&[local_a]).unwrap().0;
+        let tok_b1 = objects.server_wait_poll_state(&[local_b]).unwrap().0;
+        assert_ne!(tok_a2, tok_a1);
+
+        // Global changes (e.g. handle close / thread exit) wake all waiters.
+        objects.note_global_signal();
+        assert_ne!(
+            objects.server_wait_poll_state(&[local_a]).unwrap().0,
+            tok_a2
+        );
+        assert_ne!(
+            objects.server_wait_poll_state(&[local_b]).unwrap().0,
+            tok_b1
+        );
     }
 }

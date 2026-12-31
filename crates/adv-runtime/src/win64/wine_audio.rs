@@ -148,7 +148,7 @@ impl WineAudio {
                 self.release_stream(memory, audio, args)?;
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
             }
-            9 => self.timer_loop(memory, args),
+            9 => self.timer_loop(memory, args, now_us),
             // Capture paths are not served; return a clean NTSTATUS.
             12 | 13 | 21 => Ok(AudioCall::Ready(STATUS_NOT_IMPLEMENTED)),
             14 => {
@@ -157,7 +157,7 @@ impl WineAudio {
             }
             15 | 26 | 30 | 32 => Ok(AudioCall::Ready(STATUS_SUCCESS)),
             16 => {
-                self.get_mix_format(memory, args)?;
+                self.get_mix_format(memory, audio, args)?;
                 Ok(AudioCall::Ready(STATUS_SUCCESS))
             }
             17 => {
@@ -207,7 +207,9 @@ impl WineAudio {
                 continue;
             }
             let period_us = (stream.period / 10).max(1);
-            stream.timer_next_us = Some(now_us + period_us);
+            // Coalesce missed ticks while keeping the original period phase.
+            let remaining = period_us - (now_us - next) % period_us;
+            stream.timer_next_us = Some(now_us.saturating_add(remaining));
             signals.push(stream.event);
             let _ = advance(audio, id, stream);
         }
@@ -402,12 +404,22 @@ impl WineAudio {
         write_u32(memory, args + 16, 0)
     }
 
-    fn timer_loop(&mut self, memory: &GuestAddressSpace, args: u64) -> Result<AudioCall, String> {
+    fn timer_loop(
+        &mut self,
+        memory: &GuestAddressSpace,
+        args: u64,
+        now_us: u64,
+    ) -> Result<AudioCall, String> {
         // timer_loop_params: stream @0. Park until release_stream removes it;
         // pump_periods signals EVENT_CALLBACK handles on each period.
         let id = read_u64(memory, args)?;
-        if self.streams.get(&id).is_none_or(|stream| stream.quit) {
+        let Some(stream) = self.streams.get_mut(&id).filter(|s| !s.quit) else {
             return Ok(AudioCall::Ready(STATUS_SUCCESS));
+        };
+        // Wine creates one timer thread after the first successful Start.
+        // Stop pauses the device. Only stream release ends the timer loop.
+        if stream.flags & EVENT_CALLBACK != 0 {
+            stream.timer_next_us.get_or_insert(now_us);
         }
         Ok(AudioCall::Pending)
     }
@@ -428,14 +440,22 @@ impl WineAudio {
         write_u32(memory, args + 24, hr)
     }
 
-    fn get_mix_format(&mut self, memory: &mut GuestAddressSpace, args: u64) -> Result<(), String> {
+    fn get_mix_format(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        audio: &AudioControl,
+        args: u64,
+    ) -> Result<(), String> {
         // device@0 flow@8 fmt@16 result@24
         let out = read_u64(memory, args + 16)?;
+        let rate = audio.output_rate();
+        let rate = if rate >= 8_000 { rate } else { 44_100 };
+        let byte_rate = rate.saturating_mul(4);
         let mut fmt = vec![0u8; 40];
         fmt[0..2].copy_from_slice(&0xfffeu16.to_le_bytes());
         fmt[2..4].copy_from_slice(&2u16.to_le_bytes());
-        fmt[4..8].copy_from_slice(&44100u32.to_le_bytes());
-        fmt[8..12].copy_from_slice(&176400u32.to_le_bytes());
+        fmt[4..8].copy_from_slice(&rate.to_le_bytes());
+        fmt[8..12].copy_from_slice(&byte_rate.to_le_bytes());
         fmt[12..14].copy_from_slice(&4u16.to_le_bytes());
         fmt[14..16].copy_from_slice(&16u16.to_le_bytes());
         fmt[16..18].copy_from_slice(&22u16.to_le_bytes());
@@ -490,7 +510,13 @@ fn stream_entry(
     id: u64,
     s: &mut Stream,
 ) -> Result<(), String> {
-    advance(audio, id, s)?;
+    // For event-driven streams with an active period timer, advance consumed
+    // frames together with the period event in `pump_periods` so padding does
+    // not drop out of phase before the event is signaled.
+    let event_paced = (s.flags & EVENT_CALLBACK) != 0 && s.event != 0 && s.timer_next_us.is_some();
+    if !event_paced || matches!(code, 7 | 8) {
+        advance(audio, id, s)?;
+    }
     let mut hr = 0u32;
     // Default HRESULT field offset for start/stop/reset-style params.
     let mut result_off = 8u64;
@@ -504,9 +530,6 @@ fn stream_entry(
             } else {
                 s.playing = true;
                 play(audio, id, s);
-                if s.flags & EVENT_CALLBACK != 0 {
-                    s.timer_next_us = Some(now_us + (s.period / 10).max(1));
-                }
             }
         }
         7 => {
@@ -519,7 +542,6 @@ fn stream_entry(
                     s.running = false;
                     s.draining = false;
                 }
-                s.timer_next_us = None;
             }
         }
         8 => {
@@ -967,7 +989,7 @@ mod tests {
         assert_eq!(read_u64(&m, prop + 16).unwrap(), 0x1122_3344_5566_7788);
         assert_eq!(read_u32(&m, prop + 32).unwrap(), 0x8000_4001);
 
-        // Mix format.
+        // Mix format matches the mixer's output rate (fallback 44100 Hz headless).
         let mix = base + 0x200;
         let fmt_out = base + 0x280;
         write_u64(&mut m, mix + 16, fmt_out).unwrap();
@@ -975,6 +997,13 @@ mod tests {
             wa.dispatch(&mut m, &mut audio, 16, mix, 0).unwrap(),
             AudioCall::Ready(0)
         );
+        let expected_rate = if audio.output_rate() >= 8_000 {
+            audio.output_rate()
+        } else {
+            44_100
+        };
+        assert_eq!(read_u32(&m, fmt_out + 4).unwrap(), expected_rate);
+        assert_eq!(read_u32(&m, fmt_out + 8).unwrap(), expected_rate * 4);
 
         // Create stream: PCM16 stereo 44100, 20ms * 3 = 60ms buffer.
         let create = base + 0x300;
@@ -989,7 +1018,7 @@ mod tests {
         m.write(fmt, &wfx).unwrap();
         write_u32(&mut m, create + 16, 0).unwrap(); // flow
         write_u32(&mut m, create + 20, 0).unwrap(); // shared
-        write_u32(&mut m, create + 24, 0).unwrap(); // flags
+        write_u32(&mut m, create + 24, EVENT_CALLBACK).unwrap();
         write_u64(&mut m, create + 32, 600_000).unwrap(); // 60ms
         write_u64(&mut m, create + 40, 200_000).unwrap(); // 20ms
         write_u64(&mut m, create + 48, fmt).unwrap();
@@ -1006,7 +1035,13 @@ mod tests {
         let id = read_u64(&m, stream_out).unwrap();
         assert_ne!(id, 0);
 
-        // Start, submit one period of silence, query padding, stop, release.
+        // spec: WINE-AUD-3
+        let event = 0x1234;
+        let set_event = base + 0x4a0;
+        write_u64(&mut m, set_event, id).unwrap();
+        write_u64(&mut m, set_event + 8, event).unwrap();
+        wa.dispatch(&mut m, &mut audio, 25, set_event, 0).unwrap();
+        // Start, submit silence, query padding, stop, release.
         let start = base + 0x500;
         write_u64(&mut m, start, id).unwrap();
         assert_eq!(
@@ -1014,6 +1049,13 @@ mod tests {
             AudioCall::Ready(0)
         );
 
+        let timer = base + 0x4c0;
+        write_u64(&mut m, timer, id).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 9, timer, 1_000).unwrap(),
+            AudioCall::Pending
+        );
+        assert_eq!(wa.pump_periods(&mut audio, 1_000), [event]);
         let get = base + 0x520;
         write_u64(&mut m, get, id).unwrap();
         write_u32(&mut m, get + 8, 441).unwrap(); // 10ms at 44.1k
@@ -1053,13 +1095,24 @@ mod tests {
             AudioCall::Ready(0)
         );
 
+        // A late poll coalesces missed periods without shifting the next tick.
+        assert!(wa.pump_periods(&mut audio, 20_999).is_empty());
+        assert_eq!(wa.pump_periods(&mut audio, 52_000), [event]);
+        assert!(wa.pump_periods(&mut audio, 60_999).is_empty());
+        assert_eq!(wa.pump_periods(&mut audio, 61_000), [event]);
+        assert!(!wa.streams[&id].playing);
         let rel = base + 0x5e0;
         write_u64(&mut m, rel, id).unwrap();
         assert_eq!(
-            wa.dispatch(&mut m, &mut audio, 5, rel, 6_000).unwrap(),
+            wa.dispatch(&mut m, &mut audio, 5, rel, 62_000).unwrap(),
             AudioCall::Ready(0)
         );
         assert!(wa.streams.is_empty());
+        assert!(wa.pump_periods(&mut audio, 81_000).is_empty());
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 9, timer, 81_000).unwrap(),
+            AudioCall::Ready(0)
+        );
     }
 
     // spec: EXEC-AMD64-82
@@ -1117,5 +1170,81 @@ mod tests {
         );
         assert_eq!(read_u32(&m, create + 56).unwrap(), UNSUPPORTED);
         assert!(wa.streams.is_empty());
+    }
+
+    // spec: WINE-AUD-3
+    #[test]
+    fn event_driven_padding_advances_in_phase_with_period_event() {
+        let (mut m, mut audio, mut wa, base) = scratch();
+        let create = base;
+        let fmt = base + 0x100;
+        let mut wfx = [0u8; 16];
+        wfx[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wfx[2..4].copy_from_slice(&2u16.to_le_bytes());
+        wfx[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        wfx[8..12].copy_from_slice(&192_000u32.to_le_bytes());
+        wfx[12..14].copy_from_slice(&4u16.to_le_bytes());
+        wfx[14..16].copy_from_slice(&16u16.to_le_bytes());
+        m.write(fmt, &wfx).unwrap();
+        write_u32(&mut m, create + 16, 0).unwrap();
+        write_u32(&mut m, create + 20, 0).unwrap();
+        write_u32(&mut m, create + 24, EVENT_CALLBACK).unwrap();
+        write_u64(&mut m, create + 32, 600_000).unwrap();
+        write_u64(&mut m, create + 40, 200_000).unwrap();
+        write_u64(&mut m, create + 48, fmt).unwrap();
+        let stream_out = base + 0x180;
+        write_u64(&mut m, create + 72, stream_out).unwrap();
+        wa.dispatch(&mut m, &mut audio, 4, create, 0).unwrap();
+        let id = read_u64(&m, stream_out).unwrap();
+
+        let event = 0x5678u64;
+        let set_event = base + 0x200;
+        write_u64(&mut m, set_event, id).unwrap();
+        write_u64(&mut m, set_event + 8, event).unwrap();
+        wa.dispatch(&mut m, &mut audio, 25, set_event, 0).unwrap();
+
+        let start = base + 0x220;
+        write_u64(&mut m, start, id).unwrap();
+        wa.dispatch(&mut m, &mut audio, 6, start, 0).unwrap();
+
+        let timer = base + 0x240;
+        write_u64(&mut m, timer, id).unwrap();
+        assert_eq!(
+            wa.dispatch(&mut m, &mut audio, 9, timer, 0).unwrap(),
+            AudioCall::Pending
+        );
+        // Consume the initial timer tick at t=0; next period is at t=20_000us.
+        assert_eq!(wa.pump_periods(&mut audio, 0), [event]);
+
+        // Fill the entire 2880-frame buffer.
+        let get = base + 0x260;
+        let data_ptr = base + 0x280;
+        write_u64(&mut m, get, id).unwrap();
+        write_u32(&mut m, get + 8, 2880).unwrap();
+        write_u64(&mut m, get + 16, data_ptr).unwrap();
+        wa.dispatch(&mut m, &mut audio, 10, get, 1_000).unwrap();
+        let rel = base + 0x2a0;
+        write_u64(&mut m, rel, id).unwrap();
+        write_u32(&mut m, rel + 8, 2880).unwrap();
+        write_u32(&mut m, rel + 12, 0).unwrap();
+        wa.dispatch(&mut m, &mut audio, 11, rel, 1_000).unwrap();
+
+        // Open a device reader and pull 512 frames mid-period before t=20_000us.
+        let mut reader = audio.stream().device_reader(48_000, 2).unwrap();
+        let mut scratch_pcm = vec![0.0f32; 512 * 2];
+        reader.read_with_clock(&mut scratch_pcm, 0, None);
+
+        // Before the period tick, GetCurrentPadding stays in phase (2880).
+        let pad = base + 0x2c0;
+        let pad_out = base + 0x2e0;
+        write_u64(&mut m, pad, id).unwrap();
+        write_u64(&mut m, pad + 16, pad_out).unwrap();
+        wa.dispatch(&mut m, &mut audio, 20, pad, 10_000).unwrap();
+        assert_eq!(read_u32(&m, pad_out).unwrap(), 2880);
+
+        // At the period tick, the event fires and padding steps down together.
+        assert_eq!(wa.pump_periods(&mut audio, 20_000), [event]);
+        wa.dispatch(&mut m, &mut audio, 20, pad, 20_000).unwrap();
+        assert!(read_u32(&m, pad_out).unwrap() < 2880);
     }
 }

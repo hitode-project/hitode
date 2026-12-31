@@ -17,7 +17,7 @@ mod dxgi;
 mod modern;
 pub(super) use dxgi::dxgi_calls;
 #[cfg(feature = "gpu")]
-pub(super) use modern::modern_calls;
+pub(super) use modern::{ModernOutcome, modern_calls};
 mod dsound_buffer;
 pub(super) use dshow::graph_calls;
 mod gdi_text;
