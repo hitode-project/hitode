@@ -569,17 +569,53 @@ fn thunk_at(address: u32) -> Option<u32> {
     (offset % THUNK_STRIDE == 0 && thunk < THUNK_CAP).then_some(thunk)
 }
 
-/// Map storage for a 64-bit caller until it is [reclaimed](reclaim), which needs
-/// a lens. A caller that has it already keeps it as it is. A Win32 caller has the
-/// storage itself.
-pub(crate) fn lend(env: &mut Env<'_>, loan: Loan) -> Result<(), MemFault> {
-    let Some(realm) = env.ext.try_get::<Rc<Realm>>().cloned() else {
-        return Ok(());
+pub(crate) fn is_wide(ext: &Ext) -> bool {
+    ext.try_get::<Rc<Realm>>().is_some()
+}
+
+/// Whether every mirror chunk covering `[at, at + length)` is currently resident
+/// in the 64-bit caller's address space.
+pub(crate) fn mirror_resident(ext: &Ext, at: u32, length: u32) -> bool {
+    let Some(realm) = ext.try_get::<Rc<Realm>>() else {
+        return false;
+    };
+    if length == 0 || at >= PIXELS {
+        return true;
+    }
+    let Some(end) = at.checked_add(length) else {
+        return false;
+    };
+    let start = u64::from(at) / CHUNK;
+    let stop = u64::from(end).div_ceil(CHUNK);
+    let resident = realm.resident.borrow();
+    (start..stop).all(|chunk| resident.contains(&chunk))
+}
+
+/// Remove a single exact loan entry without copying back (error rollback).
+pub(crate) fn unlend_exact(ext: &Ext, at: u32, length: u32) {
+    if let Some(realm) = ext.try_get::<Rc<Realm>>() {
+        let mut lent = realm.lent.borrow_mut();
+        if let Some(pos) = lent
+            .iter()
+            .position(|entry| entry.at == at && entry.length == length)
+        {
+            lent.remove(pos);
+        }
+    }
+}
+
+/// Direct variant of [`lend`] taking split `ext` and `cpu` borrows.
+pub(crate) fn lend_direct(
+    ext: &Ext,
+    cpu: &mut dyn adv_cpu::backend::Guest,
+    loan: Loan,
+) -> Result<bool, MemFault> {
+    let Some(realm) = ext.try_get::<Rc<Realm>>().cloned() else {
+        return Ok(false);
     };
     let Loan { at, length, .. } = loan;
-    // Pixels of the caller's are its own already.
     if length == 0 || at >= PIXELS {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(lent) = realm
         .lent
@@ -588,7 +624,7 @@ pub(crate) fn lend(env: &mut Env<'_>, loan: Loan) -> Result<(), MemFault> {
         .find(|lent| (lent.at, lent.length) == (at, length))
     {
         lent.kept |= loan.written;
-        return Ok(());
+        return Ok(true);
     }
     let fault = MemFault {
         addr: at,
@@ -602,14 +638,21 @@ pub(crate) fn lend(env: &mut Env<'_>, loan: Loan) -> Result<(), MemFault> {
     } else {
         MirrorOp::MapOnly
     });
-    env.cpu.map(at, length, Prot::RW)?;
+    cpu.map(at, length, Prot::RW)?;
     realm.lent.borrow_mut().push(Lent {
         owner: loan.owner,
         at,
         length,
         kept: loan.written,
     });
-    Ok(())
+    Ok(true)
+}
+
+/// Map storage for a 64-bit caller until it is [reclaimed](reclaim), which needs
+/// a lens. A caller that has it already keeps it as it is. A Win32 caller has the
+/// storage itself.
+pub(crate) fn lend(env: &mut Env<'_>, loan: Loan) -> Result<(), MemFault> {
+    lend_direct(env.ext, env.cpu, loan).map(|_| ())
 }
 
 /// End every loan of storage in `length` bytes at `at`, and give the front what

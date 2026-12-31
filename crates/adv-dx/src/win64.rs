@@ -24,7 +24,8 @@ pub(crate) use realm::has_ended;
 pub use realm::reserve_realm;
 pub(crate) use realm::{
     Interfaces, Loan, SURFACES, describe_surface, forget, has_context, holds_surfaces, interfaces,
-    keep_exact_deadline, lend, mapped, named, reclaim, retain_surfaces, submitted_frame,
+    is_wide, keep_exact_deadline, lend, lend_direct, mapped, mirror_resident, named, reclaim,
+    retain_surfaces, submitted_frame, unlend_exact,
 };
 
 use adv_abi::com::Header64;

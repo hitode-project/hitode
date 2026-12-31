@@ -38,7 +38,11 @@ impl Layout {
         storage + self.offset + depth_slice * self.depth_pitch
     }
 
-    fn full(self) -> Rect {
+    pub fn depth(self) -> u32 {
+        self.depth
+    }
+
+    pub(in crate::d3d11) fn full(self) -> Rect {
         Rect {
             x: 0,
             y: 0,
@@ -123,6 +127,9 @@ impl Layouts {
             .map(|layout| Subresource {
                 layout,
                 dynamic: DynamicResidency::Current,
+                needs_zero: false,
+                #[cfg(feature = "gpu")]
+                mirror_only: false,
                 #[cfg(feature = "gpu")]
                 shadow_revision: 0,
                 #[cfg(feature = "gpu")]
@@ -147,6 +154,9 @@ impl Layouts {
 struct Subresource {
     layout: Layout,
     dynamic: DynamicResidency,
+    needs_zero: bool,
+    #[cfg(feature = "gpu")]
+    mirror_only: bool,
     #[cfg(feature = "gpu")]
     shadow_revision: u64,
     #[cfg(feature = "gpu")]
@@ -269,13 +279,43 @@ impl Storage {
         self.allocation.next_multiple_of(16)
     }
 
+    pub(in crate::d3d11) fn mark_needs_zero(&mut self) {
+        for sub in &mut self.subresources {
+            sub.needs_zero = true;
+        }
+    }
+
+    pub(in crate::d3d11) fn clear_needs_zero(&mut self, subresource: u32) {
+        self.subresources[subresource as usize].needs_zero = false;
+    }
+
+    pub(in crate::d3d11) fn take_needs_zero(&mut self, subresource: u32) -> bool {
+        std::mem::take(&mut self.subresources[subresource as usize].needs_zero)
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(in crate::d3d11) fn mirror_only(&self, subresource: u32) -> bool {
+        self.subresources[subresource as usize].mirror_only
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(in crate::d3d11) fn set_mirror_only(&mut self, subresource: u32, value: bool) {
+        self.subresources[subresource as usize].mirror_only = value;
+    }
+
     pub(in crate::d3d11) fn initialize<E>(
-        &self,
+        &mut self,
         subresource: u32,
         bytes: &[u8],
         mut write: impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let layout = self.layout(subresource);
+        let entry = &mut self.subresources[subresource as usize];
+        entry.needs_zero = false;
+        #[cfg(feature = "gpu")]
+        {
+            entry.mirror_only = false;
+        }
+        let layout = entry.layout;
         let row_bytes = bytes.len() / (layout.rows() * layout.depth) as usize;
         for (i, row) in bytes.chunks_exact(row_bytes).enumerate() {
             let y = i as u32 % layout.rows();
@@ -428,7 +468,10 @@ impl Storage {
 
     #[cfg(feature = "gpu")]
     pub(in crate::d3d11) fn staging_gpu_overwrite(&mut self, subresource: u32) {
-        for slice in &mut self.subresources[subresource as usize].staging {
+        let entry = &mut self.subresources[subresource as usize];
+        entry.needs_zero = false;
+        entry.mirror_only = false;
+        for slice in &mut entry.staging {
             slice.gpu_overwrite();
         }
     }
@@ -440,6 +483,10 @@ impl Storage {
         mut upload: impl FnMut(Layout, u32, &[Rect]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let subresource = &mut self.subresources[subresource as usize];
+        #[cfg(feature = "gpu")]
+        if access == SurfaceAccess::Write {
+            subresource.mirror_only = false;
+        }
         let layout = subresource.layout;
         for slice in &mut subresource.staging {
             slice.gpu_access(layout.full(), access, |&slice, parts| {

@@ -112,6 +112,9 @@ pub(super) struct State {
     #[cfg(feature = "gpu")]
     last_shared: u32,
     vtables: BTreeMap<&'static str, u32>,
+    shadow_sizes: BTreeMap<u32, u32>,
+    shadow_pool: Vec<(u32, u32)>,
+    shadow_pool_bytes: u64,
 }
 
 pub fn register_children(registry: &mut Registry) {
@@ -196,6 +199,9 @@ pub fn install_children<B: Backend>(machine: &mut Machine<B>) -> Result<(), Stri
         shared: BTreeMap::new(),
         #[cfg(feature = "gpu")]
         last_shared: 0xf000_0000,
+        shadow_sizes: BTreeMap::new(),
+        shadow_pool: Vec::new(),
+        shadow_pool_bytes: 0,
     });
     Ok(())
 }
@@ -221,11 +227,26 @@ fn alloc(env: &mut Env<'_>, face: &str) -> Result<u32, ObjectError> {
     Ok(pointer)
 }
 
+const SHADOW_POOL_MIN: u32 = 0x8_0000;
+const SHADOW_POOL_MAX_SLOTS: usize = 6;
+const SHADOW_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 fn free(env: &mut Env<'_>, pointer: u32) {
     if crate::win64::interfaces(env.ext).is_some_and(|interfaces| interfaces.free(pointer)) {
         return;
     }
     crate::win64::forget(env.ext, pointer);
+    if let Some(size) = env.ext.get_mut::<State>().shadow_sizes.remove(&pointer) {
+        let state = env.ext.get_mut::<State>();
+        if size >= SHADOW_POOL_MIN
+            && state.shadow_pool.len() < SHADOW_POOL_MAX_SLOTS
+            && state.shadow_pool_bytes + u64::from(size) <= SHADOW_POOL_MAX_BYTES
+        {
+            state.shadow_pool.push((pointer, size));
+            state.shadow_pool_bytes += u64::from(size);
+            return;
+        }
+    }
     let heaps = env.ext.get_mut::<adv_os::Heaps>();
     heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
 }
@@ -265,18 +286,43 @@ pub fn attach_resource(
     let pointer = alloc(env, face)?;
     let (storage, mapping) = match layouts {
         Some(layouts) => {
-            let heaps = env.ext.get_mut::<adv_os::Heaps>();
-            let Some(storage) = heaps.alloc(
-                env.cpu,
-                &mut env.sys.vm,
-                heaps.process_heap,
-                layouts.size(),
-                true,
-            ) else {
-                free(env, pointer);
-                return Err(ObjectError::Exhausted);
+            let size = layouts.size();
+            let recycled = if size >= SHADOW_POOL_MIN {
+                let state = env.ext.get_mut::<State>();
+                state
+                    .shadow_pool
+                    .iter()
+                    .rposition(|&(_, s)| s == size)
+                    .map(|idx| {
+                        let (addr, s) = state.shadow_pool.swap_remove(idx);
+                        state.shadow_pool_bytes -= u64::from(s);
+                        addr
+                    })
+            } else {
+                None
             };
-            (Some(storage), Some(layouts.attach(storage)))
+            let (storage, reused) = match recycled {
+                Some(addr) => (addr, true),
+                None => {
+                    let heaps = env.ext.get_mut::<adv_os::Heaps>();
+                    let Some(storage) =
+                        heaps.alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, size, true)
+                    else {
+                        free(env, pointer);
+                        return Err(ObjectError::Exhausted);
+                    };
+                    (storage, false)
+                }
+            };
+            env.ext
+                .get_mut::<State>()
+                .shadow_sizes
+                .insert(storage, size);
+            let mut attached = layouts.attach(storage);
+            if reused {
+                attached.mark_needs_zero();
+            }
+            (Some(storage), Some(attached))
         }
         None => (None, None),
     };

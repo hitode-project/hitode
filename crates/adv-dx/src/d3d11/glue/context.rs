@@ -933,37 +933,151 @@ pub(super) fn map_subresource(
     let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
     #[cfg(feature = "gpu")]
     let backing = object.backing().and_then(|backing| backing.clone());
+    #[cfg(feature = "gpu")]
+    let mut pre_pending = if backing.is_some() {
+        object.pending().remove(&subresource)
+    } else {
+        None
+    };
     let storage = object.mapping().ok_or(Error::InvalidArgument)?;
     let base = storage.pointer();
+    let alloc = storage.allocation();
+    let layout0 = storage.layout(subresource);
+    let at0 = layout0.slice(base, 0);
+    let len0 = layout0.size();
+    #[cfg(feature = "gpu")]
+    let wide = crate::win64::is_wide(env.ext);
+    #[cfg(feature = "gpu")]
+    if wide && backing.is_some() && storage.mirror_only(subresource) {
+        if mode == 4 {
+            storage.set_mirror_only(subresource, false);
+        } else if crate::win64::mirror_resident(env.ext, at0, len0) {
+            let written = mode != 1;
+            let _ = crate::win64::lend_direct(
+                env.ext,
+                env.cpu,
+                crate::win64::Loan {
+                    owner: alloc,
+                    at: at0,
+                    length: len0,
+                    read: false,
+                    written,
+                },
+            );
+            if written {
+                storage.set_mirror_only(subresource, false);
+            }
+        } else {
+            storage.staging_gpu_overwrite(subresource);
+        }
+    }
+    if mode == 4 {
+        storage.clear_needs_zero(subresource);
+    }
     #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
     let constant_time = request == map::Map::Dynamic && !storage.dynamic_shadow_stale(subresource);
     #[cfg(feature = "gpu")]
     let mut synced_gpu = false;
-    let mapped = storage.map(subresource, mode, flags, false, |layout, slice, parts| {
+    let mut full_downloaded = false;
+    #[cfg(feature = "gpu")]
+    let mut wrote_mirror_only = false;
+    let map_result = storage.map(subresource, mode, flags, false, |layout, slice, parts| {
         #[cfg(feature = "gpu")]
         if let Some(backing) = &backing {
-            synced_gpu |= gpu::download(
+            let full_single =
+                parts.len() == 1 && parts[0] == layout.full() && layout.depth() == 1 && slice == 0;
+            full_downloaded |= full_single;
+            let direct_mirror = wide
+                && mode == 1
+                && full_single
+                && !matches!(backing, crate::d3d11::resource::Backing::Blocks(_))
+                && crate::win64::lend_direct(
+                    env.ext,
+                    env.cpu,
+                    crate::win64::Loan {
+                        owner: alloc,
+                        at: layout.slice(base, 0),
+                        length: layout.size(),
+                        read: false,
+                        written: false,
+                    },
+                )
+                .unwrap_or(false);
+            let shadow = gpu::Shadow {
+                base,
+                layout,
+                slice,
+                text,
+            };
+            let result = match gpu::finish_pre_readback(
                 env.ext,
                 env.cpu,
-                backing,
+                &mut pre_pending,
                 resource,
                 subresource,
-                gpu::Shadow {
-                    base,
-                    layout,
-                    slice,
-                    text,
-                },
+                shadow,
                 parts,
-            )
-            .map_err(|_| map::Error::InvalidArgument)?;
+            ) {
+                Ok(true) => Ok(true),
+                Ok(false) => gpu::download(
+                    env.ext,
+                    env.cpu,
+                    backing,
+                    resource,
+                    subresource,
+                    shadow,
+                    parts,
+                ),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(synced) => {
+                    synced_gpu |= synced;
+                    if direct_mirror {
+                        wrote_mirror_only = true;
+                    }
+                }
+                Err(_) => {
+                    if direct_mirror {
+                        crate::win64::unlend_exact(env.ext, layout.slice(base, 0), layout.size());
+                    }
+                    return Err(map::Error::InvalidArgument);
+                }
+            }
         }
         #[cfg(not(feature = "gpu"))]
         let _ = (base, layout, slice, parts);
         Ok(())
-    })?;
+    });
+    let mapped = match map_result {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            #[cfg(feature = "gpu")]
+            if let Some(pending) = pre_pending {
+                table
+                    .get_mut(&mut env.sys.objects, pointer)
+                    .unwrap()
+                    .pending()
+                    .insert(subresource, pending);
+            }
+            return Err(error.into());
+        }
+    };
+    if full_downloaded {
+        storage.clear_needs_zero(subresource);
+    } else if storage.take_needs_zero(subresource) {
+        env.cpu
+            .fill_memory(at0, 0, len0 as usize)
+            .map_err(|_| Error::InvalidArgument)?;
+    }
     #[cfg(feature = "gpu")]
-    if staging_wait {
+    if wrote_mirror_only {
+        storage.set_mirror_only(subresource, true);
+    }
+    #[cfg(feature = "gpu")]
+    if let Some(pending) = pre_pending {
+        gpu::retire_pending(env.ext, pending, staging_wait && !synced_gpu)?;
+    } else if staging_wait {
         if synced_gpu {
             gpu::clear_staging_pending(env, pointer, subresource);
         } else {

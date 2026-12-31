@@ -92,7 +92,7 @@ enum Kind {
         #[cfg(feature = "gpu")]
         shared: Option<Arc<Shared>>,
         #[cfg(feature = "gpu")]
-        pending: BTreeMap<u32, std::sync::mpsc::Receiver<()>>,
+        pending: BTreeMap<u32, PendingStaging>,
     },
     View {
         desc: Arc<View>,
@@ -101,6 +101,22 @@ enum Kind {
         counter: Option<adv_gpu::Buffer>,
     },
     Pipeline(Box<PipelineState>),
+}
+
+#[cfg(feature = "gpu")]
+pub(super) struct PreReadback {
+    pub(super) buffer: adv_gpu::Buffer,
+    pub(super) pitch: u32,
+    pub(super) row: u32,
+    pub(super) rows: u32,
+    #[cfg(feature = "d3d9-counters")]
+    pub(super) bytes: u64,
+}
+
+#[cfg(feature = "gpu")]
+pub(super) struct PendingStaging {
+    pub(super) ready: Option<std::sync::mpsc::Receiver<()>>,
+    pub(super) readback: Option<PreReadback>,
 }
 
 pub(super) struct ClassInstance {
@@ -332,7 +348,7 @@ impl Object {
     }
 
     #[cfg(feature = "gpu")]
-    pub(super) fn pending(&mut self) -> &mut BTreeMap<u32, std::sync::mpsc::Receiver<()>> {
+    pub(super) fn pending(&mut self) -> &mut BTreeMap<u32, PendingStaging> {
         match &mut self.kind {
             Kind::Resource { pending, .. } => pending,
             _ => unreachable!(),
