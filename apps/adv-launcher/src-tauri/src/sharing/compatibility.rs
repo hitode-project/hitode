@@ -122,6 +122,8 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
     }
     // OpenGL detection is advisory only. Large, packed or patched x86 images
     // whose import tables cannot be parsed statically remain valid x86 programs.
+    // Multi-backend engines (such as Unity or SDL) often link OpenGL32.dll for
+    // an optional fallback while loading Direct3D dynamically at runtime.
     if full_image {
         let imports = Pe::parse(&bytes).map(|pe| {
             let gl = |name: &str| {
@@ -137,13 +139,58 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
                 .delay_imports()
                 .map(|list| list.iter().any(|m| gl(&m.dll)))
                 .unwrap_or(false);
-            direct || delayed
+            (direct || delayed) && !has_direct3d_backend(&pe, &bytes)
         });
         if let Ok(gl) = imports {
             result.opengl = gl;
         }
     }
     result
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn contains_utf16le_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let len = needle.len() * 2;
+    haystack.windows(len).any(|window| {
+        needle
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| window[i * 2 + 1] == 0 && window[i * 2].eq_ignore_ascii_case(&b))
+    })
+}
+
+fn has_direct3d_backend(pe: &Pe, bytes: &[u8]) -> bool {
+    const D3D_DLLS: &[&[u8]] = &[
+        b"d3d9.dll",
+        b"d3d8.dll",
+        b"d3d11.dll",
+        b"ddraw.dll",
+        b"dxgi.dll",
+    ];
+    let is_d3d = |name: &str| {
+        name.rsplit(['/', '\\']).next().is_some_and(|dll| {
+            D3D_DLLS
+                .iter()
+                .any(|target| dll.as_bytes().eq_ignore_ascii_case(target))
+        })
+    };
+    let imported = pe
+        .imports()
+        .map(|list| list.iter().any(|m| is_d3d(&m.dll)))
+        .unwrap_or(false)
+        || pe
+            .delay_imports()
+            .map(|list| list.iter().any(|m| is_d3d(&m.dll)))
+            .unwrap_or(false);
+    imported
+        || D3D_DLLS
+            .iter()
+            .any(|dll| contains_ascii_ci(bytes, dll) || contains_utf16le_ci(bytes, dll))
 }
 
 #[cfg(test)]
@@ -206,6 +253,19 @@ pub(super) mod tests {
             assert!(assessed.opengl);
             assert_eq!(assessed.codepage, 950);
         }
+        // Multi-backend engines that link OpenGL32.dll as a fallback while
+        // loading Direct3D dynamically must not trigger the OpenGL warning.
+        let mut unity_like = image(Some(false));
+        unity_like[0x340..0x348].copy_from_slice(b"D3D9.DLL");
+        fs::write(&path, &unity_like).unwrap();
+        assert!(!inspect("d3d9-ascii", 932).opengl);
+        let mut wide_d3d = image(Some(false));
+        for (i, b) in b"d3d11.dll".iter().enumerate() {
+            wide_d3d[0x340 + i * 2] = *b;
+            wide_d3d[0x340 + i * 2 + 1] = 0;
+        }
+        fs::write(&path, &wide_d3d).unwrap();
+        assert!(!inspect("d3d11-wide", 932).opengl);
         let mut image_64 = image(None);
         image_64[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
         fs::write(&path, image_64).unwrap();

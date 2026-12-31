@@ -133,15 +133,15 @@
 
 <div class="grant">
   <button class="sync-disclosure" aria-expanded={open} disabled={loading || busy} onclick={() => toggle()}>
-    {permissions.fullLibrary ? t("向 {0} 默认共享兼容游戏", name) : t("向 {0} 共享游戏", name)} <Icon name="chevron-down" size={14} />
+    {permissions.fullLibrary ? t("游戏共享 · 全部") : t("游戏共享")} <Icon name="chevron-down" size={14} />
   </button>
   {#if open}
     {#if !loading && !failed}
       <div class="default-row">
-        <span>{t("默认共享兼容游戏")}</span>
+        <span>{t("共享全部游戏")}</span>
         <SettingsSwitch
           touch={device.touch}
-          label={t("向 {0} 默认共享兼容游戏", name)}
+          label={t("向 {0} 共享全部游戏", name)}
           checked={permissions.fullLibrary}
           disabled={busy}
           onchange={(enabled) => void shareAll(enabled)}
