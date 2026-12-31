@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -28,6 +29,7 @@ from win64_dist import (  # noqa: E402
     UNIX64,
     WINDOWS32,
     WINDOWS64,
+    X64_MANIFEST,
 )
 
 SCRIPT = Path(__file__).with_name("win64_dist.py")
@@ -361,6 +363,79 @@ class Win64DistributionTests(unittest.TestCase):
         )
         self.ok("create", "--layout", "unified", "--require-prefix-template")
         self.ok("verify", "--layout", "unified", "--require-prefix-template")
+
+    def test_pack_x64_holds_only_the_win64_layer_and_is_reproducible(self):
+        self.populate_wow64()
+        write_prefix_template(self.root)
+        fonts = self.root / PREFIX_TEMPLATE / "drive_c" / "windows" / "Fonts"
+        fonts.mkdir(parents=True)
+        for name in (f"{IDENTITY}/ntdll.dll.tsv", f"{IDENTITY}/x86_64-windows/ntdll.dll.tsv"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("0123456789abcdef\n", encoding="utf-8")
+        output = self.root.parent / "out"
+        output.mkdir()
+        self.rejects("pack-x64", "missing manifest", str(output))
+        self.ok("create", "--layout", "unified", "--require-prefix-template")
+
+        version = json.loads(self.manifest.read_text(encoding="utf-8"))["wine"]
+        archive = output / f"hitode-wine-x64-{version}.tar.xz"
+        result = self.ok("pack-x64", str(output))
+        first = archive.read_bytes()
+        self.assertIn(hashlib.sha256(first).hexdigest(), result.stdout)
+        self.assertIn(f"{len(first)} bytes", result.stdout)
+        self.assertEqual([path.name for path in output.iterdir()], [archive.name])
+
+        with tarfile.open(archive) as tar:
+            members = {member.name: member for member in tar.getmembers()}
+            record = json.load(tar.extractfile(X64_MANIFEST))
+            for row in record["files"]:
+                data = tar.extractfile(row["path"]).read()
+                self.assertEqual(row["bytes"], len(data))
+                self.assertEqual(row["sha256"], hashlib.sha256(data).hexdigest())
+        files = {name for name, member in members.items() if member.isfile()}
+        layer = {row["path"] for row in record["files"]}
+        self.assertEqual((record["component"], record["wine"]), ("wine-x64", version))
+        self.assertEqual(files, layer | {X64_MANIFEST})
+        self.assertLessEqual(REQUIRED_WIN64, layer)
+        self.assertIn(f"{IDENTITY}/x86_64-windows/ntdll.dll.tsv", layer)
+        self.assertIn(f"{PREFIX_TEMPLATE}/system.reg", layer)
+        # The i386 build, its identity tables and shared data are bundled already.
+        for bundled in (WINDOWS32, UNIX32, DATA, f"{IDENTITY}/ntdll.dll.tsv", f"{MANIFEST_DIR}/{MANIFEST}"):
+            self.assertFalse([name for name in members if name.startswith(bundled)], bundled)
+        self.assertTrue(members[fonts.relative_to(self.root).as_posix()].isdir())
+        for member in members.values():
+            self.assertTrue(member.isfile() or member.isdir(), member.name)
+            self.assertEqual((member.mtime, member.uid, member.gid), (0, 0, 0))
+            self.assertEqual((member.uname, member.gname), ("", ""))
+
+        # Files the archive leaves out may differ from the manifest.
+        self.data.write_text("added after the build\n", encoding="utf-8")
+        self.rejects("verify", "inventory")
+        os.utime(self.root / WINDOWS64 / "ntdll.dll", (1, 1))
+        (self.root / WINDOWS64 / "ntdll.dll").chmod(0o755)
+        self.ok("pack-x64", str(output))
+        self.assertEqual(archive.read_bytes(), first)
+
+    def test_pack_x64_refuses_other_layouts_changed_files_and_its_own_folder(self):
+        self.ok("create")
+        output = self.root.parent / "out"
+        output.mkdir()
+        self.rejects("pack-x64", f"missing directory: {WINDOWS32}", str(output))
+        self.populate_wow64()
+        self.ok("create")
+        self.rejects("pack-x64", PREFIX_TEMPLATE, str(output))
+        write_prefix_template(self.root)
+        identity = self.root / IDENTITY / "x86_64-windows" / "ntdll.dll.tsv"
+        identity.parent.mkdir(parents=True)
+        identity.write_text("0123456789abcdef\n", encoding="utf-8")
+        self.ok("create")
+        self.rejects("pack-x64", "outside the distribution", str(self.root / DATA))
+        (self.root / WINDOWS64 / "win32u.dll").write_bytes(pe_header() + b"changed")
+        self.rejects("pack-x64", "inventory", str(output))
+        self.assertEqual(list(output.iterdir()), [])
+        self.assertEqual(self.run_cli("pack-x64").returncode, 2)
+        self.assertEqual(self.run_cli("verify", str(output)).returncode, 2)
 
     def test_verify_rejects_tampering_including_data(self):
         self.ok("create")
