@@ -71,7 +71,7 @@ pub(super) fn install<B: Backend>(
             // Wine's dsound keeps any handle; a bad one fails when signalled.
             valid: |_, handle| handle != 0,
             // As Wine's dsound, a notification that cannot be set is skipped.
-            signal: |env, handle| match adv_nt::sync::set_event_service(env, handle) {
+            signal: |env, handle| match adv_nt::sync::set_audio_event(env, handle) {
                 Ok(_) | Err(adv_nt::status::Error::Status(_)) => Ok(()),
                 Err(error) => Err(format!("{error:?}")),
             },
