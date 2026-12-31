@@ -1440,14 +1440,14 @@ mod launch {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-IN-2, NT-FILE-3, WINE-UNIX-6, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn native_window_input() {
         isolated("launch::native_window_input_child");
     }
 
-    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-UNIX-6, A64-AMD64-1
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-IN-2, NT-FILE-3, WINE-UNIX-6, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     #[ignore = "Wine owns process-global server state"]

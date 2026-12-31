@@ -280,7 +280,7 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         return Outcome::Return(reply.header.error);
     }
     // The server has cancelled the thread's requests.
-    if let Err(error) = crate::file::nsi::serve(env) {
+    if let Err(error) = crate::file::device::serve(env) {
         return status::finish(Err(error));
     }
     if reply.self_ == 0 {

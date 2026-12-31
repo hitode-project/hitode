@@ -2,10 +2,11 @@
 //! host file and the server opens it and holds the handle.
 
 pub mod bundled;
+pub(crate) mod device;
 pub(crate) mod information;
 mod io;
 pub mod network;
-pub(crate) mod nsi;
+mod nsi;
 mod probes;
 mod recent;
 mod socket;
@@ -455,7 +456,7 @@ impl Open {
             Lookup::Missing(host) => (host, true),
             Lookup::Device => {
                 if attributes.root == 0
-                    && let Some(device) = nsi::attach(env, name)?
+                    && let Some(device) = device::attach(env, name)?
                 {
                     attributes.name = Some(device);
                 }
@@ -470,7 +471,7 @@ impl Open {
                 let (reply, _) =
                     server::request(env, &mut request, &[&attributes.name_bytes()], &mut [])?;
                 status::check(reply.header.error)?;
-                nsi::serve(env)?;
+                device::serve(env)?;
                 write_u32(env, self.handle, reply.handle)?;
                 return Ok(FILE_OPENED);
             }

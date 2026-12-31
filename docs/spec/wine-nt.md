@@ -51,7 +51,7 @@ For sequential buffered reads on a synchronous read-only handle, the AMD64 file 
 
 ### NT-FILE-3 Device controls
 
-**Rule**: Disk-family device controls MUST return Wine's results without host disk devices. Other device controls MUST reach the server.
+**Rule**: Disk-family device controls MUST return Wine's results without host disk devices. Other device controls MUST reach the server. Wine's built-in mouse and keyboard interfaces MUST return the same raw input handles that the server puts in `WM_INPUT`.
 **Verification**: Test
 
 ### NT-FILE-4 File stubs

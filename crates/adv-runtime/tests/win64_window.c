@@ -93,7 +93,24 @@ static int indexed_text(HDC dc, HFONT font)
     return ink && ink < 30 * 32 ? 0 : 37;
 }
 
+// spec: WINE-IN-2 NT-FILE-3
 static unsigned received;
+static HANDLE mouse, keyboard;
+
+static int register_input(HWND hwnd)
+{
+    RAWINPUTDEVICE devices[] = {{1, 2, 0, hwnd}, {1, 6, 0, hwnd}};
+    RAWINPUTDEVICELIST list[8];
+    UINT count = ARRAYSIZE(list);
+    if (!RegisterRawInputDevices(devices, 2, sizeof(*devices))) return 19;
+    count = GetRawInputDeviceList(list, &count, sizeof(*list));
+    if (count == (UINT)-1) return 20;
+    for (UINT i = 0; i < count; ++i) {
+        if (list[i].dwType == RIM_TYPEMOUSE) mouse = list[i].hDevice;
+        if (list[i].dwType == RIM_TYPEKEYBOARD) keyboard = list[i].hDevice;
+    }
+    return mouse && keyboard && mouse != keyboard ? 0 : 21;
+}
 
 static int CALLBACK count_font(const LOGFONTW *font, const TEXTMETRICW *metrics,
                                DWORD type, LPARAM param)
@@ -121,6 +138,17 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         EndPaint(hwnd, &paint);
         return 0;
     }
+    case WM_INPUT: {
+        RAWINPUT input;
+        UINT size = sizeof(input);
+        if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &input, &size, sizeof(input.header)) == (UINT)-1)
+            ExitProcess(22);
+        if (input.header.dwType == RIM_TYPEKEYBOARD && input.header.hDevice == keyboard &&
+            input.data.keyboard.MakeCode == 0x1d) received |= 16;
+        if (input.header.dwType == RIM_TYPEMOUSE && input.header.hDevice == mouse &&
+            (input.data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)) received |= 32;
+        break;
+    }
     case WM_KEYDOWN:
         if (w == VK_CONTROL) received |= 1;
         break;
@@ -134,7 +162,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         received |= 8;
         break;
     }
-    if (received == 15) PostQuitMessage(0);
+    if (received == 63) PostQuitMessage(0);
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
@@ -207,13 +235,15 @@ int main(int argc, char **argv)
     SelectObject(dc, previous);
     DeleteObject(font);
     ReleaseDC(hwnd, dc);
+    int error = register_input(hwnd);
+    if (error) return error;
     UpdateWindow(hwnd);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (received != 15) return 4;
+    if (received != 63) return 4;
 #ifdef PROBE_D3D9
     return present(hwnd, D3DCOLOR_XRGB(165, 29, 103), FALSE);
 #else
