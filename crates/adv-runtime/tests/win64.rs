@@ -3574,6 +3574,11 @@ mod launch {
         a.mov(qword_ptr(rbx + 96), rax).unwrap();
         call_front(&mut a, Target::Import(h + 96), &[p, 0, h], &[], h + 192);
         call!("vkEnumeratePhysicalDevices", &[h, h + 8, h + 16], &[0]);
+        call!(
+            "vkGetPhysicalDeviceFormatProperties",
+            &[h + 16, 51, p + 1632],
+            &[0]
+        );
         call!("vkCreateDevice", &[h + 16, p, 0, h + 24], &[0]);
         call!("vkGetDeviceQueue", &[h + 24, 0, 0, h + 32], &[0]);
         call!("vkCreateWin32SurfaceKHR", &[h, p, 0, p + 88], &[0]);
@@ -3764,6 +3769,8 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
         assert_eq!(session.interpreter_fallbacks(), 0);
         assert_eq!(word(&session.machine, h + 160), 0);
+        // Packed ABGR must be usable as a sampled color attachment.
+        assert_eq!(word(&session.machine, p + 1636) & 0x81, 0x81);
         assert_eq!(
             word(&session.machine, word(&session.machine, h + 128) + 256),
             word(&session.machine, word(&session.machine, h + 128))

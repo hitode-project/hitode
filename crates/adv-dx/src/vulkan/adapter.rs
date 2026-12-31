@@ -50,7 +50,8 @@ pub(super) fn format(n: u32) -> Vk<Format> {
     Ok(match n {
         9 => R8Unorm,
         16 => Rg8Unorm,
-        37 => Rgba8Unorm,
+        // A8B8G8R8_UNORM_PACK32 stores R in the low byte on Win64.
+        37 | 51 => Rgba8Unorm,
         43 => Rgba8Srgb,
         44 => Bgra8Unorm,
         50 => Bgra8Srgb,
