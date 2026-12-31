@@ -71,6 +71,10 @@ fn memmove(memory: &mut Memory64<'_>, [target, source, length, ..]: [u64; 7]) ->
     // Both ranges are in reach before the first write, so no piece can stop.
     memory.check(source, length, Access::Read)?;
     memory.check(target, length, Access::Write)?;
+    #[cfg(unix)]
+    if length >= PAGE && memory.space.try_copy_direct(target, source, length) {
+        return Ok(target);
+    }
     let mut buffer = [0; PAGE];
     let mut copy = |offset: usize, count: usize| {
         let piece = &mut buffer[..count];

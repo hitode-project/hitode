@@ -191,7 +191,7 @@ impl NativeAperture {
         Ok(unsafe { chunk.view.alias().unwrap().add(offset - start) })
     }
 
-    fn decommit_run(&mut self, base: u64, pages: usize) -> Result<(), MemoryError> {
+    fn decommit(&mut self, base: u64, pages: usize) -> Result<(), MemoryError> {
         let bytes = pages * PAGE_SIZE;
         if let Some(offset) = self.offset(GuestVa(base), bytes) {
             let key = offset & !(CHUNK - 1);
@@ -941,62 +941,90 @@ impl GuestAddressSpace {
     }
 
     pub fn unmap(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
-        let pages = self.mapped_range(address, len)?;
-        let count = (len / PAGE_SIZE as u64) as usize;
-        let last = address + (len - 1);
-        let _ = pages;
-        let mut at = address;
-        loop {
-            let key = at & !CHUNK_MASK;
-            let chunk_last = (key | CHUNK_MASK).min(last);
-            let start_slot = slot(at);
-            let end_slot = slot(chunk_last);
+        for base in self.mapped_range(address, len)? {
+            self.tlb.invalidate(base >> 12);
+        }
+        let mut left = (len / PAGE_SIZE as u64) as usize;
+        let mut base = address;
+        while left != 0 {
+            let key = base & !CHUNK_MASK;
+            let leaf = self.leaves.get_mut(&key).unwrap();
+            let first = slot(base);
+            let count = left.min(PAGES - first);
+            // Retire one backing run at a time. Aperture chunks need not
+            // start at a leaf boundary and a leaf may include sparse pages.
             #[cfg(unix)]
-            let mut direct_run: Option<(u64, usize)> = None;
-            let mut dirty = Vec::new();
-            let remove_leaf = {
-                let leaf = self.leaves.get_mut(&key).unwrap();
-                for idx in start_slot..=end_slot {
-                    let base = key + (idx * PAGE_SIZE) as u64;
-                    self.tlb.invalidate(base >> 12);
-                    let page = leaf[idx].take().unwrap();
-                    #[cfg(unix)]
-                    if page.bytes.direct() {
-                        match &mut direct_run {
-                            Some((_, n)) => *n += 1,
-                            None => direct_run = Some((base, 1)),
-                        }
-                    } else if let Some((run_base, run_pages)) = direct_run.take()
-                        && let Some(window) = &mut self.aperture
-                    {
-                        window.decommit_run(run_base, run_pages)?;
-                    }
-                    if page.code_lines != 0 {
-                        dirty.push(base);
-                    }
+            let count = if let Some(window) = &mut self.aperture {
+                let direct = leaf[first].as_ref().unwrap().bytes.direct();
+                let limit = if direct {
+                    let offset = (base - window.guest.0) as usize % CHUNK;
+                    count.min((CHUNK - offset) / PAGE_SIZE)
+                } else {
+                    count
+                };
+                let run = leaf[first..first + limit]
+                    .iter()
+                    .take_while(|page| page.as_ref().unwrap().bytes.direct() == direct)
+                    .count();
+                if direct {
+                    window.decommit(base, run)?;
                 }
-                leaf.iter().all(Option::is_none)
+                run
+            } else {
+                count
             };
-            #[cfg(unix)]
-            if let Some((run_base, run_pages)) = direct_run
-                && let Some(window) = &mut self.aperture
-            {
-                window.decommit_run(run_base, run_pages)?;
+            let pages = &mut leaf[first..first + count];
+            let mut watched = Vec::new();
+            for (i, page) in pages.iter_mut().enumerate() {
+                if page.take().unwrap().code_lines != 0 {
+                    watched.push(base + (i * PAGE_SIZE) as u64);
+                }
             }
-            if remove_leaf {
+            if count == PAGES || leaf.iter().all(Option::is_none) {
                 self.leaves.remove(&key);
             }
-            for base in dirty {
-                self.record_dirty_code(base);
+            for at in watched {
+                self.record_dirty_code(at);
             }
-            if chunk_last >= last {
-                break;
-            }
-            at = chunk_last + 1;
+            self.mapped -= count;
+            left -= count;
+            base = base.wrapping_add((count * PAGE_SIZE) as u64);
         }
-        self.mapped -= count;
         self.mapping_generation += 1;
         Ok(())
+    }
+
+    /// Copy between open portions of the native view. Mixed host pages,
+    /// watched writes and sparse mappings require the checked page path.
+    #[cfg(unix)]
+    pub fn try_copy_direct(&mut self, target: u64, source: u64, len: usize) -> bool {
+        let Some(window) = &self.aperture else {
+            return false;
+        };
+        let operand = |at, access| {
+            let start = window.offset(GuestVa(at), len)?;
+            let mut pos = start;
+            while pos < start + len {
+                let key = pos & !(CHUNK - 1);
+                let end = (start + len).min(key + CHUNK);
+                let view = window.chunks.get(&key)?.view.direct_fault_view()?;
+                if !view.window_allows(pos - key, end - pos, access) {
+                    return None;
+                }
+                pos = end;
+            }
+            Some(window.host.as_ptr().wrapping_add(start))
+        };
+        let (Some(src), Some(dst)) = (
+            operand(source, crate::GuestAccess::Read),
+            operand(target, crate::GuestAccess::Write),
+        ) else {
+            return false;
+        };
+        // SAFETY: the exclusive address-space borrow keeps both operands
+        // accessible for this call. ptr::copy permits overlap in either direction.
+        unsafe { std::ptr::copy(src, dst, len) };
+        true
     }
 
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
@@ -1441,6 +1469,31 @@ mod tests {
             assert_eq!(bytes, [1, 2]);
         }
         m.unmap(start, len).unwrap();
+        assert!(m.aperture().unwrap().chunks.is_empty());
+    }
+
+    // spec: A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn bulk_copy_and_release_cross_unaligned_aperture_chunks() {
+        let offset = crate::virtual_memory::host_page_size().unwrap() as u64;
+        let mut m =
+            GuestAddressSpace::with_aperture(2 * PAGES, GuestVa(offset), 2 * CHUNK).unwrap();
+        let len = 2 * CHUNK as u64;
+        m.map_zeroed(offset, len, RW).unwrap();
+        let middle = offset + CHUNK as u64;
+        m.write(middle - 2, &[1, 2, 3, 4]).unwrap();
+        assert!(m.try_copy_direct(middle - 1, middle - 2, PAGE_SIZE));
+        let mut result = [0; 4];
+        m.read(middle - 1, &mut result).unwrap();
+        assert_eq!(result, [1, 2, 3, 4]);
+        m.protect(middle, PAGE, Permissions::default()).unwrap();
+        assert!(!m.try_copy_direct(middle - 1, offset, PAGE_SIZE));
+        m.unmap(offset + PAGE, len - 2 * PAGE).unwrap();
+        m.map_zeroed(offset + PAGE, len - 2 * PAGE, RW).unwrap();
+        m.read(middle - 1, &mut result).unwrap();
+        assert_eq!(result, [0; 4]);
+        m.unmap(offset, len).unwrap();
         assert!(m.aperture().unwrap().chunks.is_empty());
     }
 
