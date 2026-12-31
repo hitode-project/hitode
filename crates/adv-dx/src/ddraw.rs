@@ -200,6 +200,7 @@ const INVALID_RECT: u32 = 0x88760096;
 const NO_COLOR_KEY_HW: u32 = 0x887600dc;
 const UNSUPPORTED: u32 = 0x80004001;
 const BUSY: u32 = 0x887601ae;
+const DC_ALREADY_CREATED: u32 = 0x8876026c;
 const NOT_FOUND: u32 = 0x887600ff;
 const NO_EXCLUSIVE_MODE: u32 = 0x887600e1;
 const EXCLUSIVE_MODE_ALREADY_SET: u32 = 0x88760245;
@@ -261,6 +262,8 @@ pub struct DirectDraw {
     device_objects: BTreeMap<u64, ComIdentity<ComState>>,
     /// Leased GDI memory DC -> surface id for IDirectDraw7::GetSurfaceFromDC.
     pub(super) surface_dcs: BTreeMap<u32, u32>,
+    /// Surface destruction runs inside the store borrow. Discard its DCs afterwards.
+    discarded_dcs: Vec<u32>,
     /// Active PageLock counts per surface id.
     page_locks: BTreeMap<u32, u32>,
     dd_vtable: Option<u32>,
@@ -332,6 +335,7 @@ impl DirectDraw {
             surface_objects: BTreeMap::new(),
             device_objects: BTreeMap::new(),
             surface_dcs: BTreeMap::new(),
+            discarded_dcs: Vec::new(),
             page_locks: BTreeMap::new(),
             dd_vtable: None,
             old_dd_vtable: None,
@@ -1255,7 +1259,11 @@ impl DirectDraw {
                     }
                     self.surface_owners.remove(&sid);
                     self.page_locks.remove(&sid);
-                    self.surface_dcs.retain(|_, &mut owner| owner != sid);
+                    self.discarded_dcs.extend(
+                        self.surface_dcs
+                            .extract_if(.., |_, owner| *owner == sid)
+                            .map(|(dc, _)| dc),
+                    );
                     // A primary chain hands GDI's storage back to the primary,
                     // with any GPU copy of it.
                     if let Some(at) = self.gdi.remove(&sid)
@@ -2106,7 +2114,9 @@ impl DirectDraw {
                 if a[3] & !(0x31 | 0x800 | 0x2000 | 0x4000) != 0 {
                     return Ok(UNSUPPORTED);
                 }
-                if surfaces[sid].locked.is_some() {
+                if surfaces[sid].locked.is_some()
+                    || self.surface_dcs.values().any(|&owner| owner == sid)
+                {
                     return Ok(BUSY);
                 }
                 let Ok(rect) = rect(surfaces, sid, a[1], m) else {

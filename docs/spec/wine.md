@@ -360,7 +360,7 @@ Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the ho
 **Rule**: On the Wine userland, a DirectDraw surface's DC MUST come from `D3DKMTCreateDCFromMemory` over the surface's own pixels, size, pitch and format. Win32 MUST call through the DirectDraw image's IAT. ReleaseDC MUST call `GdiFlush` and then `D3DKMTDestroyDCFromMemory`.
 **Verification**: Test
 
-Win64 DirectDraw, Direct3D 9 and DXGI surface DCs MUST use the guest process's GDI exports, including their forwarders. GDI MUST see the surface pixels until release, and the surface MUST retain GDI writes after release.
+Win64 DirectDraw, Direct3D 9 and DXGI surface DCs MUST use the guest process's GDI exports, including their forwarders. GDI MUST see the surface pixels until release, and the surface MUST retain GDI writes after release. A thread exiting during `GetDC` MUST leave the surface available to another caller.
 
 ### WINE-GFX-2 Presented GDI drawing
 

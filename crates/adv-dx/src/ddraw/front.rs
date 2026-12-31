@@ -445,6 +445,9 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
 // Surface destruction can happen in Release, DeleteAttachedSurface or D3D7
 // teardown; run guest IUnknown::Release calls outside host borrows.
 pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Outcome {
+    while let Some(dc) = env.ext.get_mut::<State>().draw.discarded_dcs.pop() {
+        (env.ext.get::<State>().provider.dc.discard)(env, dc);
+    }
     match outcome {
         Outcome::Call {
             target,
@@ -1140,6 +1143,9 @@ fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
     let Some(sid) = state.draw.surface_id(&env.sys.objects, object) else {
         return Outcome::Return(INVALID);
     };
+    if state.draw.surface_dcs.values().any(|&owner| owner == sid) {
+        return Outcome::Return(DC_ALREADY_CREATED);
+    }
     if env.ext.get::<SurfaceStore>()[sid].locked.is_some() {
         return Outcome::Return(BUSY);
     }
@@ -1189,6 +1195,9 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
     let Some(sid) = state.draw.surface_id(&env.sys.objects, object) else {
         return Outcome::Return(INVALID);
     };
+    if state.draw.surface_dcs.get(&dc) != Some(&sid) {
+        return Outcome::Return(INVALID);
+    }
     let provider = state.provider;
     let surface = dc_surface(env, sid);
     (provider.dc.flush)(

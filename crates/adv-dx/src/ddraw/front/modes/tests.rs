@@ -1,6 +1,7 @@
 use super::*;
 use crate::ddraw::{
-    CANT_DUPLICATE, EXPIRED, IID_DDRAW7, INVALID_OBJECT, MORE_DATA, NOT_FOUND, api, front,
+    BUSY, CANT_DUPLICATE, DC_ALREADY_CREATED, EXPIRED, IID_DDRAW7, INVALID_OBJECT, MORE_DATA,
+    NOT_FOUND, api, front,
 };
 use adv_abi::Registry;
 use adv_cpu::{
@@ -1417,6 +1418,17 @@ fn clipper_dc_gdi_and_surface_metadata_queries_work_across_guest_vtables() {
     assert_eq!(m.cpu.read_u32(DATA + 36).unwrap(), 0);
     let hdc = m.cpu.read_u32(DATA + 16).unwrap();
     assert_ne!(hdc, 0);
+    run_guest(&mut m, &|c| {
+        c.push_imm(DATA + 16)
+            .push_imm(primary)
+            .call(get_dc)
+            .mov_mem_eax(DATA + 36);
+    });
+    assert_eq!(m.cpu.read_u32(DATA + 36).unwrap(), DC_ALREADY_CREATED);
+    assert_eq!(
+        call(&mut m, api::LOCK, &[primary, 0, DATA + 64, 0, 0]),
+        BUSY
+    );
     let from_dc = m.resolve_import("ddraw.dll", "GetSurfaceFromDC").unwrap();
     // hdc, surface and driver DC outputs: result, then what the outputs hold.
     for (dc, surface, driver, result, outputs) in [

@@ -115,9 +115,15 @@ pub(super) fn release(env: &mut Env<'_>) -> Outcome {
         dc,
         image,
         Box::new(move |env, result| {
-            if result.is_err() {
+            // Another ReleaseDC may have completed while GdiFlush ran.
+            let Some(lease) = table(env)
+                .get_mut(&mut env.sys.objects, pointer)
+                .and_then(|object| object.dc())
+                .filter(|lease| **lease == dc && result.is_ok())
+            else {
                 return Outcome::Return(dxgi::Error::InvalidCall.hresult());
-            }
+            };
+            *lease = u32::MAX;
             (provider.release)(
                 env,
                 dc,

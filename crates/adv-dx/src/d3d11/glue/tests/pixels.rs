@@ -1324,10 +1324,17 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
                 assert_eq!(env.cpu.read_u32(surface.pixels).unwrap(), 0xffff0000);
                 done(env, Ok(7))
             },
-            flush: |env, dc, surface, done| {
-                assert_eq!(dc, 7);
-                env.cpu.write_u32(surface.pixels, 0xff0000ff).unwrap();
-                done(env, Ok(()))
+            // A second ReleaseDC finishes while the first is waiting for GdiFlush.
+            flush: |env, _, _, done| {
+                env.ext.get_mut::<MemoryDc>().flush = |env, dc, surface, done| {
+                    assert_eq!(dc, 7);
+                    env.cpu.write_u32(surface.pixels, 0xff0000ff).unwrap();
+                    done(env, Ok(()))
+                };
+                env.invoke_host_u32(env.thunk, vec![env.arg(0), 0], move |env, result| {
+                    assert_eq!(result.value(), 0);
+                    done(env, Ok(()))
+                })
             },
             release: |env, dc, done| {
                 assert_eq!(dc, 7);
@@ -1361,7 +1368,12 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
     let surface = machine.cpu.read_u32(OUT).unwrap();
     assert_eq!(method(&mut machine, surface, 11, &[0, OUT]), 0);
     assert_eq!(machine.cpu.read_u32(OUT).unwrap(), 7);
-    assert_eq!(method(&mut machine, surface, 12, &[0]), 0);
+    let leased = refs(&mut machine, surface);
+    assert_eq!(
+        method(&mut machine, surface, 12, &[0]),
+        crate::dxgi::Error::InvalidCall.hresult()
+    );
+    assert_eq!(refs(&mut machine, surface), leased - 1);
 
     write_value(
         &mut machine,

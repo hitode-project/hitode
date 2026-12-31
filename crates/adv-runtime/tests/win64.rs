@@ -1516,7 +1516,7 @@ mod launch {
         }
     }
 
-    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15, WINE-GFX-1
+    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15, WINE-GFX-1, GFX-DDRAW-13, GFX-DXGI-5
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn wine_loader_runs_native_threads_messages_and_directx() {
@@ -1529,7 +1529,13 @@ mod launch {
         let game = root.join("game");
         fs::create_dir_all(&game).unwrap();
         let mut host = Host::default();
-        for name in ["win64_wine", "win64_messages", "win64_ddraw"] {
+        for name in [
+            "win64_wine",
+            "win64_messages",
+            "win64_ddraw",
+            #[cfg(feature = "gpu")]
+            "win64_dc",
+        ] {
             let exe = game.join(format!("{name}.exe"));
             let mut compiler = std::process::Command::new("x86_64-w64-mingw32-gcc");
             compiler
@@ -1538,6 +1544,8 @@ mod launch {
                 .arg(&exe);
             if name == "win64_ddraw" {
                 compiler.args(["-lddraw", "-lgdi32"]);
+            } else if name == "win64_dc" {
+                compiler.args(["-ld3d11", "-lgdi32", "-ldxguid"]);
             }
             assert!(compiler.status().unwrap().success(), "compiling {name}");
             let config = Config {
@@ -1553,12 +1561,18 @@ mod launch {
                 debug: "",
                 stdout: None,
             };
+            let options = SessionOptions::default().with_graphics();
+            #[cfg(feature = "gpu")]
+            let display = (name == "win64_dc")
+                .then(|| adv_device::gpu::test_support::request(false).unwrap());
+            #[cfg(feature = "gpu")]
+            let options = {
+                let mut options = options;
+                options.gpu = display.as_ref().map(|gpu| gpu.fork().unwrap());
+                options
+            };
             let mut session = host
-                .start_amd64_with_options(
-                    &config,
-                    SessionOptions::default().with_graphics(),
-                    |_, _| Ok(()),
-                )
+                .start_amd64_with_options(&config, options, |_, _| Ok(()))
                 .unwrap();
             let pc = GuestVa(session.machine.state.rip);
             assert_eq!(
