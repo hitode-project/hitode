@@ -2884,7 +2884,7 @@ mod tests {
         control.written(1, 500, 250);
         control.committed(1, 500, 250);
         reader.read(&mut [0.0; 20], 0);
-        let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_ref() else {
+        let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_mut() else {
             panic!("ring")
         };
         assert!(voice.lead_us().is_some());

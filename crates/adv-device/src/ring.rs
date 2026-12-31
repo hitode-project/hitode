@@ -508,6 +508,9 @@ pub struct RingVoice {
     lag: i64,
     pub playing: bool,
     draining: u32,
+    /// Absolute source frames of a generation known to be written, until the
+    /// next change to the coverage.
+    covered_run: Option<(u32, std::ops::Range<u64>)>,
     committed: Vec<Coverage>,
     partial_commits: bool,
     initial_partial: bool,
@@ -594,6 +597,7 @@ impl RingVoice {
             lag: 0,
             playing: false,
             draining: 0,
+            covered_run: None,
             committed: vec![Coverage::default(); coverage_words],
             partial_commits: false,
             initial_partial: false,
@@ -763,7 +767,8 @@ impl RingVoice {
         }
     }
     /// Contiguous coverage from the playback phase, bounded to one ring traversal.
-    pub(crate) fn lead_us(&self) -> Option<f64> {
+    /// Playback only shortens the run found last, so it resumes at its end.
+    pub(crate) fn lead_us(&mut self) -> Option<f64> {
         if !self.source.streaming || !self.playing {
             return None;
         }
@@ -774,7 +779,12 @@ impl RingVoice {
         } else {
             total.saturating_sub(first)
         };
-        let mut covered = 0;
+        let generation = self.source.generation as u32;
+        let run = self
+            .covered_run
+            .take()
+            .filter(|(of, run)| *of == generation && run.start <= first && first <= run.end);
+        let mut covered = run.map_or(0, |(_, run)| run.end - first);
         while covered < limit {
             let frame = first + covered;
             let position = frame % total;
@@ -785,10 +795,7 @@ impl RingVoice {
             let mask = self.source.written[position as usize / 64]
                 .epochs
                 .iter()
-                .filter(|e| {
-                    e.generation == self.source.generation as u32
-                        && e.turn >= (frame / total) as u32
-                })
+                .filter(|e| e.generation == generation && e.turn >= (frame / total) as u32)
                 .fold(0, |mask, e| mask | e.mask);
             let available = u64::from((mask >> bit).trailing_ones()).min(run);
             covered += available;
@@ -796,6 +803,8 @@ impl RingVoice {
                 break;
             }
         }
+        self.covered_run = Some((generation, first..first + covered));
+        let covered = covered.min(limit);
         let fraction = (self.phase & 0xffff_ffff) as f64 / 4294967296.0;
         Some((covered as f64 - fraction).max(0.0) * 1_000_000.0 / f64::from(self.frequency))
     }
@@ -981,6 +990,7 @@ impl RingVoice {
             });
             self.partial_commits = !committed_full;
             let generation = self.source.generation as u32;
+            self.covered_run = None;
             for cell in &mut self.source.written {
                 if cell.pending != 0 {
                     cell.mark(generation, 0, cell.pending);
@@ -1308,6 +1318,7 @@ impl RingVoice {
                 converter: self.converter_frame,
                 refresh_future: future,
             };
+            self.covered_run = None;
             Self::mark_coverage(&mut self.source.written, &window, span, !commit);
             if !commit {
                 return;
