@@ -9,7 +9,9 @@ use adv_nt::native::UserServices;
 
 use crate::guest;
 use crate::user::{FUNCS, Funcs, MODULE, SURFACE_FUNCS, attach, display, input, surface};
-use crate::win64::{self, Abi, Wide};
+use crate::win64::{self, Abi, DesktopThread, Wide};
+
+pub(crate) mod tls;
 
 /// Run the driver function whose trap the guest reached, or continue one whose
 /// guest call returned.
@@ -26,6 +28,11 @@ pub fn install(vm: &mut Vm64, env: &mut Env<'_>) -> Result<ModuleImage64, String
     let table = build_driver_table(vm, env)?;
     env.ext.insert(Funcs(table.0));
     win64::lend(vm, env, display::install_wide)?;
+    let desktop_thread =
+        env.ext
+            .get_mut::<Wide>()
+            .publish(vm, Abi::Windows, &[crate::user::desktop_thread])?[0];
+    env.ext.insert(DesktopThread(desktop_thread));
     image(vm, env)
 }
 

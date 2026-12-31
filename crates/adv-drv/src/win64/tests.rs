@@ -14,6 +14,7 @@ use adv_pe::Pe64Image;
 
 use crate::user::{input, surface::FUNCS as SURFACE_FUNCS};
 
+mod desktop;
 mod drawing;
 mod modules;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
@@ -30,6 +31,8 @@ const DLLS: [(&str, &[&str]); 4] = [
         "user32.dll",
         &[
             "ClientToScreen",
+            "CreateWindowExW",
+            "DispatchMessageW",
             "GetActiveWindow",
             "GetAncestor",
             "GetCapture",
@@ -40,17 +43,34 @@ const DLLS: [(&str, &[&str]); 4] = [
             "GetForegroundWindow",
             "GetMenuItemCount",
             "GetMenuItemInfoW",
+            "GetMessageW",
             "GetWindow",
             "GetWindowLongW",
             "GetWindowRect",
             "InternalGetWindowText",
             "ReleaseDC",
             "SendMessageW",
+            "SetCursorPos",
             "SetWindowPos",
         ],
     ),
     ("gdi32.dll", &["GetDIBits", "GetObjectW"]),
-    ("ntdll.dll", &["NtWaitForSingleObject"]),
+    (
+        "ntdll.dll",
+        &[
+            "NtClose",
+            "NtCreateEvent",
+            "NtCreateThreadEx",
+            "NtSetEvent",
+            "NtTerminateThread",
+            "NtWaitForMultipleObjects",
+            "NtWaitForSingleObject",
+            "RtlAllocateHeap",
+            "RtlEnterCriticalSection",
+            "RtlLeaveCriticalSection",
+            "RtlSizeHeap",
+        ],
+    ),
     ("winmm.dll", &["DriverCallback"]),
 ];
 /// The functions of `struct gdi_device_manager`.
@@ -90,6 +110,10 @@ struct World {
     windows: Vec<Peer>,
     /// The memory the last bitmap was made over.
     pixels: u64,
+    /// The thread that runs.
+    context: CtxId,
+    /// The stand-ins of [`desktop`]'s functions, and what they know.
+    desktop: desktop::Desktop,
 }
 
 fn memory<'a>(cpu: &'a mut (dyn Guest + 'a)) -> MemoryView<'a, dyn Guest + 'a> {
@@ -163,6 +187,8 @@ impl World {
                 id: 0,
             }],
             pixels: 0,
+            context: 0,
+            desktop: desktop::Desktop::default(),
         };
         let win32u = |name: &[u8]| {
             let index = fakes().position(|fake| fake.as_bytes() == name)?;
@@ -302,19 +328,25 @@ impl World {
         state.regs[0]
     }
 
-    /// Run the guest until the call under way returns.
+    /// Run the guest until the call under way returns, or its thread ends.
     fn finish(&mut self) {
         loop {
             match self.guest.run(1000) {
                 Stop64::HostCall(RETURNED) => return,
                 Stop64::HostCall(TRAP) => {
-                    let flow = handle(&mut self.guest, &mut env(&mut self.services)).unwrap();
+                    let mut env = env(&mut self.services);
+                    env.context = self.context;
+                    let flow = handle(&mut self.guest, &mut env).unwrap();
                     assert_eq!(flow, Some(Flow::Run));
                 }
                 Stop64::HostCall(id) => {
                     let other = handle(&mut self.guest, &mut env(&mut self.services)).unwrap();
                     assert_eq!(other, None);
-                    self.stand_in(fakes().nth((id - FAKE) as usize).unwrap());
+                    let name = fakes().nth((id - FAKE) as usize).unwrap();
+                    self.stand_in(name);
+                    if name == "NtTerminateThread" {
+                        return;
+                    }
                 }
                 stop => panic!("{stop:?} at {:#x}", self.guest.state.rip),
             }
@@ -365,6 +397,7 @@ impl World {
                 self.write_words(args[1], &[100, 50]);
                 1
             }
+            _ if desktop::NAMES.contains(&name) => self.desktop(name, args),
             _ if name.starts_with("Get") || name.starts_with("Send") => self.window(name, args),
             "InternalGetWindowText" | "NtWaitForSingleObject" => 0,
             _ => 1,

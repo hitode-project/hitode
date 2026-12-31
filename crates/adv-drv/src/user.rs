@@ -13,7 +13,7 @@ use adv_abi::{Conv, Env, Handler, Outcome, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_machine::Machine;
 use adv_machine::layout::PAGE;
-use adv_nt::process::{DesktopThread, Started, module_base, module_export};
+use adv_nt::process::{DesktopThread, Started};
 
 use crate::guest::{self, Target};
 
@@ -82,7 +82,9 @@ const DESKTOP_STYLE: u32 = 0x8600_0000;
 const GET_VIRTUAL_SCREEN_RECT: u32 = 8;
 const EVENT_ALL_ACCESS: u32 = 0x1f_0003;
 const THREAD_ALL_ACCESS: u32 = 0x1f_ffff;
-const CURRENT_PROCESS: u32 = 0xffff_ffff;
+/// The pseudo handles, which AMD64 extends by their sign.
+const CURRENT_PROCESS: (u64, u64) = (0xffff_ffff, u64::MAX);
+const CURRENT_THREAD: u64 = -2i64 as u64;
 /// `WaitAny` for NtWaitForMultipleObjects.
 const WAIT_ANY: u32 = 1;
 
@@ -512,28 +514,51 @@ fn is_desktop(env: &Env<'_>, hwnd: u32) -> bool {
         .is_some_and(|desktop| desktop.0 == hwnd)
 }
 
-/// `PEB.LoaderLock` (i386) and `RTL_CRITICAL_SECTION.OwningThread`.
-const PEB_LOADER_LOCK: u32 = 0xa0;
-const CRITICAL_SECTION_OWNER: u32 = 0xc;
+/// `PEB.LoaderLock` and `RTL_CRITICAL_SECTION.OwningThread`.
+const PEB_LOADER_LOCK: (u32, u32) = (0xa0, 0x110);
+const CRITICAL_SECTION_OWNER: (u32, u32) = (0xc, 0x10);
 
 /// The block the thread asking for the desktop shares with the desktop
 /// thread, as the thread's parameter: the event the desktop thread sets once
 /// the desktop is shown, the desktop thread's handle, then the loader lock the
 /// asker lends it and the asker's id, both zero when it holds none. The
 /// event and thread handles are the wait's handle array. The caller's TEB
-/// supplies the TLS vector capacity under the loader lock.
+/// supplies the TLS vector capacity under the loader lock. Each field is as
+/// wide as a pointer.
 const START_EVENT: u32 = 0;
-const START_THREAD: u32 = 4;
-const START_LOCK: u32 = 8;
-const START_OWNER: u32 = 12;
-const START_CALLER_TEB: u32 = 16;
+const START_THREAD: u32 = 1;
+const START_LOCK: u32 = 2;
+const START_OWNER: u32 = 3;
+const START_CALLER_TEB: u32 = 4;
+
+fn start_field(env: &Env<'_>, start: u32, field: u32) -> u64 {
+    u64::from(start + field * guest::pick(env.ext, 4, 8))
+}
+
+/// The loader lock.
+pub(crate) fn loader_lock(env: &Env<'_>) -> Result<u64, String> {
+    let at = guest::pick(env.ext, PEB_LOADER_LOCK.0, PEB_LOADER_LOCK.1);
+    guest::read_pointer(env, guest::peb(env) + u64::from(at))
+}
+
+/// Where the critical section `lock` names the thread that holds it.
+fn lock_owner(env: &Env<'_>, lock: u64) -> u64 {
+    let (i386, amd64) = CRITICAL_SECTION_OWNER;
+    lock + u64::from(guest::pick(env.ext, i386, amd64))
+}
 
 /// The loader lock's address when the calling thread holds it, with its id.
-fn held_loader_lock(env: &mut Env<'_>) -> Option<(u32, u32)> {
-    let lock = env.cpu.read_u32(env.sys.peb + PEB_LOADER_LOCK).ok()?;
-    let owner = env.cpu.read_u32(lock + CRITICAL_SECTION_OWNER).ok()?;
-    let tid = adv_nt::server::current_tid(env).ok()?;
+fn held_loader_lock(env: &mut Env<'_>) -> Option<(u64, u64)> {
+    let lock = loader_lock(env).ok()?;
+    let owner = guest::read_pointer(env, lock_owner(env, lock)).ok()?;
+    let tid = guest::thread_id(env).ok()?;
     (owner == tid).then_some((lock, tid))
+}
+
+/// Make `owner` hold the critical section `lock`.
+fn hand_over(env: &mut Env<'_>, lock: u64, owner: u64) -> Result<(), String> {
+    let at = lock_owner(env, lock);
+    guest::write_pointer(env, at, owner).map_err(|e| format!("{MODULE}: {e}"))
 }
 
 /// Explorer's desktop startup: a thread of its own creates the desktop, as
@@ -543,9 +568,9 @@ fn held_loader_lock(env: &mut Env<'_>) -> Option<(u32, u32)> {
 /// process, so no DLL sees it attach. A caller often asks from a DllMain: it
 /// then lends the loader lock it holds to the desktop thread, which creates
 /// the desktop on its behalf while it waits, and gets it back before it wakes.
-pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
-    let ntdll = module_base(env.cpu, env.sys.peb, "ntdll.dll");
-    let export = |name| ntdll.and_then(|base| module_export(env.cpu, base, name));
+pub(crate) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
+    let ntdll = guest::module_named(env, "ntdll.dll");
+    let export = |name| ntdll.and_then(|base| guest::export_at(env, base, name));
     let (Some(create_event), Some(create_thread), Some(wait), Some(close)) = (
         export("NtCreateEvent"),
         export("NtCreateThreadEx"),
@@ -554,63 +579,77 @@ pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
     ) else {
         return Outcome::Fail(format!("{MODULE}: ntdll.dll is needed"));
     };
-    let entry = env.ext.get::<DesktopThread>().0;
+    let entry = if guest::wide(env.ext) {
+        env.ext.get::<crate::win64::DesktopThread>().0.0
+    } else {
+        env.ext.get::<DesktopThread>().0.into()
+    };
     let loan = held_loader_lock(env);
-    let start = match crate::slot(env) {
+    let start = match guest::slot(env) {
         Ok(start) => start,
         Err(error) => return Outcome::Fail(error),
     };
     let (lock, owner) = loan.unwrap_or((0, 0));
-    let caller_teb = env.sys.contexts[env.context as usize].teb;
-    if let Err(error) = crate::write_words(env, start, &[0, 0, lock, owner, caller_teb]) {
-        return Outcome::Fail(error);
+    for (field, value) in [
+        (START_EVENT, 0),
+        (START_THREAD, 0),
+        (START_LOCK, lock),
+        (START_OWNER, owner),
+        (START_CALLER_TEB, guest::teb(env)),
+    ] {
+        let at = start_field(env, start, field);
+        if let Err(error) = guest::write_pointer(env, at, value) {
+            return Outcome::Fail(error);
+        }
     }
+    let [event_at, thread_at] =
+        [START_EVENT, START_THREAD].map(|field| start_field(env, start, field));
     // A notification event, created unsignaled, that the desktop thread sets.
-    let event = [start + START_EVENT, EVENT_ALL_ACCESS, 0, 0, 0];
-    Outcome::call(create_event, event, move |env, status| {
+    let event = [event_at, EVENT_ALL_ACCESS.into(), 0, 0, 0];
+    guest::call(env, create_event, event, move |env, status| {
         if status.value() != 0 {
-            crate::free_slot(env, start);
+            guest::free_slot(env, start);
             return then(env);
         }
-        let Ok(event) = env.cpu.read_u32(start + START_EVENT) else {
+        let Ok(event) = guest::read_pointer(env, event_at) else {
             return Outcome::Fail(format!("{MODULE}: unreadable event handle"));
         };
         let flags = adv_nt::thread::THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
             | adv_nt::thread::THREAD_CREATE_FLAGS_SKIP_LOADER_INIT;
         let args = [
-            start + START_THREAD,
-            THREAD_ALL_ACCESS,
+            thread_at,
+            THREAD_ALL_ACCESS.into(),
             0,
-            CURRENT_PROCESS,
+            guest::pick(env.ext, CURRENT_PROCESS.0, CURRENT_PROCESS.1),
             entry,
-            start,
-            flags,
+            start.into(),
+            flags.into(),
             0,
             0,
             0,
             0,
         ];
-        Outcome::call(create_thread, args, move |env, status| {
+        guest::call(env, create_thread, args, move |env, status| {
             if status.value() != 0 {
-                crate::free_slot(env, start);
-                return Outcome::call(close, [event], move |env, _| then(env));
+                guest::free_slot(env, start);
+                return guest::call(env, close, [event], move |env, _| then(env));
             }
-            let Ok(thread) = env.cpu.read_u32(start + START_THREAD) else {
+            let Ok(thread) = guest::read_pointer(env, thread_at) else {
                 return Outcome::Fail(format!("{MODULE}: unreadable thread handle"));
             };
             // Either the desktop is shown, or its thread ended without
             // giving the lock back, which the asker then takes back itself.
             let any = [2, start, WAIT_ANY, 0, 0];
-            Outcome::call(wait, any, move |env, woke| {
-                crate::free_slot(env, start);
+            guest::call(env, wait, any, move |env, woke| {
+                guest::free_slot(env, start);
                 if woke.value() == 1
                     && let Some((lock, owner)) = loan
-                    && let Err(error) = env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
+                    && let Err(error) = hand_over(env, lock, owner)
                 {
-                    return Outcome::Fail(format!("{MODULE}: {error}"));
+                    return Outcome::Fail(error);
                 }
-                Outcome::call(close, [event], move |_, _| {
-                    Outcome::call(close, [thread], move |env, _| then(env))
+                guest::call(env, close, [event], move |env, _| {
+                    guest::call(env, close, [thread], move |env, _| then(env))
                 })
             })
         })
@@ -623,33 +662,31 @@ pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
 /// activates, so showing it does not activate it: the first window the
 /// process activates then receives WM_ACTIVATEAPP, as it would coming from
 /// explorer's thread.
-fn desktop_thread(env: &mut Env<'_>) -> Outcome {
-    let start = env.arg(0);
+pub(crate) fn desktop_thread(env: &mut Env<'_>) -> Outcome {
+    let start = guest::arg(env, 0) as u32;
     let words = [START_EVENT, START_LOCK, START_OWNER, START_CALLER_TEB]
-        .map(|at| env.cpu.read_u32(start + at));
+        .map(|field| guest::read_pointer(env, start_field(env, start, field)));
     let [Ok(event), Ok(lock), Ok(owner), Ok(caller_teb)] = words else {
         return Outcome::Fail(format!("{MODULE}: unreadable desktop start block"));
     };
     let loan = (lock != 0).then_some((lock, owner));
-    if let Some((lock, _)) = loan {
-        let tid = match adv_nt::server::current_tid(env) {
-            Ok(tid) => tid,
-            Err(error) => return Outcome::Fail(format!("{MODULE}: {error:?}")),
-        };
-        if let Err(error) = env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, tid) {
-            return Outcome::Fail(format!("{MODULE}: {error}"));
+    if loan.is_some() {
+        let taken = guest::thread_id(env).and_then(|tid| hand_over(env, lock, tid));
+        if let Err(error) = taken {
+            return Outcome::Fail(error);
         }
     }
-    adv_nt::process::init_desktop_tls(
-        env,
-        caller_teb,
-        Box::new(move |env| create_desktop(env, event, loan)),
-    )
+    let then: Started = Box::new(move |env| create_desktop(env, event, loan));
+    if guest::wide(env.ext) {
+        crate::user64::tls::init(env, caller_teb, then)
+    } else {
+        adv_nt::process::init_desktop_tls(env, caller_teb as u32, then)
+    }
 }
 
-fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Outcome {
-    let user32 = module_base(env.cpu, env.sys.peb, "user32.dll");
-    let export = |name| user32.and_then(|base| module_export(env.cpu, base, name));
+fn create_desktop(env: &mut Env<'_>, event: u64, loan: Option<(u64, u64)>) -> Outcome {
+    let user32 = guest::module_named(env, "user32.dll");
+    let export = |name| user32.and_then(|base| guest::export_at(env, base, name));
     let exports = (|| {
         Some((
             export("CreateWindowExW")?,
@@ -659,8 +696,7 @@ fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Ou
             export("DispatchMessageW")?,
         ))
     })();
-    let set_event = module_base(env.cpu, env.sys.peb, "ntdll.dll")
-        .and_then(|base| module_export(env.cpu, base, "NtSetEvent"));
+    let set_event = guest::export(env, "ntdll.dll", "NtSetEvent");
     let (Some((create, position, set_cursor, get, dispatch)), Some(set_event), Ok(measure)) =
         (exports, set_event, guest::win32u(env, "NtUserCallTwoParam"))
     else {
@@ -668,7 +704,7 @@ fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Ou
             "{MODULE}: user32.dll, ntdll.dll and win32u.so are needed"
         ));
     };
-    let scratch = match crate::slot(env) {
+    let scratch = match guest::slot(env) {
         Ok(scratch) => scratch,
         Err(error) => return Outcome::Fail(error),
     };
@@ -676,13 +712,14 @@ fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Ou
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    if let Err(error) = env.cpu.write(scratch, &message) {
+    if let Err(error) = guest::write(env, scratch.into(), &message) {
         return Outcome::Fail(format!("{MODULE}: {error}"));
     }
     let window = |class, size| [0, class, 0, DESKTOP_STYLE, 0, 0, size, size, 0, 0, 0, 0];
-    Outcome::call(create, window(DESKTOP_CLASS_ATOM, 0), move |_, desktop| {
+    let desktop = window(DESKTOP_CLASS_ATOM, 0);
+    guest::call(env, create, desktop, move |env, desktop| {
         let desktop = desktop.value();
-        Outcome::call(create, window(scratch, 100), move |env, _| {
+        guest::call(env, create, window(scratch, 100), move |env, _| {
             guest::call(
                 env,
                 measure,
@@ -702,22 +739,21 @@ fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Ou
                         height,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     ];
-                    Outcome::call(position, args, move |_, _| {
+                    guest::call(env, position, args, move |env, _| {
                         // Start the pointer at the desktop center as Windows does,
                         // never at (0, 0) where fullscreen top-edge bars auto-open.
                         let center = [
                             (left + (width / 2) as i32) as u32,
                             (top + (height / 2) as i32) as u32,
                         ];
-                        Outcome::call(set_cursor, center, move |env, _| {
+                        guest::call(env, set_cursor, center, move |env, _| {
                             if let Some((lock, owner)) = loan
-                                && let Err(error) =
-                                    env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
+                                && let Err(error) = hand_over(env, lock, owner)
                             {
-                                return Outcome::Fail(format!("{MODULE}: {error}"));
+                                return Outcome::Fail(error);
                             }
-                            Outcome::call(set_event, [event, 0], move |_, _| {
-                                dispatch_messages(scratch, get, dispatch)
+                            guest::call(env, set_event, [event, 0], move |env, _| {
+                                dispatch_messages(env, scratch, get, dispatch)
                             })
                         })
                     })
@@ -728,16 +764,29 @@ fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Ou
 }
 
 /// GetMessageW and DispatchMessageW into `msg` until the queue quits.
-fn dispatch_messages(msg: u32, get: u32, dispatch: u32) -> Outcome {
-    Outcome::call(get, [msg, 0, 0, 0], move |env, got| {
+fn dispatch_messages(env: &mut Env<'_>, msg: u32, get: Target, dispatch: Target) -> Outcome {
+    guest::call(env, get, [msg, 0, 0, 0], move |env, got| {
         if got.value() as i32 <= 0 {
-            crate::free_slot(env, msg);
-            return adv_nt::thread::terminate(env, &[adv_nt::thread::CURRENT_THREAD, 0]);
+            guest::free_slot(env, msg);
+            return end_thread(env);
         }
-        Outcome::call(dispatch, [msg], move |_, _| {
-            dispatch_messages(msg, get, dispatch)
+        guest::call(env, dispatch, [msg], move |env, _| {
+            dispatch_messages(env, msg, get, dispatch)
         })
     })
+}
+
+/// End the calling thread. An AMD64 session ends its own threads.
+fn end_thread(env: &mut Env<'_>) -> Outcome {
+    if !guest::wide(env.ext) {
+        return adv_nt::thread::terminate(env, &[adv_nt::thread::CURRENT_THREAD, 0]);
+    }
+    match guest::export(env, "ntdll.dll", "NtTerminateThread") {
+        Some(terminate) => guest::call(env, terminate, [CURRENT_THREAD, 0], |_, _| {
+            Outcome::Fail(format!("{MODULE}: the desktop thread did not end"))
+        }),
+        None => Outcome::Fail(format!("{MODULE}: ntdll.dll is needed")),
+    }
 }
 
 fn read_rect(env: &Env<'_>, at: u64) -> Result<[i32; 4], String> {

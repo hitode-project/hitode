@@ -32,6 +32,33 @@ pub(crate) fn arg(env: &Env<'_>, i: u32) -> u64 {
     }
 }
 
+/// The process's PEB.
+pub(crate) fn peb(env: &Env<'_>) -> u64 {
+    match env.ext.try_get::<Wide>() {
+        Some(wide) => wide.peb,
+        None => env.sys.peb.into(),
+    }
+}
+
+/// The calling thread's TEB.
+pub(crate) fn teb(env: &Env<'_>) -> u64 {
+    match env.ext.try_get::<Wide>() {
+        Some(wide) => wide.teb,
+        None => env.sys.contexts[env.context as usize].teb.into(),
+    }
+}
+
+/// The calling thread's id.
+pub(crate) fn thread_id(env: &mut Env<'_>) -> Result<u64, String> {
+    if wide(env.ext) {
+        // TEB.ClientId.UniqueThread.
+        return read_pointer(env, teb(env) + 0x48);
+    }
+    adv_nt::server::current_tid(env)
+        .map(u64::from)
+        .map_err(|e| format!("{e:?}"))
+}
+
 /// An i386 address.
 fn narrow(at: u64) -> Result<u32, String> {
     u32::try_from(at).map_err(|_| format!("address {at:#x} is outside the i386 address space"))

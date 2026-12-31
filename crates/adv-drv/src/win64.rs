@@ -7,7 +7,8 @@
 //! The session owns the threads and the loader. It calls [`install`] once,
 //! [`bind_win32u`] when win32u.so is loaded, [`handle`] for every host call,
 //! and [`resume`] when a wait that [`Flow::Block`] reported ends. It calls
-//! [`preempted`] when it takes the CPU from a thread that did not wait.
+//! [`preempted`] when it takes the CPU from a thread that did not wait, and
+//! [`start_desktop`] where win32u would start explorer.
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ use adv_machine::amd64::{
 use adv_machine::outcome::{Continuation, Resume, WakeReason};
 use adv_machine::sched::Wait;
 use adv_machine::{CtxId, Ext};
+use adv_nt::process::Started;
 
 use crate::Provider;
 use crate::guest::Target;
@@ -41,12 +43,13 @@ pub(crate) const HIGH: Range<u64> = 1 << 32..USER_END;
 const GUEST_CALL: u32 = 0xffff_fff0;
 
 /// The win32u.so exports the user driver calls.
-const WIN32U: [&str; 8] = [
+const WIN32U: [&str; 9] = [
     "__wine_set_user_driver",
     "NtGdiCreateCompatibleDC",
     "NtGdiDdDDICreateDCFromMemory",
     "NtGdiDeleteObjectApp",
     "NtUserCallHwndParam",
+    "NtUserCallTwoParam",
     "NtUserRedrawWindow",
     "window_surface_create",
     "window_surface_release",
@@ -114,6 +117,8 @@ pub(crate) struct Wide {
     call: Option<GuestCall>,
     pub result: u64,
     pub win32u: HashMap<&'static str, GuestVa>,
+    /// The blocks of the thread that runs, which every entry to a driver sets.
+    pub teb: u64,
     pub peb: u64,
     pub slots: Vec<u32>,
     traps: HashMap<u64, Trap>,
@@ -259,7 +264,13 @@ pub struct Drivers {
     /// [`crate::audio64`]'s Unix call table, which the loader binds to the
     /// module [`crate::audio::MODULE`].
     pub audio_table: GuestVa,
+    /// The start address of explorer's desktop thread, a Windows function of
+    /// one argument. [`start_desktop`] creates the thread.
+    pub desktop_thread: GuestVa,
 }
+
+/// [`Drivers::desktop_thread`], for [`crate::user::start_desktop`].
+pub(crate) struct DesktopThread(pub GuestVa);
 
 /// Install both drivers for the process `machine` runs, with their state in
 /// `env`, over its surface store and mixer.
@@ -280,10 +291,12 @@ pub fn install<C>(
     env.ext.insert(wide);
     let user = crate::user64::install(&mut machine.vm, env)?;
     let (audio, audio_table) = crate::audio64::install(&mut machine.vm, env)?;
+    let desktop_thread = env.ext.get::<DesktopThread>().0;
     Ok(Drivers {
         user,
         audio,
         audio_table,
+        desktop_thread,
     })
 }
 
@@ -343,6 +356,24 @@ pub fn call_returned(ext: &mut Ext, rax: u64) {
 /// (WINE-GFX-7).
 pub fn preempted(vm: &mut Vm64, env: &mut Env<'_>) -> Result<(), String> {
     lend(vm, env, crate::user::surface::preempted)
+}
+
+/// Start the desktop thread in place of explorer (WINE-GFX-5), and end the
+/// calling thread's function as `then` says once the desktop is shown. The
+/// thread stands in a host call or in ntdll's system call stub, with its
+/// return address at RSP. As after [`handle`], the flow is the session's to
+/// follow, and the guest calls return through [`handle`].
+pub fn start_desktop<C>(
+    machine: &mut Machine64<C>,
+    env: &mut Env<'_>,
+    then: Started,
+) -> Result<Flow, String> {
+    let frame = Frame {
+        caller: machine.state.clone(),
+        returned: BLOCKED,
+        then: Box::new(move |env, _| crate::user::start_desktop(env, then)),
+    };
+    run(machine, env, frame, Resume::Returned(0))
 }
 
 /// What the session does once a driver call has run.
@@ -412,9 +443,6 @@ pub fn handle<C>(machine: &mut Machine64<C>, env: &mut Env<'_>) -> Result<Option
         };
     }
     wide.args = args;
-    if let Some(peb) = pointer(&machine.vm.memory, caller.gs_base.wrapping_add(0x60)) {
-        wide.peb = peb;
-    }
     let frame = Frame {
         caller,
         returned: BLOCKED,
@@ -452,6 +480,11 @@ fn run<C>(
     resume: Resume,
 ) -> Result<Flow, String> {
     let Frame { caller, then, .. } = frame;
+    let wide = env.ext.get_mut::<Wide>();
+    wide.teb = caller.gs_base;
+    if let Some(peb) = pointer(&machine.vm.memory, wide.teb.wrapping_add(0x60)) {
+        wide.peb = peb;
+    }
     let mut outcome = lend(&mut machine.vm, env, |env| then(env, resume));
     let (then, returned, flow) = loop {
         match outcome {
