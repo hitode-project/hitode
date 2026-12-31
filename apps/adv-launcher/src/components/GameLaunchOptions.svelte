@@ -133,7 +133,7 @@
   {#if device.windowsNative}
     {#if locale.supported}
       <div class="row compact">
-        <span>{t("转区")}</span>
+        <span>Locale Emulator</span>
         <div class="locale">
           <LocalePicker {locale} {custom} oncustom={editGuid} />
         </div>
