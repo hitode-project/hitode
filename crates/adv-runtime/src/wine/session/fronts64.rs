@@ -64,17 +64,36 @@ impl SessionOptions {
 }
 
 #[derive(Default)]
+pub(super) struct U64Hasher(u64);
+
+impl std::hash::Hasher for U64Hasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+pub(super) type FastMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<U64Hasher>>;
+
+#[derive(Default)]
 pub(super) struct Fronts {
     pub imports: Vec<ImportModule>,
     pub modules: PathBuf,
     pub identities: PathBuf,
-    pub symbols: HashMap<u64, String>,
+    pub symbols: FastMap<String>,
     pub font_queries: BTreeMap<GuestVa, super::super::fonts::native64::Kind>,
-    pub comparators: HashMap<u64, GuestVa>,
+    pub comparators: FastMap<GuestVa>,
     pub ntdll: BTreeMap<String, GuestVa>,
     pub(super) direct: BTreeMap<u64, GuestVa>,
     /// DirectX methods and exports by the address of their trap.
-    pub(super) dx: HashMap<u64, thunks::Front>,
+    pub(super) dx: FastMap<thunks::Front>,
     pub(super) bindings: BTreeMap<(String, String), GuestVa>,
     pub unix: GuestVa,
     pub syscall: GuestVa,
@@ -82,8 +101,8 @@ pub(super) struct Fronts {
     pub register: GuestVa,
     pub callback: GuestVa,
     pub once: GuestVa,
-    pub locks: HashMap<u64, (usize, u32)>,
-    pub rwlocks: HashMap<u64, adv_unix::sysv64::Rwlock>,
+    pub locks: FastMap<(usize, u32)>,
+    pub rwlocks: FastMap<adv_unix::sysv64::Rwlock>,
     pub libc: adv_unix::sysv64::Host,
 }
 

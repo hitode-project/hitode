@@ -190,19 +190,20 @@ impl NativeAperture {
         Ok(unsafe { chunk.view.alias().unwrap().add(offset - start) })
     }
 
-    fn decommit(&mut self, base: u64) -> Result<(), MemoryError> {
-        if let Some(offset) = self.offset(GuestVa(base), PAGE_SIZE) {
+    fn decommit_run(&mut self, base: u64, pages: usize) -> Result<(), MemoryError> {
+        let bytes = pages * PAGE_SIZE;
+        if let Some(offset) = self.offset(GuestVa(base), bytes) {
             let key = offset & !(CHUNK - 1);
             let chunk = self.chunks.get_mut(&key).unwrap();
-            if chunk.mapped == 1 {
+            if chunk.mapped == pages {
                 // Dropping a placed chunk restores the PROT_NONE reservation.
                 self.chunks.remove(&key);
             } else {
                 chunk
                     .view
-                    .decommit_direct(offset % CHUNK, PAGE_SIZE)
+                    .decommit_direct(offset % CHUNK, bytes)
                     .map_err(|_| MemoryError::HostMapping)?;
-                chunk.mapped -= 1;
+                chunk.mapped -= pages;
             }
         }
         Ok(())
@@ -870,7 +871,7 @@ impl GuestAddressSpace {
             {
                 window.protect(base, permissions, watched)?;
             }
-            if watched {
+            if watched && !permissions.execute {
                 self.changed(base);
             }
             self.page_mut(base).permissions = permissions;
@@ -880,34 +881,121 @@ impl GuestAddressSpace {
     }
 
     pub fn unmap(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
-        for base in self.mapped_range(address, len)? {
-            self.tlb.invalidate(base >> 12);
+        let pages = self.mapped_range(address, len)?;
+        let count = (len / PAGE_SIZE as u64) as usize;
+        let last = address + (len - 1);
+        let _ = pages;
+        let mut at = address;
+        loop {
+            let key = at & !CHUNK_MASK;
+            let chunk_last = (key | CHUNK_MASK).min(last);
+            let start_slot = slot(at);
+            let end_slot = slot(chunk_last);
             #[cfg(unix)]
-            if self.page(base).unwrap().bytes.direct()
+            let mut direct_run: Option<(u64, usize)> = None;
+            let mut dirty = Vec::new();
+            let remove_leaf = {
+                let leaf = self.leaves.get_mut(&key).unwrap();
+                for idx in start_slot..=end_slot {
+                    let base = key + (idx * PAGE_SIZE) as u64;
+                    self.tlb.invalidate(base >> 12);
+                    let page = leaf[idx].take().unwrap();
+                    #[cfg(unix)]
+                    if page.bytes.direct() {
+                        match &mut direct_run {
+                            Some((_, n)) => *n += 1,
+                            None => direct_run = Some((base, 1)),
+                        }
+                    } else if let Some((run_base, run_pages)) = direct_run.take()
+                        && let Some(window) = &mut self.aperture
+                    {
+                        window.decommit_run(run_base, run_pages)?;
+                    }
+                    if page.code_lines != 0 {
+                        dirty.push(base);
+                    }
+                }
+                leaf.iter().all(Option::is_none)
+            };
+            #[cfg(unix)]
+            if let Some((run_base, run_pages)) = direct_run
                 && let Some(window) = &mut self.aperture
             {
-                window.decommit(base)?;
+                window.decommit_run(run_base, run_pages)?;
             }
-            let key = base & !CHUNK_MASK;
-            let leaf = self.leaves.get_mut(&key).unwrap();
-            let watched = leaf[slot(base)].take().unwrap().code_lines != 0;
-            if leaf.iter().all(Option::is_none) {
+            if remove_leaf {
                 self.leaves.remove(&key);
             }
-            if watched {
+            for base in dirty {
                 self.record_dirty_code(base);
             }
-            self.mapped -= 1;
+            if chunk_last >= last {
+                break;
+            }
+            at = chunk_last + 1;
         }
+        self.mapped -= count;
         self.mapping_generation += 1;
         Ok(())
     }
 
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
+        if out.is_empty() {
+            return Ok(());
+        }
         self.check(address, out.len(), Access::Read)?;
-        for (at, part) in spans(address, out.len()) {
-            let offset = (at & PAGE_MASK) as usize;
-            self.page(at).unwrap().bytes.read(offset, &mut out[part]);
+        let last = address + (out.len() as u64 - 1);
+        let mut at = address;
+        let mut pos = 0;
+        while pos < out.len() {
+            let chunk = at & !CHUNK_MASK;
+            let leaf = self.leaves.get(&chunk).unwrap();
+            let chunk_last = (chunk | CHUNK_MASK).min(last);
+            loop {
+                let idx = slot(at);
+                let offset = (at & PAGE_MASK) as usize;
+                let n = ((chunk_last - at) as usize + 1).min(PAGE_SIZE - offset);
+                let page = leaf[idx].as_ref().unwrap();
+                #[cfg(unix)]
+                if let Bytes::Alias(ptr) = page.bytes {
+                    let start = unsafe { ptr.as_ptr().add(offset) };
+                    let mut run = n;
+                    let mut next_idx = idx + 1;
+                    let mut rem = (chunk_last - at) as usize + 1 - n;
+                    while rem > 0 {
+                        let next_n = rem.min(PAGE_SIZE);
+                        if let Some(next_page) = leaf[next_idx].as_ref()
+                            && let Bytes::Alias(next_ptr) = next_page.bytes
+                            && next_ptr.as_ptr() as usize == start as usize + run
+                        {
+                            run += next_n;
+                            rem -= next_n;
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // SAFETY: every page in the coalesced run is a live Alias inside
+                    // the same contiguous NativeChunk allocation.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(start, out.as_mut_ptr().add(pos), run);
+                    }
+                    pos += run;
+                    if pos >= out.len() || run - 1 >= (chunk_last - at) as usize {
+                        at = at.wrapping_add(run as u64);
+                        break;
+                    }
+                    at += run as u64;
+                    continue;
+                }
+                page.bytes.read(offset, &mut out[pos..pos + n]);
+                pos += n;
+                if pos >= out.len() || n - 1 >= (chunk_last - at) as usize {
+                    at = at.wrapping_add(n as u64);
+                    break;
+                }
+                at += n as u64;
+            }
         }
         Ok(())
     }
@@ -932,15 +1020,72 @@ impl GuestAddressSpace {
     }
 
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         self.check(address, bytes.len(), Access::Write)?;
-        for (at, part) in spans(address, bytes.len()) {
-            let offset = (at & PAGE_MASK) as usize;
-            let page = self.page_mut(at);
-            let len = part.len();
-            page.bytes.write(offset, &bytes[part]);
-            if page.code_lines != 0 {
-                self.invalidate_code_range(at, len);
+        let last = address + (bytes.len() as u64 - 1);
+        let mut dirty_code = Vec::new();
+        let mut at = address;
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let chunk = at & !CHUNK_MASK;
+            let leaf = self.leaves.get_mut(&chunk).unwrap();
+            let chunk_last = (chunk | CHUNK_MASK).min(last);
+            loop {
+                let idx = slot(at);
+                let offset = (at & PAGE_MASK) as usize;
+                let n = ((chunk_last - at) as usize + 1).min(PAGE_SIZE - offset);
+                let page = leaf[idx].as_mut().unwrap();
+                #[cfg(unix)]
+                if page.code_lines == 0
+                    && let Bytes::Alias(ptr) = page.bytes
+                {
+                    let start = unsafe { ptr.as_ptr().add(offset) };
+                    let mut run = n;
+                    let mut next_idx = idx + 1;
+                    let mut rem = (chunk_last - at) as usize + 1 - n;
+                    while rem > 0 {
+                        let next_n = rem.min(PAGE_SIZE);
+                        if let Some(next_page) = leaf[next_idx].as_ref()
+                            && next_page.code_lines == 0
+                            && let Bytes::Alias(next_ptr) = next_page.bytes
+                            && next_ptr.as_ptr() as usize == start as usize + run
+                        {
+                            run += next_n;
+                            rem -= next_n;
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // SAFETY: every page in the coalesced run is a live Alias inside
+                    // the same contiguous NativeChunk allocation, exclusively owned here.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), start, run);
+                    }
+                    pos += run;
+                    if pos >= bytes.len() || run - 1 >= (chunk_last - at) as usize {
+                        at = at.wrapping_add(run as u64);
+                        break;
+                    }
+                    at += run as u64;
+                    continue;
+                }
+                page.bytes.write(offset, &bytes[pos..pos + n]);
+                if page.code_lines != 0 && page.code_lines & line_mask(offset, n) != 0 {
+                    dirty_code.push(at & !PAGE_MASK);
+                }
+                pos += n;
+                if pos >= bytes.len() || n - 1 >= (chunk_last - at) as usize {
+                    at = at.wrapping_add(n as u64);
+                    break;
+                }
+                at += n as u64;
             }
+        }
+        for base in dirty_code {
+            self.changed(base);
         }
         Ok(())
     }
@@ -962,13 +1107,34 @@ impl GuestAddressSpace {
     }
 
     pub fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
-        if len != 0 {
-            last_address(address, len as u64)?;
-            for (at, _) in spans(address, len) {
-                self.page_bytes_checked(at, access)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let last = last_address(address, len as u64)?;
+        let mut at = address;
+        loop {
+            let chunk = at & !CHUNK_MASK;
+            let leaf = self.leaves.get(&chunk).ok_or(MemoryError::Unmapped(at))?;
+            let chunk_last = (chunk | CHUNK_MASK).min(last);
+            loop {
+                let page = leaf[slot(at)].as_ref().ok_or(MemoryError::Unmapped(at))?;
+                if !page.permissions.allows(access) {
+                    return Err(MemoryError::PermissionDenied {
+                        address: at,
+                        access,
+                    });
+                }
+                let page_last = at | PAGE_MASK;
+                if page_last >= chunk_last {
+                    if chunk_last >= last {
+                        return Ok(());
+                    }
+                    at = chunk_last + 1;
+                    break;
+                }
+                at = page_last + 1;
             }
         }
-        Ok(())
     }
 
     /// Give a bounded instruction view using the existing checked execute fetch.

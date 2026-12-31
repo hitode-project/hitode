@@ -207,6 +207,7 @@ pub struct Session64 {
     live: Rc<Cell<usize>>,
     wake: WakeEvent,
     shared_data: adv_nt::kuser::SharedData64,
+    wall_anchor: Option<(Instant, u64)>,
     exit: adv_cpu::GuestVa,
     dispatcher: adv_cpu::GuestVa,
     finished: Option<u32>,
@@ -294,8 +295,32 @@ impl Session64 {
         self.machine.warm_entries(entries)
     }
 
-    fn refresh_time(&mut self) -> Result<(), String> {
-        let now = Time::now(&mut self.services.borrow_mut().sys.clock);
+    fn refresh_time_at(&mut self, at: Instant) -> Result<(), String> {
+        let mut services = self.services.borrow_mut();
+        let clock = &mut services.sys.clock;
+        let now = if clock.is_virtual() {
+            Time::now(clock)
+        } else {
+            let unix = match self.wall_anchor {
+                Some((anchor_at, anchor_unix))
+                    if at
+                        .checked_duration_since(anchor_at)
+                        .is_some_and(|d| d.as_millis() < 50) =>
+                {
+                    anchor_unix + at.duration_since(anchor_at).as_micros() as u64 * 10
+                }
+                _ => {
+                    let unix = clock.system_time() - adv_machine::clock::UNIX_EPOCH_SYSTEM_TIME;
+                    self.wall_anchor = Some((at, unix));
+                    unix
+                }
+            };
+            Time {
+                monotonic: clock.now_us() * 10,
+                unix,
+            }
+        };
+        drop(services);
         self.shared_data
             .refresh(&mut self.machine.vm, now)
             .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))

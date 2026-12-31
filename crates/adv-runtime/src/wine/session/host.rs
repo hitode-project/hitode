@@ -530,6 +530,7 @@ impl Host {
             elf,
             tls,
             shared_data,
+            wall_anchor: None,
             exit,
             dispatcher,
             finished: None,

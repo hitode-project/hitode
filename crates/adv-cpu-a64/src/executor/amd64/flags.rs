@@ -59,12 +59,26 @@ fn nzcv(op: M, cc: C) -> Option<Cond> {
     })
 }
 
-fn definitions(i: &Instruction) -> u32 {
+fn definitions(i: &Instruction) -> (u32, u32) {
     match i.mnemonic() {
-        M::Add | M::Adc | M::Sub | M::Sbb | M::Cmp | M::Neg | M::Popcnt => ALL,
-        M::And | M::Or | M::Xor | M::Test => ALL & !F::AF,
-        M::Inc | M::Dec => ALL & !F::CF,
-        _ => 0,
+        M::Add | M::Adc | M::Sub | M::Sbb | M::Cmp | M::Neg | M::Popcnt => (ALL, ALL),
+        M::And | M::Or | M::Xor | M::Test => (ALL & !F::AF, ALL & !F::AF),
+        M::Inc | M::Dec => (ALL & !F::CF, ALL & !F::CF),
+        M::Shl | M::Shr | M::Sar => {
+            if matches!(i.op1_kind(), K::Register | K::Memory) {
+                (0, ALL & !F::AF)
+            } else {
+                let mask = if width(i) == 64 { 63 } else { 31 };
+                let count = i.immediate(1) as u32 & mask;
+                let written = match count {
+                    0 => 0,
+                    1 => ALL & !F::AF,
+                    _ => F::ZF | F::SF | F::PF | F::CF,
+                };
+                (written, written)
+            }
+        }
+        _ => (0, 0),
     }
 }
 
@@ -83,10 +97,12 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
                 out | taken
             };
         }
-        let defs = definitions(i);
+        let (must_defs, may_defs) = definitions(i);
         let writes_memory =
             i.op0_kind() == K::Memory && !matches!(i.mnemonic(), M::Cmp | M::Test | M::Lea);
-        plan[n].dead = defs != 0 && !writes_memory && out & defs == 0;
+        plan[n].dead = (may_defs != 0 || matches!(i.mnemonic(), M::Shl | M::Shr | M::Sar))
+            && !writes_memory
+            && out & may_defs == 0;
         let may_stop = i.op_kinds().any(|k| k == K::Memory) && i.mnemonic() != M::Lea
             || i.is_string_instruction()
             || matches!(
@@ -107,7 +123,7 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
         live[n] = if may_stop {
             ALL
         } else {
-            (out & !defs) | (i.rflags_read() & ALL)
+            (out & !must_defs) | (i.rflags_read() & ALL)
         };
     }
     for (n, pair) in insns.windows(2).enumerate() {
@@ -126,7 +142,7 @@ pub(super) fn analyze(insns: &[Instruction], optimize: bool) -> Vec<Demand> {
         let Some(c) = nzcv(i.mnemonic(), j.condition_code()) else {
             continue;
         };
-        let defs = definitions(i);
+        let defs = definitions(i).0;
         let fallthrough = live[n + 2] & defs != 0;
         if !j.is_jcc_short_or_near() && fallthrough {
             // A live-out image may re-read both producer operands after

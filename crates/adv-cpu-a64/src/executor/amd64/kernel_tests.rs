@@ -845,7 +845,7 @@ fn rewritten_loop_retires_its_kernel() {
 
 // spec: A64-AMD64-1, A64-AMD64-3
 #[test]
-fn a_loop_beyond_the_trace_limit_stays_whole_only_for_a_kernel() {
+fn a_loop_beyond_the_trace_limit_stays_whole_for_tier2_and_kernels() {
     let case = vertical(true);
     let mut e = make(&case.code);
     let (insns, kernel) = Kernel::discover(&mut e.memory, G);
@@ -855,7 +855,7 @@ fn a_loop_beyond_the_trace_limit_stays_whole_only_for_a_kernel() {
     assert!(e.memory.overlaps_code(G + case.code.len() as u64 - 2, 1));
 
     let mut code = case.code.clone();
-    // pavgb xmm0,[r9] -> pminub
+    // pavgb xmm0,[r9] -> pminub (no longer matches a kernel, still a Tier-2 loop)
     let at = code
         .windows(4)
         .position(|w| w == [0x41, 0x0f, 0xe0, 0x81])
@@ -863,7 +863,8 @@ fn a_loop_beyond_the_trace_limit_stays_whole_only_for_a_kernel() {
     code[at + 2] = 0xda;
     let mut e = make(&code);
     let (insns, kernel) = Kernel::discover(&mut e.memory, G);
-    assert_eq!((insns.len(), kernel.is_some()), (32, false));
+    assert_eq!((insns.len() as u64, kernel.is_some()), (case.count, false));
+    assert!(tier2::candidate(&insns));
 }
 
 // spec: A64-AMD64-1, A64-AMD64-3

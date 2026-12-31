@@ -116,8 +116,43 @@ pub(crate) struct Backing {
     pub offset: u64,
     pub original: Vec<u8>,
     server: Option<Arc<adv_cpu::shared_memory::SharedAllocation>>,
+    /// True when wineserver or an external fd outside NT file writes may
+    /// mutate the backing (writable fd or unlinked anonymous shared memory).
+    external_writer: bool,
+    checked_revision: [std::sync::atomic::AtomicU64; 3],
 }
 impl Backing {
+    fn load_revision(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.checked_revision[0].load(Relaxed),
+            self.checked_revision[1].load(Relaxed),
+            self.checked_revision[2].load(Relaxed),
+        )
+    }
+
+    fn store_revision(&self, rev: (u64, u64, u64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.checked_revision[0].store(rev.0, Relaxed);
+        self.checked_revision[1].store(rev.1, Relaxed);
+        self.checked_revision[2].store(rev.2, Relaxed);
+    }
+
+    fn may_change_externally(fd: std::os::fd::RawFd) -> bool {
+        // SAFETY: fcntl(F_GETFL) and fstat take a live raw fd owned by `file`.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+                return true;
+            }
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if libc::fstat(fd, st.as_mut_ptr()) != 0 {
+                return true;
+            }
+            st.assume_init().st_nlink == 0
+        }
+    }
+
     pub fn new(
         at: u64,
         file: Arc<File>,
@@ -127,6 +162,7 @@ impl Backing {
         writable: bool,
     ) -> Self {
         let identity = crate::journal::fd_file_id(file.as_raw_fd());
+        let external_writer = writable || Self::may_change_externally(file.as_raw_fd());
         let server = if server && !original.is_empty() {
             adv_cpu::shared_memory::SharedAllocation::map_file(
                 file.as_fd(),
@@ -138,6 +174,7 @@ impl Backing {
         } else {
             None
         };
+        let rev = crate::file::probe_revision();
         Self {
             at,
             file,
@@ -145,6 +182,12 @@ impl Backing {
             offset,
             original,
             server,
+            external_writer,
+            checked_revision: [
+                std::sync::atomic::AtomicU64::new(rev.0),
+                std::sync::atomic::AtomicU64::new(rev.1),
+                std::sync::atomic::AtomicU64::new(rev.2),
+            ],
         }
     }
 }
@@ -443,21 +486,32 @@ impl Process64 {
         if !refresh_shared && self.unwatched == Some(key) {
             return Ok(m.run_until_exit());
         }
+        let check_watched = self.unwatched != Some(key);
         let mut watched = BTreeMap::new();
         let mut external = Vec::new();
+        let probe_rev = crate::file::probe_revision();
         for view in self.views.values() {
+            let readonly_uniform = view.pages.is_empty()
+                && matches!(
+                    view.protection,
+                    memory::PAGE_READONLY | memory::PAGE_EXECUTE_READ | memory::PAGE_NOACCESS
+                );
             for b in &view.files {
                 let Some(id) = b.identity else { continue };
-                if view.protection == memory::PAGE_READONLY && view.pages.is_empty() {
-                    if !refresh_shared {
+                let needs_server_check = refresh_shared
+                    && b.server.is_some()
+                    && (b.external_writer || b.load_revision() != probe_rev);
+                if readonly_uniform {
+                    if !needs_server_check {
                         continue;
                     }
-                    let Some(server) = &b.server else {
-                        continue;
-                    };
+                    let server = b.server.as_ref().unwrap();
                     if server.equals_bytes(0, &b.original) {
+                        b.store_revision(probe_rev);
                         continue;
                     }
+                } else if !check_watched && !needs_server_check {
+                    continue;
                 }
                 let shared = b.server.is_some()
                     || self.views.values().flat_map(|v| &v.files).any(|peer| {
@@ -474,7 +528,7 @@ impl Process64 {
                     if view.private.contains(&at) || (!shared && !view.copy_on_write(at)) {
                         continue;
                     }
-                    if refresh_shared && let Some(server) = &b.server {
+                    if needs_server_check && let Some(server) = &b.server {
                         let n = (b.original.len() - offset).min(PAGE as usize);
                         if !server.equals_bytes(offset, &b.original[offset..offset + n]) {
                             let mut bytes = vec![0u8; n];
@@ -484,18 +538,24 @@ impl Process64 {
                             }
                         }
                     }
-                    if let Some(perm) = m.vm.memory.page_permissions(at)
+                    if check_watched
+                        && let Some(perm) = m.vm.memory.page_permissions(at)
                         && perm.write
                     {
                         watched.insert(at, perm);
                     }
+                }
+                if needs_server_check {
+                    b.store_revision(probe_rev);
                 }
             }
         }
         for (id, offset, bytes) in external {
             self.update_views(&mut m.vm.memory, id, offset, &bytes)?;
         }
-        self.unwatched = watched.is_empty().then_some(key);
+        if check_watched {
+            self.unwatched = watched.is_empty().then_some(key);
+        }
         if watched.is_empty() {
             return Ok(m.run_until_exit());
         }

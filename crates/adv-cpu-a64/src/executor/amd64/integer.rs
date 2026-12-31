@@ -113,6 +113,39 @@ impl Lower<'_> {
     pub fn shift(&mut self, i: &Instruction) {
         let bits = width(i);
         let op = i.mnemonic();
+        if self.dead_flags
+            && bits >= 32
+            && matches!(op, M::Shl | M::Shr | M::Sar)
+            && i.op0_kind() == K::Register
+        {
+            let size = if bits == 64 { X } else { W };
+            let dst = pinned(gpr(i.op0_register()).index);
+            if !matches!(i.op1_kind(), K::Register | K::Memory) {
+                let count = (i.immediate(1) as u32) & (bits - 1);
+                let word = match op {
+                    M::Shl => a::lsl_imm(size, dst, dst, count),
+                    M::Sar => a::asr_imm(size, dst, dst, count),
+                    _ => a::lsr_imm(size, dst, dst, count),
+                };
+                self.a.emit(word);
+            } else {
+                let shift = match op {
+                    M::Shl => Lsl,
+                    M::Sar => Asr,
+                    _ => Lsr,
+                };
+                let count = if i.op1_kind() == K::Register {
+                    let c = gpr(i.op1_register());
+                    debug_assert_eq!(c.shift, 0);
+                    pinned(c.index)
+                } else {
+                    self.source(i, 1, r(1));
+                    r(1)
+                };
+                self.a.emit(a::shiftv(size, shift, dst, dst, count));
+            }
+            return;
+        }
         self.source(i, 0, r(0));
         self.source(i, 1, r(1));
         self.stage_flags(i);

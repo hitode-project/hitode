@@ -916,8 +916,9 @@ impl Session64 {
             if let Some(code) = self.finished {
                 return Ok(FrameExit64::Terminated(code));
             }
-            let pause = self.pauses(deadline);
-            let expired = Instant::now() >= turn;
+            let mut now = Instant::now();
+            let pause = deadline.is_some_and(|end| now >= end) || self.yields();
+            let expired = now >= turn;
             if !schedule && (pause || expired) {
                 self.frame_boundary(self.current, true)?;
             }
@@ -944,10 +945,11 @@ impl Session64 {
                 if self.yields() {
                     return Ok(FrameExit64::Paused);
                 }
-                turn = Instant::now() + quantum;
+                now = Instant::now();
+                turn = now + quantum;
                 schedule = false;
             }
-            self.refresh_time()?;
+            self.refresh_time_at(now)?;
             if self.threads[self.current].notify
                 && self.threads[self.current].notification.is_none()
             {
@@ -966,40 +968,44 @@ impl Session64 {
                     self.machine.state.regs[0] = status::NOT_SUPPORTED.into();
                 }
             }
-            let (stop, flushed) = if let State64::Boundary(stop, flushed) =
-                self.threads[self.current].state
-            {
-                self.threads[self.current].state = State64::Ready;
-                (stop, flushed)
-            } else {
-                let end = deadline.map_or(turn, |limit| turn.min(limit));
-                // A direct body runs on the same owner without waiting,
-                // changing threads or entering the server. Retain the
-                // current quantum and poll its deadline on each reentry.
-                let generation = self.shared.driver.borrow().generation;
-                let mut refresh = last_generation.replace(generation) != Some(generation);
-                let stop = loop {
-                    self.machine
-                        .set_execution_budget(Some(end.saturating_duration_since(Instant::now())));
-                    let stop = self.process.execute(&mut self.machine, refresh);
-                    self.machine.set_execution_budget(budget);
-                    let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
-                    if let Stop64::HostCall(id) = stop
-                        && self.handle_direct(id)?
-                    {
-                        refresh = false;
-                        if self.interruptible && self.wake.frontend_pending() {
-                            break Stop64::Budget;
+            let (stop, flushed) =
+                if let State64::Boundary(stop, flushed) = self.threads[self.current].state {
+                    self.threads[self.current].state = State64::Ready;
+                    (stop, flushed)
+                } else {
+                    let end = deadline.map_or(turn, |limit| turn.min(limit));
+                    // A direct body runs on the same owner without waiting,
+                    // changing threads or entering the server. Retain the
+                    // current quantum and poll its deadline on each reentry.
+                    let generation = self.shared.driver.borrow().generation;
+                    let mut refresh = last_generation.replace(generation) != Some(generation);
+                    let mut reentry = false;
+                    let stop = loop {
+                        if reentry {
+                            now = Instant::now();
                         }
-                        continue;
-                    }
-                    if matches!(stop, Stop64::Syscall(_)) {
-                        self.refresh_time()?;
-                    }
-                    break stop;
+                        reentry = true;
+                        self.machine
+                            .set_execution_budget(Some(end.saturating_duration_since(now)));
+                        let stop = self.process.execute(&mut self.machine, refresh);
+                        self.machine.set_execution_budget(budget);
+                        let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
+                        if let Stop64::HostCall(id) = stop
+                            && self.handle_direct(id)?
+                        {
+                            refresh = false;
+                            if self.interruptible && self.wake.frontend_pending() {
+                                break Stop64::Budget;
+                            }
+                            continue;
+                        }
+                        if matches!(stop, Stop64::Syscall(_)) {
+                            self.refresh_time_at(Instant::now())?;
+                        }
+                        break stop;
+                    };
+                    (stop, false)
                 };
-                (stop, false)
-            };
             let observes = match stop {
                 Stop64::HostCall(0) => self.machine.state.rip == self.exit.0 + 1,
                 Stop64::Syscall(number) => amd64::observes_views(number),

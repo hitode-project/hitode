@@ -115,12 +115,12 @@ impl Elf64Session {
 
     /// Resolve undefined imports through per-symbol SysV thunks. The guest
     /// objects already loaded retain priority over the host adapters.
-    pub fn load_unixlib<C: Cpu64>(
+    pub fn load_unixlib<C: Cpu64, S: std::hash::BuildHasher>(
         &mut self,
         machine: &mut Machine64<C>,
         name: &str,
         file: &[u8],
-        thunks: &mut std::collections::HashMap<u64, String>,
+        thunks: &mut std::collections::HashMap<u64, String, S>,
     ) -> Result<GuestVa, LoadError> {
         if let Some(&base) = self.modules.get(name) {
             return Ok(base);

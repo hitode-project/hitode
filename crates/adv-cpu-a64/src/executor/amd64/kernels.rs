@@ -522,8 +522,8 @@ unsafe extern "C" fn enter(
 }
 
 impl Kernel {
-    /// Trace an entry. A loop beyond the trace limit stays whole only for a
-    /// kernel, since the owner promotes such a unit like any other loop.
+    /// Trace an entry. A straight-line loop beyond the trace limit stays whole
+    /// so Tier 2 and whole-loop kernels see the complete body.
     pub fn discover(memory: &mut SparseMemory, rip: u64) -> (Vec<Instruction>, Option<Self>) {
         let insns = trace(memory, rip);
         if tier2::candidate(&insns) {
@@ -540,10 +540,9 @@ impl Kernel {
         // bytes early changes nothing.
         let rest = trace(memory, insns[insns.len() - 1].next_ip());
         let whole = [&insns[..], &rest].concat();
-        if tier2::candidate(&whole)
-            && let Some(kernel) = Self::detect(&whole)
-        {
-            return (whole, Some(kernel));
+        if tier2::candidate(&whole) {
+            let kernel = Self::detect(&whole);
+            return (whole, kernel);
         }
         (insns, None)
     }

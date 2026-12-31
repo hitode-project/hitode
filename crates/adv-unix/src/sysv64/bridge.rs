@@ -1,11 +1,40 @@
 //! Materialize a call plan on the interrupted guest stack. The guest
 //! returns through a registered thunk, so faults and callbacks can suspend it.
 use super::{
-    AggregateReturn, Class, Direction, Location, Passing, ReturnPlace, ThreadBases,
+    AggregateReturn, Class, Direction, Location, Passing, RED_ZONE, ReturnPlace, ThreadBases,
     plan_with_result,
 };
 use adv_cpu::{GuestAbi, GuestVa, amd64::Access};
 use adv_machine::amd64::{Amd64State, Machine64, MemoryError, RSP, SparseMemory};
+
+const UNIX_SAVE_BYTES: usize = 16 + 10 * 16;
+
+fn save_to_unix(cpu: &Amd64State, mem: &mut SparseMemory, base: u64) -> Result<(), MemoryError> {
+    let mut buf = [0u8; UNIX_SAVE_BYTES];
+    buf[..8].copy_from_slice(&cpu.regs[7].to_le_bytes()); // Rdi
+    buf[8..16].copy_from_slice(&cpu.regs[6].to_le_bytes()); // Rsi
+    for i in 0..10 {
+        let off = 16 + i * 16;
+        buf[off..off + 16].copy_from_slice(&cpu.xmm[6 + i]);
+    }
+    mem.write(base, &buf)
+}
+
+fn restore_from_unix(
+    cpu: &mut Amd64State,
+    mem: &SparseMemory,
+    base: u64,
+) -> Result<(), MemoryError> {
+    let mut buf = [0u8; UNIX_SAVE_BYTES];
+    mem.read(base, &mut buf)?;
+    cpu.regs[7] = u64::from_le_bytes(buf[..8].try_into().unwrap()); // Rdi
+    cpu.regs[6] = u64::from_le_bytes(buf[8..16].try_into().unwrap()); // Rsi
+    for i in 0..10 {
+        let off = 16 + i * 16;
+        cpu.xmm[6 + i].copy_from_slice(&buf[off..off + 16]);
+    }
+    Ok(())
+}
 
 fn gpr(location: Location) -> usize {
     match location {
@@ -62,7 +91,7 @@ fn write(
 pub struct Call {
     rsp: u64,
     abi: GuestAbi,
-    saves: Vec<(Location, u64)>,
+    save_base: Option<u64>,
     result: Option<(AggregateReturn, u64)>,
 }
 
@@ -103,6 +132,65 @@ impl Call {
             GuestAbi::MsX64 => (Direction::ToUnix, GuestAbi::SysV64),
             GuestAbi::SysV64 => (Direction::ToWindows, GuestAbi::MsX64),
         };
+        if direction == Direction::ToUnix
+            && !variadic
+            && matches!(result, Class::Integer)
+            && signature.len() <= 16
+            && signature.iter().all(|c| matches!(c, Class::Integer))
+        {
+            let count = signature.len();
+            let save_base = rsp
+                .checked_sub(UNIX_SAVE_BYTES as u64)
+                .ok_or(MemoryError::InvalidPageRange)?;
+            let extra_out = count.saturating_sub(6);
+            let outgoing = (extra_out as u64) * 8;
+            let callee_rsp = (save_base
+                .checked_sub(outgoing)
+                .ok_or(MemoryError::InvalidPageRange)?
+                & !15)
+                .checked_sub(8)
+                .ok_or(MemoryError::InvalidPageRange)?;
+            let stack_limit = callee_rsp
+                .checked_sub(RED_ZONE)
+                .ok_or(MemoryError::InvalidPageRange)?;
+            mem.check(stack_limit, (rsp - stack_limit) as usize, Access::Write)?;
+            const MS_REGS: [usize; 4] = [1, 2, 8, 9];
+            const SYSV_REGS: [usize; 6] = [7, 6, 2, 1, 8, 9];
+            let mut args = [0u64; 16];
+            for (dst, &reg) in args.iter_mut().zip(&MS_REGS).take(count) {
+                *dst = cpu.regs[reg];
+            }
+            if count > 4 {
+                let extra_in = count - 4;
+                let mut stack_in = [0u8; 12 * 8];
+                let bytes = &mut stack_in[..extra_in * 8];
+                let src = rsp.checked_add(40).ok_or(MemoryError::AddressOverflow)?;
+                mem.read(src, bytes)?;
+                for i in 0..extra_in {
+                    args[4 + i] = u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
+                }
+            }
+            save_to_unix(cpu, mem, save_base)?;
+            let mut frame_out = [0u8; (1 + 10) * 8];
+            frame_out[..8].copy_from_slice(&return_thunk.0.to_le_bytes());
+            for i in 0..extra_out {
+                frame_out[(i + 1) * 8..(i + 2) * 8].copy_from_slice(&args[6 + i].to_le_bytes());
+            }
+            mem.write(callee_rsp, &frame_out[..(1 + extra_out) * 8])?;
+            let state = &mut machine.state;
+            for (&reg, &val) in SYSV_REGS.iter().zip(&args).take(count) {
+                state.regs[reg] = val;
+            }
+            state.regs[RSP] = callee_rsp;
+            state.rip = target.0;
+            state.abi = abi;
+            return Ok(Self {
+                rsp,
+                abi: GuestAbi::MsX64,
+                save_base: Some(save_base),
+                result: None,
+            });
+        }
         let frame = plan_with_result(
             direction,
             signature,
@@ -138,15 +226,9 @@ impl Call {
             }
             values.push(data);
         }
-        for &(loc, at) in &frame.saves {
-            let mut value = [0; 16];
-            let size = if matches!(loc, Location::Xmm(_)) {
-                16
-            } else {
-                8
-            };
-            read(cpu, mem, loc, &mut value[..size])?;
-            mem.write(at, &value[..size])?;
+        let save_base = frame.saves.first().map(|&(_, at)| at);
+        if let Some(base) = save_base {
+            save_to_unix(cpu, mem, base)?;
         }
         let mut next = cpu.clone();
         let result = frame.result.map(|result| {
@@ -187,7 +269,7 @@ impl Call {
         let caller = Self {
             rsp,
             abi: cpu.abi,
-            saves: frame.saves,
+            save_base,
             result,
         };
         machine.state = next;
@@ -211,15 +293,8 @@ impl Call {
         if let Some((result, buffer)) = self.result {
             result.finish(&mut next, mem, buffer)?;
         }
-        for (loc, at) in self.saves {
-            let mut data = [0; 16];
-            let size = if matches!(loc, Location::Xmm(_)) {
-                16
-            } else {
-                8
-            };
-            mem.read(at, &mut data[..size])?;
-            write(&mut next, mem, loc, &data[..size])?;
+        if let Some(base) = self.save_base {
+            restore_from_unix(&mut next, mem, base)?;
         }
         if let Some(pc) = syscall_pc {
             next.rip = pc;
