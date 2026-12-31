@@ -223,6 +223,14 @@ impl Evidence {
                 local.registry_hints.push(key);
             }
         }
+        let mut write_parents = std::collections::BTreeMap::<(Anchor, String), usize>::new();
+        for (anchor, path) in &self.writes {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                *write_parents
+                    .entry((*anchor, parent.to_lowercase()))
+                    .or_default() += 1;
+            }
+        }
         let mut pending = BTreeSet::new();
         let written = self
             .writes
@@ -246,13 +254,20 @@ impl Evidence {
             }) {
                 continue;
             }
-            // Only offer a directory for a distinct save subfolder. Never
-            // expand to an entire vendor or Documents root.
+            // Offer a directory for a game-scoped save folder (e.g.
+            // `Saved Games/Vendor/Game` with multiple game writes, or a known
+            // save subfolder) instead of listing every individual slot file.
             let (path, kind) = match path.rsplit_once('/') {
                 Some((parent, _))
-                    if is_known_save_dir_name(parent)
-                        && parent.matches('/').count()
-                            >= if anchor == Anchor::UserProfile { 3 } else { 1 }
+                    if adoption::private_parent(anchor, parent)
+                        && (is_known_save_dir_name(parent)
+                            || (reason == CandidateReason::GameWrite
+                                && (write_parents
+                                    .get(&(anchor, parent.to_lowercase()))
+                                    .copied()
+                                    .unwrap_or(0)
+                                    > 1
+                                    || relative(parent, "Saved Games").is_some())))
                         && !profile
                             .ignored
                             .iter()
@@ -266,6 +281,13 @@ impl Evidence {
                 || save_sets::validate_save_location(anchor, &path, kind, roots).is_err()
             {
                 continue;
+            }
+            if kind == LocationKind::Directory {
+                local.journal.retain(|c| {
+                    !(c.anchor == anchor
+                        && c.kind == LocationKind::File
+                        && ci_is_under(&c.path, &path))
+                });
             }
             if let Some(previous) = local
                 .journal
@@ -643,5 +665,48 @@ mod tests {
         }
         assert_eq!(log.coverage, Coverage::Incomplete);
         assert_eq!(log.files.len(), LIMIT);
+    }
+
+    // spec: HOST-SAVE-15
+    #[test]
+    fn multiple_game_writes_in_a_private_folder_group_into_one_directory_suggestion() {
+        let root = std::env::temp_dir().join(save_sets::new_random_id("group-hint"));
+        let sub = root.join("SubSaveDir");
+        fs::create_dir_all(&sub).unwrap();
+        let folder = root.canonicalize().unwrap();
+        for name in ["MessageFlag.dat", "Save000", "Save000GS"] {
+            fs::write(sub.join(name), b"save").unwrap();
+        }
+        let mut evidence = Evidence {
+            coverage: Coverage::Incomplete,
+            ..Default::default()
+        };
+        for name in ["MessageFlag.dat", "Save000", "Save000GS"] {
+            evidence.add(Anchor::GameDir, format!("SubSaveDir/{name}"), true);
+        }
+        let roots = save_sets::HostRoots {
+            data_dir: &folder,
+            game_folder: &folder,
+            drive_c: Path::new(""),
+            exe: "app.exe",
+            program_files: None,
+            codepage: 932,
+        };
+        let profile = SaveProfile::default();
+        let mut local = Permissions::default();
+        // Pre-existing loose file hints under the same folder are replaced by the directory hint.
+        local.journal.push(TrackedCandidate {
+            anchor: Anchor::GameDir,
+            path: "SubSaveDir/Save000".into(),
+            kind: LocationKind::File,
+            reason: CandidateReason::GameWrite,
+            last_seen_at: 1,
+        });
+        evidence.merge(&roots, &profile, &mut local);
+        let _ = fs::remove_dir_all(root);
+        assert_eq!(local.journal.len(), 1);
+        assert_eq!(local.journal[0].path, "SubSaveDir");
+        assert_eq!(local.journal[0].kind, LocationKind::Directory);
+        assert_eq!(local.journal[0].reason, CandidateReason::GameWrite);
     }
 }

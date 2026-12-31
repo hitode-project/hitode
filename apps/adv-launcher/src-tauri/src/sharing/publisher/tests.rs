@@ -280,3 +280,39 @@ fn full_library_tracks_new_titles_and_respects_exclusions_after_restart() {
     assert!(server.permissions("phone").unwrap().excluded.is_empty());
     assert!(f.catalog(&server, "phone").is_empty());
 }
+
+// spec: HOST-NET-14 HOST-NET-15
+#[test]
+fn system_icon_folder_is_allowed_and_hardlinked_program_reports_distinct_error() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_SYSTEM, GetFileAttributesW, SetFileAttributesW,
+    };
+    let f = Fixture::new();
+    let server = Publisher::new(&f.data);
+    let wide: Vec<u16> = f.game.folder.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: NUL-terminated path valid for the duration of the call.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    assert_ne!(attrs, u32::MAX);
+    assert_ne!(
+        unsafe { SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_SYSTEM) },
+        0
+    );
+    let ready = server.readiness(&f.game).unwrap();
+    assert!(ready.supported());
+    server
+        .grant("phone", &f.game, Some(Access::Download), true)
+        .unwrap();
+    // Restore attribute so TempDir cleanup always succeeds.
+    let _ = unsafe { SetFileAttributesW(wide.as_ptr(), attrs) };
+
+    let sibling = f.path.join("hardlink-copy.exe");
+    fs::hard_link(f.game.folder.join(&f.game.exe), &sibling).unwrap();
+    assert_eq!(server.readiness(&f.game).unwrap_err(), HARDLINK);
+    assert_eq!(
+        server
+            .grant("phone", &f.game, Some(Access::Download), true)
+            .unwrap_err(),
+        HARDLINK
+    );
+}

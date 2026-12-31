@@ -2,7 +2,7 @@
 //! handles until it finishes using each child so Windows denies a rename halfway
 //! through the operation.
 
-use super::{BUSY, DENIED, MISSING, Reply};
+use super::{BUSY, DENIED, HARDLINK, MISSING, Reply};
 use crate::save_archive::sha256_hex;
 use std::fs::{self, File};
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
@@ -13,9 +13,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileBasicInfo, FindCloseChangeNotification, FindFirstChangeNotificationW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+    FindCloseChangeNotification, FindFirstChangeNotificationW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -89,6 +90,10 @@ impl Stamp {
 }
 
 pub(super) fn stamp(file: &File) -> Reply<Stamp> {
+    stamp_with(file, false)
+}
+
+fn stamp_with(file: &File, allow_system_dir: bool) -> Reply<Stamp> {
     let handle = file.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let mut times = FILE_BASIC_INFO::default();
@@ -107,12 +112,16 @@ pub(super) fn stamp(file: &File) -> Reply<Stamp> {
     }
     let pair = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
     let directory = times.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-    if times.FileAttributes
-        & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)
-        != 0
-        || (!directory && info.nNumberOfLinks != 1)
-    {
+    let blocked_attrs = if directory && allow_system_dir {
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_REPARSE_POINT
+    } else {
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT
+    };
+    if times.FileAttributes & blocked_attrs != 0 {
         return Err(DENIED.into());
+    }
+    if !directory && info.nNumberOfLinks != 1 {
+        return Err(HARDLINK.into());
     }
     Ok(Stamp {
         size: pair(info.nFileSizeHigh, info.nFileSizeLow),
@@ -125,21 +134,27 @@ pub(super) fn stamp(file: &File) -> Reply<Stamp> {
 }
 
 pub(super) fn open(path: &Path, directory: bool) -> Reply<Open> {
+    open_with(path, directory, false)
+}
+
+fn open_with(path: &Path, directory: bool, allow_system_dir: bool) -> Reply<Open> {
     let mut options = File::options();
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     if directory {
         options
             .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     } else {
-        options.read(true).share_mode(FILE_SHARE_READ);
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => MISSING,
         _ => BUSY,
     })?;
-    let stamp = stamp(&file)?;
+    let stamp = stamp_with(&file, allow_system_dir)?;
     if stamp.directory != directory {
         return Err(DENIED.into());
     }
@@ -164,7 +179,8 @@ impl Root {
         {
             return Err(DENIED.into());
         }
-        let handle = open(path, true)?;
+        // Windows sets FILE_ATTRIBUTE_SYSTEM on folders with custom icons.
+        let handle = open_with(path, true, true)?;
         let path = fs::canonicalize(path).map_err(|_| MISSING)?;
         let private = fs::canonicalize(data).map_err(|_| BUSY)?;
         if private.starts_with(&path) || path.starts_with(&private) {

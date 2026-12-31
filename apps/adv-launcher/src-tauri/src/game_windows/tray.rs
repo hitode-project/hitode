@@ -551,6 +551,9 @@ fn toast(app: &AppHandle, text: &str, target: SyncTarget) -> windows::core::Resu
             .Item(i as u32)?
             .AppendChild(&xml.CreateTextNode(&HSTRING::from(*value))?)?;
     }
+    let audio = xml.CreateElement(&HSTRING::from("audio"))?;
+    audio.SetAttribute(&HSTRING::from("silent"), &HSTRING::from("true"))?;
+    xml.DocumentElement()?.AppendChild(&audio)?;
     let notification = ToastNotification::CreateToastNotification(&xml)?;
     notification.SetTag(&HSTRING::from("save-sync"))?;
     let handle = app.clone();

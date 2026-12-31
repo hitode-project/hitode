@@ -94,24 +94,23 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
         result.machine = "other".into();
         return result;
     };
+    if header.is_dll() {
+        result.machine = "other".into();
+        return result;
+    }
     let end = header
         .sections
         .iter()
         .map(|s| u64::from(s.raw_offset) + u64::from(s.raw_size))
         .max()
         .unwrap_or_default();
-    if header.is_dll()
-        || end > MAX_IMAGE
-        || u64::from(header.size_of_image) > MAX_IMAGE
-        || file
+    let full_image = end <= MAX_IMAGE
+        && u64::from(header.size_of_image) <= MAX_IMAGE
+        && file
             .take(end.saturating_sub(bytes.len() as u64))
             .read_to_end(&mut bytes)
-            .is_err()
-        || (bytes.len() as u64) < end
-    {
-        result.machine = "other".into();
-        return result;
-    }
+            .is_ok()
+        && (bytes.len() as u64) >= end;
     if result.codepage == 0 {
         result.codepage = adv_codepage::detect(
             path.file_name()
@@ -121,18 +120,28 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
             &bytes,
         );
     }
-    let imports = Pe::parse(&bytes).and_then(|pe| {
-        let gl = |name: &str| {
-            name.rsplit(['/', '\\'])
-                .next()
-                .is_some_and(|dll| dll.eq_ignore_ascii_case("opengl32.dll"))
-        };
-        Ok(pe.imports()?.iter().any(|m| gl(&m.dll))
-            || pe.delay_imports()?.iter().any(|m| gl(&m.dll)))
-    });
-    match imports {
-        Ok(gl) => result.opengl = gl,
-        Err(_) => result.machine = "other".into(),
+    // OpenGL detection is advisory only. Large, packed or patched x86 images
+    // whose import tables cannot be parsed statically remain valid x86 programs.
+    if full_image {
+        let imports = Pe::parse(&bytes).map(|pe| {
+            let gl = |name: &str| {
+                name.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|dll| dll.eq_ignore_ascii_case("opengl32.dll"))
+            };
+            let direct = pe
+                .imports()
+                .map(|list| list.iter().any(|m| gl(&m.dll)))
+                .unwrap_or(false);
+            let delayed = pe
+                .delay_imports()
+                .map(|list| list.iter().any(|m| gl(&m.dll)))
+                .unwrap_or(false);
+            direct || delayed
+        });
+        if let Ok(gl) = imports {
+            result.opengl = gl;
+        }
     }
     result
 }
@@ -197,10 +206,35 @@ pub(super) mod tests {
             assert!(assessed.opengl);
             assert_eq!(assessed.codepage, 950);
         }
-        let mut image = image(None);
-        image[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
-        fs::write(&path, image).unwrap();
+        let mut image_64 = image(None);
+        image_64[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        fs::write(&path, image_64).unwrap();
         assert_eq!(inspect("64", 932).machine, "x64");
+
+        // Large x86 images (> 32 MiB) and x86 images with unparseable import
+        // directories remain supported x86 programs.
+        let mut large = image(None);
+        large[0x98 + 56..0x98 + 60].copy_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+        fs::write(&path, large).unwrap();
+        let large_res = inspect("large", 0);
+        assert_eq!(large_res.machine, "x86");
+        assert_eq!(large_res.codepage, 936);
+        assert!(large_res.supported());
+
+        let mut bad_imports = image(Some(false));
+        let import_dir = 0x98 + 96 + 8;
+        bad_imports[import_dir..import_dir + 4].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
+        fs::write(&path, bad_imports).unwrap();
+        let bad_res = inspect("bad-imports", 932);
+        assert_eq!(bad_res.machine, "x86");
+        assert!(!bad_res.opengl);
+        assert!(bad_res.supported());
+
+        let mut dll = image(None);
+        dll[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes());
+        fs::write(&path, dll).unwrap();
+        assert_eq!(inspect("dll", 932).machine, "other");
+
         fs::write(&path, b"bad").unwrap();
         assert_eq!(inspect("invalid", 932).machine, "other");
         fs::remove_dir_all(dir).unwrap();

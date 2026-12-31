@@ -3,8 +3,8 @@
 
 use super::private::Exclusions;
 use super::{
-    Access, BUSY, CHANGED, DENIED, LibraryGame, MISSING, Publisher, Reply, Request, Response, Root,
-    local, program_tag,
+    Access, BUSY, CHANGED, DENIED, HARDLINK, LibraryGame, MISSING, Publisher, Reply, Request,
+    Response, Root, local, program_tag,
 };
 use crate::covers;
 use crate::sharing::protocol::{File, MAX_RANGES, MAX_READ, Range};
@@ -122,7 +122,7 @@ impl Manifest {
             }
             let node = match local::open(&item.path(), directory) {
                 Ok(node) => node,
-                Err(error) if error == DENIED => continue,
+                Err(error) if error == DENIED || error == HARDLINK => continue,
                 Err(error) => return Err(error),
             };
             let tag = node.stamp.tag(&path);

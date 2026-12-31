@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gameAccess, firstShareReceiver, pairedComputers, VisibleChecks, assessment, sharedActions, type SharedGame } from "./sharing.ts";
+import {
+  gameAccess, firstShareReceiver, pairedComputers, VisibleChecks, assessment,
+  readinessIssue, shareErrorKey, sharedActions, type SharedGame,
+} from "./sharing.ts";
 
 // spec: HOST-NET-13 HOST-NET-14
 test("compatible games inherit download access unless restricted", () => {
@@ -104,4 +107,18 @@ test("send to a paired device targets only the first non-Windows peer", () => {
   assert.equal(firstShareReceiver([mac, pc, phone]), mac.deviceId);
   assert.equal(firstShareReceiver([pc]), undefined);
   assert.equal(firstShareReceiver([]), undefined);
+});
+
+// spec: HOST-NET-14 HOST-NET-15
+test("readinessIssue and shareErrorKey report concrete local sharing reasons", () => {
+  assert.equal(readinessIssue({ machine: "x86", codepage: 932, opengl: false, disc: false, registry: false }), "");
+  assert.equal(readinessIssue({ machine: "x64", codepage: 932, opengl: false, disc: false, registry: false }), "64 位程序，仅限 Windows");
+  assert.equal(readinessIssue({ machine: "other", codepage: 932, opengl: false, disc: false, registry: false }), "主程序无法跨端运行");
+  assert.equal(readinessIssue({ machine: "x86", codepage: 1252, opengl: false, disc: false, registry: false }), "暂不支持此文字编码");
+  assert.equal(readinessIssue(null, "network_hardlink"), "硬链接文件暂不支持共享");
+  assert.equal(readinessIssue(null, "network_missing"), "找不到游戏主程序或文件夹");
+  assert.equal(readinessIssue(null, "network_busy"), "文件正被占用，请稍后重试");
+  assert.equal(readinessIssue(null, "network_denied"), "无权访问此游戏目录");
+  assert.equal(shareErrorKey("network_hardlink"), "硬链接文件暂不支持共享");
+  assert.equal(shareErrorKey("unknown_error"), null);
 });

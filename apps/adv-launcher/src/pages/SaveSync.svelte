@@ -6,6 +6,7 @@
   import PortableSettings from "../components/PortableSettings.svelte";
   import SharedLibrary from "../components/SharedLibrary.svelte";
   import LibraryGrants from "../components/LibraryGrants.svelte";
+  import SendGamePanel from "../components/SendGamePanel.svelte";
   import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
@@ -20,7 +21,6 @@
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
-  import { firstShareReceiver } from "../lib/sharing";
   import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
   import { call } from "../lib/bridge";
@@ -272,13 +272,16 @@
     await lanSync.probe(true);
   }
 
-  const firstReceiver = $derived(firstShareReceiver(statusView?.peers ?? []));
+  const receivers = $derived((statusView?.peers ?? []).filter(peer => peer.platform !== "windows"));
+  let shareGameId = $state("");
+  let shareRevision = $state(0);
   function focusPeers(node: HTMLElement) {
     const visit = nav.visit;
     if (!visit.shareGame) return;
+    shareGameId = visit.shareGame;
+    visit.shareGame = undefined;
     void tick().then(() => {
-      visit.shareGame = undefined;
-      revealControl(node.querySelector<HTMLElement>("input[type=search]") ?? node.querySelector<HTMLElement>("h2"));
+      revealControl(node.querySelector<HTMLElement>("h2"));
     });
   }
 
@@ -454,6 +457,9 @@
             <button class="quiet" onclick={() => nav.go({ name: "settings" }, { focusCompanion: true })}>{t("去设置…")}</button>
           </p>
         {/if}
+        {#if device.windowsNative && shareGameId}
+          <SendGamePanel gameId={shareGameId} peers={receivers} onchanged={() => shareRevision++} onclose={() => shareGameId = ""} />
+        {/if}
         {#if statusView.peers.length === 0}
           <p class="empty">{t("暂无已配对设备")}</p>
         {:else}
@@ -541,7 +547,7 @@
               </div>
             {/if}
             {#if device.windowsNative && peer.platform !== "windows"}
-              <LibraryGrants peer={peer.deviceId} name={peer.deviceName} initial={peer.deviceId === firstReceiver ? nav.visit.shareGame : undefined} />
+              <LibraryGrants peer={peer.deviceId} name={peer.deviceName} {online} revision={shareRevision} />
             {:else if !device.windowsNative && peer.platform === "windows"}
               <SharedLibrary peer={peer.deviceId} name={peer.deviceName} />
             {/if}

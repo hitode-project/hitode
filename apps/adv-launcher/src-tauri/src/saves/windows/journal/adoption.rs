@@ -20,7 +20,7 @@ fn slot_name(file: &str) -> bool {
                 || matches!(stem, "persistent" | "systemsave" | "gamedata"))))
 }
 
-fn private_parent(anchor: Anchor, path: &str) -> bool {
+pub(super) fn private_parent(anchor: Anchor, path: &str) -> bool {
     let depth = path.split('/').count();
     match anchor {
         Anchor::GameDir => !path.is_empty(),

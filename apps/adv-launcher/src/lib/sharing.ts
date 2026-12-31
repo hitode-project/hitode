@@ -36,6 +36,29 @@ export function assessment(check: Readiness): string {
   return "可尝试跨端游玩";
 }
 
+const SHARE_ERRORS: Record<string, string> = {
+  network_hardlink: "硬链接文件暂不支持共享",
+  network_missing: "找不到游戏主程序或文件夹",
+  network_busy: "文件正被占用，请稍后重试",
+  network_denied: "无权访问此游戏目录",
+  network_program_unsupported: "此游戏暂不支持跨端运行",
+};
+
+/** Explains why a local Windows game cannot be shared for cross-device play. */
+export function readinessIssue(check: Readiness | null | undefined, error?: string): string {
+  if (error) return SHARE_ERRORS[error] ?? "检查失败，请稍后再试";
+  if (!check) return "";
+  if (check.machine === "x64") return "64 位程序，仅限 Windows";
+  if (check.machine !== "x86") return "主程序无法跨端运行";
+  if (![932, 936, 950].includes(check.codepage)) return "暂不支持此文字编码";
+  return "";
+}
+
+/** Local Windows sharing error key (never reuses remote WebDAV/SMB wording). */
+export function shareErrorKey(error: unknown): string | null {
+  return SHARE_ERRORS[String(error)] ?? null;
+}
+
 export interface SharedGame {
   share: string;
   title: string;

@@ -21,6 +21,7 @@ type Reply<T> = Result<T, String>;
 const MISSING: &str = "network_missing";
 const BUSY: &str = "network_busy";
 const DENIED: &str = "network_denied";
+const HARDLINK: &str = "network_hardlink";
 const CHANGED: &str = "network_changed";
 
 #[derive(Clone, Serialize, Deserialize)]
