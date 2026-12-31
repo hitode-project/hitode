@@ -287,10 +287,11 @@ impl Runtime {
                 })
             },
             |env, hwnd, mode, then| {
-                if let Some(windows) = env.ext.try_get_mut::<Win64Windows>() {
-                    windows.sizes.insert(hwnd, [mode.Width, mode.Height]);
-                }
-                then(env, Resume::Returned(0))
+                let Some(size) = env.ext.get_mut::<Win64Windows>().sizes.get_mut(&hwnd) else {
+                    return then(env, Resume::Returned(0));
+                };
+                *size = [mode.Width, mode.Height];
+                then(env, Resume::Returned(1))
             },
             None,
         );
@@ -2516,8 +2517,19 @@ impl Runtime {
                 if a[1] == 0 || m.read(a[1], &mut mode).is_err() {
                     return Ok(INVALID);
                 }
+                if !f.windows.contains_key(&hwnd64) {
+                    return Ok(INVALID);
+                }
+                let hwnd32 = self.sync_window(f, hwnd64);
                 self.machine.cpu.write(p, &mode).map_err(err)?;
-                self.invoke(SWAP_CHAIN, method, vec![id, p])
+                let hr = self.invoke(SWAP_CHAIN, method, vec![id, p])?;
+                if hr == 0 {
+                    // The DXGI callback only has access to the bridge's window table.
+                    // Apply the accepted client size to USER before the next input event.
+                    let [w, h] = self.machine.ext.get::<Win64Windows>().sizes[&hwnd32];
+                    f.resize_window_client(m, hwnd64, w, h)?;
+                }
+                Ok(hr)
             }
             "GetDesc" => {
                 if a[1] == 0 {
@@ -3067,6 +3079,25 @@ mod tests {
         assert_eq!((w, h), (16, 12));
         // Cleared to solid red (R=255, G=0, B=0, A=255) -> BGRA [0, 0, 255, 255].
         assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+
+        // The target client can differ from the retained 16x12 back buffer.
+        let mode = 0x2_3000;
+        m.write(mode, &[0; 28]).unwrap();
+        m.write(mode, &32u32.to_le_bytes()).unwrap();
+        m.write(mode + 4, &24u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_slot(
+                &mut f,
+                &mut m,
+                swap_chain,
+                slot_index(SWAP_CHAIN, "ResizeTarget"),
+                &[mode]
+            ),
+            0
+        );
+        assert_eq!(f.windows[&hwnd].client_rect_screen(), (0, 0, 32, 24));
+        f.inject_host_input(0x201, 1, 8 | (6 << 16));
+        assert_eq!(f.user.cursor(), [16, 12]);
     }
 
     #[test]

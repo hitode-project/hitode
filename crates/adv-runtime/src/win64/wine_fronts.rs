@@ -3220,6 +3220,35 @@ impl Fronts {
         Ok(1)
     }
 
+    #[cfg(feature = "gpu")]
+    fn resize_window_client(
+        &mut self,
+        memory: &mut GuestAddressSpace,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        let Some(window) = self.windows.get(&hwnd) else {
+            return Ok(());
+        };
+        let (fl, ft, fr, fb) = window_frame_insets(window.style(), window.ex_style(), false);
+        let outer_w = width.clamp(1, i32::MAX as u32) as i32;
+        let outer_h = height.clamp(1, i32::MAX as u32) as i32;
+        let _ = self.set_window_pos(
+            memory,
+            hwnd,
+            0,
+            0,
+            outer_w.saturating_add(fl + fr),
+            outer_h.saturating_add(ft + fb),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+        Ok(())
+    }
+
     pub fn register_class_ex(
         &mut self,
         memory: &GuestAddressSpace,
