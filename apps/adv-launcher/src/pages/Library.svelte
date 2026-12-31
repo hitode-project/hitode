@@ -424,21 +424,11 @@
           {/if}
         </label>
         <div class="tools">
-          <button
-            type="button"
-            class="pill icon-tool refresh-tool"
-            class:spinning={library.refreshing}
-            disabled={library.refreshing}
-            aria-label={t("刷新可玩状态")}
-            title={t("刷新可玩状态")}
-            onclick={() => void library.refreshAvailability()}
-          >
-            <Icon name="refresh" size={14} stroke={1.6} />
-          </button>
-          {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
           {#if size.choices.length > 1}
-            <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
-            {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+            <span class="grid-size-wrap">
+              <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
+              {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+            </span>
           {/if}
           <label class="pill sort">
             <span>{sorts.find((s) => s.value === prefs.librarySort)?.label}</span>
@@ -450,6 +440,17 @@
             </select>
           </label>
           {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+          <button
+            type="button"
+            class="pill icon-tool refresh-tool"
+            class:spinning={library.refreshing}
+            disabled={library.refreshing}
+            aria-label={t("刷新可玩状态")}
+            title={t("刷新可玩状态")}
+            onclick={() => void library.refreshAvailability()}
+          >
+            <Icon name="refresh" size={14} stroke={1.6} />
+          </button>
           <label class="pill sort play-select" class:active={prefs.libraryPlayability !== "all"} title={playLabel}>
             <span class="play-icon">
               <Icon name="filter" size={14} stroke={1.6} />
@@ -928,6 +929,9 @@
     gap: 6px;
     flex-direction: row-reverse;
   }
+  .grid-size-wrap {
+    display: contents;
+  }
   .tools-sep {
     flex: none;
     width: 1px;
@@ -1040,6 +1044,7 @@
     .floating .sort.play-select { width: 34px; padding: 0; justify-content: center; }
   }
   @container (max-width: 600px) {
+    .grid-size-wrap { display: none; }
     .floating header { padding: 16px 16px 0; gap: 8px; }
     .floating .search { padding-inline: 12px; }
     .floating .tools { padding: 6px; gap: 6px; }

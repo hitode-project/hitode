@@ -1310,6 +1310,13 @@
     justify-content: flex-end;
     margin-left: auto;
   }
+  :global(:root[data-device="phone"]) .sec-head {
+    align-items: flex-start;
+  }
+  :global(:root[data-device="phone"]) .head-acts {
+    justify-content: flex-start;
+    margin-left: 0;
+  }
   h2 {
     margin: 0;
     font-size: 12px;

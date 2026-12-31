@@ -46,7 +46,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   import { motionMs, reduced } from "../lib/reduced-motion";
 
   let { view, filter }: { view: LibraryView; filter: LibraryFilter } = $props();
-  const inlineSearch = new MediaQuery("(min-width: 1280px)");
+  const inlineSearch = new MediaQuery("(min-width: 1480px)");
   const phone = $derived(device.phone);
   const collage = $derived(appearance.skin.layout === "collage");
   const desktop = new CardSize("cardWide", 96, 260);
@@ -1075,6 +1075,19 @@ import { library, type LibraryView } from "../lib/library.svelte";
         opacity: 0;
         translate: -9px 0;
       }
+    }
+  }
+  @media (max-width: 1220px) {
+    .collage .play-tool .sort,
+    .collage .play-tool .play-chev {
+      display: none;
+    }
+    .collage .play-tool .play-icon {
+      display: grid;
+    }
+    .collage .tool.play-tool {
+      width: var(--tool-height);
+      padding: 0;
     }
   }
   @media (max-width: 1020px) {

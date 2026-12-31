@@ -73,6 +73,6 @@
 <style>
   .add-game { position: relative; }
   .options { position: absolute; top: calc(100% + 6px); right: 0; z-index: 8; min-width: min(208px, calc(100vw - 48px)); max-height: 62vh; overflow: auto; display: grid; padding: 5px; text-align: left; background: var(--pop); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 28px #0002; transform-origin: top right; }
-  .options button { padding: 9px 10px; white-space: normal; text-align: start; }
+  .options button { padding: 9px 10px; white-space: normal; text-align: start; justify-content: flex-start; }
   :global(:root[data-device="phone"]) .options button { min-height: 44px; }
 </style>

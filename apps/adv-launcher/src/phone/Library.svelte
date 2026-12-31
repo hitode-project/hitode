@@ -215,32 +215,10 @@
   <div class="chips" role="group" aria-label={t("分类")}>
     <LibraryFilters variant="chips" {filter} count={items.length} />
     {#if library.games.length > 0}
-      <label class="chip play-chip" class:on={prefs.libraryPlayability !== "all"}>
-        <span>{playLabel}</span>
-        <Icon name="chevron-down" size={13} stroke={1.6} />
-        <select
-          value={prefs.libraryPlayability}
-          onchange={(e) => setPlayability(e.currentTarget.value as PlayabilityFilter)}
-          aria-label={t("可玩状态")}
-        >
-          <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
-          <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
-          <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
-        </select>
-      </label>
-      <button
-        type="button"
-        class="chip chip-icon"
-        class:spinning={library.refreshing}
-        disabled={library.refreshing}
-        aria-label={t("刷新可玩状态")}
-        onclick={() => void library.refreshAvailability()}
-      >
-        <Icon name="refresh" size={14} stroke={1.6} />
-      </button>
-      <button class="chip arrange" aria-haspopup="dialog" onclick={() => (arranging = true)}>
+      <button class="chip arrange" class:filtered={prefs.libraryPlayability !== "all"} aria-haspopup="dialog" onclick={() => (arranging = true)}>
         <span>{t("排列")}</span>
         <Icon name="chevron-down" size={14} stroke={1.6} />
+        {#if prefs.libraryPlayability !== "all"}<span class="arrange-dot" aria-hidden="true"></span>{/if}
       </button>
     {/if}
   </div>
@@ -553,15 +531,13 @@
     .floating .tools :global(.add-game > button) { width: 36px; height: 36px; }
     .top.floating .play-refresh { width: 30px; height: 30px; }
   }
-  .top.floating .play-pick select,
-  .play-chip select {
+  .top.floating .play-pick select {
     position: absolute;
     inset: 0;
     opacity: 0;
     cursor: pointer;
   }
-  .top.floating .play-pick:has(select:focus-visible),
-  .play-chip:has(select:focus-visible) {
+  .top.floating .play-pick:has(select:focus-visible) {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
     border-radius: var(--radius-pill);
@@ -588,19 +564,16 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
-  .top.floating .play-refresh:disabled,
-  .chip-icon:disabled {
+  .top.floating .play-refresh:disabled {
     opacity: 0.6;
     cursor: default;
   }
-  .play-refresh.spinning :global(svg),
-  .chip-icon.spinning :global(svg) {
+  .play-refresh.spinning :global(svg) {
     animation: phone-spin 0.75s linear infinite;
   }
   @keyframes phone-spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) {
-    .play-refresh.spinning :global(svg),
-    .chip-icon.spinning :global(svg) { animation: none; }
+    .play-refresh.spinning :global(svg) { animation: none; }
   }
   .top.floating .search-pill {
     grid-area: 1 / 1;
@@ -789,24 +762,22 @@
     color: var(--bg);
     font-weight: 500;
   }
-  .play-chip {
-    flex: none;
-    position: relative;
-    gap: 3px;
-    font-variant-numeric: tabular-nums;
-  }
-  .chip-icon {
-    flex: none;
-    width: 32px;
-    padding: 0;
-    justify-content: center;
-  }
   .chip.arrange {
+    position: relative;
     gap: 4px;
     margin-left: auto;
     padding-right: 10px;
     background: none;
     color: var(--fg2);
+  }
+  .chip.arrange.filtered {
+    color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+  }
+  .chip.arrange .arrange-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
   .chips :global(.chip:focus-visible) {
     outline: 2px solid var(--accent);
