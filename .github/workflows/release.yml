@@ -381,7 +381,8 @@ jobs:
     timeout-minutes: 90
     env:
       RUST_TARGET: x86_64-pc-windows-msvc
-      CARGO_HOME: ${{ runner.temp }}\cargo
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'
     steps:
       - *checkout-tag
       - name: Check the tag against the workspace version
@@ -398,7 +399,12 @@ jobs:
             test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "${version%%-*}"
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/dist"
+          mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/cargo"
+      - name: Configure isolated Cargo home
+        shell: pwsh
+        run: |
+          $cargoHome = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'cargo')).Path
+          "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
       - name: Install Rust toolchain
         shell: bash
         run: |
@@ -418,7 +424,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
           $cargoHome = (Resolve-Path $env:CARGO_HOME).Path
           $rustupHome = if ($env:RUSTUP_HOME) { (Resolve-Path $env:RUSTUP_HOME).Path } else { (Resolve-Path (Join-Path $env:USERPROFILE '.rustup')).Path }
           $userHome = (Resolve-Path $env:USERPROFILE).Path
