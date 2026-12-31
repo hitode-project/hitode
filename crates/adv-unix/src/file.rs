@@ -17,6 +17,8 @@ use adv_nt::memory::{self, Memory, PAGE_READONLY};
 
 use crate::Function;
 
+pub(crate) mod amd64;
+
 const O_ACCMODE: u32 = 3;
 const O_RDONLY: u32 = 0;
 /// The flags that change nothing for a read-only open.
@@ -104,15 +106,17 @@ fn errno_location(env: &mut Env<'_>) -> Outcome {
 /// The buffer `strerror` returns, which each call overwrites.
 struct Message(u32);
 
-/// strerror(errno), in the host's words: the numbers below
-/// `LINUX_ERRNO_LIMIT` mean the same on every host.
-fn strerror(env: &mut Env<'_>) -> Outcome {
-    let errno = env.arg(0) as i32;
-    let text = if (0..LINUX_ERRNO_LIMIT).contains(&errno) {
+pub(crate) fn error_text(errno: i32) -> String {
+    if (0..LINUX_ERRNO_LIMIT).contains(&errno) {
         std::io::Error::from_raw_os_error(errno).to_string()
     } else {
         format!("Unknown error {errno}")
-    };
+    }
+}
+
+/// strerror(errno), in the host's words for matching errno numbers.
+fn strerror(env: &mut Env<'_>) -> Outcome {
+    let text = error_text(env.arg(0) as i32);
     let buffer = match env.ext.try_get::<Message>() {
         Some(message) => message.0,
         None => {

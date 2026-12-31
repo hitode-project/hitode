@@ -685,10 +685,10 @@ mod launch {
         ));
     }
 
-    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-SYS-9, A64-AMD64-1
+    // spec: NT-PROC-2, WINE-THR-3, WINE-SES-1, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3, WINE-SYS-9, A64-AMD64-1, GFX-DDRAW-15
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
-    fn wine_loader_starts_pe64_and_loads_a_directsound_front() {
+    fn wine_loader_runs_native_threads_messages_and_directx() {
         use adv_runtime::wine::session::SessionOptions;
         use std::path::Path;
         let dist = wine::dist();
@@ -711,54 +711,58 @@ mod launch {
         let root = std::env::temp_dir().join(format!("adv-loader64-{}", std::process::id()));
         let game = root.join("game");
         fs::create_dir_all(&game).unwrap();
-        let exe = game.join("win64_wine.exe");
-        let status = std::process::Command::new("x86_64-w64-mingw32-gcc")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/win64_wine.c"))
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let config = Config {
-            dist: &dist,
-            prefix: &root.join("prefix"),
-            drive: None,
-            locale: 0x409,
-            fonts: "",
-            exe: Some(&exe),
-            width: 640,
-            height: 480,
-            jit: true,
-            debug: "",
-            stdout: None,
-        };
         let mut host = Host::default();
-        let mut session = host
-            .start_amd64_with_options(
-                &config,
-                SessionOptions::default().with_graphics(),
-                |_, _| Ok(()),
-            )
-            .unwrap();
-        let pc = GuestVa(session.machine.state.rip);
-        assert_eq!(
-            pc.0,
-            session.machine.vm.region(pc).0.unwrap().0 + u64::from(rva)
-        );
-        session
-            .machine
-            .set_execution_budget(Some(Duration::from_secs(90)));
-        let stop = session.run();
-        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
-        assert_eq!(session.interpreter_fallbacks(), 0);
-        assert_eq!(fs::read(game.join("wine64-probe.txt")).unwrap(), b"ok");
-        assert!(
+        for name in ["win64_wine", "win64_messages", "win64_ddraw"] {
+            let exe = game.join(format!("{name}.exe"));
+            let mut compiler = std::process::Command::new("x86_64-w64-mingw32-gcc");
+            compiler
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{name}.c")))
+                .arg("-o")
+                .arg(&exe);
+            if name == "win64_ddraw" {
+                compiler.arg("-lddraw");
+            }
+            assert!(compiler.status().unwrap().success(), "compiling {name}");
+            let config = Config {
+                dist: &dist,
+                prefix: &root.join("prefix"),
+                drive: None,
+                locale: 0x409,
+                fonts: "",
+                exe: Some(&exe),
+                width: 640,
+                height: 480,
+                jit: true,
+                debug: "",
+                stdout: None,
+            };
+            let mut session = host
+                .start_amd64_with_options(
+                    &config,
+                    SessionOptions::default().with_graphics(),
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            let pc = GuestVa(session.machine.state.rip);
+            assert_eq!(
+                pc.0,
+                session.machine.vm.region(pc).0.unwrap().0 + u64::from(rva)
+            );
             session
-                .elf
-                .unix_tables()
-                .any(|(name, _)| name == "win32u.so")
-        );
-        drop(session);
+                .machine
+                .set_execution_budget(Some(Duration::from_secs(90)));
+            let stop = session.run();
+            assert!(matches!(stop, Stop::Exited(0)), "{name}: {stop:?}");
+            assert_eq!(session.interpreter_fallbacks(), 0, "{name}");
+            assert!(
+                session
+                    .elf
+                    .unix_tables()
+                    .any(|(name, _)| name == "win32u.so")
+            );
+        }
+        assert_eq!(fs::read(game.join("wine64-probe.txt")).unwrap(), b"ok");
+        assert_eq!(fs::read(game.join("wine64-ddraw.txt")).unwrap(), b"dd");
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

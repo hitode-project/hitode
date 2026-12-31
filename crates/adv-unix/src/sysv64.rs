@@ -4,8 +4,12 @@
 
 mod bridge;
 pub use bridge::Call;
+mod host;
+pub use crate::libc::EAI_NONAME;
+pub use crate::pthread::Rwlock;
+pub use host::{Host, file_name, gethostname, host_not_found, stpcpy, wcstoumbs};
 mod printf;
-pub use printf::{snprintf, string};
+pub use printf::{asprintf, snprintf, string};
 
 /// An asynchronous dispatcher interrupting Unix code must leave these bytes
 /// immediately below the interrupted RSP intact. A synchronous call may use them.

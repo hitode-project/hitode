@@ -1,7 +1,96 @@
 //! Unix libraries of a native Wine process.
 use super::*;
 use adv_cpu::GuestVa;
-use adv_unix::sysv64::{Call, Class};
+use adv_unix::sysv64::{self, Call, Class};
+
+/// Work to perform on the original SysV frame after the PE call returns.
+pub(super) enum Return {
+    Value,
+    Syscall(u64),
+    Freed,
+    String {
+        bytes: Vec<u8>,
+        // strdup returns the pointer directly. Other calls publish it
+        // through an argument and return a length or NTSTATUS.
+        output: Option<(u64, u32, u32)>,
+    },
+}
+
+impl Return {
+    pub(super) fn resume(self, m: &mut Machine64, call: Call) -> Result<(), String> {
+        let pc = if let Self::Syscall(pc) = self {
+            Some(pc)
+        } else {
+            None
+        };
+        call.resume(m, pc)
+            .map_err(|e| format!("Unix return: {e:?}"))?;
+        self.complete(m)
+    }
+
+    fn complete(self, m: &mut Machine64) -> Result<(), String> {
+        match self {
+            Self::Value | Self::Syscall(_) => (),
+            Self::Freed => m.state.regs[0] = 0,
+            Self::String { bytes, output } => {
+                let block = m.state.regs[0];
+                if block != 0 {
+                    m.vm.memory
+                        .write(block, &bytes)
+                        .map_err(|e| format!("Unix string: {e:?}"))?;
+                }
+                if let Some((out, success, failure)) = output {
+                    m.state.regs[0] = if block == 0 {
+                        failure.into()
+                    } else {
+                        m.vm.memory
+                            .write(out, &block.to_le_bytes())
+                            .map_err(|e| format!("Unix string output: {e:?}"))?;
+                        success.into()
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Set up the process heap call using SysV argument registers. Return the
+/// number of integer arguments the bridge must transfer to the MS ABI.
+fn heap_call(m: &mut Machine64, heap: u64, name: &str) -> (&'static str, usize, Return) {
+    let r = m.state.regs;
+    let size = match name {
+        "calloc" => r[7].saturating_mul(r[6]),
+        "realloc" if r[7] == 0 => r[6],
+        _ => r[7],
+    };
+    m.state.regs[7] = heap;
+    m.state.regs[6] = if name == "calloc" { 8 } else { 0 };
+    m.state.regs[2] = size;
+    match name {
+        "free" | "realloc" if r[7] != 0 && (name == "free" || r[6] == 0) => {
+            ("RtlFreeHeap", 3, Return::Freed)
+        }
+        "realloc" if r[7] != 0 => {
+            m.state.regs[1] = r[6];
+            ("RtlReAllocateHeap", 4, Return::Value)
+        }
+        _ => ("RtlAllocateHeap", 3, Return::Value),
+    }
+}
+
+// spec: WINE-UNIX-2
+#[test]
+fn realloc_of_zero_returns_null_after_successful_free() {
+    let mut machine = Machine64::new(0);
+    machine.state.regs[7] = 0x1234;
+    let (name, _, returned) = heap_call(&mut machine, 0x2000, "realloc");
+    assert_eq!(name, "RtlFreeHeap");
+    assert_eq!(machine.state.regs[2], 0x1234);
+    machine.state.regs[0] = 1;
+    returned.complete(&mut machine).unwrap();
+    assert_eq!(machine.state.regs[0], 0);
+}
 
 impl Session64 {
     pub(super) fn load_unix(&mut self, dll: &Path) -> Result<Result<GuestVa, u32>, String> {
@@ -39,7 +128,7 @@ impl Session64 {
         let name = self.fronts.symbols[&entry].as_str();
         let r = self.machine.state.regs;
         if name == "dlopen" {
-            let bytes = adv_unix::sysv64::string(&self.machine.vm.memory, r[7], 4096)?;
+            let bytes = sysv64::string(&self.machine.vm.memory, r[7], 4096)?;
             let handle = match std::str::from_utf8(&bytes) {
                 Ok(name) if Path::new(name).parent() == Some(Path::new("")) => {
                     self.open_unix(name)?
@@ -82,6 +171,31 @@ impl Session64 {
             | "pthread_mutex_init"
             | "pthread_mutexattr_destroy"
             | "pthread_mutex_destroy" => 0,
+            "pthread_rwlock_init" | "pthread_rwlock_destroy" => {
+                if name == "pthread_rwlock_init" {
+                    mem.write(r[7], &[0; 56]).map_err(err)?;
+                }
+                self.fronts.rwlocks.remove(&r[7]);
+                0
+            }
+            "pthread_rwlock_rdlock" | "pthread_rwlock_wrlock" => {
+                let lock = self.fronts.rwlocks.entry(r[7]).or_default();
+                match lock.acquire(self.current as u32, name == "pthread_rwlock_wrlock") {
+                    Some(code) => code.into(),
+                    None => {
+                        m.state.rip = entry;
+                        self.reschedule = true;
+                        0
+                    }
+                }
+            }
+            "pthread_rwlock_unlock" => self
+                .fronts
+                .rwlocks
+                .entry(r[7])
+                .or_default()
+                .unlock(self.current as u32)
+                .into(),
             "pthread_mutex_lock" => {
                 let (owner, depth) = self.fronts.locks.entry(r[7]).or_insert((self.current, 0));
                 if *owner == self.current {
@@ -106,43 +220,63 @@ impl Session64 {
                     0
                 }
             }
-            "malloc" | "calloc" | "realloc" | "free" => {
+            "free" if r[7] == 0 => 0,
+            "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "strdup"
+            | "asprintf"
+            | "ntdll_get_dos_file_name"
+            | "ntdll_get_unix_file_name" => {
                 let mut heap = [0; 8];
                 mem.read(self.process.peb.0 + 0x30, &mut heap)
                     .map_err(err)?;
-                m.state.regs[7] = u64::from_le_bytes(heap);
-                m.state.regs[6] = if name == "calloc" { 8 } else { 0 };
-                m.state.regs[2] = r[7];
-                let (name, count) = match name {
-                    "free" | "realloc" if r[7] != 0 && (name == "free" || r[6] == 0) => {
-                        ("RtlFreeHeap", 3)
+                let heap = u64::from_le_bytes(heap);
+                let allocate = |m: &mut Machine64, mut bytes: Vec<u8>, output| {
+                    bytes.push(0);
+                    m.state.regs[7] = bytes.len() as u64;
+                    let (function, count, _) = heap_call(m, heap, "malloc");
+                    (function, count, Return::String { bytes, output })
+                };
+                let (name, count, returned) = match name {
+                    "malloc" | "calloc" | "realloc" | "free" => heap_call(m, heap, name),
+                    "strdup" => {
+                        let bytes = sysv64::string(mem, r[7], 1 << 16)?;
+                        allocate(m, bytes, None)
                     }
-                    "free" => {
-                        m.state.regs[0] = 0;
-                        return Ok(());
-                    }
-                    "realloc" if r[7] != 0 => {
-                        m.state.regs[1] = r[6];
-                        ("RtlReAllocateHeap", 4)
+                    "asprintf" => {
+                        let bytes = sysv64::asprintf(m)?;
+                        let len = bytes.len() as u32;
+                        allocate(m, bytes, Some((r[7], len, u32::MAX)))
                     }
                     _ => {
-                        m.state.regs[2] = match name {
-                            "calloc" => r[7].saturating_mul(r[6]),
-                            "realloc" => r[6],
-                            _ => r[7],
-                        };
-                        ("RtlAllocateHeap", 3)
+                        let env = &mut *self.services.borrow_mut();
+                        let result = sysv64::file_name(
+                            &service_env(env, self.current as u32),
+                            m,
+                            name == "ntdll_get_unix_file_name",
+                        );
+                        match result {
+                            Err(code) => {
+                                m.state.regs[0] = code.into();
+                                return Ok(());
+                            }
+                            Ok((bytes, status)) => {
+                                allocate(m, bytes, Some((r[6], status, adv_nt::status::NO_MEMORY)))
+                            }
+                        }
                     }
                 };
                 let call = Call::enter(
                     m,
                     self.fronts.ntdll[name],
                     self.fronts.returned,
-                    &vec![Class::Integer; count],
+                    &[Class::Integer; 4][..count],
                     false,
                 )
                 .map_err(err)?;
-                self.threads[self.current].unix.push((call, None));
+                self.threads[self.current].unix.push((call, returned));
                 return Ok(());
             }
             "_setjmp" => {
@@ -172,14 +306,21 @@ impl Session64 {
                 m.state.xmm[0][..4].copy_from_slice(&v.round().to_le_bytes());
                 0
             }
-            "pow" => {
+            "hypot" | "sincos" => {
                 let f = |v: [u8; 16]| f64::from_le_bytes(v[..8].try_into().unwrap());
-                let value = f(m.state.xmm[0]).powf(f(m.state.xmm[1]));
-                m.state.xmm[0][..8].copy_from_slice(&value.to_le_bytes());
+                let x = f(m.state.xmm[0]);
+                if name == "hypot" {
+                    let value = x.hypot(f(m.state.xmm[1]));
+                    m.state.xmm[0][..8].copy_from_slice(&value.to_le_bytes());
+                } else {
+                    let (sin, cos) = x.sin_cos();
+                    mem.write(r[7], &sin.to_le_bytes()).map_err(err)?;
+                    mem.write(r[6], &cos.to_le_bytes()).map_err(err)?;
+                }
                 0
             }
             "dlsym" => {
-                let symbol = adv_unix::sysv64::string(mem, r[6], 4096)?;
+                let symbol = sysv64::string(mem, r[6], 4096)?;
                 if r[7] == 0 {
                     self.elf.export(&symbol)
                 } else {
@@ -188,7 +329,63 @@ impl Session64 {
                 .map_or(0, |value| value.0)
             }
             "dlclose" => 0,
-            "snprintf" | "vsnprintf" => adv_unix::sysv64::snprintf(m, name == "vsnprintf")?,
+            "snprintf" | "vsnprintf" => sysv64::snprintf(m, name == "vsnprintf")?,
+            "__ctype_b_loc" | "__ctype_toupper_loc" => self
+                .fronts
+                .libc
+                .ctype(&mut m.vm, name == "__ctype_toupper_loc")
+                .map_err(err)?,
+            "open"
+            | "close"
+            | "fstat"
+            | "mmap"
+            | "munmap"
+            | "fopen"
+            | "fclose"
+            | "__isoc23_fscanf"
+            | "wine_server_send_fd" => self
+                .fronts
+                .libc
+                .file(
+                    name,
+                    m,
+                    &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                )
+                .map_err(err)?,
+            "__errno_location" => self
+                .fronts
+                .libc
+                .errno(&mut m.vm, self.current)
+                .map_err(err)?,
+            "strerror" => self
+                .fronts
+                .libc
+                .strerror(&mut m.vm, r[7] as i32)
+                .map_err(err)?,
+            "stpcpy" => sysv64::stpcpy(m)?,
+            "gethostname" => sysv64::gethostname(m),
+            "getaddrinfo" | "getnameinfo" => sysv64::EAI_NONAME as u32 as u64,
+            "freeaddrinfo" => 0,
+            "gethostbyname_r" | "gethostbyaddr_r" => {
+                sysv64::host_not_found(m, name == "gethostbyaddr_r")
+            }
+            "ntdll_get_data_dir" => self
+                .fronts
+                .libc
+                .data_dir(
+                    &mut m.vm,
+                    &service_env(&mut self.services.borrow_mut(), self.current as u32),
+                    &self.fronts.modules,
+                )
+                .map_err(err)?,
+            "ntdll_wcstoumbs" => sysv64::wcstoumbs(m).map_err(err)?,
+            "__assert_fail" => {
+                let reason = sysv64::string(mem, r[7], 4096)?;
+                return Err(format!(
+                    "Unix assertion: {}",
+                    String::from_utf8_lossy(&reason)
+                ));
+            }
             "NtCurrentTeb" => m.state.gs_base,
             "ntdll_add_syscall_debug_info" | "ntdll_get_build_dir" => 0,
             "wine_server_call" => adv_nt::unix::call64(
@@ -201,6 +398,7 @@ impl Session64 {
             .into(),
             _ => {
                 let name = match name {
+                    "__isoc23_sscanf" => "sscanf",
                     "ntdll_wcsicmp" => "_wcsicmp",
                     "ntdll_wcsnicmp" => "_wcsnicmp",
                     _ => name,
@@ -228,7 +426,17 @@ impl Session64 {
                     | "RtlUpcaseUnicodeChar"
                     | "RtlDowncaseUnicodeChar"
                     | "strlen" => 1,
-                    "RtlGetLastWin32Error" => 0,
+                    "RtlGetLastWin32Error" | "NtGetTickCount" => 0,
+                    "cos" | "sin" | "log" => 1,
+                    "atan2" | "pow" | "strcat" => 2,
+                    "wine_server_handle_to_fd" => 4,
+                    "sscanf" => {
+                        let format = sysv64::string(mem, r[6], 1 << 16)?;
+                        2 + format
+                            .windows(2)
+                            .filter(|w| w[0] == b'%' && w[1] != b'*' && w[1] != b'%')
+                            .count()
+                    }
                     "RtlInitCodePageTable"
                     | "RtlInitUnicodeString"
                     | "_wcsicmp"
@@ -258,19 +466,24 @@ impl Session64 {
                         .get(name)
                         .ok_or_else(|| format!("unknown ntdll export {name}"))?
                 };
-                let call = Call::enter(
+                let class = match name {
+                    "sin" | "cos" | "log" | "atan2" | "pow" => Class::Sse,
+                    _ => Class::Integer,
+                };
+                let call = Call::enter_with_result(
                     m,
                     target,
                     self.fronts.returned,
-                    &vec![Class::Integer; count],
-                    false,
+                    &vec![class; count],
+                    name == "sscanf",
+                    class,
                 )
                 .map_err(|e| format!("{name}: {e:?}"))?;
                 if let Some(number) = syscall {
                     m.state.regs[0] = number as u64;
                     m.state.regs[10] = m.state.regs[1];
                 }
-                self.threads[self.current].unix.push((call, None));
+                self.threads[self.current].unix.push((call, Return::Value));
                 return Ok(());
             }
         };

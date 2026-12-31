@@ -19,10 +19,10 @@ pub fn string(mem: &SparseMemory, address: u64, max: usize) -> Result<Vec<u8>, S
     Ok(bytes)
 }
 
-pub fn snprintf(m: &mut Machine64, list: bool) -> Result<u64, String> {
+fn format(m: &mut Machine64, at: u64, fixed: u32, list: bool) -> Result<Vec<u8>, String> {
     let r = m.state.regs;
     let mem = &mut m.vm.memory;
-    let format = string(mem, r[2], 1 << 16)?;
+    let format = string(mem, at, 1 << 16)?;
     let (mut gp, mut fp, mut stack, save) = if list {
         let mut data = [0; 24];
         mem.read(r[1], &mut data).map_err(fault)?;
@@ -33,9 +33,9 @@ pub fn snprintf(m: &mut Machine64, list: bool) -> Result<u64, String> {
             u64::from_le_bytes(data[16..].try_into().unwrap()),
         )
     } else {
-        (24, 48, r[RSP] + 8, 0)
+        (fixed * 8, 48, r[RSP] + 8, 0)
     };
-    let mut text = crate::libc::format_args(
+    crate::libc::format_args(
         mem,
         &format,
         true,
@@ -69,12 +69,21 @@ pub fn snprintf(m: &mut Machine64, list: bool) -> Result<u64, String> {
         },
         string,
         |mem, at, n| mem.write(at, &n.to_le_bytes()).map_err(fault),
-    )?;
+    )
+}
+
+pub fn asprintf(m: &mut Machine64) -> Result<Vec<u8>, String> {
+    format(m, m.state.regs[6], 2, false)
+}
+
+pub fn snprintf(m: &mut Machine64, list: bool) -> Result<u64, String> {
+    let r = m.state.regs;
+    let mut text = format(m, r[2], 3, list)?;
     let len = text.len();
     if r[6] != 0 {
         text.truncate(r[6] as usize - 1);
         text.push(0);
-        mem.write(r[7], &text).map_err(fault)?;
+        m.vm.memory.write(r[7], &text).map_err(fault)?;
     }
     Ok(len as u64)
 }

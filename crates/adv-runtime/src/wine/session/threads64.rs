@@ -65,7 +65,7 @@ pub(super) struct ThreadSlot64 {
     parked: Option<(Context64<Thread64>, Elf64Thread)>,
     state: State64,
     suspended: Option<Suspension>,
-    pub(super) unix: Vec<(adv_unix::sysv64::Call, Option<u64>)>,
+    pub(super) unix: Vec<(adv_unix::sysv64::Call, unix64::Return)>,
     pub(super) callbacks: Vec<amd64::win32k::Callback>,
 }
 
@@ -297,7 +297,9 @@ impl Session64 {
                     false,
                 );
                 match call {
-                    Ok(call) => self.threads[current].unix.push((call, Some(pc))),
+                    Ok(call) => self.threads[current]
+                        .unix
+                        .push((call, unix64::Return::Syscall(pc))),
                     Err(_) => self.machine.state.regs[0] = status::ACCESS_VIOLATION.into(),
                 }
                 return Ok(false);

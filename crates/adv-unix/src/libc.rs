@@ -504,13 +504,8 @@ fn classes(c: u8) -> u16 {
     classes
 }
 
-fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
-    if let Some(&ctype) = env.ext.try_get::<Ctype>() {
-        return Ok(ctype);
-    }
-    // Both tables, then the two pointers.
-    let (upper_at, pointers_at) = (384 * 2, 384 * 6);
-    let mut bytes = vec![0; pointers_at + 8];
+pub(crate) fn fill_ctype(bytes: &mut [u8]) {
+    let upper_at = 384 * 2;
     for index in 0..384 {
         let c = (index as i32 - 128) as u8;
         bytes[index * 2..index * 2 + 2].copy_from_slice(&classes(c).to_le_bytes());
@@ -521,6 +516,16 @@ fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
         };
         bytes[upper_at + index * 4..upper_at + index * 4 + 4].copy_from_slice(&upper.to_le_bytes());
     }
+}
+
+fn ctype(env: &mut Env<'_>) -> Result<Ctype, String> {
+    if let Some(&ctype) = env.ext.try_get::<Ctype>() {
+        return Ok(ctype);
+    }
+    // Both tables, then the two pointers.
+    let (upper_at, pointers_at) = (384 * 2, 384 * 6);
+    let mut bytes = vec![0; pointers_at + 8];
+    fill_ctype(&mut bytes);
     let memory = env.ext.get_or_default::<Memory>();
     let base = memory::allocate_committed(env.cpu, &mut env.sys.vm, memory, bytes.len() as u32)
         .ok_or("no memory for the character tables")?;
@@ -615,11 +620,11 @@ fn gethostname(env: &mut Env<'_>) -> Outcome {
 }
 
 /// glibc's `EAI_NONAME`.
-const EAI_NONAME: i32 = -2;
+pub const EAI_NONAME: i32 = -2;
 /// glibc's `HOST_NOT_FOUND`.
-const HOST_NOT_FOUND: i32 = 1;
+pub(crate) const HOST_NOT_FOUND: i32 = 1;
 /// glibc's `EFAULT`.
-const EFAULT: u32 = 14;
+pub(crate) const EFAULT: u32 = 14;
 
 /// A session resolves no names: the guest sees a machine without a network.
 fn getaddrinfo(_: &mut Env<'_>) -> Outcome {

@@ -97,7 +97,7 @@ fn data_dir(env: &mut Env<'_>) -> Outcome {
 }
 
 /// `text` in UTF-16 with a terminating zero.
-fn wide(text: &str) -> Vec<u8> {
+pub(crate) fn wide(text: &str) -> Vec<u8> {
     text.encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)
@@ -126,7 +126,27 @@ fn unix_file_name(env: &mut Env<'_>) -> Outcome {
             "ntdll_get_unix_file_name: unreadable name at {dos:#x}"
         ));
     };
-    let name = String::from_utf16_lossy(&units);
+    let (bytes, found) = match unix_path(env, &units, disposition) {
+        Ok(value) => value,
+        Err(status) => return Outcome::Return(status),
+    };
+    allocate_string(env, bytes, move |env, block| {
+        if block == 0 {
+            return Outcome::Return(status::NO_MEMORY);
+        }
+        match env.cpu.write_u32(result, block) {
+            Ok(()) => Outcome::Return(found),
+            Err(_) => Outcome::Fail("ntdll_get_unix_file_name: unwritable result".into()),
+        }
+    })
+}
+
+pub(crate) fn unix_path(
+    env: &Env<'_>,
+    units: &[u16],
+    disposition: u32,
+) -> Result<(Vec<u8>, u32), u32> {
+    let name = String::from_utf16_lossy(units);
     let nt = if name.starts_with(r"\??\") {
         name
     } else if let Some(rest) = name.strip_prefix(r"\\?\") {
@@ -134,7 +154,7 @@ fn unix_file_name(env: &mut Env<'_>) -> Outcome {
     } else if name.as_bytes().get(1) == Some(&b':') {
         format!(r"\??\{name}")
     } else {
-        return Outcome::Return(OBJECT_PATH_SYNTAX_BAD);
+        return Err(OBJECT_PATH_SYNTAX_BAD);
     };
     let units: Vec<u16> = nt.encode_utf16().collect();
     let devices = &env.ext.get::<Files>().dosdevices;
@@ -145,20 +165,12 @@ fn unix_file_name(env: &mut Env<'_>) -> Outcome {
     let (host, found) = match result_lookup {
         Ok(Lookup::Found(host)) => (mounts.replacement(&host).unwrap_or(host), status::SUCCESS),
         Ok(Lookup::Missing(host)) if disposition != FILE_OPEN => (host, status::NO_SUCH_FILE),
-        Ok(Lookup::Missing(_)) => return Outcome::Return(status::OBJECT_NAME_NOT_FOUND),
-        Ok(Lookup::Device) => return Outcome::Return(status::BAD_DEVICE_TYPE),
-        Err(error) => return Outcome::Return(error),
+        Ok(Lookup::Missing(_)) => return Err(status::OBJECT_NAME_NOT_FOUND),
+        Ok(Lookup::Device) => return Err(status::BAD_DEVICE_TYPE),
+        Err(error) => return Err(error),
     };
     let bytes = host.into_os_string().into_vec();
-    allocate_string(env, bytes, move |env, block| {
-        if block == 0 {
-            return Outcome::Return(status::NO_MEMORY);
-        }
-        match env.cpu.write_u32(result, block) {
-            Ok(()) => Outcome::Return(found),
-            Err(_) => Outcome::Fail("ntdll_get_unix_file_name: unwritable result".into()),
-        }
-    })
+    Ok((bytes, found))
 }
 
 const OBJECT_PATH_SYNTAX_BAD: u32 = 0xc000_003b;
@@ -172,10 +184,30 @@ fn dos_file_name(env: &mut Env<'_>) -> Outcome {
             "ntdll_get_dos_file_name: unreadable name at {unix:#x}"
         ));
     };
+    let (bytes, found) = match dos_path(env, bytes, disposition) {
+        Ok(value) => value,
+        Err(status) => return Outcome::Return(status),
+    };
+    allocate_string(env, bytes, move |env, block| {
+        if block == 0 {
+            return Outcome::Return(status::NO_MEMORY);
+        }
+        match env.cpu.write_u32(result, block) {
+            Ok(()) => Outcome::Return(found),
+            Err(_) => Outcome::Fail("ntdll_get_dos_file_name: unwritable result".into()),
+        }
+    })
+}
+
+pub(crate) fn dos_path(
+    env: &Env<'_>,
+    bytes: Vec<u8>,
+    disposition: u32,
+) -> Result<(Vec<u8>, u32), u32> {
     let host = PathBuf::from(OsString::from_vec(bytes));
     let found = match host.exists() {
         true => status::SUCCESS,
-        false if disposition == FILE_OPEN => return Outcome::Return(status::OBJECT_NAME_NOT_FOUND),
+        false if disposition == FILE_OPEN => return Err(status::OBJECT_NAME_NOT_FOUND),
         false => status::NO_SUCH_FILE,
     };
     let nt = volume::mounts(env).nt_name(&env.ext.get::<Files>().dosdevices, &host);
@@ -186,15 +218,7 @@ fn dos_file_name(env: &mut Env<'_>) -> Outcome {
     // Two zero bytes end the UTF-16 string; the block gets the second.
     let mut bytes = wide(&dos);
     bytes.pop();
-    allocate_string(env, bytes, move |env, block| {
-        if block == 0 {
-            return Outcome::Return(status::NO_MEMORY);
-        }
-        match env.cpu.write_u32(result, block) {
-            Ok(()) => Outcome::Return(found),
-            Err(_) => Outcome::Fail("ntdll_get_dos_file_name: unwritable result".into()),
-        }
-    })
+    Ok((bytes, found))
 }
 
 /// Each thread's buffer that a fault in guarded code jumps back to.
@@ -264,6 +288,16 @@ fn wcstoumbs(env: &mut Env<'_>) -> Outcome {
     if env.cpu.read(source, &mut units).is_err() {
         return Outcome::Fail(format!("wcstoumbs: unreadable string at {source:#x}"));
     }
+    let Some(bytes) = unix_bytes(&units, capacity, strict) else {
+        return Outcome::Return(u32::MAX);
+    };
+    match env.cpu.write(destination, &bytes) {
+        Ok(()) => Outcome::Return(bytes.len() as u32),
+        Err(_) => Outcome::Fail(format!("wcstoumbs: unwritable buffer at {destination:#x}")),
+    }
+}
+
+pub(crate) fn unix_bytes(units: &[u8], capacity: u32, strict: bool) -> Option<Vec<u8>> {
     let units = units
         .as_chunks::<2>()
         .0
@@ -273,7 +307,7 @@ fn wcstoumbs(env: &mut Env<'_>) -> Outcome {
     for c in char::decode_utf16(units) {
         let c = match c {
             Ok(c) => c,
-            Err(_) if strict => return Outcome::Return(u32::MAX),
+            Err(_) if strict => return None,
             Err(_) => char::REPLACEMENT_CHARACTER,
         };
         let mut buffer = [0; 4];
@@ -283,8 +317,5 @@ fn wcstoumbs(env: &mut Env<'_>) -> Outcome {
         }
         bytes.extend_from_slice(encoded);
     }
-    match env.cpu.write(destination, &bytes) {
-        Ok(()) => Outcome::Return(bytes.len() as u32),
-        Err(_) => Outcome::Fail(format!("wcstoumbs: unwritable buffer at {destination:#x}")),
-    }
+    Some(bytes)
 }

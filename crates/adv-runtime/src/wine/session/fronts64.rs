@@ -76,6 +76,8 @@ pub(super) struct Fronts {
     pub callback: GuestVa,
     pub once: GuestVa,
     pub locks: HashMap<u64, (usize, u32)>,
+    pub rwlocks: HashMap<u64, adv_unix::sysv64::Rwlock>,
+    pub libc: adv_unix::sysv64::Host,
 }
 
 pub(super) struct Workers {
@@ -268,7 +270,9 @@ impl Session64 {
             false,
         )
         .map_err(|e| format!("Unix call: {e:?}"))?;
-        self.threads[self.current].unix.push((call, None));
+        self.threads[self.current]
+            .unix
+            .push((call, unix64::Return::Value));
         Ok(())
     }
 
@@ -567,12 +571,11 @@ impl Session64 {
             return Ok(true);
         }
         if entry == self.fronts.returned.0 {
-            let (call, pc) = self.threads[self.current]
+            let (call, returned) = self.threads[self.current]
                 .unix
                 .pop()
                 .ok_or("unexpected Unix return")?;
-            call.resume(&mut self.machine, pc)
-                .map_err(|e| format!("Unix return: {e:?}"))?;
+            returned.resume(&mut self.machine, call)?;
             return Ok(true);
         }
         if self.fronts.dx.contains_key(&entry) {
@@ -603,7 +606,9 @@ impl Session64 {
                 false,
             )
             .map_err(|e| format!("qsort comparator: {e:?}"))?;
-            self.threads[self.current].unix.push((call, None));
+            self.threads[self.current]
+                .unix
+                .push((call, unix64::Return::Value));
             return Ok(true);
         }
         if self.fronts.symbols.contains_key(&entry) {
