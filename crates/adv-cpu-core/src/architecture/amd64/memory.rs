@@ -1575,7 +1575,7 @@ impl GuestAddressSpace {
         if first_idx == last_idx {
             return match &first_page.bytes {
                 Bytes::Private(page) => Some(&page[offset..offset + len]),
-                Bytes::Shared(..) => None,
+                Bytes::Shared(..) | Bytes::Copy(..) | Bytes::Device(..) => None,
                 #[cfg(unix)]
                 // SAFETY: committed Alias page is live for `&self` and non-shared.
                 Bytes::Alias(ptr) => {
@@ -1629,7 +1629,7 @@ impl GuestAddressSpace {
             }
             return match &mut first_page.bytes {
                 Bytes::Private(page) => Some(&mut page[offset..offset + len]),
-                Bytes::Shared(..) => None,
+                Bytes::Shared(..) | Bytes::Copy(..) | Bytes::Device(..) => None,
                 #[cfg(unix)]
                 // SAFETY: exclusive `&mut self` owns this unwatched writable Alias page.
                 Bytes::Alias(ptr) => {
