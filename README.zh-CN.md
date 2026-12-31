@@ -174,7 +174,7 @@ Hitode 不包含任何游戏数据，请使用您合法取得的游戏副本。
 
 ## 许可证
 
-Copyright © 2026 [ttyymm233](https://github.com/ttyymm233) 与 Hitode 贡献者。
+Copyright © 2027 [ttyymm233](https://github.com/ttyymm233) 与 Hitode 贡献者。
 
 Hitode 以 [GNU 通用公共许可证第 3 版或任何更新版本](COPYING)发布。任何人都可以使用、修改和再分发，包括收费分发；但分发二进制时必须同时以同一许可证提供完整的对应源码。
 

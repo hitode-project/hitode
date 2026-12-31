@@ -174,7 +174,7 @@ Hitode contains no game data. Please use copies of games you obtained legally.
 
 ## License
 
-Copyright © 2026 [ttyymm233](https://github.com/ttyymm233) and the Hitode contributors.
+Copyright © 2027 [ttyymm233](https://github.com/ttyymm233) and the Hitode contributors.
 
 Hitode is released under the [GNU General Public License, version 3 or any later version](COPYING). Anyone may use, modify and redistribute it, including for a fee, but distributing binaries requires providing the complete corresponding source under the same license.
 
