@@ -518,7 +518,15 @@ impl Host {
             &fronts.modules,
             &system,
         )?;
+        let xaudio2 = super::super::xaudio2::install64(
+            &mut machine.vm,
+            &mut services.sys.services,
+            &mut services.ext,
+            &fronts.modules,
+            &system,
+        )?;
         let images = [drivers.user, drivers.audio, winmm].into_iter();
+        let images = images.chain(xaudio2);
         #[cfg(feature = "gpu")]
         let images = images.chain(if graphics || frames.is_some() {
             services.ext.insert(adv_dx::vulkan::Windows {
@@ -601,6 +609,7 @@ impl Host {
         if reply.header.error != 0 {
             return Err(format!("init_process_done: {:#x}", reply.header.error));
         }
+        super::super::xaudio2::register_class(&mut service_env(&mut services, 0), "")?;
         let mut main = ThreadSlot64::main();
         if reply.suspend != 0 {
             main.suspend_start(&mut services)?;

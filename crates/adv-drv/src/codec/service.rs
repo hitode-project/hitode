@@ -54,6 +54,11 @@ pub fn export(env: &ServiceEnv<'_>, module: &str, name: &str) -> Option<u64> {
     guest::export(env, module, name).map(|target| target.address)
 }
 
+/// The export `name` of the module loaded at `base`.
+pub fn export_at(env: &ServiceEnv<'_>, base: u64, name: &str) -> Option<u64> {
+    guest::export_at(env, base, name).map(|target| target.address)
+}
+
 /// The calling thread's TEB.
 pub fn teb(env: &ServiceEnv<'_>) -> u64 {
     guest::teb(env)

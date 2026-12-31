@@ -879,12 +879,14 @@ The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside i
 ### WINE-XAUDIO-1 Native XAudio2 graph
 
 **Rule**: XAudio2 2.7, 2.8 and 2.9 voices MUST mix through the session's `AudioControl` on device time. Source sends through submix voices MUST apply voice volumes, channel volumes and output matrices. Send filters MUST process samples before accumulation into destination voices.
+This applies to i386 and AMD64 processes, which share the graph.
 **Verification**: Test
 **Basis**: Wine 11.0 `xaudio2_7` and FAudio.
 
 ### WINE-XAUDIO-2 Versioned activation
 
 **Rule**: XAudio2 2.7 MUST activate through its normal and debug COM classes. XAudio2 2.8 and 2.9 MUST activate through `XAudio2Create`. Earlier XAudio2 modules MUST remain Wine's.
+The debug class MUST be registered in the view of the process, which for AMD64 is the one without `Wow6432Node`. Exports of the AMD64 modules that the host does not serve MUST forward to Wine's module.
 **Verification**: Test
 
 ### WINE-XAUDIO-3 Callback delivery
@@ -908,7 +910,8 @@ Wine's engine MUST run its host stream only while it runs, so an engine left in 
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
 Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances. The mixer MUST ask for a refresh when half the refreshed lead is left, instead of the session refreshing on a fixed period.
-A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
+In an AMD64 process, the callback worker reads the refills.
+A real-time source state query of an i386 process MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 
 ### WINE-XAUDIO-7 Native reverb

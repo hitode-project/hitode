@@ -81,6 +81,24 @@ impl Game {
         played
     }
 
+    /// Check that the host's `module` has every export of `original`, Wine's
+    /// module beside it, under its ordinal.
+    fn keeps_exports(&self, module: &str, original: &str) {
+        let exports = |name: &str| {
+            let system = self.0.join("prefix/drive_c/windows/system32");
+            let bytes = fs::read(system.join(name)).unwrap();
+            let image = adv_pe::Pe64Image::parse(&bytes).unwrap();
+            let exports = image.exports().unwrap();
+            let exports = exports.into_iter().map(|e| (e.ordinal, e.name));
+            (bytes, exports.collect::<BTreeMap<_, _>>())
+        };
+        let ((native, names), (wine, originals)) = (exports(module), exports(original));
+        assert_ne!(native, wine, "{module} is Wine's");
+        for (ordinal, name) in originals {
+            assert_eq!(names.get(&ordinal), Some(&name), "{module} #{ordinal}");
+        }
+    }
+
     /// As [`Self::run`], for a program that may fail.
     fn stop(&self, exe: &Path, options: Win64Options<'_>) -> (Stop, Played) {
         let output = self.0.join("stdout");
@@ -182,19 +200,71 @@ fn native_winmm_queues_and_forwarding() {
         let frames = pcm.iter().filter(|f| near(f[0]) && near(f[1])).count();
         assert!(frames > 500, "{level}: {frames} frames");
     }
-    let exports = |name: &str| {
-        let system = game.0.join("prefix/drive_c/windows/system32");
-        let bytes = fs::read(system.join(name)).unwrap();
-        let image = adv_pe::Pe64Image::parse(&bytes).unwrap();
-        let exports = image.exports().unwrap();
-        let exports = exports.into_iter().map(|e| (e.ordinal, e.name));
-        exports.collect::<BTreeMap<_, _>>()
+    game.keeps_exports("winmm.dll", "winewinmm.dll");
+}
+
+/// Run the graph probe of XAudio2 2.`version` in the process of `test`.
+fn xaudio2(test: &str, version: u32) {
+    let Some(game) = Game::new(test) else {
+        return;
     };
-    // Every export of the original module stays, under its ordinal.
-    let (native, wine) = (exports("winmm.dll"), exports("winewinmm.dll"));
-    for (ordinal, name) in wine {
-        assert_eq!(native.get(&ordinal), Some(&name), "{ordinal}");
+    let define = format!("-DVERSION={version}");
+    let exe = game.compile(
+        "probe/xaudio2",
+        "xaudio2.exe",
+        &[&define, "-lole32", "-luuid"],
+    );
+    let Played { text, pcm } = game.run(&exe, SessionOptions::default().into());
+    assert!(text.contains("xaudio ok"), "{text}");
+    let module = format!("xaudio2_{version}.dll");
+    game.keeps_exports(&module, &format!("hitode_{module}"));
+    let near = |frame: &[f32; 2], level: f32| frame.iter().all(|v| (v - level).abs() < 0.001);
+    // Square waves through a volume, a submix and the mastering voice.
+    for (level, period) in [(0.125f32, 50), (0.25, 25)] {
+        let square = |run: &&[[f32; 2]]| {
+            let sign = run[0][0].signum();
+            let expected = |i: usize| match (i / period).is_multiple_of(2) {
+                true => level * sign,
+                false => -level * sign,
+            };
+            run.iter().enumerate().all(|(i, f)| near(f, expected(i)))
+        };
+        let runs = pcm.windows(period * 4).filter(square).count();
+        assert!(runs >= 10, "{level}/{period}: {runs} runs");
     }
+    // The looping source plays both halves, then what the program refilled.
+    let mut frames = pcm.iter();
+    for level in [0.0625, -0.0625, 0.6875] {
+        let mut run = 0;
+        while run < 1024 {
+            let frame = frames.next().unwrap_or_else(|| panic!("no run of {level}"));
+            run = if near(frame, level) { run + 1 } else { 0 };
+        }
+    }
+    let frames = |level| pcm.iter().filter(|frame| near(frame, level)).count();
+    assert!(frames(0.375) > 10000, "metered PCM: {}", frames(0.375));
+    if version == 9 {
+        // A transferred voice and one with a foreign effect play together.
+        assert!(frames(0.5625) > 1000, "fallback PCM: {}", frames(0.5625));
+    }
+}
+
+// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-6
+#[test]
+fn xaudio27_com_graph_and_callbacks() {
+    xaudio2("xaudio27_com_graph_and_callbacks", 7);
+}
+
+// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-6
+#[test]
+fn xaudio28_graph_and_callbacks() {
+    xaudio2("xaudio28_graph_and_callbacks", 8);
+}
+
+// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-5, WINE-XAUDIO-6
+#[test]
+fn xaudio29_graph_callbacks_and_effect_fallback() {
+    xaudio2("xaudio29_graph_callbacks_and_effect_fallback", 9);
 }
 
 /// How far `actual` is below `reference`, both 16-bit PCM, in dB.
