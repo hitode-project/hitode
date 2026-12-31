@@ -106,6 +106,9 @@ impl Session64 {
                 .argument(i)
                 .map_err(|e| format!("font query: {e:?}"))?;
         }
+        if !kind.handles(&args) {
+            return self.call_win32u(entry, count, None);
+        }
         let entry = self
             .elf
             .export(b"NtGdiGetDCObject")

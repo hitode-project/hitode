@@ -6,6 +6,7 @@ use adv_nt::process::amd64::Process64;
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Enumerate,
+    Output,
     Metrics,
     Extent,
     Glyphs,
@@ -14,14 +15,22 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) const EXPORTS: [(&'static [u8], Self); 6] = [
+    pub(crate) const EXPORTS: [(&'static [u8], Self); 7] = [
         (b"NtGdiEnumFonts", Self::Enumerate),
+        (b"NtGdiExtTextOutW", Self::Output),
         (b"NtGdiGetTextMetricsW", Self::Metrics),
         (b"NtGdiGetTextExtentExW", Self::Extent),
         (b"NtGdiGetGlyphIndicesW", Self::Glyphs),
         (b"NtGdiGetGlyphOutline", Self::Outline),
         (b"NtGdiGetTextFaceW", Self::Face),
     ];
+
+    pub(crate) fn handles(self, a: &[u64; 8]) -> bool {
+        // Leave device drivers, empty fills and explicitly spaced or indexed
+        // runs to Wine. A memory DC has type NTGDI_OBJ_MEMDC.
+        !matches!(self, Self::Output)
+            || (a[0] & 0x7f0000 == 0x410000 && a[3] & 0x10 == 0 && a[6] as u32 != 0 && a[7] == 0)
+    }
 
     pub(crate) fn result(
         self,
@@ -58,6 +67,7 @@ impl Kind {
         let request = request_for_logfont(env, raw);
         match self {
             Self::Enumerate => enumerate(env, mem, process, a),
+            Self::Output => output(env, mem, process, a, &request),
             Self::Outline => {
                 let mut matrix = [0; 16];
                 mem.read(a[6], &mut matrix).ok()?;
@@ -259,5 +269,123 @@ fn enumerate(
     process
         .write_guest(mem, a[7], records.as_flattened())
         .ok()?;
+    Some(1)
+}
+
+// Wine calls its own Unix-side glyph functions inside ExtTextOutW. For
+// memory DCs paint directly into the selected bitmap with the session font.
+fn output(
+    env: &mut Env<'_>,
+    mem: &mut adv_machine::amd64::SparseMemory,
+    process: &mut Process64,
+    a: &[u64; 8],
+    request: &FontRequest,
+) -> Option<u32> {
+    use adv_abi::guest::GuestPtr64;
+    use adv_device::surface::{PixelFormat, Rect};
+    let ptr = |at| GuestPtr64::<u64>::new(at).read(mem).ok();
+    let int = |at| GuestPtr64::<u32>::new(at).read(mem).ok();
+    let table = ptr(process.peb.0 + 0xf8)?;
+    let entry = |handle: u64| table.checked_add((handle & 0xffff) * 24);
+    let dc = ptr(entry(a[0])?)?;
+    let attr = ptr(entry(a[0])?.checked_add(16)?)?;
+    // Wine 11 DC.hBitmap and BITMAPOBJ.dib (DIBSECTION). The internal
+    // header keeps the sign of biHeight even when GetObject returns its abs.
+    let bitmap = ptr(dc.checked_add(0x108)?)?;
+    let dib = ptr(entry(bitmap)?)?.checked_add(16)?;
+    let colors = dib.checked_add(0x70)?;
+    let w = int(dib + 4)?;
+    let h = int(dib + 8)?;
+    let bpp = int(dib + 16)? >> 16;
+    let bits = ptr(dib + 24)?;
+    let bottom_up = int(dib + 40)? as i32 > 0;
+    let format = match bpp {
+        32 => PixelFormat::Bgra32,
+        24 => PixelFormat::Bgr24,
+        16 if int(dib + 72)? == 0xf800 => PixelFormat::Rgb565,
+        16 => PixelFormat::Rgb555,
+        8 => PixelFormat::Indexed8,
+        4 => PixelFormat::Indexed4,
+        1 => PixelFormat::Indexed1,
+        _ => return None,
+    };
+    let pitch = int(dib + 12)?;
+    if w == 0 || h == 0 || pitch < w.checked_mul(bpp)?.div_ceil(8) {
+        return None;
+    }
+    let length = pitch.checked_mul(h)? as usize;
+    let count = a[6] as u32 as usize;
+    if count > text::MAX_PAINT_UNITS || length > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut raw = vec![[0; 2]; count];
+    mem.read(a[5], raw.as_flattened_mut()).ok()?;
+    let units: Vec<_> = raw.into_iter().map(u16::from_le_bytes).collect();
+    let rect = if a[4] != 0 && a[3] & 6 != 0 {
+        let [left, top, right, bottom] = GuestPtr64::<[i32; 4]>::new(a[4]).read(mem).ok()?;
+        Some(text::TextBox {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    };
+    let align = int(attr.checked_add(0x30)?)?;
+    let color = |at| {
+        let [r, g, b, _] = int(attr + at)?.to_le_bytes();
+        Some([r, g, b])
+    };
+    let paint = text::Paint {
+        input: text::TextInput::Unicode(&units),
+        origin: text::Point {
+            x: a[1] as i32,
+            y: a[2] as i32,
+        },
+        horizontal: match align & 6 {
+            2 => text::Horizontal::Right,
+            6 => text::Horizontal::Center,
+            _ => text::Horizontal::Left,
+        },
+        vertical: match align & 24 {
+            8 => text::Vertical::Bottom,
+            24 => text::Vertical::Baseline,
+            _ => text::Vertical::Top,
+        },
+        foreground: color(0x18)?,
+        background: color(0x0c)?,
+        opaque_background: align >> 16 == 2,
+        clip: rect.filter(|_| a[3] & 4 != 0),
+        fill: rect.filter(|_| a[3] & 2 != 0),
+    };
+    let mut bytes = vec![0; length];
+    let at = |row: usize| {
+        let index = if bottom_up { h as usize - 1 - row } else { row };
+        bits.checked_add(index as u64 * u64::from(pitch))
+    };
+    mem.check(bits, length, adv_cpu::amd64::Access::Write)
+        .ok()?;
+    for (row, out) in bytes.chunks_mut(pitch as usize).enumerate() {
+        mem.read(at(row)?, out).ok()?;
+    }
+    let pixels = text::Pixels {
+        bounds: Rect { x: 0, y: 0, w, h },
+        pitch,
+        format,
+        bytes: &mut bytes,
+    };
+    let text = &mut env.ext.get_mut::<Fonts>().text;
+    if format.indexed() {
+        let mut table = [[0; 4]; 256];
+        let palette = table.get_mut(..int(dib + 64)? as usize)?;
+        mem.read(ptr(colors)?, palette.as_flattened_mut()).ok()?;
+        text.paint_indexed(request, paint, pixels, palette).ok()?;
+    } else {
+        text.paint(request, paint, pixels).ok()?;
+    }
+    for (row, data) in bytes.chunks(pitch as usize).enumerate() {
+        process.write_guest(mem, at(row)?, data).ok()?;
+    }
     Some(1)
 }

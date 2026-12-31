@@ -32,7 +32,7 @@ impl PixelFormat {
     pub(super) fn index(self, row: &[u8], x: u32) -> u8 {
         super::convert::index(self, row, x)
     }
-    fn put_index(self, row: &mut [u8], x: u32, value: u8) {
+    pub(crate) fn put_index(self, row: &mut [u8], x: u32, value: u8) {
         let bits = self.bits();
         let shift = 8 - bits - (x * bits) % 8;
         let mask = ((1u16 << bits) - 1) as u8;

@@ -253,6 +253,7 @@ DirectWrite MUST render a face that fits the font resource budget even when its 
 Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 Win64 `NtGdiEnumFonts` MUST enumerate the session's fonts by face and charset, report the required byte count and let Wine's GDI invoke the caller's callbacks.
 Win64 `NtGdiGetGlyphOutline` MUST use the selected font and the same glyph metrics, bitmap formats and transforms as Win32.
+Win64 `NtGdiExtTextOutW` MUST draw Unicode runs with default spacing into the memory DC's selected DIB. It MUST respect row order, palette, opaque fill and text clipping (WIN32-GDI-16).
 **Verification**: Test
 
 Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows. The host raises caption and menu heights to what their fonts need, from the metrics it keeps. Wine creates and measures three fonts for each query of one.

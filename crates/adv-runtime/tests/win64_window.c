@@ -27,6 +27,10 @@ static int present(HWND hwnd, D3DCOLOR color, BOOL keep)
         if (FAILED(IDirect3DSurface9_GetDC(back, &dc)) || !dc || (UINT_PTR)dc >> 32) return 22;
         if (GetPixel(dc, 37, 19) != RGB(165, 29, 103)) return 23;
         if (SetPixel(dc, 37, 19, RGB(17, 93, 221)) != RGB(17, 93, 221)) return 24;
+        RECT fill = { 100, 60, 144, 104 };
+        SetBkColor(dc, RGB(23, 171, 83));
+        if (!ExtTextOutW(dc, 102, 62, ETO_OPAQUE, &fill, L"A", 1, NULL) ||
+            GetPixel(dc, 100, 60) != RGB(23, 171, 83)) return 32;
         if (FAILED(IDirect3DSurface9_ReleaseDC(back, dc))) return 25;
         if (GetObjectType(dc)) return 26;
         IDirect3DSurface9_Release(back);
@@ -54,6 +58,40 @@ static int unpainted(void)
     return result ? 20 + result : 0;
 }
 #endif
+
+static int indexed_text(HDC dc, HFONT font)
+{
+    struct { BITMAPINFOHEADER header; RGBQUAD palette[256]; } info = {
+        .header = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = 32, .biHeight = -32,
+                    .biPlanes = 1, .biBitCount = 8 },
+        .palette = { [7] = { 255, 255, 255, 0 } }
+    };
+    HDC memory = CreateCompatibleDC(dc);
+    BYTE *bits;
+    HBITMAP bitmap = CreateDIBSection(dc, (BITMAPINFO *)&info, DIB_RGB_COLORS,
+                                      (void **)&bits, NULL, 0);
+    if (!bitmap || !memory) return 33;
+    HGDIOBJ old_bitmap = SelectObject(memory, bitmap);
+    HGDIOBJ old_font = SelectObject(memory, font);
+    SetTextColor(memory, RGB(255, 255, 255));
+    SetBkColor(memory, RGB(0, 0, 0));
+    memset(bits, 19, 32 * 32);
+    RECT clip = { 0, 0, 30, 32 };
+    if (!ExtTextOutW(memory, 0, 0, ETO_IGNORELANGUAGE | ETO_CLIPPED | ETO_OPAQUE,
+                     &clip, L"A", 1, NULL) || !GdiFlush()) return 34;
+    int ink = 0;
+    for (int i = 0; i < 32 * 32; i++) {
+        if (i % 32 >= 30) {
+            if (bits[i] != 19) return 35;
+        } else if (bits[i] == 7) ink++;
+        else if (bits[i]) return 36;
+    }
+    SelectObject(memory, old_font);
+    SelectObject(memory, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    return ink && ink < 30 * 32 ? 0 : 37;
+}
 
 static unsigned received;
 
@@ -156,6 +194,8 @@ int main(int argc, char **argv)
     DWORD i = 0;
     while (i < bytes && !pixels[i]) i++;
     if (i == bytes) return 31;
+    int result = indexed_text(dc, font);
+    if (result) return result;
     SetTextCharacterExtra(dc, 3);
     SIZE spaced;
     if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &spaced) || spaced.cx != size.cx + 6) return 16;
