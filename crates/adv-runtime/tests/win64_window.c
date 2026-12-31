@@ -109,7 +109,14 @@ static int register_input(HWND hwnd)
         if (list[i].dwType == RIM_TYPEMOUSE) mouse = list[i].hDevice;
         if (list[i].dwType == RIM_TYPEKEYBOARD) keyboard = list[i].hDevice;
     }
-    return mouse && keyboard && mouse != keyboard ? 0 : 21;
+    if (!mouse || !keyboard || mouse == keyboard) return 21;
+    if (IsMouseInPointerEnabled()) return 38;
+    if (!EnableMouseInPointer(TRUE)) return 39;
+    if (!IsMouseInPointerEnabled()) return 40;
+    SetLastError(0);
+    if (EnableMouseInPointer(FALSE) || GetLastError() != ERROR_ACCESS_DENIED) return 41;
+    if (!EnableMouseInPointer(TRUE)) return 42;
+    return 0;
 }
 
 static int CALLBACK count_font(const LOGFONTW *font, const TEXTMETRICW *metrics,
@@ -161,8 +168,41 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     case WM_LBUTTONUP:
         received |= 8;
         break;
+    case WM_POINTERUPDATE: {
+        POINTER_INPUT_TYPE type = 0;
+        UINT flags = HIWORD(w);
+        if (LOWORD(w) == 1 && GetPointerType(1, &type) && type == PT_MOUSE &&
+            (flags & POINTER_MESSAGE_FLAG_INRANGE) &&
+            (short)LOWORD(l) == 33 && (short)HIWORD(l) == 47)
+            received |= 64;
+        break;
     }
-    if (received == 63) PostQuitMessage(0);
+    case WM_POINTERDOWN: {
+        UINT flags = HIWORD(w);
+        if (LOWORD(w) == 1 &&
+            (flags & (POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT |
+                      POINTER_MESSAGE_FLAG_FIRSTBUTTON)) ==
+            (POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT |
+             POINTER_MESSAGE_FLAG_FIRSTBUTTON) &&
+            (short)LOWORD(l) == 33 && (short)HIWORD(l) == 47)
+            received |= 128;
+        break;
+    }
+    case WM_POINTERUP: {
+        UINT flags = HIWORD(w);
+        if (LOWORD(w) == 1 && (flags & POINTER_MESSAGE_FLAG_INRANGE) &&
+            !(flags & (POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON)) &&
+            (short)LOWORD(l) == 33 && (short)HIWORD(l) == 47)
+            received |= 256;
+        break;
+    }
+    case WM_POINTERWHEEL:
+        if (LOWORD(w) == 1 && (short)HIWORD(w) == 120 &&
+            (short)LOWORD(l) == 33 && (short)HIWORD(l) == 47)
+            received |= 512;
+        break;
+    }
+    if (received == 1023) PostQuitMessage(0);
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
@@ -243,7 +283,7 @@ int main(int argc, char **argv)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (received != 63) return 4;
+    if (received != 1023) return 4;
 #ifdef PROBE_D3D9
     return present(hwnd, D3DCOLOR_XRGB(165, 29, 103), FALSE);
 #else

@@ -59,6 +59,7 @@ const DLLS: [(&str, &[&str]); 4] = [
             "GetWindowLongW",
             "GetWindowRect",
             "InternalGetWindowText",
+            "PostMessageW",
             "ReleaseDC",
             "SendMessageW",
             "SetCursorPos",
@@ -710,6 +711,28 @@ fn an_amd64_window_lives_from_creation_to_destruction() {
     assert_eq!(world.u32(input), 0);
     let mouse: Vec<_> = (2..6).map(|i| world.u32(input + 4 * i)).collect();
     assert_eq!(mouse, [102, 51, 0, 0x8001]);
+
+    // With Mouse-in-Pointer enabled, ProcessEvents also posts WM_POINTER*.
+    assert!(input::enable_mouse_in_pointer(&mut world.ext, true));
+    input::post(&mut world.ext, input::Pointer::Frame, 0x201, 1, 1 << 16 | 2).unwrap();
+    world.calls();
+    assert_eq!(world.driver(table, "ProcessEvents", &[0x1cff]), 1);
+    let calls = world.calls();
+    let [
+        (send_name, [send_hwnd, _, send_code, ..]),
+        (post_name, [post_hwnd, msg, wp, lp, ..]),
+    ] = calls[..]
+    else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(
+        (send_name, send_hwnd, send_code),
+        ("NtUserCallHwndParam", HWND, 26)
+    );
+    assert_eq!(
+        (post_name, post_hwnd, msg, wp, lp),
+        ("PostMessageW", HWND, 0x0246, 0x6016_0001, (51 << 16) | 102)
+    );
 
     // A window win32u drops gives its pixels back.
     assert_eq!(world.driver(table, "SurfaceDestroy", &[surface]), 0);

@@ -18,6 +18,44 @@ const FONT_EXTENSIONS: [&str; 4] = ["ttf", "ttc", "otf", "otc"];
 /// Override targets by [`adv_device::text::family_key`].
 struct Names(BTreeMap<String, String>);
 
+/// Wine 11 win32k syscall numbers for Mouse-in-Pointer (`win32syscalls.h`).
+const NTUSER_ENABLE_MOUSE_IN_POINTER: u32 = 0x13a9;
+const NTUSER_ENABLE_MOUSE_IN_POINTER_FOR_THREAD: u32 = 0x13aa;
+const NTUSER_IS_MOUSE_IN_POINTER_ENABLED: u32 = 0x1490;
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+fn win32k_filter(
+    env: &mut adv_machine::Env<'_>,
+    number: u32,
+    function: u32,
+    args: &[u32],
+) -> Option<adv_machine::Outcome> {
+    match number {
+        NTUSER_ENABLE_MOUSE_IN_POINTER | NTUSER_ENABLE_MOUSE_IN_POINTER_FOR_THREAD => {
+            let enable = if number == NTUSER_ENABLE_MOUSE_IN_POINTER {
+                args.first().copied().unwrap_or(0) != 0
+            } else {
+                true
+            };
+            let ok = adv_drv::user::input::enable_mouse_in_pointer(env.ext, enable);
+            if !ok {
+                let _ = env.cpu.write_u32(
+                    env.ctx().teb + adv_machine::layout::teb::LAST_ERROR,
+                    ERROR_ACCESS_DENIED,
+                );
+            }
+            return Some(adv_machine::Outcome::Return(u32::from(ok)));
+        }
+        NTUSER_IS_MOUSE_IN_POINTER_ENABLED => {
+            let enabled = adv_drv::user::input::mouse_in_pointer_enabled(env.ext);
+            return Some(adv_machine::Outcome::Return(u32::from(enabled)));
+        }
+        _ => {}
+    }
+    env.ext.try_get::<Names>()?;
+    create_font(env, number, function, args)
+}
+
 // Wine 11's NtGdiHfontCreate accepts LOGFONTW, ENUMLOGFONTEXW and
 // ENUMLOGFONTEXDVW. Each starts with the same LOGFONTW face-name field.
 fn create_font(
@@ -343,8 +381,10 @@ impl Fonts {
         super::super::fonts::install(machine, text, self.locale, self.public.clone());
         if !self.overrides.families.is_empty() {
             machine.ext.insert(Names(self.overrides.index()));
-            machine.ext.insert(adv_nt::win32k::CallFilter(create_font));
         }
+        machine
+            .ext
+            .insert(adv_nt::win32k::CallFilter(win32k_filter));
         Ok(())
     }
     /// Add the files the `Fonts` keys name outside the Fonts folder, and

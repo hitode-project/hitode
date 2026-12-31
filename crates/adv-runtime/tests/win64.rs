@@ -1531,8 +1531,10 @@ mod launch {
         session.input(0x100, 0x11, 0x001d0001).unwrap();
         session.input(0x101, 0x11, 0xc01d0001).unwrap();
         assert_eq!(session.text("Z"), 1);
+        session.input(0x200, 0, 17 << 16 | 13).unwrap();
         session.input(0x201, 1, 17 << 16 | 13).unwrap();
         session.input(0x202, 0, 17 << 16 | 13).unwrap();
+        session.input(0x20a, 120 << 16, 17 << 16 | 13).unwrap();
         session
             .machine
             .set_execution_budget(Some(Duration::from_secs(30)));
@@ -1625,8 +1627,10 @@ mod launch {
         launcher.input(0x100, 0x11, 0x001d0001).unwrap();
         launcher.input(0x101, 0x11, 0xc01d0001).unwrap();
         assert_eq!(launcher.text("Z"), 1);
+        launcher.input(0x200, 0, 17 << 16 | 13).unwrap();
         launcher.input(0x201, 1, 17 << 16 | 13).unwrap();
         launcher.input(0x202, 0, 17 << 16 | 13).unwrap();
+        launcher.input(0x20a, 120 << 16, 17 << 16 | 13).unwrap();
         let stop = launcher.run(until);
         assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
         assert_eq!(launcher.interpreter_fallbacks(), 0);

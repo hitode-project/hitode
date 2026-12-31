@@ -96,6 +96,9 @@ impl FontQuery {
 
 impl Session64 {
     pub(super) fn win32k(&mut self, entry: GuestVa, count: usize) -> Result<(), String> {
+        if let Some(&pointer) = self.fronts.pointer_calls.get(&entry) {
+            return self.mouse_in_pointer(pointer);
+        }
         let Some(&kind) = self.fronts.font_queries.get(&entry) else {
             return self.call_win32u(entry, count, None);
         };
@@ -123,6 +126,43 @@ impl Session64 {
                 font: false,
             })),
         )
+    }
+
+    fn mouse_in_pointer(&mut self, call: fronts64::PointerCall) -> Result<(), String> {
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        let ok = match call {
+            fronts64::PointerCall::Enable => {
+                let enable = self
+                    .machine
+                    .argument(0)
+                    .map_err(|e| format!("NtUserEnableMouseInPointer: {e:?}"))?
+                    as u32
+                    != 0;
+                adv_drv::user::input::enable_mouse_in_pointer(
+                    &mut self.services.borrow_mut().ext,
+                    enable,
+                )
+            }
+            fronts64::PointerCall::EnableForThread => {
+                adv_drv::user::input::enable_mouse_in_pointer(
+                    &mut self.services.borrow_mut().ext,
+                    true,
+                )
+            }
+            fronts64::PointerCall::IsEnabled => {
+                adv_drv::user::input::mouse_in_pointer_enabled(&self.services.borrow().ext)
+            }
+        };
+        if !ok && !matches!(call, fronts64::PointerCall::IsEnabled) {
+            // TEB.LastErrorValue on AMD64.
+            let _ = self.process.write_guest(
+                &mut self.machine.vm.memory,
+                self.machine.state.gs_base + 0x68,
+                &ERROR_ACCESS_DENIED.to_le_bytes(),
+            );
+        }
+        self.machine.state.regs[0] = u64::from(ok);
+        Ok(())
     }
 
     fn call_win32u(
@@ -225,6 +265,24 @@ impl Session64 {
             for (name, kind) in super::super::fonts::native64::Kind::EXPORTS {
                 if let Some(entry) = self.elf.symbol(base, name) {
                     self.fronts.font_queries.insert(entry, kind);
+                }
+            }
+            for (name, call) in [
+                (
+                    b"NtUserEnableMouseInPointer".as_slice(),
+                    fronts64::PointerCall::Enable,
+                ),
+                (
+                    b"NtUserEnableMouseInPointerForThread".as_slice(),
+                    fronts64::PointerCall::EnableForThread,
+                ),
+                (
+                    b"NtUserIsMouseInPointerEnabled".as_slice(),
+                    fronts64::PointerCall::IsEnabled,
+                ),
+            ] {
+                if let Some(entry) = self.elf.symbol(base, name) {
+                    self.fronts.pointer_calls.insert(entry, call);
                 }
             }
             adv_drv::win64::bind_win32u(&mut self.services.borrow_mut().ext, |name| {

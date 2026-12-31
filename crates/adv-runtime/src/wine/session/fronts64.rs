@@ -83,6 +83,13 @@ impl std::hash::Hasher for U64Hasher {
 
 pub(super) type FastMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<U64Hasher>>;
 
+#[derive(Clone, Copy)]
+pub(super) enum PointerCall {
+    Enable,
+    EnableForThread,
+    IsEnabled,
+}
+
 #[derive(Default)]
 pub(super) struct Fronts {
     #[cfg(feature = "gpu")]
@@ -92,6 +99,7 @@ pub(super) struct Fronts {
     pub identities: PathBuf,
     pub symbols: FastMap<String>,
     pub font_queries: BTreeMap<GuestVa, super::super::fonts::native64::Kind>,
+    pub pointer_calls: BTreeMap<GuestVa, PointerCall>,
     pub comparators: FastMap<GuestVa>,
     pub ntdll: BTreeMap<String, GuestVa>,
     pub(super) direct: BTreeMap<u64, GuestVa>,

@@ -464,6 +464,7 @@ Every presenter's frames carry only that content, while the host shows caption, 
 ### WINE-IN-2 Hardware input
 
 **Rule**: The user driver's `ProcessEvents` MUST deliver queued mouse and keyboard events through win32u as hardware input on the guest thread. Keyboard input MUST carry its virtual key, scan code, extended flag and release flag.
+`EnableMouseInPointer` MUST lock the process's Mouse-in-Pointer state on its first call, fail conflicting later calls with `ERROR_ACCESS_DENIED`, and report the active state through `IsMouseInPointerEnabled`. While enabled, `ProcessEvents` MUST also post the corresponding `WM_POINTERUPDATE`, `WM_POINTERDOWN`, `WM_POINTERUP`, `WM_POINTERWHEEL` and `WM_POINTERHWHEEL` messages in screen coordinates with mouse button and contact flags.
 **Verification**: Test
 
 ### WINE-IN-3 Input wakes message waits
