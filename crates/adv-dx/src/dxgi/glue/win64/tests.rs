@@ -317,7 +317,7 @@ fn creators_refuse_a_null_device_before_they_read_the_description() {
     assert_eq!(create(window, 0), (0, true));
 }
 
-// spec: GFX-DXGI-1
+// spec: GFX-DXGI-1, GFX-DXGI-5
 #[test]
 fn chain_state_changes_through_every_argument_kind() {
     let (mut guest, chain) = chain_guest();
@@ -351,6 +351,10 @@ fn chain_state_changes_through_every_argument_kind() {
     assert_eq!(guest.m.ext.get::<Fixture>().presents.len(), 1);
     assert_eq!(hr(&mut guest, chain, "GetLastPresentCount", args![OUT]), 0);
     assert_eq!(guest.get::<u32>(OUT), 1);
+    // The flip-model chain has two buffers, but Present does not rotate them.
+    guest.put(IID, [1u8; 16]);
+    assert_eq!(hr(&mut guest, chain, "GetBuffer", args![0u32, IID, OUT]), 0);
+    assert_eq!(guest.get::<u64>(OUT), u64::from(BUFFERS));
 
     let resize = args![0u32, 800u32, 600u32, 0i32, 64u32];
     assert_eq!(hr(&mut guest, chain, "ResizeBuffers", resize), 0);

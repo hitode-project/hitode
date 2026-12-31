@@ -376,9 +376,8 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
         let chain = chain_mut(env, this)?;
         chain.queue.submit(now, interval, hz);
         chain.generation = serial;
-        if raw.SwapEffect >= 3 {
-            chain.buffers.rotate_left(1);
-        }
+        // Buffer zero keeps its COM identity across Present. Views created from
+        // GetBuffer(0) target every later frame until ResizeBuffers.
         update_latency_timer(env, this)?;
         Ok(complete_present(env, hwnd, completed_serial))
     })();
