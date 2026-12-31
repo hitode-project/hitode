@@ -785,6 +785,9 @@ mod launch {
         if name == "win64_parts" {
             cc.args(["-ld3d9", "-lole32", "-lstrmiids", "-luuid"]);
         }
+        if name == "win64_bcrypt" {
+            cc.arg("-lbcrypt");
+        }
         assert!(cc.status().unwrap().success(), "compiling {name}");
     }
 
@@ -1278,6 +1281,64 @@ mod launch {
         let backup = fs::read_to_string(root.join("wine.win32/system.reg")).unwrap();
         assert!(backup.contains("#arch=win32") && backup.contains(save));
         assert_eq!(inside.exists(), !outside);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-UNIX-9
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn bcrypt_keys_and_ciphers_use_the_host() {
+        isolated("launch::bcrypt_keys_and_ciphers_use_the_host_child");
+    }
+
+    // spec: WINE-UNIX-9
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[ignore = "Wine owns process-global server state"]
+    fn bcrypt_keys_and_ciphers_use_the_host_child() {
+        use adv_runtime::wine::session::SessionOptions;
+        let Some((dist, _)) = native_wine() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("adv-bcrypt-{}", std::process::id()));
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        let mut host = Host::default();
+        for (width, arch) in [(64, "x86_64"), (32, "i686")] {
+            let exe = game.join(format!("probe{width}.exe"));
+            compile("win64_bcrypt", arch, &exe);
+            let config = Config {
+                dist: &dist,
+                prefix: &root.join("prefix"),
+                drive: None,
+                locale: 0x409,
+                fonts: "",
+                exe: Some(&exe),
+                width: 640,
+                height: 480,
+                jit: true,
+                debug: "",
+                stdout: None,
+            };
+            let budget = Duration::from_secs(60);
+            let (stop, fallbacks) = if width == 64 {
+                let mut session = host.start_amd64(&config, |_, _| Ok(())).unwrap();
+                session.machine.set_execution_budget(Some(budget));
+                (session.run(), session.interpreter_fallbacks())
+            } else {
+                let wake = adv_sync::WakeEvent::new().unwrap();
+                let options = SessionOptions::default();
+                let mut session = host.start(&config, wake, &options, |_| Ok(())).unwrap();
+                let stop = session.run(Instant::now() + budget);
+                (stop, session.interpreter_fallbacks())
+            };
+            assert!(
+                matches!(stop, Stop::Exited(0)),
+                "{arch}: win64_bcrypt.c line {stop:?}"
+            );
+            assert_eq!(fallbacks, 0, "{arch}");
+        }
+        drop(host);
         fs::remove_dir_all(root).unwrap();
     }
 

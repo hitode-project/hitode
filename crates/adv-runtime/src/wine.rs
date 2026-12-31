@@ -24,6 +24,7 @@ use crate::graphics::{guest_memory, install_store};
 pub use adv_drv::codec::vorbisfile;
 pub use video::media_diagnostics;
 
+mod bcrypt;
 mod class;
 mod dc64;
 mod dmsynth;
@@ -95,6 +96,7 @@ pub fn register(registry: &mut Registry) {
     adv_dx::ddraw::register(registry);
     #[cfg(feature = "gpu")]
     adv_dx::ddraw::d3d::register(registry);
+    bcrypt::register(registry);
     class::register(registry);
     dmsynth::register(registry);
     sound::register(registry);
@@ -165,6 +167,7 @@ pub fn install<B: Backend>(
                     .then(|| !adv_drv::user::project::minimized(ext))
             });
     }
+    bcrypt::install(machine)?;
     class::install(machine)?;
     let ddraw: Vec<_> = DDRAW_EXPORTS.into_iter().chain(class::EXPORTS).collect();
     install_image(machine, drive, DDRAW, &ddraw)?;

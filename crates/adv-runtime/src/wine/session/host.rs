@@ -500,6 +500,7 @@ impl Host {
         let drivers =
             adv_drv::win64::install(&mut machine, &mut service_env(&mut services, 0), provider)?;
         process.name_unix_table(drivers.audio.name(), drivers.audio_table);
+        process.name_unix_table(super::super::bcrypt::MODULE, fronts64::BCRYPT_UNIXLIB);
         for image in [drivers.user, drivers.audio] {
             // The i386 builtin installer targets syswow64 on this drive.
             let path = drive.join("windows/system32").join(image.name());

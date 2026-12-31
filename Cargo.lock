@@ -371,11 +371,17 @@ dependencies = [
  "adv-unicorn",
  "adv-unix",
  "adv-wineserver",
+ "aes 0.9.4",
  "encoding_rs",
+ "ghash",
+ "hmac 0.12.1",
  "iced-x86",
  "libc",
  "log",
  "png 0.17.16",
+ "rsa",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "unicorn-engine",
 ]
 

@@ -219,7 +219,7 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 
 ### WINE-UNIX-1 Guest ELF libraries
 
-**Rule**: A builtin module's Unix library MUST load as guest code when the module first asks for its function table. It MUST be relocated and initialized before the table is returned, and load at most once.
+**Rule**: Except for host libraries, a builtin module's Unix library MUST load as guest code when the module first asks for its function table. It MUST be relocated and initialized before the table is returned, and load at most once.
 **Verification**: Test
 
 ### WINE-UNIX-2 Binding
@@ -280,6 +280,25 @@ The pinned Wine source carries both through `tools/wine/patches`.
 A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`. The queue keeps at most 4,096 records and 2 MiB of probe payloads in total. Longer strings share that budget.
 
 `set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the bundled x86 text provider, which returns its registration table on attach. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
+
+### WINE-UNIX-9 Host cryptography
+
+**Rule**: The host MUST answer the Unix calls of `bcrypt.dll` in i386 and AMD64 processes, without loading `bcrypt.so`. `BCryptSignHash` and `BCryptVerifySignature` MUST take the caller's digest as it is, and exchange ECDSA signatures as big-endian `r || s`. Destroying a key MUST free its host state and leave its duplicates usable.
+**Verification**: Test
+
+A signature that does not match returns `STATUS_INVALID_SIGNATURE`.
+
+The Wine distribution has no GnuTLS, so its `bcrypt.so` exports no call table and `bcrypt.dll` alone offers only hashes. Host Rust covers the following on every platform.
+
+| Algorithm | Operations |
+|---|---|
+| ECDSA P-256, P-384 and P-521 | Generate, import, export, sign and verify |
+| ECDH P-256, P-384 and P-521 | Generate, import, export and derive |
+| RSA | Generate, import, export, PKCS #1 and PSS signatures, PKCS #1 and OAEP encryption |
+| AES | ECB, CBC, CFB with 8 bits of feedback, and GCM |
+| RC4 | Encrypt and decrypt |
+
+Triple DES, AES-CCM, DSA and finite-field Diffie-Hellman return `STATUS_NOT_SUPPORTED`. ECDSA nonces follow RFC 6979.
 
 ## Threads
 

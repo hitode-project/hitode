@@ -1,5 +1,6 @@
 //! Win64 imports and Wine Unix calls. [`adv_dx::win64`] publishes the
 //! interfaces and vtables of the DirectX fronts.
+use super::super::bcrypt;
 use super::*;
 use adv_abi::guest::ms_x64::direct;
 use adv_cpu::GuestVa;
@@ -156,6 +157,24 @@ pub(super) struct Saves {
     pub cloned: Cell<u64>,
 }
 
+/// The handle of [`bcrypt`]'s calls, which no guest table is behind.
+pub(super) const BCRYPT_UNIXLIB: GuestVa = GuestVa(adv_nt::dispatch::NTDLL_UNIXLIB as u64 + 1);
+
+/// The process that made a Unix call the host answers.
+struct CallerMemory<'a>(&'a mut adv_machine::amd64::SparseMemory, &'a mut Process64);
+
+impl bcrypt::Memory for CallerMemory<'_> {
+    const WIDE: bool = true;
+    fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), u32> {
+        self.0
+            .read(at, bytes)
+            .map_err(|_| adv_nt::status::ACCESS_VIOLATION)
+    }
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), u32> {
+        self.1.write_guest(self.0, at, bytes)
+    }
+}
+
 impl Session64 {
     pub fn frames_presented(&self) -> u64 {
         self.with_ext(|ext| ext.get::<SurfaceStore>().stats.presentations)
@@ -291,6 +310,17 @@ impl Session64 {
                 Ok(s) | Err(adv_nt::status::Error::Status(s)) => s.into(),
                 Err(adv_nt::status::Error::Unsupported(e)) => return Err(e),
             };
+            return Ok(());
+        }
+        if table == BCRYPT_UNIXLIB.0 {
+            let mut memory = CallerMemory(&mut m.vm.memory, &mut self.process);
+            m.state.regs[0] = self
+                .services
+                .borrow_mut()
+                .ext
+                .get_or_default::<bcrypt::Keys>()
+                .call(&mut memory, index, m.state.regs[8])
+                .into();
             return Ok(());
         }
         let at = table
