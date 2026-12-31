@@ -254,7 +254,7 @@ impl Strip {
                             dest,
                         );
                     } else {
-                        l.fast_alu(test, true, false);
+                        l.fast_alu(test, true);
                         l.a.b_cond(
                             match i.mnemonic() {
                                 M::Je => Cond::Eq,
@@ -322,7 +322,7 @@ impl Strip {
         }
         l.a.bind(labels[end]);
         for i in &body[end..] {
-            l.fast_alu(i, false, false);
+            l.fast_alu(i, false);
         }
         if reads_counter || side_exits {
             l.a.emit_all(&[

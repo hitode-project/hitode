@@ -1,7 +1,7 @@
 //! The memory commit precedes all register and flag effects of a locked op.
 //! Private memory has a single writer. Sparse locked stores use checked word atomics.
 use super::{
-    abi::{EA, FLAGS, PTR, imm, pinned, r},
+    abi::{EA, FLAGS, PARITY, PTR, accept_flags, imm, pinned, publish_flags, r},
     lower::Lower,
 };
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
         Shift::{Asr, Lsl, Lsr},
         Size::{W, X},
     },
-    translate::front::amd64::{Gpr, Instruction, K, M, gpr, width},
+    translate::front::amd64::{Gpr, Instruction, K, M, RflagsBits as F, gpr, width},
 };
 
 pub(super) fn low(index: usize, bits: u32) -> Gpr {
@@ -113,7 +113,8 @@ impl Lower<'_> {
     pub fn shift(&mut self, i: &Instruction) {
         let bits = width(i);
         let op = i.mnemonic();
-        if self.dead_flags
+        if self.want == 0
+            && self.keep.is_none()
             && bits >= 32
             && matches!(op, M::Shl | M::Shr | M::Sar)
             && i.op0_kind() == K::Register
@@ -145,6 +146,13 @@ impl Lower<'_> {
                 self.a.emit(a::shiftv(size, shift, dst, dst, count));
             }
             return;
+        }
+        if matches!(op, M::Shl | M::Shr | M::Sar)
+            && !matches!(i.op1_kind(), K::Register | K::Memory)
+            && let count = i.immediate(1) as u32 & if bits == 64 { 63 } else { 31 }
+            && (1..bits).contains(&count)
+        {
+            return self.constant_shift(i, bits, count);
         }
         self.source(i, 0, r(0));
         self.source(i, 1, r(1));
@@ -245,6 +253,43 @@ impl Lower<'_> {
             self.result_flags(bits)
         }
         self.a.bind(finish);
+        self.keep(op, true);
+        self.commit_result(i);
+    }
+
+    /// The count is not zero and stays below the operand width.
+    fn constant_shift(&mut self, i: &Instruction, bits: u32, count: u32) {
+        let op = i.mnemonic();
+        let want = self.want;
+        self.source(i, 0, r(0));
+        self.stage_flags(i);
+        let a = &mut self.a;
+        a.emit(match op {
+            M::Shl => a::lsl_imm(X, r(2), r(0), count),
+            M::Sar => a::sbfx(X, r(2), r(0), count, bits - count),
+            _ => a::ubfx(X, r(2), r(0), count, bits - count),
+        });
+        if want & (F::CF | F::OF) != 0 {
+            let last = if op == M::Shl {
+                bits - count
+            } else {
+                count - 1
+            };
+            a.emit_all(&[
+                a::ubfx(X, r(3), r(0), last, 1),
+                a::bfi(X, FLAGS, r(3), 0, 1),
+            ]);
+        }
+        if want & F::OF != 0 && count == 1 {
+            match op {
+                M::Shl => a.emit(a::eor(X, r(4), r(3), r(2), Lsr, bits - 1)),
+                M::Shr => a.emit(a::lsr_imm(X, r(4), r(0), bits - 1)),
+                _ => a.emit(a::mov(X, r(4), Reg::ZR)),
+            }
+            a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
+        }
+        self.result_flags(bits);
+        self.keep(op, true);
         self.commit_result(i);
     }
 
@@ -252,6 +297,21 @@ impl Lower<'_> {
         let bits = width(i);
         let signed = i.mnemonic() == M::Imul;
         let wide = i.op_count() == 1;
+        if !wide && bits >= 32 && self.want == 0 {
+            let size = if bits == 64 { X } else { W };
+            let last = i.op_count() - 1;
+            let mut inputs = [r(1), r(0)];
+            for (n, x) in [last, last - 1].into_iter().zip(&mut inputs) {
+                if i.op_kind(n) == K::Register {
+                    *x = pinned(gpr(i.op_register(n)).index);
+                } else {
+                    self.source(i, n, *x);
+                }
+            }
+            let dst = pinned(gpr(i.op0_register()).index);
+            self.a.emit(a::mul(size, dst, inputs[1], inputs[0]));
+            return;
+        }
         if wide {
             self.source(i, 0, r(1));
             self.read(low(0, bits), r(0));
@@ -279,19 +339,21 @@ impl Lower<'_> {
                 a::lsr_imm(X, r(3), r(2), bits)
             });
         }
-        if signed {
+        if self.want != 0 {
+            if signed {
+                a.emit_all(&[
+                    a::sbfx(X, r(4), r(2), bits - 1, 1),
+                    a::cmp(X, r(3), r(4), Lsl, 0),
+                ]);
+            } else {
+                a.emit(a::cmp_imm(X, r(3), 0, false))
+            }
             a.emit_all(&[
-                a::sbfx(X, r(4), r(2), bits - 1, 1),
-                a::cmp(X, r(3), r(4), Lsl, 0),
+                a::cset(W, r(4), Cond::Ne),
+                a::bfi(X, FLAGS, r(4), 0, 1),
+                a::bfi(X, FLAGS, r(4), 11, 1),
             ]);
-        } else {
-            a.emit(a::cmp_imm(X, r(3), 0, false))
         }
-        a.emit_all(&[
-            a::cset(W, r(4), Cond::Ne),
-            a::bfi(X, FLAGS, r(4), 0, 1),
-            a::bfi(X, FLAGS, r(4), 11, 1),
-        ]);
         if wide {
             self.write(low(0, bits.max(16)), r(2));
             if bits != 8 {
@@ -426,6 +488,16 @@ impl Lower<'_> {
     pub fn bit(&mut self, i: &Instruction) {
         let bits = width(i);
         let op = i.mnemonic();
+        if op == M::Bt && i.op0_kind() == K::Register && i.op1_kind() != K::Register {
+            if self.want != 0 {
+                let from = pinned(gpr(i.op0_register()).index);
+                self.a.emit_all(&[
+                    a::ubfx(X, r(3), from, i.immediate(1) as u32 & (bits - 1), 1),
+                    a::bfi(X, FLAGS, r(3), 0, 1),
+                ]);
+            }
+            return;
+        }
         self.source(i, 1, r(1));
         if i.op0_kind() == K::Memory {
             self.address(i);
@@ -467,7 +539,9 @@ impl Lower<'_> {
                 self.write(gpr(i.op0_register()), r(2));
             }
         }
-        self.a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+        if self.want != 0 {
+            self.a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+        }
     }
 
     pub fn scan(&mut self, i: &Instruction) {
@@ -483,6 +557,8 @@ impl Lower<'_> {
             let v = a::VReg::new(0);
             a.emit_all(&[
                 a::bic(X, FLAGS, FLAGS, r(3), Lsl, 0),
+                a::movz(W, r(3), 1, 0),
+                a::bfi(X, FLAGS, r(3), PARITY, 8),
                 a::cset(W, r(3), Cond::Eq),
                 a::bfi(X, FLAGS, r(3), 6, 1),
                 a::fmov_to_v(X, v, r(0)),
@@ -538,10 +614,13 @@ impl Lower<'_> {
             M::Std => a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << 10)),
             M::Cld => a.emit(a::and_imm(X, FLAGS, FLAGS, !(1 << 10))),
             M::Lahf | M::Sahf => {
+                if i.mnemonic() == M::Lahf {
+                    publish_flags(a, r(0));
+                }
                 imm(a, r(1), 0xd5);
                 if i.mnemonic() == M::Lahf {
                     a.emit_all(&[
-                        a::and(W, r(0), FLAGS, r(1), Lsl, 0),
+                        a::and(W, r(0), r(0), r(1), Lsl, 0),
                         a::orr_imm(W, r(0), r(0), 2),
                         a::bfi(X, pinned(0), r(0), 8, 8),
                     ]);
@@ -551,6 +630,7 @@ impl Lower<'_> {
                         a::and(X, r(0), r(1), pinned(0), Lsr, 8),
                         a::orr(X, FLAGS, FLAGS, r(0), Lsl, 0),
                     ]);
+                    accept_flags(a, r(0));
                 }
             }
             _ => unreachable!(),

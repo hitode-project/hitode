@@ -6,6 +6,7 @@ use super::{
     lower::Lower,
     shadow::Runtime,
 };
+use crate::translate::front::amd64::Instruction;
 use crate::{
     asm::{Asm, Label},
     encode::{
@@ -29,6 +30,8 @@ pub(super) struct Access {
     pub next: Option<u64>,
     /// State changes still due when a store retires its own code at `next`.
     pub commit: Option<[u32; 3]>,
+    /// Flags a stop at `next` still has to compute.
+    pub owed: Vec<super::flags::Owed>,
     pub restore_flags: bool,
     pub locked: bool,
     checked: Label,
@@ -94,6 +97,7 @@ impl Lower<'_> {
             write,
             next: None,
             commit: None,
+            owed: vec![],
             restore_flags: false,
             locked: false,
         });
@@ -113,20 +117,28 @@ impl Lower<'_> {
         {
             self.crossing(bytes, checked);
         }
-        self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
-        self.access(word, bytes);
+        let address = if let Some(word) = indexed(word) {
+            self.access(word, bytes);
+            Address::Indexed(EA)
+        } else {
+            self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+            self.access(word, bytes);
+            Address::Pointer
+        };
         let soft = self.a.label();
         let site = self.sites.last_mut().unwrap();
         site.checked = Some(soft);
         site.tlb_rip = Some(self.rip);
+        site.address = address;
         self.a.bind(done);
         self.accesses.push(Access {
             soft,
             lookup: sparse,
             pair: None,
-            address: Address::Pointer,
+            address,
             next: None,
             commit: None,
+            owed: vec![],
             restore_flags: false,
             locked: false,
             checked,
@@ -200,6 +212,7 @@ impl Lower<'_> {
             write,
             next: None,
             commit: None,
+            owed: vec![],
             restore_flags: false,
             locked: false,
         });
@@ -231,7 +244,7 @@ impl Lower<'_> {
         a.emit_all(&[a::ldr(X, PTR, PTR, 8), a::add(X, PTR, PTR, EA, Lsl, 0)]);
     }
 
-    pub fn cold_memory(&mut self, exit: Label) {
+    pub fn cold_memory(&mut self, insns: &[Instruction], exit: Label) {
         if self.accesses.is_empty() {
             return;
         }
@@ -242,6 +255,7 @@ impl Lower<'_> {
             a.bind(op.soft);
             match op.address {
                 Address::Pointer => {}
+                Address::Indexed(index) if index == EA => {}
                 Address::Indexed(index) => a.emit(a::mov(X, EA, index)),
                 Address::Stack(d) => {
                     a.emit(a::sub(X, EA, STACK, BASE, Lsl, 0));
@@ -304,8 +318,9 @@ impl Lower<'_> {
                 if let Some(words) = op.commit {
                     a.emit_all(&words);
                 }
-                imm(a, super::abi::NEXT, next);
-                a.b(exit);
+                self.settle(insns, &op.owed, None);
+                imm(&mut self.a, super::abi::NEXT, next);
+                self.a.b(exit);
                 continue;
             }
             if !op.write {
@@ -316,6 +331,20 @@ impl Lower<'_> {
         self.a.bind(call);
         checked_call(&mut self.a);
     }
+}
+
+/// Turn an access to one register at `[PTR]` into `[BASE, EA]`.
+fn indexed(word: u32) -> Option<u32> {
+    const UNSIGNED: u32 = 0x3900_0000;
+    let register = PTR.number() << 5;
+    (word & 0x3b3f_ffe0 == UNSIGNED | register).then_some(
+        word & !(1 << 24 | register)
+            | 1 << 21
+            | EA.number() << 16
+            | 0b011 << 13
+            | 1 << 11
+            | BASE.number() << 5,
+    )
 }
 
 unsafe extern "C" fn checked(run: *mut Runtime, addr: u64, op: usize) -> u64 {

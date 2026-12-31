@@ -1,7 +1,7 @@
 //! SSE arithmetic accumulates masked exceptions in FPSR. A value exit first
 //! restores the host environment, then executes the predecoded SIMD operation.
 use super::{
-    abi::{EA, FLAGS, PTR, RUN, imm, r, xmm},
+    abi::{EA, FLAGS, PARITY, PTR, RUN, imm, r, xmm},
     lower::Lower,
     shadow::Runtime,
 };
@@ -384,7 +384,9 @@ impl Lower<'_> {
             a::bic(X, FLAGS, FLAGS, r(4), Lsl, 0),
             a::bfi(X, FLAGS, r(1), 0, 1),
             a::bfi(X, FLAGS, r(2), 6, 1),
-            a::bfi(X, FLAGS, r(3), 2, 1),
+            // PF reports unordered operands: zero has even parity.
+            a::eor_imm(W, r(3), r(3), 1),
+            a::bfi(X, FLAGS, r(3), PARITY, 8),
         ]);
     }
 

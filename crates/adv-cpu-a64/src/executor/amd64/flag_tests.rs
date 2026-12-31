@@ -1,0 +1,275 @@
+//! Generated programs whose flags reach selects, joins, faults, refused
+//! stores, side exits and later iterations. The reference CPU runs one
+//! instruction at a time, and each native stop must equal one of its states.
+use super::{Amd64Executor, tier2::HOT};
+use adv_cpu_core::{
+    HostFeatures,
+    amd64::{Amd64State, GuestVa, Prot, SparseMemory},
+};
+
+const CODE: u64 = 0x1_4000_0000;
+const DATA: u64 = CODE + 0x1_0000;
+/// The access rights of this page change while a program runs.
+const HOSTILE: u64 = DATA + 0x2000;
+const STACK: u64 = DATA + 0x8000;
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
+    }
+
+    fn below(&mut self, n: u64) -> u8 {
+        (self.next() % n) as u8
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.next() as usize % from.len()]
+    }
+}
+
+/// RAX, RDX, RBX and RSI hold values, RCX a shift count, RDI and RBP
+/// addresses, R8 the loop counter.
+const VALUES: [u8; 4] = [0, 2, 3, 6];
+
+/// ModRM and displacement for a register or one of the two pages.
+fn operand(r: &mut Random, reg: u8, memory: bool) -> Vec<u8> {
+    if memory {
+        let base = if r.below(4) == 0 { 5 } else { 7 };
+        vec![0x40 | reg << 3 | base, r.below(4) * 8]
+    } else {
+        vec![0xc0 | reg << 3 | r.pick(&VALUES)]
+    }
+}
+
+fn instruction(r: &mut Random) -> Vec<u8> {
+    // Byte, word, dword and qword forms. The last two are the usual ones.
+    let size = r.pick(&[0, 1, 2, 2, 2, 3, 3]);
+    let prefix: &[u8] = [&[][..], &[0x66], &[], &[0x48]][size];
+    let wide = u8::from(size != 0);
+    let reg = r.pick(&VALUES);
+    let memory = r.below(4) == 0;
+    let group = |r: &mut Random, op: u8, ext: u8, imm: bool| {
+        let mut code = [prefix, &[op | wide]].concat();
+        code.extend(operand(r, ext, memory));
+        if imm {
+            code.push(r.pick(&[0, 1, 2, 7, 16, 31, 0x7f, 0x80, 0xff]));
+        }
+        code
+    };
+    match r.below(24) {
+        0..=4 => {
+            // ADD, OR, ADC, SBB, AND, SUB, XOR and CMP in both directions.
+            let op = r.below(8) << 3 | r.below(2) << 1;
+            let mut code = [prefix, &[op | wide]].concat();
+            code.extend(operand(r, reg, memory));
+            code
+        }
+        5..=7 => {
+            let ext = r.below(8);
+            let mut code = group(r, 0x80, ext, true);
+            if wide != 0 {
+                code[prefix.len()] = 0x83;
+            }
+            code
+        }
+        8 => {
+            let mut code = [prefix, &[0x84 | wide]].concat();
+            code.extend(operand(r, reg, memory));
+            code
+        }
+        9 => {
+            let ext = r.below(2);
+            group(r, 0xfe, ext, false)
+        }
+        10 => {
+            let ext = r.pick(&[2, 3, 3]);
+            group(r, 0xf6, ext, false)
+        }
+        11 | 12 => {
+            let ext = r.pick(&[0, 1, 4, 5, 7, 4, 5, 7]);
+            group(r, 0xc0, ext, true)
+        }
+        13 => {
+            let ext = r.pick(&[4, 5, 7]);
+            group(r, 0xd2, ext, false)
+        }
+        14 if wide != 0 => {
+            let mut code = [prefix, &[0x0f, 0xaf]].concat();
+            code.extend(operand(r, reg, memory));
+            code
+        }
+        15 if wide != 0 => {
+            let mut code = [prefix, &[0x0f, 0xba]].concat();
+            let ext = r.pick(&[4, 4, 5, 6, 7]);
+            code.extend(operand(r, ext, memory));
+            code.push(r.below(64));
+            code
+        }
+        16 | 17 if wide != 0 => {
+            let mut code = [prefix, &[0x0f, 0x40 | r.below(16)]].concat();
+            code.extend(operand(r, reg, memory));
+            code
+        }
+        18 => {
+            let mut code = vec![0x0f, 0x90 | r.below(16)];
+            code.extend(operand(r, 0, memory));
+            code
+        }
+        19 => {
+            let mut code = [prefix, &[0x8a | wide]].concat();
+            code.extend(operand(r, reg, true));
+            code
+        }
+        20 => {
+            let mut code = [prefix, &[0x88 | wide]].concat();
+            code.extend(operand(r, reg, true));
+            code
+        }
+        21 => vec![0x48, 0x8d, 0x44 | reg << 3, 0x40 | reg, 4], // lea reg,[rax+reg*2+4]
+        22 => vec![0x0f, 0x2e, 0xc0 | r.below(4) << 3 | r.below(4)], // ucomiss
+        _ => r
+            .pick::<&[u8]>(&[&[0xf9], &[0xf8], &[0xf5], &[0x9f], &[0x9e], &[0x90]])
+            .to_vec(),
+    }
+}
+
+/// A loop whose forward branches either join it again or leave it. Both
+/// exits return to the head through a separate jump.
+fn program(r: &mut Random) -> Vec<u8> {
+    let most = r.pick(&[14, 14, 14, 56]);
+    let count = 2 + usize::from(r.below(most));
+    let mut code = vec![];
+    let mut starts = vec![];
+    let mut jumps = vec![];
+    for n in 0..count {
+        starts.push(code.len());
+        if r.below(6) == 0 {
+            let to = if r.below(3) == 0 {
+                None
+            } else {
+                Some(n + 1 + usize::from(r.below(4)))
+            };
+            code.extend([0x0f, 0x80 | r.below(16), 0, 0, 0, 0]);
+            jumps.push((code.len(), to));
+        } else {
+            code.extend(instruction(r));
+        }
+    }
+    starts.push(code.len());
+    match r.below(6) {
+        0 => code.extend([0x49, 0x83, 0xe8, 1]), // sub r8,1
+        1 => code.extend([0x49, 0xff, 0xc8, 0x4d, 0x85, 0xc0]), // dec r8; test r8,r8
+        2 => code.extend([0x41, 0xff, 0xc8]),    // dec r8d
+        // dec r8; cmp [rdi+8],rdx or test [rdi+8],edx
+        3 => code.extend([0x49, 0xff, 0xc8, 0x48, 0x39, 0x57, 8]),
+        4 => code.extend([0x49, 0xff, 0xc8, 0x85, 0x57, 8]),
+        _ => code.extend([0x49, 0xff, 0xc8]), // dec r8
+    }
+    let back = -(code.len() as i32 + 6);
+    code.extend([0x0f, 0x85]);
+    code.extend(back.to_le_bytes());
+    // Both the exhausted loop and its side exits come here.
+    let exit = code.len();
+    // R9 makes every round trip a distinct state.
+    code.extend([0x49, 0xff, 0xc1, 0x41, 0x83, 0xc0, 3]); // inc r9; add r8d,3
+    code.push(0xe9);
+    code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+    for (end, to) in jumps {
+        let to = to.map_or(exit, |n| starts[n.min(starts.len() - 1)]);
+        code[end - 4..end].copy_from_slice(&((to - end) as i32).to_le_bytes());
+    }
+    code
+}
+
+fn cpu(code: &[u8]) -> Amd64Executor {
+    let mut memory = SparseMemory::with_aperture(32, GuestVa(CODE), 1 << 20).unwrap();
+    memory.map_zeroed(CODE, 0x2000, Prot::RWX.into()).unwrap();
+    memory.map_zeroed(DATA, 0x8000, Prot::RW.into()).unwrap();
+    memory.write(CODE, code).unwrap();
+    let mut cpu = Amd64Executor::new(memory);
+    cpu.set_stack_bounds(DATA..STACK);
+    cpu
+}
+
+fn check(seed: u64) {
+    let r = &mut Random(seed);
+    let code = program(r);
+    let (mut native, mut reference) = (cpu(&code), cpu(&code));
+    let host = HostFeatures::get();
+    native.code.native.features = Some(if seed.is_multiple_of(3) {
+        HostFeatures::EMPTY
+    } else {
+        host
+    });
+    let mut state = Amd64State::new(CODE);
+    for reg in &mut state.regs {
+        let any = r.next();
+        *reg = r.pick(&[0, 1, 0x80, 0x7fff_ffff, u64::MAX, any]);
+    }
+    for lane in state.xmm.iter_mut().flat_map(|x| x.as_chunks_mut().0) {
+        *lane = r.pick(&[0.0, -1.0, f32::NAN]).to_le_bytes();
+    }
+    (state.regs[4], state.regs[5], state.regs[7]) = (STACK, HOSTILE, DATA);
+    state.regs[1] = r.below(70).into();
+    state.regs[8] = u64::from(r.below(40)) + 1;
+    native.state = state.clone();
+    reference.state = state;
+    for page in [DATA, HOSTILE] {
+        let bytes: Vec<u8> = (0..64).map(|_| r.next() as u8).collect();
+        native.memory.write(page, &bytes).unwrap();
+        reference.memory.write(page, &bytes).unwrap();
+    }
+    for round in 0..4 * u32::from(HOT) {
+        if round == 2 * u32::from(HOT) {
+            native.code.native.finish_compilation();
+        }
+        let rights = r.pick(&[Prot::RW, Prot::RW, Prot::RW, Prot::READ, Prot(0)]);
+        for cpu in [&mut native, &mut reference] {
+            cpu.memory.protect(HOSTILE, 0x1000, rights.into()).unwrap();
+        }
+        let fuel = r.pick(&[1, 3, 17, 64, 200, 200, 200]);
+        let from = native.state.clone();
+        let stopped = native.dispatch(fuel).is_some();
+        let mut steps = 0;
+        let mut fault = false;
+        while reference.state != native.state && !fault && steps <= fuel {
+            fault = reference.state.step(&mut reference.memory).is_err();
+            steps += 1;
+        }
+        assert_eq!(
+            native.state, reference.state,
+            "seed {seed:#x} round {round} fuel {fuel} from {from:x?}\n{code:02x?}"
+        );
+        if stopped {
+            assert!(
+                reference.state.step(&mut reference.memory).is_err(),
+                "seed {seed:#x}"
+            );
+        }
+        for page in [DATA, HOSTILE] {
+            for cpu in [&mut native, &mut reference] {
+                cpu.memory.protect(page, 0x1000, Prot::RW.into()).unwrap();
+            }
+            let (mut left, mut right) = ([0; 64], [0; 64]);
+            native.memory.read(page, &mut left).unwrap();
+            reference.memory.read(page, &mut right).unwrap();
+            assert_eq!(left, right, "seed {seed:#x} round {round}\n{code:02x?}");
+        }
+    }
+    assert_eq!(native.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-FLAG-2, A64-AMD64-3
+#[test]
+fn generated_loops_match_the_reference_at_every_stop() {
+    // The rarest plans first decide a stop after about 3000 seeds.
+    let seeds = std::env::var("ADV_FLAG_SEEDS").map_or(4000, |n| n.parse().unwrap());
+    for seed in 1..=seeds {
+        check(seed * 0x9e37_79b9);
+    }
+}

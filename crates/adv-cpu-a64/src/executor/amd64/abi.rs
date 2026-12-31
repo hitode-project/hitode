@@ -2,7 +2,13 @@
 //! platform-reserved. x30 is scratch between calls to other bodies.
 use crate::{
     asm::Asm,
-    encode::{self as a, Index, Reg, Shift::Lsl, Size::X, VReg, VSize::Q},
+    encode::{
+        self as a, Index, Reg,
+        Shift::{Lsl, Lsr},
+        Size::{W, X},
+        VReg,
+        VSize::{D, Q},
+    },
 };
 use adv_cpu_core::amd64::Amd64State;
 use std::mem::offset_of;
@@ -26,6 +32,11 @@ pub(super) const BASE: Reg = r(27);
 pub(super) const RUN: Reg = r(29);
 pub(super) const STACK: Reg = r(30);
 pub(super) const RSP: Reg = r(22);
+/// Vector registers for the inputs of deferred flags within one unit.
+pub(super) const KEPT: std::ops::Range<u8> = 8..16;
+/// While translated code runs, this byte of FLAGS has the parity that PF
+/// reports. Bit 2 is stale until the flags are published.
+pub(super) const PARITY: u32 = 32;
 const SP: Reg = Reg::ZR;
 const STATE: Reg = r(6);
 const RIP: u32 = offset_of!(Amd64State, rip) as u32;
@@ -71,13 +82,50 @@ fn transfer(a: &mut Asm, load: bool) {
             (offset_of!(Amd64State, xmm) + i * 16) as i32,
         ));
     }
-    let op = if load { a::ldr } else { a::str };
-    a.emit(op(X, FLAGS, STATE, RFLAGS));
+    if load {
+        a.emit(a::ldr(X, FLAGS, STATE, RFLAGS));
+        accept_flags(a, r(4));
+    } else {
+        publish_flags(a, FLAGS);
+        a.emit(a::str(X, FLAGS, STATE, RFLAGS));
+    }
+}
+
+/// Take PF from its architectural bit. NZCV and other registers stay.
+pub(super) fn accept_flags(a: &mut Asm, scratch: Reg) {
+    a.emit_all(&[
+        a::mvn(W, scratch, FLAGS),
+        a::ubfx(W, scratch, scratch, 2, 1),
+        a::bfi(X, FLAGS, scratch, PARITY, 8),
+    ]);
+}
+
+/// Write the architectural flags to `to`. This uses x4 and keeps NZCV.
+pub(super) fn publish_flags(a: &mut Asm, to: Reg) {
+    let t = r(4);
+    a.emit_all(&[
+        a::ubfx(X, t, FLAGS, PARITY, 8),
+        a::eor(W, t, t, t, Lsr, 4),
+        a::eor(W, t, t, t, Lsr, 2),
+        a::eon(W, t, t, t, Lsr, 1),
+        a::mov(W, to, FLAGS),
+        a::bfi(W, to, t, 2, 1),
+    ]);
 }
 
 pub(super) fn enter(a: &mut Asm, guest: u64) {
     for n in (19..=29).step_by(2) {
         a.emit(a::stp(X, Index::Pre, r(n), r(n + 1), SP, -16));
+    }
+    for n in KEPT.step_by(2) {
+        a.emit(a::stp_v(
+            D,
+            Index::Pre,
+            VReg::new(n),
+            VReg::new(n + 1),
+            SP,
+            -16,
+        ));
     }
     a.emit_all(&[
         a::stp(X, Index::Pre, r(0), Reg::ZR, SP, -16),
@@ -130,6 +178,16 @@ pub(super) fn leave(a: &mut Asm) {
     a.emit(a::ldp(X, Index::Post, STATE, Reg::ZR, SP, 16));
     transfer(a, false);
     a.emit(a::str(X, NEXT, STATE, RIP));
+    for n in KEPT.step_by(2).rev() {
+        a.emit(a::ldp_v(
+            D,
+            Index::Post,
+            VReg::new(n),
+            VReg::new(n + 1),
+            SP,
+            16,
+        ));
+    }
     for n in (19..=29).step_by(2).rev() {
         a.emit(a::ldp(X, Index::Post, r(n), r(n + 1), SP, 16));
     }

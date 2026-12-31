@@ -1,7 +1,7 @@
 //! Integer SIMD and data movement. Read register sources in place. Stage
 //! only destructive permutations and operations whose inputs can alias.
 use super::{
-    abi::{FLAGS, imm, pinned, r, xmm},
+    abi::{FLAGS, PARITY, imm, pinned, r, xmm},
     lower::Lower,
 };
 use crate::{
@@ -614,8 +614,7 @@ impl Lower<'_> {
             }
             M::Ptest => {
                 let s = self.vector_source(i, 16, true);
-                imm(&mut self.a, r(0), 0x8d5);
-                self.a.emit(a::bic(X, FLAGS, FLAGS, r(0), Lsl, 0));
+                clear_flags(&mut self.a);
                 for (logic, bit) in [(Logic::And, 6), (Logic::Bic, 0)] {
                     self.a.emit_all(&[
                         a::vlogic(logic, true, A, s, d),
@@ -659,6 +658,15 @@ fn mask_bits(a: &mut Asm, src: VReg, words: bool, dst: Reg) {
     a.emit(a::vumov(u32::from(!words), dst, A, 0));
 }
 
+fn clear_flags(a: &mut Asm) {
+    imm(a, r(0), 0x8d5);
+    a.emit_all(&[
+        a::bic(X, FLAGS, FLAGS, r(0), Lsl, 0),
+        a::movz(W, r(0), 1, 0),
+        a::bfi(X, FLAGS, r(0), PARITY, 8),
+    ]);
+}
+
 fn compare_strings(a: &mut Asm, i: &Instruction, x: VReg, y: VReg) {
     let ctl = i.immediate8();
     let words = ctl & 1 != 0;
@@ -673,8 +681,7 @@ fn compare_strings(a: &mut Asm, i: &Instruction, x: VReg, y: VReg) {
     let vb = VReg::new(5);
     let result = VReg::new(6);
     let positions = VReg::new(7);
-    imm(a, r(0), 0x8d5);
-    a.emit(a::bic(X, FLAGS, FLAGS, r(0), Lsl, 0));
+    clear_flags(a);
     for half in 0..2 {
         let mut v = 0;
         for n in 0..count / 2 {

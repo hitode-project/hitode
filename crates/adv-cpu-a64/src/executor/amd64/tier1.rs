@@ -151,6 +151,33 @@ struct Edge {
     target: u64,
     call: bool,
 }
+const REMAINING: u32 = offset_of!(shadow::Runtime, remaining) as u32;
+
+/// Add the iterations since the last count to the slot of this entry. A
+/// worker has no counters, because its owner knows the whole split.
+fn count_iterations(a: &mut Asm, count: u32, counter: usize) {
+    let done = a.label();
+    a.emit_all(&[
+        a::ldr(X, r(3), RUN, REMAINING),
+        a::ldr(X, r(4), RUN, offset_of!(shadow::Runtime, counters) as u32),
+        a::str(X, FUEL, RUN, REMAINING),
+        a::sub(X, r(3), r(3), FUEL, Lsl, 0),
+        a::movz(W, r(2), count as u16, 0),
+        a::udiv(X, r(3), r(3), r(2)),
+    ]);
+    a.cbz(X, false, r(4), done);
+    imm(a, r(2), counter as u64 * 4);
+    a.emit_all(&[
+        a::add(X, r(4), r(4), r(2), Lsl, 0),
+        a::ldr(W, r(2), r(4), 0),
+        a::adds(W, r(2), r(2), r(3), Lsl, 0),
+        a::mvn(W, r(3), a::Reg::ZR),
+        a::csel(W, r(2), r(3), r(2), Cond::Hs),
+        a::str(W, r(2), r(4), 0),
+    ]);
+    a.bind(done);
+}
+
 fn edge(a: &mut Asm, edges: &mut Vec<Edge>, target: u64, call: bool) {
     let label = a.label();
     edges.push(Edge {
@@ -205,7 +232,8 @@ pub(super) fn compile_site(
         fp_bounds: false,
         fp_discards: vec![],
         stack_offset: None,
-        dead_flags: false,
+        want: flags::ALL,
+        keep: None,
         zero_upper: 0,
         features,
     };
@@ -214,29 +242,20 @@ pub(super) fn compile_site(
         let fallback = calls.emit(&mut l, &insns[0], exit);
         recoveries.resize(l.sites.len(), fallback);
     }
-    let (written, zero_upper) = gpr_facts(insns);
-    let mut demands = flags::analyze(insns, optimize);
-    let deferred = if optimize {
-        flags::deferred_prefix(insns, &mut demands)
-    } else {
-        0
-    };
-    let remaining = offset_of!(shadow::Runtime, remaining) as u32;
-    if deferred != 0 {
-        l.a.emit(a::str(X, FUEL, RUN, remaining));
+    let (writes, zero_upper) = gpr_facts(insns);
+    let plan = flags::analyze(insns, &writes, optimize);
+    if optimize {
+        l.a.emit(a::str(X, FUEL, RUN, REMAINING));
     }
-    let mut taken_flags = Vec::new();
-    let latch = demands.last().unwrap();
-    let lazy_latch = optimize
-        && insns.last().unwrap().is_jcc_short_or_near()
-        && latch.condition.is_some()
-        && !latch.taken;
+    // Taken edges which settle flags first, and their place in this unit.
+    let mut taken_edges = Vec::new();
     let exhausted = l.a.label();
     let loop_stop = l.a.label();
     let count = insns.len() as u32;
     l.a.emit(a::cmp_imm(X, FUEL, count, false));
     l.a.b_cond(Cond::Lo, exhausted);
     proof.check(&mut l);
+    let written = writes.iter().fold(0, |all, w| all | w);
     let pairs = optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, checked, written));
     if insns.iter().any(super::fp::needs_control) {
         super::fp::preheader(&mut l.a, (!checked).then_some(slow));
@@ -273,7 +292,8 @@ pub(super) fn compile_site(
         ]);
     }
     let mut edges = Vec::new();
-    let mut stops = vec![(slow, l.rip, abi::GUARD), (exhausted, l.rip, 0)];
+    let mut stops: Vec<(_, _, _, &[flags::Owed])> =
+        vec![(slow, l.rip, abi::GUARD, &[]), (exhausted, l.rip, 0, &[])];
     let labels: Vec<_> = insns.iter().map(|_| l.a.label()).collect();
     #[cfg(test)]
     let mut offsets = Vec::new();
@@ -295,27 +315,12 @@ pub(super) fn compile_site(
         }
         l.slow = l.a.label();
         let counted = if n == 0 { abi::COUNTED } else { 0 };
-        if i.op_kinds().any(|k| k == K::Memory)
-            || i.is_string_instruction()
-            || matches!(
-                i.mnemonic(),
-                M::Call
-                    | M::Ret
-                    | M::Push
-                    | M::Pop
-                    | M::Pushf
-                    | M::Popf
-                    | M::Pushfq
-                    | M::Popfq
-                    | M::Leave
-                    | M::Div
-                    | M::Idiv
-                    | M::Jmp
-            )
-        {
-            stops.push((l.slow, l.rip, abi::REPLAY | counted));
+        let demand = &plan.ops[n];
+        if flags::may_stop(i) {
+            stops.push((l.slow, l.rip, abi::REPLAY | counted, &demand.before));
         }
         let sites = l.sites.len();
+        let accesses = l.accesses.len();
         let dynamic = matches!(i.mnemonic(), M::Call | M::Jmp) && i.op0_kind() != K::NearBranch64;
         if dynamic {
             l.elide = false;
@@ -329,23 +334,21 @@ pub(super) fn compile_site(
             l.elide = proof.elide[n];
             l.stack_offset = proof.stack[n];
         }
-        let demand = demands[n];
-        l.dead_flags = demand.dead;
-        let fusion = demands.get(n + 1).filter(|d| d.condition.is_some());
-        let direct = demand.dead
+        l.want = demand.write;
+        l.keep = demand.keep;
+        let fusion = plan.ops.get(n + 1).filter(|d| d.condition.is_some());
+        let direct = demand.write == 0
             && matches!(
                 i.mnemonic(),
                 M::Add | M::Sub | M::Inc | M::Dec | M::And | M::Or | M::Xor | M::Cmp | M::Test
             )
             && i.op0_kind() == K::Register
-            && i.op1_kind() != K::Memory
+            && (i.op1_kind() != K::Memory || !matches!(i.mnemonic(), M::Cmp | M::Test))
             && width(i) >= 32;
         match i.mnemonic() {
-            _ if fusion.is_some() || direct => l.fast_alu(
-                i,
-                fusion.is_some_and(|f| !f.zero_branch),
-                fusion.is_some_and(|f| !f.zero_branch && (f.taken || f.fallthrough)),
-            ),
+            _ if fusion.is_some() || direct => {
+                l.fast_alu(i, fusion.is_some_and(|f| !f.zero_branch));
+            }
             _ if i.is_jcc_short_or_near() && demand.condition.is_some() => {
                 let to = insns
                     .iter()
@@ -355,12 +358,12 @@ pub(super) fn compile_site(
                         (optimize && i.near_branch_target() == insns[0].ip()).then_some(head)
                     });
                 let dest = if let Some(to) = to
-                    && !demand.taken
+                    && demand.taken == 0
                 {
                     to
                 } else {
                     let cold = l.a.label();
-                    taken_flags.push((cold, n, to));
+                    taken_edges.push((cold, n, to));
                     cold
                 };
                 let condition = demand.condition.unwrap();
@@ -375,8 +378,8 @@ pub(super) fn compile_site(
                 } else {
                     l.a.b_cond(condition, dest);
                 }
-                if demand.fallthrough {
-                    l.recover(insns, n, demands[n]);
+                if demand.settle != 0 {
+                    l.compute(&insns[n - 1], demand.settle, None, true);
                 }
             }
             _ if let Some(cond) = demand.condition => {
@@ -394,13 +397,13 @@ pub(super) fn compile_site(
                         l.a.emit(a::csel(if dst.bits == 32 { W } else { X }, x, y, x, cond));
                     }
                 }
-                if demand.fallthrough {
-                    l.recover(insns, n, demands[n]);
+                if demand.settle != 0 {
+                    l.compute(&insns[n - 1], demand.settle, None, true);
                 }
             }
             _ if skip => {
                 let done = l.a.label();
-                stops.push((done, i.next_ip(), 0));
+                stops.push((done, i.next_ip(), 0, &plan.ops[n + 1].before));
                 tier2::pair(&mut l, i, &insns[n + 1], done);
             }
             M::Jmp if dynamic => l.a.b(indirect),
@@ -418,7 +421,8 @@ pub(super) fn compile_site(
                 if call {
                     imm(&mut l.a, r(0), i.next_ip())
                 } else if matches!(i.mnemonic(), M::Pushf | M::Pushfq) {
-                    l.a.emit(a::orr_imm(X, r(0), abi::FLAGS, 2));
+                    abi::publish_flags(&mut l.a, r(0));
+                    l.a.emit(a::orr_imm(X, r(0), r(0), 2));
                 } else {
                     l.elide = false;
                     l.stack_offset = None;
@@ -468,6 +472,7 @@ pub(super) fn compile_site(
                         a::orr_imm(X, abi::FLAGS, abi::FLAGS, 2),
                         a::add_imm(X, RSP, RSP, bytes, false),
                     ]);
+                    abi::accept_flags(&mut l.a, r(0));
                 } else if i.op0_kind() == K::Memory {
                     l.elide = false;
                     l.stack_offset = None;
@@ -501,6 +506,10 @@ pub(super) fn compile_site(
                     .position(|j| j.ip() == i.near_branch_target() && j.ip() > i.ip())
                 {
                     l.a.b_cond(c, labels[dest])
+                } else if optimize || !demand.after.is_empty() {
+                    let cold = l.a.label();
+                    taken_edges.push((cold, n, None));
+                    l.a.b_cond(c, cold);
                 } else {
                     l.a.b_cond(c.invert(), next);
                     edge(&mut l.a, &mut edges, i.near_branch_target(), false);
@@ -522,12 +531,13 @@ pub(super) fn compile_site(
                     a::mov(X, abi::pinned(5), r(0)),
                 ]);
             }
-            M::Cbw | M::Cwde | M::Cdqe | M::Cwd => {
-                let (to, bits) = match i.mnemonic() {
-                    M::Cbw => (R::AX, 8),
-                    M::Cwde => (R::EAX, 16),
-                    M::Cdqe => (R::RAX, 32),
-                    _ => (R::DX, 1),
+            M::Cwde => l.a.emit(a::sbfx(W, abi::pinned(0), abi::pinned(0), 0, 16)),
+            M::Cdqe => l.a.emit(a::sbfx(X, abi::pinned(0), abi::pinned(0), 0, 32)),
+            M::Cbw | M::Cwd => {
+                let (to, bits) = if i.mnemonic() == M::Cbw {
+                    (R::AX, 8)
+                } else {
+                    (R::DX, 1)
                 };
                 l.a.emit(a::sbfx(
                     X,
@@ -548,18 +558,23 @@ pub(super) fn compile_site(
             M::Ldmxcsr | M::Stmxcsr => l.mxcsr(i),
             _ if adv_cpu_core::amd64::SimdValue::decode(i).is_some() => {
                 let exact = l.a.label();
-                stops.push((exact, l.rip, abi::SIMD_VALUE | counted));
+                stops.push((exact, l.rip, abi::SIMD_VALUE | counted, &demand.before));
                 l.simd(i, exact);
             }
             _ if adv_cpu_core::amd64::LegacyValue::supports(i) => {
                 let exact = l.a.label();
-                stops.push((exact, l.rip, abi::LEGACY | counted));
+                stops.push((exact, l.rip, abi::LEGACY | counted, &demand.before));
                 l.a.b(exact);
             }
             _ => l.scalar(i),
         }
         if i.has_lock_prefix() || i.mnemonic() == M::Xchg && i.op0_kind() == K::Memory {
             l.accesses.last_mut().unwrap().locked = true;
+        }
+        for access in &mut l.accesses[accesses..] {
+            if access.next.is_some() {
+                access.owed.clone_from(&demand.after);
+            }
         }
         recoveries.extend((sites..l.sites.len()).map(|_| l.slow));
     }
@@ -568,23 +583,30 @@ pub(super) fn compile_site(
     let last = insns.last().unwrap();
     if matches!(last.mnemonic(), M::Popf | M::Popfq) {
         let debug = l.a.label();
-        stops.push((debug, last.next_ip(), 0));
+        stops.push((debug, last.next_ip(), 0, &[]));
         l.a.tbz(true, abi::FLAGS, 8, debug);
     }
     if last.mnemonic() == M::Ldmxcsr {
         imm(&mut l.a, NEXT, last.next_ip());
         l.a.b(exit);
     } else if !matches!(last.mnemonic(), M::Jmp | M::Ret) {
+        l.settle(insns, &plan.end, None);
+        if optimize {
+            count_iterations(&mut l.a, count, counter);
+        }
         edge(&mut l.a, &mut edges, last.next_ip(), false);
     }
-    for (cold, n, to) in taken_flags {
+    for (cold, n, to) in taken_edges {
         l.a.bind(cold);
-        if demands[n].taken {
-            l.recover(insns, n, demands[n]);
-        }
         if let Some(to) = to {
+            l.compute(&insns[n - 1], plan.ops[n].taken, None, true);
             l.a.b(to)
         } else {
+            let fused = plan.ops[n].condition.is_some();
+            l.settle(insns, &plan.ops[n].after, fused.then(|| n - 1));
+            if optimize {
+                count_iterations(&mut l.a, count, counter);
+            }
             edge(&mut l.a, &mut edges, insns[n].near_branch_target(), false)
         }
     }
@@ -592,9 +614,7 @@ pub(super) fn compile_site(
         l.a.bind(loop_stop);
         // Refund the iteration that could not start.
         l.a.emit(a::add_imm(X, FUEL, FUEL, count, false));
-        if lazy_latch {
-            l.recover(insns, insns.len() - 1, *latch);
-        }
+        l.settle(insns, &plan.ops[insns.len() - 1].after, None);
         l.a.b(exhausted);
     }
     let mut links = vec![];
@@ -614,21 +634,9 @@ pub(super) fn compile_site(
             call: e.call,
         });
     }
-    for (label, rip, replay) in stops {
+    for (label, rip, replay, owed) in stops {
         l.a.bind(label);
-        if replay & (abi::REPLAY | abi::SIMD_VALUE) != 0
-            && insns[..deferred].iter().any(|i| i.ip() == rip)
-        {
-            let first = l.a.label();
-            l.a.emit_all(&[
-                a::ldr(X, r(3), RUN, remaining),
-                a::add_imm(X, r(4), FUEL, count, false),
-                a::cmp(X, r(3), r(4), Lsl, 0),
-            ]);
-            l.a.b_cond(Cond::Eq, first);
-            l.recover(insns, insns.len() - 1, *latch);
-            l.a.bind(first);
-        }
+        l.settle(insns, owed, None);
         imm(&mut l.a, NEXT, rip);
         if replay != 0 {
             imm(&mut l.a, r(0), replay);
@@ -642,7 +650,7 @@ pub(super) fn compile_site(
         l.a.emit(a::msr_fpsr(r(5)));
         l.a.b(exact);
     }
-    l.cold_memory(exit);
+    l.cold_memory(insns, exit);
     for (site, label) in l.sites.iter_mut().zip(recoveries) {
         site.resume = l.a.position(site.checked.unwrap_or(label))
     }
@@ -655,12 +663,11 @@ pub(super) fn compile_site(
     l.a.bind(exit);
     imm(&mut l.a, r(0), 0);
     l.a.bind(end);
-    l.a.emit(a::str(
-        X,
-        FUEL,
-        RUN,
-        offset_of!(shadow::Runtime, remaining) as u32,
-    ));
+    if optimize {
+        count_iterations(&mut l.a, count, counter);
+    } else {
+        l.a.emit(a::str(X, FUEL, RUN, REMAINING));
+    }
     super::fp::restore(&mut l.a);
     abi::leave(&mut l.a);
     let strip = if optimize {

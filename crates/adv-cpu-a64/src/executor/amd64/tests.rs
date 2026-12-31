@@ -1092,7 +1092,9 @@ fn emitted_hot_path_costs() {
                 RUN,
                 std::mem::offset_of!(super::shadow::Runtime, counters) as u32,
             );
-            assert_eq!(unit.words.contains(&load), !optimized);
+            // A region counts its iterations when it exits.
+            let hot = &unit.words[..*unit.offsets.last().unwrap()];
+            assert_eq!(hot.contains(&load), !optimized);
         }
     }
 }

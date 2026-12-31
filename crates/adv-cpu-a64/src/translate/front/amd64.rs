@@ -232,9 +232,10 @@ pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
 
 /// Track full-register clobbers (including implicit writes) separately
 /// from definite dword definitions. Intersect facts at forward joins.
-pub(crate) fn gpr_facts(insns: &[Instruction]) -> (u16, Vec<u16>) {
+/// Return the clobbers of each instruction and the facts in front of it.
+pub(crate) fn gpr_facts(insns: &[Instruction]) -> (Vec<u16>, Vec<u16>) {
     use iced_x86::{InstructionInfoFactory, OpAccess};
-    let mut written = 0;
+    let mut written = vec![0; insns.len()];
     let mut zero = 0;
     let mut before = vec![u16::MAX; insns.len()];
     let mut factory = InstructionInfoFactory::new();
@@ -253,7 +254,7 @@ pub(crate) fn gpr_facts(insns: &[Instruction]) -> (u16, Vec<u16>) {
                 )
             {
                 let bit = 1 << gpr(used.register()).index;
-                written |= bit;
+                written[n] |= bit;
                 zero &= !bit;
             }
         }

@@ -11,7 +11,9 @@ use crate::{
         Shift::{Lsl, Lsr},
         Size::{W, X},
     },
-    translate::front::amd64::{ConditionCode, Gpr, Instruction, K, M, R, addr32, gpr, width},
+    translate::front::amd64::{
+        ConditionCode, Gpr, Instruction, K, M, R, RflagsBits as F, addr32, gpr, width,
+    },
 };
 use adv_cpu_core::amd64::NativeAperture;
 use std::mem::offset_of;
@@ -46,7 +48,10 @@ pub(super) struct Lower<'a> {
     pub fp_bounds: bool,
     pub fp_discards: Vec<(Label, Label)>,
     pub stack_offset: Option<i64>,
-    pub dead_flags: bool,
+    /// Flags the current instruction has to define.
+    pub want: u32,
+    /// Where it keeps its inputs, to define the others at a stop.
+    pub keep: Option<u8>,
     pub zero_upper: u16,
     pub features: adv_cpu_core::HostFeatures,
 }
@@ -72,40 +77,59 @@ impl Lower<'_> {
         }
     }
 
-    pub fn address(&mut self, i: &Instruction) {
+    /// Compute the operand address in `to`, at the width of the last step.
+    fn effective(&mut self, i: &Instruction, to: Reg, last: a::Size) {
         let size = if addr32(i) { W } else { X };
         let base = i.memory_base();
+        let index = i.memory_index();
         let disp = i.memory_displacement64();
+        // The destination may be one of the inputs until the last step.
+        let (first, step) = if index == R::None {
+            (to, last)
+        } else {
+            (EA, size)
+        };
+        let mut sum = first;
         if base == R::None || i.is_ip_rel_memory_operand() {
             imm(
                 &mut self.a,
-                EA,
-                if size == W { disp as u32 as u64 } else { disp },
+                first,
+                if step == W { disp as u32 as u64 } else { disp },
             )
         } else {
             let src = abi::pinned(gpr(base).index);
-            if let Some((v, shift)) = super::flags::immediate((disp as i64).unsigned_abs()) {
+            if disp == 0 {
+                if index == R::None {
+                    self.a.emit(a::mov(step, first, src));
+                } else {
+                    sum = src;
+                }
+            } else if let Some((v, shift)) = super::flags::immediate((disp as i64).unsigned_abs()) {
                 let f = if (disp as i64) < 0 {
                     a::sub_imm
                 } else {
                     a::add_imm
                 };
-                self.a.emit(f(size, EA, src, v, shift));
+                self.a.emit(f(step, first, src, v, shift));
             } else {
                 imm(&mut self.a, r(6), disp);
-                self.a.emit(a::add(size, EA, src, r(6), Lsl, 0));
+                self.a.emit(a::add(step, first, src, r(6), Lsl, 0));
             }
         }
-        if i.memory_index() != R::None {
+        if index != R::None {
             self.a.emit(a::add(
-                size,
-                EA,
-                EA,
-                abi::pinned(gpr(i.memory_index()).index),
+                last,
+                to,
+                sum,
+                abi::pinned(gpr(index).index),
                 Lsl,
                 i.memory_index_scale().trailing_zeros(),
             ));
         }
+    }
+
+    pub fn address(&mut self, i: &Instruction) {
+        self.effective(i, EA, if addr32(i) { W } else { X });
         if i.mnemonic() != M::Lea && matches!(i.memory_segment(), R::FS | R::GS) {
             let field = if i.memory_segment() == R::FS {
                 offset_of!(super::shadow::Runtime, fs_base)
@@ -193,7 +217,16 @@ impl Lower<'_> {
             C::b | C::ae => 0,
             C::e | C::ne => 6,
             C::s | C::ns => 7,
-            C::p | C::np => 2,
+            C::p | C::np => {
+                self.a.emit_all(&[
+                    a::ubfx(X, r(5), FLAGS, abi::PARITY, 8),
+                    a::eor(W, r(5), r(5), r(5), Lsr, 4),
+                    a::eor(W, r(5), r(5), r(5), Lsr, 2),
+                    a::eor(W, r(5), r(5), r(5), Lsr, 1),
+                    a::tst_imm(W, r(5), 1),
+                ]);
+                return if c == C::p { Cond::Eq } else { Cond::Ne };
+            }
             C::be | C::a => {
                 self.a.emit(a::orr(X, r(5), FLAGS, FLAGS, Lsr, 6));
                 0
@@ -213,7 +246,7 @@ impl Lower<'_> {
             FLAGS
         };
         self.a.emit(a::tst_imm(X, from, 1 << bit));
-        if matches!(c, C::o | C::b | C::e | C::be | C::s | C::p | C::l | C::le) {
+        if matches!(c, C::o | C::b | C::e | C::be | C::s | C::l | C::le) {
             Cond::Ne
         } else {
             Cond::Eq
@@ -290,16 +323,46 @@ impl Lower<'_> {
             }
             return;
         }
-        if i.mnemonic() == M::Lea {
-            self.address(i);
-            self.write(gpr(i.op0_register()), EA);
-            return;
-        }
         let bits = width(i);
         let op = i.mnemonic();
+        let size = if bits == 64 { X } else { W };
+        if op == M::Lea {
+            if bits >= 32 {
+                let last = if addr32(i) { W } else { size };
+                self.effective(i, abi::pinned(gpr(i.op0_register()).index), last);
+            } else {
+                self.address(i);
+                self.write(gpr(i.op0_register()), EA);
+            }
+            return;
+        }
+        if bits >= 32 && i.op_count() == 2 && i.condition_code() != ConditionCode::None {
+            let dst = abi::pinned(gpr(i.op0_register()).index);
+            let src = if i.op1_kind() == K::Register {
+                abi::pinned(gpr(i.op1_register()).index)
+            } else {
+                self.source(i, 1, r(1));
+                r(1)
+            };
+            let c = self.condition(i.condition_code());
+            self.a.emit(a::csel(size, dst, src, dst, c));
+            return;
+        }
         if op == M::Movzx && bits >= 32 {
             // UBFX and byte/halfword loads already zero the whole destination.
             self.source(i, 1, abi::pinned(gpr(i.op0_register()).index));
+            return;
+        }
+        if matches!(op, M::Movsx | M::Movsxd) && bits >= 32 {
+            let dst = abi::pinned(gpr(i.op0_register()).index);
+            let (src, lsb, from) = if i.op1_kind() == K::Memory {
+                self.source(i, 1, r(1));
+                (r(1), 0, i.memory_size().size() as u32 * 8)
+            } else {
+                let src = gpr(i.op1_register());
+                (abi::pinned(src.index), src.shift, src.bits)
+            };
+            self.a.emit(a::sbfx(size, dst, src, lsb, from));
             return;
         }
         if matches!(op, M::Movzx | M::Movsx | M::Movsxd) {
@@ -316,15 +379,24 @@ impl Lower<'_> {
             return;
         }
         if op == M::Mov || (i.condition_code() != ConditionCode::None && i.op_count() == 1) {
+            let mut value = r(1);
             if op == M::Mov {
-                self.source(i, 1, r(1));
+                // A narrow store ignores the rest of the register.
+                if i.op0_kind() == K::Memory
+                    && i.op1_kind() == K::Register
+                    && gpr(i.op1_register()).shift == 0
+                {
+                    value = abi::pinned(gpr(i.op1_register()).index);
+                } else {
+                    self.source(i, 1, value);
+                }
             } else {
                 let c = self.condition(i.condition_code());
                 self.a.emit(a::cset(W, r(1), c));
             }
             if i.op0_kind() == K::Memory {
                 self.address(i);
-                self.memory(r(1), bits / 8, true, self.proven(i, bits / 8));
+                self.memory(value, bits / 8, true, self.proven(i, bits / 8));
                 self.accesses.last_mut().unwrap().next = Some(i.next_ip());
             } else {
                 self.write(gpr(i.op0_register()), r(1));
@@ -353,6 +425,7 @@ impl Lower<'_> {
         if store {
             self.stage_flags(i);
         }
+        let constant = i.op_count() > 1 && !matches!(i.op1_kind(), K::Register | K::Memory);
         match op {
             M::Neg => {
                 self.a
@@ -370,6 +443,7 @@ impl Lower<'_> {
             }
             _ => self.alu_operand(op, bits, immediate),
         }
+        self.keep(op, constant);
         if store {
             self.commit_result(i);
         }
@@ -421,16 +495,18 @@ impl Lower<'_> {
             };
             a.emit(emit(size, z, x, y, Lsl, 0))
         }
-        if self.dead_flags {
+        let want = self.want;
+        if want & super::flags::ALL == 0 {
             return;
         }
         if logic {
-            a.emit_all(&[
-                a::bfi(X, FLAGS, Reg::ZR, 0, 1),
-                a::bfi(X, FLAGS, Reg::ZR, 11, 1),
-            ]);
+            for (flag, bit) in [(F::CF, 0), (F::OF, 11)] {
+                if want & flag != 0 {
+                    a.emit(a::bfi(X, FLAGS, Reg::ZR, bit, 1));
+                }
+            }
         } else {
-            if !matches!(op, M::Inc | M::Dec) {
+            if want & F::CF != 0 && !matches!(op, M::Inc | M::Dec) {
                 if bits < 32 {
                     a.emit(a::lsr_imm(W, r(3), z, bits))
                 } else {
@@ -438,61 +514,75 @@ impl Lower<'_> {
                 }
                 a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
             }
-            if immediate.is_none() {
+            if immediate.is_none() && want & (F::OF | F::AF) != 0 {
                 a.emit(a::eor(X, r(3), x, y, Lsl, 0));
             }
-            if bits < 32 {
-                a.emit(a::eor(X, r(4), x, z, Lsl, 0));
-                let emit = if sub { a::and } else { a::bic };
-                a.emit_all(&[
-                    emit(W, r(4), r(4), r(3), Lsl, 0),
-                    a::lsr_imm(W, r(4), r(4), bits - 1),
-                ]);
-            } else {
-                a.emit(a::cset(W, r(4), Cond::Vs))
+            if want & F::OF != 0 {
+                if bits < 32 {
+                    a.emit(a::eor(X, r(4), x, z, Lsl, 0));
+                    let emit = if sub { a::and } else { a::bic };
+                    a.emit_all(&[
+                        emit(W, r(4), r(4), r(3), Lsl, 0),
+                        a::lsr_imm(W, r(4), r(4), bits - 1),
+                    ]);
+                } else {
+                    a.emit(a::cset(W, r(4), Cond::Vs))
+                }
+                a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
             }
-            a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
-            // AF = bit 4 of (left ^ right ^ result).
-            a.emit(a::eor(
-                W,
-                r(3),
-                if immediate.is_some() { x } else { r(3) },
-                z,
-                Lsl,
-                0,
-            ));
-            if let Some((v, false)) = immediate
-                && v & 16 != 0
-            {
-                a.emit(a::eor_imm(W, r(3), r(3), 16));
+            if want & F::AF != 0 {
+                // AF = bit 4 of (left ^ right ^ result).
+                a.emit(a::eor(
+                    W,
+                    r(3),
+                    if immediate.is_some() { x } else { r(3) },
+                    z,
+                    Lsl,
+                    0,
+                ));
+                if let Some((v, false)) = immediate
+                    && v & 16 != 0
+                {
+                    a.emit(a::eor_imm(W, r(3), r(3), 16));
+                }
+                a.emit_all(&[a::lsr_imm(W, r(3), r(3), 4), a::bfi(X, FLAGS, r(3), 4, 1)]);
             }
-            a.emit_all(&[a::lsr_imm(W, r(3), r(3), 4), a::bfi(X, FLAGS, r(3), 4, 1)]);
         }
-        self.result_flags(bits);
+        // The operation itself set NZCV for its full-width result.
+        self.define_result(bits, bits >= 32 && !matches!(op, M::Or | M::Xor));
     }
 
     pub fn result_flags(&mut self, bits: u32) {
+        self.define_result(bits, false);
+    }
+
+    fn define_result(&mut self, bits: u32, compared: bool) {
         let size = if bits == 64 { X } else { W };
         let z = r(2);
+        let want = self.want;
         let a = &mut self.a;
-        if bits < 32 && self.features.contains(adv_cpu_core::HostFeatures::FLAGM) {
-            // SETF8 / SETF16 computes Z from exactly the destination width.
-            a.emit(0x3a00_080d | u32::from(bits == 16) << 14 | z.number() << 5);
-        } else {
-            if bits < 32 {
-                a.emit(a::ubfx(W, z, z, 0, bits));
+        if want & (F::ZF | F::SF) != 0 && !compared {
+            if bits < 32 && self.features.contains(adv_cpu_core::HostFeatures::FLAGM) {
+                // SETF8 / SETF16 computes Z from exactly the destination width.
+                a.emit(0x3a00_080d | u32::from(bits == 16) << 14 | z.number() << 5);
+            } else {
+                if bits < 32 {
+                    a.emit(a::ubfx(W, z, z, 0, bits));
+                }
+                a.emit(a::cmp_imm(size, z, 0, false));
             }
-            a.emit(a::cmp_imm(size, z, 0, false));
         }
-        a.emit_all(&[
-            a::cset(W, r(3), Cond::Eq),
-            a::bfi(X, FLAGS, r(3), 6, 1),
-            a::lsr_imm(size, r(3), z, bits - 1),
-            a::bfi(X, FLAGS, r(3), 7, 1),
-            a::eor(W, r(3), z, z, Lsr, 4),
-            a::eor(W, r(3), r(3), r(3), Lsr, 2),
-            a::eon(W, r(3), r(3), r(3), Lsr, 1),
-            a::bfi(X, FLAGS, r(3), 2, 1),
-        ]);
+        if want & F::ZF != 0 {
+            a.emit_all(&[a::cset(W, r(3), Cond::Eq), a::bfi(X, FLAGS, r(3), 6, 1)]);
+        }
+        if want & F::SF != 0 {
+            a.emit_all(&[
+                a::lsr_imm(size, r(3), z, bits - 1),
+                a::bfi(X, FLAGS, r(3), 7, 1),
+            ]);
+        }
+        if want & F::PF != 0 {
+            a.emit(a::bfi(X, FLAGS, z, abi::PARITY, 8));
+        }
     }
 }

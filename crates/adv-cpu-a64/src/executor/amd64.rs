@@ -15,6 +15,8 @@ mod compile;
 mod dataflow;
 #[cfg(native)]
 mod fault;
+#[cfg(all(native, test))]
+mod flag_tests;
 #[cfg(native)]
 mod flags;
 #[cfg(native)]

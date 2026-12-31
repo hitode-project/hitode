@@ -47,6 +47,8 @@ struct Entry {
     root: usize,
     counter: usize,
     body: usize,
+    /// Backedges which wait for the region.
+    back: Vec<Patch>,
     region: Option<Box<Region>>,
     promotion: Promotion,
     /// Index into the kernels of this code generation.
@@ -58,6 +60,16 @@ struct Patch {
     at: usize,
     veneer: usize,
     call: bool,
+}
+
+impl tier1::Link {
+    fn patch(&self, root: usize) -> Patch {
+        Patch {
+            at: root + self.offset,
+            veneer: root + self.veneer,
+            call: self.call,
+        }
+    }
 }
 
 fn redirect_soft(cache: &mut CodeCache, site: Site) {
@@ -111,6 +123,30 @@ fn link(cache: &mut CodeCache, patch: Patch, target: usize) {
         patch.at,
         branch((destination as isize - patch.at as isize) as i32),
     );
+}
+
+/// Link an exit now, or as soon as its target is placed.
+fn connect(
+    cache: &mut CodeCache,
+    entries: &FxHashMap<u64, Entry>,
+    incoming: &mut FxHashMap<u64, Vec<Patch>>,
+    patch: Patch,
+    target: u64,
+) {
+    // Keep the backedge with the owner until the call has its
+    // counters. The retry links both old and new arrivals.
+    match entries.get(&target) {
+        Some(Entry {
+            promotion: Promotion::MonoSha256,
+            ..
+        }) => {}
+        None
+        | Some(Entry {
+            promotion: Promotion::AwaitCall { .. },
+            ..
+        }) => incoming.entry(target).or_default().push(patch),
+        Some(entry) => link(cache, patch, entry.body),
+    }
 }
 
 pub(super) enum Run {
@@ -275,7 +311,25 @@ impl Store {
                 self.clear();
                 continue;
             };
+            // The owner tries a kernel, a split or a strip at every arrival.
+            // Other regions run between their neighbors without it.
+            if entry.kernel.is_none() && result.plan.is_none() && result.unit.strip.is_none() {
+                entry.body = root + result.unit.entry;
+                for patch in std::mem::take(&mut entry.back) {
+                    link(cache, patch, entry.body);
+                }
+                for l in &result.unit.links {
+                    connect(
+                        cache,
+                        &self.entries,
+                        &mut self.incoming,
+                        l.patch(root),
+                        l.target,
+                    );
+                }
+            }
             cache.sync();
+            let entry = self.entries.get_mut(&result.rip).unwrap();
             crate::jit_map::record64(
                 root,
                 &result.unit.words,
@@ -435,6 +489,7 @@ impl Store {
                 root,
                 counter,
                 body,
+                back: vec![],
                 region: None,
                 promotion,
                 kernel,
@@ -442,31 +497,21 @@ impl Store {
                 checked,
             },
         );
-        for l in unit.links {
+        for l in &unit.links {
             // Leave the cold backedge with the owner until it earns a region.
             if l.target == rip && candidate {
+                let entry = self.entries.get_mut(&rip).unwrap();
+                entry.back.push(l.patch(root));
                 continue;
             }
             self.callers.entry(l.target).or_default().push(rip);
-            let patch = Patch {
-                at: root + l.offset,
-                veneer: root + l.veneer,
-                call: l.call,
-            };
-            // Keep the backedge with the owner until the call has its
-            // counters. The retry links both old and new arrivals.
-            match self.entries.get(&l.target) {
-                Some(Entry {
-                    promotion: Promotion::MonoSha256,
-                    ..
-                }) => {}
-                None
-                | Some(Entry {
-                    promotion: Promotion::AwaitCall { .. },
-                    ..
-                }) => self.incoming.entry(l.target).or_default().push(patch),
-                Some(target) => link(cache, patch, target.body),
-            }
+            connect(
+                cache,
+                &self.entries,
+                &mut self.incoming,
+                l.patch(root),
+                l.target,
+            );
         }
         if !waiting && let Some(incoming) = self.incoming.remove(&rip) {
             for patch in incoming {
@@ -672,11 +717,6 @@ impl Store {
             } else {
                 Run::Complete
             };
-        }
-        if entry.region.as_ref().is_some_and(|r| r.root == root) {
-            let iterations = (fuel - remaining) / entry.count;
-            self.counters[entry.counter] =
-                self.counters[entry.counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
         }
         if result == 0
             && state.rip == rip

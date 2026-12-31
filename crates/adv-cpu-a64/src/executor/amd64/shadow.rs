@@ -345,7 +345,7 @@ impl CallLoop {
         let head = l.a.label();
         l.a.bind(head);
         for op in &self.leaf {
-            l.fast_alu(op, false, false);
+            l.fast_alu(op, false);
         }
         l.a.emit(a::subs_imm(X, NEXT, NEXT, 1, false));
         l.a.b_cond(Cond::Ne, head);
