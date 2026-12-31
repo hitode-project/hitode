@@ -249,7 +249,7 @@
     {#if cloudEncrypt}
       <span class="t two">
         <span>{t("端到端加密")}</span>
-        <span class="meta">{t("忘记口令将无法恢复存档。")}</span>
+        <span class="meta">{t("口令丢失后无法解密")}</span>
       </span>
     {:else}
       <span class="t">{t("端到端加密")}</span>

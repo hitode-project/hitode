@@ -394,7 +394,7 @@
   {:else if statusView}
     <div class="section-stack">
       <CloudOfferInbox bind:busy />
-      {#if onboarding}<LanPairingPanel {statusView} {hosting} bind:busy />{/if}
+      {#if onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
       <PortableSettings bind:busy />
       <section class="sec" aria-labelledby="sync-self">
         <h2 id="sync-self">{t("本机")}</h2>
@@ -450,7 +450,7 @@
           {/if}
         </div>
         {#if hosting && startup === false}
-          <p class="hint">{t("其他设备同步时需保持 Hitode 运行。")}
+          <p class="hint">{t("本机托管仅在 Hitode 运行时可用")}
             <button class="quiet" onclick={() => nav.go({ name: "settings" }, { focusCompanion: true })}>{t("去设置…")}</button>
           </p>
         {/if}
@@ -506,9 +506,8 @@
             {#if recipient === peer.deviceId}
               <CloudPanel title={t("发送给「{0}」", peer.deviceName)} focus="input" {busy} error={offerError} notice="" done={false} onclose={closeSend}>
                 <span class="meta">{t("指纹")} <bdi>{peer.fingerprint}</bdi> · {t("3 分钟内有效")}</span>
-                <span class="meta">{t("将加密发送登录凭据和存档口令。")}</span>
                 {#if includeHub}
-                  <span class="meta">{t("发送即授予本机存档读写权限，撤回后权限仍有效。")}</span>
+                  <span class="meta">{t("将同时允许此设备访问本机托管存档")}</span>
                 {/if}
                 {#each transferable as repo (repo.id)}
                   <label class="repo-option">
@@ -551,7 +550,7 @@
       </section>
     </div>
     <div class="section-stack">
-      {#if !onboarding}<LanPairingPanel {statusView} {hosting} bind:busy />{/if}
+      {#if !onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
 
       <section class="sec" aria-labelledby="sync-cloud">
         <div class="sec-head">
@@ -625,7 +624,7 @@
             {/if}
           </div>
         {:else}
-          <p class="hint">{t("同一局域网内的配对设备会直接同步，跨网络同步或云备份时再添加。")}</p>
+          <p class="hint">{t("用于跨网络同步或云端备份")}</p>
         {/each}
 
         {#if room}

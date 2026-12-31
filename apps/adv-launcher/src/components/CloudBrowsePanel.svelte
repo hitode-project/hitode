@@ -221,7 +221,7 @@
     </select>
   {/if}
   {#if !view && !progress}
-    <p>{target ? t("本次输入的口令不会保存。") : t("请选择包含 repo.json 的备份目录。")}</p>
+    <p>{target ? t("仅本次读取使用") : t("选择含 repo.json 的目录")}</p>
     {#if !target}
       <div class="toolbar">
         <button class="quiet" bind:this={picker} disabled={busy} onclick={pick}>{t("选择文件夹…")}</button>
@@ -257,7 +257,6 @@
   {#if progress || notice}<p role="status" tabindex="-1" bind:this={loading}>{progress || notice}</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if view}
-    <p>{t("批量导出仅保留每个存档集的最新版本。")}</p>
     <div class="toolbar">
       <input class="field" type="search" placeholder={t("搜索游戏、设备或路径")} aria-label={t("搜索游戏、设备或路径")}
         bind:this={search} bind:value={query} />
@@ -318,7 +317,7 @@
             {/if}
           </div>
           {#if binding === entry}
-            <p>{t("绑定会更改同步标识，请确认是同一款游戏。")}</p>
+            <p>{t("会更改此游戏的同步标识")}</p>
             <div class="toolbar">
               <select class="field" aria-label={t("绑定到本机游戏…")} bind:value={gameId} disabled={busy}>
                 <option value="" disabled>{t("选择本机游戏")}</option>

@@ -19,7 +19,6 @@
   <label for={id}>{label}</label>
   <SettingsSwitch {id} {label} touch={device.touch || device.phone} checked={prefs.syncSubtitles} onchange={change} />
 </div>
-<p>{t("密钥、台词和自动翻译授权仅保存在本机。")}</p>
 {#if $subtitleSyncFailed}
   <p role="alert">{t("字幕同步设置未更新，请检查设备存储和词表大小。")}
     <button class="quiet" onclick={publishSubtitles}>{t("重试")}</button>
@@ -28,7 +27,6 @@
 
 <style>
   .sharing { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: var(--row-height-sm); font-size: var(--row-size); }
-  p { color: var(--fg3); margin: 0 0 10px; line-height: 1.5; font-size: var(--text-caption); }
-  p[role="alert"] { color: var(--danger); }
+  p[role="alert"] { color: var(--danger); margin: 0 0 10px; line-height: 1.5; font-size: var(--text-caption); }
   .quiet { color: var(--accent); }
 </style>

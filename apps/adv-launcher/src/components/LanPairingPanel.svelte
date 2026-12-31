@@ -13,7 +13,7 @@
     setLanSyncEnabled, startLanPairing, stopLanPairing, type DiscoveredPeer, type LanStatusView,
   } from "../lib/save-sync.svelte";
 
-  let { statusView, hosting, busy = $bindable() }: { statusView: LanStatusView; hosting: boolean; busy: boolean } = $props();
+  let { statusView, busy = $bindable() }: { statusView: LanStatusView; busy: boolean } = $props();
   let toolbar = $state<HTMLElement>();
   onMount(() => {
     if (nav.visit.onboarding) {
@@ -245,9 +245,6 @@
       onchange={(v) => void toggleEnabled(v)}
     />
   </div>
-  <p class="meta">{hosting
-    ? t("仅与可信设备配对，对方可读写托管存档并下载共享游戏。")
-    : t("仅与可信设备配对，Windows 会共享兼容游戏并允许下载。")}</p>
 
   <div class="toolbar" bind:this={toolbar}>
     {#if canScan}
@@ -310,7 +307,7 @@
             {#if image}
               <figure class="pair-qr">
                 <img src={image} alt={t("局域网配对二维码")} draggable="false" />
-                <figcaption class="meta">{t("用另一台设备的 Hitode 或系统相机扫码。")}</figcaption>
+                <figcaption class="meta">{t("用另一台设备扫码")}</figcaption>
               </figure>
             {/if}
           {:catch}
@@ -422,9 +419,7 @@
       {/each}
     </div>
   {:else if scannedOnce && !discovering}
-    <p class="hint">
-      {t("未发现附近设备，可手动输入地址配对")}
-    </p>
+    <p class="hint">{t("未发现附近设备")}</p>
   {/if}
 </section>
 
@@ -467,7 +462,6 @@
     flex-direction: column;
     gap: 2px;
   }
-  p.meta { margin: 0; line-height: 1.5; }
   .meta {
     font-size: var(--text-caption);
     color: var(--fg3);

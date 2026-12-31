@@ -123,7 +123,6 @@
     {permissions.fullLibrary ? t("向 {0} 默认共享兼容游戏", name) : t("向 {0} 共享游戏", name)} <Icon name="chevron-down" size={14} />
   </button>
   {#if open}
-    <p>{t("按需游玩可读取游戏文件，撤销共享不会删除已有副本。")}</p>
     {#if !loading && !failed}
       <div class="row-acts">
         {#if !permissions.fullLibrary}

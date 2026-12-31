@@ -74,7 +74,6 @@
 <CloudPanel title={target?.title ?? t("导入同步配置")} focus={target ? "summary" : "textarea"}
   {busy} {error} {notice} {done} {onclose}>
   {#if target}
-    <p class="meta">{t("配置含登录凭据和加密口令，仅分享给可信设备。")}</p>
     <details>
       <summary class="sync-disclosure" tabindex="0">
         {exportProtectCode.trim() ? t("已设置传输保护码") : t("传输保护码（可选）")}

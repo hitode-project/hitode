@@ -68,7 +68,7 @@
       <input class="field" type="text" spellcheck="false" bind:value={draft.path} placeholder={t("OneDrive、Dropbox 等本地同步目录")} />
     </label>
     {#if device.platform === "android" || device.platform === "ios"}
-      <p>{t("请选择应用可持续读写的目录。")}</p>
+      <p>{t("应用可读写的本地目录")}</p>
     {:else if !fixed}
       <button class="secondary" type="button" disabled={choosing} onclick={() => void chooseFolder()}>{t("选择…")}</button>
     {/if}
@@ -88,7 +88,7 @@
       <input class="field" type="text" spellcheck="false" placeholder="Hitode/Saves" bind:value={draft.folder} />
     </label>
     {#if device.windowsNative}
-      <p>{t("使用当前 Windows 账号访问。")}</p>
+      <p>{t("使用当前 Windows 账号")}</p>
     {:else}
       <label>{t("用户名")}<input class="field" type="text" autocomplete="username" bind:value={draft.username} /></label>
     {/if}
@@ -104,7 +104,6 @@
         Cloudflare Account ID
         <input class="field" type="text" spellcheck="false" bind:value={draft.account} />
       </label>
-      <p>{t("自定义地址请选择「S3 兼容存储」。")}</p>
     {:else}
       <label>
         {t("Endpoint 地址")}
