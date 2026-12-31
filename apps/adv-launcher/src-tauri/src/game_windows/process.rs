@@ -386,14 +386,17 @@ mod tests {
         fs::write(&le, []).unwrap();
         let game = root.join("日本 語.exe");
         let canonical_le = le.canonicalize().unwrap();
+        let ordinary_le = win32_path(&canonical_le);
+        let ordinary_root = ordinary_le.parent().unwrap();
+        assert!(!ordinary_le.to_string_lossy().starts_with(r"\\?\"));
         for (target, expected) in [
             (r"\\?\C:\Games\game.exe", r"C:\Games\game.exe"),
             (r"\\?\UNC\host\share\game.exe", r"\\host\share\game.exe"),
             (r"\\?\C:\aux.exe", r"\\?\C:\aux.exe"),
         ] {
             let command = locale_command(&canonical_le, Path::new(target), "", "").unwrap();
-            assert_eq!(command.get_program(), le);
-            assert_eq!(command.get_current_dir(), Some(root.as_path()));
+            assert_eq!(command.get_program(), ordinary_le.as_os_str());
+            assert_eq!(command.get_current_dir(), Some(ordinary_root));
             assert_eq!(
                 command.get_args().collect::<Vec<_>>(),
                 [OsStr::new(expected)]
