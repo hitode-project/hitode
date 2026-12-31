@@ -67,16 +67,15 @@ pub(crate) fn apply(
     options: &mut adv_shell::Options,
 ) -> Result<(), String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let program = options
-        .program
-        .as_ref()
-        .and_then(|program| match &program.image {
-            adv_shell::ProgramImage::Host(path) => Some(path.as_path()),
-            adv_shell::ProgramImage::Guest(_) => None,
-        });
-    let win64 = win64::needed(game_data, options.exe.as_deref().into_iter().chain(program));
+    // Also a disc's setup, which no host path names.
+    let starts_wide = adv_shell::launch_arch(options) == Some(adv_shell::GuestArch::Amd64);
+    let win64 = starts_wide || win64::needed(game_data, options.exe.as_deref());
     if win64 {
         options.wine = Some(win64::distribution(&data)?);
+        if starts_wide && options.exe.is_none() {
+            // What it installs is on this prefix, even a 32-bit game.
+            win64::mark(game_data);
+        }
         // The player adds fonts for every game to the shared drive C:.
         let drive = drive(app).map_err(|e| e.to_string())?;
         options.font_files.extend(adv_shell::prefix_fonts(&drive));

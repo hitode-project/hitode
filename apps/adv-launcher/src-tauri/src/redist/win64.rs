@@ -1,12 +1,11 @@
 //! Where 64-bit programs run: on a Wine installation made of the bundled i386
 //! half and the downloaded Win64 layer, with a prefix of its own. The prefix
 //! that 32-bit games share never changes its architecture.
-use super::components::{Package, X64_LAYER, x64_dir};
+use super::components::{Package, X64_LAYER, remove, swap, x64_dir};
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The prefix beside `wine`, in the app's data folder.
 pub const PREFIX: &str = "wine64-prefix";
@@ -17,11 +16,20 @@ const VIEW_ID: &str = ".runtime";
 /// What the view takes from the bundled runtime as a whole.
 const BUNDLED: [&str; 3] = ["lib/wine/i386-windows", "lib/wine/i386-unix", "share/wine"];
 const IDENTITY: &str = "share/hitode/identity";
-/// The server keeps the files of its installation open until the app ends.
-static IN_USE: AtomicBool = AtomicBool::new(false);
 
-pub fn in_use() -> bool {
-    IN_USE.load(Ordering::Acquire)
+/// The combined installation, present or not. Its path never changes.
+fn view(data: &Path) -> PathBuf {
+    x64_dir(data).join("unified")
+}
+
+/// Whether this process's Wine server runs on the Win64 layer, whose files it
+/// keeps open until the app ends.
+pub fn in_use(data: &Path) -> bool {
+    let view = view(data);
+    adv_shell::wine_server_installation().is_some_and(|running| {
+        running == view
+            || matches!((running.canonicalize(), view.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    })
 }
 
 pub(super) fn missing() -> String {
@@ -44,18 +52,22 @@ pub fn needed<'a>(game_data: &Path, programs: impl IntoIterator<Item = &'a Path>
     game_data.join(MARKER).is_file() || programs.into_iter().any(is_amd64)
 }
 
+/// Keeps a game on the Win64 prefix, whatever its programs say.
+pub fn mark(game_data: &Path) {
+    if let Err(error) =
+        fs::create_dir_all(game_data).and_then(|()| fs::write(game_data.join(MARKER), []))
+    {
+        log::warn!("win64 marker: {error}");
+    }
+}
+
 /// Notes a run that ended because its launcher started a 64-bit program, so
 /// the game's next run uses the Win64 prefix. Returns the error to show.
 pub fn settle(data: &Path, game: &str, error: String) -> String {
     if !error.starts_with(adv_shell::MISSING_WINE_X64) {
         return error;
     }
-    let game_data = data.join("games").join(game);
-    if let Err(error) =
-        fs::create_dir_all(&game_data).and_then(|()| fs::write(game_data.join(MARKER), []))
-    {
-        log::warn!("win64 marker: {error}");
-    }
+    mark(&data.join("games").join(game));
     if Package::WineX64.version(data).is_some() {
         // The run was on the other prefix, which this process keeps serving.
         return "restart_required:wine-prefix: the game continues on the 64-bit Wine prefix".into();
@@ -63,12 +75,12 @@ pub fn settle(data: &Path, game: &str, error: String) -> String {
     error
 }
 
-/// The combined installation, whose path stays the same across updates.
+/// The combined installation, which [`assemble`] makes.
 pub fn distribution(data: &Path) -> Result<PathBuf, String> {
     if Package::WineX64.version(data).is_none() {
         return Err(missing());
     }
-    Ok(x64_dir(data).join("unified"))
+    Ok(view(data))
 }
 
 /// A link from `name` in the view to `target`, seen from the folder `up`
@@ -88,17 +100,14 @@ pub fn assemble(data: &Path, id: &str) -> Result<(), String> {
     if !fs::read(view.join(VIEW_ID)).is_ok_and(|known| known == id.as_bytes()) {
         assemble_view(data, &view, id).map_err(|e| format!("prepare the Win64 layer: {e}"))?;
     }
-    IN_USE.store(true, Ordering::Release);
     Ok(())
 }
 
 fn assemble_view(data: &Path, view: &Path, id: &str) -> io::Result<()> {
     let new = view.with_file_name("unified.new");
-    for stale in [&new, view] {
-        match fs::remove_dir_all(stale) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+    let old = view.with_file_name("unified.old");
+    for stale in [&new, &old] {
+        remove(stale)?;
     }
     // From the view: wine-x64, components, then the data folder.
     let runtime = format!("runtime/{id}");
@@ -118,12 +127,13 @@ fn assemble_view(data: &Path, view: &Path, id: &str) -> io::Result<()> {
         }
     }
     fs::write(new.join(VIEW_ID), id)?;
-    fs::rename(new, view)
+    // The view from before stays until there is a new one.
+    swap(&new, view, &old)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::components::tests::{HIVE, data_dir, x64_archive};
+    use super::super::components::tests::{HIVE, data_dir, install_x64};
     use super::*;
 
     fn pe(machine: u16, magic: u16) -> Vec<u8> {
@@ -149,6 +159,9 @@ mod tests {
         let absent = data.join("absent.exe");
         assert!(!needed(&game, [narrow.as_path(), &absent]));
         assert!(needed(&game, [narrow.as_path(), &wide]));
+        let setup = data.join("games/setup");
+        mark(&setup);
+        assert!(needed(&setup, [narrow.as_path()]));
 
         let other = "missing_dll:mscoree.dll".to_owned();
         assert_eq!(settle(&data, "launcher", other.clone()), other);
@@ -160,9 +173,7 @@ mod tests {
         assert!(!needed(&data.join("games/other"), [narrow.as_path()]));
 
         // With the layer there already, only another process can use it.
-        let source = data.join("picked.tar.xz");
-        fs::write(&source, x64_archive(HIVE, |text| text)).unwrap();
-        Package::WineX64.install(&data, &source).unwrap();
+        install_x64(&data);
         assert!(settle(&data, "launcher", refused).starts_with("restart_required:wine-prefix"));
         fs::remove_dir_all(data).unwrap();
     }
@@ -189,9 +200,7 @@ mod tests {
                 fs::write(path, id).unwrap();
             }
         }
-        let source = data.join("picked.tar.xz");
-        fs::write(&source, x64_archive(HIVE, |text| text)).unwrap();
-        Package::WineX64.install(&data, &source).unwrap();
+        install_x64(&data);
         let view = distribution(&data).unwrap();
         for id in ["old", "new", "new"] {
             assemble(&data, id).unwrap();
@@ -213,7 +222,12 @@ mod tests {
             // The template comes from the layer: the bundled one is win32.
             assert_eq!(read("share/hitode/prefix/system.reg"), HIVE.as_bytes());
         }
-        assert!(in_use());
+        // Making the view starts nothing, so the layer can still be replaced.
+        assert!(!in_use(&data));
+        // A view that cannot be made anew leaves the one from before.
+        assert!(assemble(&data, "absent").is_err());
+        let kept = fs::read(view.join("lib/wine/i386-windows/ntdll.dll"));
+        assert_eq!(kept.unwrap(), b"new");
         // The app's folder may move.
         let moved = data.with_extension("moved");
         let _ = fs::remove_dir_all(&moved);

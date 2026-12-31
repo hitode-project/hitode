@@ -102,12 +102,12 @@ impl Package {
         }
     }
 
-    /// Installs the component from the archive at `source`: all of it or, on
-    /// any error, nothing, leaving an earlier installation as it was.
-    pub fn install(self, data: &Path, source: &Path) -> Result<Vec<String>, String> {
+    /// Installs the component from the archive `input`: all of it or, on any
+    /// error, nothing, leaving an earlier installation as it was.
+    pub fn install(self, data: &Path, input: impl io::Read) -> Result<Vec<String>, String> {
         prune_staging(data).map_err(|e| e.to_string())?;
         let staging = staging(data, self.id());
-        let result = self.install_through(data, source, &staging);
+        let result = self.install_through(data, input, &staging);
         let _ = remove(&staging);
         result
     }
@@ -115,7 +115,7 @@ impl Package {
     fn install_through(
         self,
         data: &Path,
-        source: &Path,
+        input: impl io::Read,
         staging: &Path,
     ) -> Result<Vec<String>, String> {
         // The Win64 layer shares its folder with the view made from it.
@@ -124,7 +124,7 @@ impl Package {
             Self::WineX64 => staging.join("layer"),
         };
         fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
-        let input = io::BufReader::new(fs::File::open(source).map_err(|e| e.to_string())?);
+        let input = io::BufReader::new(input);
         let files = archive::unpack(input, &unpacked, self.limits(), |path| self.wants(path))
             .map_err(|e| format!("cannot unpack the {} archive: {e}", self.id()))?;
         match self {
@@ -185,7 +185,7 @@ fn staging(data: &Path, name: &str) -> PathBuf {
     data.join(DIR).join(format!("{STAGING}{name}"))
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -193,7 +193,7 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 /// Puts `new` in the place of `target`, which waits in `old` until it worked.
-fn swap(new: &Path, target: &Path, old: &Path) -> io::Result<()> {
+pub(super) fn swap(new: &Path, target: &Path, old: &Path) -> io::Result<()> {
     let replaced = match fs::rename(target, old) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -421,6 +421,12 @@ pub(super) mod tests {
         pack(&members)
     }
 
+    pub fn install_x64(data: &Path) -> PathBuf {
+        let archive = x64_archive(HIVE, |text| text);
+        Package::WineX64.install(data, &archive[..]).unwrap();
+        x64_dir(data).join("layer")
+    }
+
     pub const HIVE: &str = "WINE REGISTRY Version 2\n#arch=win64\n\n[Software]\n";
 
     fn names(folder: &Path) -> Vec<String> {
@@ -436,11 +442,7 @@ pub(super) mod tests {
     #[test]
     fn an_installation_replaces_the_whole_component_or_changes_nothing() {
         let data = data_dir("swap");
-        let source = data.join("picked.tar.xz");
-        let install = |bytes: &[u8]| {
-            fs::write(&source, bytes).unwrap();
-            Package::Mono.install(&data, &source)
-        };
+        let install = |bytes: &[u8]| Package::Mono.install(&data, bytes);
         let library = mono_dir(&data)
             .join(MONO_PACKAGE)
             .join("lib/mono/4.5/mscorlib.dll");
@@ -487,11 +489,7 @@ pub(super) mod tests {
     #[test]
     fn a_win64_layer_must_match_its_manifest_and_the_bundled_wine() {
         let data = data_dir("manifest");
-        let source = data.join("picked.tar.xz");
-        let install = |bytes: Vec<u8>| {
-            fs::write(&source, bytes).unwrap();
-            Package::WineX64.install(&data, &source)
-        };
+        let install = |bytes: Vec<u8>| Package::WineX64.install(&data, &bytes[..]);
         let same = |text: String| text;
         for (label, bytes) in [
             (

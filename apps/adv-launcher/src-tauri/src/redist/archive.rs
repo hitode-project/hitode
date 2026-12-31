@@ -11,10 +11,13 @@ const BLOCK: usize = 512;
 /// Long names and extended headers stay far below this.
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_NAME_BYTES: usize = 1024;
+/// Zeros that fill the last tape record, far above the usual 10 KiB.
+const MAX_TRAILER_BYTES: u64 = 64 * 1024;
 /// The largest preset's 64 MiB dictionary and its decoder.
 const MAX_DECODER_KIB: u32 = 80 * 1024;
 
-/// What an archive may unpack to.
+/// What an archive may unpack to. Members that only describe others count too:
+/// they cost the same work.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub entries: usize,
@@ -154,8 +157,22 @@ pub fn unpack(
             break;
         }
         check_sum(&header)?;
+        entries += 1;
+        if entries > limits.entries {
+            return Err(invalid("the archive holds too many files"));
+        }
+        let mut charge = |size: u64| {
+            total = total.saturating_add(size);
+            if total > limits.bytes {
+                return Err(invalid("the archive unpacks to more than expected"));
+            }
+            Ok(())
+        };
         let kind = header[156];
         let mut size = octal(&header[124..136])?;
+        if matches!(kind, b'L' | b'x' | b'g') {
+            charge(size)?;
+        }
         match kind {
             b'L' => {
                 long_name = Some(text(&meta(&mut input, size)?)?.to_owned());
@@ -191,10 +208,6 @@ pub fn unpack(
             }
         };
         size = long_size.take().unwrap_or(size);
-        entries += 1;
-        if entries > limits.entries {
-            return Err(invalid("the archive holds too many files"));
-        }
         let path = relative(&name)?;
         // Links could lead out of the folder, so no component may hold any.
         let folder = match kind {
@@ -206,6 +219,11 @@ pub fn unpack(
                 )));
             }
         };
+        if folder && size != 0 {
+            return Err(invalid(format!(
+                "the archive holds a damaged folder: {name:?}"
+            )));
+        }
         let Some(path) = path else {
             if folder {
                 continue;
@@ -220,13 +238,9 @@ pub fn unpack(
         let target: PathBuf = out.join(&path);
         if folder {
             fs::create_dir_all(&target)?;
-            skip(&mut input, size.next_multiple_of(BLOCK as u64))?;
             continue;
         }
-        total = total.saturating_add(size);
-        if total > limits.bytes {
-            return Err(invalid("the archive unpacks to more than expected"));
-        }
+        charge(size)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -245,9 +259,18 @@ pub fn unpack(
         files.insert(path, (size, hash.finalize().into()));
     }
     // Read to the end, so the decoder checks what it has unpacked.
-    let rest = io::copy(&mut (&mut input).take(limits.bytes), &mut io::sink())?;
-    if rest >= limits.bytes {
-        return Err(invalid("the archive unpacks to more than expected"));
+    let mut rest = 0;
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        rest += n as u64;
+        if rest > MAX_TRAILER_BYTES || buffer[..n].iter().any(|&b| b != 0) {
+            return Err(invalid("the archive goes on after its end"));
+        }
     }
     Ok(files)
 }
@@ -278,9 +301,27 @@ pub(super) mod tests {
         header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
     }
 
+    /// Extended header records.
+    fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = String::new();
+        for (key, value) in records {
+            let rest = key.len() + value.len() + 3;
+            let mut length = rest + 1;
+            while length != rest + length.to_string().len() {
+                length = rest + length.to_string().len();
+            }
+            out += &format!("{length} {key}={value}\n");
+        }
+        out.into_bytes()
+    }
+
     pub fn pack(members: &[Vec<u8>]) -> Vec<u8> {
+        pack_with(members, &[0; 2 * BLOCK])
+    }
+
+    pub fn pack_with(members: &[Vec<u8>], end: &[u8]) -> Vec<u8> {
         let mut tar = members.concat();
-        tar.resize(tar.len() + 2 * BLOCK, 0);
+        tar.extend_from_slice(end);
         let options = lzma_rust2::XzOptions::with_preset(1);
         let mut writer = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
         writer.write_all(&tar).unwrap();
@@ -306,12 +347,6 @@ pub(super) mod tests {
         let root = folder("good");
         let out = root.join("out");
         let long = format!("top/{}/{}", "d".repeat(90), "f".repeat(90));
-        let mut pax = format!("path={long}\n");
-        let mut length = pax.len() + 1;
-        while length != pax.len() + 1 + length.to_string().len() {
-            length = pax.len() + 1 + length.to_string().len();
-        }
-        pax = format!("{length} {pax}");
         let gnu = format!("top/{}\0", "g".repeat(120));
         let mut prefixed = member("name", b'0', b"prefixed", "");
         prefixed[345..354].copy_from_slice(b"top/split");
@@ -319,7 +354,7 @@ pub(super) mod tests {
         let archive = pack(&[
             member("./", b'5', b"", ""),
             member("top/empty/", b'5', b"", ""),
-            member("PaxHeaders/x", b'x', pax.as_bytes(), ""),
+            member("PaxHeaders/x", b'x', &pax(&[("path", &long)]), ""),
             member("short", b'0', b"pax", ""),
             member("././@LongLink", b'L', gnu.as_bytes(), ""),
             member("short", b'0', &[7; 1000], ""),
@@ -334,6 +369,92 @@ pub(super) mod tests {
         );
         assert_eq!(fs::read(out.join("top/split/name")).unwrap(), b"prefixed");
         assert!(out.join("top/empty").is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn members_that_only_describe_others_count_toward_the_limits() {
+        let root = folder("meta");
+        let note = |i: usize| pax(&[("comment", &"n".repeat(i))]);
+        let last = member("top/file", b'0', b"data", "");
+        let run = |label: &str, archive: Vec<u8>| {
+            let out = root.join(label);
+            fs::create_dir(&out).unwrap();
+            unpack(&archive[..], &out, LIMITS, |p| p.starts_with("top")).map_err(|e| e.to_string())
+        };
+        for kind in *b"gxL" {
+            let label = char::from(kind);
+            let data = |size: usize| match kind {
+                b'L' => [b"top/", &vec![b'n'; size - 4][..]].concat(),
+                _ => note(size - 14),
+            };
+            // Seven headers and the file reach the limit of entries.
+            let many = |count| {
+                let mut members = vec![member("meta", kind, &data(100), ""); count];
+                members.push(member(
+                    "PaxHeaders/x",
+                    b'x',
+                    &pax(&[("path", "top/file")]),
+                    "",
+                ));
+                members.push(last.clone());
+                pack(&members)
+            };
+            assert_eq!(run(&format!("{label}-few"), many(6)).unwrap().len(), 1);
+            let error = run(&format!("{label}-many"), many(7)).unwrap_err();
+            assert!(error.contains("too many files"), "{error}");
+            let large = pack(&[
+                member("meta", kind, &data(900), ""),
+                member("meta", kind, &data(900), ""),
+                member("top/file", b'0', &[1; 2400], ""),
+            ]);
+            let error = run(&format!("{label}-large"), large).unwrap_err();
+            assert!(error.contains("more than expected"), "{error}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn folders_and_the_end_of_an_archive_hold_no_contents() {
+        let root = folder("empty");
+        let file = member("top/file", b'0', b"data", "");
+        let endless = |name: &str| {
+            let size = pax(&[("size", &u64::MAX.to_string())]);
+            pack(&[
+                member("PaxHeaders/x", b'x', &size, ""),
+                member(name, b'5', b"", ""),
+            ])
+        };
+        let mut noise = vec![0; 4 * BLOCK];
+        noise[3 * BLOCK] = 1;
+        for (label, archive) in [
+            ("folder", pack(&[member("top/", b'5', &[1; 512], "")])),
+            ("root", pack(&[member("./", b'5', &[1; 512], "")])),
+            ("endless-folder", endless("top/")),
+            ("endless-root", endless("./")),
+            (
+                "long-end",
+                pack_with(
+                    std::slice::from_ref(&file),
+                    &vec![0; MAX_TRAILER_BYTES as usize + 2 * BLOCK],
+                ),
+            ),
+            ("noisy-end", pack_with(std::slice::from_ref(&file), &noise)),
+        ] {
+            let out = root.join(label);
+            fs::create_dir(&out).unwrap();
+            let result = unpack(&archive[..], &out, LIMITS, |p| p.starts_with("top"));
+            assert_eq!(
+                result.unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{label}"
+            );
+        }
+        // A full tape record of zeros is what tar writes.
+        let whole = pack_with(&[file], &[0; 10240]);
+        assert!(unpack(&whole[..], &root.join("out"), LIMITS, |_| true).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -432,7 +432,7 @@ The Win64 prefix is measured and cleaned together with the shared one.
 | `wine-mono` | WineHQ | `components/mono` |
 | `wine-x64` | Hitode's GitHub Releases | `components/wine-x64` |
 
-A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version and file digests that it lists. Runtime cleanup MUST NOT remove installed components. The player can uninstall either, except the Win64 half after a 64-bit program ran in this process, which needs a restart first.
+A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version and file digests that it lists. Runtime cleanup MUST NOT remove installed components. The player can uninstall or replace either, except the Win64 half once this process runs Wine on it, which needs a restart first.
 
 ### HOST-LIB-16 Win64 prefix
 
@@ -441,6 +441,8 @@ A picked archive is checked by its contents. Wine Mono MUST have its required fi
 **Verification**: Test
 
 The Win64 prefix is `wine64-prefix` beside the shared one, and starts empty: what a 32-bit launcher saved on the shared drive C: stays there. On iOS its drive C: is `C64` in the app's Documents. Its Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of the bundled one.
+
+A disc's 64-bit setup runs on the Win64 prefix too. The game it installs stays there, even a 32-bit one.
 
 One process serves one prefix (WINE-SES-9). A launch that needs the other one MUST fail with `restart_required:wine-prefix`, for which the launcher asks the player to reopen it.
 

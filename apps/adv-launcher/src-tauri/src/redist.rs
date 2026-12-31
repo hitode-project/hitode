@@ -18,7 +18,7 @@ use miniz_oxide::inflate::core::{
     DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 };
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -168,20 +168,26 @@ impl Component {
                 install_from_bundle(dlls, &bundle, system)
             }
             Payload::Archive(package, digest) => {
-                refuse_in_use(*package)?;
+                refuse_in_use(*package, data)?;
                 std::fs::create_dir_all(data.join(components::DIR)).map_err(|e| e.to_string())?;
                 let path = components::download(data, self.id);
-                let result = std::fs::File::create(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|file| fetch(self.request()?, MAX_ARCHIVE_BYTES, file))
-                    .and_then(|actual| {
-                        if actual != *digest {
-                            return Err(format!(
-                                "the downloaded archive has an unexpected SHA-256: {actual}"
-                            ));
-                        }
-                        package.install(data, &path)
-                    });
+                let result = (|| {
+                    let mut file = std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&path)
+                        .map_err(|e| e.to_string())?;
+                    let actual = fetch(self.request()?, MAX_ARCHIVE_BYTES, &mut file)?;
+                    if actual != *digest {
+                        return Err(format!(
+                            "the downloaded archive has an unexpected SHA-256: {actual}"
+                        ));
+                    }
+                    file.rewind().map_err(|e| e.to_string())?;
+                    package.install(data, file)
+                })();
                 let _ = std::fs::remove_file(&path);
                 result
             }
@@ -193,20 +199,31 @@ impl Component {
         match &self.payload {
             Payload::Dlls(dlls) => import_from_path(dlls, source, system),
             Payload::Archive(package, _) => {
-                refuse_in_use(*package)?;
-                let bytes = std::fs::metadata(source).map_err(|e| e.to_string())?.len();
-                if bytes > MAX_ARCHIVE_BYTES {
-                    return Err("selected file is too large".into());
-                }
-                package.install(data, source)
+                refuse_in_use(*package, data)?;
+                // Opening a pipe would wait for its writer.
+                let regular = |meta: std::io::Result<std::fs::Metadata>| {
+                    let meta = meta.map_err(|e| e.to_string())?;
+                    if !meta.is_file() {
+                        return Err("the selection is not a file".to_owned());
+                    }
+                    if meta.len() > MAX_ARCHIVE_BYTES {
+                        return Err("selected file is too large".into());
+                    }
+                    Ok(())
+                };
+                regular(std::fs::metadata(source))?;
+                let file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+                regular(file.metadata())?;
+                // It may still grow, so read no more than that.
+                package.install(data, file.take(MAX_ARCHIVE_BYTES + 1))
             }
         }
     }
 }
 
 /// The Wine server holds the Win64 layer's files until the app ends.
-fn refuse_in_use(package: Package) -> Result<(), String> {
-    if package == Package::WineX64 && win64::in_use() {
+fn refuse_in_use(package: Package, data: &Path) -> Result<(), String> {
+    if package == Package::WineX64 && win64::in_use(data) {
         return Err("restart_required:wine-x64: a 64-bit program ran on this component".into());
     }
     Ok(())
@@ -701,12 +718,16 @@ pub async fn install_runtime_component(
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
-    let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
+    let activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let system = system_dir(&app, game_id.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || component.install(&data, &system))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        // The work goes on when its caller does not wait for it.
+        let _activity = activity;
+        component.install(&data, &system)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Installs a runtime component from a local file: its archive, its installer
@@ -721,11 +742,12 @@ pub async fn import_runtime_component(
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
-    let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
+    let activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let system = system_dir(&app, game_id.as_deref())?;
     let source = std::path::PathBuf::from(path);
     tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
         let imported = component.import(&source, &data, &system);
         #[cfg(mobile)]
         crate::settings::cleanup_rejected_pick(
@@ -751,13 +773,15 @@ pub async fn remove_runtime_component(app: tauri::AppHandle, id: String) -> Resu
     else {
         return Err(format!("not a removable runtime component: {id}"));
     };
-    let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
-    refuse_in_use(*package)?;
+    let activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || package.uninstall(&data))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
+        refuse_in_use(*package, &data)?;
+        package.uninstall(&data).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -981,6 +1005,27 @@ mod tests {
         );
         assert_eq!(out, b"abc");
         assert!(fetch(&b"abcd"[..], 3, &mut Vec::new()).is_err());
+    }
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn an_archive_is_only_read_from_a_regular_file() {
+        let data = temp_dir("irregular");
+        let mono = component("wine-mono").unwrap();
+        // Nothing writes to the pipe: opening it would never return.
+        let pipe = data.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for source in [&pipe, &data, std::path::Path::new("/dev/zero")] {
+            let error = mono.import(source, &data, &data).unwrap_err();
+            assert!(error.contains("not a file"), "{error}");
+        }
+        let large = data.join("large.tar.xz");
+        let file = std::fs::File::create(&large).unwrap();
+        file.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        let error = mono.import(&large, &data, &data).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     /// Set to a folder with the published archives to check them as well.
