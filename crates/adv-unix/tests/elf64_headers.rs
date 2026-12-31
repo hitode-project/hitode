@@ -637,6 +637,8 @@ fn failed_init_is_retryable_and_bottom_up_loads_run_constructors_once() {
     let mut m = Machine64::new(8);
     let mut session = Elf64Session::default();
     let placement = Placement::BottomUp;
+    m.abi = adv_cpu::GuestAbi::MsX64;
+    m.set_execution_budget(Some(std::time::Duration::ZERO));
     let saved = m.state.clone();
     let mut broken = file.clone();
     broken[0x5a0] = 0xcc;
@@ -647,12 +649,17 @@ fn failed_init_is_retryable_and_bottom_up_loads_run_constructors_once() {
     );
     assert!(session.export(b"read").is_none());
     assert_eq!(m.state, saved);
+    assert_eq!(m.abi, adv_cpu::GuestAbi::MsX64);
+    assert_eq!(m.execution_budget(), Some(std::time::Duration::ZERO));
     for _ in 0..2 {
         let bias = session
             .load(&mut m, "read.so", &file, placement, |_| None)
             .unwrap();
         assert_eq!(bias.0, FIRST_BIAS);
     }
+    assert_eq!(m.abi, adv_cpu::GuestAbi::MsX64);
+    assert_eq!(m.execution_budget(), Some(std::time::Duration::ZERO));
+    m.set_execution_budget(None);
     let mut calls = [0; 4];
     m.vm.memory
         .read(FIRST_BIAS + TARGET + 20, &mut calls)

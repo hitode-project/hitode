@@ -291,7 +291,17 @@ impl Elf64Session {
             return Ok(());
         }
         let state = machine.state.clone();
-        let thread = self.init_thread(machine)?;
+        let saved_abi = machine.abi;
+        let saved_budget = machine.execution_budget();
+        machine.set_execution_budget(None);
+        let thread = match self.init_thread(machine) {
+            Ok(thread) => thread,
+            Err(error) => {
+                machine.set_execution_budget(saved_budget);
+                machine.abi = saved_abi;
+                return Err(error.into());
+            }
+        };
         let mut allocations = Vec::new();
         let result = (|| {
             let stack = machine.vm.allocate(Placement::ApertureTopDown, 4 * PAGE)?;
@@ -332,6 +342,8 @@ impl Elf64Session {
             machine.vm.unmap(at)?;
         }
         thread.retire(machine)?;
+        machine.set_execution_budget(saved_budget);
+        machine.abi = saved_abi;
         machine.state = state;
         result
     }
