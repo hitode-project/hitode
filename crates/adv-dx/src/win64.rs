@@ -80,7 +80,6 @@ pub fn lookup(module: &str, name: &str) -> Option<Entry> {
 /// What the Win32 handlers of each front answer for 64-bit callers.
 fn fronts() -> impl Iterator<Item = &'static bridge::Front> {
     [
-        &crate::d3d11::WIN64,
         #[cfg(feature = "gpu")]
         &crate::d3d9::WIN64,
         &crate::ddraw::WIN64,

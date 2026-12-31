@@ -12,7 +12,7 @@ pub(super) fn create_linkage(env: &mut Env<'_>) -> Outcome {
     })())
 }
 
-fn new_linkage(env: &mut Env<'_>, device: u32) -> Result<u32, Error> {
+pub(super) fn new_linkage(env: &mut Env<'_>, device: u32) -> Result<u32, Error> {
     let pointer = alloc(env, "ID3D11ClassLinkage")?;
     if let Err(error) = table(env).attach_class_linkage(&mut env.sys.objects, pointer, device) {
         free(env, pointer);
@@ -34,7 +34,7 @@ pub(super) fn create_instance(env: &mut Env<'_>) -> Outcome {
 
 /// An instance of `class` at the first constant buffer, vector, texture and
 /// sampler of `bases`, with the linkage's device.
-fn created_instance(
+pub(super) fn created_instance(
     env: &Env<'_>,
     linkage: u32,
     class: Vec<u8>,
@@ -80,7 +80,7 @@ pub(super) fn get_instance(env: &mut Env<'_>) -> Outcome {
 
 /// Element `index` of the instance a shader of `linkage` declares as `name`,
 /// with the linkage's device.
-fn declared_instance(
+pub(super) fn declared_instance(
     env: &mut Env<'_>,
     linkage: u32,
     name: Vec<u8>,
@@ -101,7 +101,11 @@ fn declared_instance(
     Ok((object.device().unwrap(), instance))
 }
 
-fn new_instance(env: &mut Env<'_>, device: u32, instance: ClassInstance) -> Result<u32, Error> {
+pub(super) fn new_instance(
+    env: &mut Env<'_>,
+    device: u32,
+    instance: ClassInstance,
+) -> Result<u32, Error> {
     let pointer = alloc(env, "ID3D11ClassInstance")?;
     if let Err(error) =
         table(env).attach_class_instance(&mut env.sys.objects, pointer, device, instance)

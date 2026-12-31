@@ -403,3 +403,231 @@ fn direct3d_10_relations_nobody_receives_are_not_counted() {
         f.guest.method(got, 2, &[]);
     }
 }
+
+// spec: GFX-INTEROP-1
+#[test]
+fn native_d3d11_dxgi_and_d3d10_entries_match_win32_semantics() {
+    use adv_abi::gfx_iids::{IID_IDXGIDEVICE3, IID_IDXGIRESOURCE1};
+    use adv_abi::types::{D3D10_VIEWPORT, D3D11_QUERY_DESC, DXGI_SURFACE_DESC};
+
+    let machine = super::super::super::tests::machine();
+    let mut f = Fixture::of(machine, 0x8000_0000);
+
+    // ID3D11Device2::CreateClassLinkage & GetResourceTiling
+    f.guest.put(OUT, JUNK);
+    assert_eq!(f.device("CreateClassLinkage", args![OUT]), 0);
+    let linkage = f.guest.get::<u64>(OUT);
+    assert_ne!(linkage, 0);
+    f.guest.method(linkage, 2, &[]);
+
+    let buffer = f.buffer(Bind::VERTEX);
+    f.guest.put(WORDS, [0x99u32; 8]);
+    assert_eq!(
+        f.device(
+            "GetResourceTiling",
+            args![buffer, WORDS, 0u64, 0u64, WORDS + 4, 0u32, 0u64]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<[u32; 2]>(WORDS), [0, 0]);
+
+    // ID3D11DeviceContext2::GetType, GetContextFlags, GetResourceMinLOD, tile ops, queries
+    assert_eq!(f.context("GetType", args![]), 0);
+    assert_eq!(f.context("GetContextFlags", args![]), 0);
+    assert_eq!(f.context("DiscardResource", args![buffer]), 0);
+    assert_eq!(f.context("UpdateTileMappings", args![buffer]), INVALID);
+    f.guest.put(
+        DESC,
+        D3D11_QUERY_DESC {
+            Query: 0, // D3D11_QUERY_EVENT
+            MiscFlags: 0,
+        },
+    );
+    assert_eq!(f.device("CreateQuery", args![DESC, OUT]), 0);
+    let query = f.guest.get::<u64>(OUT);
+    assert_eq!(
+        f.guest.call(DLL, "ID3D11Query::GetDataSize", args![query]),
+        4
+    );
+    f.guest.put(WORDS, [0x99u32; 2]);
+    assert_eq!(
+        f.guest
+            .call(DLL, "ID3D11Query::GetDesc", args![query, WORDS]),
+        0
+    );
+    assert_eq!(f.guest.get::<[u32; 2]>(WORDS), [0, 0]);
+    f.guest.method(query, 2, &[]);
+
+    // IDXGIDevice3 priority, latency, residency, offer/reclaim, CreateSurface
+    f.guest.put(DESC, IID_IDXGIDEVICE3);
+    assert_eq!(f.device("QueryInterface", args![DESC, OUT]), 0);
+    let dxgi_dev = f.guest.get::<u64>(OUT);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::SetGPUThreadPriority",
+            args![dxgi_dev, 3i32]
+        ),
+        0
+    );
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::GetGPUThreadPriority",
+            args![dxgi_dev, WORDS]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<i32>(WORDS), 3);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::SetMaximumFrameLatency",
+            args![dxgi_dev, 5u32]
+        ),
+        0
+    );
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::GetMaximumFrameLatency",
+            args![dxgi_dev, WORDS]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<u32>(WORDS), 5);
+
+    f.guest.put(ARRAY, [buffer]);
+    f.guest.put(WORDS, 0u32);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::QueryResourceResidency",
+            args![dxgi_dev, ARRAY, WORDS, 1u32]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<u32>(WORDS), 1);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::OfferResources",
+            args![dxgi_dev, 1u32, ARRAY, 2u32]
+        ),
+        0
+    );
+    f.guest.put(WORDS, 99u32);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::ReclaimResources",
+            args![dxgi_dev, 1u32, ARRAY, WORDS]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<u32>(WORDS), 0);
+
+    let surf_desc = DXGI_SURFACE_DESC {
+        Width: 4,
+        Height: 4,
+        Format: 28,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+    };
+    f.guest.put(DESC, surf_desc);
+    f.guest.put(OUT, JUNK);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIDevice3::CreateSurface",
+            args![dxgi_dev, DESC, 1u32, 16u32, 0u64, OUT]
+        ),
+        0
+    );
+    let surface = f.guest.get::<u64>(OUT);
+    assert_ne!(surface, 0);
+    f.guest.method(surface, 2, &[]);
+    f.guest.method(dxgi_dev, 2, &[]);
+
+    // IDXGIResource1 usage & eviction priority
+    f.guest.put(DESC, IID_IDXGIRESOURCE1);
+    assert_eq!(f.guest.method(buffer, 0, args![DESC, OUT]), 0);
+    let res = f.guest.get::<u64>(OUT);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIResource1::SetEvictionPriority",
+            args![res, 0x7800_0000u32]
+        ),
+        0
+    );
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "IDXGIResource1::GetEvictionPriority",
+            args![res, WORDS]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<u32>(WORDS), 0x7800_0000);
+    f.guest.method(res, 2, &[]);
+
+    // ID3D10Device1 text filter, viewports conversion, flags masking
+    f.guest.put(DESC, IID_ID3D10DEVICE1);
+    assert_eq!(f.device("QueryInterface", args![DESC, OUT]), 0);
+    let dev10 = f.guest.get::<u64>(OUT);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "ID3D10Device1::SetTextFilterSize",
+            args![dev10, 3u32, 5u32]
+        ),
+        0
+    );
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "ID3D10Device1::GetTextFilterSize",
+            args![dev10, WORDS, WORDS + 4]
+        ),
+        0
+    );
+    assert_eq!(f.guest.get::<[u32; 2]>(WORDS), [3, 5]);
+    assert_eq!(
+        f.guest
+            .call(DLL, "ID3D10Device1::GetCreationFlags", args![dev10])
+            & 0xc000_0000,
+        0
+    );
+    let vp10 = D3D10_VIEWPORT {
+        TopLeftX: 2,
+        TopLeftY: 4,
+        Width: 32,
+        Height: 16,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    f.guest.put(WORDS, vp10);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "ID3D10Device1::RSSetViewports",
+            args![dev10, 1u32, WORDS]
+        ),
+        0
+    );
+    f.guest.put(OUT, 1u32);
+    assert_eq!(
+        f.guest.call(
+            DLL,
+            "ID3D10Device1::RSGetViewports",
+            args![dev10, OUT, MORE]
+        ),
+        0
+    );
+    let got_vp10 = f.guest.get::<D3D10_VIEWPORT>(MORE);
+    assert_eq!(bytemuck::bytes_of(&got_vp10), bytemuck::bytes_of(&vp10));
+    f.guest.method(dev10, 2, &[]);
+}

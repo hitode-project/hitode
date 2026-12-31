@@ -315,6 +315,7 @@ pub(crate) fn bytes(count: u64, size: u64) -> Option<u64> {
 }
 
 /// The private data methods of Direct3D 10 and 11 objects, and in part DXGI's.
+#[allow(dead_code)]
 pub(crate) fn private_data(method: &str, index: usize) -> Option<Rule> {
     Some(match (method, index) {
         ("GetPrivateData", 2) => Rule::Exactly(Parameter::StoredSize),

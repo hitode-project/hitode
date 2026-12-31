@@ -24,6 +24,7 @@ pub(super) mod shape;
 
 #[cfg(feature = "gpu")]
 pub(crate) use plan::bytes;
+#[allow(unused_imports)]
 pub(crate) use plan::{Count, Front, Parameter, Passed, Rule, Storage, private_data};
 
 use super::lens::{Layout, Lens, NOWHERE, Windows};
@@ -453,6 +454,7 @@ pub(crate) fn with_storage<T>(call: &mut Call<'_>, body: impl FnOnce(&mut Env<'_
 
 /// Answer the method of the current thunk with its Win32 handler. Entries of
 /// their own use this for the cases only the handler knows.
+#[allow(dead_code)]
 pub(crate) fn answer(call: &mut Call<'_>) -> Outcome {
     run(call).unwrap_or_else(fault)
 }

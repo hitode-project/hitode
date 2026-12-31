@@ -12,7 +12,11 @@ pub(in crate::d3d11::glue) fn create_deferred(env: &mut Env<'_>) -> Outcome {
     })())
 }
 
-fn new_deferred(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Error> {
+pub(in crate::d3d11::glue) fn new_deferred(
+    env: &mut Env<'_>,
+    device: u32,
+    flags: u32,
+) -> Result<u32, Error> {
     if flags != 0 {
         return Err(Error::InvalidArgument);
     }
@@ -27,39 +31,63 @@ fn new_deferred(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Error
     Ok(context)
 }
 
+pub(in crate::d3d11::glue) fn create_state_op(
+    env: &mut Env<'_>,
+    device: u32,
+    flags: u32,
+    levels: &[u32],
+    sdk: u32,
+    interface: Iid,
+    wants_object: bool,
+) -> Result<(FeatureLevel, Option<u32>), Error> {
+    let d3d10 = match interface {
+        IID_ID3D10DEVICE | IID_ID3D10DEVICE1 => true,
+        IID_ID3D11DEVICE | IID_ID3D11DEVICE1 => false,
+        _ => return Err(Error::InvalidArgument),
+    };
+    if flags & !1 != 0 || levels.is_empty() || sdk != 7 {
+        return Err(Error::InvalidArgument);
+    }
+    let level = device::report(env, device)?.level;
+    let selected = state_level(env, level, levels)?;
+    let new_report = env.ext.get::<State>().devices.reports[selected.column()].clone();
+    if !wants_object {
+        return Ok((selected, None));
+    }
+    let object = new_state(env, device, selected, d3d10)?;
+    if selected > level
+        && let Some(report) = new_report
+    {
+        ops::object_mut(env, table(env), device)?
+            .device_state_mut()
+            .unwrap()
+            .report = report;
+    }
+    Ok((selected, Some(object)))
+}
+
 pub(in crate::d3d11::glue) fn create_state(env: &mut Env<'_>) -> Outcome {
     let [device, flags, levels, count, sdk, interface, chosen, out] =
         std::array::from_fn(|i| env.arg(i as u32));
     status((|| {
+        device::report(env, device)?;
         optional(env, out, 0u32)?;
         let interface: Iid = read(env, interface)?;
-        let d3d10 = match interface {
-            IID_ID3D10DEVICE | IID_ID3D10DEVICE1 => true,
-            IID_ID3D11DEVICE | IID_ID3D11DEVICE1 => false,
-            _ => return Err(Error::InvalidArgument),
+        let levels = if count == 0 {
+            Vec::new()
+        } else {
+            array::<u32>(env, levels, count)?
         };
-        if flags & !1 != 0 || count == 0 || sdk != 7 {
-            return Err(Error::InvalidArgument);
-        }
-        let level = device::report(env, device)?.level;
-        let levels = array::<u32>(env, levels, count)?;
-        let selected = state_level(env, level, &levels)?;
-        let new_report = env.ext.get::<State>().devices.reports[selected.column()].clone();
+        let (selected, object) =
+            create_state_op(env, device, flags, &levels, sdk, interface, out != 0)?;
         optional(env, chosen, selected as u32)?;
-        if out == 0 {
-            return Ok(1);
+        match object {
+            Some(object) => {
+                write(env, out, object)?;
+                Ok(0)
+            }
+            None => Ok(1),
         }
-        let object = new_state(env, device, selected, d3d10)?;
-        if selected > level
-            && let Some(report) = new_report
-        {
-            ops::object_mut(env, table(env), device)?
-                .device_state_mut()
-                .unwrap()
-                .report = report;
-        }
-        write(env, out, object)?;
-        Ok(0)
     })())
 }
 
@@ -110,7 +138,7 @@ pub(super) fn swap_state(env: &mut Env<'_>) -> Outcome {
 
 /// Run an immediate context on the state object `next`. With `keep`, return the
 /// state it ran on with a reference for the caller.
-fn activate_state(
+pub(super) fn activate_state(
     env: &mut Env<'_>,
     context: u32,
     next: u32,
@@ -236,7 +264,7 @@ pub(super) fn finish_list(env: &mut Env<'_>) -> Outcome {
 
 /// End a deferred context's recording and start an empty one. With `keep`,
 /// return the recording as a command list; otherwise discard it.
-fn close_list(
+pub(super) fn close_list(
     env: &mut Env<'_>,
     context: u32,
     keep: bool,
@@ -313,6 +341,6 @@ mod recording;
 pub(in crate::d3d11) use recording::Recording;
 #[cfg(feature = "gpu")]
 pub(super) use recording::{
-    drop_map, map_resource, mapping, record, record_counters, record_update, replay,
-    retain_binding, unmap_resource,
+    drop_map, map_resource, mapping, record, record_args, record_counters, record_update, replay,
+    retain_binding, retain_current_bindings, unmap_resource,
 };

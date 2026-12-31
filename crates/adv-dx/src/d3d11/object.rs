@@ -31,9 +31,11 @@ impl From<QueryError> for Error {
     }
 }
 
+#[derive(Clone)]
 pub enum PrivateData {
     Bytes(Vec<u8>),
     Interface(u32),
+    Interface64(u64),
 }
 
 pub struct Object {
@@ -568,6 +570,7 @@ pub struct Release {
     pub references: u32,
     pub allocations: Vec<u32>,
     pub private_interfaces: Vec<u32>,
+    pub private_interfaces64: Vec<u64>,
     #[cfg(feature = "gpu")]
     pub(super) shared: Vec<u32>,
     #[cfg(feature = "gpu")]
@@ -1185,12 +1188,18 @@ impl Table {
             owner.variants.get_mut().release(&interfaces32);
         }
         result.allocations.extend(interfaces32);
-        result
-            .private_interfaces
-            .extend(private.into_values().filter_map(|value| match value {
-                PrivateData::Interface(pointer) if pointer != 0 => Some(pointer),
-                _ => None,
-            }));
+        for value in private.into_values() {
+            match value {
+                PrivateData::Interface(pointer) if pointer != 0 => {
+                    result.private_interfaces.push(pointer);
+                }
+                PrivateData::Interface64(pointer) if pointer != 0 => {
+                    result.private_interfaces64.push(pointer);
+                }
+                PrivateData::Bytes(_) | PrivateData::Interface(_) | PrivateData::Interface64(_) => {
+                }
+            }
+        }
         match kind {
             Kind::View { resource, .. } => self.release_internal(objects, resource, result),
             Kind::Pipeline(state) => {

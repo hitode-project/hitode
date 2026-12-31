@@ -112,6 +112,7 @@ pub(super) struct State {
     #[cfg(feature = "gpu")]
     last_shared: u32,
     vtables: BTreeMap<&'static str, u32>,
+    current_context: Option<u32>,
     shadow_sizes: BTreeMap<u32, u32>,
     shadow_pool: Vec<(u32, u32)>,
     shadow_pool_bytes: u64,
@@ -189,6 +190,7 @@ pub fn install_children<B: Backend>(machine: &mut Machine<B>) -> Result<(), Stri
         table,
         layers: Vec::new(),
         vtables,
+        current_context: None,
         devices: Default::default(),
         force_d3d9: std::env::var_os("ADV_FORCE_D3D9").is_some_and(|value| value == "1"),
         #[cfg(feature = "gpu")]
@@ -208,6 +210,18 @@ pub fn install_children<B: Backend>(machine: &mut Machine<B>) -> Result<(), Stri
 
 fn table(env: &Env<'_>) -> Table {
     env.ext.get::<State>().table
+}
+
+#[cfg(feature = "gpu")]
+pub(super) fn with_context<R>(
+    env: &mut Env<'_>,
+    context: u32,
+    body: impl FnOnce(&mut Env<'_>) -> R,
+) -> R {
+    let previous = env.ext.get_mut::<State>().current_context.replace(context);
+    let result = body(env);
+    env.ext.get_mut::<State>().current_context = previous;
+    result
 }
 
 fn alloc(env: &mut Env<'_>, face: &str) -> Result<u32, ObjectError> {
@@ -608,6 +622,7 @@ fn get_private(env: &mut Env<'_>) -> Outcome {
         let (bytes, interface) = match value {
             PrivateData::Bytes(bytes) => (bytes.clone(), 0),
             PrivateData::Interface(pointer) => (pointer.to_le_bytes().to_vec(), *pointer),
+            PrivateData::Interface64(_) => return Err(Error::InvalidArgument),
         };
         write(env, length, bytes.len() as u32)?;
         if data != 0 {

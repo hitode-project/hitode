@@ -102,6 +102,9 @@ fn every_entry_is_a_registered_method() {
     register_children(&mut registry);
     check_registered(&registry, "d3d11.dll", device::win64::METHODS);
     check_registered(&registry, "d3d11.dll", context::win64::METHODS);
+    for methods in objects::method_tables() {
+        check_registered(&registry, "d3d11.dll", methods);
+    }
 }
 
 // spec: GFX-INTEROP-1

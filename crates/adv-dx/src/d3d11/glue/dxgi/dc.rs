@@ -3,14 +3,17 @@ use crate::d3d11::desc::Misc;
 use crate::interop::{DcSurface, MemoryDc};
 use adv_device::surface::{Access, PixelFormat};
 
-pub(super) fn get(env: &mut Env<'_>) -> Outcome {
-    let (this, discard, out) = (env.arg(0), env.arg(1) != 0, env.arg(2));
+pub(in crate::d3d11::glue) fn get_op(
+    env: &mut Env<'_>,
+    this: u32,
+    discard: bool,
+    finish: impl FnOnce(&mut Env<'_>, Result<u32, Error>) -> Outcome + 'static,
+) -> Outcome {
     let result = (|| {
         let provider = *env
             .ext
             .try_get::<MemoryDc>()
             .ok_or(dxgi::Error::Unavailable)?;
-        write(env, out, 0u32)?;
         let (pointer, resource) = surface(env, this)?;
         let table = table(env);
         if *table
@@ -73,7 +76,7 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
                 match result {
                     Ok(dc) => {
                         *lease = dc;
-                        call(write(env, out, dc))
+                        finish(env, Ok(dc))
                     }
                     Err(_) => {
                         *lease = 0;
@@ -88,8 +91,20 @@ pub(super) fn get(env: &mut Env<'_>) -> Outcome {
     }
 }
 
-pub(super) fn release(env: &mut Env<'_>) -> Outcome {
-    let this = env.arg(0);
+pub(super) fn get(env: &mut Env<'_>) -> Outcome {
+    let (this, discard, out) = (env.arg(0), env.arg(1) != 0, env.arg(2));
+    if env.ext.try_get::<MemoryDc>().is_none() {
+        return Outcome::Return(dxgi::Error::Unavailable.hresult());
+    }
+    if let Err(error) = write(env, out, 0u32) {
+        return Outcome::Return(error.hresult());
+    }
+    get_op(env, this, discard, move |env, result| {
+        call(result.and_then(|dc| write(env, out, dc)))
+    })
+}
+
+pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcome {
     let result = (|| {
         let provider = *env
             .ext
@@ -153,6 +168,10 @@ pub(super) fn release(env: &mut Env<'_>) -> Outcome {
             )
         }),
     )
+}
+
+pub(super) fn release(env: &mut Env<'_>) -> Outcome {
+    release_op(env, env.arg(0))
 }
 
 fn surface(env: &Env<'_>, this: u32) -> Result<(u32, Resource), Error> {

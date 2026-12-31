@@ -1,12 +1,20 @@
 //! Microsoft x64 entries over the device's [`calls`].
+#[cfg(feature = "gpu")]
+use super::super::win64::read_wide_string;
 use super::super::win64::{
-    Output, add_ref, array, fill, output, query, read, related, release, write,
+    Output, add_ref, array, fill, get_private, optional, output, query, read, related, release,
+    set_private, set_private_interface, write,
 };
 use super::{calls, *};
 use crate::dxgi::SwapChainDesc64;
+#[cfg(feature = "gpu")]
+use crate::win64::handle;
 use crate::win64::{Call, Entry, Interface, entries};
 use adv_abi::guest::{GuestPtr64, Handle64, Usize64};
-use adv_abi::types::{D3D11_COUNTER_INFO, D3D11_QUERY_DESC, D3D11_SO_DECLARATION_ENTRY};
+use adv_abi::types::{
+    D3D11_COUNTER_INFO, D3D11_PACKED_MIP_DESC, D3D11_QUERY_DESC, D3D11_SO_DECLARATION_ENTRY,
+    D3D11_TILE_SHAPE,
+};
 
 entries!(pub(in crate::d3d11::glue) fn method {
     "ID3D11Device2" {
@@ -29,6 +37,7 @@ entries!(pub(in crate::d3d11::glue) fn method {
         CreateHullShader => shader(Stage::Hull, "ID3D11HullShader"),
         CreateDomainShader => shader(Stage::Domain, "ID3D11DomainShader"),
         CreateComputeShader => shader(Stage::Compute, "ID3D11ComputeShader"),
+        CreateClassLinkage => create_class_linkage,
         CreateBlendState => pipeline(PipelineState::blend),
         CreateBlendState1 => pipeline(PipelineState::blend1),
         CreateDepthStencilState => pipeline(|desc, _| PipelineState::depth_stencil(desc)),
@@ -38,12 +47,22 @@ entries!(pub(in crate::d3d11::glue) fn method {
         CreateQuery => new_query(false),
         CreatePredicate => new_query(true),
         CreateCounter => check_counter,
+        CreateDeferredContext => create_deferred,
+        CreateDeferredContext1 => create_deferred,
+        CreateDeferredContext2 => create_deferred,
+        CreateDeviceContextState => create_context_state,
+        OpenSharedResource => open_shared,
+        OpenSharedResource1 => open_shared_nt,
+        OpenSharedResourceByName => open_shared_by_name,
         CheckFormatSupport => format_support,
         CheckMultisampleQualityLevels => multisample_quality,
         CheckMultisampleQualityLevels1 => multisample_quality1,
         CheckCounterInfo => counter_info,
         CheckCounter => check_counter,
         CheckFeatureSupport => feature_support,
+        GetPrivateData => get_private,
+        SetPrivateData => set_private,
+        SetPrivateDataInterface => set_private_interface,
         GetFeatureLevel => feature_level,
         GetCreationFlags => creation_flags,
         GetDeviceRemovedReason => removed_reason,
@@ -52,6 +71,7 @@ entries!(pub(in crate::d3d11::glue) fn method {
         GetImmediateContext2 => related(Object::immediate),
         SetExceptionMode => set_exception_mode,
         GetExceptionMode => exception_mode,
+        GetResourceTiling => resource_tiling,
     }
     "ID3D11Multithread" {
         QueryInterface => query,
@@ -73,6 +93,10 @@ pub(in crate::d3d11::glue) fn lookup(name: &str) -> Option<Entry> {
         "D3D11CreateDeviceAndSwapChain" => Some(|call| {
             let arguments = call.arguments()?;
             Ok(create_and_swap(call, arguments))
+        }),
+        "D3D11CoreCreateDevice" => Some(|call| {
+            let arguments = call.arguments()?;
+            Ok(create_core(call, arguments))
         }),
         _ => method(name),
     }
@@ -137,7 +161,47 @@ fn create(
     ),
 ) -> Outcome {
     let request = (adapter, driver, module, flags, levels, count, sdk);
-    status(create_device(call, request, None, (device, level, context)))
+    status(create_device(
+        call,
+        request,
+        None,
+        (device, level, context),
+        false,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn create_core(
+    call: &mut Call<'_>,
+    (_factory, adapter, driver, module, flags, levels, count, sdk, device, level): (
+        Interface,
+        Interface,
+        u32,
+        Handle64,
+        u32,
+        Levels,
+        u32,
+        u32,
+        Output,
+        GuestPtr64<u32>,
+    ),
+) -> Outcome {
+    if !call.env().ext.get::<State>().force_d3d9
+        && adapter.0 == 0
+        && driver == 0
+        && !levels.is_null()
+        && count != 0
+    {
+        return super::super::super::exports::access_violation(&call.env());
+    }
+    let request = (adapter, driver, module, flags, levels, count, sdk);
+    status(create_device(
+        call,
+        request,
+        None,
+        (device, level, Output::default()),
+        true,
+    ))
 }
 
 #[allow(clippy::type_complexity)]
@@ -160,7 +224,13 @@ fn create_and_swap(
 ) -> Outcome {
     let request = (adapter, driver, module, flags, levels, count, sdk);
     let swap = (!chain.is_null()).then_some((desc, chain));
-    status(create_device(call, request, swap, (device, level, context)))
+    status(create_device(
+        call,
+        request,
+        swap,
+        (device, level, context),
+        false,
+    ))
 }
 
 fn create_device(
@@ -168,6 +238,7 @@ fn create_device(
     (adapter, driver, module, flags, levels, count, sdk): Request,
     swap: Option<Swap>,
     (device_out, level_out, context_out): (Output, GuestPtr64<u32>, Output),
+    core: bool,
 ) -> Result<u32, Error> {
     if let Some((desc, out)) = swap {
         write(call, out, 0)?;
@@ -198,7 +269,7 @@ fn create_device(
         wants_device: !device_out.is_null() || swap.is_some(),
         wants_context: !context_out.is_null(),
     };
-    let selection = calls::select(&call.env(), adapter.0, request, false)?;
+    let selection = calls::select(&call.env(), adapter.0, request, core)?;
     if !level_out.is_null() {
         write(call, level_out, selection.level as u32)?;
     }
@@ -228,7 +299,7 @@ fn create_device(
 }
 
 /// The device, description, initial data and output of a resource creator.
-type ResourceCall<T> = (
+pub(in crate::d3d11::glue) type ResourceCall<T> = (
     Interface,
     GuestPtr64<T>,
     GuestPtr64<SubresourceData64>,
@@ -236,11 +307,11 @@ type ResourceCall<T> = (
 );
 
 /// Settle that `device` is one, before anything its caller points to is read.
-fn admit(call: &mut Call<'_>, device: Interface) -> Result<(), Error> {
+pub(in crate::d3d11::glue) fn admit(call: &mut Call<'_>, device: Interface) -> Result<(), Error> {
     report(&call.env(), device.0).map(|_| ())
 }
 
-fn resource<T: Pod>(
+pub(in crate::d3d11::glue) fn resource<T: Pod>(
     call: &mut Call<'_>,
     (device, desc, initial, out): ResourceCall<T>,
     validate: impl FnOnce(T, bool, &Report, u64) -> Result<Resource, super::super::super::desc::Error>,
@@ -300,14 +371,183 @@ fn texture_3d(call: &mut Call<'_>, arguments: ResourceCall<D3D11_TEXTURE3D_DESC>
     })
 }
 
-fn semantic_name(call: &mut Call<'_>, name: GuestPtr64<u8>) -> Result<Vec<u8>, Error> {
+pub(in crate::d3d11::glue) fn semantic_name(
+    call: &mut Call<'_>,
+    name: GuestPtr64<u8>,
+) -> Result<Vec<u8>, Error> {
     terminated(|offset| {
         let at = name.offset(offset.into()).ok_or(Error::InvalidArgument)?;
         read(call, at)
     })
 }
 
-fn input_layout(
+pub(in crate::d3d11::glue) fn create_class_linkage(
+    call: &mut Call<'_>,
+    (device, out): (Interface, Output),
+) -> Outcome {
+    status((|| {
+        admit(call, device)?;
+        output(call, out, |env| linkage::new_linkage(env, device.0))
+    })())
+}
+
+fn create_deferred(call: &mut Call<'_>, (device, flags, out): (Interface, u32, Output)) -> Outcome {
+    super::call((|| {
+        admit(call, device)?;
+        write(call, out, 0)?;
+        fill(call, out, |env| {
+            context::deferred::new_deferred(env, device.0, flags)
+        })
+        .map(|_| ())
+    })())
+}
+
+#[allow(clippy::type_complexity)]
+fn create_context_state(
+    call: &mut Call<'_>,
+    (device, flags, levels, count, sdk, interface, chosen, out): (
+        Interface,
+        u32,
+        Levels,
+        u32,
+        u32,
+        GuestPtr64<Iid>,
+        GuestPtr64<u32>,
+        Output,
+    ),
+) -> Outcome {
+    status((|| {
+        admit(call, device)?;
+        optional(call, out, 0u64)?;
+        let interface = read(call, interface)?;
+        let levels = if count == 0 {
+            Vec::new()
+        } else {
+            array(call, levels, count)?
+        };
+        let (selected, object) = context::deferred::create_state_op(
+            &mut call.env(),
+            device.0,
+            flags,
+            &levels,
+            sdk,
+            interface,
+            !out.is_null(),
+        )?;
+        optional(call, chosen, selected as u32)?;
+        match object {
+            Some(object) => {
+                write(call, out, u64::from(object))?;
+                Ok(0)
+            }
+            None => Ok(1),
+        }
+    })())
+}
+
+pub(in crate::d3d11::glue) fn open_shared(
+    call: &mut Call<'_>,
+    (device, shared_handle, iid, out): (Interface, Handle64, GuestPtr64<Iid>, Output),
+) -> Outcome {
+    super::call((|| {
+        admit(call, device)?;
+        write(call, out, 0)?;
+        #[cfg(feature = "gpu")]
+        {
+            let iid = read(call, iid)?;
+            let resource =
+                dxgi::shared::open_legacy(&mut call.env(), device.0, handle(shared_handle), iid)?;
+            write(call, out, u64::from(resource))
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (shared_handle, iid);
+            Err(Error::InvalidArgument)
+        }
+    })())
+}
+
+fn open_shared_nt(
+    call: &mut Call<'_>,
+    (device, shared_handle, iid, out): (Interface, Handle64, GuestPtr64<Iid>, Output),
+) -> Outcome {
+    super::call((|| {
+        admit(call, device)?;
+        write(call, out, 0)?;
+        #[cfg(feature = "gpu")]
+        {
+            let iid = read(call, iid)?;
+            let resource = dxgi::shared::open_shared_nt_op(
+                &mut call.env(),
+                device.0,
+                handle(shared_handle),
+                iid,
+            )?;
+            write(call, out, u64::from(resource))
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (shared_handle, iid);
+            Err(Error::InvalidArgument)
+        }
+    })())
+}
+
+fn open_shared_by_name(
+    call: &mut Call<'_>,
+    (device, name, access, iid, out): (Interface, GuestPtr64<u16>, u32, GuestPtr64<Iid>, Output),
+) -> Outcome {
+    super::call((|| {
+        admit(call, device)?;
+        write(call, out, 0)?;
+        #[cfg(feature = "gpu")]
+        {
+            if !dxgi::shared::valid_access(access) {
+                return Err(Error::InvalidArgument);
+            }
+            let name = read_wide_string(call, name)?;
+            let iid = read(call, iid)?;
+            let resource = dxgi::shared::open_shared_by_name_op(
+                &mut call.env(),
+                device.0,
+                &name,
+                access,
+                iid,
+            )?;
+            write(call, out, u64::from(resource))
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (name, access, iid);
+            Err(Error::InvalidArgument)
+        }
+    })())
+}
+
+#[allow(clippy::type_complexity)]
+fn resource_tiling(
+    call: &mut Call<'_>,
+    (device, _resource, tiles, packed, shape, count, _first, _tilings): (
+        Interface,
+        Interface,
+        GuestPtr64<u32>,
+        GuestPtr64<D3D11_PACKED_MIP_DESC>,
+        GuestPtr64<D3D11_TILE_SHAPE>,
+        GuestPtr64<u32>,
+        u32,
+        GuestPtr64<u32>,
+    ),
+) -> Outcome {
+    super::call((|| {
+        admit(call, device)?;
+        optional(call, tiles, 0u32)?;
+        optional(call, count, 0u32)?;
+        optional(call, packed, D3D11_PACKED_MIP_DESC::default())?;
+        optional(call, shape, D3D11_TILE_SHAPE::default())
+    })())
+}
+
+pub(in crate::d3d11::glue) fn input_layout(
     call: &mut Call<'_>,
     (device, elements, count, bytecode, size, out): (
         Interface,
@@ -346,9 +586,9 @@ fn input_layout(
 }
 
 /// The device, resource, optional description and output of a view creator.
-type ViewCall<T> = (Interface, Interface, GuestPtr64<T>, Output);
+pub(in crate::d3d11::glue) type ViewCall<T> = (Interface, Interface, GuestPtr64<T>, Output);
 
-fn view<T: Pod + Into<ViewDesc>>(
+pub(in crate::d3d11::glue) fn view<T: Pod + Into<ViewDesc>>(
     call: &mut Call<'_>,
     kind: ViewKind,
     (device, resource, desc, out): ViewCall<T>,
@@ -376,7 +616,7 @@ fn dsv(call: &mut Call<'_>, arguments: ViewCall<D3D11_DEPTH_STENCIL_VIEW_DESC>) 
     view(call, ViewKind::DepthStencil, arguments)
 }
 
-fn shader(
+pub(in crate::d3d11::glue) fn shader(
     call: &mut Call<'_>,
     stage: Stage,
     face: &str,
@@ -449,7 +689,7 @@ fn stream_output_shader(
     })())
 }
 
-fn pipeline<T: Pod>(
+pub(in crate::d3d11::glue) fn pipeline<T: Pod>(
     call: &mut Call<'_>,
     validate: impl FnOnce(T, FeatureLevel) -> Result<PipelineState, super::super::super::desc::Error>,
     (device, desc, out): (Interface, GuestPtr64<T>, Output),
@@ -462,7 +702,7 @@ fn pipeline<T: Pod>(
     })())
 }
 
-fn new_query(
+pub(in crate::d3d11::glue) fn new_query(
     call: &mut Call<'_>,
     predicate: bool,
     (device, desc, out): (Interface, GuestPtr64<D3D11_QUERY_DESC>, Output),
@@ -479,7 +719,7 @@ fn new_query(
     })())
 }
 
-fn format_support(
+pub(in crate::d3d11::glue) fn format_support(
     call: &mut Call<'_>,
     (device, format, out): (Interface, u32, GuestPtr64<u32>),
 ) -> Outcome {
@@ -490,7 +730,7 @@ fn format_support(
     })())
 }
 
-fn multisample_quality(
+pub(in crate::d3d11::glue) fn multisample_quality(
     call: &mut Call<'_>,
     (device, format, count, out): (Interface, u32, u32, GuestPtr64<u32>),
 ) -> Outcome {
@@ -508,7 +748,7 @@ fn multisample_quality1(
     })())
 }
 
-fn counter_info(
+pub(in crate::d3d11::glue) fn counter_info(
     call: &mut Call<'_>,
     (device, out): (Interface, GuestPtr64<D3D11_COUNTER_INFO>),
 ) -> Outcome {
@@ -519,7 +759,7 @@ fn counter_info(
 }
 
 /// No counter exists, so neither creating nor checking one has an output.
-fn check_counter(
+pub(in crate::d3d11::glue) fn check_counter(
     call: &mut Call<'_>,
     (device, desc): (Interface, GuestPtr64<D3D11_COUNTER_DESC>),
 ) -> Outcome {
@@ -548,19 +788,34 @@ fn feature_support(
     })())
 }
 
-fn feature_level(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn feature_level(
+    call: &mut Call<'_>,
+    (device,): (Interface,),
+) -> Outcome {
     status(report(&call.env(), device.0).map(|report| report.level as u32))
 }
-fn creation_flags(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn creation_flags(
+    call: &mut Call<'_>,
+    (device,): (Interface,),
+) -> Outcome {
     status(calls::state(&call.env(), device.0).map(|state| state.flags))
 }
-fn removed_reason(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn removed_reason(
+    call: &mut Call<'_>,
+    (device,): (Interface,),
+) -> Outcome {
     super::call(calls::removed_reason(&mut call.env(), device.0))
 }
-fn set_exception_mode(call: &mut Call<'_>, (device, flags): (Interface, u32)) -> Outcome {
+pub(in crate::d3d11::glue) fn set_exception_mode(
+    call: &mut Call<'_>,
+    (device, flags): (Interface, u32),
+) -> Outcome {
     super::call(calls::set_exception_mode(&mut call.env(), device.0, flags))
 }
-fn exception_mode(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn exception_mode(
+    call: &mut Call<'_>,
+    (device,): (Interface,),
+) -> Outcome {
     status(calls::state(&call.env(), device.0).map(|state| state.exception_mode))
 }
 

@@ -285,18 +285,27 @@ fn residency(env: &mut Env<'_>) -> Outcome {
     })())
 }
 
-fn validate_resources(env: &Env<'_>, device: u32, pointers: u32, count: u32) -> Result<(), Error> {
+pub(super) fn validate_resources_slice(
+    env: &Env<'_>,
+    device: u32,
+    resources: &[u32],
+) -> Result<(), Error> {
     let table = table(env);
     let owner = table
         .canonical(&env.sys.objects, device)
         .ok_or(Error::InvalidArgument)?;
-    for resource in array::<u32>(env, pointers, count)? {
+    for &resource in resources {
         let object = ops::object(env, table, resource)?;
         if object.device() != Some(owner) || object.resource().is_none() {
             return Err(Error::InvalidArgument);
         }
     }
     Ok(())
+}
+
+fn validate_resources(env: &Env<'_>, device: u32, pointers: u32, count: u32) -> Result<(), Error> {
+    let resources = array::<u32>(env, pointers, count)?;
+    validate_resources_slice(env, device, &resources)
 }
 
 fn offer_resources(env: &mut Env<'_>) -> Outcome {
@@ -398,8 +407,68 @@ fn get_latency(env: &mut Env<'_>) -> Outcome {
     })())
 }
 
-fn create_surface(env: &mut Env<'_>) -> Outcome {
+pub(super) fn create_surface_op(
+    env: &mut Env<'_>,
+    face: u32,
+    desc: adv_abi::types::DXGI_SURFACE_DESC,
+    count: u32,
+    usage: u32,
+) -> Result<Vec<u32>, Error> {
     use super::super::desc::{Bind, Texture};
+    let table = table(env);
+    let device = table
+        .canonical(&env.sys.objects, face)
+        .ok_or(Error::InvalidArgument)?;
+    let report = device::report(env, device)?;
+    let staging = usage & 256 != 0;
+    let bind = (if usage & 16 != 0 { Bind::SHADER } else { 0 })
+        | (if usage & 32 != 0 {
+            Bind::RENDER_TARGET
+        } else {
+            0
+        })
+        | (if usage & 1024 != 0 {
+            Bind::UNORDERED
+        } else {
+            0
+        });
+    let texture = Texture::new_2d(
+        D3D11_TEXTURE2D_DESC {
+            Width: desc.Width,
+            Height: desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: desc.Format,
+            SampleDesc: desc.SampleDesc,
+            Usage: if staging { 3 } else { 0 },
+            BindFlags: bind,
+            CPUAccessFlags: if staging { 0x20000 } else { 0 },
+            ..Default::default()
+        },
+        false,
+        report,
+    )?;
+    let mut surfaces = Vec::new();
+    for _ in 0..count {
+        let resource = match attach_resource(env, device, Resource::Texture(texture)) {
+            Ok(pointer) => pointer,
+            Err(error) => {
+                for pointer in surfaces {
+                    let released = table.release(&mut env.sys.objects, pointer);
+                    retire(env, released);
+                }
+                return Err(error.into());
+            }
+        };
+        let face = table.query(&mut env.sys.objects, resource, IID_IDXGISURFACE)?;
+        let released = table.release(&mut env.sys.objects, resource);
+        retire(env, released);
+        surfaces.push(face);
+    }
+    Ok(surfaces)
+}
+
+fn create_surface(env: &mut Env<'_>) -> Outcome {
     use adv_abi::types::DXGI_SURFACE_DESC;
     let [face, desc, count, usage, shared, out] =
         std::array::from_fn(|index| env.arg(index as u32));
@@ -408,59 +477,10 @@ fn create_surface(env: &mut Env<'_>) -> Outcome {
             return Err(Error::Dxgi(dxgi::Error::InvalidCall));
         }
         let desc: DXGI_SURFACE_DESC = read(env, desc)?;
-        let table = table(env);
-        let device = table
-            .canonical(&env.sys.objects, face)
-            .ok_or(Error::InvalidArgument)?;
-        let report = device::report(env, device)?;
-        let staging = usage & 256 != 0;
-        let bind = (if usage & 16 != 0 { Bind::SHADER } else { 0 })
-            | (if usage & 32 != 0 {
-                Bind::RENDER_TARGET
-            } else {
-                0
-            })
-            | (if usage & 1024 != 0 {
-                Bind::UNORDERED
-            } else {
-                0
-            });
-        let texture = Texture::new_2d(
-            D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: desc.Format,
-                SampleDesc: desc.SampleDesc,
-                Usage: if staging { 3 } else { 0 },
-                BindFlags: bind,
-                CPUAccessFlags: if staging { 0x20000 } else { 0 },
-                ..Default::default()
-            },
-            false,
-            report,
-        )?;
         let bytes = count.checked_mul(4).ok_or(Error::InvalidArgument)?;
         adv_abi::guest::check_range(env.cpu, out, bytes, Prot::WRITE)
             .map_err(|_| Error::InvalidArgument)?;
-        let mut surfaces = Vec::new();
-        for _ in 0..count {
-            let resource = match attach_resource(env, device, Resource::Texture(texture)) {
-                Ok(pointer) => pointer,
-                Err(error) => {
-                    for pointer in surfaces {
-                        let released = table.release(&mut env.sys.objects, pointer);
-                        retire(env, released);
-                    }
-                    return Err(error.into());
-                }
-            };
-            let face = table.query(&mut env.sys.objects, resource, IID_IDXGISURFACE)?;
-            let released = table.release(&mut env.sys.objects, resource);
-            retire(env, released);
-            surfaces.push(face);
-        }
+        let surfaces = create_surface_op(env, face, desc, count, usage)?;
         env.cpu
             .write(out, bytemuck::cast_slice(&surfaces))
             .map_err(|_| Error::InvalidArgument)
@@ -967,6 +987,6 @@ fn release_dc(env: &mut Env<'_>) -> Outcome {
 }
 
 #[cfg(feature = "gpu")]
-mod dc;
+pub(super) mod dc;
 #[cfg(feature = "gpu")]
 pub(super) mod shared;

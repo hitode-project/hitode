@@ -15,7 +15,7 @@ struct NtHandle {
     name: Option<Vec<u16>>,
 }
 
-pub(super) fn legacy_handle(env: &mut Env<'_>, pointer: u32) -> Result<u32, Error> {
+pub(in crate::d3d11::glue) fn legacy_handle(env: &mut Env<'_>, pointer: u32) -> Result<u32, Error> {
     Ok(share(env, pointer)?.handle)
 }
 
@@ -115,8 +115,51 @@ fn name(env: &Env<'_>, address: u32) -> Result<Vec<u16>, Error> {
     Err(Error::InvalidArgument)
 }
 
-fn valid_access(access: u32) -> bool {
+pub(in crate::d3d11::glue) fn valid_access(access: u32) -> bool {
     access != 0 && access & !(READ | WRITE) == 0
+}
+
+pub(in crate::d3d11::glue) fn create_shared_handle_op(
+    env: &mut Env<'_>,
+    resource: u32,
+    inherit: u32,
+    access: u32,
+    name: Option<Vec<u16>>,
+) -> Result<u32, Error> {
+    if !valid_access(access) {
+        return Err(Error::InvalidArgument);
+    }
+    let description = ops::object(env, table(env), resource)?
+        .resource()
+        .ok_or(Error::InvalidArgument)?;
+    if !description.misc().contains(Misc::SHARED_NTHANDLE) {
+        return Err(Error::InvalidArgument);
+    }
+    let shared = share(env, resource)?;
+    let mut keyed = shared.keyed.lock().unwrap();
+    if keyed.nt_created {
+        return Err(dxgi::Error::InvalidCall.into());
+    }
+    if let Some(name) = &name
+        && env
+            .sys
+            .objects
+            .hosts::<NtHandle>()
+            .any(|(_, entry)| entry.name.as_ref() == Some(name))
+    {
+        return Err(dxgi::Error::NameAlreadyExists.into());
+    }
+    let handle = env.sys.objects.insert_host(NtHandle {
+        shared: shared.clone(),
+        access,
+        name,
+    });
+    if handle == 0 {
+        return Err(ObjectError::Exhausted.into());
+    }
+    env.sys.objects.set_handle_flags(handle, 1, inherit);
+    keyed.nt_created = true;
+    Ok(handle)
 }
 
 pub(super) fn create_shared_handle(env: &mut Env<'_>) -> Outcome {
@@ -126,10 +169,6 @@ pub(super) fn create_shared_handle(env: &mut Env<'_>) -> Outcome {
         if !valid_access(access) {
             return Err(Error::InvalidArgument);
         }
-        let description = ops::object(env, table(env), resource)?.resource().unwrap();
-        if !description.misc().contains(Misc::SHARED_NTHANDLE) {
-            return Err(Error::InvalidArgument);
-        }
         let inherit = if attributes == 0 {
             0
         } else {
@@ -137,49 +176,58 @@ pub(super) fn create_shared_handle(env: &mut Env<'_>) -> Outcome {
             u32::from(attributes.bInheritHandle != 0)
         };
         let name = (name_ptr != 0).then(|| name(env, name_ptr)).transpose()?;
-        let shared = share(env, resource)?;
-        let mut keyed = shared.keyed.lock().unwrap();
-        if keyed.nt_created {
-            return Err(dxgi::Error::InvalidCall.into());
-        }
-        if let Some(name) = &name
-            && env
-                .sys
-                .objects
-                .hosts::<NtHandle>()
-                .any(|(_, entry)| entry.name.as_ref() == Some(name))
-        {
-            return Err(dxgi::Error::NameAlreadyExists.into());
-        }
-        let handle = env.sys.objects.insert_host(NtHandle {
-            shared: shared.clone(),
-            access,
-            name,
-        });
-        if handle == 0 {
-            return Err(ObjectError::Exhausted.into());
-        }
-        env.sys.objects.set_handle_flags(handle, 1, inherit);
-        keyed.nt_created = true;
+        let handle = create_shared_handle_op(env, resource, inherit, access, name)?;
         write(env, out, handle)
     })())
+}
+
+pub(in crate::d3d11::glue) fn open_shared_nt_op(
+    env: &mut Env<'_>,
+    device: u32,
+    handle: u32,
+    iid: Iid,
+) -> Result<u32, Error> {
+    let shared = env
+        .sys
+        .objects
+        .host::<NtHandle>(handle)
+        .ok_or(Error::InvalidArgument)?
+        .shared
+        .clone();
+    open(env, device, shared, iid)
 }
 
 pub(in crate::d3d11::glue) fn open_shared_nt(env: &mut Env<'_>) -> Outcome {
     let [device, handle, iid, out] = std::array::from_fn(|i| env.arg(i as u32));
     call((|| {
         write(env, out, 0u32)?;
-        let shared = env
-            .sys
-            .objects
-            .host::<NtHandle>(handle)
-            .ok_or(Error::InvalidArgument)?
-            .shared
-            .clone();
         let iid = read(env, iid)?;
-        let resource = open(env, device, shared, iid)?;
+        let resource = open_shared_nt_op(env, device, handle, iid)?;
         write(env, out, resource)
     })())
+}
+
+pub(in crate::d3d11::glue) fn open_shared_by_name_op(
+    env: &mut Env<'_>,
+    device: u32,
+    name: &[u16],
+    access: u32,
+    iid: Iid,
+) -> Result<u32, Error> {
+    if !valid_access(access) {
+        return Err(Error::InvalidArgument);
+    }
+    let entry = env
+        .sys
+        .objects
+        .hosts::<NtHandle>()
+        .find_map(|(_, entry)| (entry.name.as_deref() == Some(name)).then_some(entry))
+        .ok_or(dxgi::Error::NotFound)?;
+    if access & !entry.access != 0 {
+        return Err(dxgi::Error::AccessDenied.into());
+    }
+    let shared = entry.shared.clone();
+    open(env, device, shared, iid)
 }
 
 pub(in crate::d3d11::glue) fn open_shared_by_name(env: &mut Env<'_>) -> Outcome {
@@ -190,18 +238,8 @@ pub(in crate::d3d11::glue) fn open_shared_by_name(env: &mut Env<'_>) -> Outcome 
             return Err(Error::InvalidArgument);
         }
         let name = name(env, name_ptr)?;
-        let entry = env
-            .sys
-            .objects
-            .hosts::<NtHandle>()
-            .find_map(|(_, entry)| (entry.name.as_ref() == Some(&name)).then_some(entry))
-            .ok_or(dxgi::Error::NotFound)?;
-        if access & !entry.access != 0 {
-            return Err(dxgi::Error::AccessDenied.into());
-        }
-        let shared = entry.shared.clone();
         let iid = read(env, iid)?;
-        let resource = open(env, device, shared, iid)?;
+        let resource = open_shared_by_name_op(env, device, &name, access, iid)?;
         write(env, out, resource)
     })())
 }
@@ -210,14 +248,24 @@ fn key(env: &Env<'_>) -> u64 {
     u64::from(env.arg(1)) | (u64::from(env.arg(2)) << 32)
 }
 
-pub(super) fn acquire_sync(env: &mut Env<'_>) -> Outcome {
-    let (pointer, key, ms) = (env.arg(0), key(env), env.arg(3));
-    let pointer = table(env).canonical(&env.sys.objects, pointer).unwrap();
+pub(in crate::d3d11::glue) fn acquire_sync_op(
+    env: &mut Env<'_>,
+    pointer: u32,
+    key: u64,
+    ms: u32,
+) -> Outcome {
+    let Some(pointer) = table(env).canonical(&env.sys.objects, pointer) else {
+        return Outcome::Return(Error::InvalidArgument.hresult());
+    };
     let deadline = (ms != u32::MAX).then(|| env.sys.clock.now_us() + u64::from(ms) * 1000);
     match share(env, pointer) {
         Ok(shared) => acquire(env, shared, pointer, key, deadline),
         Err(error) => Outcome::Return(error.hresult()),
     }
+}
+
+pub(super) fn acquire_sync(env: &mut Env<'_>) -> Outcome {
+    acquire_sync_op(env, env.arg(0), key(env), env.arg(3))
 }
 
 fn acquire(
@@ -265,10 +313,15 @@ fn acquire(
     })
 }
 
-pub(super) fn release_sync(env: &mut Env<'_>) -> Outcome {
-    let (pointer, key) = (env.arg(0), key(env));
+pub(in crate::d3d11::glue) fn release_sync_op(
+    env: &mut Env<'_>,
+    pointer: u32,
+    key: u64,
+) -> Outcome {
     let table = table(env);
-    let pointer = table.canonical(&env.sys.objects, pointer).unwrap();
+    let Some(pointer) = table.canonical(&env.sys.objects, pointer) else {
+        return Outcome::Return(Error::InvalidArgument.hresult());
+    };
     let shared = table
         .get(&env.sys.objects, pointer)
         .unwrap()
@@ -293,4 +346,8 @@ pub(super) fn release_sync(env: &mut Env<'_>) -> Outcome {
         env.sys.reset_event(event);
     }
     Outcome::Return(0)
+}
+
+pub(super) fn release_sync(env: &mut Env<'_>) -> Outcome {
+    release_sync_op(env, env.arg(0), key(env))
 }

@@ -260,17 +260,24 @@ pub(super) use deferred::list_flags;
 
 // The GPU paths run inside a context method, whose receiver is their context.
 
+pub(super) fn current_id(env: &Env<'_>) -> u32 {
+    env.ext
+        .get::<State>()
+        .current_context
+        .unwrap_or_else(|| env.arg(0))
+}
+
 pub(super) fn groups<'a>(env: &'a Env<'_>) -> Result<&'a Snapshot, Error> {
-    bindings::groups(env, env.arg(0))
+    bindings::groups(env, current_id(env))
 }
 
 #[cfg(feature = "gpu")]
 pub(super) fn owner(env: &Env<'_>) -> Result<u32, Error> {
-    bindings::owner(env, env.arg(0))
+    bindings::owner(env, current_id(env))
 }
 
 pub(super) fn owned<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Object> {
-    bindings::owned(env, env.arg(0), pointer)
+    bindings::owned(env, current_id(env), pointer)
 }
 
 /// Whether `context` is one whose calls are recorded.
@@ -294,7 +301,7 @@ pub(super) fn recorded_mapping<'a>(
 }
 
 fn is_deferred(env: &Env<'_>) -> bool {
-    deferred::current(env, env.arg(0)).is_some()
+    deferred::current(env, current_id(env)).is_some()
 }
 
 fn range(first: u32, count: u32, limit: usize) -> Result<Range<usize>, Error> {

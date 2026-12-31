@@ -874,6 +874,6 @@ pub(super) fn resource_flags_11(flags: u32) -> u32 {
     (flags & !0x30) | ((flags & 0x30) << 4)
 }
 
-fn resource_flags_10(flags: u32) -> u32 {
+pub(super) fn resource_flags_10(flags: u32) -> u32 {
     (flags & 7) | ((flags & 0x300) >> 4)
 }

@@ -19,7 +19,13 @@ fn query_slot(gpu: &Gpu, kind: QueryKind, count: u32) -> Result<QuerySlot, Error
 }
 
 pub(in crate::d3d11::glue) fn begin_query(env: &mut Env<'_>) -> Result<(), Error> {
-    let pointer = env.arg(1);
+    begin_query_args(env, env.arg(1))
+}
+
+pub(in crate::d3d11::glue) fn begin_query_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+) -> Result<(), Error> {
     let query = context::owned(env, pointer)
         .and_then(Object::query)
         .ok_or(Error::InvalidArgument)?;
@@ -37,7 +43,10 @@ pub(in crate::d3d11::glue) fn begin_query(env: &mut Env<'_>) -> Result<(), Error
 }
 
 pub(in crate::d3d11::glue) fn end_query(env: &mut Env<'_>) -> Result<(), Error> {
-    let pointer = env.arg(1);
+    end_query_args(env, env.arg(1))
+}
+
+pub(in crate::d3d11::glue) fn end_query_args(env: &mut Env<'_>, pointer: u32) -> Result<(), Error> {
     let query = context::owned(env, pointer)
         .and_then(Object::query)
         .ok_or(Error::InvalidArgument)?;
@@ -261,10 +270,29 @@ pub(in crate::d3d11::glue) fn end_query(env: &mut Env<'_>) -> Result<(), Error> 
 
 pub(in crate::d3d11::glue) fn get_data(env: &mut Env<'_>) -> Result<u32, Error> {
     let (pointer, output, size, flags) = (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    let (status, bytes) = get_data_args(env, pointer, output != 0, size, flags)?;
+    if let Some(bytes) = bytes {
+        env.cpu
+            .write(output, &bytes)
+            .map_err(|_| Error::InvalidArgument)?;
+    }
+    Ok(status)
+}
+
+pub(in crate::d3d11::glue) fn get_data_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    wants_output: bool,
+    size: u32,
+    flags: u32,
+) -> Result<(u32, Option<Vec<u8>>), Error> {
     let query = context::owned(env, pointer)
         .and_then(Object::query)
         .ok_or(Error::InvalidArgument)?;
-    if flags & !1 != 0 || (output != 0 && size != query.kind.size()) || (output == 0 && size != 0) {
+    if flags & !1 != 0
+        || (wants_output && size != query.kind.size())
+        || (!wants_output && size != 0)
+    {
         return Err(Error::InvalidArgument);
     }
     let kind = query.kind;
@@ -277,12 +305,12 @@ pub(in crate::d3d11::glue) fn get_data(env: &mut Env<'_>) -> Result<u32, Error> 
         .result
         .as_mut()
     else {
-        return Ok(1);
+        return Ok((1, None));
     };
     if let Some(completion) = &result.completion {
         match completion.try_recv() {
             Ok(()) => result.completion = None,
-            Err(TryRecvError::Empty) => return Ok(1),
+            Err(TryRecvError::Empty) => return Ok((1, None)),
             Err(TryRecvError::Disconnected) => return Err(Error::Device),
         }
     }
@@ -320,20 +348,16 @@ pub(in crate::d3d11::glue) fn get_data(env: &mut Env<'_>) -> Result<u32, Error> 
         }
     }
 
-    if output != 0 {
+    let bytes = if wants_output {
         if matches!(kind, Kind::OcclusionPredicate | Kind::StreamOverflow(_)) {
-            let value = u32::from(result.words[0] != 0);
-            write(env, output, value)?;
+            Some(u32::from(result.words[0] != 0).to_le_bytes().to_vec())
         } else {
-            env.cpu
-                .write(
-                    output,
-                    &bytemuck::cast_slice(&result.words)[..size as usize],
-                )
-                .map_err(|_| Error::InvalidArgument)?;
+            Some(bytemuck::cast_slice(&result.words)[..size as usize].to_vec())
         }
-    }
-    Ok(0)
+    } else {
+        None
+    };
+    Ok((0, bytes))
 }
 
 pub(super) fn draw_slots(

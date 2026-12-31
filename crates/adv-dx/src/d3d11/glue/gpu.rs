@@ -25,10 +25,14 @@ use adv_machine::{
     text_records::{Map, MoveKind, Plane, Store},
 };
 pub(super) use draw::{
-    dispatch, dispatch_indirect, draw, draw_auto, draw_indexed, draw_indexed_indirect,
-    draw_indexed_instanced, draw_indirect, draw_instanced,
+    dispatch, dispatch_args, dispatch_indirect, dispatch_indirect_args, draw, draw_args, draw_auto,
+    draw_indexed, draw_indexed_args, draw_indexed_indirect, draw_indexed_indirect_args,
+    draw_indexed_instanced, draw_indexed_instanced_args, draw_indirect, draw_indirect_args,
+    draw_instanced, draw_instanced_args,
 };
-pub(super) use queries::{begin_query, end_query, get_data};
+pub(super) use queries::{
+    begin_query, begin_query_args, end_query, end_query_args, get_data, get_data_args,
+};
 use std::sync::{Arc, mpsc::TryRecvError};
 
 pub(super) struct Execution {
@@ -1128,7 +1132,7 @@ struct Location {
 
 impl Location {
     fn new(env: &Env<'_>, pointer: u32, subresource: u32) -> Result<Self, Error> {
-        Self::of(env, env.arg(0), (pointer, subresource))
+        Self::of(env, context::current_id(env), (pointer, subresource))
     }
 
     /// [`Self::new`] for a caller that holds its context as a value.
@@ -1461,10 +1465,17 @@ fn submit_copy(
 }
 
 pub(super) fn copy_resource(env: &mut Env<'_>) -> Result<(), Error> {
+    copy_resource_args(env, env.arg(1), env.arg(2))
+}
+
+pub(super) fn copy_resource_args(
+    env: &mut Env<'_>,
+    destination: u32,
+    source: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (destination, source) = (env.arg(1), env.arg(2));
     if description(env, source)?.subresources() != description(env, destination)?.subresources() {
         return Err(Error::InvalidArgument);
     }
@@ -1616,15 +1627,34 @@ pub(super) fn copy_region(env: &mut Env<'_>) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let destination = Location::new(env, env.arg(1), env.arg(2))?;
-    let at = [env.arg(3), env.arg(4), env.arg(5)];
-    let source = Location::new(env, env.arg(6), env.arg(7))?;
     let area = env.arg(8);
-    let (origin, size) = if area == 0 {
-        ([0; 3], source.extent())
-    } else {
-        box_extent(read(env, area)?)
-    };
+    let area = (area != 0).then(|| read(env, area)).transpose()?;
+    copy_region_args(
+        env,
+        env.arg(1),
+        env.arg(2),
+        [env.arg(3), env.arg(4), env.arg(5)],
+        env.arg(6),
+        env.arg(7),
+        area,
+    )
+}
+
+pub(super) fn copy_region_args(
+    env: &mut Env<'_>,
+    dst: u32,
+    dst_sub: u32,
+    at: [u32; 3],
+    src: u32,
+    src_sub: u32,
+    area: Option<D3D11_BOX>,
+) -> Result<(), Error> {
+    if null_device(env)? {
+        return Ok(());
+    }
+    let destination = Location::new(env, dst, dst_sub)?;
+    let source = Location::new(env, src, src_sub)?;
+    let (origin, size) = area.map_or(([0; 3], source.extent()), box_extent);
     submit_copy(env, source, destination, origin, at, size)?;
     note_copy(env, source, destination, origin, at, size);
     Ok(())
@@ -1984,6 +2014,17 @@ pub(super) fn clear_color(env: &mut Env<'_>) -> Result<(), Error> {
         return Ok(());
     }
     let (pointer, value) = (env.arg(1), read::<[f32; 4]>(env, env.arg(2))?);
+    clear_color_args(env, pointer, value)
+}
+
+pub(super) fn clear_color_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    value: [f32; 4],
+) -> Result<(), Error> {
+    if null_device(env)? {
+        return Ok(());
+    }
     let (view, key) = image_view(env, pointer, ViewKind::RenderTarget)?;
     let extent = view_rect(&view);
     for view in clear_slices(env, pointer, view)? {
@@ -2009,10 +2050,19 @@ fn clear_slices(env: &Env<'_>, pointer: u32, view: ImageView) -> Result<Vec<Imag
 }
 
 pub(super) fn clear_depth(env: &mut Env<'_>) -> Result<(), Error> {
+    clear_depth_args(env, env.arg(1), env.arg(2), env.arg(3), env.arg(4))
+}
+
+pub(super) fn clear_depth_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    flags: u32,
+    depth: u32,
+    stencil: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (pointer, flags, depth, stencil) = (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
     let (view, key) = image_view(env, pointer, ViewKind::DepthStencil)?;
     let extent = view_rect(&view);
     for view in clear_slices(env, pointer, view)? {
@@ -2053,15 +2103,32 @@ fn resolve_view(
 }
 
 pub(super) fn resolve(env: &mut Env<'_>) -> Result<(), Error> {
+    resolve_args(
+        env,
+        env.arg(1),
+        env.arg(2),
+        env.arg(3),
+        env.arg(4),
+        env.arg(5),
+    )
+}
+
+pub(super) fn resolve_args(
+    env: &mut Env<'_>,
+    dst: u32,
+    dst_sub: u32,
+    src: u32,
+    src_sub: u32,
+    dxgi: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let dest = Location::new(env, env.arg(1), env.arg(2))?;
+    let dest = Location::new(env, dst, dst_sub)?;
     if dest.resource.usage() != Usage::Default {
         return Err(Error::InvalidArgument);
     }
-    let source = Location::new(env, env.arg(3), env.arg(4))?;
-    let dxgi = env.arg(5);
+    let source = Location::new(env, src, src_sub)?;
     let format = resource::backing_format(execution(env.ext)?.gpu.device().caps(), dxgi)
         .ok_or(Error::InvalidArgument)?;
     let source_view = resolve_view(env, source, format)?;
@@ -2105,10 +2172,13 @@ pub(super) fn resolve(env: &mut Env<'_>) -> Result<(), Error> {
 }
 
 pub(super) fn generate_mips(env: &mut Env<'_>) -> Result<(), Error> {
+    generate_mips_args(env, env.arg(1))
+}
+
+pub(super) fn generate_mips_args(env: &mut Env<'_>, pointer: u32) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let pointer = env.arg(1);
     let (mut view, key) = image_view(env, pointer, ViewKind::ShaderResource)?;
     let format = view.format();
     if resource::image_filter_needed(execution(env.ext)?.gpu.device().caps(), format) {
@@ -2220,6 +2290,18 @@ fn clear_uav(env: &mut Env<'_>, integer: bool) -> Result<(), Error> {
         return Ok(());
     }
     let (pointer, raw) = (env.arg(1), read::<[u32; 4]>(env, env.arg(2))?);
+    clear_uav_args(env, pointer, raw, integer)
+}
+
+pub(super) fn clear_uav_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    raw: [u32; 4],
+    integer: bool,
+) -> Result<(), Error> {
+    if null_device(env)? {
+        return Ok(());
+    }
     let (pointer, view) = context::owned(env, pointer)
         .and_then(Object::view)
         .ok_or(Error::InvalidArgument)?;
@@ -2479,7 +2561,25 @@ pub(super) fn clear_view(env: &mut Env<'_>) -> Result<(), Error> {
         return Ok(());
     }
     let (pointer, value, rectangles, count) = (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
-    let value = read::<[f32; 4]>(env, value)?.map(f64::from);
+    let value = read::<[f32; 4]>(env, value)?;
+    let rects = if count == 0 {
+        Vec::new()
+    } else {
+        array::<RECT>(env, rectangles, count)?
+    };
+    clear_view_args(env, pointer, value, &rects)
+}
+
+pub(super) fn clear_view_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    value: [f32; 4],
+    rects: &[RECT],
+) -> Result<(), Error> {
+    if null_device(env)? {
+        return Ok(());
+    }
+    let value = value.map(f64::from);
     let kind = context::owned(env, pointer)
         .and_then(Object::view)
         .map(|(_, view)| view.kind())
@@ -2489,11 +2589,12 @@ pub(super) fn clear_view(env: &mut Env<'_>) -> Result<(), Error> {
     }
     let (view, key) = image_view(env, pointer, kind)?;
     let extent = view_rect(&view);
-    let rectangles = if count == 0 {
+    let rectangles = if rects.is_empty() {
         vec![extent]
     } else {
-        array::<RECT>(env, rectangles, count)?
-            .into_iter()
+        rects
+            .iter()
+            .copied()
             .map(|rect| {
                 let left = rect.left.max(0);
                 let top = rect.top.max(0);
@@ -2641,10 +2742,18 @@ pub(super) fn reset_counter_values(
 }
 
 pub(super) fn copy_structure_count(env: &mut Env<'_>) -> Result<(), Error> {
+    copy_structure_count_args(env, env.arg(1), env.arg(2), env.arg(3))
+}
+
+pub(super) fn copy_structure_count_args(
+    env: &mut Env<'_>,
+    destination: u32,
+    offset: u32,
+    view: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (destination, offset, view) = (env.arg(1), env.arg(2), env.arg(3));
     if !context::owned(env, view)
         .and_then(Object::view)
         .is_some_and(|(_, view)| view.has_counter())
@@ -2655,7 +2764,7 @@ pub(super) fn copy_structure_count(env: &mut Env<'_>) -> Result<(), Error> {
     let Resource::Buffer(buffer) = desc else {
         return Err(Error::InvalidArgument);
     };
-    if offset % 4 != 0
+    if !offset.is_multiple_of(4)
         || offset.checked_add(4).is_none_or(|end| end > buffer.size())
         || desc.usage() == Usage::Immutable
     {

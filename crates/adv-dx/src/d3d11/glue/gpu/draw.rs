@@ -144,52 +144,93 @@ impl DrawParameters {
 }
 
 pub(in crate::d3d11::glue) fn draw(env: &mut Env<'_>) -> Result<(), Error> {
-    render(
-        env,
-        false,
-        DrawRange::direct(env.arg(1), env.arg(2), 1, 0, 0)?,
-    )
+    draw_args(env, env.arg(1), env.arg(2))
+}
+pub(in crate::d3d11::glue) fn draw_args(
+    env: &mut Env<'_>,
+    vertices: u32,
+    start: u32,
+) -> Result<(), Error> {
+    render(env, false, DrawRange::direct(vertices, start, 1, 0, 0)?)
 }
 pub(in crate::d3d11::glue) fn draw_indexed(env: &mut Env<'_>) -> Result<(), Error> {
-    render(
-        env,
-        true,
-        DrawRange::direct(env.arg(1), env.arg(2), 1, 0, env.arg(3) as i32)?,
-    )
+    draw_indexed_args(env, env.arg(1), env.arg(2), env.arg(3) as i32)
+}
+pub(in crate::d3d11::glue) fn draw_indexed_args(
+    env: &mut Env<'_>,
+    count: u32,
+    start: u32,
+    base: i32,
+) -> Result<(), Error> {
+    render(env, true, DrawRange::direct(count, start, 1, 0, base)?)
 }
 pub(in crate::d3d11::glue) fn draw_instanced(env: &mut Env<'_>) -> Result<(), Error> {
+    draw_instanced_args(env, env.arg(1), env.arg(2), env.arg(3), env.arg(4))
+}
+pub(in crate::d3d11::glue) fn draw_instanced_args(
+    env: &mut Env<'_>,
+    vertices: u32,
+    instances: u32,
+    start_vertex: u32,
+    start_instance: u32,
+) -> Result<(), Error> {
     render(
         env,
         false,
-        DrawRange::direct(env.arg(1), env.arg(3), env.arg(2), env.arg(4), 0)?,
+        DrawRange::direct(vertices, start_vertex, instances, start_instance, 0)?,
     )
 }
 pub(in crate::d3d11::glue) fn draw_indexed_instanced(env: &mut Env<'_>) -> Result<(), Error> {
+    draw_indexed_instanced_args(
+        env,
+        env.arg(1),
+        env.arg(2),
+        env.arg(3),
+        env.arg(4) as i32,
+        env.arg(5),
+    )
+}
+pub(in crate::d3d11::glue) fn draw_indexed_instanced_args(
+    env: &mut Env<'_>,
+    count: u32,
+    instances: u32,
+    start_index: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) -> Result<(), Error> {
     render(
         env,
         true,
-        DrawRange::direct(
-            env.arg(1),
-            env.arg(3),
-            env.arg(2),
-            env.arg(5),
-            env.arg(4) as i32,
-        )?,
+        DrawRange::direct(count, start_index, instances, start_instance, base_vertex)?,
     )
 }
 
 pub(in crate::d3d11::glue) fn draw_indirect(env: &mut Env<'_>) -> Result<(), Error> {
+    draw_indirect_args(env, env.arg(1), env.arg(2))
+}
+pub(in crate::d3d11::glue) fn draw_indirect_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    offset: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (args, resource) = indirect(env, 16)?;
+    let (args, resource) = indirect(env, pointer, offset, 16)?;
     render(env, false, DrawRange::Indirect(args, resource, None))
 }
 pub(in crate::d3d11::glue) fn draw_indexed_indirect(env: &mut Env<'_>) -> Result<(), Error> {
+    draw_indexed_indirect_args(env, env.arg(1), env.arg(2))
+}
+pub(in crate::d3d11::glue) fn draw_indexed_indirect_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    offset: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (args, resource) = indirect(env, 20)?;
+    let (args, resource) = indirect(env, pointer, offset, 20)?;
     render(env, true, DrawRange::Indirect(args, resource, None))
 }
 
@@ -242,13 +283,17 @@ pub(in crate::d3d11::glue) fn draw_auto(env: &mut Env<'_>) -> Result<(), Error> 
     )
 }
 
-fn indirect(env: &mut Env<'_>, length: u32) -> Result<(BufferRange, ResourceKey), Error> {
-    let (pointer, offset) = (env.arg(1), env.arg(2));
+fn indirect(
+    env: &mut Env<'_>,
+    pointer: u32,
+    offset: u32,
+    length: u32,
+) -> Result<(BufferRange, ResourceKey), Error> {
     let desc = description(env, pointer)?;
     let Resource::Buffer(buffer) = desc else {
         return Err(Error::InvalidArgument);
     };
-    if offset % 4 != 0
+    if !offset.is_multiple_of(4)
         || offset
             .checked_add(length)
             .is_none_or(|end| end > buffer.size())
@@ -2720,17 +2765,28 @@ fn shader_error(error: crate::shader::ir::Error) -> Error {
 }
 
 pub(in crate::d3d11::glue) fn dispatch(env: &mut Env<'_>) -> Result<(), Error> {
-    compute(
-        env,
-        DispatchArguments::Direct([env.arg(1), env.arg(2), env.arg(3)]),
-        None,
-    )
+    dispatch_args(env, env.arg(1), env.arg(2), env.arg(3))
+}
+pub(in crate::d3d11::glue) fn dispatch_args(
+    env: &mut Env<'_>,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> Result<(), Error> {
+    compute(env, DispatchArguments::Direct([x, y, z]), None)
 }
 pub(in crate::d3d11::glue) fn dispatch_indirect(env: &mut Env<'_>) -> Result<(), Error> {
+    dispatch_indirect_args(env, env.arg(1), env.arg(2))
+}
+pub(in crate::d3d11::glue) fn dispatch_indirect_args(
+    env: &mut Env<'_>,
+    pointer: u32,
+    offset: u32,
+) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
-    let (arguments, resource) = indirect(env, 12)?;
+    let (arguments, resource) = indirect(env, pointer, offset, 12)?;
     compute(env, DispatchArguments::Indirect(arguments), Some(resource))
 }
 

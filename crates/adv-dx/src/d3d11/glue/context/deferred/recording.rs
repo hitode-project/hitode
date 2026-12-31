@@ -116,6 +116,82 @@ pub(in crate::d3d11::glue::context) fn record(
     Ok(())
 }
 
+/// Record a native Win64 deferred-context command with pre-decoded arguments
+/// and captured pointer payloads.
+pub(in crate::d3d11::glue::context) fn record_args(
+    env: &mut Env<'_>,
+    context: u32,
+    method: &str,
+    binding_name: &str,
+    arguments: Vec<u32>,
+    data: Vec<(usize, Vec<u8>)>,
+) -> Result<(), Error> {
+    if method == "flush" {
+        return Ok(());
+    }
+    let binding = env
+        .sys
+        .thunks
+        .published_index(DLL, binding_name)
+        .ok_or(Error::InvalidArgument)?;
+    let mut command = Command {
+        binding,
+        arguments: arguments.into(),
+        data,
+        state: None,
+    };
+    let mut references = BTreeSet::new();
+    let objects: &[usize] = match method {
+        "copy_region" => &[1, 6],
+        "copy_resource" => &[1, 2],
+        "resolve" | "copy_structure_count" => &[1, 3],
+        "clear_color"
+        | "clear_uav_uint"
+        | "clear_uav_float"
+        | "clear_view"
+        | "clear_depth"
+        | "generate_mips"
+        | "begin_query"
+        | "end_query"
+        | "set_min_lod"
+        | "draw_indirect"
+        | "draw_indexed_indirect"
+        | "dispatch_indirect" => &[1],
+        _ => &[],
+    };
+    for &slot in objects {
+        let pointer = command.arguments[slot];
+        owned(env, context, pointer).ok_or(Error::InvalidArgument)?;
+        references.insert(pointer);
+    }
+    if matches!(method, "begin_query" | "end_query") {
+        let pointer = command.arguments[1];
+        let query = owned(env, context, pointer)
+            .and_then(Object::query)
+            .ok_or(Error::InvalidArgument)?;
+        let begin = method == "begin_query";
+        let range = !matches!(
+            query.kind,
+            crate::d3d11::object::query::Kind::Event | crate::d3d11::object::query::Kind::Timestamp
+        );
+        let recording = recording_mut(env, context);
+        recording.queries.insert(pointer);
+        if begin && range {
+            recording.open_queries.insert(pointer);
+        } else if !begin {
+            recording.open_queries.remove(&pointer);
+        }
+    }
+    if method.starts_with("draw") || method.starts_with("dispatch") {
+        command.state = Some(state(env, context)?.snapshot());
+    }
+    retain(env, context, references)?;
+    recording_mut(env, context)
+        .list
+        .push(Operation::Call(command));
+    Ok(())
+}
+
 /// Record the UpdateSubresource of the current thunk with pixels read already,
 /// whose rows and slices follow each other.
 pub(in crate::d3d11::glue::context) fn record_update(
@@ -286,7 +362,10 @@ pub(in crate::d3d11::glue::context) fn retain_binding(
     Ok(())
 }
 
-pub(super) fn retain_current_bindings(env: &mut Env<'_>, context: u32) -> Result<(), Error> {
+pub(in crate::d3d11::glue::context) fn retain_current_bindings(
+    env: &mut Env<'_>,
+    context: u32,
+) -> Result<(), Error> {
     let mut references = BTreeSet::new();
     groups(env, context)?.for_each_binding(|pointer| {
         references.insert(pointer);

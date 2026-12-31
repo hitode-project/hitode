@@ -14,7 +14,7 @@ use adv_abi::types::{
 use context::deferred::{create_deferred, create_state};
 use std::sync::Arc;
 
-mod calls;
+pub(super) mod calls;
 pub(super) mod win64;
 use calls::Created;
 pub(super) use calls::Source;
