@@ -178,8 +178,8 @@ pub fn cpuid(leaf: u32, _subleaf: u32) -> [u32; 4] {
 
 /// CPUID result for the AMD64 scalar interpreter, in EAX, EBX,
 /// ECX, EDX order. Reported features match implemented paths only: one logical
-/// processor, FPU, TSC, CX8, CMOV, FXSR, SSE, SSE2, SSSE3, SSE4.1, SSE4.2,
-/// POPCNT, LZCNT, BMI1, NX and long mode. MMX, AVX, XSAVE, SYSCALL and RDTSCP stay
+/// processor, FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2, SSSE3, SSE4.1, SSE4.2,
+/// POPCNT, LZCNT, BMI1, NX and long mode. AVX, XSAVE, SYSCALL and RDTSCP stay
 /// clear because those paths are absent or incomplete. SSE3 stays clear: only
 /// horizontal add/sub forms exist so far.
 pub fn cpuid_amd64(leaf: u32, subleaf: u32) -> [u32; 4] {
@@ -196,8 +196,15 @@ pub fn cpuid_amd64(leaf: u32, subleaf: u32) -> [u32; 4] {
             1 << 16,
             // ECX: SSSE3, SSE4.1, SSE4.2, POPCNT
             (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23),
-            // EDX: FPU, TSC, CX8, CMOV, FXSR, SSE, SSE2
-            (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 24) | (1 << 25) | (1 << 26),
+            // EDX: FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2
+            (1 << 0)
+                | (1 << 4)
+                | (1 << 8)
+                | (1 << 15)
+                | (1 << 23)
+                | (1 << 24)
+                | (1 << 25)
+                | (1 << 26),
         ],
         // EBX: BMI1, FDP_EXCPTN_ONLY and deprecated FPU CS/DS selectors.
         7 if subleaf == 0 => [0, (1 << 3) | (1 << 6) | (1 << 13), 0, 0],

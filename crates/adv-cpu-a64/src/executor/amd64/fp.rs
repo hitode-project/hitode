@@ -385,7 +385,7 @@ impl Lower<'_> {
     pub fn simd(&mut self, i: &Instruction, exact: Label) {
         let op = i.mnemonic();
         let dst = xmm(i.op0_register().number());
-        if self.packed(i) {
+        if self.mmx(i, exact) || self.packed(i) {
             return;
         }
         if matches!(

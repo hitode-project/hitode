@@ -212,73 +212,28 @@ impl ExtOp {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
                 let lhs = state.xmm[index];
-                let mut out = [0u8; 16];
-                for (half, src) in [(0, &lhs), (1, &rhs)] {
-                    for i in 0..(8 / width) {
-                        let a = lane_at(src, 2 * i * width, width);
-                        let b = lane_at(src, 2 * i * width + width, width);
-                        let res = horizontal_lane(a, b, width, sub, saturate);
-                        let off = half * 8 + i * width;
-                        out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
-                    }
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = horizontal(lhs, rhs, 8, width, sub, saturate);
                 Ok(())
             }
             Self::Pmaddubsw => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let lhs = state.xmm[index];
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
-                let mut out = [0u8; 16];
-                for i in 0..8 {
-                    let off = i * 2;
-                    let a0 = i32::from(lhs[off]);
-                    let a1 = i32::from(lhs[off + 1]);
-                    let b0 = i32::from(rhs[off] as i8);
-                    let b1 = i32::from(rhs[off + 1] as i8);
-                    let sum = a0 * b0 + a1 * b1;
-                    let sat = sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    out[off..off + 2].copy_from_slice(&sat.to_le_bytes());
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = madd_bytes(lhs, rhs);
                 Ok(())
             }
             Self::Pmulhrsw => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let lhs = state.xmm[index];
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
-                let mut out = [0u8; 16];
-                for i in 0..8 {
-                    let off = i * 2;
-                    let a = i32::from(i16::from_le_bytes([lhs[off], lhs[off + 1]]));
-                    let b = i32::from(i16::from_le_bytes([rhs[off], rhs[off + 1]]));
-                    // SDM: TEMP = (a*b >> 14) + 1; DEST = TEMP[16:1] (truncate, no sat).
-                    let temp = (a.wrapping_mul(b) >> 14).wrapping_add(1);
-                    let word = (temp >> 1) as i16;
-                    out[off..off + 2].copy_from_slice(&word.to_le_bytes());
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = mul_round_words(lhs, rhs);
                 Ok(())
             }
             Self::Psign { width } => {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let lhs = state.xmm[index];
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
-                let mut out = [0u8; 16];
-                for i in 0..(16 / width) {
-                    let off = i * width;
-                    let a = sign_extend_bits(lane_at(&lhs, off, width), width) as i64;
-                    let b = sign_extend_bits(lane_at(&rhs, off, width), width) as i64;
-                    let res = if b < 0 {
-                        a.wrapping_neg()
-                    } else if b == 0 {
-                        0
-                    } else {
-                        a
-                    } as u64;
-                    out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = sign_lanes(lhs, rhs, width);
                 Ok(())
             }
             Self::Pblendvb => {
@@ -781,4 +736,69 @@ fn elements_equal(
 
 fn flag(condition: bool, bit: u64) -> u64 {
     if condition { bit } else { 0 }
+}
+
+pub(super) fn madd_bytes(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for off in (0..16).step_by(2) {
+        let product = |n: usize| i32::from(lhs[n]) * i32::from(rhs[n] as i8);
+        let sum = product(off) + product(off + 1);
+        let word = sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        out[off..off + 2].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn mul_round_words(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..8 {
+        let off = i * 2;
+        let a = i32::from(i16::from_le_bytes([lhs[off], lhs[off + 1]]));
+        let b = i32::from(i16::from_le_bytes([rhs[off], rhs[off + 1]]));
+        // SDM: TEMP = (a*b >> 14) + 1; DEST = TEMP[16:1] (truncate, no sat).
+        let temp = (a.wrapping_mul(b) >> 14).wrapping_add(1);
+        let word = (temp >> 1) as i16;
+        out[off..off + 2].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn sign_lanes(lhs: [u8; 16], rhs: [u8; 16], width: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..(16 / width) {
+        let off = i * width;
+        let a = sign_extend_bits(lane_at(&lhs, off, width), width) as i64;
+        let b = sign_extend_bits(lane_at(&rhs, off, width), width) as i64;
+        let res = if b < 0 {
+            a.wrapping_neg()
+        } else if b == 0 {
+            0
+        } else {
+            a
+        } as u64;
+        out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
+    }
+    out
+}
+
+/// Combine adjacent lanes. Each `2 * half`-byte source fills half the result.
+pub(super) fn horizontal(
+    lhs: [u8; 16],
+    rhs: [u8; 16],
+    half: usize,
+    width: usize,
+    sub: bool,
+    saturate: bool,
+) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (n, src) in [(0, &lhs), (1, &rhs)] {
+        for i in 0..(half / width) {
+            let a = lane_at(src, 2 * i * width, width);
+            let b = lane_at(src, 2 * i * width + width, width);
+            let res = horizontal_lane(a, b, width, sub, saturate);
+            let off = n * half + i * width;
+            out[off..off + width].copy_from_slice(&res.to_le_bytes()[..width]);
+        }
+    }
+    out
 }

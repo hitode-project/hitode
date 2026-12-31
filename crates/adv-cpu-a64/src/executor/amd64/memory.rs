@@ -27,6 +27,8 @@ pub(super) struct Access {
     pair: Option<(u32, Label)>,
     address: Address,
     pub next: Option<u64>,
+    /// State changes still due when a store retires its own code at `next`.
+    pub commit: Option<[u32; 3]>,
     pub restore_flags: bool,
     pub locked: bool,
     checked: Label,
@@ -91,6 +93,7 @@ impl Lower<'_> {
             bytes: 8,
             write,
             next: None,
+            commit: None,
             restore_flags: false,
             locked: false,
         });
@@ -123,6 +126,7 @@ impl Lower<'_> {
             pair: None,
             address: Address::Pointer,
             next: None,
+            commit: None,
             restore_flags: false,
             locked: false,
             checked,
@@ -195,6 +199,7 @@ impl Lower<'_> {
             bytes,
             write,
             next: None,
+            commit: None,
             restore_flags: false,
             locked: false,
         });
@@ -296,6 +301,9 @@ impl Lower<'_> {
             }
             if let Some(next) = op.next {
                 a.tbz(false, r(6), 1, op.done);
+                if let Some(words) = op.commit {
+                    a.emit_all(&words);
+                }
                 imm(a, super::abi::NEXT, next);
                 a.b(exit);
                 continue;
