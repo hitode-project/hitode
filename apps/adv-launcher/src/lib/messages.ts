@@ -2425,4 +2425,6 @@ export const messages: Record<string, [string, string]> = {
   "可玩（{0}）": ["Playable ({0})", "プレイ可（{0}）"],
   "不可玩（{0}）": ["Unavailable ({0})", "プレイ不可（{0}）"],
   "状态": ["Status", "状態"],
+  "将关联已有游戏": ["Links existing library entry", "既存のライブラリ項目に関連付け"],
+  "将关联已有游戏「{0}」": ["Links existing entry “{0}”", "既存の項目「{0}」に関連付け"],
 };

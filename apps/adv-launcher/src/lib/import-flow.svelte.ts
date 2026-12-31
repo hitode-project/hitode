@@ -79,11 +79,14 @@ export interface ScanRow {
   unsure: boolean;
   /** Only an installer was found. */
   setup: boolean;
+  /** Existing unlinked library entry this row will bind in place. */
+  linkTitle: string | null;
   found: ScanFound;
 }
 
 function scanRow(f: ScanFound): ScanRow {
   const exe = f.exe ?? f.exes.find((e) => acceptsProgram(e.arch, device.windowsNative)) ?? null;
+  const linkTitle = f.linkGameId ? (f.linkGameTitle || f.title) : null;
   return {
     id: f.folder,
     name: f.title,
@@ -92,8 +95,9 @@ function scanRow(f: ScanFound): ScanRow {
     exes: f.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)).map((e) => e.path),
     inLib: f.inLibrary !== null,
     noExe: exe === null && !f.setup,
-    unsure: f.exe === null && exe !== null,
+    unsure: f.exe === null && exe !== null && linkTitle === null,
     setup: f.setup,
+    linkTitle,
     found: f,
   };
 }
@@ -398,7 +402,8 @@ export class ImportPick {
       const inspection = inTauri ? await libraryInspect(folder) : fakeInspection();
       if (!inspection) throw new Error(t("读不到这个文件夹"));
       const previousExe = this.exes[this.exe]?.name.toLowerCase();
-      const customTitle = this.title.trim() !== "" && this.title !== this.inspection?.title ? this.title : null;
+      const defaultTitle = this.inspection?.linkGameTitle?.trim() || this.inspection?.title;
+      const customTitle = this.title.trim() !== "" && this.title !== defaultTitle ? this.title : null;
       const previousEnc = this.enc;
       const previousWork = this.work;
       const previousCover = this.cover;
@@ -420,7 +425,7 @@ export class ImportPick {
     this.inspection = inspection;
     this.#created = {};
     this.copyableUri = copyable;
-    this.title = inspection.title;
+    this.title = inspection.linkGameTitle?.trim() || inspection.title;
     this.work = null;
     this.cover = null;
     this.addedId = null;

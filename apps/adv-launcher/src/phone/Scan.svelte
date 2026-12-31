@@ -76,6 +76,9 @@
                 <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
                   <span lang={textLang(g.name)} class="ell" style="font-size: 15px">{g.name}</span>
                   <span class="mono ell" lang="ja">{displayWinPath(g.path)}</span>
+                  {#if !locked && g.linkTitle}
+                    <span class="link-note ell">{g.linkTitle === g.name ? t("将关联已有游戏") : t("将关联已有游戏「{0}」", g.linkTitle)}</span>
+                  {/if}
                 </span>
               </label>
               <div class="sub">
@@ -131,6 +134,10 @@
     font-size: 12px;
     color: var(--fg3);
     white-space: nowrap;
+  }
+  .link-note {
+    font-size: var(--text-caption);
+    color: var(--accent);
   }
   .base {
     position: absolute;

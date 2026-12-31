@@ -890,6 +890,34 @@ impl Library {
         {
             return Ok(game.clone());
         }
+        // Unify ordinary single/batch folder imports with synced unlinked cards:
+        // when this folder unambiguously matches an existing unlinked game (by
+        // executable fingerprint, linked work metadata, or normalized title),
+        // bind the folder in place instead of creating a duplicate card.
+        if self.games.iter().any(|g| g.folder.as_os_str().is_empty())
+            && unlinked::validate(self, &dir, &exe).is_ok()
+        {
+            let sync_state = crate::save_sync::load_sync_state(self.data_dir()).unwrap_or_default();
+            if let Some(idx) =
+                unlinked::match_folder(&self.games, &sync_state, &dir, &exe, cp, title)
+            {
+                let previous = self.games[idx].clone();
+                let game = &mut self.games[idx];
+                if game.title.trim().is_empty() && !title.trim().is_empty() {
+                    game.title = title.into();
+                }
+                game.folder = dir;
+                game.exe = exe;
+                game.codepage = cp;
+                game.offline = None;
+                let linked = game.clone();
+                if let Err(err) = self.save() {
+                    self.games[idx] = previous;
+                    return Err(err);
+                }
+                return Ok(linked);
+            }
+        }
         let game = if let Some(idx) = self.find_matching_record(&dir, &exe, title) {
             let record = self.records.remove(idx);
             Self::game_from_record(record, dir, exe, cp, title)
@@ -1094,6 +1122,8 @@ fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
         exes,
         suggested,
         in_library,
+        link_game_id: None,
+        link_game_title: None,
         registry_files,
     })
 }
@@ -1129,6 +1159,8 @@ fn scan(known: &Known, root: PathBuf, depth: u8) -> io::Result<Vec<ScanFound>> {
                 exes: info.exes,
                 setup,
                 in_library,
+                link_game_id: None,
+                link_game_title: None,
             });
             if found.len() == 500 {
                 break;
@@ -1371,6 +1403,8 @@ pub struct FolderInspection {
     exes: Vec<ExeCandidate>,
     suggested: Option<usize>,
     in_library: Option<String>,
+    link_game_id: Option<String>,
+    link_game_title: Option<String>,
     registry_files: Vec<String>,
 }
 #[derive(Serialize)]
@@ -1386,6 +1420,8 @@ pub struct ScanFound {
     exes: Vec<ExeCandidate>,
     setup: bool,
     in_library: Option<String>,
+    link_game_id: Option<String>,
+    link_game_title: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct GamePatch {
@@ -1459,14 +1495,34 @@ pub async fn library_list(_app: AppHandle, state: Store<'_>) -> Reply<Vec<Librar
 // a blocking worker and release the library lock first.
 #[tauri::command]
 pub async fn library_inspect(state: Store<'_>, folder: PathBuf) -> Reply<FolderInspection> {
-    let known = state.lock().unwrap().known();
-    let inspected = tauri::async_runtime::spawn_blocking(move || inspect(&known, &folder));
+    let (known, games, data) = {
+        let lib = state.lock().unwrap();
+        (lib.known(), lib.games.clone(), lib.data_dir().to_owned())
+    };
+    let inspected = tauri::async_runtime::spawn_blocking(move || {
+        let mut info = inspect(&known, &folder)?;
+        if info.in_library.is_none()
+            && let Ok(sync_state) = crate::save_sync::load_sync_state(&data)
+        {
+            unlinked::annotate_inspection(&games, &sync_state, &mut info);
+        }
+        Ok::<_, io::Error>(info)
+    });
     reply(inspected.await.map_err(|e| e.to_string())?)
 }
 #[tauri::command]
 pub async fn library_scan(state: Store<'_>, root: PathBuf, depth: u8) -> Reply<Vec<ScanFound>> {
-    let known = state.lock().unwrap().known();
-    let found = tauri::async_runtime::spawn_blocking(move || scan(&known, root, depth));
+    let (known, games, data) = {
+        let lib = state.lock().unwrap();
+        (lib.known(), lib.games.clone(), lib.data_dir().to_owned())
+    };
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let mut rows = scan(&known, root, depth)?;
+        if let Ok(sync_state) = crate::save_sync::load_sync_state(&data) {
+            unlinked::annotate_scan(&games, &sync_state, &mut rows);
+        }
+        Ok::<_, io::Error>(rows)
+    });
     reply(found.await.map_err(|e| e.to_string())?)
 }
 #[tauri::command]
@@ -2704,6 +2760,196 @@ mod tests {
                 Some("disk")
             );
         }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_add_links_unlinked_cards_by_fingerprint_and_metadata_without_duplicates() {
+        let (dir, mut lib) = fixture("unified-unlinked-add");
+        let root = dir.join("smb-mount");
+        let folder_fp = root.join("CompletelyDifferentWinFolderName");
+        let folder_meta = root.join("Moonlight Story");
+        fs::create_dir_all(&folder_fp).unwrap();
+        fs::create_dir_all(&folder_meta).unwrap();
+        pe(&folder_fp, "engine.exe", 0x14c, 128);
+        pe(&folder_meta, "game.exe", 0x14c, 100);
+
+        // Card 1: synced from mobile with a different title/folder name, linked by exe fingerprint.
+        let fp = crate::save_sets::compute_launch_fingerprint(&folder_fp.join("engine.exe"), 932)
+            .unwrap()
+            .exe_sha256;
+        lib.games.push(LibraryGame {
+            id: "mobile-fp-card".into(),
+            title: "Synced Mobile Title".into(),
+            exe: "engine.exe".into(),
+            codepage: 932,
+            favorite: true,
+            play_seconds: 5400,
+            ..Default::default()
+        });
+        crate::save_sync::set_work_key_override(
+            lib.data_dir(),
+            "mobile-fp-card",
+            Some(&format!("fp:{fp}")),
+        )
+        .unwrap();
+
+        // Card 2: synced from mobile with VNDB metadata and no fingerprint.
+        lib.games.push(LibraryGame {
+            id: "mobile-meta-card".into(),
+            title: "月光物語".into(),
+            exe: "game.exe".into(),
+            codepage: 932,
+            vndb: Some(crate::metadata::Novel {
+                id: "v555".into(),
+                title: "Moonlight Story".into(),
+                alttitle: None,
+                aliases: vec![],
+                released: None,
+                description: None,
+                developers: vec![],
+                image: None,
+                cover: None,
+            }),
+            ..Default::default()
+        });
+        lib.save().unwrap();
+
+        // Batch scan annotates both rows with the existing unlinked cards.
+        let sync_state = crate::save_sync::load_sync_state(lib.data_dir()).unwrap();
+        let mut rows = scan(&lib.known(), root.clone(), 2).unwrap();
+        unlinked::annotate_scan(&lib.games, &sync_state, &mut rows);
+        assert!(
+            rows.iter()
+                .any(|r| r.link_game_id.as_deref() == Some("mobile-fp-card"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.link_game_id.as_deref() == Some("mobile-meta-card"))
+        );
+
+        // Ordinary Library::add binds both cards in place instead of creating duplicates.
+        let bound_fp = lib
+            .add(
+                &folder_fp,
+                "engine.exe",
+                932,
+                "CompletelyDifferentWinFolderName",
+            )
+            .unwrap();
+        assert_eq!(bound_fp.id, "mobile-fp-card");
+        assert_eq!(bound_fp.title, "Synced Mobile Title");
+        assert!(bound_fp.favorite);
+        assert_eq!(bound_fp.play_seconds, 5400);
+        assert_eq!(bound_fp.folder, fs::canonicalize(&folder_fp).unwrap());
+
+        let bound_meta = lib
+            .add(&folder_meta, "game.exe", 932, "Moonlight Story")
+            .unwrap();
+        assert_eq!(bound_meta.id, "mobile-meta-card");
+        assert_eq!(bound_meta.title, "月光物語");
+        assert_eq!(
+            bound_meta.vndb.as_ref().map(|v| v.id.as_str()),
+            Some("v555")
+        );
+        assert_eq!(
+            lib.games.len(),
+            2,
+            "must bind existing cards in place with zero duplicates"
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_add_does_not_guess_when_two_unlinked_cards_tie() {
+        let (dir, mut lib) = fixture("unified-unlinked-tie");
+        let folder = dir.join("Twin Title");
+        fs::create_dir_all(&folder).unwrap();
+        pe(&folder, "game.exe", 0x14c, 100);
+
+        for id in ["twin-a", "twin-b"] {
+            lib.games.push(LibraryGame {
+                id: id.into(),
+                title: "Twin Title".into(),
+                exe: "game.exe".into(),
+                codepage: 932,
+                ..Default::default()
+            });
+        }
+        lib.save().unwrap();
+
+        let added = lib.add(&folder, "game.exe", 932, "Twin Title").unwrap();
+        assert_ne!(added.id, "twin-a");
+        assert_ne!(added.id, "twin-b");
+        assert_eq!(lib.games.len(), 3);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-1 HOST-LIB-2
+    #[test]
+    fn annotate_inspection_and_scan_select_matching_exe_and_preserve_synced_codepage() {
+        let (dir, mut lib) = fixture("unified-unlinked-multi-exe");
+        let root = dir.join("smb-mount");
+        let folder = root.join("Moonlight Story");
+        fs::create_dir_all(&folder).unwrap();
+        // Larger exe is suggested by default, while the synced card targets the smaller chs exe with cp936.
+        pe(&folder, "game.exe", 0x14c, 300);
+        pe(&folder, "game_chs.exe", 0x14c, 120);
+
+        lib.games.push(LibraryGame {
+            id: "mobile-chs-card".into(),
+            title: "月光物语".into(),
+            exe: "game_chs.exe".into(),
+            codepage: 936,
+            vndb: Some(crate::metadata::Novel {
+                id: "v777".into(),
+                title: "Moonlight Story".into(),
+                alttitle: None,
+                aliases: vec![],
+                released: None,
+                description: None,
+                developers: vec![],
+                image: None,
+                cover: None,
+            }),
+            ..Default::default()
+        });
+        lib.save().unwrap();
+
+        let sync_state = crate::save_sync::load_sync_state(lib.data_dir()).unwrap();
+        let mut info = inspect(&lib.known(), &folder).unwrap();
+        assert_eq!(
+            info.suggested.map(|i| info.exes[i].path.as_str()),
+            Some("game.exe")
+        );
+        unlinked::annotate_inspection(&lib.games, &sync_state, &mut info);
+        assert_eq!(info.link_game_id.as_deref(), Some("mobile-chs-card"));
+        assert_eq!(info.link_game_title.as_deref(), Some("月光物语"));
+        let suggested = info.suggested.expect("matched exe must be suggested");
+        assert_eq!(info.exes[suggested].path, "game_chs.exe");
+        assert_eq!(info.exes[suggested].codepage, 936);
+
+        let mut rows = scan(&lib.known(), root, 2).unwrap();
+        unlinked::annotate_scan(&lib.games, &sync_state, &mut rows);
+        let row = rows
+            .iter()
+            .find(|r| r.link_game_id.as_deref() == Some("mobile-chs-card"))
+            .expect("scan row must annotate existing card");
+        assert_eq!(
+            row.exe.as_ref().map(|e| e.path.as_str()),
+            Some("game_chs.exe")
+        );
+        assert_eq!(row.exe.as_ref().map(|e| e.codepage), Some(936));
+        assert_eq!(
+            row.exes
+                .iter()
+                .find(|e| e.path == "game_chs.exe")
+                .map(|e| e.codepage),
+            Some(936)
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

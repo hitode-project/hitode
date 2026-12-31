@@ -108,10 +108,12 @@ consent and Windows save permissions. Keep it private. Import merges by
 work key and keeps installed folders and executables.
 
 A game received before its files appears as unlinked. Select its local
-folder or use **Scan a folder to link games** in the library to review
-matches. Confirming a batch keeps
-each game’s ID and history. Matching uses the executable fingerprint first,
-then linked titles and executable names. All unambiguous matches start selected. Clear any you do not want to link.
+folder, add the folder through single or batch folder import, or use
+**Scan a folder to link games** in the library to review matches. Confirming
+a match keeps each game’s ID, metadata and history instead of creating a
+duplicate entry. Matching uses the executable fingerprint first, then linked
+titles and executable names. All unambiguous matches start selected. Clear
+any you do not want to link.
 
 Under **Saves & sync → Cloud sync & backup**, choose **Browse saves…** beside
 an active location. For a downloaded copy, open **Import & recovery** and

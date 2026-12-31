@@ -61,6 +61,7 @@ export interface ExeCandidate {
 export interface FolderInspection {
   folder: string; title: string; exes: ExeCandidate[];
   suggested: number | null; inLibrary: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null;
   registryFiles?: string[];
 }
 export interface RegistryImportResult {
@@ -69,6 +70,7 @@ export interface RegistryImportResult {
 export interface ScanFound {
   folder: string; relative: string; depth: number; title: string;
   exe: ExeCandidate | null; exes: ExeCandidate[]; setup: boolean; inLibrary: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null;
 }
 export interface GamePatch {
   title?: string; codepage?: Codepage; favorite?: boolean; nsfw?: boolean;
