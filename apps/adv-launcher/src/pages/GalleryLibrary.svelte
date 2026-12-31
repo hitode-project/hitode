@@ -91,7 +91,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   const playCounts = $derived(library.playabilityCounts(filter, query));
   const playLabel = $derived(
     prefs.libraryPlayability === "playable"
-      ? t("仅可玩 {0}", playCounts.playable)
+      ? t("可玩 {0}", playCounts.playable)
       : prefs.libraryPlayability === "unplayable"
         ? t("不可玩 {0}", playCounts.unplayable)
         : t("可玩 {0}/{1}", playCounts.playable, playCounts.all),
@@ -302,7 +302,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
                 aria-label={t("可玩状态")}
               >
                 <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
-                <option value="playable">{t("仅可玩（{0}）", playCounts.playable)}</option>
+                <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
                 <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
               </select>
             </label>
@@ -331,7 +331,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
               aria-label={t("可玩状态")}
             >
               <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
-              <option value="playable">{t("仅可玩（{0}）", playCounts.playable)}</option>
+              <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
               <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
             </select>
           </label>

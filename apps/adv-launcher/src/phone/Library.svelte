@@ -224,7 +224,7 @@
           aria-label={t("可玩状态")}
         >
           <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
-          <option value="playable">{t("仅可玩（{0}）", playCounts.playable)}</option>
+          <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
           <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
         </select>
       </label>
@@ -295,7 +295,7 @@
               aria-label={t("可玩状态")}
             >
               <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
-              <option value="playable">{t("仅可玩（{0}）", playCounts.playable)}</option>
+              <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
               <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
             </select>
           </label>
