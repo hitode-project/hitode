@@ -339,7 +339,7 @@ fn get_private(env: &mut Env<'_>) -> Outcome {
         let capacity: u32 = read(env, size)?;
         let length = match &value {
             PrivateData::Bytes(bytes) => bytes.len() as u32,
-            PrivateData::Interface(_) => 4,
+            PrivateData::Interface(_) | PrivateData::Interface64(_) => 4,
         };
         write(env, size, length)?;
         if output == 0 {
@@ -360,6 +360,7 @@ fn get_private(env: &mut Env<'_>) -> Outcome {
                 write(env, output, pointer)?;
                 Ok(Some(pointer))
             }
+            PrivateData::Interface64(_) => Err(Error::InvalidCall),
         }
     };
     match copy() {

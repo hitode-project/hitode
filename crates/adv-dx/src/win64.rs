@@ -30,7 +30,7 @@ pub(crate) use realm::{
 
 use adv_abi::com::Header64;
 use adv_abi::guest::ms_x64::{
-    Arguments, Callee, Class, DirectBody64, Frame, Invocation, ReturnValue, Scalar,
+    Arguments, Callee, Class, DirectBody64, Frame, Gpr, Invocation, Outgoing, ReturnValue, Scalar,
 };
 use adv_abi::guest::{GuestPtr64, Handle, Handle64};
 use adv_abi::{Env, Outcome};
@@ -85,7 +85,6 @@ fn fronts() -> impl Iterator<Item = &'static bridge::Front> {
         &crate::d3d9::WIN64,
         &crate::ddraw::WIN64,
         &crate::dsound::WIN64,
-        &crate::dxgi::WIN64,
     ]
     .into_iter()
 }
@@ -111,6 +110,9 @@ pub fn is_own_call(state: &ScalarState) -> bool {
 /// Run `entry` and [`settle`] what it asks for. The guest also comes back here
 /// from a callback of the method, whose call then goes on.
 pub fn dispatch(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
+    if let Some((thunk, outcome)) = resume_native(host) {
+        return settle(&mut realm::Through { host, thunk }, outcome);
+    }
     if let Some((thunk, outcome)) = bridge::resume(host) {
         return settle(&mut realm::Through { host, thunk }, outcome);
     }
@@ -132,6 +134,7 @@ fn answer(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
     if let Err(error) = realm::enter(host) {
         return Some(fault(error));
     }
+    abandon_native(host);
     let outcome = entry(&mut Call { host }).unwrap_or_else(fault);
     settle(host, outcome)
 }
@@ -149,10 +152,15 @@ fn answer(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
 pub fn settle(host: &mut dyn Host, mut outcome: Outcome) -> Option<Outcome> {
     let result = loop {
         outcome = match outcome {
-            Outcome::Call { .. } => match bridge::transfer(host, outcome) {
+            Outcome::Call { .. } => match transfer_native(host, outcome) {
                 Ok(bridge::Transfer::Entered) => return None,
                 Ok(bridge::Transfer::Answered(outcome)) => outcome,
-                Ok(bridge::Transfer::Declined(outcome)) => break Err(outcome),
+                Ok(bridge::Transfer::Declined(outcome)) => match bridge::transfer(host, outcome) {
+                    Ok(bridge::Transfer::Entered) => return None,
+                    Ok(bridge::Transfer::Answered(outcome)) => outcome,
+                    Ok(bridge::Transfer::Declined(outcome)) => break Err(outcome),
+                    Err(error) => return Some(fault(error)),
+                },
                 Err(error) => return Some(fault(error)),
             },
             Outcome::Return(value) => break Ok(ReturnValue::scalar(value)),
@@ -176,7 +184,181 @@ pub fn settle(host: &mut dyn Host, mut outcome: Outcome) -> Option<Outcome> {
 /// Forget the callbacks a thread that ended was in, by the address of its TEB.
 /// Their calls end with them.
 pub fn abandon(ext: &mut Ext, teb: u64) {
+    if let Some(calls) = ext.try_get_mut::<NativeCalls>() {
+        calls.pending.retain(|call| call.stack.teb != teb);
+    }
     bridge::end_thread(ext, teb);
+}
+
+const CONTINUE_CALL: u32 = u32::MAX - 2;
+const NATIVE_GUEST_CALL: u32 = u32::MAX - 3;
+
+type NativeContinuation = Box<dyn FnOnce(&mut Call<'_>, u32) -> Outcome>;
+type ResumeCall = Box<dyn FnOnce(&mut Call<'_>) -> Outcome>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NativeStack {
+    teb: u64,
+    base: Option<u64>,
+}
+
+fn native_stack(host: &mut dyn Host) -> NativeStack {
+    let invocation = host.invocation();
+    let teb = invocation.state.gs_base;
+    let base = teb.checked_add(8).map(GuestPtr64::<u64>::new);
+    NativeStack {
+        teb,
+        base: base.and_then(|base| base.read(invocation.space).ok()),
+    }
+}
+
+struct PendingNative {
+    stack: NativeStack,
+    returned: u64,
+    entered: u64,
+    thunk: u32,
+    then: NativeContinuation,
+}
+
+struct NativeGuestCall {
+    code: u64,
+    rsp: Option<u64>,
+    args: Vec<u64>,
+    then: NativeContinuation,
+}
+
+#[derive(Default)]
+struct NativeCalls {
+    pending: Vec<PendingNative>,
+    entering: Option<NativeGuestCall>,
+    continuations: Vec<(u32, ResumeCall)>,
+    next_continuation: u32,
+}
+
+/// Continue a waiting Win64 entry with full access to its caller's memory.
+pub(crate) fn with_call(
+    env: &mut Env<'_>,
+    body: impl FnOnce(&mut Call<'_>) -> Outcome + 'static,
+) -> Outcome {
+    let calls = env.ext.get_or_default::<NativeCalls>();
+    let index = calls.next_continuation;
+    calls.next_continuation = index.wrapping_add(1);
+    calls.continuations.push((index, Box::new(body)));
+    Outcome::call(CONTINUE_CALL, [index], |_, _| {
+        Outcome::Fail("a Win64 continuation was not settled".into())
+    })
+}
+
+fn abandon_native(host: &mut dyn Host) {
+    let waiting = host
+        .env()
+        .ext
+        .try_get::<NativeCalls>()
+        .is_some_and(|calls| !calls.pending.is_empty());
+    if !waiting {
+        return;
+    }
+    let stack = native_stack(host);
+    let rsp = host.invocation().state.regs[Gpr::Rsp as usize];
+    let pending = &mut host.env().ext.get_mut::<NativeCalls>().pending;
+    pending.retain(|call| call.stack != stack || call.returned > rsp);
+}
+
+fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<bridge::Transfer, MemoryError> {
+    let Outcome::Call {
+        target, ref args, ..
+    } = outcome
+    else {
+        return Ok(bridge::Transfer::Declined(outcome));
+    };
+    if target == CONTINUE_CALL {
+        let index = args.first().copied();
+        let body = host
+            .env()
+            .ext
+            .try_get_mut::<NativeCalls>()
+            .and_then(|calls| {
+                let pos = calls
+                    .continuations
+                    .iter()
+                    .position(|(id, _)| Some(*id) == index)?;
+                Some(calls.continuations.remove(pos).1)
+            });
+        if let Some(body) = body {
+            return Ok(bridge::Transfer::Answered(body(&mut Call { host })));
+        }
+    }
+    if target == NATIVE_GUEST_CALL {
+        let entering = host
+            .env()
+            .ext
+            .try_get_mut::<NativeCalls>()
+            .and_then(|calls| calls.entering.take());
+        if let Some(call) = entering {
+            let thunk = host.env().thunk;
+            realm::publish(host)?;
+            let stack = native_stack(host);
+            let invocation = host.invocation();
+            let entered = invocation.state.regs[Gpr::Rsp as usize];
+            let method = invocation.state.rip;
+            if let Some(rsp) = call.rsp {
+                invocation.state.regs[Gpr::Rsp as usize] = rsp;
+            }
+            let mut outgoing = Outgoing::new(false);
+            for arg in call.args {
+                outgoing.push(arg);
+            }
+            if let Err(error) =
+                outgoing.enter(invocation.state, invocation.space, call.code, method)
+            {
+                invocation.state.regs[Gpr::Rsp as usize] = entered;
+                return Err(error);
+            }
+            let returned = invocation.state.regs[Gpr::Rsp as usize] + 8;
+            host.env()
+                .ext
+                .get_or_default::<NativeCalls>()
+                .pending
+                .push(PendingNative {
+                    stack,
+                    returned,
+                    entered,
+                    thunk,
+                    then: call.then,
+                });
+            return Ok(bridge::Transfer::Entered);
+        }
+    }
+    Ok(bridge::Transfer::Declined(outcome))
+}
+
+fn resume_native(host: &mut dyn Host) -> Option<(u32, Outcome)> {
+    let empty = host
+        .env()
+        .ext
+        .try_get::<NativeCalls>()
+        .is_none_or(|calls| calls.pending.is_empty());
+    if empty {
+        return None;
+    }
+    let state = host.invocation().state;
+    let rsp = state.regs[Gpr::Rsp as usize];
+    if !bridge::may_return(state) {
+        return None;
+    }
+    let stack = native_stack(host);
+    let call = {
+        let pending = &mut host.env().ext.get_mut::<NativeCalls>().pending;
+        let waits = |call: &PendingNative| call.stack == stack && call.returned == rsp;
+        let index = pending.iter().rposition(waits)?;
+        pending.remove(index)
+    };
+    let regs = &mut host.invocation().state.regs;
+    regs[Gpr::Rsp as usize] = call.entered;
+    let value = regs[Gpr::Rax as usize] as u32;
+    let thunk = call.thunk;
+    let mut through = realm::Through { host, thunk };
+    Some((thunk, (call.then)(&mut Call { host: &mut through }, value)))
 }
 
 fn fault(error: MemoryError) -> Outcome {
@@ -254,6 +436,45 @@ impl Call<'_> {
         }
         let space = self.host.invocation().space;
         space.check(at.addr(), length, access)
+    }
+
+    pub fn rsp(&mut self) -> u64 {
+        self.host.invocation().state.regs[Gpr::Rsp as usize]
+    }
+
+    /// Enter a 64-bit guest function with `args`, optionally below `rsp`, and
+    /// resume `then` with its return value.
+    pub fn enter_guest_at(
+        &mut self,
+        code: u64,
+        rsp: Option<u64>,
+        args: &[u64],
+        then: impl FnOnce(&mut Call<'_>, u32) -> Outcome + 'static,
+    ) -> Outcome {
+        self.env().ext.get_or_default::<NativeCalls>().entering = Some(NativeGuestCall {
+            code,
+            rsp,
+            args: args.to_vec(),
+            then: Box::new(then),
+        });
+        Outcome::call(NATIVE_GUEST_CALL, [], |_, _| {
+            Outcome::Fail("a Win64 guest call was not settled".into())
+        })
+    }
+
+    /// Call `slot` of a 64-bit COM `interface` (`1` = `AddRef`, `2` = `Release`).
+    pub fn call_interface(
+        &mut self,
+        interface: u64,
+        slot: u16,
+        then: impl FnOnce(&mut Call<'_>, u32) -> Outcome + 'static,
+    ) -> Result<Outcome, MemoryError> {
+        if interface == 0 {
+            return Ok(then(self, 1));
+        }
+        let code =
+            GuestPtr64::<Header64>::new(interface).method(self.host.invocation().space, slot)?;
+        Ok(self.enter_guest_at(code, None, &[interface], then))
     }
 }
 

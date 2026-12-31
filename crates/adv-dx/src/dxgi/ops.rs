@@ -217,11 +217,25 @@ pub(super) fn retain(env: &mut Env<'_>, this: u32) -> Result<(), Error> {
 
 pub(super) fn release(env: &mut Env<'_>, this: u32) -> Outcome {
     let mut interfaces = Vec::new();
-    let refs = destroy(env, this, &mut interfaces);
+    let mut interfaces64 = Vec::new();
+    let refs = destroy(env, this, &mut interfaces, &mut interfaces64);
+    debug_assert!(interfaces64.is_empty());
     release_interfaces(env, interfaces, refs)
 }
 
-fn destroy(env: &mut Env<'_>, this: u32, interfaces: &mut Vec<u32>) -> u32 {
+pub(super) fn destroy64(env: &mut Env<'_>, this: u32) -> (u32, Vec<u32>, Vec<u64>) {
+    let mut interfaces = Vec::new();
+    let mut interfaces64 = Vec::new();
+    let refs = destroy(env, this, &mut interfaces, &mut interfaces64);
+    (refs, interfaces, interfaces64)
+}
+
+fn destroy(
+    env: &mut Env<'_>,
+    this: u32,
+    interfaces: &mut Vec<u32>,
+    interfaces64: &mut Vec<u64>,
+) -> u32 {
     let com = env.ext.get::<State>().com;
     let Some(released) = com.release::<Object>(&mut env.sys.objects, this.into()) else {
         return 0;
@@ -230,16 +244,13 @@ fn destroy(env: &mut Env<'_>, this: u32, interfaces: &mut Vec<u32>) -> u32 {
         for pointer in destroyed.interfaces {
             free(env, pointer as u32);
         }
-        interfaces.extend(
-            destroyed
-                .value
-                .private
-                .into_values()
-                .filter_map(|value| match value {
-                    PrivateData::Interface(pointer) => Some(pointer),
-                    PrivateData::Bytes(_) => None,
-                }),
-        );
+        for value in destroyed.value.private.into_values() {
+            match value {
+                PrivateData::Interface(pointer) => interfaces.push(pointer),
+                PrivateData::Interface64(pointer) => interfaces64.push(pointer),
+                PrivateData::Bytes(_) => (),
+            }
+        }
         match destroyed.value.kind {
             Kind::SwapChain(chain) => {
                 if chain.fullscreen.Windowed == 0 {
@@ -255,7 +266,7 @@ fn destroy(env: &mut Env<'_>, this: u32, interfaces: &mut Vec<u32>) -> u32 {
             Kind::Factory(_) | Kind::Adapter(_) => (),
         }
         if let Some(parent) = destroyed.value.parent {
-            destroy(env, parent, interfaces);
+            destroy(env, parent, interfaces, interfaces64);
         }
     }
     released.references
@@ -301,7 +312,9 @@ pub(super) fn store_private(
             Some(PrivateData::Interface(pointer)) => unknown_call(env, pointer, 2, |_| {
                 Outcome::Return(Error::InvalidCall.hresult())
             }),
-            Some(PrivateData::Bytes(_)) | None => Outcome::Return(Error::InvalidCall.hresult()),
+            Some(PrivateData::Bytes(_) | PrivateData::Interface64(_)) | None => {
+                Outcome::Return(Error::InvalidCall.hresult())
+            }
         };
     };
     let old = match value {
@@ -317,8 +330,34 @@ pub(super) fn store_private(
         Some(PrivateData::Interface(pointer)) => {
             unknown_call(env, pointer, 2, |_| Outcome::Return(0))
         }
-        Some(PrivateData::Bytes(_)) | None => Outcome::Return(0),
+        Some(PrivateData::Bytes(_) | PrivateData::Interface64(_)) | None => Outcome::Return(0),
     }
+}
+
+/// Store or remove private data on `this` for a 64-bit caller, returning any
+/// replaced 64-bit interface to release, or `Ok((1, None))` when removing an
+/// absent key.
+pub(super) fn swap_private64(
+    env: &mut Env<'_>,
+    this: u32,
+    iid: Iid,
+    value: Option<PrivateData>,
+) -> Result<(u32, Option<u64>), Error> {
+    let object = object_mut(env, this)?;
+    let old = match value {
+        Some(value) => object.private.insert(iid, value),
+        None => {
+            let Some(old) = object.private.remove(&iid) else {
+                return Ok((1, None));
+            };
+            Some(old)
+        }
+    };
+    let replaced = match old {
+        Some(PrivateData::Interface64(pointer)) => Some(pointer),
+        Some(PrivateData::Bytes(_) | PrivateData::Interface(_)) | None => None,
+    };
+    Ok((0, replaced))
 }
 
 pub(super) fn store_interface(env: &mut Env<'_>, this: u32, iid: Iid, pointer: u32) -> Outcome {
@@ -341,6 +380,7 @@ pub(super) fn private(env: &Env<'_>, this: u32, iid: Iid) -> Result<PrivateData,
     {
         PrivateData::Bytes(bytes) => Ok(PrivateData::Bytes(bytes.clone())),
         PrivateData::Interface(pointer) => Ok(PrivateData::Interface(*pointer)),
+        PrivateData::Interface64(pointer) => Ok(PrivateData::Interface64(*pointer)),
     }
 }
 

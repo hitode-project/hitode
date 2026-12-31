@@ -95,6 +95,7 @@ pub(crate) type InitialData =
     fn(&mut Call<'_>, &[u64], u32, Option<(u32, u32)>) -> Option<Option<u32>>;
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(crate) enum Parameter {
     /// An integer of up to 32 bits, which the mask selects.
     Word(u32),

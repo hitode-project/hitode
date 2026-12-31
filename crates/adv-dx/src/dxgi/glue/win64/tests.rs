@@ -246,8 +246,16 @@ fn records_and_methods_match_the_windows_headers() {
     assert_eq!(offset_of!(SwapChainDesc64, window), 48);
     assert_eq!(offset_of!(SwapChainDesc64, windowed), 56);
     assert_eq!(size_of::<PresentParameters64>(), 32);
+    assert_eq!(size_of::<AdapterDesc64>(), 304);
+    assert_eq!(size_of::<AdapterDesc1_64>(), 312);
+    assert_eq!(size_of::<AdapterDesc2_64>(), 320);
+    assert_eq!(size_of::<OutputDesc64>(), 96);
+    assert_eq!(size_of::<OutputDesc1_64>(), 152);
     let mut registry = Registry::default();
     crate::dxgi::register(&mut registry);
+    // spec: PERS-EXPORT-2
+    assert!(!registry.dynamic_available("dxgi.dll", "CreateDXGIFactory2"));
+    assert!(crate::win64::lookup("dxgi.dll", "CreateDXGIFactory2").is_some());
     check_registered(&registry, "dxgi.dll", METHODS);
 }
 
@@ -880,4 +888,199 @@ fn guest_code_finds_the_private_data_it_is_asked_to_count() {
     assert_eq!(guest.answer(3), Some(0));
     assert_eq!(guest.get::<u32>(size), 99);
     assert_eq!(guest.get::<[u64; 2]>(data), [1, 2]);
+}
+
+// spec: GFX-DXGI-1
+#[test]
+fn native_factory_adapter_output_and_swap_chain_private_data_match_win32() {
+    let (mut guest, factory) = guest();
+    let factory = u64::from(factory);
+
+    // Legacy CreateDXGIFactory rejects IDXGIFactory1 and accepts IDXGIFactory.
+    guest.put(IID, IID_IDXGIFACTORY1);
+    guest.put(OUT, JUNK);
+    assert_eq!(
+        guest.call(DLL, "CreateDXGIFactory", args![IID, OUT]),
+        Error::NoInterface.hresult()
+    );
+    assert_eq!(guest.get::<u64>(OUT), 0);
+    guest.put(IID, IID_IDXGIFACTORY);
+    assert_eq!(guest.call(DLL, "CreateDXGIFactory", args![IID, OUT]), 0);
+    let legacy = guest.get::<u64>(OUT);
+    assert_eq!(guest.method(legacy, 2, args![]), 0);
+
+    // Window association, feature support, WARP & LUID enumeration.
+    let window = wide_handle(7).0;
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIFactory7::MakeWindowAssociation",
+            args![factory, window, 1u32]
+        ),
+        0
+    );
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIFactory7::GetWindowAssociation",
+            args![factory, OUT]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u64>(OUT), window);
+    assert_eq!(
+        guest.call(DLL, "IDXGIFactory7::IsCurrent", args![factory]),
+        1
+    );
+    assert_eq!(
+        guest.call(DLL, "IDXGIFactory7::GetCreationFlags", args![factory]),
+        0
+    );
+    guest.put(OUT, 77u32);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIFactory7::CheckFeatureSupport",
+            args![factory, 0i32, OUT, 4u32]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u32>(OUT), 0);
+
+    guest.put(IID, IID_IDXGIADAPTER4);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIFactory7::EnumWarpAdapter",
+            args![factory, IID, OUT]
+        ),
+        0
+    );
+    let warp = guest.get::<u64>(OUT);
+    assert_eq!(
+        guest.call(DLL, "IDXGIAdapter4::GetDesc3", args![warp, SCRATCH]),
+        0
+    );
+    let desc3 = guest.get::<AdapterDesc2_64>(SCRATCH);
+    assert_eq!(desc3.flags, 2);
+    let luid = u64::from(desc3.base.adapter_luid.LowPart)
+        | (u64::from(desc3.base.adapter_luid.HighPart as u32) << 32);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIFactory7::EnumAdapterByLuid",
+            args![factory, luid, IID, OUT]
+        ),
+        0
+    );
+    let by_luid = guest.get::<u64>(OUT);
+    assert_eq!(guest.method(by_luid, 2, args![]), 0);
+    assert_eq!(guest.method(warp, 2, args![]), 0);
+
+    // Output Desc1, closest mode, composition support, overlay support.
+    let (out_iface, adapter) = output(&mut guest, factory as u32);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIAdapter4::QueryVideoMemoryInfo",
+            args![adapter, 0u32, 0u32, SCRATCH]
+        ),
+        0
+    );
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIAdapter4::SetVideoMemoryReservation",
+            args![adapter, 0u32, 0u32, 0u64]
+        ),
+        0
+    );
+    assert_eq!(
+        guest.call(DLL, "IDXGIOutput6::GetDesc1", args![out_iface, SCRATCH]),
+        0
+    );
+    let odesc1 = guest.get::<OutputDesc1_64>(SCRATCH);
+    assert_eq!(odesc1.bits_per_color, 8);
+    assert_ne!(odesc1.base.monitor.0, 0);
+    guest.put(OUT, 99u32);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIOutput6::CheckHardwareCompositionSupport",
+            args![out_iface, OUT]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u32>(OUT), 0);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGIOutput6::GetFrameStatistics",
+            args![out_iface, SCRATCH]
+        ),
+        Error::FrameStatisticsDisjoint.hresult()
+    );
+
+    // SwapChain private data bytes & guest interface released on object destruction.
+    guest.put(DESC, desc());
+    assert_eq!(
+        factory_call(&mut guest, factory as u32, DEVICE, DESC, OUT),
+        0
+    );
+    let chain = guest.get::<u64>(OUT);
+    guest.put(IID, [0xaau8; 16]);
+    guest.put(SCRATCH, 0x1234_5678u32);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGISwapChain2::SetPrivateData",
+            args![chain, IID, 4u32, SCRATCH]
+        ),
+        0
+    );
+    guest.put(OUT, 4u32);
+    guest.put(SCRATCH + 0x10, 0u32);
+    assert_eq!(
+        guest.call(
+            DLL,
+            "IDXGISwapChain2::GetPrivateData",
+            args![chain, IID, OUT, SCRATCH + 0x10]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u32>(SCRATCH + 0x10), 0x1234_5678);
+
+    // Releasing an object with a stored 64-bit private interface releases that interface.
+    let interface = SCRATCH + 0x100;
+    let vtable = GuestPtr64::new(interface + 0x20);
+    let counter = GuestPtr64::default();
+    guest.put(interface, Header64 { vtable, counter });
+    guest.put(interface + 0x20, [CALLBACK, CALLBACK + 1, CALLBACK + 2]);
+    guest.put(IID, [0xbbu8; 16]);
+    assert_eq!(
+        guest.call(DLL, "CreateDXGIFactory", args![IID, OUT]),
+        Error::NoInterface.hresult()
+    );
+    guest.put(IID, IID_IDXGIFACTORY);
+    assert_eq!(guest.call(DLL, "CreateDXGIFactory", args![IID, OUT]), 0);
+    let temp = guest.get::<u64>(OUT);
+    guest.put(IID, [0xbbu8; 16]);
+    assert!(
+        guest
+            .outcome(
+                DLL,
+                "IDXGIFactory7::SetPrivateDataInterface",
+                args![temp, IID, interface]
+            )
+            .is_none()
+    );
+    assert_eq!(guest.entered_code().0, CALLBACK + 1);
+    assert_eq!(guest.answer(2), Some(0));
+    assert!(
+        guest
+            .outcome(DLL, "IDXGIFactory7::Release", args![temp])
+            .is_none()
+    );
+    assert_eq!(guest.entered_code().0, CALLBACK + 2);
+    assert_eq!(guest.answer(1), Some(0));
 }

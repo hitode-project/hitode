@@ -253,7 +253,8 @@ pub fn create(
 fn discard(env: &mut Env<'_>, pointer: u32, device: u32) {
     let backend = env.ext.get::<Services>().buffers;
     let mut interfaces = Vec::new();
-    destroy(env, pointer, &mut interfaces);
+    let mut interfaces64 = Vec::new();
+    destroy(env, pointer, &mut interfaces, &mut interfaces64);
     for interface in interfaces {
         if interface == device {
             backend.drop_device_ref(env, device);
