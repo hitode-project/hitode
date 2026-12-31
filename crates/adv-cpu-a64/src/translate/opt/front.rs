@@ -14,8 +14,6 @@ use crate::translate::front::trace::{Edge, Mode, Next};
 use crate::translate::opt::computation::Proof;
 
 #[cfg(native)]
-// The AMD64 executor's tests build these forms.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod amd64;
 mod cells;
 pub(crate) mod facts;

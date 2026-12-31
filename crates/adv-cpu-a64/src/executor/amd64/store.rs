@@ -7,6 +7,8 @@ use super::{
     kernels::Kernel,
     offload::{OffloadPlan, Outcome, Pool},
     shadow::{Fiber, SLOTS, Target},
+    ssa,
+    strip::{Refusal, Strip},
     tier1, tier2,
 };
 use crate::{
@@ -39,8 +41,12 @@ enum Promotion {
 
 struct Region {
     root: usize,
-    strip: Option<super::strip::Strip>,
+    strip: Option<Strip>,
     plan: Option<OffloadPlan>,
+    ssa: Option<ssa::Installed>,
+    /// What joins this region to its neighbors once the owner need not see
+    /// every arrival: its linked entry and its exits.
+    links: Option<(usize, Vec<tier1::Link>)>,
 }
 
 struct Entry {
@@ -165,6 +171,8 @@ pub(super) struct Store {
     pub offloaded_iterations: u64,
     pub kernel_runs: u64,
     pub kernel_iterations: u64,
+    pub ssa_runs: u64,
+    pub ssa_iterations: u64,
     pub features: Option<HostFeatures>,
     values: FxHashMap<u64, SimdValue>,
     legacy: FxHashMap<u64, LegacyValue>,
@@ -310,29 +318,27 @@ impl Store {
                 continue;
             }
             let cache = self.cache.as_mut().unwrap();
-            let Some(root) = append(cache, &mut self.sites, &self.soft, &result.unit) else {
+            // Both bodies come into one lease, or neither does.
+            let private = result.ssa.as_ref().map_or(0, |ssa| ssa.words.len());
+            let bytes = (result.unit.words.len() + private) * 4;
+            let root = cache
+                .ensure_in_domain(bytes, DOMAIN)
+                .then(|| append(cache, &mut self.sites, &self.soft, &result.unit))
+                .flatten();
+            let Some(root) = root else {
                 self.clear(true);
                 continue;
             };
-            // The owner tries a kernel, a split or a strip at every arrival.
-            // Other regions run between their neighbors without it.
-            if entry.kernel.is_none() && result.plan.is_none() && result.unit.strip.is_none() {
-                entry.body = root + result.unit.entry;
-                for patch in std::mem::take(&mut entry.back) {
-                    link(cache, patch, entry.body);
-                }
-                for l in &result.unit.links {
-                    connect(
-                        cache,
-                        &self.entries,
-                        &mut self.incoming,
-                        l.patch(root),
-                        l.target,
-                    );
-                }
-            }
-            cache.sync();
-            let entry = self.entries.get_mut(&result.rip).unwrap();
+            let ssa = result.ssa.and_then(|ssa| {
+                let start = cache.append(&ssa.words)?;
+                let count = entry.count as u32;
+                crate::jit_map::record64(start, &ssa.words, result.rip, count, "a64-ssa");
+                Some(ssa.install(start - root))
+            });
+            let owned = entry.kernel.is_some()
+                || result.plan.is_some()
+                || result.unit.strip.is_some()
+                || ssa.is_some();
             crate::jit_map::record64(
                 root,
                 &result.unit.words,
@@ -345,9 +351,42 @@ impl Store {
                 root,
                 strip: result.unit.strip,
                 plan: result.plan,
+                ssa,
+                links: Some((result.unit.entry, result.unit.links)),
             }));
+            cache.sync();
+            if !owned {
+                self.join(result.rip);
+            }
             self.async_tier2_compilations += 1;
         }
+    }
+
+    /// Runs a region between its neighbors without the owner. The owner
+    /// tries a kernel, a split, a strip or a private body at every arrival,
+    /// so a region with one of these stays apart.
+    fn join(&mut self, rip: u64) {
+        let entry = self.entries.get_mut(&rip).unwrap();
+        let region = entry.region.as_mut().unwrap();
+        let Some((start, links)) = region.links.take() else {
+            return;
+        };
+        let root = region.root;
+        let cache = self.cache.as_mut().unwrap();
+        entry.body = root + start;
+        for patch in std::mem::take(&mut entry.back) {
+            link(cache, patch, entry.body);
+        }
+        for l in &links {
+            connect(
+                cache,
+                &self.entries,
+                &mut self.incoming,
+                l.patch(root),
+                l.target,
+            );
+        }
+        cache.sync();
     }
 
     /// Leave the region alone, to compare it with its kernel.
@@ -355,6 +394,28 @@ impl Store {
     pub fn detach_kernel(&mut self, rip: u64) {
         let entry = self.entries.get_mut(&rip).unwrap();
         assert!(entry.kernel.take().is_some());
+    }
+
+    /// Whether the region runs between its neighbors without the owner.
+    #[cfg(test)]
+    pub fn joined(&self, rip: u64) -> bool {
+        let region = self.entries[&rip].region.as_ref();
+        region.is_some_and(|region| region.links.is_none())
+    }
+
+    /// The addresses of the region's private body.
+    #[cfg(test)]
+    pub fn private(&self, rip: u64) -> Option<Range<usize>> {
+        let region = self.entries[&rip].region.as_ref()?;
+        Some(region.ssa.as_ref()?.span(region.root))
+    }
+
+    /// Every address that linked code can branch to.
+    #[cfg(test)]
+    pub fn bodies(&self) -> Vec<usize> {
+        let entries = self.entries.values().map(|entry| entry.body);
+        let targets = self.ibt.iter().map(|target| target.body);
+        entries.chain(targets).collect()
     }
 
     #[cfg(test)]
@@ -609,14 +670,42 @@ impl Store {
             let used = iterations * entry.count;
             return self.serial(memory, state, fuel - used);
         }
+        // Bytes that one lease refused do not go to another one.
+        let mut refused = (entry.region.as_ref())
+            .is_some_and(|r| r.plan.as_ref().is_some_and(OffloadPlan::lease_backoff));
         if let Some(region) = &entry.region
             && let Some(strip) = &region.strip
-            && !region.plan.as_ref().is_some_and(OffloadPlan::lease_backoff)
-            && let Some(iterations) = strip.run(region.root, memory, state, fuel)
+            && !refused
         {
-            self.counters[counter] =
-                self.counters[counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
-            return Run::Complete;
+            match strip.run(region.root, memory, state, fuel) {
+                Ok(iterations) => {
+                    self.counters[counter] = self.counters[counter]
+                        .saturating_add(iterations.min(u32::MAX as u64) as u32);
+                    return Run::Complete;
+                }
+                Err(refusal) => refused = refusal == Refusal::Lease,
+            }
+        }
+        if let Some(region) = &mut entry.region
+            && let Some(ssa) = &mut region.ssa
+            && !refused
+        {
+            match ssa.run(region.root, memory, state, fuel, limit.is_none()) {
+                ssa::Attempt::Ran(iterations) => {
+                    self.ssa_runs += 1;
+                    self.ssa_iterations += iterations;
+                    self.counters[counter] =
+                        self.counters[counter].saturating_add(iterations as u32);
+                    return Run::Complete;
+                }
+                ssa::Attempt::Refused => {}
+                ssa::Attempt::Retired => {
+                    region.ssa = None;
+                    if entry.kernel.is_none() && region.plan.is_none() && region.strip.is_none() {
+                        self.join(rip);
+                    }
+                }
+            }
         }
         self.serial(memory, state, fuel)
     }
@@ -740,6 +829,7 @@ impl Store {
                     features: self.features.unwrap_or_else(HostFeatures::get),
                     counter: entry.counter,
                     checked: entry.checked,
+                    pointer: state.regs[5].wrapping_sub(state.regs[4]),
                 })
             {
                 entry.promotion = Promotion::Pending(ticket);

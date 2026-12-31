@@ -565,7 +565,7 @@ fn long_shifts_define_the_carry_of_a_loop() {
     }
 }
 
-fn decoded(bytes: &[u8]) -> Vec<Instruction> {
+pub(super) fn decoded(bytes: &[u8]) -> Vec<Instruction> {
     let mut insns: Vec<Instruction> = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
@@ -577,7 +577,7 @@ fn decoded(bytes: &[u8]) -> Vec<Instruction> {
 
 /// An instruction of a stack-heavy loop: it addresses the frame, a stream
 /// that a counter indexes, or a pointer that a constant advances.
-fn typical(r: &mut Random) -> Vec<u8> {
+pub(super) fn typical(r: &mut Random) -> Vec<u8> {
     let reg = (r.below(4) as u8) << 3;
     let wide = [0x40, 0x48][r.below(2)];
     let op = [0x8b, 0x89, 0x03, 0x01, 0x33, 0x3b, 0x8a, 0x88][r.below(8)];

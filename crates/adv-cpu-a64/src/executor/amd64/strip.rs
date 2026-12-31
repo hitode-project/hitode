@@ -32,6 +32,15 @@ struct Stream {
     write: bool,
 }
 
+/// Why a strip did not run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The registers do not suit it.
+    State,
+    /// Some byte of the slice may not be lent.
+    Lease,
+}
+
 pub(super) struct Strip {
     pub offset: usize,
     streams: Vec<Stream>,
@@ -388,11 +397,11 @@ impl Strip {
         memory: &mut SparseMemory,
         state: &mut Amd64State,
         fuel: u64,
-    ) -> Option<u64> {
+    ) -> Result<u64, Refusal> {
         if self.packed_fp && !fp_state::sse_exceptions_masked(state.mxcsr) {
-            return None;
+            return Err(Refusal::State);
         }
-        let window = memory.aperture()?;
+        let window = memory.aperture().ok_or(Refusal::State)?;
         let trips = |state: &Amd64State| {
             if self.narrow {
                 state.regs[self.counter] as u32 as u64
@@ -405,20 +414,22 @@ impl Strip {
         for s in &self.streams {
             let address = state.regs[s.reg];
             if !address.is_multiple_of(s.bytes) {
-                return None;
+                return Err(Refusal::State);
             }
-            let offset = window.offset(GuestVa(address), s.bytes as usize)? as u64;
+            let offset = window.offset(GuestVa(address), s.bytes as usize);
+            let offset = offset.ok_or(Refusal::State)? as u64;
             if let Some(extra) = (window.width() as u64 - offset - s.bytes).checked_div(s.step) {
                 n = n.min(1 + extra);
             }
         }
         if n == 0 {
-            return None;
+            return Err(Refusal::State);
         }
         let mut grants = Vec::with_capacity(self.streams.len() * 2);
         for s in &self.streams {
             let start = state.regs[s.reg];
-            let span = start..start.checked_add((n - 1) * s.step + s.bytes)?;
+            let end = start.checked_add((n - 1) * s.step + s.bytes);
+            let span = start..end.ok_or(Refusal::State)?;
             if s.read {
                 grants.push((span.clone(), Access::Read));
             }
@@ -428,7 +439,7 @@ impl Strip {
         }
         // SAFETY: all accesses are naturally aligned inside the granted
         // spans. Execution is serial and ends before releasing the view.
-        unsafe {
+        let ran = unsafe {
             memory.with_native_lease(&grants, |base, tlb| {
                 let features = if self.packed_fp { H::AFP } else { H::EMPTY };
                 let mut runtime = Runtime::slice(state, tlb, features);
@@ -452,9 +463,10 @@ impl Strip {
                 if self.packed_fp {
                     runtime.fp.fold(state);
                 }
-            })?;
-        }
+            })
+        };
+        ran.ok_or(Refusal::Lease)?;
         let completed = initial - trips(state);
-        Some(completed + u64::from(completed < n))
+        Ok(completed + u64::from(completed < n))
     }
 }

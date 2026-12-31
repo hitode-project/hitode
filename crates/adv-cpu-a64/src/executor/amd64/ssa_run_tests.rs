@@ -1,0 +1,375 @@
+//! Optimizer forms in the real executor: a loop becomes hot, the worker
+//! compiles it, and the owner picks its body for every slice.
+use super::ssa_front_tests::{decoded, typical};
+use super::ssa_tests::Random;
+use super::{Amd64Executor, ssa, tier2::HOT};
+use adv_cpu_core::{
+    HostFeatures,
+    amd64::{Exit64, Fault64, FaultKind64, GuestVa, Prot, SparseMemory},
+};
+use std::collections::BTreeMap;
+
+const G: u64 = 0x1_4000_0000;
+const DATA: u64 = G + 0x10000;
+const SIZE: u64 = 0x10000;
+const SP: u64 = DATA + 0x8000;
+
+fn executor(code: &[u8]) -> Amd64Executor {
+    let mut memory = SparseMemory::with_aperture(64, GuestVa(G), 1 << 20).unwrap();
+    memory.map_zeroed(G, 0x4000, Prot::RWX.into()).unwrap();
+    memory.map_zeroed(DATA, SIZE, Prot::RW.into()).unwrap();
+    memory.write(G, code).unwrap();
+    let mut e = Amd64Executor::new(memory);
+    e.state.rip = G;
+    e.state.regs[4] = SP;
+    e
+}
+
+/// A loop at `G` whose region the worker has installed, and the reference.
+struct Pair {
+    native: Amd64Executor,
+    oracle: Amd64Executor,
+    code: std::ops::Range<u64>,
+    /// What the interpreter did while the loop became hot.
+    warm: u64,
+}
+
+impl Pair {
+    /// Warms the loop from the registers that `prepare` sets.
+    fn new(code: &[u8], prepare: impl Fn(&mut Amd64Executor)) -> Self {
+        let mut native = executor(code);
+        prepare(&mut native);
+        let start = native.state.clone();
+        for _ in 0..HOT {
+            native.state = start.clone();
+            native.dispatch(64);
+        }
+        native.code.native.finish_compilation();
+        assert!(native.code.native.optimized(G), "{code:02x?}");
+        let mut oracle = executor(code);
+        prepare(&mut oracle);
+        native.memory.write(DATA, &[0; SIZE as usize]).unwrap();
+        prepare(&mut native);
+        native.state = start;
+        let warm = native.interpreter_fallbacks();
+        let mut pair = Self {
+            native,
+            oracle,
+            code: G..G + code.len() as u64,
+            warm,
+        };
+        pair.compare("warm");
+        pair
+    }
+
+    /// Until both leave the loop or fault.
+    fn finish(&mut self, fuel: Option<u64>, what: &str) -> Option<Exit64> {
+        let mut exit = None;
+        while exit.is_none() && self.code.contains(&self.native.state.rip) {
+            exit = self.native.dispatch(fuel);
+        }
+        let mut expected = None;
+        while expected.is_none() && self.code.contains(&self.oracle.state.rip) {
+            expected = self.reference();
+        }
+        assert_eq!(exit, expected, "{what}");
+        self.compare(what);
+        exit
+    }
+
+    fn fallbacks(&self) -> u64 {
+        self.native.interpreter_fallbacks() - self.warm
+    }
+
+    fn reference(&mut self) -> Option<Exit64> {
+        let e = &mut self.oracle;
+        e.tier0.step(&mut e.state, &mut e.memory)
+    }
+
+    /// The reference retires `count` instructions.
+    fn retire(&mut self, count: u64, what: &str) {
+        for _ in 0..count {
+            assert_eq!(self.reference(), None, "{what}");
+        }
+        self.compare(what);
+    }
+
+    fn compare(&mut self, what: &str) {
+        assert_eq!(self.native.state, self.oracle.state, "{what}");
+        let read = |e: &Amd64Executor| {
+            let mut bytes = vec![0; SIZE as usize];
+            e.memory.read(DATA, &mut bytes).unwrap();
+            bytes
+        };
+        assert!(read(&self.native) == read(&self.oracle), "{what}: memory");
+    }
+}
+
+/// Sums words into a slot and copies them: add eax,[rsi+rcx*4-4];
+/// add [rsp+8],eax; mov [rdi+rcx*4-4],eax; dec ecx; jne.
+const SUM: &[u8] = &[
+    0x03, 0x44, 0x8e, 0xfc, 0x01, 0x44, 0x24, 0x08, 0x89, 0x44, 0x8f, 0xfc, 0xff, 0xc9, 0x75, 0xf0,
+];
+const COUNT: u64 = 5;
+
+fn sum(trips: u64) -> impl Fn(&mut Amd64Executor) {
+    move |e| {
+        let words: Vec<u8> = (0..0x4000u32).map(|n| (n * 37 + n / 5) as u8).collect();
+        e.memory.write(DATA, &words).unwrap();
+        e.state.regs[1] = trips;
+        e.state.regs[6] = DATA;
+        e.state.regs[7] = DATA + 0xa000;
+    }
+}
+
+// spec: A64-OPT-3, A64-AMD64-4, A64-AMD64-1
+#[test]
+fn hot_loops_run_in_the_form_as_in_the_reference() {
+    let mut r = Random(0x5eed_0009);
+    let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut run = 0;
+    while run < 250 {
+        let mut code = Vec::new();
+        for _ in 0..1 + r.below(8) {
+            code.extend(typical(&mut r));
+            if r.below(8) == 0 {
+                // cmp eax, edx; jb over the next part or out of the loop
+                code.extend([0x39, 0xd0, 0x72, [0, 0x70][r.below(2)]]);
+            }
+        }
+        match r.below(4) {
+            0 => code.extend([0xff, 0xc9, 0x75, 0]),
+            1 => code.extend([0x48, 0xff, 0xc9, 0x75, 0]),
+            2 => code.extend([0xff, 0xc1, 0x39, 0xd9, 0x7c, 0]),
+            _ => code.extend([0x48, 0x83, 0xc1, 1, 0x48, 0x39, 0xd9, 0x72, 0]),
+        }
+        let end = code.len() - 1;
+        code[end] = (code.len() as u8).wrapping_neg();
+        let seed = r.next();
+        let prepare = |e: &mut Amd64Executor| {
+            let mut r = Random(seed);
+            let bytes: Vec<u8> = (0..SIZE).map(|_| r.next() as u8).collect();
+            e.memory.write(DATA, &bytes).unwrap();
+            e.state.regs = std::array::from_fn(|_| r.value());
+            e.state.regs[1] = 1 + r.below(1500) as u64;
+            e.state.regs[3] = 1500 + r.below(500) as u64;
+            e.state.regs[4] = SP + 8 * r.below(64) as u64;
+            e.state.regs[5] = e.state.regs[4] + 64;
+            for reg in [6, 7, 8] {
+                e.state.regs[reg] = DATA + 0x2000 + 4 * r.below(0x2800) as u64;
+            }
+            if r.below(8) == 0 {
+                e.state.regs[7] = e.state.regs[4].wrapping_add(8 * r.below(4) as u64);
+            }
+        };
+        // The body may write the counter, and some of these never end.
+        let mut probe = executor(&code);
+        prepare(&mut probe);
+        let (mut steps, mut fault) = (0, None);
+        while probe.state.rip.wrapping_sub(G) < code.len() as u64
+            && fault.is_none()
+            && steps < 60_000
+        {
+            fault = probe.tier0.step(&mut probe.state, &mut probe.memory);
+            steps += 1;
+        }
+        if steps == 60_000 || steps < 100 {
+            continue;
+        }
+        run += 1;
+        let mut pair = Pair::new(&code, prepare);
+        let what = format!("{code:02x?}");
+        let fuel = [None, Some(2048 + r.below(9000) as u64)][r.below(2)];
+        let exit = pair.finish(fuel, &what);
+        let e = &pair.native;
+        let ran = e.optimized_loop_runs() != 0;
+        // Only an instruction that faults is the interpreter's.
+        assert!(pair.fallbacks() <= u64::from(exit.is_some()), "{what}");
+        for (name, hit) in [
+            ("form", ran),
+            ("form and fault", ran && exit.is_some()),
+            ("ordinary", !ran),
+            ("again", e.optimized_loop_runs() > 1),
+        ] {
+            *seen.entry(name).or_default() += u32::from(hit);
+        }
+    }
+    for (name, least) in [
+        ("form", 60),
+        ("form and fault", 3),
+        ("ordinary", 20),
+        ("again", 10),
+    ] {
+        assert!(seen[name] >= least, "{name}: {seen:?}");
+    }
+}
+
+// spec: A64-CTL-7, A64-AMD64-4
+#[test]
+fn a_slice_of_the_form_ends_at_its_last_whole_iteration() {
+    let mut pair = Pair::new(SUM, sum(2500));
+    let mut trips = 0;
+    for extra in 0..COUNT {
+        let fuel = 2050 + extra;
+        assert_eq!(pair.native.dispatch(fuel), None);
+        trips += 2050 / COUNT;
+        assert_eq!(pair.native.state.rip, G);
+        pair.retire(2050, &format!("{fuel}"));
+        assert_eq!(pair.native.optimized_iterations(), trips);
+    }
+    // Less than the form is worth goes to the ordinary body.
+    assert_eq!(pair.native.dispatch(2045), None);
+    pair.retire(2045, "ordinary");
+    assert_eq!(pair.native.optimized_loop_runs(), COUNT);
+    let hits = 2500 - pair.native.state.regs[1] as u32 + u32::from(HOT);
+    assert_eq!(pair.native.observed_entries()[0], (GuestVa(G), hits));
+    pair.finish(None, "end");
+    assert_eq!(pair.fallbacks(), 0);
+}
+
+// spec: A64-MEM-14, A64-AMD64-1, A64-AMD64-2
+#[test]
+fn a_refused_loop_keeps_its_ordinary_body() {
+    let page = |e: &mut Amd64Executor, prot: Prot| {
+        e.memory
+            .protect(DATA + 0xa000, 0x1000, prot.into())
+            .unwrap();
+    };
+    // The output is the promoted slot.
+    let mut pair = Pair::new(SUM, |e| {
+        sum(1000)(e);
+        e.state.regs[7] = SP + 8 - 4 * 900;
+    });
+    pair.finish(None, "alias");
+    assert_eq!(pair.native.optimized_loop_runs(), 0);
+    assert_eq!(pair.fallbacks(), 0);
+
+    // A store that the page refuses faults at its own instruction.
+    let mut pair = Pair::new(SUM, sum(1000));
+    page(&mut pair.native, Prot::READ);
+    page(&mut pair.oracle, Prot::READ);
+    let exit = pair.finish(None, "read-only");
+    let fault = Fault64 {
+        rip: GuestVa(G + 8),
+        kind: FaultKind64::Write(GuestVa(DATA + 0xa000 + 999 * 4)),
+    };
+    assert_eq!(exit, Some(Exit64::Fault(fault)));
+    assert_eq!(pair.native.optimized_loop_runs(), 0);
+
+    // Watched code in the output page needs the checks of the ordinary body.
+    let mut pair = Pair::new(SUM, sum(1000));
+    for e in [&mut pair.native, &mut pair.oracle] {
+        page(e, Prot::RWX);
+        e.memory.write(DATA + 0xaff0, &[0x90, 0xeb, 0xfd]).unwrap();
+    }
+    let start = pair.native.state.clone();
+    pair.native.state.rip = DATA + 0xaff0;
+    assert_eq!(pair.native.dispatch(4), None);
+    pair.native.state = start;
+    assert_ne!(pair.native.memory.code_lines(DATA + 0xaff0), Some(0));
+    pair.finish(None, "watched");
+    assert_eq!(pair.native.optimized_loop_runs(), 0);
+    assert_eq!(pair.fallbacks(), 0);
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn repeated_refusals_link_the_ordinary_body() {
+    let mut pair = Pair::new(SUM, |e| {
+        sum(4000)(e);
+        // The slot aliases the input: every slice is refused.
+        e.state.regs[6] = SP + 8 - 4 * 2000;
+        e.state.regs[7] = DATA + 0x1000;
+    });
+    assert!(!pair.native.code.native.joined(G));
+    let start = pair.native.state.clone();
+    let mut arrivals = 0;
+    while !pair.native.code.native.joined(G) {
+        pair.native.state = start.clone();
+        assert_eq!(pair.native.dispatch(None), None);
+        arrivals += 1;
+        assert!(arrivals < 1000);
+    }
+    assert!(arrivals > 100, "{arrivals}");
+    assert_eq!(pair.native.optimized_loop_runs(), 0);
+    pair.native.state = start;
+    assert_eq!(pair.native.dispatch(None), None);
+    assert_eq!(pair.fallbacks(), 0);
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn linked_code_never_names_the_form() {
+    let mut pair = Pair::new(SUM, sum(3000));
+    let private = pair.native.code.native.private(G).expect("a form");
+    for fuel in [Some(7), Some(2100), Some(4000), None] {
+        assert_eq!(pair.native.dispatch(fuel), None);
+        for body in pair.native.code.native.bodies() {
+            assert!(!private.contains(&body));
+        }
+    }
+    assert!(pair.native.optimized_loop_runs() > 0);
+    assert!(!pair.native.code.native.joined(G));
+}
+
+// spec: A64-AMD64-4, A64-MEM-10
+#[test]
+fn a_rewritten_loop_drops_its_form() {
+    let mut pair = Pair::new(SUM, sum(2500));
+    assert_eq!(pair.native.dispatch(5000), None);
+    pair.retire(5000, "before");
+    assert_eq!(pair.native.optimized_loop_runs(), 1);
+    for e in [&mut pair.native, &mut pair.oracle] {
+        // sub eax,[rsi+rcx*4-4]
+        e.memory.write(G, &[0x2b]).unwrap();
+    }
+    assert_eq!(pair.native.dispatch(5000), None);
+    assert!(!pair.native.code.native.optimized(G));
+    assert_eq!(pair.native.optimized_loop_runs(), 1);
+    pair.finish(None, "after");
+    assert_eq!(pair.fallbacks(), 0);
+}
+
+/// The words from the target of the only backward branch to that branch.
+fn iteration(words: &[u32]) -> &[u32] {
+    let back: Vec<_> = (words.iter().enumerate())
+        .filter_map(|(at, &w)| {
+            let field = |low: u32, bits: u32| ((w << (32 - low - bits)) as i32) >> (32 - bits);
+            let distance = match w {
+                _ if w >> 26 == 0b000101 => field(0, 26),
+                _ if w >> 24 == 0b0101_0100 => field(5, 19),
+                _ if w >> 25 & 0x3f == 0b011010 => field(5, 19),
+                _ if w >> 25 & 0x3f == 0b011011 => field(5, 14),
+                _ => 0,
+            };
+            (distance < 0).then(|| (at as i32 + distance) as usize..at + 1)
+        })
+        .collect();
+    let [range] = &back[..] else {
+        panic!("{back:?}");
+    };
+    &words[range.clone()]
+}
+
+// spec: A64-OPT-3, A64-OPT-6
+#[test]
+fn an_iteration_of_the_form_is_only_its_work() {
+    let form = ssa::Compiled::new(&decoded(SUM), 64, HostFeatures::get()).unwrap();
+    let words = iteration(&form.words);
+    let mut accesses = Vec::new();
+    for &w in words {
+        // Loads and stores, the pairs among them.
+        if w >> 25 & 0b0101 == 0b0100 {
+            // [x27, xM], neither extended nor scaled
+            assert_eq!(w & 0x3b20_fc00, 0x3820_6800, "{w:08x}");
+            assert_eq!(w >> 5 & 31, 27, "{w:08x}");
+            accesses.push(w >> 22 & 3 == 0);
+        }
+        // No state or runtime pointer, and no trip through NZCV registers.
+        assert_ne!(w & 0xffdf_0000, 0xd51b_0000, "{w:08x}");
+    }
+    // The slot lives in a register: one load and one store are left.
+    assert_eq!(accesses, [false, true]);
+    // The rest are nine operations, three branches and two copies.
+    assert!(words.len() <= 16, "{}: {words:08x?}", words.len());
+}

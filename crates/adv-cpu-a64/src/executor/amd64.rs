@@ -38,10 +38,11 @@ mod packed;
 #[cfg(native)]
 mod shadow;
 #[cfg(native)]
-#[cfg_attr(not(test), allow(dead_code))]
 mod ssa;
 #[cfg(all(native, test))]
 mod ssa_front_tests;
+#[cfg(all(native, test))]
+mod ssa_run_tests;
 #[cfg(all(native, test))]
 mod ssa_tests;
 #[cfg(native)]
@@ -238,6 +239,30 @@ impl Amd64Executor {
         #[cfg(native)]
         {
             self.code.native.kernel_iterations
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    /// Slices that ran a loop in the optimizer's form.
+    pub fn optimized_loop_runs(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.ssa_runs
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    /// Guest iterations that began in the optimizer's forms.
+    pub fn optimized_iterations(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.ssa_iterations
         }
         #[cfg(not(native))]
         {
