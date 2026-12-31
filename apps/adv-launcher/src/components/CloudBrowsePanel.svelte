@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import Icon from "./Icon.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { RequestSequence } from "../lib/save-sync-health";
@@ -160,7 +161,7 @@
         source: source(), workKey, syncSetId, revId, contentDigest, rawZip,
         suggestedName: [entry.matchedGameTitle || workKey, entry.setName].join("_"),
       }, null);
-      if (result) notice = t("已导出 {0}", result.label);
+      if (result) notice = t("已导出 {0}", displayWinPath(result.label));
     });
   }
 
@@ -169,7 +170,7 @@
       const result = await call<BatchExportOutcome | null>("save_sync_cloud_export_all_interactive",
         { source: source(), rawZip: true }, null);
       if (result) {
-        notice = t("已导出 {0} 个存档集到 {1}", result.count, result.label);
+        notice = t("已导出 {0} 个存档集到 {1}", result.count, displayWinPath(result.label));
         error = result.failed.join("\n");
       }
     });
@@ -225,7 +226,7 @@
     {#if !target}
       <div class="toolbar">
         <button class="quiet" bind:this={picker} disabled={busy} onclick={pick}>{t("选择文件夹…")}</button>
-        <bdi>{path}</bdi>
+        <bdi>{displayWinPath(path)}</bdi>
       </div>
     {/if}
     {#if !target && sources.length}

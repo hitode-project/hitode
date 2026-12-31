@@ -209,9 +209,9 @@ impl MergePlan<'_> {
             save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
         } else {
             let ctx = ApplyCtx {
+                index: &index,
                 game_id: &game.id,
-                is_active,
-                op: "sync-resolve",
+                op: ApplyOp::Resolve,
                 roots,
                 reg_io,
             };

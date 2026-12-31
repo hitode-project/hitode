@@ -72,7 +72,11 @@ pub fn resolve_compat_mismatch_core(
 fn checked_set(data: &Path, mismatch: &CompatMismatch) -> Result<SaveSetMeta, String> {
     let meta = load_set_meta(data, &mismatch.local_set_id)
         .ok_or_else(|| format!("save set not found: {}", mismatch.local_set_id))?;
-    if meta.head_rev != mismatch.expected_local_head_rev {
+    if meta.game_id != mismatch.game_id
+        || meta.work_key.as_ref() != Some(&mismatch.work_key)
+        || meta.sync_set_id.as_ref() != Some(&mismatch.sync_set_id)
+        || meta.head_rev != mismatch.expected_local_head_rev
+    {
         return Err("compatibility mismatch is stale; re-sync before resolving".into());
     }
     Ok(meta)
@@ -87,6 +91,9 @@ fn preflight(
     let _guard = saves::lock_profiles();
     if running() {
         return Err(RUNNING.into());
+    }
+    if game != mismatch.game_id {
+        return Err("save set does not belong to this game".into());
     }
     if load_pending_tx(data, game).is_some() {
         return Err("game has an interrupted save transaction".into());
@@ -147,30 +154,27 @@ impl Choice<'_> {
         if running() {
             return Err(RUNNING.into());
         }
-        let index = ensure_game_sets(
-            self.data_dir,
-            &self.game.id,
-            Some(self.mismatch.work_key.clone()),
-        )
-        .map_err(|e| e.to_string())?;
-        refresh_active_local_head(self.game, &index, roots, reg_io, &self.identity)?;
+        let set = &self.mismatch.local_set_id;
+        let mut index = prepare_pull(self.game, &self.mismatch.work_key, set, roots, reg_io)?;
+        if (index.active_set_id == *set) != self.mismatch.is_active {
+            return Err("save selection changed; re-sync before resolving".into());
+        }
         let mut meta = checked_set(self.data_dir, self.mismatch)?;
-        let is_active = index.active_set_id == meta.set_id;
-        if is_active {
+        if self.mismatch.is_active {
             let live =
-                compute_launch_fingerprint(&roots.game_folder.join(roots.exe), roots.codepage).ok();
-            if compat_mismatches(
-                live.as_ref().or(meta.compat.as_ref()),
-                self.remote.compat.as_ref(),
-            ) {
-                return Err("incompatible executable fingerprints cannot overwrite active save sets; fork to a separate set instead".into());
+                compute_launch_fingerprint(&roots.game_folder.join(roots.exe), roots.codepage)
+                    .map_err(|e| format!("fingerprint executable: {e}"))?;
+            if Some(&live) != self.mismatch.local_compat.as_ref() {
+                return Err("executable changed; re-sync before resolving".into());
             }
+            index.by_launch_key.insert(live.key(), set.clone());
+            meta.compat = Some(live);
         }
         let rev = remote_to_local_revision(&self.remote, &meta.set_id);
         let ctx = ApplyCtx {
+            index: &index,
             game_id: &self.game.id,
-            is_active,
-            op: "sync-compat-accept",
+            op: ApplyOp::AcceptEdition,
             roots,
             reg_io,
         };

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import ScanExe from "../components/ScanExe.svelte";
@@ -36,7 +37,7 @@
     <main class="scroll body">
       <div>
         <h1 class="phone-h1">{t("添加文件夹")}</h1>
-        {#if !sheetOpen}<div class="mono" style="margin-top: 6px">{scan.root}</div>{/if}
+        {#if !sheetOpen}<div class="mono" style="margin-top: 6px">{displayWinPath(scan.root)}</div>{/if}
       </div>
 
       {#if !sheetOpen}
@@ -74,7 +75,7 @@
                 <span class="box" aria-hidden="true"><Icon name="check" size={12} stroke={2.2} /></span>
                 <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
                   <span lang={textLang(g.name)} class="ell" style="font-size: 15px">{g.name}</span>
-                  <span class="mono ell" lang="ja">{g.path}</span>
+                  <span class="mono ell" lang="ja">{displayWinPath(g.path)}</span>
                 </span>
               </label>
               <div class="sub">
@@ -86,7 +87,9 @@
                   {/if}
                 </span>
                 {#if !locked}
-                  <PhoneImportMini options={SCAN_ENC_OPTIONS} value={scan.encOf(g)} label={t("{0} 的编码", g.name)} onpick={(v) => scan.setEnc(g, v)} />
+                  {#if !device.windowsNative}
+                    <PhoneImportMini options={SCAN_ENC_OPTIONS} value={scan.encOf(g)} label={t("{0} 的编码", g.name)} onpick={(v) => scan.setEnc(g, v)} />
+                  {/if}
                 {/if}
                 {#if g.setup}
               <span class="note" role="status">{t("暂不支持安装")}</span>
@@ -183,11 +186,11 @@
     transition: color var(--motion-base) ease;
     box-sizing: border-box;
     flex: 1;
-    height: 40px;
+    min-height: var(--control-height);
     display: grid;
     place-items: center;
-    border-radius: 8px;
-    font-size: 15px;
+    border-radius: var(--radius-control);
+    font-size: var(--text-lead);
     color: var(--fg2);
     cursor: pointer;
     font-variant-numeric: tabular-nums;

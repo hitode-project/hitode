@@ -287,7 +287,7 @@ pub struct SelectionChange {
 }
 
 impl SelectionChange {
-    fn new(index: &GameSaveSets, target: &str, temporary: bool) -> Self {
+    pub(crate) fn new(index: &GameSaveSets, target: &str, temporary: bool) -> Self {
         let next_return = if !temporary {
             None
         } else if target == index.active_set_id {

@@ -88,7 +88,9 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 The empty library offers pairing and backup import. **Sync library and
 settings now** reads paired devices and encrypted repositories. The launcher
 also checks after pairing and when idle in the foreground. Changes to shared
-preferences and per-game overrides apply without restarting.
+preferences and per-game overrides apply without restarting. When no game
+changes, manual sync reports whether the library is current, no source is
+online or a paired device needs an update.
 
 Manual library transfer works even when automatic library sync is off.
 The unencrypted `hitode-library.zip` contains `hitode-portable.json` (version
@@ -101,9 +103,7 @@ A game received before its files appears as unlinked. Select its local
 folder or use **Scan a folder to link games** in the library to review
 matches. Confirming a batch keeps
 each game’s ID and history. Matching uses the executable fingerprint first,
-then linked titles and executable names. Only fingerprint matches start
-selected. Review other suggestions before selecting them. Ambiguous matches
-are omitted.
+then linked titles and executable names. All unambiguous matches start selected. Clear any you do not want to link.
 
 Under **Saves & sync → Cloud sync & backup**, choose **Browse saves…** beside
 an active location. For a downloaded copy, open **Import & recovery** and
@@ -166,6 +166,10 @@ On a game's Saves page, **Sync now** checks paired LAN devices and then all
 active repositories, even when automatic launch checks are off. Review
 any conflicts or edition differences before continuing. Conflict choices show
 the file count and size from each available manifest beside its timestamp.
+For a different executable, keep a separate set or explicitly sync the
+remote revision into the current set. Direct sync backs up local progress
+and binds the active set to this executable. Independent changes still
+require conflict resolution.
 
 ### Metadata and covers
 
@@ -209,19 +213,18 @@ switch, initially off. A game can follow either default or override it.
 Paths and preferences stay on this PC. Removing a shared path clears its
 automatic launch choices and leaves the installed tool intact.
 
-- For an installed x86 game with a configured tool, the game card’s **Locale**
-  menu replaces **Encoding**. Choose direct launch, the Locale Emulator default,
-  or a named profile from the adjacent `LEConfig.xml` (up to 1 MiB).
+- For an installed game, choose `LEProc.exe` from **Locale** on the
+  game card or in game settings. Both menus offer direct launch, the tool
+  default and profiles from the adjacent `LEConfig.xml` (up to 1 MiB).
   A Japanese profile sets code page 932, Simplified Chinese 936 and Traditional
   Chinese 950. Direct launch and profiles without a recognized location leave
   the encoding unchanged. Direct launch keeps the selected tool path.
-- Game settings let you enable or disable Locale Emulator, choose a different
-  tool per program or enter a custom profile GUID. While enabled, changing
-  **Encoding** selects a matching profile if available, preserving a matching
-  selection or an unlisted GUID. Older shared launch defaults still apply
+- Game settings also allow a custom profile GUID and a per-program tool
+  path while emulation is active. Windows has no separate encoding selector
+  in either view. Older shared launch defaults still apply
   until you choose a launch mode for that game. The tool controls the working
   directory and may supply arguments. Changes take effect on the next launch.
-  Windows always launches x64 games directly.
+  Hitode passes the selected program to the configured tool regardless of architecture.
 - Select `LunaTranslator.exe` and `Magpie.exe` to enable their **Start** buttons
   and automatic launches, including for main games detected outside Hitode.
   Installers and alternate files do not start either tool. Hitode skips
@@ -266,7 +269,8 @@ option. Turning off the tray option also disables background startup at sign-in
 and makes Hitode exit when the window closes.
 
 In **Background activity and save tracking** or the tracked locations on a game's Saves page,
-use **Run check** to test ETW. The check briefly writes a disposable file and
+choose **Authorize and verify** to allow temporary access if needed, or
+**Run check** to test ETW without requesting access. The check briefly writes a disposable file and
 a volatile registry value under the current account. It uses the same event
 reader as a game. Both events must arrive without reported loss. The check
 does not start a game or add a location to the save profile.

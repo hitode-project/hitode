@@ -10,9 +10,9 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
  */
 export const preview = !inTauri;
 
-/** Single import also lists programs whose PE machine is unknown. */
+/** Windows delegates executable support to the native loader. */
 export function acceptsProgram(arch: string, windowsNative: boolean, single = false): boolean {
-  return arch === "x86" || (arch === "x64" ? windowsNative : single);
+  return windowsNative || arch === "x86" || (single && arch !== "x64");
 }
 
 export interface HostInfo {

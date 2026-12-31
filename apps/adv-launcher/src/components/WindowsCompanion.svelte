@@ -79,9 +79,6 @@
       {@render choice("startup", t("登录 Windows 时在后台启动"))}
     {/if}
     {@render choice("observe", t("识别在 Hitode 外启动的游戏"))}
-    {#if prefs?.observe}
-      <p transition:expand>{t("仅识别在本机通过资源管理器、Steam 等启动的已入库游戏。启动时不覆盖存档，退出后按设置同步到其他设备。")}</p>
-    {/if}
     {@render choice("notifications", t("显示存档同步通知"))}
   </fieldset>
   {#if failed}

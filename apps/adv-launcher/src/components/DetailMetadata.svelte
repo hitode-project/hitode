@@ -22,10 +22,10 @@
   <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
   {#if device.saveSets}<DetailSaveRow gameId={game.id} />{/if}
   <dt>{source}</dt><dd><VndbLink {game} /></dd>
-  {#if !phone && locale.supported && locale.tools.path && locale.tools.settings}
+  {#if device.windowsNative && !phone && locale.supported}
     <dt class="locale">{t("语言转区")}</dt>
     <dd><LocalePicker {locale} /></dd>
-  {:else}
+  {:else if !device.windowsNative}
     <dt>{t("编码")}</dt>
     <dd>
       <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>

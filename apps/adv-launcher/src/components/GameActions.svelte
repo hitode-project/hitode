@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { device } from "../lib/device.svelte";
   import type { Snippet } from "svelte";
   import { androidStorage, permissionBlocked } from "../lib/android-access.svelte";
@@ -32,7 +33,7 @@
       <div style="color: var(--fg); font-weight: 500">
         {unlinked ? t("尚未关联本机游戏文件夹") : blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
       </div>
-      <div class="mono" style="margin-top: 2px">{game.path}</div>
+      <div class="mono" style="margin-top: 2px">{displayWinPath(game.path)}</div>
       {#if library.relocateError?.id === game.id}<div style="margin-top: 6px">{library.relocateError.message}</div>{/if}
     </div>
   </div>
@@ -156,7 +157,7 @@
   .game-actions { margin-top: 22px; }
   .game-actions.phone { margin-top: 26px; }
   .game-actions.tight, :global([data-layout="floating"]) .game-actions { margin-top: 12px; }
-  .game-actions .primary { font-size: 13px; }
+  .game-actions .primary { font-size: var(--text-body); }
   .game-actions:not(.immersive) .saves > span { display: none; }
   .saves { position: relative; }
   .saves .sync-dot {
@@ -173,12 +174,10 @@
     background: var(--danger);
   }
   .fav svg { overflow: visible; transition: fill-opacity var(--motion-fast) ease; }
-  .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
-  .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
+  .phone .primary { min-height: var(--action-height-lg); border-radius: var(--radius-pill); font-size: var(--text-lead); }
+  .phone :global(.ghost) { flex: none; width: var(--action-height-lg); height: var(--action-height-lg); border-radius: var(--radius-pill); }
   :global([data-layout="floating"]) .game-actions.phone { margin-top: 18px; }
   @media (max-height: 540px) and (min-width: 540px) {
     .game-actions.phone { margin-top: 0; }
-    .phone .primary { height: 42px; border-radius: 21px; font-size: 14px; }
-    .phone :global(.ghost) { width: 42px; height: 42px; border-radius: 21px; }
   }
 </style>

@@ -201,9 +201,11 @@ test("onHostEvent retries startup ACL rejections, cancels cleanly, and reports p
 });
 
 // spec: HOST-LIB-2
-test("x64 is selectable only for the Windows native host", () => {
+test("Windows leaves executable architecture to the native loader", () => {
   for (const single of [true, false]) {
-    assert.equal(acceptsProgram("x64", true, single), true);
+    for (const arch of ["x86", "x64", "other"]) {
+      assert.equal(acceptsProgram(arch, true, single), true);
+    }
     assert.equal(acceptsProgram("x64", false, single), false);
     assert.equal(acceptsProgram("x86", false, single), true);
     assert.equal(acceptsProgram("other", false, single), single);

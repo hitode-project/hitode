@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { device } from "../lib/device.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -13,7 +14,7 @@
 
 <div class="row">
   <span class="t">{t("游戏文件夹")}</span>
-  <span class="folder" title={game.path}>{folder}</span>
+  <span class="folder" title={displayWinPath(game.path)}>{folder}</span>
   <button class="quiet" aria-label={t(label)} title={t(label)} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>{t("打开")}</button>
 </div>
 {#if device.gameView || device.simulated}

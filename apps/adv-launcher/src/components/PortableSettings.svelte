@@ -29,10 +29,16 @@
     }
   }
 
-  function report(result?: PortableSyncResult) {
+  function report(result?: PortableSyncResult, fromFile = false) {
     if (!result) return;
-    status = t("已新增 {0} 个游戏，更新 {1} 个游戏", result.addedGames, result.updatedGames);
     error = result.errors.join("\n");
+    if (result.addedGames || result.updatedGames) {
+      status = t("已新增 {0} 个游戏，更新 {1} 个游戏", result.addedGames, result.updatedGames);
+    } else if (result.olderPeers.length) {
+      status = t("「{0}」版本过旧，更新后可同步游戏库", result.olderPeers.join(", "));
+    } else if (!error) {
+      status = fromFile || result.reachableSources ? t("已是最新") : t("未连接到在线设备或云同步");
+    }
   }
 
   function pick() {
@@ -50,7 +56,7 @@
 
   async function restore(path: string) {
     await run(async () => {
-      report(await importLibrary(path));
+      report(await importLibrary(path), true);
       preview = undefined;
     });
     if (!preview) await close();

@@ -67,6 +67,8 @@ pub(crate) struct PortableSyncResult {
     portable_settings: PortableSettings,
     added_games: usize,
     updated_games: usize,
+    older_peers: Vec<String>,
+    reachable_sources: usize,
     subtitles: BTreeMap<String, Vec<SharedSubtitles>>,
     work_keys: BTreeMap<String, String>,
     errors: Vec<String>,
@@ -820,59 +822,94 @@ pub(super) fn send(
     }
 }
 
-fn run(
-    app: AppHandle,
-    input: Option<PortableSettingsInput>,
-    peer: Option<Option<String>>,
-) -> Result<PortableSyncResult, String> {
+enum Operation {
+    State,
+    Publish(PortableSettingsInput),
+    Pull(Option<String>),
+}
+
+#[derive(Default)]
+struct Sources {
+    docs: Vec<DeviceHeadsDoc>,
+    older_peers: Vec<String>,
+    reachable: usize,
+    errors: Vec<String>,
+}
+
+impl Sources {
+    fn pull_peer(&mut self, data: &Path, id: &str) -> Result<(), String> {
+        let (t, supported) = crate::sync_lan::LanPeerTransport::for_portable(data, id)?;
+        let start = self.docs.len();
+        read(data, &t, &mut self.docs)?;
+        self.reachable += 1;
+        // Builds predating the flag may already publish library entries.
+        if !supported
+            && self.docs[start..]
+                .iter()
+                .all(|d| d.portable_library.is_empty())
+        {
+            self.older_peers.push(t.peer_device_name().to_owned());
+        }
+        Ok(())
+    }
+
+    fn pull_all(&mut self, data: &Path) -> Result<(), String> {
+        let cfg = crate::sync_lan::load_lan_config(data)?;
+        if cfg.enabled {
+            for peer in cfg.peers {
+                if let Err(e) = self.pull_peer(data, &peer.device_id)
+                    && e != "network_unreachable"
+                {
+                    self.errors.push(e);
+                }
+            }
+        }
+        self.errors
+            .extend(crate::sync_cloud::portable_sources(data, false, |t| {
+                read(data, t, &mut self.docs)?;
+                self.reachable += 1;
+                Ok(())
+            })?);
+        Ok(())
+    }
+}
+
+fn run(app: AppHandle, operation: Operation) -> Result<PortableSyncResult, String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let store = app.state::<Mutex<library::Library>>();
-    let mut docs = Vec::new();
-    let mut errors = Vec::new();
+    let mut sources = Sources::default();
     if !load_sync_state(&data)?.portable.disabled {
-        if let Some(input) = input {
-            with_sync_state_mut(&data, |state| {
-                state.portable.settings.ingest(input, library::now())?;
-                state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
-                Ok::<_, String>(())
-            })??;
-            let games = store.lock().unwrap().games.clone();
-            capture(&data, &games, true)?;
-            errors.extend(crate::sync_cloud::portable_sources(&data, true, |t| {
-                send(&data, t, &games)
-            })?);
-        }
-        if let Some(peer) = peer {
-            let cfg = crate::sync_lan::load_lan_config(&data)?;
-            if let Some(id) = peer {
-                let t = crate::sync_lan::LanPeerTransport::for_portable(&data, &id)?;
-                read(&data, &t, &mut docs)?;
-            } else {
-                if cfg.enabled {
-                    for peer in cfg.peers {
-                        if let Err(e) =
-                            crate::sync_lan::LanPeerTransport::for_portable(&data, &peer.device_id)
-                                .and_then(|t| read(&data, &t, &mut docs))
-                        {
-                            errors.push(e)
-                        }
-                    }
-                }
-                errors.extend(crate::sync_cloud::portable_sources(&data, false, |t| {
-                    read(&data, t, &mut docs)
-                })?);
+        match operation {
+            Operation::State => {}
+            Operation::Pull(Some(id)) => sources.pull_peer(&data, &id)?,
+            Operation::Pull(None) => sources.pull_all(&data)?,
+            Operation::Publish(input) => {
+                with_sync_state_mut(&data, |state| {
+                    state.portable.settings.ingest(input, library::now())?;
+                    state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+                    Ok::<_, String>(())
+                })??;
+                let games = store.lock().unwrap().games.clone();
+                capture(&data, &games, true)?;
+                sources
+                    .errors
+                    .extend(crate::sync_cloud::portable_sources(&data, true, |t| {
+                        send(&data, t, &games)
+                    })?);
             }
         }
     }
-    let mut result = apply(&data, &store, &app.state::<Activity>(), &docs)?
+    let mut result = apply(&data, &store, &app.state::<Activity>(), &sources.docs)?
         .ok_or("Portable library update deferred because the library is busy or changed")?;
-    result.errors = errors;
+    result.older_peers = sources.older_peers;
+    result.reachable_sources = sources.reachable;
+    result.errors = sources.errors;
     Ok(result)
 }
 
 #[tauri::command]
 pub(crate) async fn save_sync_portable_state(app: AppHandle) -> Result<PortableSyncResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run(app, None, None))
+    tauri::async_runtime::spawn_blocking(move || run(app, Operation::State))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -881,7 +918,7 @@ pub(crate) async fn save_sync_portable_publish(
     app: AppHandle,
     settings: PortableSettingsInput,
 ) -> Result<PortableSyncResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run(app, Some(settings), None))
+    tauri::async_runtime::spawn_blocking(move || run(app, Operation::Publish(settings)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -890,7 +927,7 @@ pub(crate) async fn save_sync_pull_portable(
     app: AppHandle,
     peer_id: Option<String>,
 ) -> Result<PortableSyncResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run(app, None, Some(peer_id)))
+    tauri::async_runtime::spawn_blocking(move || run(app, Operation::Pull(peer_id)))
         .await
         .map_err(|e| e.to_string())?
 }

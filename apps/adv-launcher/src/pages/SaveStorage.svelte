@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
   import CloudPanel from "../components/CloudPanel.svelte";
@@ -294,7 +295,7 @@
               <select class="field" disabled={busy} bind:value={targets[i]}>
                 <option value="">{t("跳过此文件")}</option>
                 {#each localGames as game (game.id)}
-                  <option value={game.id}>{game.title} — {game.path}</option>
+                  <option value={game.id}>{game.title} — {displayWinPath(game.path)}</option>
                 {/each}
               </select>
             </label>

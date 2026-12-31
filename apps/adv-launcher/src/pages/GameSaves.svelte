@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import WindowsObserver from "../components/WindowsObserver.svelte";
@@ -1070,7 +1071,7 @@
                               <div class="mono save-path muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
                               <div class="meta">{formatCandidateReason(cand.reason)}</div>
                               {#if device.windowsNative}
-                                <div class="mono save-path">{cand.resolvedPath ?? t("此电脑无法定位此路径。")}</div>
+                                <div class="mono save-path">{displayWinPath(cand.resolvedPath ?? "") || t("此电脑无法定位此路径。")}</div>
                                 {#if cand.existingFiles}
                                   <div class="meta tabular">
                                     {cand.existingTruncated ? "≥ " : ""}{t("{0} 个文件", cand.existingFiles)} · {storageSize(cand.existingBytes ?? 0)}

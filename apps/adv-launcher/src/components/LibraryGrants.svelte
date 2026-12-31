@@ -7,7 +7,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { networkError } from "../lib/network.svelte";
-  import { VisibleChecks, assessment, supported, type Access, gameAccess, type Permissions, type Readiness } from "../lib/sharing";
+  import { VisibleChecks, supported, type Access, gameAccess, type Permissions, type Readiness } from "../lib/sharing";
 
   let { peer, name, initial }: {peer: string; name: string; initial?: string | undefined} = $props();
   let permissions = $state.raw<Permissions>({ fullLibrary: false, grants: [], excluded: [] });
@@ -152,8 +152,7 @@
             <div class="title">
               <strong>{game.title}</strong>
               {#if info}
-                <p>{#if info.machine}{info.machine} · {/if}{t(assessment(info))} {info.codepage ? "· CP" + info.codepage : ""}
-                  {info.opengl ? "· OpenGL" : ""} {info.disc ? "· " + t("光盘") : ""} {info.registry ? "· .reg" : ""}</p>
+                <p>{incompatible ? t("仅浏览") : t("可尝试跨端游玩")}</p>
               {:else}
                 <p>{info === null ? t("检查失败，请稍后再试") : t("正在检查…")}</p>
               {/if}

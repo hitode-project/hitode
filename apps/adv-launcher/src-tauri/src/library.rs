@@ -1080,7 +1080,7 @@ fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
     exes.sort_by_key(|e| std::cmp::Reverse(e.size));
     registry_files.sort_by_key(|name| registry_file_rank(name));
     let suggested = exes.iter().position(|e| {
-        e.arch == "x86"
+        e.supported()
             && !prefixed(&e.path, &["setup", "install", "unins", "config"])
             && !packaged(&folder.join(&e.path))
     });
@@ -1309,6 +1309,13 @@ pub struct ExeCandidate {
     codepage: u32,
     in_library: Option<String>,
 }
+
+impl ExeCandidate {
+    fn supported(&self) -> bool {
+        cfg!(windows) || self.arch == "x86"
+    }
+}
+
 fn registry_file_rank(name: &str) -> (u8, u8, String) {
     let lower = name.to_ascii_lowercase();
     let stem = Path::new(name)
@@ -2281,14 +2288,25 @@ mod tests {
         let found = inspect(&lib.known(), &dir).unwrap();
         let arch: Vec<_> = found.exes.iter().map(|e| e.arch).collect();
         assert_eq!(arch, ["x86", "x64", "x86", "x86", "other", "other"]);
-        assert_eq!(found.suggested, Some(2));
+        let expected = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!(found.suggested, Some(expected));
         assert_eq!(found.exes[2].codepage, 936);
         assert_eq!(found.in_library, Some(game.id));
         // A scan offers every candidate, not only the suggestion.
         let row = &scan(&lib.known(), dir.clone(), 1).unwrap()[0];
         assert_eq!(row.exes.len(), found.exes.len());
-        assert_eq!(row.exe.as_ref().map(|e| &e.path), Some(&found.exes[2].path));
+        assert_eq!(
+            row.exe.as_ref().map(|e| &e.path),
+            Some(&found.exes[expected].path)
+        );
         fs::remove_file(dir.join("game_chs.EXE")).unwrap();
+        assert_eq!(
+            scan(&lib.known(), dir.clone(), 1).unwrap()[0].setup,
+            !cfg!(windows)
+        );
+        fs::remove_file(dir.join("large.exe")).unwrap();
+        fs::remove_file(dir.join("odd.exe")).unwrap();
+        fs::remove_file(dir.join("invalid.exe")).unwrap();
         assert!(inspect(&lib.known(), &dir).unwrap().suggested.is_none());
         assert!(scan(&lib.known(), dir.clone(), 1).unwrap()[0].setup);
         fs::remove_dir_all(dir).unwrap();

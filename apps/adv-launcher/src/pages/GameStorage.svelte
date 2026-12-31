@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { expand, unfold } from "../lib/transitions";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
@@ -212,7 +213,7 @@
         <Cover {game} style="width: 65px; flex: none" />
         <div><h2>{game.title}</h2>{#if game.offline || location || blocked}<span class="sub">{t(locationLabel)}</span>{/if}</div>
       </div>
-      <div class="mono path">{blocked ? game.path : (location?.displayPath ?? "")}</div>
+      <div class="mono path">{displayWinPath(blocked ? game.path : location?.displayPath)}</div>
       {#if blocked}
         {@const relocating = library.relocating === game.id}
         <div class="actions">
@@ -379,7 +380,7 @@
     : operation === "copied" ? "复制完成"
     : "打开所在文件夹"
   )}</h2>
-  {#if operation !== "delete-orphans"}<div class="mono path">{path}</div>{/if}
+  {#if operation !== "delete-orphans"}<div class="mono path">{displayWinPath(path)}</div>{/if}
   {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
   {#if busy}<p role="status" class="sub">{t("正在处理…")}</p>{/if}
   {#if operation === "delete" && active}

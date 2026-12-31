@@ -1,6 +1,5 @@
 import { untrack } from "svelte";
 import { GameLocale } from "./windows-tools.svelte";
-import { supportsLocale } from "./locale-profiles";
 import { device } from "./device.svelte";
 import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
@@ -180,7 +179,7 @@ export class GameForm {
       if (all.length === 0) return "";
       return all.length === 1 ? all[0]! : t("{0} 等 {1} 项", all[0]!, all.length);
     });
-    this.locale = new GameLocale(() => this.game, () => this.supportsLocale);
+    this.locale = new GameLocale(() => this.game);
     $effect(() => {
       // Native choices can also change from the game card while this form is open.
       const setup = $state.snapshot(this.setup);
@@ -254,10 +253,6 @@ export class GameForm {
 
   get nativeOptions() {
     return this.locale.options;
-  }
-
-  get supportsLocale(): boolean {
-    return supportsLocale(this.#candidates, this.exe);
   }
 
   nativeOption(key: "workingDirectory" | "localeEmulator" | "localeProfile", value: string) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import FontOptions from "./FontOptions.svelte";
   import GameFontFiles from "./GameFontFiles.svelte";
   import GameFontMap from "./GameFontMap.svelte";
@@ -87,23 +88,25 @@
             </label>
           </div>
           {#if !game.setup}<GameLaunchOptions {form} />{/if}
-          <div class="row">
-            <span class="t" style="display: flex; flex-direction: column; gap: 3px">
-              <span>{t("编码")}</span>
-              <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
-            </span>
-            <SettingsSeg
-              variant="sheet"
-              label={t("编码")}
-              value={String(game.codepage)}
-              onpick={(v) => form.setCodepage(Number(v) as Codepage)}
-              options={[
-                { value: "932", label: t("日文") },
-                { value: "936", label: t("简体中文") },
-                { value: "950", label: t("繁体中文") },
-              ]}
-            />
-          </div>
+          {#if !device.windowsNative}
+            <div class="row">
+              <span class="t" style="display: flex; flex-direction: column; gap: 3px">
+                <span>{t("编码")}</span>
+                <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
+              </span>
+              <SettingsSeg
+                variant="sheet"
+                label={t("编码")}
+                value={String(game.codepage)}
+                onpick={(v) => form.setCodepage(Number(v) as Codepage)}
+                options={[
+                  { value: "932", label: t("日文") },
+                  { value: "936", label: t("简体中文") },
+                  { value: "950", label: t("繁体中文") },
+                ]}
+              />
+            </div>
+          {/if}
           {#if device.windowsNative && !game.setup}
             <div class="row">
               <span class="t">{t("跨设备游玩")}</span>
@@ -327,7 +330,7 @@
               <span>{t("打开 C 盘")}</span>
             </button>
           {/if}
-          <button class="quiet" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
+          <button class="quiet" title={displayWinPath(game.path)} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
             <Icon name="folder" size={15} />
             <span>{t(canRevealGame() ? revealLabel() : "打开所在文件夹")}</span>
           </button>
@@ -563,7 +566,7 @@
   /* The board's quiet button: a pill with an icon gap and a dimmed disabled state. */
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
+    min-height: var(--action-height);
     padding: 0 var(--action-padding);
     display: flex;
     align-items: center;

@@ -18,7 +18,7 @@ export function profileLabel(profile: LocaleProfile) {
 }
 
 export function launchLabel(tool: Tool) {
-  return tool === "localeEmulator" ? t("使用 Locale Emulator 转区") : t("{0} 随游戏启动", tools[tool].name);
+  return t("{0} 随游戏启动", tools[tool].name);
 }
 
 export type ToolSettings = {

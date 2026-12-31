@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { onMount, tick } from "svelte";
   import { libraryPickFolder } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
@@ -20,7 +21,7 @@
     return matches
       .map((match, index) => ({ match, index }))
       .filter(({ match }) => !needle ||
-        [match.gameTitle, match.folder, match.exe].some((text) => text.toLowerCase().includes(needle)));
+        [match.gameTitle, displayWinPath(match.folder), match.exe].some((text) => text.toLowerCase().includes(needle)));
   });
   const allVisibleChecked = $derived(visible.length > 0 && visible.every(({ index }) => checked[index]));
   const available = $derived(library.games.some(game => game.offline === "unlinked"));
@@ -41,7 +42,7 @@
       status = t("正在扫描…");
       query = "";
       matches = await matchUnlinked(root);
-      checked = matches.map(match => match.confidence === "fingerprint");
+      checked = matches.map(() => true);
       status = matches.length ? "" : t("未找到可关联的游戏。");
     } catch (e) {
       status = "";
@@ -107,10 +108,9 @@
           <span>
             <span class="match-title">{match.gameTitle}</span>
             <span class="match-meta">
-              {match.confidence === "fingerprint" ? t("指纹匹配") : match.confidence === "metadata" ? t("资料匹配") : t("标题匹配")}
-              {#if match.confidence !== "fingerprint"} · {t("疑似匹配，请确认")}{/if}
+              {match.confidence === "fingerprint" ? t("指纹") : match.confidence === "metadata" ? t("资料") : t("标题")}
             </span>
-            <bdi>{match.folder} · {match.exe}</bdi>
+            <bdi>{displayWinPath(match.folder)} · {match.exe}</bdi>
           </span>
         </label>
       {:else}
@@ -136,7 +136,7 @@
   .match-row input { flex: 0 0 auto; margin: 3px 0 0; }
   .match-row > span { min-width: 0; display: grid; gap: 2px; }
   .match-title { font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
-  .match-meta { font-size: var(--text-caption); color: var(--fg2); line-height: 1.35; }
+  .match-meta { justify-self: start; padding: 0 var(--inline-gap); background: var(--control-fill); border-radius: var(--radius-pill); font-size: var(--text-caption); color: var(--fg2); line-height: 1.35; }
   bdi { display: block; color: var(--fg3); font-size: var(--text-caption); line-height: 1.35; overflow-wrap: anywhere; }
   button { white-space: normal; max-width: 100%; }
   p { margin: 0; font-size: var(--text-body); overflow-wrap: anywhere; }

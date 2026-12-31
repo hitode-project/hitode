@@ -217,7 +217,7 @@
       {t("{0} 上的主程序版本与本机不同", compat.remoteDeviceName)}
     </div>
     <p class="desc">
-      {t("不同版本的存档格式可能不兼容。建议将远端存档另存为独立存档集，以免覆盖本机进度。")}
+      {compat.isActive ? t("直接同步前会备份本机存档。") : t("此存档集未启用。")}
     </p>
     {#if error}
       <div class="err">{error}</div>
@@ -225,6 +225,13 @@
     <div class="acts">
       <button
         class="btn primary"
+        disabled={busy}
+        onclick={() => onResolveCompat?.({ choice: "acceptIntoSet" })}
+      >
+        {forLaunch ? t("直接同步并启动") : compat.isActive ? t("直接同步到当前存档集") : t("同步到对应存档集")}
+      </button>
+      <button
+        class="btn quiet"
         disabled={busy}
         onclick={() => onResolveCompat?.({ choice: "forkRemote" })}
       >

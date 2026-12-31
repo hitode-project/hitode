@@ -88,21 +88,23 @@
         </label>
       </div>
       {#if !game.setup}<GameLaunchOptions {form} />{/if}
-      <div class="row">
-        <span class="t" style="display: flex; flex-direction: column; gap: 3px">
-          <span>{t("编码")}</span>
-          <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
-        </span>
-        <label class="selw">
-          <span class="sel-label">{game.codepage === 936 ? t("简体中文") : game.codepage === 950 ? t("繁体中文") : t("日文")}</span>
-          {@render chevron()}
-          <select aria-label={t("编码")} value={String(game.codepage)} onchange={(e) => form.setCodepage(Number(e.currentTarget.value) as Codepage)}>
-            <option value="932">{t("日文")}</option>
-            <option value="936">{t("简体中文")}</option>
-            <option value="950">{t("繁体中文")}</option>
-          </select>
-        </label>
-      </div>
+      {#if !device.windowsNative}
+        <div class="row">
+          <span class="t" style="display: flex; flex-direction: column; gap: 3px">
+            <span>{t("编码")}</span>
+            <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
+          </span>
+          <label class="selw">
+            <span class="sel-label">{game.codepage === 936 ? t("简体中文") : game.codepage === 950 ? t("繁体中文") : t("日文")}</span>
+            {@render chevron()}
+            <select aria-label={t("编码")} value={String(game.codepage)} onchange={(e) => form.setCodepage(Number(e.currentTarget.value) as Codepage)}>
+              <option value="932">{t("日文")}</option>
+              <option value="936">{t("简体中文")}</option>
+              <option value="950">{t("繁体中文")}</option>
+            </select>
+          </label>
+        </div>
+      {/if}
       {#if device.windowsNative && !game.setup}
         <div class="row">
           <span class="t">{t("跨设备游玩")}</span>
@@ -595,7 +597,7 @@
   /* The board's quiet button: a pill with a dimmed disabled state. */
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
+    min-height: var(--action-height);
     padding: 0 var(--action-padding);
     display: flex;
     align-items: center;

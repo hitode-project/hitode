@@ -341,17 +341,17 @@ An empty folder means unlinked. Linking MUST validate the executable and preserv
 
 ### HOST-LIB-2 Executable candidates
 
-**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST select the largest x86 excluding stems starting with `setup`, `install`, `unins` or `config`, NSIS or mostly-appended-payload packages and console programs, or null. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
+**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST select the largest supported program excluding stems starting with `setup`, `install`, `unins` or `config`, NSIS or mostly-appended-payload packages and console programs, or null. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
-The Windows native library MUST also allow selecting x64 programs in single imports, scans and game settings. Other hosts MUST keep x64 unavailable.
+Windows native imports, scans, linking and launches MUST leave architecture support to the Windows loader. Other hosts MUST suggest only x86 programs and keep x64 unavailable.
 
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
 
 ### HOST-LIB-14 Windows native sessions
 
-**Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. A selected Locale Emulator profile MUST apply only to x86 games through the chosen local LEProc executable.
+**Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. A selected Locale Emulator profile MUST use the chosen local LEProc executable regardless of game architecture.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
@@ -363,7 +363,7 @@ An auxiliary program MUST retain the registered main program's save identity. A 
 
 After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.
 
-External tool paths stay on this PC. Locale Emulator wraps only 32-bit launches from Hitode and may use a per-program path. The game’s direct or emulated launch choice overrides any legacy global locale default. A named profile with a recognized location sets the game’s code page. While emulation is enabled, changing the code page selects a matching profile if available and preserves unlisted GUIDs. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
+External tool paths stay on this PC. Locale Emulator may use a per-program path. The game’s direct or emulated launch choice overrides any legacy global locale default. A named profile with a recognized location sets the game’s code page. The Windows game card and game settings offer a single locale control and no separate encoding control. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
 
 ### HOST-LIB-15 Windows companion
 
@@ -777,7 +777,9 @@ Manual batch imports MUST validate each package separately and create inactive s
 
 ### HOST-SAVE-8 Cross-device save synchronization model
 
-**Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
+**Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST block automatic replacement of active sets.
+
+Explicit acceptance of a remote edition MUST verify the local head and launch fingerprint. The recovery transaction MUST cover backup and binding of the active set to the local executable. Divergent progress still requires conflict resolution.
 **Verification**: Test
 
 A manifest MUST match its advertised identity, kind, work, save set and digest before caching or applying it. Conflicting destinations and self-references MUST be rejected.
@@ -788,6 +790,8 @@ Subtitle settings travel in protected device heads under the portable work key, 
 
 Portable library metadata (512 KiB) and preferences (128 KiB) MUST default on only over paired LAN or encrypted repositories. Newer edits win per title, favorite, adult flag, global field and per-work settings record.
 Transfers MUST omit local paths, launch options, credentials and consent. Custom covers MUST pass digest, image signature and 2 MiB checks. Imported games start unlinked and MUST preserve any existing local installation.
+
+The authenticated LAN device list advertises portable library support separately from save sync. An absent capability MUST NOT disable save sync. Manual pulls distinguish an older peer from an unavailable source or an unchanged library.
 
 Offline transfers MUST use the same portable fields and privacy limits. Imports MUST validate the version and every referenced cover before merging and leave automatic sync choices unchanged.
 
@@ -920,6 +924,8 @@ Try existing permissions and observers first. After access denial, request Windo
 **Verification**: Test
 
 During local discovery, a layout can suggest grouping a directory only if all its files were independently observed. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. The observer MUST leave newly discovered registry keys for local review.
+
+New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. This filter does not revoke manual permissions.
 
 A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 

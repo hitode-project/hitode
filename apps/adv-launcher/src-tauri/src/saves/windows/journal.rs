@@ -44,6 +44,7 @@ const LIMIT: usize = 512;
 
 fn interesting(name: &str, attributed: bool) -> bool {
     let lower = name.to_ascii_lowercase();
+    // Drivers and overlays can write from the game's process.
     if lower.split('/').any(|part| {
         matches!(
             part,
@@ -58,6 +59,49 @@ fn interesting(name: &str, attributed: bool) -> bool {
                 | "crashes"
                 | "crashdumps"
                 | "gpucache"
+                | "nvidia"
+                | "nvidia corporation"
+                | "nv_cache"
+                | "glcache"
+                | "dxcache"
+                | "d3dscache"
+                | "amd"
+                | "radeon"
+                | "intel"
+                | "shadercache"
+                | "shader_cache"
+                | "khronos"
+                | "vulkan"
+                | "mesa"
+                | "directx"
+                | "dxvk"
+                | "rtss"
+                | "rivatuner"
+                | "afterburner"
+                | "discord"
+                | "obs-studio"
+                | "reshade"
+                | "specialk"
+                | "nahimic"
+                | "realtek"
+                | "dolby"
+                | "razer"
+                | "logitech"
+                | "corsair"
+                | "steelseries"
+                | "steam"
+                | "magpie"
+                | "lunatranslator"
+                | "hitode"
+                | "org.hitode.launcher"
+                | "fontconfig"
+                | "cef"
+                | "package cache"
+                | "squirreltemp"
+                | "connecteddevicesplatform"
+                | "comms"
+                | "deployment"
+                | "assembly"
                 | "webview2"
                 | "ebwebview"
                 | "packages"
@@ -91,7 +135,8 @@ fn interesting(name: &str, attributed: bool) -> bool {
             | "reg"
             | "lnk"
             | "url"
-    ) || file.starts_with('.')
+    ) || file == "nvapptimestamps"
+        || file.starts_with('.')
     {
         return false;
     }
@@ -105,6 +150,19 @@ fn interesting(name: &str, attributed: bool) -> bool {
             || stem.starts_with("save")
             || stem.starts_with("slot")
             || matches!(stem, "global" | "systemsave" | "persistent" | "gamedata")))
+}
+
+impl Permissions {
+    pub(super) fn prune_journal(&mut self) {
+        self.journal.retain(|candidate| {
+            // Directories were grouped from observed files, not observed as files.
+            interesting(
+                &candidate.path,
+                candidate.kind == LocationKind::Directory
+                    || candidate.reason == CandidateReason::GameWrite,
+            )
+        });
+    }
 }
 
 impl Evidence {
@@ -136,6 +194,7 @@ impl Evidence {
         profile: &SaveProfile,
         local: &mut Permissions,
     ) {
+        local.prune_journal();
         local.discovery = Some(self.coverage);
         for key in self.keys {
             if local.registry_hints.len() < 64
@@ -375,6 +434,53 @@ impl WriteJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-SAVE-15 HOST-SAVE-16
+    #[test]
+    fn injected_driver_writes_never_become_save_candidates() {
+        let mut observed = Evidence::default();
+        let mut local = Permissions::default();
+        for (anchor, path) in [
+            (
+                Anchor::ProgramData,
+                "NVIDIA Corporation/Drs/nvAppTimestamps",
+            ),
+            (Anchor::ProgramData, "Studio/Drs/nvAppTimestamps"),
+            (Anchor::UserProfile, "AppData/Local/D3DSCache/slot.bin"),
+            (Anchor::UserProfile, "AppData/Local/NVIDIA/DXCache/save.sav"),
+            (Anchor::UserProfile, "AppData/Local/AMD/DxCache/1"),
+            (Anchor::UserProfile, "AppData/Local/Intel/ShaderCache/1"),
+            (Anchor::UserProfile, "AppData/Local/Discord/slot.dat"),
+            (Anchor::ProgramData, "Studio/Game/save01.sav"),
+            (Anchor::GameDir, "savedata/data01.sav"),
+        ] {
+            observed.add(anchor, path.into(), true);
+            local.journal.push(TrackedCandidate {
+                anchor,
+                path: path.into(),
+                reason: CandidateReason::GameWrite,
+                kind: LocationKind::File,
+                last_seen_at: 0,
+            });
+        }
+        let expected = BTreeSet::from([
+            (Anchor::ProgramData, "Studio/Game/save01.sav".to_owned()),
+            (Anchor::GameDir, "savedata/data01.sav".to_owned()),
+        ]);
+        assert_eq!(observed.writes, expected);
+        let data = std::env::temp_dir().join(save_sets::new_random_id("journal"));
+        local.write(&data, "game").unwrap();
+        let saved = Permissions::read(&data, "game").unwrap();
+        assert_eq!(
+            saved
+                .journal
+                .into_iter()
+                .map(|c| (c.anchor, c.path))
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        fs::remove_dir_all(data).unwrap();
+    }
 
     // spec: HOST-SAVE-17
     #[test]

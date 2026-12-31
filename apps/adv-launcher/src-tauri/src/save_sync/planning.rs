@@ -444,6 +444,7 @@ impl<'a> Plan<'a> {
             .ok_or("missing local set for compatibility choice")?;
         Ok(StagedSetCommit::AlreadyDone(
             SetSyncOutcome::CompatForkRequired(Box::new(CompatMismatch {
+                is_active: snap.is_active,
                 work_key: self.work_key.to_owned(),
                 game_id: self.game_id.to_owned(),
                 local_set_id: snap.meta.set_id.clone(),

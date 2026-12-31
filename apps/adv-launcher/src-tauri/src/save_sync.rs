@@ -1544,6 +1544,7 @@ pub enum ConflictResolution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompatMismatch {
+    pub is_active: bool,
     pub work_key: String,
     pub game_id: String,
     pub local_set_id: String,
@@ -2071,10 +2072,44 @@ fn update_profile_from_remote(meta: &mut SaveSetMeta, remote: &RemoteRevision, n
     meta.profile.updated_at = now;
 }
 
+// Under the profile lock, capture any manual edits made while the remote
+// revision was downloading before the caller compares the expected head.
+fn prepare_pull(
+    game: &LibraryGame,
+    work: &str,
+    local: &str,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+) -> Result<GameSaveSets, String> {
+    let data = roots.data_dir;
+    if load_pending_tx(data, &game.id).is_some() {
+        return Err("game has an interrupted save transaction; recover it first".into());
+    }
+    let index =
+        ensure_game_sets(data, &game.id, Some(work.to_owned())).map_err(|e| e.to_string())?;
+    if !index.set_ids.iter().any(|id| id == local) {
+        return Err("save set does not belong to this game".into());
+    }
+    if index.active_set_id == local {
+        if index.temporary_revert_to.is_some() {
+            return Err("temporary save set active; skipped until reverted".into());
+        }
+        let identity = load_or_create_device_identity(data).map_err(|e| e.to_string())?;
+        refresh_active_local_head(game, &index, roots, reg_io, &identity)?;
+    }
+    Ok(index)
+}
+
+enum ApplyOp {
+    Pull,
+    Resolve,
+    AcceptEdition,
+}
+
 struct ApplyCtx<'a> {
+    index: &'a GameSaveSets,
     game_id: &'a str,
-    is_active: bool,
-    op: &'a str,
+    op: ApplyOp,
     roots: &'a HostRoots<'a>,
     reg_io: &'a dyn RegistryIo,
 }
@@ -2091,16 +2126,22 @@ fn apply_local_synced_revision(
     let now = library::now();
     save_revision(data_dir, local_rev).map_err(|e| e.to_string())?;
     let mut materialized = false;
-    if ctx.is_active {
+    if ctx.index.active_set_id == meta.set_id {
         let mut occupant = meta.clone();
         let mut target_meta = meta.clone();
         update_profile_from_remote(&mut target_meta, remote_rev, now);
         if target_meta.compat.is_none() {
             target_meta.compat = remote_rev.compat.clone();
         }
+        let selection = matches!(ctx.op, ApplyOp::AcceptEdition)
+            .then(|| save_sets::SelectionChange::new(ctx.index, &meta.set_id, false));
         let opts = TxOptions {
-            op: ctx.op,
-            selection: None,
+            op: match ctx.op {
+                ApplyOp::Pull => "sync-pull",
+                ApplyOp::Resolve => "sync-resolve",
+                ApplyOp::AcceptEdition => "sync-compat-accept",
+            },
+            selection: selection.as_ref(),
             backup_kind: RevisionKind::PreSync,
             allow_empty_overwrite: false,
             remove_scope: RemoveScope::All,
@@ -2119,6 +2160,10 @@ fn apply_local_synced_revision(
             &opts,
             || {
                 save_set_meta(data_dir, &target_meta).map_err(|e| e.to_string())?;
+                if selection.is_some() {
+                    save_sets::save_game_sets(data_dir, ctx.game_id, ctx.index)
+                        .map_err(|e| e.to_string())?;
+                }
                 sync_legacy_profile_mirror(data_dir, ctx.game_id, &target_meta.profile);
                 record_set_slots_in_ledger(data_dir, &target_meta, ctx.roots);
                 Ok(())
@@ -4535,6 +4580,81 @@ mod tests {
             Some(b"healthy-v330".as_slice())
         );
         assert!(phone.read_save("evil.sav").is_none());
+    }
+
+    // spec: HOST-SAVE-7 HOST-SAVE-8 HOST-SAVE-11
+    #[test]
+    fn accepting_another_edition_backs_up_and_binds_the_active_set() {
+        let remote = MemorySyncTransport::new();
+        let source = TestDevice::new("Mac", "jp", Some("v502"), b"original", 932);
+        let pc = TestDevice::new("PC", "cn", Some("v502"), b"patch", 936);
+        source.write_save("slot.sav", b"first");
+        source.sync(&remote).unwrap();
+        pc.write_save("slot.sav", b"first");
+        pc.sync(&remote).unwrap();
+        source.write_save("slot.sav", b"next");
+        source.sync(&remote).unwrap();
+        let report = pc.sync(&remote).unwrap();
+        let [SetSyncOutcome::CompatForkRequired(choice)] = report.outcomes.as_slice() else {
+            panic!("expected edition choice");
+        };
+        let accept = |choice: &CompatMismatch| {
+            resolve_compat_mismatch_core(
+                &pc.game,
+                choice,
+                &CompatResolution::AcceptIntoSet,
+                &pc.roots(),
+                &pc.reg,
+                &remote,
+                &|| false,
+            )
+        };
+        assert!(matches!(
+            accept(choice).unwrap(),
+            SetSyncOutcome::Pulled {
+                materialized: true,
+                ..
+            }
+        ));
+        let index = ensure_game_sets(&pc.data_dir, &pc.game.id, None).unwrap();
+        assert_eq!(index.active_set_id, choice.local_set_id);
+        let fp = choice.local_compat.as_ref().unwrap();
+        assert_eq!(
+            index.by_launch_key.get(&fp.key()),
+            Some(&choice.local_set_id)
+        );
+        let meta = load_set_meta(&pc.data_dir, &choice.local_set_id).unwrap();
+        assert_eq!(meta.compat.as_ref(), Some(fp));
+        assert_eq!(pc.read_save("slot.sav").unwrap(), b"next");
+        assert!(
+            list_set_revisions(&pc.data_dir, &meta.set_id)
+                .iter()
+                .any(|r| r.kind == RevisionKind::PreSync
+                    && r.groups
+                        .iter()
+                        .flat_map(|g| &g.files)
+                        .any(|f| f.sha256 == crate::save_archive::sha256_hex(b"first")))
+        );
+        assert!(
+            !pc.sync(&remote)
+                .unwrap()
+                .outcomes
+                .iter()
+                .any(|o| matches!(o, SetSyncOutcome::CompatForkRequired(_)))
+        );
+        source.write_save("slot.sav", b"third");
+        source.sync(&remote).unwrap();
+        let report = pc.sync(&remote).unwrap();
+        let [SetSyncOutcome::CompatForkRequired(next)] = report.outcomes.as_slice() else {
+            panic!("a later incompatible revision still requires consent");
+        };
+        pc.write_save("slot.sav", b"local edit");
+        assert!(accept(next).is_err());
+        assert_eq!(pc.read_save("slot.sav").unwrap(), b"local edit");
+        assert!(matches!(
+            pc.sync(&remote).unwrap().outcomes.as_slice(),
+            [SetSyncOutcome::Conflict(_)]
+        ));
     }
 
     // spec: HOST-SAVE-8

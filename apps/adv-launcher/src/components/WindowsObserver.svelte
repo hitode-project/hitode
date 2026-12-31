@@ -52,17 +52,16 @@
   <div class="row">
     <strong>{t("存档进程追踪（ETW）")}</strong>
     <div class="actions" aria-busy={busy}>
-      <button type="button" class="secondary" disabled={busy || disabled} onclick={() => check(false)}>
-        {t("运行自检")}
-      </button>
-      {#if report && !verified}
-        <button type="button" class="quiet" disabled={busy || disabled} onclick={() => check(true)}>
-          {t("本次授权并自检")}
+      {#if !verified}
+        <button type="button" class="secondary" disabled={busy || disabled} onclick={() => check(true)}>
+          {t("授权并验证")}
         </button>
       {/if}
+      <button type="button" class="quiet" disabled={busy || disabled} onclick={() => check(false)}>
+        {t("自检")}
+      </button>
     </div>
   </div>
-  <p>{t("启动游戏时自动追踪存档，无需先自检。自检使用的临时文件和注册表项会自动清理。")}</p>
   <div class="status" class:verified class:pending={busy} class:failed={!!report && !verified} role="status" aria-atomic="true">
     {#if busy}
       {t(pending === "request" ? "正在请求本次授权并检查追踪…" : "正在检查文件和注册表追踪…")}
@@ -70,21 +69,11 @@
       {t("文件和注册表追踪均已验证。")}
       {#if report.mode === "session"}
         {t("本次授权在完全退出 Hitode 后失效。")}
-      {:else if report.mode === "installed"}
-        {t("正在使用已安装的追踪服务。")}
-      {:else}
-        {t("当前账户可直接追踪。")}
       {/if}
     {:else if report}
-      {problem(report)} {t("仍可检测文件变化。")}
+      {problem(report)}
     {/if}
   </div>
-  {#if !verified}
-    <p>{t("若 Windows 需要授权，每次打开 Hitode 后最多自动询问一次。关闭到托盘可继续使用本次授权。")}</p>
-  {/if}
-  {#if !verified || report?.mode === "session"}
-    <p>{t("如需长期启用，请在默认目录为所有用户安装 Hitode。")}</p>
-  {/if}
 </div>
 
 <style>
@@ -92,7 +81,6 @@
   .row, .actions { display: flex; align-items: center; gap: var(--label-gap); flex-wrap: wrap; }
   .row { justify-content: space-between; }
   strong { color: var(--fg); font-size: var(--text-lead); font-weight: 500; }
-  p { margin: 4px 0 0; }
   .status { color: var(--fg); }
   .status:is(.verified, .pending, .failed) {
     margin-top: var(--inline-gap);

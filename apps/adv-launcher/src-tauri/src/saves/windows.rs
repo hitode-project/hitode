@@ -309,7 +309,11 @@ impl Permissions {
 
     pub(crate) fn read(data: &Path, game: &str) -> Reply<Self> {
         match fs::read(Self::path(data, game)?) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Ok(bytes) => {
+                let mut local: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                local.prune_journal();
+                Ok(local)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.to_string()),
         }

@@ -178,9 +178,7 @@ pub(crate) async fn start_game(
         let journal = WriteJournal::begin(&observed_folder, main_program);
         let since = Instant::now();
         let args = launch_arguments.as_deref().unwrap_or_default();
-        let process = if let Some(le) = locale_emulator
-            && library::machine(&exe) == "x86"
-        {
+        let process = if let Some(le) = locale_emulator {
             let guid = locale_profile.as_deref().unwrap_or_default().trim();
             Process::with_locale(&exe, &le, guid, args)
         } else {

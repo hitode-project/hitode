@@ -248,31 +248,6 @@ impl Context<'_> {
         }
     }
 
-    // Snapshot any manual file edits made since phase one before comparing
-    // heads. The caller holds both the profile lock and the activity lease.
-    fn pull_target(
-        &self,
-        local: &str,
-        expected: Option<String>,
-    ) -> Result<(SaveSetMeta, bool), String> {
-        let data = self.roots.data_dir;
-        if load_pending_tx(data, &self.game.id).is_some() {
-            return Err("game has an interrupted save transaction; recover it first".into());
-        }
-        let index = ensure_game_sets(data, &self.game.id, Some(self.work.to_owned()))
-            .map_err(|e| e.to_string())?;
-        if index.active_set_id == local {
-            let identity = load_or_create_device_identity(data).map_err(|e| e.to_string())?;
-            refresh_active_local_head(self.game, &index, self.roots, self.reg_io, &identity)?;
-        }
-        let meta = self.unchanged(local, expected)?;
-        let active = index.active_set_id == meta.set_id;
-        if active && index.temporary_revert_to.is_some() {
-            return Err("temporary save set active; skipped until reverted".into());
-        }
-        Ok((meta, active))
-    }
-
     fn pull(
         &mut self,
         local: &str,
@@ -282,7 +257,8 @@ impl Context<'_> {
     ) -> Result<SetSyncOutcome, String> {
         let _guard = saves::lock_profiles();
         let _lease = self.acquire()?;
-        let (mut meta, is_active) = self.pull_target(local, expected)?;
+        let index = prepare_pull(self.game, self.work, local, self.roots, self.reg_io)?;
+        let mut meta = self.unchanged(local, expected)?;
         if self.set != DEFAULT_SET_NAME
             && !download.name.trim().is_empty()
             && download.name_updated_at >= meta.name_updated_at
@@ -293,9 +269,9 @@ impl Context<'_> {
         let remote = &download.revision;
         let revision = remote_to_local_revision(remote, &meta.set_id);
         let ctx = ApplyCtx {
+            index: &index,
             game_id: &self.game.id,
-            is_active,
-            op: "sync-pull",
+            op: ApplyOp::Pull,
             roots: self.roots,
             reg_io: self.reg_io,
         };

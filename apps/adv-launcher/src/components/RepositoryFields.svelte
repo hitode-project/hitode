@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import SecretField from "./SecretField.svelte";
   import SelectFace from "./SelectFace.svelte";
   import { call } from "../lib/bridge";
@@ -65,7 +66,8 @@
   {:else if draft.kind === "directory"}
     <label>
       {t("文件夹")}
-      <input class="field" type="text" spellcheck="false" bind:value={draft.path} placeholder={t("OneDrive、Dropbox 等本地同步目录")} />
+      <input class="field" type="text" spellcheck="false" value={displayWinPath(draft.path)}
+        oninput={e => { if (draft.kind === "directory") draft.path = e.currentTarget.value; }} placeholder={t("OneDrive、Dropbox 等本地同步目录")} />
     </label>
     {#if device.platform === "android" || device.platform === "ios"}
       <p>{t("应用可读写的本地目录")}</p>

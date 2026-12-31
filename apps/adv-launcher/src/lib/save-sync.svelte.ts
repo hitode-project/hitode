@@ -1,3 +1,4 @@
+import { displayWinPath } from "./display-path";
 import type { Prefs } from "./prefs.svelte";
 import type { GameValues } from "./fake-settings";
 import type { Codepage } from "./host";
@@ -214,6 +215,7 @@ export type ConflictResolutionResult = {
 };
 
 export type CompatMismatch = {
+  isActive: boolean;
   workKey: string;
   gameId: string;
   localSetId: string;
@@ -1741,7 +1743,7 @@ export function cloudServiceName(kind: RepositoryKind): string {
 export function labelFor(backend: CloudBackendConfig) {
   switch (backend.kind) {
     case "none": return t("选项|关闭");
-    case "directory": return backend.path;
+    case "directory": return displayWinPath(backend.path);
     case "hub": return !backend.peer
       ? t("本机") : lanSync.status?.peers.find((p) => p.deviceId === backend.peer)?.deviceName ?? t("设备未配对");
     case "smb": return [backend.server, backend.share, backend.folder].filter(Boolean).join("/");
@@ -1999,6 +2001,8 @@ export interface PortableSyncResult {
   workKeys: Record<string, string>;
   addedGames: number;
   updatedGames: number;
+  olderPeers: string[];
+  reachableSources: number;
   subtitles: Record<string, SharedSubtitles[]>;
   errors: string[];
 }
@@ -2006,7 +2010,7 @@ export interface PortableSyncResult {
 async function portable(command: string, args: Record<string, unknown>): Promise<PortableSyncResult> {
   const result = await call<PortableSyncResult>(command, args, {
     syncLibrary: true, portableSettings: { global: {}, games: {} }, workKeys: {},
-    addedGames: 0, updatedGames: 0, subtitles: {}, errors: [],
+    addedGames: 0, updatedGames: 0, olderPeers: [], reachableSources: 0, subtitles: {}, errors: [],
   });
   if (result.addedGames || result.updatedGames || command === "save_sync_pull_portable") {
     await library.refresh();

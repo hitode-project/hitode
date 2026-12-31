@@ -89,7 +89,7 @@ type Visit = {
   importLibrary?: boolean;
   matchUnlinked?: boolean;
   cloudOffer?: string;
-  libraryQuery?: string; reviewSource?: Source; focusSync?: boolean; browseCloud?: boolean; focusTools?: boolean; focusCompanion?: boolean; shareGame?: string | undefined; receivePeer?: string };
+  libraryQuery?: string; reviewSource?: Source; focusSync?: boolean; browseCloud?: boolean; focusCompanion?: boolean; shareGame?: string | undefined; receivePeer?: string };
 
 type HistoryEntry = {
   route: Route;

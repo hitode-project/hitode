@@ -1542,6 +1542,8 @@ enum LanResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         library: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        portable: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         hub: Option<u8>,
         #[serde(
             default,
@@ -1856,6 +1858,18 @@ pub struct LanPeerTransport {
     channel: Mutex<EncryptedChannel>,
 }
 
+impl LanResponse {
+    fn supports_portable(&self) -> bool {
+        matches!(
+            self,
+            Self::Devices {
+                portable: Some(1),
+                ..
+            }
+        )
+    }
+}
+
 impl LanPeerTransport {
     /// Connects to `addr`, runs the mutual hybrid (Ed25519 + ML-DSA-87,
     /// X25519 + ML-KEM-1024) handshake, verifies the peer against
@@ -2036,9 +2050,11 @@ impl LanPeerTransport {
         })
     }
 
-    pub(crate) fn for_portable(data: &Path, peer_id: &str) -> Result<Self, String> {
-        Self::for_service(data, peer_id, |r| matches!(r, LanResponse::Devices { .. }))
+    pub(crate) fn for_portable(data: &Path, peer_id: &str) -> Result<(Self, bool), String> {
+        let (transport, reply) = Self::connect_service(data, peer_id)?;
+        Ok((transport, reply.supports_portable()))
     }
+
     pub(crate) fn for_hub(data: &Path, peer_id: &str) -> Result<Self, String> {
         Self::for_service(data, peer_id, |r| {
             matches!(r, LanResponse::Devices { hub: Some(1), .. })
@@ -2050,6 +2066,13 @@ impl LanPeerTransport {
         peer_id: &str,
         supports: impl Fn(&LanResponse) -> bool,
     ) -> Result<Self, String> {
+        let (transport, reply) = Self::connect_service(data, peer_id)?;
+        supports(&reply)
+            .then_some(transport)
+            .ok_or_else(|| "network_unsupported".into())
+    }
+
+    fn connect_service(data: &Path, peer_id: &str) -> Result<(Self, LanResponse), String> {
         let cfg = load_lan_config(data)?;
         let peer = cfg
             .peers
@@ -2066,8 +2089,8 @@ impl LanPeerTransport {
                     let (reply, _) = t
                         .rpc(&LanRequest::ListDevices, &[])
                         .map_err(|_| "network_unreachable")?;
-                    return supports(&reply)
-                        .then_some(t)
+                    return matches!(reply, LanResponse::Devices { .. })
+                        .then_some((t, reply))
                         .ok_or_else(|| "network_unsupported".into());
                 }
             }
@@ -3600,6 +3623,7 @@ fn handle_rpc_request(
             LanResponse::Devices {
                 cloud_offer: cloud_offer::get(data_dir, authenticated_peer_id).map(|_| true),
                 library: cfg!(windows).then_some(1),
+                portable: Some(1),
                 hub: cfg!(windows).then_some(1),
                 hub_available: cfg!(windows).then_some(hub_available),
                 #[cfg(windows)]
@@ -6343,6 +6367,18 @@ mod tests {
     };
     use crate::save_sync::{ConflictKind, ConflictSide};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
+
+    // spec: HOST-SAVE-8 HOST-SAVE-9
+    #[test]
+    fn portable_capability_is_optional_for_save_only_peers() {
+        let old: LanResponse =
+            serde_json::from_str(r#"{"status":"devices","ids":["device"]}"#).unwrap();
+        assert!(!old.supports_portable());
+        assert!(serde_json::to_value(old).unwrap().get("portable").is_none());
+        let current: LanResponse =
+            serde_json::from_str(r#"{"status":"devices","ids":["device"],"portable":1}"#).unwrap();
+        assert!(current.supports_portable());
+    }
 
     // spec: HOST-NET-12
     #[test]

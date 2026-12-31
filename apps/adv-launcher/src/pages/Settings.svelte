@@ -1,8 +1,7 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import WindowsTools from "../components/WindowsTools.svelte";
   import WindowsCompanion from "../components/WindowsCompanion.svelte";
-  import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
-  import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import { unfold } from "../lib/transitions";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
@@ -182,10 +181,12 @@
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
       </div>
-      <div class="row">
-        <span class="t">{t("双指缩放封面")}</span>
-        <SettingsSwitch {touch} label={t("双指缩放封面")} checked={prefs.pinchZoom} onchange={(v) => set("pinchZoom", v)} />
-      </div>
+      {#if touch}
+        <div class="row">
+          <span class="t">{t("双指缩放封面")}</span>
+          <SettingsSwitch {touch} label={t("双指缩放封面")} checked={prefs.pinchZoom} onchange={(v) => set("pinchZoom", v)} />
+        </div>
+      {/if}
       <div class="row">
         <span class="t">{t("记录游玩时间")}</span>
         <SettingsSwitch {touch} label={t("记录游玩时间")} checked={prefs.trackPlayTime} onchange={(v) => set("trackPlayTime", v)} />
@@ -204,7 +205,7 @@
         {#each general.roots as f (f.id)}
           <div class="row" transition:unfold>
             <span class="t two">
-              <span class="path">{f.path}</span>
+              <span class="path">{displayWinPath(f.path)}</span>
               <span class="meta">{general.rootMeta(f)}</span>
             </span>
             <button class="quiet" aria-label={t("移除 {0}", f.path)} onclick={() => general.removeRoot(f.id)}>
@@ -223,8 +224,6 @@
         <SaveStorageSetting />
         {#if device.saveSync}
           <SaveSyncSetting />
-          <PlaytimeSync />
-          <SubtitleSyncSetting />
         {/if}
       </section>
     {/if}
@@ -363,7 +362,7 @@
   /* The board's quiet button: a taller pill than the shared one. */
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
+    min-height: var(--action-height);
     padding: 0 var(--action-padding);
     display: flex;
     align-items: center;

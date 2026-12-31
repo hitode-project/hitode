@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { t } from "../lib/i18n.svelte";
   import Icon from "../components/Icon.svelte";
   import ImportEncoding from "../components/ImportEncoding.svelte";
@@ -63,7 +64,7 @@
               <div class="disc-item">
                 <span class="disc-slot mono">{flow.slotLabel(i)}</span>
                 <div class="disc-meta">
-                  <span class="mono disc-name" title={item.path}>{item.path.split(/[\\/]/).pop()}</span>
+                  <span class="mono disc-name" title={displayWinPath(item.path)}>{item.path.split(/[\\/]/).pop()}</span>
                   <span class="disc-sub">{flow.discSummary(item)}</span>
                 </div>
                 {#if i > 0}
@@ -272,15 +273,15 @@
     -webkit-appearance: none;
     box-sizing: border-box;
     width: 100%;
-    height: 32px;
+    height: var(--control-height);
     min-width: 156px;
     max-width: 100%;
     padding: 0 30px 0 11px;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     background: var(--field);
     color: var(--fg);
-    font-size: 13px;
+    font-size: var(--text-body);
     text-overflow: ellipsis;
     overflow: hidden;
     white-space: nowrap;
@@ -304,12 +305,12 @@
   }
   .quiet.sm {
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 12px;
+    min-height: var(--action-height);
+    padding: 0 var(--action-padding);
     display: flex;
     align-items: center;
-    border-radius: 16px;
-    font-size: 13px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-body);
     white-space: nowrap;
   }
   .quiet.sm:focus-visible {

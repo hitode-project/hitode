@@ -88,16 +88,12 @@ pub(crate) async fn library_add_unlinked_work(
     .map_err(|e| e.to_string())?
 }
 
-fn supported(e: &ExeCandidate) -> bool {
-    e.arch == "x86" || (cfg!(windows) && e.arch == "x64")
-}
-
 pub(super) fn validate(lib: &Library, folder: &Path, exe: &str) -> Reply<()> {
     if lib.games.iter().any(|g| g.folder == folder)
         || !reply(inspect(&vec![], folder))?
             .exes
             .iter()
-            .any(|e| supported(e) && e.path == exe)
+            .any(|e| e.supported() && e.path == exe)
         || !reply(fs::symlink_metadata(folder.join(exe)))?.is_file()
     {
         return Err("Choose an unused folder and a supported top-level executable".into());
@@ -136,7 +132,7 @@ pub(super) fn preview(
     let mut candidates = Vec::new();
     for row in rows.into_iter().filter(|r| r.in_library.is_none()) {
         let title = normalized(&row.title);
-        for e in row.exes.iter().filter(|e| supported(e)) {
+        for e in row.exes.iter().filter(|e| e.supported()) {
             let path = row.folder.join(&e.path);
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
@@ -155,7 +151,7 @@ pub(super) fn preview(
                             || v.aliases.iter().any(|a| same(a))
                     });
                 let primary = row.exe.as_ref().is_some_and(|x| x.path == e.path)
-                    || row.exes.iter().filter(|x| supported(x)).count() == 1;
+                    || row.exes.iter().filter(|x| x.supported()).count() == 1;
                 let score = if fp
                     .as_ref()
                     .is_some_and(|f| Some(&f.exe_sha256) == hash.as_ref())

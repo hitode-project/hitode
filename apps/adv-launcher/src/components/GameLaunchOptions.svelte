@@ -1,11 +1,9 @@
 <script lang="ts">
-  import { nav } from "../lib/nav.svelte";
-  import SelectFace from "./SelectFace.svelte";
+  import { displayWinPath } from "../lib/display-path";
+  import LocalePicker from "./LocalePicker.svelte";
   import { tick } from "svelte";
-  import SettingsSwitch from "./SettingsSwitch.svelte";
-  import { chooseProfile } from "../lib/locale-profiles";
-  import { launchLabel, profileLabel, toolIds, type ToolAction } from "../lib/windows-tools";
-  import SettingsSeg from "./SettingsSeg.svelte";
+  import { launchLabel, toolIds, tools, type ToolAction } from "../lib/windows-tools";
+  import SelectFace from "./SelectFace.svelte";
   import { expand } from "../lib/transitions";
   import type { GameForm } from "../lib/settings-form.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -22,7 +20,7 @@
   const saving = $derived(locale.saving);
   const shared = $derived(settings?.paths.localeEmulator);
   const emulated = $derived(locale.enabled);
-  const profiles = $derived(locale.tools.profiles);
+  const configured = $derived(toolIds.filter(tool => tool !== "localeEmulator" && settings?.paths[tool]));
 
   async function configure(action: Extract<ToolAction, { kind: "setLaunch" }>) {
     error = "";
@@ -36,7 +34,7 @@
 
   let custom = $state(false);
   let guidInput = $state<HTMLInputElement>();
-  const choice = $derived(custom ? "custom" : locale.profile?.guid ?? (locale.guid ? "custom" : ""));
+  const showGuid = $derived(custom || (!!locale.guid && !locale.profile));
 
   $effect(() => {
     void form.exe;
@@ -44,11 +42,9 @@
     custom = false;
   });
 
-  async function selectProfile(value: string) {
-    custom = value === "custom";
-    if (!custom) {
-      await chooseProfile(profiles, value, guid => form.nativeOption("localeProfile", guid), cp => form.setCodepage(cp));
-    } else {
+  async function editGuid(enabled: boolean) {
+    custom = enabled;
+    if (enabled) {
       await tick();
       guidInput?.select();
     }
@@ -129,69 +125,31 @@
     <label for={id + "-cwd"}>{t("工作目录")}</label>
     <span class="field input-wrap">
       <input id={id + "-cwd"} dir="ltr" disabled={emulated}
-        value={form.nativeOptions?.workingDirectory ?? ""} placeholder={t("游戏目录")}
+        value={displayWinPath(form.nativeOptions?.workingDirectory)} placeholder={t("游戏目录")}
         autocomplete="off" spellcheck={false}
         oninput={e => form.nativeOption("workingDirectory", e.currentTarget.value)} />
     </span>
   </div>
   {#if device.windowsNative}
-    {#each toolIds as tool}
-      {@const label = launchLabel(tool)}
-      {@const le = tool === "localeEmulator"}
-      {@const current = settings?.overrides[tool]}
-      <div class="row">
-        <span>{label}</span>
-        {#if le && !locale.supported}
-          <span class="shared">{t("由 Windows 直接启动，不转区")}</span>
-        {:else if le && locale.tools.path}
-          <SettingsSwitch {label} checked={emulated} disabled={saving || !settings}
-            onchange={enabled => configure({ kind: "setLaunch", tool, enabled })} />
-        {:else if settings?.paths[tool]}
-          <fieldset disabled={saving}>
-            <SettingsSeg variant="sheet" {label}
-              value={current == null ? "inherit" : current ? "on" : "off"}
-              options={[
-                { value: "inherit", label: t("跟随全局（{0}）", settings?.defaults[tool] ? t("开") : t("关")) },
-                { value: "on", label: t("开") }, { value: "off", label: t("关") },
-              ]}
-              onpick={value => configure({ kind: "setLaunch", tool, enabled: value === "inherit" ? null : value === "on" })} />
-          </fieldset>
-        {:else if le}
-          <button class="quiet" disabled={saving} onclick={chooseLauncher}>{t("选择 LEProc.exe")}</button>
-        {/if}
-        {#if settings && (le ? locale.supported && !shared : !settings.paths[tool])}
-          <button class="quiet" aria-label={t("设置 {0}…", label)}
-            onclick={() => nav.go({ name: "settings" }, { focusTools: true })}>{t("去设置…")}</button>
+    {#if locale.supported}
+      <div class="row compact">
+        <span>{t("语言转区")}</span>
+        <div class="locale">
+          <LocalePicker {locale} {custom} oncustom={editGuid} />
+        </div>
+        {#if emulated}
+          <button class="quiet" disabled={saving} onclick={chooseLauncher}
+            aria-label={t("为此游戏选择 LEProc.exe…")} title={displayWinPath(locale.tools.path)}>
+            <Icon name="folder" size={15} />
+          </button>
+          {#if form.nativeOptions?.localeEmulator && shared}
+            <button class="quiet" disabled={saving} onclick={useShared}
+              aria-label={t("使用全局转区工具")} title={displayWinPath(shared)}>{t("跟随全局")}</button>
+          {/if}
         {/if}
       </div>
-    {/each}
-    {#if emulated}
-      <div class="profile" transition:expand>
-        <div class="row">
-          <span>{t("转区工具")}</span>
-          {#if form.nativeOptions?.localeEmulator && shared}
-            <button class="quiet" title={shared} disabled={saving} onclick={useShared}>{t("使用全局转区工具")}</button>
-          {:else if !form.nativeOptions?.localeEmulator}
-            <span class="shared" title={shared}>{t("跟随全局（{0}）", shared ? "LEProc.exe" : t("未设置"))}</span>
-          {/if}
-          <button class="quiet" disabled={saving} onclick={chooseLauncher} title={form.nativeOptions?.localeEmulator}>
-            {form.nativeOptions?.localeEmulator ? "LEProc.exe" : t("选择 LEProc.exe")}
-          </button>
-        </div>
-        <div class="row">
-          <label for={id + "-profiles"}>{t("转区配置")}</label>
-          <SelectFace>
-            <select id={id + "-profiles"} disabled={saving} value={choice} onchange={e => selectProfile(e.currentTarget.value)}>
-              <option value="">{t("默认")}</option>
-              {#each profiles as profile (profile.guid)}
-                <option value={profile.guid}>{profileLabel(profile)}</option>
-              {/each}
-              <option value="custom">{t("自定义 GUID…")}</option>
-            </select>
-          </SelectFace>
-        </div>
-        {#if choice === "custom"}
-        <div class="row">
+      {#if emulated && showGuid}
+        <div class="row" transition:expand>
           <label for={id + "-profile"}>{t("转区配置 GUID")}</label>
           <span class="field input-wrap">
             <input bind:this={guidInput} id={id + "-profile"} dir="ltr" value={form.nativeOptions?.localeProfile ?? ""}
@@ -199,8 +157,29 @@
               oninput={e => form.nativeOption("localeProfile", e.currentTarget.value.trim())} />
           </span>
         </div>
-        {/if}
-        <p>{t("工作目录和附加参数由 Locale Emulator 配置决定。")}</p>
+      {/if}
+    {/if}
+    {#if configured.length}
+      <div class="row compact">
+        <span>{t("随游戏启动")}</span>
+        {#each configured as tool (tool)}
+          {@const current = settings?.overrides[tool]}
+          <label class="companion">
+            {tools[tool].name}
+            <SelectFace>
+              <select disabled={saving} aria-label={launchLabel(tool)}
+                value={current == null ? "inherit" : current ? "on" : "off"}
+                onchange={event => {
+                  const value = event.currentTarget.value;
+                  void configure({ kind: "setLaunch", tool, enabled: value === "inherit" ? null : value === "on" });
+                }}>
+                <option value="inherit">{t("跟随全局（{0}）", settings?.defaults[tool] ? t("开") : t("关"))}</option>
+                <option value="on">{t("开")}</option>
+                <option value="off">{t("关")}</option>
+              </select>
+            </SelectFace>
+          </label>
+        {/each}
       </div>
     {/if}
   {/if}
@@ -212,11 +191,10 @@
     {/if}
   </div>
   {#if shortcut}<p role="status">{shortcut}</p>{/if}
-  {#if error || locale.tools.error}<p role="alert">{error || locale.tools.error}</p>{/if}
+  {#if error}<p role="alert">{error}</p>{/if}
 {/if}
 
 <style>
-  select { max-width: min(52vw, 22rem); }
   [role="status"] { overflow-wrap: anywhere; color: var(--fg2); }
   .row {
     display: flex;
@@ -229,8 +207,20 @@
   }
   .row > :first-child { margin-inline-end: auto; }
   .row .field { width: min(100%, 24rem); min-width: 0; flex: 0 1 24rem; }
-  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
-  .shared { color: var(--fg2); font-size: var(--text-body); }
+  .compact { gap: var(--inline-gap); padding-block: var(--label-gap); box-sizing: border-box; }
+  .locale { min-width: 0; max-width: min(58%, 22rem); }
+  .companion { display: inline-flex; align-items: center; gap: var(--label-gap); font-size: var(--text-body); max-width: 100%; }
+  .companion select {
+    min-width: 0;
+    min-height: var(--control-height);
+    padding-inline: var(--control-padding);
+    border: 0;
+    border-radius: var(--radius-control);
+    background: var(--control-fill);
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+  }
   .row input { font-family: var(--font-mono); }
   .row .field:has(:disabled) { opacity: .6; }
   [role="alert"] { color: var(--danger); }

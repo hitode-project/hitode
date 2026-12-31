@@ -2,10 +2,10 @@ import { on } from "svelte/events";
 import { call, inTauri } from "./bridge";
 import { device } from "./device.svelte";
 import { gameNativeLaunch, loadGameSetup, saveGameSetup } from "./fake-settings";
-import { libraryInspect, type Codepage } from "./host";
+import type { Codepage } from "./host";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
-import { chooseProfile, localeEnabled, profileForCodepage, selectedProfile, supportsLocale, type LocaleProfile } from "./locale-profiles";
+import { chooseProfile, localeEnabled, selectedProfile, type LocaleProfile } from "./locale-profiles";
 import type { Game } from "./types";
 import { windowsTools, type ToolAction, type ToolSettings } from "./windows-tools";
 
@@ -27,14 +27,14 @@ export class WindowsToolsState {
     this.path = $derived(override?.() || this.settings?.paths.localeEmulator);
     $effect(() => {
       const gameId = id();
-      void revision;
+      const requested = revision;
       if (!device.windowsNative || gameId === null) {
         this.#view = undefined;
         return;
       }
       let active = true;
       void windowsTools({ kind: "list" }, gameId).then(view => {
-        if (active) this.#view = { id: gameId, settings: view };
+        if (active && requested === revision) this.#view = { id: gameId, settings: view };
       }).catch(() => {
         if (active) this.error = t("无法读取设置或启动工具，请检查本机路径。");
       });
@@ -63,8 +63,13 @@ export class WindowsToolsState {
     this.busy = true;
     this.error = "";
     try {
-      const view = await windowsTools(action, id);
-      if (this.id() === id) this.#view = { id, settings: view };
+      // File choices are global. Only a game-scoped view includes its overrides.
+      const scope = action.kind === "choose" ? undefined : id;
+      const view = await windowsTools(action, scope);
+      if (this.id() === id) {
+        const settings = scope === id ? view : { ...view, overrides: this.settings?.overrides ?? {} };
+        this.#view = { id, settings };
+      }
       if (action.kind !== "start" && action.kind !== "list") revision++;
     } finally {
       this.busy = false;
@@ -79,42 +84,24 @@ export class GameLocale {
   readonly enabled: boolean;
   readonly guid: string;
   readonly profile: LocaleProfile | undefined;
-  #inspected = $state.raw<{ folder: string; exe: string }>();
   #saving = $state(false);
 
   get saving() {
     return this.tools.busy || this.#saving;
   }
 
-  constructor(private game: () => Game, supported?: () => boolean) {
+  constructor(private game: () => Game) {
     const id = $derived.by(() => {
       const g = game();
-      return device.windowsNative && !g.setup && !g.archived && (supported || !g.offline) ? g.id : null;
+      return device.windowsNative && !g.setup && !g.archived && !g.offline ? g.id : null;
     });
     this.options = $derived(gameNativeLaunch(game().id)?.[game().exe]);
     this.tools = new WindowsToolsState(() => id, () => id ? this.options?.localeEmulator : undefined);
     this.guid = $derived(this.options?.localeProfile ?? "");
     this.profile = $derived(selectedProfile(this.tools.profiles, this.guid));
-    this.supported = $derived(!!id && !game().offline && (supported ? supported()
-      : this.#inspected?.folder === game().path && this.#inspected.exe === game().exe));
+    this.supported = $derived(!!id && !!game().exe);
     this.enabled = $derived(this.supported && !!this.tools.path && !!this.tools.settings
       && localeEnabled(this.tools.settings, !!(this.options?.localeEmulator || this.options?.useGlobalLocale)));
-
-    // Settings already inspected the folder for its main program picker.
-    if (!supported) {
-      const folder = $derived(id && this.tools.path ? game().path : null);
-      const exe = $derived(game().exe);
-      $effect(() => {
-        this.#inspected = undefined;
-        if (!folder) return;
-        const main = { folder, exe };
-        let active = true;
-        void libraryInspect(folder).then(found => {
-          if (active && found && supportsLocale(found.exes, main.exe)) this.#inspected = main;
-        }).catch(() => { /* Unknown architectures must launch directly. */ });
-        return () => { active = false; };
-      });
-    }
   }
 
   nativeOption(key: "workingDirectory" | "localeEmulator" | "localeProfile", value: string, game = this.game()) {
@@ -142,6 +129,14 @@ export class GameLocale {
     }
   }
 
+  async chooseTool() {
+    try {
+      await this.tools.run({ kind: "choose", tool: "localeEmulator" });
+    } catch {
+      this.tools.error = t("请选择 LEProc.exe");
+    }
+  }
+
   async select(value: string) {
     if (this.saving || !this.supported) return;
     this.#saving = true;
@@ -151,7 +146,7 @@ export class GameLocale {
       await this.toggle(value !== "off");
       if (value !== "off") {
         await chooseProfile(profiles, value, guid => this.nativeOption("localeProfile", guid, game),
-          cp => this.#saveCodepage(game, cp));
+          cp => this.setCodepage(cp, game));
       }
     } catch {
       if (this.game().id === game.id) this.tools.error = t("无法保存转区设置，请重试。");
@@ -160,14 +155,7 @@ export class GameLocale {
     }
   }
 
-  async setCodepage(codepage: Codepage) {
-    const game = this.game();
-    const match = profileForCodepage(this.tools.profiles, this.guid, this.enabled, codepage);
-    if (match && match !== this.profile) this.nativeOption("localeProfile", match.guid);
-    await this.#saveCodepage(game, codepage);
-  }
-
-  async #saveCodepage(game: Game, codepage: Codepage) {
+  async setCodepage(codepage: Codepage, game = this.game()) {
     if (game.codepage === codepage) return;
     if (!inTauri) {
       game.codepage = codepage;

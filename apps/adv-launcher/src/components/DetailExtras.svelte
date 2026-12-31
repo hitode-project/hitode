@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import { device } from "../lib/device.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -25,7 +26,7 @@
     </button>
   {/if}
   {#if !phone && canRevealGame()}
-    <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
+    <button class="quick-link span-all" title={displayWinPath(game.path)} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
       <Icon name="folder" size={iconSize} />
       <span>{t(revealLabel())}</span>
     </button>
