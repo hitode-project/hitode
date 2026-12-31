@@ -26,7 +26,7 @@ static int suspended_start(void)
     if (!thread || !GetThreadContext(thread, &ctx)) return 4;
     if (ctx.Rip != (DWORD64)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUserThreadStart") ||
         ctx.Rcx != (DWORD64)original || ctx.Rdx != 37) return 5;
-    ctx.Rsp -= 512;
+    ctx.Rsp -= 0x2000;
     ctx.Rcx = (DWORD64)replacement;
     ctx.Rip = (DWORD64)start;
     if (!SetThreadContext(thread, &ctx)) return 6;

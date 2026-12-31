@@ -416,6 +416,18 @@ impl Thread64 {
                 &startup[..]
             };
             image[0x108..0x118].copy_from_slice(&fp[0x108..0x118]);
+            // Wine's signal_start_thread zeros 15 pages below the CONTEXT page;
+            // commit down to that boundary if SetThreadContext lowered RSP.
+            let rsp = next.regs[RSP];
+            if rsp > self.stack.bottom.0 && rsp <= self.stack.top.0 {
+                let context = rsp.saturating_sub(context::SIZE as u64) & !15;
+                let low = (context & !(PAGE - 1))
+                    .saturating_sub(15 * PAGE)
+                    .max(self.stack.bottom.0);
+                if low < self.stack.limit.0 {
+                    self.grow(&mut machine.vm, GuestVa(low))?;
+                }
+            }
             Self::place_initial_context(
                 &mut machine.vm,
                 &mut machine.state,
