@@ -26,7 +26,7 @@ adv-pe = { path = "../adv-pe" }
 aes = "0.9"
 ghash = "0.6"
 hmac = "0.12"
-rsa = { version = "0.9", default-features = false, features = ["getrandom", "u64_digit"] }
+rsa = { version = "0.9", default-features = false, features = ["getrandom", "hazmat", "u64_digit"] }
 sha1 = "0.10"
 sha2 = "0.10"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }

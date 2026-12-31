@@ -1,9 +1,10 @@
 //! RSA keys in the layout of `BCRYPT_RSAKEY_BLOB`, over digests the caller
 //! computed.
-use rsa::rand_core::OsRng;
+use rsa::hazmat::{rsa_decrypt_and_check, rsa_encrypt};
+use rsa::rand_core::{OsRng, RngCore};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rsa::{BigUint, Oaep, Pkcs1v15Encrypt, Pkcs1v15Sign, Pss, RsaPrivateKey, RsaPublicKey};
-use sha1::Sha1;
+use rsa::{BigUint, Pkcs1v15Encrypt, Pkcs1v15Sign, Pss, RsaPrivateKey, RsaPublicKey};
+use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha384, Sha512};
 
 use super::{Status, status};
@@ -94,18 +95,113 @@ fn pss(hash: Hash, salt: usize) -> Result<Pss, Status> {
     })
 }
 
-fn oaep(hash: Hash, label: Vec<u8>) -> Result<Oaep, Status> {
-    let mut oaep = match hash {
+fn hash_parts(hash: Hash, parts: &[&[u8]]) -> Result<Vec<u8>, Status> {
+    fn compute<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
+        let mut hasher = D::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().to_vec()
+    }
+    Ok(match hash {
         Hash::Md5 => return Err(status::NOT_SUPPORTED),
-        Hash::Sha1 => Oaep::new::<Sha1>(),
-        Hash::Sha256 => Oaep::new::<Sha256>(),
-        Hash::Sha384 => Oaep::new::<Sha384>(),
-        Hash::Sha512 => Oaep::new::<Sha512>(),
-    };
-    // The crate keeps labels as text.
-    let label = String::from_utf8(label).map_err(|_| status::NOT_SUPPORTED)?;
-    oaep.label = (!label.is_empty()).then_some(label);
-    Ok(oaep)
+        Hash::Sha1 => compute::<Sha1>(parts),
+        Hash::Sha256 => compute::<Sha256>(parts),
+        Hash::Sha384 => compute::<Sha384>(parts),
+        Hash::Sha512 => compute::<Sha512>(parts),
+    })
+}
+
+fn mgf1_xor(hash: Hash, seed: &[u8], out: &mut [u8]) -> Result<(), Status> {
+    let h_len = hash.size();
+    for (counter, chunk) in (0u32..).zip(out.chunks_mut(h_len)) {
+        let mask = hash_parts(hash, &[seed, &counter.to_be_bytes()])?;
+        for (dst, src) in chunk.iter_mut().zip(mask) {
+            *dst ^= src;
+        }
+    }
+    Ok(())
+}
+
+fn pad_be(bytes: &[u8], size: usize) -> Result<Vec<u8>, Status> {
+    let pad = size
+        .checked_sub(bytes.len())
+        .ok_or(status::INVALID_PARAMETER)?;
+    let mut out = vec![0; size];
+    out[pad..].copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// RSAES-OAEP (RFC 8017, section 7.1) over arbitrary raw-byte labels.
+fn oaep_encrypt(
+    public: &RsaPublicKey,
+    hash: Hash,
+    label: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, Status> {
+    let l_hash = hash_parts(hash, &[label])?;
+    let k = public.size();
+    let h_len = hash.size();
+    let max_len = k
+        .checked_sub(2 * h_len + 2)
+        .ok_or(status::INVALID_PARAMETER)?;
+    if data.len() > max_len {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let mut em = vec![0u8; k];
+    let (_, payload) = em.split_at_mut(1);
+    let (seed, db) = payload.split_at_mut(h_len);
+    OsRng.fill_bytes(seed);
+    db[..h_len].copy_from_slice(&l_hash);
+    let db_len = db.len();
+    db[db_len - data.len() - 1] = 1;
+    db[db_len - data.len()..].copy_from_slice(data);
+    mgf1_xor(hash, seed, db)?;
+    mgf1_xor(hash, db, seed)?;
+    let m = BigUint::from_bytes_be(&em);
+    let c = rsa_encrypt(public, &m).map_err(|_| status::INVALID_PARAMETER)?;
+    pad_be(&c.to_bytes_be(), k)
+}
+
+fn oaep_decrypt(
+    private: &RsaPrivateKey,
+    hash: Hash,
+    label: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, Status> {
+    let k = private.size();
+    let h_len = hash.size();
+    let l_hash = hash_parts(hash, &[label])?;
+    if ciphertext.len() != k || k < 2 * h_len + 2 {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let c = BigUint::from_bytes_be(ciphertext);
+    let m = rsa_decrypt_and_check(private, Some(&mut OsRng), &c)
+        .map_err(|_| status::INVALID_PARAMETER)?;
+    let mut em = pad_be(&m.to_bytes_be(), k)?;
+    let mut bad = em[0];
+    let (_, payload) = em.split_at_mut(1);
+    let (seed, db) = payload.split_at_mut(h_len);
+    mgf1_xor(hash, db, seed)?;
+    mgf1_xor(hash, seed, db)?;
+    for (a, b) in db[..h_len].iter().zip(&l_hash) {
+        bad |= a ^ b;
+    }
+    let mut looking = 1u8;
+    let mut index = 0usize;
+    for (i, &byte) in db[h_len..].iter().enumerate() {
+        let is_zero = (u16::from(byte).wrapping_sub(1) >> 8) as u8 & 1;
+        let is_one = (u16::from(byte ^ 1).wrapping_sub(1) >> 8) as u8 & 1;
+        let mask = usize::from(looking & is_one).wrapping_neg();
+        index = (index & !mask) | (i & mask);
+        looking &= 1 ^ is_one;
+        bad |= looking & (1 ^ is_zero);
+    }
+    bad |= looking;
+    if bad != 0 {
+        return Err(status::INVALID_PARAMETER);
+    }
+    Ok(db[h_len + index + 1..].to_vec())
 }
 
 pub(super) struct Key {
@@ -253,23 +349,22 @@ impl Key {
 
     pub fn encrypt(&self, padding: Encryption, data: &[u8]) -> Result<Vec<u8>, Status> {
         match padding {
-            Encryption::Pkcs1 => self.public.encrypt(&mut OsRng, Pkcs1v15Encrypt, data),
-            Encryption::Oaep(hash, label) => {
-                self.public.encrypt(&mut OsRng, oaep(hash, label)?, data)
-            }
+            Encryption::Pkcs1 => self
+                .public
+                .encrypt(&mut OsRng, Pkcs1v15Encrypt, data)
+                .map_err(|_| status::INVALID_PARAMETER),
+            Encryption::Oaep(hash, label) => oaep_encrypt(&self.public, hash, &label, data),
         }
-        .map_err(|_| status::INVALID_PARAMETER)
     }
 
     pub fn decrypt(&self, padding: Encryption, data: &[u8]) -> Result<Vec<u8>, Status> {
         let key = self.private.as_ref().ok_or(status::INVALID_PARAMETER)?;
         match padding {
-            Encryption::Pkcs1 => key.decrypt_blinded(&mut OsRng, Pkcs1v15Encrypt, data),
-            Encryption::Oaep(hash, label) => {
-                key.decrypt_blinded(&mut OsRng, oaep(hash, label)?, data)
-            }
+            Encryption::Pkcs1 => key
+                .decrypt_blinded(&mut OsRng, Pkcs1v15Encrypt, data)
+                .map_err(|_| status::INVALID_PARAMETER),
+            Encryption::Oaep(hash, label) => oaep_decrypt(key, hash, &label, data),
         }
-        .map_err(|_| status::INVALID_PARAMETER)
     }
 }
 
@@ -325,9 +420,10 @@ mod tests {
         let padding = Signing::Pkcs1(Some(Hash::Sha256));
         assert_eq!(reader.verify(padding, &[0; 20], &[0; 128]), short);
 
-        let paddings: [fn() -> Encryption; 2] = [
+        let paddings: [fn() -> Encryption; 3] = [
             || Encryption::Pkcs1,
             || Encryption::Oaep(Hash::Sha256, b"label".to_vec()),
+            || Encryption::Oaep(Hash::Sha256, vec![0xff, 0x00, 0x80]),
         ];
         for padding in paddings {
             let sealed = reader.encrypt(padding(), b"secret").unwrap();
@@ -335,5 +431,64 @@ mod tests {
             assert!(reader.decrypt(padding(), &sealed).is_err());
             assert!(reader.encrypt(padding(), &[0; 128]).is_err());
         }
+    }
+
+    // spec: WINE-UNIX-9
+    #[test]
+    fn oaep_matches_rsa_crate_and_accepts_raw_byte_labels() {
+        use rsa::Oaep;
+
+        let key = Key::generate(1536).unwrap();
+        let private = key.private.as_ref().unwrap();
+        for hash in [Hash::Sha1, Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+            for label in ["", "oaep-label"] {
+                let make_ref = || {
+                    let mut p = match hash {
+                        Hash::Sha1 => Oaep::new::<Sha1>(),
+                        Hash::Sha256 => Oaep::new::<Sha256>(),
+                        Hash::Sha384 => Oaep::new::<Sha384>(),
+                        Hash::Sha512 => Oaep::new::<Sha512>(),
+                        Hash::Md5 => unreachable!(),
+                    };
+                    p.label = (!label.is_empty()).then(|| label.to_owned());
+                    p
+                };
+                // Ours -> rsa::Oaep
+                let ct = key
+                    .encrypt(Encryption::Oaep(hash, label.as_bytes().to_vec()), b"hello")
+                    .unwrap();
+                assert_eq!(private.decrypt(make_ref(), &ct).unwrap(), b"hello");
+                // rsa::Oaep -> ours
+                let ct = key
+                    .public
+                    .encrypt(&mut OsRng, make_ref(), b"world")
+                    .unwrap();
+                assert_eq!(
+                    key.decrypt(Encryption::Oaep(hash, label.as_bytes().to_vec()), &ct)
+                        .unwrap(),
+                    b"world"
+                );
+            }
+            // Arbitrary non-UTF-8 raw byte label and empty plaintext.
+            let raw = vec![0xff, 0x00, 0xfe, 0x80];
+            for msg in [&b""[..], &b"binary-label-msg"[..]] {
+                let ct = key
+                    .encrypt(Encryption::Oaep(hash, raw.clone()), msg)
+                    .unwrap();
+                assert_eq!(
+                    key.decrypt(Encryption::Oaep(hash, raw.clone()), &ct)
+                        .unwrap(),
+                    msg
+                );
+                assert_eq!(
+                    key.decrypt(Encryption::Oaep(hash, vec![0xff, 0x01]), &ct),
+                    Err(status::INVALID_PARAMETER)
+                );
+            }
+        }
+        assert_eq!(
+            key.encrypt(Encryption::Oaep(Hash::Md5, vec![]), b"x"),
+            Err(status::NOT_SUPPORTED)
+        );
     }
 }

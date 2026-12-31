@@ -229,7 +229,7 @@ enum Pair {
 #[derive(Default)]
 pub(super) struct Keys {
     last: u64,
-    ciphers: HashMap<u64, Cipher>,
+    ciphers: HashMap<u64, (u32, Cipher)>,
     pairs: HashMap<u64, Pair>,
 }
 
@@ -279,22 +279,37 @@ impl Keys {
 
     fn cipher<M: Memory>(&mut self, memory: &mut M, key: u64) -> Result<&mut Cipher, Status> {
         let mut number = memory.u64(key + PRIVATE)?;
-        if !self.ciphers.contains_key(&number) {
+        let mode = memory.u32(key + MODE)?;
+        let stale = self
+            .ciphers
+            .get(&number)
+            .is_none_or(|(cached_mode, _)| *cached_mode != mode);
+        if stale {
+            self.forget(memory, key)?;
             let mut tail = Fields::new(memory, key + TAIL);
             let (vector, secret) = (tail.input()?, tail.input()?);
             let alg = memory.u32(key + ALGORITHM)?;
-            let cipher = Cipher::new(alg, memory.u32(key + MODE)?, &secret, &vector)?;
+            let cipher = Cipher::new(alg, mode, &secret, &vector)?;
             number = self.number();
             memory.write(key + PRIVATE, &number.to_le_bytes())?;
-            self.ciphers.insert(number, cipher);
+            self.ciphers.insert(number, (mode, cipher));
         }
-        Ok(self.ciphers.get_mut(&number).unwrap())
+        Ok(&mut self.ciphers.get_mut(&number).unwrap().1)
     }
 
     fn authenticate<M: Memory>(&mut self, memory: &mut M, args: u64) -> Result<(), Status> {
         let mut args = Fields::new(memory, args);
-        let (key, data) = (args.pointer()?, args.input()?);
-        self.cipher(memory, key)?.authenticate(&data)
+        let (key, (data, len)) = (args.pointer()?, args.buffer()?);
+        let cipher = self.cipher(memory, key)?;
+        cipher.authenticate(&[])?;
+        let mut chunk = vec![0; CHUNK.min(len as usize)];
+        for done in (0..u64::from(len)).step_by(CHUNK) {
+            let part = CHUNK.min((u64::from(len) - done) as usize);
+            let chunk = &mut chunk[..part];
+            memory.read(data + done, chunk)?;
+            cipher.authenticate(chunk)?;
+        }
+        Ok(())
     }
 
     fn apply<M: Memory>(&mut self, memory: &mut M, args: u64, encrypt: bool) -> Result<(), Status> {
@@ -383,7 +398,9 @@ impl Keys {
     fn duplicate<M: Memory>(&mut self, memory: &mut M, args: u64) -> Result<(), Status> {
         let mut args = Fields::new(memory, args);
         let (key, copy) = (args.pointer()?, args.pointer()?);
-        // A key that is not finalized has nothing to copy yet.
+        let curve = memory.u32(key + CURVE)?;
+        memory.write(copy + CURVE, &curve.to_le_bytes())?;
+        // A key that is not finalized has no host key pair yet.
         if memory.u64(key + PRIVATE)? == 0 {
             return Ok(());
         }
@@ -585,4 +602,173 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String
         .0
         .insert(MODULE.into(), table);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlatMemory(Vec<u8>);
+
+    impl FlatMemory {
+        fn new(size: usize) -> Self {
+            Self(vec![0; size])
+        }
+
+        fn put_u32(&mut self, at: u64, value: u32) {
+            self.write(at, &value.to_le_bytes()).unwrap();
+        }
+
+        fn put_u64(&mut self, at: u64, value: u64) {
+            self.write(at, &value.to_le_bytes()).unwrap();
+        }
+    }
+
+    impl Memory for FlatMemory {
+        const WIDE: bool = true;
+
+        fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Status> {
+            let start = usize::try_from(at).map_err(|_| status::ACCESS_VIOLATION)?;
+            let slice = self
+                .0
+                .get(
+                    start
+                        ..start
+                            .checked_add(bytes.len())
+                            .ok_or(status::ACCESS_VIOLATION)?,
+                )
+                .ok_or(status::ACCESS_VIOLATION)?;
+            bytes.copy_from_slice(slice);
+            Ok(())
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Status> {
+            let start = usize::try_from(at).map_err(|_| status::ACCESS_VIOLATION)?;
+            let slice = self
+                .0
+                .get_mut(
+                    start
+                        ..start
+                            .checked_add(bytes.len())
+                            .ok_or(status::ACCESS_VIOLATION)?,
+                )
+                .ok_or(status::ACCESS_VIOLATION)?;
+            slice.copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    // spec: WINE-UNIX-9
+    #[test]
+    fn switching_aes_chaining_mode_rebuilds_cached_cipher() {
+        let mut mem = FlatMemory::new(0x1000);
+        let mut keys = Keys::default();
+        let key = 0x100;
+        let secret = 0x200;
+        let input = 0x300;
+        let output = 0x400;
+        let args = 0x500;
+        let secret_bytes = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let block = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a,
+        ];
+        let expected_ecb = [
+            0x3a, 0xd7, 0x7b, 0xb4, 0x0d, 0x7a, 0x36, 0x60, 0xa8, 0x9e, 0xca, 0xf3, 0x24, 0x66,
+            0xef, 0x97,
+        ];
+
+        mem.write(secret, &secret_bytes).unwrap();
+        mem.write(input, &block).unwrap();
+        mem.put_u32(key + ALGORITHM, ALG_AES);
+        mem.put_u32(key + MODE, 0); // CBC
+        mem.put_u64(key + TAIL, 0); // no IV
+        mem.put_u32(key + TAIL + 8, 0);
+        mem.put_u64(key + TAIL + 16, secret);
+        mem.put_u32(key + TAIL + 24, 16);
+
+        mem.put_u64(args, key);
+        mem.put_u64(args + 8, input);
+        mem.put_u32(args + 16, 16);
+        mem.put_u64(args + 24, output);
+        mem.put_u32(args + 32, 16);
+
+        // Encrypt one block in CBC without IV (chains the ciphertext block).
+        assert_eq!(keys.call(&mut mem, 4, args), status::SUCCESS);
+        // Switch the same key to ECB without resetting its vector.
+        mem.put_u32(key + MODE, 1); // ECB
+        assert_eq!(keys.call(&mut mem, 4, args), status::SUCCESS);
+        let mut out = [0; 16];
+        mem.read(output, &mut out).unwrap();
+        assert_eq!(out, expected_ecb);
+    }
+
+    // spec: WINE-UNIX-9
+    #[test]
+    fn duplicating_unfinalized_generic_ecc_key_preserves_curve() {
+        let mut mem = FlatMemory::new(0x1000);
+        let mut keys = Keys::default();
+        let orig = 0x100;
+        let copy = 0x200;
+        let args = 0x300;
+
+        mem.put_u32(orig + ALGORITHM, ALG_ECDSA);
+        mem.put_u32(orig + CURVE, 1); // P-256
+        mem.put_u32(copy + ALGORITHM, ALG_ECDSA);
+        mem.put_u32(copy + CURVE, 0);
+
+        mem.put_u64(args, orig);
+        mem.put_u64(args + 8, copy);
+        assert_eq!(keys.call(&mut mem, 11, args), status::SUCCESS);
+        assert_eq!(mem.u32(copy + CURVE).unwrap(), 1);
+        assert_eq!(keys.call(&mut mem, 8, copy), status::SUCCESS);
+        assert_ne!(mem.u64(copy + PRIVATE).unwrap(), 0);
+    }
+
+    // spec: WINE-UNIX-9
+    #[test]
+    fn gcm_authenticates_aad_larger_than_one_mib() {
+        let aad_len: usize = (1 << 20) + 123;
+        let aad_at = 0x1000u64;
+        let mut mem = FlatMemory::new(aad_at as usize + aad_len + 0x100);
+        let mut keys = Keys::default();
+        let key = 0x100;
+        let nonce = 0x200;
+        let secret = 0x220;
+        let tag_out = 0x240;
+        let args = 0x300;
+        let secret_bytes = [0x42u8; 16];
+        let nonce_bytes = [0x11u8; 12];
+        let aad_bytes: Vec<u8> = (0..aad_len).map(|i| (i * 31 + 7) as u8).collect();
+
+        mem.write(nonce, &nonce_bytes).unwrap();
+        mem.write(secret, &secret_bytes).unwrap();
+        mem.write(aad_at, &aad_bytes).unwrap();
+        mem.put_u32(key + ALGORITHM, ALG_AES);
+        mem.put_u32(key + MODE, 4); // GCM
+        mem.put_u64(key + TAIL, nonce);
+        mem.put_u32(key + TAIL + 8, 12);
+        mem.put_u64(key + TAIL + 16, secret);
+        mem.put_u32(key + TAIL + 24, 16);
+
+        mem.put_u64(args, key);
+        mem.put_u64(args + 8, aad_at);
+        mem.put_u32(args + 16, aad_len as u32);
+        assert_eq!(keys.call(&mut mem, 3, args), status::SUCCESS);
+
+        mem.put_u64(args, key);
+        mem.put_u64(args + 8, tag_out);
+        mem.put_u32(args + 16, 16);
+        assert_eq!(keys.call(&mut mem, 6, args), status::SUCCESS);
+
+        let mut got = [0u8; 16];
+        mem.read(tag_out, &mut got).unwrap();
+
+        let mut expected = Cipher::new(ALG_AES, 4, &secret_bytes, &nonce_bytes).unwrap();
+        expected.authenticate(&aad_bytes).unwrap();
+        assert_eq!(got, expected.tag().unwrap());
+    }
 }

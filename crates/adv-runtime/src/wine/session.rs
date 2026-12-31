@@ -900,6 +900,10 @@ fn prefix(
     directory
         .try_lock()
         .map_err(|e| format!("{}: {e}", prefix.display()))?;
+    let lock = PrefixLock {
+        directory,
+        _process: process,
+    };
     // Hold Wine's first byte through provisioning. Closing any descriptor
     // for this file would drop our process's server lock, so never open it
     // for an existing binding. The directory stays locked through startup.
@@ -907,13 +911,9 @@ fn prefix(
         None
     } else {
         Some(
-            migration::server_lock(&prefix, &directory)
+            migration::server_lock(&prefix, &lock.directory)
                 .map_err(|e| format!("{}: Wine server lock: {e}", prefix.display()))?,
         )
-    };
-    let lock = PrefixLock {
-        directory,
-        _process: process,
     };
     if prefix.join("system.reg").exists() {
         if prefix_arch(&prefix)? != PrefixArch::Win64 {

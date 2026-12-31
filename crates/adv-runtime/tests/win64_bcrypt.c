@@ -116,6 +116,19 @@ static int generated(void)
     OK(BCryptDestroySecret(a));
     OK(BCryptDestroySecret(b));
     OK(BCryptCloseAlgorithmProvider(alg, 0));
+
+    /* Generic ECC key duplicated before finalization keeps its curve. */
+    OK(BCryptOpenAlgorithmProvider(&alg, L"ECDSA", NULL, 0));
+    OK(BCryptSetProperty(alg, L"ECCCurveName", (BYTE *)L"secP256r1", sizeof(L"secP256r1"), 0));
+    OK(BCryptGenerateKeyPair(alg, &key, 0, 0));
+    OK(BCryptDuplicateKey(key, &peer, NULL, 0, 0));
+    OK(BCryptDestroyKey(key));
+    OK(BCryptFinalizeKeyPair(peer, 0));
+    OK(BCryptSignHash(peer, NULL, hash, 32, sig, 64, &len, 0));
+    CHECK(len == 64);
+    OK(BCryptVerifySignature(peer, NULL, hash, 32, sig, 64, 0));
+    OK(BCryptDestroyKey(peer));
+    OK(BCryptCloseAlgorithmProvider(alg, 0));
     return 0;
 }
 
@@ -158,6 +171,14 @@ static int cbc(BCRYPT_ALG_HANDLE alg)
     hex(iv, "000102030405060708090a0b0c0d0e0f");
     OK(BCryptDecrypt(twin, out, 32, NULL, iv, 16, back, 48, &len, BCRYPT_BLOCK_PADDING));
     CHECK(len == 21 && !memcmp(back, text, 21));
+
+    /* Switching a live CBC key to ECB without an IV must discard CBC state. */
+    hex(expected, "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf");
+    OK(BCryptEncrypt(twin, text, 16, NULL, NULL, 0, out, 16, &len, 0));
+    OK(BCryptSetProperty(twin, BCRYPT_CHAINING_MODE, (BYTE *)BCRYPT_CHAIN_MODE_ECB,
+                         sizeof(BCRYPT_CHAIN_MODE_ECB), 0));
+    OK(BCryptEncrypt(twin, text, 16, NULL, NULL, 0, out, 16, &len, 0));
+    CHECK(len == 16 && !memcmp(out, expected, 16));
     OK(BCryptDestroyKey(twin));
     return 0;
 }
@@ -260,6 +281,14 @@ static int rsa(void)
     CHECK(len == 128);
     OK(BCryptDecrypt(copy, out, 128, &oaep, NULL, 0, back, 128, &len, BCRYPT_PAD_OAEP));
     CHECK(len == 32 && !memcmp(back, hash, 32));
+    {
+        BYTE raw_label[2] = { 0xff, 0x00 };
+        BCRYPT_OAEP_PADDING_INFO raw_oaep = { BCRYPT_SHA256_ALGORITHM, raw_label, 2 };
+        OK(BCryptEncrypt(reader, hash, 32, &raw_oaep, NULL, 0, out, 128, &len, BCRYPT_PAD_OAEP));
+        CHECK(len == 128);
+        OK(BCryptDecrypt(copy, out, 128, &raw_oaep, NULL, 0, back, 128, &len, BCRYPT_PAD_OAEP));
+        CHECK(len == 32 && !memcmp(back, hash, 32));
+    }
     OK(BCryptDestroyKey(copy));
     OK(BCryptDestroyKey(reader));
     OK(BCryptCloseAlgorithmProvider(alg, 0));
