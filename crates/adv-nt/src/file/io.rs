@@ -174,8 +174,9 @@ pub fn read<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         if let Some(at) = observed.and_then(|at| u64::try_from(at).ok())
             && count != 0
             && let Some(recent) = env.ext_mut().try_get_mut::<RecentReads>()
+            && let Some(file) = RecentReads::source(&fd)
         {
-            recent.record(&fd, buffer, at, count);
+            recent.record(file, buffer, at, count);
         }
         if let Some(file) = &fd.file {
             if !asynchronous {

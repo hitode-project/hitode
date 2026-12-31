@@ -5,6 +5,7 @@
 //! targets and jump-table addends. Slots identify mutable CRT state and imports;
 //! their addresses participate in graph identity, their values do not.
 //! Layout fields use `field NAME VALUE` or `field NAME ROLE OFFSET OPERAND`.
+pub mod ogg64;
 pub mod theora64;
 
 use crate::code_signature::{ExecutableRange, Field};

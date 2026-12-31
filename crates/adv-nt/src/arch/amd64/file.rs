@@ -2,7 +2,7 @@
 //! The worker owns the descriptor and bytes. Only the scheduler accesses the
 //! shared file position, guest buffers, journal and server event.
 use super::*;
-use crate::file;
+use crate::file::{self, RecentReads};
 use std::{
     cell::Cell,
     fs::File,
@@ -11,6 +11,7 @@ use std::{
         unix::fs::FileExt,
     },
     rc::Rc,
+    sync::Arc,
 };
 
 /// The common regular-file service completed a native write using its
@@ -42,6 +43,7 @@ pub struct Target {
     buffer: u64,
     cursor: Rc<Cell<i64>>,
     revision: (u64, u64, u64),
+    observed: Option<(RecentReads, Arc<File>)>,
 }
 
 // A single, forward-only read window per process. The worker does all
@@ -175,6 +177,14 @@ pub(super) fn prepare(
             _ => return Err(status::INVALID_PARAMETER.into()),
         }
     };
+    let observed = if read {
+        env.ext
+            .try_get::<RecentReads>()
+            .cloned()
+            .and_then(|recent| Some((recent, RecentReads::source(&fd)?)))
+    } else {
+        None
+    };
     let operation = if flush {
         Operation::Flush
     } else if read {
@@ -193,6 +203,9 @@ pub(super) fn prepare(
         {
             state.position.set(at + len as i64);
             process.write_guest(mem, a[5], bytes)?;
+            if let Some((recent, file)) = observed {
+                recent.record(file, a[5], at as u64, len as u32);
+            }
             process.write_guest(mem, io, &0u32.to_le_bytes())?;
             process.write_guest(mem, io + 8, &(len as u64).to_le_bytes())?;
             machine.state.regs[0] = 0;
@@ -246,6 +259,7 @@ pub(super) fn prepare(
             buffer: a[5],
             cursor: state.position.clone(),
             revision: file::probe_revision(),
+            observed,
         },
     }))))
 }
@@ -394,6 +408,12 @@ impl Target {
             self.cursor.set(end);
             if let Some(bytes) = result.bytes {
                 process.write_guest(mem, self.buffer, &bytes)?;
+                if let Some((recent, file)) = &self.observed
+                    && let Ok(offset) = u64::try_from(end - bytes.len() as i64)
+                    && !bytes.is_empty()
+                {
+                    recent.record(file.clone(), self.buffer, offset, bytes.len() as u32);
+                }
                 if let Some((stamp, bytes)) = result.ahead
                     && file::probe_revision() == self.revision
                 {
@@ -491,6 +511,7 @@ fn read_window_rejects_invalidation_without_timestamp_change() {
             buffer: 0,
             cursor: cursor.clone(),
             revision: (0, 0, 0),
+            observed: None,
         },
     };
     let (target, job) = req.begin();

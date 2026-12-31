@@ -1,22 +1,45 @@
 //! Static Theora on AMD64. Guest code owns initialization, allocation,
 //! controls and destruction. Keep the padded references in its buffers so
 //! a subsequent callback or postprocessing request can resume guest decoding.
-use super::{Mode, theora::word};
+use super::{
+    Mode,
+    ogg::{self, Packet},
+    run_ahead::{FileCounts, RunAhead},
+    theora::{Control, Stage, decode_packet, run_ahead, word},
+};
 use adv_abi::{
     guest::ms_x64::{Invocation, ReturnValue},
-    library_signature::theora64::{self, Entry, Layout},
+    library_signature::{
+        ogg64,
+        theora64::{self, Entry, Layout},
+    },
 };
 use adv_cpu::{GuestVa, amd64::Access};
-use adv_device::theora::{Decoder, State};
+use adv_device::theora::{Decoder, RUN_AHEAD_DEPTH, State};
 use adv_machine::{
     Ext,
     amd64::{Machine64, RSP, SparseMemory},
 };
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use adv_nt::file::RecentReads;
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 struct Instance {
-    decoder: Decoder,
+    decoder: RunAhead<Decoder>,
+    info: ([u8; 64], u8),
     upload: Vec<u8>,
+}
+
+/// A packet that the guest decoder accepted from native code.
+struct Decoded {
+    result: i32,
+    state: State,
+    packetno: i64,
 }
 
 fn read(m: &SparseMemory, address: u64, len: usize) -> Option<Vec<u8>> {
@@ -24,6 +47,21 @@ fn read(m: &SparseMemory, address: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0; len];
     m.read(address, &mut buf).ok()?;
     Some(buf)
+}
+
+fn reader(m: &SparseMemory) -> impl Fn(u64, &mut [u8]) -> Option<()> + '_ {
+    |at, bytes| {
+        m.check(at, bytes.len(), Access::Read).ok()?;
+        m.read(at, bytes).ok()
+    }
+}
+
+/// Admitted decoders have no stripe callback, so only the state can differ.
+fn control(state: State) -> Control {
+    Control {
+        state,
+        stripe: [0; 8],
+    }
 }
 
 fn qword(bytes: &[u8], at: usize) -> u64 {
@@ -41,7 +79,38 @@ type Verifier = (GuestVa, Rc<RefCell<BTreeMap<u64, Comparison>>>);
 type Stats = Rc<RefCell<super::theora::Stats>>;
 
 pub(super) fn stats(ext: &Ext) -> Option<super::theora::Stats> {
-    Some(ext.try_get::<Stats>()?.borrow().clone())
+    let mut stats = ext.try_get::<Stats>()?.borrow().clone();
+    let files = ext.get::<Arc<FileCounts>>();
+    stats.run_ahead.predicted += files.predicted.load(Ordering::Relaxed);
+    stats.run_ahead.readahead_packets = files.readahead_packets.load(Ordering::Relaxed);
+    Some(stats)
+}
+
+/// The stream that each packet structure was last passed to packet output with.
+type Outputs = Rc<RefCell<BTreeMap<u64, u64>>>;
+
+/// Observe the image's calls to packet output. The packet number of the stream
+/// tells whether a call advanced it, so the return needs no observation.
+fn observe_outputs(machine: &mut Machine64, base: GuestVa, bytes: &[u8]) -> Outputs {
+    let outputs = Outputs::default();
+    for (site, target) in ogg64::scan(bytes) {
+        let (site, target) = (GuestVa(base.0 + site), GuestVa(base.0 + target));
+        if machine.image_call(site, target).is_none() {
+            continue;
+        }
+        let outputs = Rc::clone(&outputs);
+        machine.register_image_call(site, target, 1, move |state, _| {
+            let mut outputs = outputs.borrow_mut();
+            // Decoded packets leave the map. Other codecs may pass many more.
+            if outputs.len() >= 256 {
+                outputs.clear();
+            }
+            outputs.insert(state.regs[2], state.regs[1]);
+            state.rip = target.0;
+            Ok(())
+        });
+    }
+    outputs
 }
 
 // The guest runs the original packet function in verify mode. Match each
@@ -100,11 +169,15 @@ pub fn bind(machine: &mut Machine64, base: GuestVa, bytes: &[u8], ext: &mut Ext)
         None
     };
     stats.borrow_mut().installed += 1;
+    let files = Arc::clone(ext.get_or_default::<Arc<FileCounts>>());
+    let reads = ext.get_or_default::<RecentReads>().clone();
+    let outputs = observe_outputs(machine, base, bytes);
     let instances = Rc::new(RefCell::new(BTreeMap::<u64, Instance>::new()));
     for (site, target, kind) in sites {
         let stats = stats.clone();
         let verify = verify.clone();
         let instances = Rc::clone(&instances);
+        let (files, reads, outputs) = (Arc::clone(&files), reads.clone(), Rc::clone(&outputs));
         let target = GuestVa(base.0 + target);
         machine.register_image_call(GuestVa(base.0 + site), target, 1, move |state, space| {
             let address = state.regs[2];
@@ -112,38 +185,40 @@ pub fn bind(machine: &mut Machine64, base: GuestVa, bytes: &[u8], ext: &mut Ext)
             let last = state.regs[9];
             state.rip = target.0;
             let mut map = instances.borrow_mut();
+            let mut stats = stats.borrow_mut();
+            let remove = |map: &mut BTreeMap<u64, Instance>, stats: &mut super::theora::Stats| {
+                if let Some(mut instance) = map.remove(&address) {
+                    instance.decoder.invalidate(&mut stats.run_ahead);
+                }
+            };
             match kind {
                 Entry::Init => {
-                    map.remove(&address);
+                    remove(&mut map, &mut stats);
                     if let Ok(setup) = super::theora::read_setup(arg, last, 8, |at, n| {
                         read(space, at, n).ok_or("unreadable Theora setup".into())
-                    }) && let Ok(decoder) = Decoder::new(&setup)
+                    }) && let Ok(decoder) = Decoder::with_run_ahead(&setup)
                     {
-                        stats.borrow_mut().initialized += 1;
-                        map.insert(
-                            address,
-                            Instance {
-                                decoder,
-                                upload: Vec::new(),
-                            },
-                        );
+                        stats.initialized += 1;
+                        map.insert(address, Instance::new(decoder));
                     }
                 }
-                Entry::Clear => {
-                    map.remove(&address);
-                }
+                Entry::Clear => remove(&mut map, &mut stats),
                 Entry::Packet => {
+                    let stream = outputs.borrow_mut().remove(&arg);
                     if let Some(instance) = map.get_mut(&address) {
                         let mut expected = Comparison::default();
-                        if let Some(result) = instance.packet(
+                        if let Some(decoded) = instance.packet(
                             space,
                             layout,
                             address,
                             arg,
                             last,
                             verify.as_ref().map(|_| &mut expected),
+                            &mut stats,
                         ) {
-                            stats.borrow_mut().frames += 1;
+                            stats.frames += 1;
+                            instance.predict(space, stream, &decoded, &reads, &files, &mut stats);
+                            let result = decoded.result;
                             if let Some((entry, calls)) = &verify {
                                 let sp = state.regs[RSP];
                                 expected.resume = base.0 + site + 5;
@@ -154,12 +229,12 @@ pub fn bind(machine: &mut Machine64, base: GuestVa, bytes: &[u8], ext: &mut Ext)
                                 calls.borrow_mut().insert(sp + 8, expected);
                                 return Ok(());
                             }
-                            stats.borrow_mut().native_frames += 1;
+                            stats.native_frames += 1;
                             return Invocation { state, space }
                                 .finish(Some(ReturnValue::Rax(result as u32 as u64)))
                                 .map_err(|e| format!("Theora return: {e:?}"));
                         }
-                        map.remove(&address);
+                        remove(&mut map, &mut stats);
                     }
                 }
             }
@@ -169,6 +244,59 @@ pub fn bind(machine: &mut Machine64, base: GuestVa, bytes: &[u8], ext: &mut Ext)
 }
 
 impl Instance {
+    fn new(decoder: Decoder) -> Self {
+        Self {
+            info: decoder.initialized_info(),
+            decoder: run_ahead(decoder),
+            upload: Vec::new(),
+        }
+    }
+
+    /// Stage the packets that the paired stream or its file already holds.
+    fn predict(
+        &mut self,
+        m: &SparseMemory,
+        stream: Option<u64>,
+        decoded: &Decoded,
+        reads: &RecentReads,
+        files: &Arc<FileCounts>,
+        stats: &mut super::theora::Stats,
+    ) {
+        let stats = &mut stats.run_ahead;
+        let Some(stream) = stream else {
+            self.decoder.invalidate(stats);
+            stats.no_prediction += 1;
+            return;
+        };
+        if self.decoder.refill_file(RUN_AHEAD_DEPTH) || self.decoder.has_predictions() {
+            return;
+        }
+        let control = control(decoded.state);
+        let next = decoded.packetno.wrapping_add(1);
+        let (packets, file) = ogg::predict64(&reader(m), reads, stream, next, RUN_AHEAD_DEPTH);
+        let predicted = if let Some(mut file) = file {
+            let mut packets = packets.into_iter();
+            self.decoder.predict_file(
+                control,
+                RUN_AHEAD_DEPTH,
+                move || {
+                    let buffered = packets.next().map(|packet| (packet, false));
+                    buffered.or_else(|| file().map(|packet| (packet, true)))
+                },
+                Arc::clone(files),
+                stats,
+            )
+        } else {
+            self.decoder
+                .predict(control, RUN_AHEAD_DEPTH, |_| packets, stats)
+        };
+        stats.no_prediction += u64::from(!predicted);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the guest call and its observers"
+    )]
     fn packet(
         &mut self,
         m: &mut SparseMemory,
@@ -177,9 +305,10 @@ impl Instance {
         packet: u64,
         granule: u64,
         mut verify: Option<&mut Comparison>,
-    ) -> Option<i32> {
+        stats: &mut super::theora::Stats,
+    ) -> Option<Decoded> {
         let header = read(m, d, (l.callback + 16) as usize)?;
-        let (info, bias) = self.decoder.initialized_info();
+        let (info, bias) = self.info;
         let k = l.keyframe as usize;
         if header[..64] != info
             || header[k + 25] != bias
@@ -188,8 +317,7 @@ impl Instance {
         {
             return None;
         }
-        let op = read(m, packet, 40)?;
-        let bytes = read(m, qword(&op, 0), word(&op, 8) as usize)?;
+        let packet = Packet::read(&reader(m), packet, 8).ok()?;
         let mut state = State {
             keyframe_num: qword(&header, k) as i64,
             curframe_num: qword(&header, k + 8) as i64,
@@ -201,7 +329,7 @@ impl Instance {
         let gold = word(&header, indices);
         let prev = word(&header, indices + 4);
         // A first dropped frame needs a dummy reference in guest storage.
-        if (gold >= 3 || prev >= 3) && bytes.first().is_none_or(|b| b & 0x40 != 0) {
+        if (gold >= 3 || prev >= 3) && packet.bytes.first().is_none_or(|b| b & 0x40 != 0) {
             return None;
         }
         let slot = (0..3u32).find(|&i| i != gold && i != prev)?;
@@ -228,16 +356,30 @@ impl Instance {
         if granule != 0 {
             m.check(granule, 8, Access::Write).ok()?;
         }
-        let result = self.decoder.decode(
-            &bytes,
-            qword(&op, 32) as i64,
-            qword(&op, 24) as i64,
-            word(&op, 16) != 0,
-            false,
-            &mut state,
-        );
+        let started = Instant::now();
+        let ahead = &mut stats.run_ahead;
+        if self.decoder.try_commit(&packet, &control(state), ahead) {
+            state = self.decoder.committed().state;
+        } else {
+            let decoder = self.decoder.decoder(ahead);
+            let result = decode_packet(decoder, &packet, false, &mut state);
+            let frame = decoder.snapshot();
+            self.decoder.publish(Stage {
+                result,
+                state,
+                frame,
+            });
+        }
+        stats.decode_ns += started.elapsed().as_nanos() as u64;
+        let committed = self.decoder.committed();
+        let result = committed.result;
+        let decoded = Decoded {
+            result,
+            state,
+            packetno: packet.packetno,
+        };
         if result < 0 {
-            return Some(result);
+            return Some(decoded);
         }
         let mut put = |at: u64, data: &[u8]| {
             if let Some(v) = &mut verify {
@@ -248,11 +390,12 @@ impl Instance {
             }
         };
         if result == 0 {
+            let output = committed.frame.output()?;
             for (i, (address, pitch, x, y)) in dest.into_iter().enumerate() {
                 let h = word(planes, i * 24 + 4) as usize;
                 let buf = &mut self.upload;
                 buf.resize((h + 2 * y) * pitch, 0);
-                self.decoder
+                output
                     .copy_plane(i, &mut buf[y * pitch + x..], -(pitch as i32))
                     .ok()?;
                 for row in buf[y * pitch..(y + h) * pitch].chunks_exact_mut(pitch) {
@@ -281,103 +424,10 @@ impl Instance {
         if granule != 0 {
             put(granule, &state.granpos.to_le_bytes())?;
         }
-        Some(result)
+        Some(decoded)
     }
 }
 
-// spec: CODEC-MAP-1, CODEC-CALL-2
 #[cfg(test)]
-#[test]
-fn packet_preserves_guest_planes_and_granule_above_four_gib() {
-    use adv_machine::amd64::RW;
-    let d = 1u64 << 33;
-    let l = Layout {
-        refs: 128,
-        indices: 104,
-        keyframe: 576,
-        pp_level: 608,
-        output: 640,
-        callback: 712,
-    };
-    let mut m = SparseMemory::new(8);
-    m.map_zeroed(d, 8 * 4096, RW).unwrap();
-    let setup = d + 1024;
-    let trees = d + 2304;
-    let sizes = trees + 16;
-    let matrices = sizes + 16;
-    m.write(d, &[3, 2, 1]).unwrap();
-    for (at, n) in [
-        (4, 16u32),
-        (8, 16),
-        (12, 16),
-        (16, 16),
-        (28, 30),
-        (32, 1),
-        (60, 6),
-    ] {
-        m.write(d + at, &n.to_le_bytes()).unwrap();
-    }
-    for (j, n) in [1i16, -271, -312].into_iter().enumerate() {
-        m.write(trees + j as u64 * 2, &n.to_le_bytes()).unwrap();
-    }
-    m.write(setup, &trees.to_le_bytes().repeat(80)).unwrap();
-    m.write(setup + 640, &100u16.to_le_bytes().repeat(128))
-        .unwrap();
-    m.write(setup + 896, &[16; 64]).unwrap();
-    m.write(sizes, &63i32.to_le_bytes()).unwrap();
-    m.write(matrices, &[16; 128]).unwrap();
-    for i in 0..6 {
-        let offset = setup + 960 + i * 24;
-        m.write(offset, &1u32.to_le_bytes()).unwrap();
-        m.write(offset + 8, &sizes.to_le_bytes()).unwrap();
-        m.write(offset + 16, &matrices.to_le_bytes()).unwrap();
-    }
-    let setup =
-        super::theora::read_setup(d, setup, 8, |at, n| Ok(read(&m, at, n).unwrap())).unwrap();
-    let decoder = Decoder::new(&setup).unwrap();
-    let (info, bias) = decoder.initialized_info();
-    m.write(d, &info).unwrap();
-    m.write(d + l.keyframe + 25, &[bias]).unwrap();
-    m.write(d + l.indices, &[255; 24]).unwrap();
-    let mut at = d + 4096;
-    for (i, w) in [16i32, 8, 8].into_iter().enumerate() {
-        let desc = d + l.refs + i as u64 * 24;
-        m.write(desc, &w.to_le_bytes().repeat(2)).unwrap();
-        m.write(desc + 8, &(-3 * w).to_le_bytes()).unwrap();
-        let data = at + ((2 * w - 1) * 3 * w + w) as u64;
-        m.write(desc + 16, &data.to_le_bytes()).unwrap();
-        at += (9 * w * w) as u64;
-    }
-    let op = d + 3000;
-    m.write(op, &(op + 40).to_le_bytes()).unwrap();
-    m.write(op + 8, &5i32.to_le_bytes()).unwrap();
-    let mut instance = Instance {
-        decoder,
-        upload: vec![],
-    };
-    let mut prediction = Comparison::default();
-    let mut verifier = Instance {
-        decoder: Decoder::new(&setup).unwrap(),
-        upload: Vec::new(),
-    };
-    assert_eq!(
-        verifier.packet(&mut m, l, d, op, op + 64, Some(&mut prediction)),
-        Some(0)
-    );
-    assert_eq!(read(&m, op + 64, 8).unwrap(), [0; 8]);
-    assert_eq!(read(&m, d + 4096, 48).unwrap(), [0; 48]);
-    assert_eq!(instance.packet(&mut m, l, d, op, op + 64, None), Some(0));
-    for (addr, bytes) in prediction.writes {
-        assert_eq!(read(&m, addr, bytes.len()).unwrap(), bytes);
-    }
-    assert_eq!(read(&m, op + 64, 8).unwrap(), 64u64.to_le_bytes());
-    assert_eq!(read(&m, d + l.output, 72), read(&m, d + l.refs, 72));
-    assert!(
-        read(&m, d + 4096, (at - d - 4096) as usize)
-            .unwrap()
-            .iter()
-            .all(|&p| p == 128)
-    );
-    m.write(d + l.callback + 8, &1u64.to_le_bytes()).unwrap();
-    assert_eq!(instance.packet(&mut m, l, d, op, op + 64, None), None);
-}
+#[path = "../../tests/codec/theora64.rs"]
+mod tests;

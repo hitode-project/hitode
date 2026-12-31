@@ -166,6 +166,8 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 Static Vorbis, Theora, and Ogg bindings run on the Wine stack.
 
 On AMD64 the Theora binding recognizes initialization, packet decoding and cleanup together. Only direct calls in read-only executable pages are eligible. The guest owns its allocations and controls. Native packets update padded reference planes so that guest callbacks and postprocessing can resume in the guest decoder.
+Packet run-ahead on AMD64 observes direct calls to libogg's packet output, which a scan finds by its accesses to the public stream and packet structures.
+The packet number of the stream shows which packets follow, so an application that was not observed, or that only peeks, decodes synchronously.
 Device decoding follows [device.md](device.md).
 
 ### CODEC-MAP-1 Image binding
@@ -188,7 +190,7 @@ Unmapping MUST retire bindings and their decoder state.
 ### CODEC-CALL-3 Packet run-ahead
 
 **Rule**: A predictor MUST read only complete packets from a stream paired by an observed packet output and decoder input.
-File prediction MUST follow accepted pages linked to contiguous ranges of observed file reads.
+File prediction MUST follow accepted pages linked to contiguous ranges of observed file reads. On AMD64 the serial and sequence numbers in the stream state identify the last accepted page.
 Workers MUST use positioned reads and validate Ogg page CRCs before staging file packets of the paired stream.
 Each decoder MUST stage at most three packets. Each file predictor MUST bound its page buffer and release it with the decoder.
 Workers MUST stage results in host storage without changing committed decoder state.

@@ -115,14 +115,14 @@ struct Instance {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Control {
-    state: State,
-    stripe: [u8; 8],
+    pub state: State,
+    pub stripe: [u8; 8],
 }
 
 pub(super) struct Stage {
-    result: i32,
-    state: State,
-    frame: Frame,
+    pub result: i32,
+    pub state: State,
+    pub frame: Frame,
 }
 
 impl Staging for Decoder {
@@ -144,16 +144,21 @@ impl Staging for Decoder {
     }
 }
 
+/// Stage packets ahead of a decoder that has not decoded any.
+pub(super) fn run_ahead(decoder: Decoder) -> RunAhead<Decoder> {
+    let initial = Stage {
+        result: 0,
+        state: State::default(),
+        frame: decoder.snapshot(),
+    };
+    RunAhead::new(decoder, initial)
+}
+
 impl Instance {
     fn new(binding: usize, decoder: Decoder, verify: Option<Decoder>) -> Self {
-        let initial = Stage {
-            result: 0,
-            state: State::default(),
-            frame: decoder.snapshot(),
-        };
         Self {
             binding,
-            decoder: RunAhead::new(decoder, initial),
+            decoder: run_ahead(decoder),
             verify,
             source: None,
             next_packetno: None,
@@ -641,7 +646,12 @@ fn packet(e: &mut Env<'_>) -> Outcome {
         Err(error) => Outcome::Fail(format!("Theora: {error}")),
     }
 }
-fn decode_packet(decoder: &mut Decoder, packet: &Packet, striped: bool, state: &mut State) -> i32 {
+pub(super) fn decode_packet(
+    decoder: &mut Decoder,
+    packet: &Packet,
+    striped: bool,
+    state: &mut State,
+) -> i32 {
     decoder.decode(
         &packet.bytes,
         packet.packetno,
@@ -768,7 +778,7 @@ fn decode(
         saved
     } else {
         (
-            Packet::read(e.cpu, op)?,
+            ogg::packet32(e.cpu, op)?,
             e.cpu.arg(0).map_err(|e| e.to_string())?,
         )
     };
@@ -1044,4 +1054,4 @@ fn state_read(
 
 #[cfg(test)]
 #[path = "../../tests/codec/theora.rs"]
-mod tests;
+pub(super) mod tests;
