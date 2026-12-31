@@ -405,6 +405,7 @@ The Win64 virtual desktop, work area, GDI device caps and DXGI output MUST agree
 On Win64, a successful DXGI `ResizeTarget` MUST update the dimensions used by `GetClientRect` and mouse input without resizing the back buffers.
 On x64, both WNDCLASS and WNDCLASSEX MUST associate their window procedure with the class name at offset 64. Registration and creation MUST use the character encoding of the called API and support class atoms.
 
+New and existing Win64 prefixes MUST register the audio resampler COM class through `resampledmo.dll` when the registration is missing.
 The Win64 file playback front MUST use the shared DirectShow interface slots and scoped guest file lookup. A failed open MUST return an error. With media enabled, completion MUST wake guest waits without blocking the scheduler. Reading the queued event MUST leave the completion result available to WaitForCompletion.
 **Verification**: Test
 

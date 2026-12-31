@@ -6494,6 +6494,7 @@ fn seed_prefix_registry(prefix: &Path) -> io::Result<()> {
         ("{98455561-5136-4d28-ab08-4cee40ea2781}", "evr.dll"), // MFVideoPresenter9
         ("{fa10746c-9b63-4b6c-bc49-fc300ea5f256}", "evr.dll"), // EnhancedVideoRenderer
         ("{bcde0395-e52f-467c-8e3d-c4579291692e}", "mmdevapi.dll"), // MMDeviceEnumerator
+        ("{f447b69e-1884-4a7e-8055-346f74d6edb3}", "resampledmo.dll"), // AudioResamplerMediaObject
     ] {
         let key = format!("Software\\\\Classes\\\\CLSID\\\\{clsid}\\\\InprocServer32");
         if !registry.contains(&key.to_ascii_lowercase()) {
@@ -7883,7 +7884,7 @@ mod tests {
 
     // spec: EXEC-AMD64-61
     #[test]
-    fn existing_media_prefix_gets_renderer_classes_once() {
+    fn existing_media_prefix_gets_renderer_and_resampler_classes_once() {
         let dir = std::env::temp_dir().join(format!("hitode-evr-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("system.reg");
@@ -7893,6 +7894,10 @@ mod tests {
         let first = fs::read_to_string(&path).unwrap();
         assert!(first.starts_with(&original));
         assert_eq!(first.matches("evr.dll").count(), 3);
+        assert!(first.contains(
+            r#"{f447b69e-1884-4a7e-8055-346f74d6edb3}\\InprocServer32] 1700000000
+@="C:\\windows\\system32\\resampledmo.dll""#
+        ));
         seed_prefix_registry(&dir).unwrap();
         assert_eq!(first, fs::read_to_string(path).unwrap());
         fs::remove_dir_all(dir).unwrap();
