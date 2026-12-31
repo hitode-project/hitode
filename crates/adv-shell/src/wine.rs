@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{
-    Config, Host as WineHost, Session, Session64, SessionOptions, Stop,
+    Config, Host as WineHost, PendingSaves, Session, Session64, SessionOptions, Stop, Win64Options,
 };
 use adv_runtime::{DebugTarget, DialogEvent, DialogSet, Engine};
 use adv_sync::WakeEvent;
@@ -509,28 +509,122 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
-/// Headless Win64 Wine session via `adv-runtime`'s `Host::start_amd64` + `Session64::run`.
+/// What a Win64 session gets from the shell: the GPU it draws with, the display
+/// it presents to and the event that wakes it.
+struct Host64 {
+    capture: Option<adv_device::frame::Waker>,
+    gpu: Option<adv_device::gpu::Gpu>,
+    vsync: Option<Arc<adv_sync::vsync::Vsync>>,
+    wake: WakeEvent,
+    /// A display no window shows, which lasts as long as the session.
+    _display: Option<adv_device::gpu::Gpu>,
+}
+
+impl Host64 {
+    fn headless(options: &Options) -> Result<Self, String> {
+        let wake = WakeEvent::new().map_err(|e| e.to_string())?;
+        let mut startup = crate::display::headless(
+            options.gpu_software,
+            (options.width, options.height),
+            wake.clone(),
+            Some(options.gpu_health_dir()),
+        )?;
+        if display_timings_requested(options) {
+            startup.set_timings(true);
+        }
+        let display = startup.start()?;
+        let gpu = options.headless_gpu.then(|| display.fork()).transpose();
+        Ok(Self {
+            capture: Some(display.waker()),
+            gpu: gpu.map_err(|e| e.to_string())?,
+            vsync: None,
+            wake,
+            _display: Some(display),
+        })
+    }
+
+    fn windowed(
+        options: &Options,
+        worker: &mut frontend::Worker,
+        wake: WakeEvent,
+    ) -> Result<Self, String> {
+        let gpu = worker.display.take().map(|mut startup| {
+            if options.tuning.is_some_and(|t| t.damage_overlay) {
+                startup.debug_settings().damage(true);
+            }
+            if display_timings_requested(options) {
+                startup.set_timings(true);
+            }
+            startup.start()
+        });
+        let gpu = gpu.transpose()?;
+        Ok(Self {
+            capture: gpu.as_ref().map(|gpu| gpu.waker()),
+            gpu,
+            vsync: worker.vsync.take(),
+            wake,
+            _display: None,
+        })
+    }
+
+    /// The options of a session that presents here.
+    fn options<'a>(&mut self, options: &'a Options) -> Win64Options<'a> {
+        let (capture, vsync) = (self.capture.take(), self.vsync.take());
+        Win64Options {
+            graphics: true,
+            gpu: self.gpu.take(),
+            wake: Some(self.wake.clone()),
+            configure: Some(Box::new(move |services| {
+                if let Some(capture) = capture {
+                    services.ext.insert(capture);
+                }
+                if let Some(vsync) = vsync {
+                    services.ext.insert(vsync);
+                }
+                Session::install_codec_kernels(services, options.codec_kernels);
+                let cache = options.gpu_cache_dir();
+                Session::configure_graphics(services, options.d3d9_sm3, Some(cache));
+                Ok(())
+            })),
+            ..session_options(options).into()
+        }
+    }
+}
+
+/// How a Win64 session ended, and what is left of it.
+struct Ended64 {
+    exit_code: u8,
+    summary: adv_report::RunSummary,
+    #[cfg(test)]
+    code_index: crate::CodeIndexTelemetry,
+    frames: u64,
+    saves: Option<PendingSaves>,
+}
+
+/// Headless Win64 Wine session on `Host::start_amd64_with_options`.
 #[cfg(any(target_os = "macos", target_os = "android"))]
 fn run_amd64(options: &Options, dist: &Path, meta: &crate::PeMetadata) -> Result<u8, String> {
     crate::arch::check_win64_wine_dist(dist, meta)?;
     crate::execution::raise_open_file_limit();
     super::panic_report::watch(options, false);
     let started = Instant::now();
-    let (code, _, _) = run_amd64_session(
+    let ended = run_amd64_session(
         &mut WineHost::default(),
         options,
         dist,
         meta,
         None,
-        None,
+        Host64::headless(options)?,
         started,
     )
     .map_err(|e| e.message)?;
     eprintln!(
-        "wine(amd64): exit {code} after {:.2}s",
+        "wine(amd64): exit {} after {:.2}s, {} frames presented",
+        ended.exit_code,
         started.elapsed().as_secs_f64(),
+        ended.frames,
     );
-    Ok(code)
+    Ok(ended.exit_code)
 }
 
 struct ActiveCodeIndex {
@@ -1416,6 +1510,29 @@ struct Amd64ReportMetrics {
     started: Instant,
     slices: u64,
     warmed_entries: usize,
+    frames: Frames64,
+    interpreter_fallbacks: u64,
+    /// The members of the report's `audio` object.
+    audio: String,
+}
+
+/// The frames a Win64 session presented, seen after each slice.
+#[derive(Clone, Copy, Default)]
+struct Frames64 {
+    presented: u64,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Frames64 {
+    fn observe(&mut self, presented: u64) {
+        if presented != self.presented {
+            let now = Instant::now();
+            self.presented = presented;
+            self.first.get_or_insert(now);
+            self.last = Some(now);
+        }
+    }
 }
 
 fn report_amd64(
@@ -1453,8 +1570,29 @@ fn report_amd64(
             "\"elapsed_seconds\": {:.6}",
             metrics.started.elapsed().as_secs_f64()
         ),
-        "\"frames\": 0".into(),
+        format!(
+            "\"screenshot_error\": {}",
+            outcome
+                .screenshot_error
+                .as_deref()
+                .map_or_else(|| "null".into(), json)
+        ),
+        format!(
+            "\"first_frame_seconds\": {}",
+            metrics.frames.first.map_or_else(
+                || "null".into(),
+                |at| format!("{:.6}", at.duration_since(metrics.started).as_secs_f64())
+            )
+        ),
+        // The Win32 report's name for it, then the counter's own.
+        format!("\"frames\": {}", metrics.frames.presented),
+        format!("\"frames_presented\": {}", metrics.frames.presented),
+        format!(
+            "\"interpreter_fallbacks\": {}",
+            metrics.interpreter_fallbacks
+        ),
         format!("\"slices\": {}", metrics.slices),
+        format!("\"audio\": {{{}}}", metrics.audio),
     ];
     fields.extend(host_features_report_fields());
     fields.push(code_index_report_field(code_index, metrics.warmed_entries));
@@ -1472,15 +1610,18 @@ fn write_amd64_report(path: &Path, report: &str) -> Result<(), String> {
     std::fs::write(path, report).map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_amd64_run_summary(
     options: &Options,
     outcome: Option<&Outcome>,
     user_closed: bool,
     user_force_closed: bool,
     is_live_snapshot: bool,
-    elapsed: Duration,
+    started: Instant,
+    frames: Frames64,
     headless: bool,
 ) -> adv_report::RunSummary {
+    let elapsed = started.elapsed();
     let failure = outcome.and_then(|outcome| {
         if let Some((panic, stack)) = crate::panic_report::take_last_panic() {
             let mut report = super::empty_failure(adv_report::FailureKind::HostPanic, elapsed);
@@ -1521,6 +1662,7 @@ fn build_amd64_run_summary(
         adv_report::StopReason::GuestExit
     };
     let ended = elapsed.as_millis() as u64;
+    let since = |at: Instant| at.duration_since(started).as_millis() as u64;
     adv_report::RunSummary {
         run: Some(adv_report::RunInfo {
             jit: options.jit,
@@ -1541,12 +1683,12 @@ fn build_amd64_run_summary(
         perf: None,
         timeline: Some(adv_report::Timeline {
             window: None,
-            frame: None,
+            frame: frames.first.map(since),
             audio: None,
             video: None,
             input: None,
-            frames: 0,
-            last_frame: None,
+            frames: frames.presented,
+            last_frame: frames.last.map(since),
             end: ended,
         }),
     }
@@ -1560,9 +1702,9 @@ fn run_amd64_session(
     dist: &Path,
     meta: &crate::PeMetadata,
     mut worker: Option<frontend::Worker>,
-    wake: Option<&WakeEvent>,
+    mut host: Host64,
     started: Instant,
-) -> Result<(u8, adv_report::RunSummary, crate::CodeIndexTelemetry), RunError> {
+) -> Result<Ended64, RunError> {
     crate::arch::check_win64_wine_dist(dist, meta)
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     let (prefix, debug, codepage) =
@@ -1586,8 +1728,9 @@ fn run_amd64_session(
     let warmed_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let warmed_for_prepare = warmed_entries.clone();
 
+    let wake = host.wake.clone();
     let mut session = environment
-        .start_amd64(&cfg, move |machine, _elf| {
+        .start_amd64_with_options(&cfg, host.options(options), move |machine, _elf| {
             if let Some(hints) = &warm_hints_for_prepare {
                 let warm_addrs: Vec<u64> = hints
                     .rvas()
@@ -1613,6 +1756,13 @@ fn run_amd64_session(
         active: startup_code_index.active,
     }));
 
+    let mut audio = super::audio::AudioOutput::from_stream(
+        options.audio,
+        worker.is_none(),
+        session.audio_stream(),
+    );
+    // The guest produces the next interactive frame on this thread.
+    let _execution = adv_sync::interactive::enter(adv_sync::interactive::Role::Execution);
     let exec_started = Instant::now();
     let wall_deadline = options
         .seconds
@@ -1621,10 +1771,12 @@ fn run_amd64_session(
     let mut outcome = Outcome::default();
     let mut user_closed = false;
     let mut user_force_closed = false;
-    let mut paused = false;
+    let mut suspension = super::Suspension::default();
+    let mut frames = Frames64::default();
     let mut slices: u64 = 0;
 
     'run: loop {
+        wake.clear_frontend();
         if let Some(worker) = worker.as_mut() {
             if worker.stopped() {
                 if worker.force_closed() {
@@ -1649,23 +1801,29 @@ fn run_amd64_session(
                         outcome.reason = "host_window_closed";
                         break 'run;
                     }
-                    window::Event::Paused(value) => paused = value,
+                    window::Event::Paused(value) => {
+                        suspension.apply(&mut audio, None, Some(value), |paused| {
+                            session.set_suspended(paused);
+                        });
+                    }
+                    window::Event::AudioSuspended(sleeping) => {
+                        suspension.apply(&mut audio, Some(sleeping), None, |paused| {
+                            session.set_suspended(paused);
+                        });
+                    }
+                    window::Event::Volume(percent) => audio.set_volume(percent),
+                    window::Event::AudioDuck(ducked) => audio.set_ducked(ducked),
                     window::Event::ReportSnapshot(reply) => {
                         let _ = reply.send(build_amd64_run_summary(
-                            options,
-                            None,
-                            false,
-                            false,
-                            true,
-                            started.elapsed(),
-                            false,
+                            options, None, false, false, true, started, frames, false,
                         ));
                     }
                     window::Event::SaveSnapshot(reply) => {
-                        let _ = reply.send(None);
+                        let _ = reply.send(session.clone_save_journal());
                     }
-                    window::Event::Screenshot(_, reply) => {
-                        let _ = reply.send(Err("guest has not presented a frame".into()));
+                    window::Event::Screenshot(path, reply) => {
+                        let saved = session.capture(|frame| save_frame(&path, frame));
+                        let _ = reply.send(saved.flatten());
                     }
                     window::Event::Text(_, reply) => {
                         let _ = reply.send(0);
@@ -1684,13 +1842,18 @@ fn run_amd64_session(
             }
         }
 
-        if paused {
-            if let Some(wake) = wake {
-                let _ = wake.wait(Some(SLICE));
-            } else {
-                std::thread::sleep(SLICE);
-            }
+        if suspension.paused {
+            wake.wait(None)
+                .map_err(|e| RunError::from_message(e.to_string(), started.elapsed()))?;
             continue;
+        }
+        audio.update();
+        if options
+            .frames
+            .is_some_and(|limit| frames.presented >= limit)
+        {
+            outcome.reason = "frame_limit";
+            break 'run;
         }
 
         let slice = match wall_deadline {
@@ -1707,8 +1870,13 @@ fn run_amd64_session(
 
         session.machine.set_execution_budget(Some(slice));
         let rip_before = session.machine.state.rip;
-        let stop = session.run();
+        let stop = if options.frames.is_some() {
+            session.run_ui()
+        } else {
+            session.run()
+        };
         slices = slices.saturating_add(1);
+        frames.observe(session.frames_presented());
         let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
         observe_session64_code_index(&mut session, &tracker, executed_start);
 
@@ -1735,12 +1903,19 @@ fn run_amd64_session(
         guard.telemetry.clone()
     };
 
+    outcome.screenshot_error = options.screenshot.as_ref().and_then(|path| {
+        let saved = session.capture(|frame| save_frame(path, frame));
+        saved.flatten().err()
+    });
     if let Some(path) = &options.report {
         let report_metrics = Amd64ReportMetrics {
             windowed: worker.is_some(),
             started,
             slices,
             warmed_entries: warmed_entries.load(Ordering::Relaxed),
+            frames,
+            interpreter_fallbacks: session.interpreter_fallbacks(),
+            audio: audio.json_fields(),
         };
         let snapshot = report_amd64(
             options,
@@ -1768,39 +1943,59 @@ fn run_amd64_session(
         user_closed,
         user_force_closed,
         false,
-        started.elapsed(),
+        started,
+        frames,
         worker.is_none(),
     );
-    Ok((exit_code, summary, code_index_telemetry))
+    if let Some(error) = outcome.screenshot_error {
+        // All of them, even those a snapshot has shown the player's front end.
+        let saves = session.take_save_journal();
+        let saves = saves.map(|pending| pending.settle_offline());
+        return Err(RunError::new(error, summary).with_saves(saves.filter(|s| !s.is_empty())));
+    }
+    Ok(Ended64 {
+        exit_code,
+        summary,
+        #[cfg(test)]
+        code_index: code_index_telemetry,
+        frames: frames.presented,
+        saves: session.take_save_journal(),
+    })
 }
 
-/// Windowed Win64 Wine session via `adv-runtime`'s `Host::start_amd64` + `Session64::run`.
+/// Windowed Win64 Wine session, which presents on the UI's GPU.
 fn run_execution_amd64(
     environment: &mut WineHost,
     options: &Options,
     dist: &Path,
     meta: &crate::PeMetadata,
-    worker: frontend::Worker,
+    mut worker: frontend::Worker,
     wake: WakeEvent,
     started: Instant,
 ) -> Result<Finished, RunError> {
     crate::arch::check_win64_wine_dist(dist, meta)
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     super::panic_report::watch(options, true);
-    let (exit_code, summary, _) = run_amd64_session(
+    let host = Host64::windowed(options, &mut worker, wake)
+        .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    let ended = run_amd64_session(
         environment,
         options,
         dist,
         meta,
         Some(worker),
-        Some(&wake),
+        host,
         started,
     )?;
+    // The session has ended, so its registry can settle.
+    let saves = ended
+        .saves
+        .and_then(|pending| settle_saves(environment, options, dist, &pending));
     Ok(Finished {
-        exit_code,
-        summary,
+        exit_code: ended.exit_code,
+        summary: ended.summary,
         registry: None,
-        saves: None,
+        saves,
         missing_fonts: Vec::new(),
     })
 }
@@ -5240,6 +5435,112 @@ mod tests {
         file
     }
 
+    /// A program that writes `C:\\slot.sav` and then runs until it is stopped.
+    fn saving_pe64_executable() -> Vec<u8> {
+        let data = SYNTHETIC_PE64_BASE + 0x3000;
+        let (handle, status, attributes) = (data, data + 0x10, data + 0x20);
+        let (name, path) = (data + 0x50, data + 0x60);
+        // Their numbers in Wine's table, as in Windows'.
+        let (create_file, write_file) = (0x55, 8);
+        let mut code = vec![0x48, 0x83, 0xec, 0x68]; // sub rsp, 104
+        let mut call = |service: u32, of_handle: bool, arguments: &[u64]| {
+            for (index, value) in arguments.iter().enumerate() {
+                code.extend([0x48, 0xb8]); // mov rax, value
+                code.extend(value.to_le_bytes());
+                match index {
+                    0 if of_handle => code.extend([0x4c, 0x8b, 0x10]), // mov r10, [rax]
+                    0 => code.extend([0x49, 0x89, 0xc2]),              // mov r10, rax
+                    1 => code.extend([0x48, 0x89, 0xc2]),              // mov rdx, rax
+                    2 => code.extend([0x49, 0x89, 0xc0]),              // mov r8, rax
+                    3 => code.extend([0x49, 0x89, 0xc1]),              // mov r9, rax
+                    // mov [rsp + 8 + 8 * index], rax
+                    _ => code.extend([0x48, 0x89, 0x44, 0x24, 8 + 8 * index as u8]),
+                }
+            }
+            code.push(0xb8); // mov eax, service
+            code.extend(service.to_le_bytes());
+            code.extend([0x0f, 0x05]); // syscall
+        };
+        // Create the file for synchronous writes, then write to it.
+        let create = [
+            handle,
+            0x4010_0000,
+            attributes,
+            status,
+            0,
+            0,
+            7,
+            2,
+            0x20,
+            0,
+            0,
+        ];
+        call(create_file, false, &create);
+        let write = [handle, 0, 0, 0, status, path, 8, 0, 0];
+        call(write_file, true, &write);
+        code.extend([0xeb, 0xfe]); // jmp $
+        assert!(code.len() <= 0x200);
+        let mut file = synthetic_pe64_executable(1, 0);
+        file[0x200..][..code.len()].copy_from_slice(&code);
+        let mut put = |at: u64, bytes: &[u8]| {
+            file[(0x400 + at - data) as usize..][..bytes.len()].copy_from_slice(bytes);
+        };
+        let text: Vec<_> = r"\??\C:\slot.sav"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        // OBJECT_ATTRIBUTES, case-insensitive, and its UNICODE_STRING.
+        put(attributes, &48u32.to_le_bytes());
+        put(attributes + 16, &name.to_le_bytes());
+        put(attributes + 24, &0x40u32.to_le_bytes());
+        put(name, &(text.len() as u32 * 0x1_0001).to_le_bytes());
+        put(name + 8, &path.to_le_bytes());
+        put(path, &text);
+        file
+    }
+
+    /// Run a program that saves until the front end has a snapshot of its saves,
+    /// close it, and expect them again from a run whose screenshot failed.
+    fn saves_outlast_a_failed_screenshot(options: &Options, dist: &Path, meta: &crate::PeMetadata) {
+        let wake = WakeEvent::new().unwrap();
+        let (worker, mut ui) =
+            frontend::channel(wake.clone(), Arc::new(KeyState::default())).unwrap();
+        let error = std::thread::scope(|scope| {
+            let session = scope.spawn(move || {
+                let mut host = Host64::headless(options).unwrap();
+                host.wake = wake;
+                let environment = &mut WineHost::default();
+                let started = Instant::now();
+                run_amd64_session(
+                    environment,
+                    options,
+                    dist,
+                    meta,
+                    Some(worker),
+                    host,
+                    started,
+                )
+                .err()
+            });
+            // The first snapshot can come before the write.
+            loop {
+                let (reply, snapshot) = std::sync::mpsc::sync_channel(1);
+                ui.send(window::Event::SaveSnapshot(reply));
+                let snapshot = snapshot.recv().expect("the session ended early");
+                if snapshot.is_some_and(|saves| !saves.settle_offline().is_empty()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ui.send(window::Event::Close);
+            session.join().unwrap()
+        });
+        let error = error.expect("nothing was there to capture");
+        assert_eq!(error.message, "guest has not presented a frame");
+        let saves = error.saves.expect("the saves the snapshot had shown");
+        assert!(!saves.entries.is_empty(), "{saves:?}");
+    }
+
     fn synthetic_x86_64_ntdll() -> Vec<u8> {
         let mut file = synthetic_pe64_executable(1, 0);
         // Mark as DLL with a distinct preferred base.
@@ -5324,6 +5625,11 @@ mod tests {
             observer_sink.lock().unwrap().push(hints.clone());
         }));
 
+        if mode == "saving" {
+            options.screenshot = Some(root.join("screenshot.png"));
+            saves_outlast_a_failed_screenshot(&options, &dist, &meta);
+            return;
+        }
         if mode == "windowed" {
             let wake = WakeEvent::new().unwrap();
             let keys = Arc::new(KeyState::default());
@@ -5391,13 +5697,18 @@ mod tests {
             return;
         }
 
-        let (code, summary, telemetry) = run_amd64_session(
+        let Ended64 {
+            exit_code: code,
+            summary,
+            code_index: telemetry,
+            ..
+        } = run_amd64_session(
             &mut WineHost::default(),
             &options,
             &dist,
             &meta,
             None,
-            None,
+            Host64::headless(&options).unwrap(),
             Instant::now(),
         )
         .expect("live Win64 Session64 execution should succeed");
@@ -5412,6 +5723,15 @@ mod tests {
             "{report_text}"
         );
         assert!(report_text.contains("\"windowed\": false"), "{report_text}");
+        // Real counters: this guest draws nothing and runs compiled throughout.
+        assert!(
+            report_text.contains("\"frames_presented\": 0,"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("\"interpreter_fallbacks\": 0,"),
+            "{report_text}"
+        );
         assert!(report_text.contains("\"host_features\": "), "{report_text}");
         assert!(
             report_text.contains("\"host_features_detected\": "),
@@ -5632,6 +5952,10 @@ mod tests {
             loop_index.entries
         );
 
+        // 6. What the player's front end saw of the saves does not take them from the end.
+        std::fs::write(&exe, saving_pe64_executable()).unwrap();
+        run_child("saving");
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -5678,6 +6002,8 @@ mod tests {
             persisted_entries: Some(3),
         };
 
+        let mut frames = Frames64::default();
+        frames.observe(5);
         let headless = report_amd64(
             &options,
             &meta,
@@ -5686,6 +6012,9 @@ mod tests {
                 started: Instant::now(),
                 slices: 4,
                 warmed_entries: 2,
+                frames,
+                interpreter_fallbacks: 3,
+                audio: "\"enabled\": false".into(),
             },
             &outcome,
             &telemetry,
@@ -5698,6 +6027,9 @@ mod tests {
                 started: Instant::now(),
                 slices: 4,
                 warmed_entries: 2,
+                frames,
+                interpreter_fallbacks: 3,
+                audio: "\"enabled\": false".into(),
             },
             &outcome,
             &telemetry,
@@ -5729,6 +6061,9 @@ mod tests {
             );
             assert!(report.contains("\"guest_exit_code\": 7"), "{report}");
             assert!(report.contains("\"slices\": 4"), "{report}");
+            assert!(report.contains("\"frames\": 5"), "{report}");
+            assert!(report.contains("\"frames_presented\": 5"), "{report}");
+            assert!(report.contains("\"interpreter_fallbacks\": 3"), "{report}");
             assert!(report.contains(&expected_features), "{report}");
             assert!(report.contains(&expected_detected), "{report}");
             assert!(
