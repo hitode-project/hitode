@@ -153,6 +153,7 @@ impl Factory<'_> {
             &mut machine.ext,
             &c.prefix.join("dosdevices"),
             startup.image,
+            false,
         );
         process::start_connected(
             &mut machine,

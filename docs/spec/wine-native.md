@@ -202,6 +202,7 @@ Verify mode MUST compare staged output and state with synchronous decoding.
 ### CODEC-MODULE-1 Shipped Vorbisfile modules
 
 **Rule**: Wine MUST bind admitted shipped `vorbisfile.dll` exports to host thunks while preserving names, ordinals, original code, and loader lifetime. Admission MUST retain the provider's ordinal-layout, static-import, delay-import, and dynamic-symbol checks through Wine's file namespace. Guest mode and rejected modules MUST retain guest execution.
+AMD64 modules MUST use the same checks and decoder. They bind by export name, since the linker numbers them, and use the 64-bit layouts of the public structures.
 **Verification**: Test
 **Basis**: DEV-AUDIO-3
 

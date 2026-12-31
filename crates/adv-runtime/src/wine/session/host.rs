@@ -496,6 +496,12 @@ impl Host {
         services
             .ext
             .insert(super::super::dc64::Dcs::new(process.peb.0));
+        adv_drv::codec::vorbisfile::prepare(
+            &mut services.ext,
+            &prefix.join("dosdevices"),
+            startup.image,
+            true,
+        );
         let provider = *services.ext.get::<adv_drv::Provider>();
         let drivers = adv_drv::win64::install(
             &mut machine,

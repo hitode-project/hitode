@@ -372,13 +372,17 @@ impl Session64 {
             self.machine.vm.memory.bind_mono_bcl(bytes);
         }
         if path.parent() != Some(&self.fronts.modules) {
-            adv_drv::codec::theora64::bind(
-                &mut self.machine,
-                base,
-                bytes,
-                &mut self.services.borrow_mut().ext,
-            );
-            return Ok(());
+            let vm = &mut self.machine.vm;
+            let ext = &mut self.services.borrow_mut().ext;
+            let exports = adv_drv::codec::vorbisfile::bind64(vm, ext, path, bytes)?;
+            if exports.is_empty() {
+                adv_drv::codec::theora64::bind(&mut self.machine, base, bytes, ext);
+                return Ok(());
+            }
+            let images = &mut self.process.images;
+            return images
+                .bind_exports(vm, base, &exports)
+                .map_err(|e| format!("vorbisfile: {e:?}"));
         }
         let module = path
             .file_name()

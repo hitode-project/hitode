@@ -6,6 +6,7 @@
 
 use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop, Win64Options};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs,
     os::fd::AsRawFd,
@@ -33,7 +34,7 @@ struct Played {
 }
 
 /// A game directory of its own for each test, removed when the test passes.
-struct Game(PathBuf);
+struct Game(PathBuf, RefCell<Host>);
 
 impl Game {
     /// A process hosts one Wine server, so each test runs in a process of its
@@ -57,7 +58,7 @@ impl Game {
         }
         let root = std::env::temp_dir().join(format!("adv-win64-{}", std::process::id()));
         fs::create_dir_all(root.join("game")).unwrap();
-        Some(Self(root))
+        Some(Self(root, RefCell::default()))
     }
 
     /// Compile `tests/<source>.c` to `output` in the game directory.
@@ -75,7 +76,13 @@ impl Game {
     }
 
     fn run(&self, exe: &Path, options: Win64Options<'_>) -> Played {
-        let mut host = Host::default();
+        let (stop, played) = self.stop(exe, options);
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {}", played.text);
+        played
+    }
+
+    /// As [`Self::run`], for a program that may fail.
+    fn stop(&self, exe: &Path, options: Win64Options<'_>) -> (Stop, Played) {
         let output = self.0.join("stdout");
         let stdout = fs::File::create(&output).unwrap();
         let config = Config {
@@ -91,7 +98,9 @@ impl Game {
             debug: "",
             stdout: Some(stdout.as_raw_fd()),
         };
-        let mut session = host
+        let mut session = self
+            .1
+            .borrow_mut()
             .start_amd64_with_options(&config, options, |_, _| Ok(()))
             .unwrap();
         session
@@ -116,14 +125,14 @@ impl Game {
         running.store(false, Ordering::Release);
         let pcm = device.join().unwrap();
         let text = fs::read_to_string(output).unwrap();
-        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
         assert_eq!(session.interpreter_fallbacks(), 0);
-        Played { text, pcm }
+        (stop, Played { text, pcm })
     }
 }
 
 impl Drop for Game {
     fn drop(&mut self) {
+        self.1.take();
         if !std::thread::panicking() {
             fs::remove_dir_all(&self.0).unwrap();
         }
@@ -186,4 +195,51 @@ fn native_winmm_queues_and_forwarding() {
     for (ordinal, name) in wine {
         assert_eq!(native.get(&ordinal), Some(&name), "{ordinal}");
     }
+}
+
+/// How far `actual` is below `reference`, both 16-bit PCM, in dB.
+fn snr(reference: &[u8], actual: &[u8]) -> f64 {
+    let sample = |bytes: &[u8; 2]| f64::from(i16::from_le_bytes(*bytes));
+    let pairs = reference.as_chunks().0.iter().zip(actual.as_chunks().0);
+    let (energy, error) = pairs.fold((0.0, 0.0), |(energy, error), (r, a)| {
+        let (r, a) = (sample(r), sample(a));
+        (energy + r * r, error + (r - a) * (r - a))
+    });
+    10.0 * (energy / f64::max(error, 1e-30)).log10()
+}
+
+// spec: CODEC-MODULE-1, DEV-AUDIO-3
+#[test]
+fn a_shipped_vorbisfile_decodes_natively_unless_the_program_needs_more() {
+    let test = "a_shipped_vorbisfile_decodes_natively_unless_the_program_needs_more";
+    let Some(game) = Game::new(test) else {
+        return;
+    };
+    let program = "-nostdlib -Wl,--entry,mainCRTStartup -lkernel32 -lgcc";
+    let program: Vec<_> = program.split(' ').collect();
+    let exe = game.compile("probe/vorbis_codec", "codec.exe", &program);
+    // Every function of this library returns 77.
+    let library = ["-shared", "-nostdlib", "-Wl,--entry,DllMain"];
+    let library = game.compile("win64_vorbisfile", "vorbisfile.dll", &library);
+    let original = fs::read(&library).unwrap();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let source = game.0.join("game/fixture_codec.ogg");
+    fs::copy(data.join("tone-mono.ogg"), source).unwrap();
+    game.run(&exe, SessionOptions::default().into());
+    let output = fs::read(game.0.join("game/output.pcm")).unwrap();
+    let reference = fs::read(data.join("tone-mono.pcm")).unwrap();
+    assert_eq!(output.len(), 11025 * 2);
+    assert!(snr(&reference, &output) > 60.0);
+    let seeked = fs::read(game.0.join("game/seek.pcm")).unwrap();
+    assert_eq!(seeked, output[2205 * 2..][..seeked.len()]);
+    assert_eq!(fs::read(&library).unwrap(), original);
+
+    // A name that the host does not serve keeps the whole library in the
+    // guest, where the program's third check, of the first open, fails.
+    let mut bytes = fs::read(&exe).unwrap();
+    bytes.extend_from_slice(b"\0ov_read_float\0");
+    let dynamic = game.0.join("game/dynamic.exe");
+    fs::write(&dynamic, bytes).unwrap();
+    let (stop, _) = game.stop(&dynamic, SessionOptions::default().into());
+    assert!(matches!(stop, Stop::Exited(3)), "{stop:?}");
 }

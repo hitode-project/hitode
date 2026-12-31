@@ -1663,6 +1663,7 @@ impl Session {
             &mut machine.ext,
             &prefix.join("dosdevices"),
             startup.image,
+            false,
         );
         let started = process::start_connected(
             &mut machine,
