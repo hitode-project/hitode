@@ -3529,7 +3529,10 @@ mod launch {
             @vertex fn vs(@location(0) xy:vec2f)->@builtin(position) vec4f {
                 return vec4f(xy,0.5,1.0);
             }
-            @fragment fn fs()->@location(0) vec4f {return vec4f(1.0,0.0,0.0,1.0);}
+            var<immediate> tint: array<f32,4>;
+            @fragment fn fs()->@location(0) vec4f {
+                return vec4f(tint[0],tint[1],tint[2],tint[3]);
+            }
         ",
         )
         .unwrap();
@@ -3617,6 +3620,11 @@ mod launch {
         call!("vkCmdBindVertexBuffers", &[h + 80, 0, 1, h + 144, p], &[0]);
         call!("vkCmdBeginRenderingKHR", &[h + 80, p + 928], &[0]);
         call!("vkCmdBindPipeline", &[h + 80, 0, h + 72], &[0, 2]);
+        call!(
+            "vkCmdPushConstants",
+            &[h + 80, p + 504, 16, 0, 16, p + 1600],
+            &[0, 1]
+        );
         call!("vkCmdDraw", &[h + 80, 3, 1, 0, 0], &[0]);
         call!("vkCmdEndRenderingKHR", &[h + 80], &[0]);
         call!("vkEndCommandBuffer", &[h + 80], &[0]);
@@ -3654,6 +3662,7 @@ mod launch {
         m.vm.memory.write(p + 1552, b"vkQueuePresentKHR\0").unwrap();
         write_words(m, h + 8, &[1]);
         write_words(m, h + 48, &[2]);
+        write_words(m, p + 1600, &[1f32.to_bits(), 0, 0, 1f32.to_bits()]);
         write_words(m, p + 96, &[2, 44, 0, 32, 32, 1, 16]);
         write_words(m, p + 192, &[1, 44]);
         write_words(m, p + 216, &[1, 0, 1, 0, 1]);

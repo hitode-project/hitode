@@ -681,9 +681,10 @@ impl List {
                         out.copy_from_slice(&push);
                         Ok::<_, gpu::Error>(())
                     })?;
-                    slots
-                        .uniforms
-                        .set(PUSH as usize, BufferWindow::Uniform(window));
+                    slots.storage.set(
+                        PUSH as usize,
+                        StorageBinding::Window(BufferWindow::Uniform(window)),
+                    );
                 }
                 Cmd::Sets(first, ids, offsets) => {
                     let mut dynamic = offsets.iter();
@@ -696,7 +697,6 @@ impl List {
                                     buffer,
                                     offset,
                                     size,
-                                    storage,
                                     dynamic: is_dynamic,
                                 } => {
                                     let add = if is_dynamic {
@@ -705,11 +705,7 @@ impl List {
                                         0
                                     };
                                     let b = r.range(buffer, offset + add, size)?;
-                                    if storage {
-                                        slots.storage.set(slot, StorageBinding::Buffer(b));
-                                    } else {
-                                        slots.uniforms.set(slot, b.into());
-                                    }
+                                    slots.storage.set(slot, StorageBinding::Buffer(b));
                                 }
                                 Descriptor::Image {
                                     view,

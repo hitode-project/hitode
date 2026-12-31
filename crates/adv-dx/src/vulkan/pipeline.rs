@@ -48,7 +48,6 @@ pub(super) enum Descriptor {
         buffer: u64,
         offset: u64,
         size: u64,
-        storage: bool,
         dynamic: bool,
     },
 }
@@ -108,16 +107,25 @@ fn parse(code: &[u32]) -> Vk<Shader> {
     // Naga changes only Y on import. The backend performs its normal lowering.
     let mut module = spirv::import(code)?;
     for (_, v) in module.global_variables.iter_mut() {
+        // Vulkan permits tightly packed arrays in push constants and in
+        // uniform buffers with uniformBufferStandardLayout. Preserve their
+        // byte offsets using a read-only storage binding on both backends.
+        let read_only = Space::Storage {
+            access: naga::StorageAccess::LOAD,
+        };
         if v.space == Space::Immediate {
-            v.space = Space::Uniform;
+            v.space = read_only;
             v.binding = Some(ResourceBinding {
-                group: 0,
+                group: 3,
                 binding: PUSH,
             });
         } else if let Some(b) = &mut v.binding {
             b.binding = register(b.group, b.binding, 0);
             b.group = match v.space {
-                Space::Uniform => 0,
+                Space::Uniform => {
+                    v.space = read_only;
+                    3
+                }
                 Space::Storage { .. } => 3,
                 Space::Handle => match module.types[v.ty].inner {
                     TypeInner::Sampler { .. } => 2,
@@ -532,7 +540,6 @@ impl State {
                                     buffer: wide(m, info)?,
                                     offset: wide(m, info + 8)?,
                                     size: wide(m, info + 16)?,
-                                    storage: kind % 2 == 1,
                                     dynamic: kind >= 8,
                                 }
                             }
