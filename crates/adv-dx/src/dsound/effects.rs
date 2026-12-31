@@ -294,7 +294,7 @@ pub(super) fn parameter_words(e: &Env<'_>, pointer: u32) -> Option<u64> {
 
 pub(super) fn get_parameters(e: &Env<'_>, pointer: u32) -> Option<Vec<u32>> {
     let com = e.ext.get::<Sound>().com;
-    let object = com.get::<Object>(&e.sys.objects, pointer)?;
+    let object = com.get::<Object>(&e.sys.objects, pointer.into())?;
     Some(object.effect.as_ref()?.words.clone())
 }
 

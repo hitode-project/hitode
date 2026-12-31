@@ -1275,7 +1275,7 @@ fn listener_state(e: &Env<'_>, this: Interface) -> Result<Listener, u32> {
     let parent = spatial_parent(e, this)?;
     let com = e.ext.get::<Sound>().com;
     let primary = com
-        .get::<Object>(&e.sys.objects, parent)
+        .get::<Object>(&e.sys.objects, parent.into())
         .and_then(|object| object.buffer.as_ref())
         .is_some_and(|buffer| buffer.flags & 1 != 0);
     if !primary {
@@ -1288,7 +1288,7 @@ fn source_state(e: &Env<'_>, this: Interface) -> Result<(ComIdentity<Object>, So
     let parent = spatial_parent(e, this)?;
     let com = e.ext.get::<Sound>().com;
     let id = com
-        .identity::<Object>(&e.sys.objects, parent)
+        .identity::<Object>(&e.sys.objects, parent.into())
         .ok_or(INVALID)?;
     let buffer = com
         .get_identity(&e.sys.objects, id)
