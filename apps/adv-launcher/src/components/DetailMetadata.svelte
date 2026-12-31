@@ -23,7 +23,7 @@
   {#if device.saveSets}<DetailSaveRow gameId={game.id} />{/if}
   <dt>{source}</dt><dd><VndbLink {game} /></dd>
   {#if device.windowsNative && !phone && locale.supported}
-    <dt class="locale">{t("语言转区")}</dt>
+    <dt class="locale">{t("转区")}</dt>
     <dd><LocalePicker {locale} /></dd>
   {:else if !device.windowsNative}
     <dt>{t("编码")}</dt>

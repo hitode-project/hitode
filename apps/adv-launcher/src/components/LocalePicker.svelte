@@ -14,7 +14,7 @@
     if (custom || (oncustom && locale.guid && !locale.profile)) return "custom";
     return locale.profile?.guid ?? locale.guid;
   });
-  const label = $derived(t("语言转区（Locale Emulator）"));
+  const label = $derived(t("转区（Locale Emulator）"));
 
   async function pick(select: HTMLSelectElement) {
     const next = select.value;
@@ -33,7 +33,7 @@
   <SelectFace>
     <select aria-label={label} title={locale.profile && locale.enabled ? profileLabel(locale.profile) : label}
       {value} disabled={locale.saving} onchange={event => pick(event.currentTarget)}>
-      <option value="off">{t("直接启动（不转区）")}</option>
+      <option value="off">{t("不转区")}</option>
       <option value="">{t("Locale Emulator（默认）")}</option>
       {#each locale.tools.profiles as profile (profile.guid)}
         <option value={profile.guid}>{profileLabel(profile)}</option>

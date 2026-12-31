@@ -133,7 +133,7 @@
   {#if device.windowsNative}
     {#if locale.supported}
       <div class="row compact">
-        <span>{t("语言转区")}</span>
+        <span>{t("转区")}</span>
         <div class="locale">
           <LocalePicker {locale} {custom} oncustom={editGuid} />
         </div>

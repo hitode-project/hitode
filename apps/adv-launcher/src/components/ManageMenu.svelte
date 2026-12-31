@@ -200,7 +200,7 @@
     {/if}
     {#if showLocale}
       <div class="locale">
-        <span>{t("语言转区")}</span>
+        <span>{t("转区")}</span>
         <LocalePicker {locale} />
       </div>
     {/if}
