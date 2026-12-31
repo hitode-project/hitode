@@ -1001,9 +1001,50 @@ impl Library {
             ..LibraryGame::default()
         }
     }
+    #[cfg(test)]
     fn add(&mut self, folder: &Path, exe: &str, cp: u32, title: &str) -> io::Result<LibraryGame> {
+        self.add_with_link(folder, exe, cp, title, LinkMode::Auto)
+    }
+    #[cfg(test)]
+    fn add_with_link(
+        &mut self,
+        folder: &Path,
+        exe: &str,
+        cp: u32,
+        title: &str,
+        mode: LinkMode,
+    ) -> io::Result<LibraryGame> {
         let dir = fs::canonicalize(folder)?;
         let exe = exe.replace('\\', "/");
+        let resolved = match mode {
+            LinkMode::None => None,
+            LinkMode::Explicit(id) => unlinked::validate_exe(&dir, &exe)
+                .is_ok()
+                .then_some((id, true)),
+            LinkMode::Auto => {
+                if self.games.iter().any(|g| g.folder.as_os_str().is_empty())
+                    && !self.games.iter().any(|g| g.folder == dir)
+                    && unlinked::validate_exe(&dir, &exe).is_ok()
+                {
+                    let sync_state =
+                        crate::save_sync::load_sync_state(self.data_dir()).unwrap_or_default();
+                    unlinked::match_folder(&self.games, &sync_state, &dir, &exe, cp, title)
+                        .map(|idx| (self.games[idx].id.clone(), false))
+                } else {
+                    None
+                }
+            }
+        };
+        self.add_canonical(dir, exe, cp, title, resolved)
+    }
+    fn add_canonical(
+        &mut self,
+        dir: PathBuf,
+        exe: String,
+        cp: u32,
+        title: &str,
+        link: Option<(String, bool)>,
+    ) -> io::Result<LibraryGame> {
         if let Some(game) = self
             .games
             .iter()
@@ -1015,29 +1056,29 @@ impl Library {
         // when this folder unambiguously matches an existing unlinked game (by
         // executable fingerprint, linked work metadata, or normalized title),
         // bind the folder in place instead of creating a duplicate card.
-        if self.games.iter().any(|g| g.folder.as_os_str().is_empty())
-            && unlinked::validate(self, &dir, &exe).is_ok()
+        if let Some((target_id, apply_title)) = link
+            && !self.games.iter().any(|g| g.folder == dir)
+            && let Some(idx) = self
+                .games
+                .iter()
+                .position(|g| g.id == target_id && g.folder.as_os_str().is_empty())
         {
-            let sync_state = crate::save_sync::load_sync_state(self.data_dir()).unwrap_or_default();
-            if let Some(idx) =
-                unlinked::match_folder(&self.games, &sync_state, &dir, &exe, cp, title)
-            {
-                let previous = self.games[idx].clone();
-                let game = &mut self.games[idx];
-                if game.title.trim().is_empty() && !title.trim().is_empty() {
-                    game.title = title.into();
-                }
-                game.folder = dir;
-                game.exe = exe;
-                game.codepage = cp;
-                game.offline = None;
-                let linked = game.clone();
-                if let Err(err) = self.save() {
-                    self.games[idx] = previous;
-                    return Err(err);
-                }
-                return Ok(linked);
+            let previous = self.games[idx].clone();
+            let game = &mut self.games[idx];
+            let trimmed = title.trim();
+            if (apply_title || game.title.trim().is_empty()) && !trimmed.is_empty() {
+                game.title = trimmed.into();
             }
+            game.folder = dir;
+            game.exe = exe;
+            game.codepage = cp;
+            game.offline = None;
+            let linked = game.clone();
+            if let Err(err) = self.save() {
+                self.games[idx] = previous;
+                return Err(err);
+            }
+            return Ok(linked);
         }
         let game = if let Some(idx) = self.find_matching_record(&dir, &exe, title) {
             let record = self.records.remove(idx);
@@ -1056,7 +1097,10 @@ impl Library {
             }
         };
         self.games.push(game.clone());
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.games.pop();
+            return Err(err);
+        }
         Ok(game)
     }
     #[cfg(all(
@@ -1258,6 +1302,7 @@ fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
         in_library,
         link_game_id: None,
         link_game_title: None,
+        link_game_exe: None,
         registry_files,
     })
 }
@@ -1295,6 +1340,7 @@ fn scan(known: &Known, root: PathBuf, depth: u8) -> io::Result<Vec<ScanFound>> {
                 in_library,
                 link_game_id: None,
                 link_game_title: None,
+                link_game_exe: None,
             });
             if found.len() == 500 {
                 break;
@@ -1420,7 +1466,52 @@ fn external(data_dir: &Path, folder: &Path) -> bool {
     #[cfg(windows)]
     {
         let _ = data_dir;
-        false
+        windows_external_folder(folder, windows_drive_type)
+    }
+}
+
+#[cfg(windows)]
+fn windows_drive_type(root: &Path) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn windows_external_folder(folder: &Path, drive_type: impl FnOnce(&Path) -> u32) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+    if folder.as_os_str().is_empty() {
+        return false;
+    }
+    let mut comps = folder.components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Prefix(prefix)), _)
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+            ) =>
+        {
+            true
+        }
+        (Some(std::path::Component::Prefix(prefix)), Some(std::path::Component::RootDir)) => {
+            match prefix.kind() {
+                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                    let root = PathBuf::from(format!("{}:\\", letter as char));
+                    matches!(
+                        drive_type(&root),
+                        DRIVE_REMOVABLE | DRIVE_REMOTE | DRIVE_CDROM
+                    )
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -1563,6 +1654,7 @@ pub struct FolderInspection {
     in_library: Option<String>,
     link_game_id: Option<String>,
     link_game_title: Option<String>,
+    link_game_exe: Option<String>,
     registry_files: Vec<String>,
 }
 #[derive(Serialize)]
@@ -1580,6 +1672,12 @@ pub struct ScanFound {
     in_library: Option<String>,
     link_game_id: Option<String>,
     link_game_title: Option<String>,
+    link_game_exe: Option<String>,
+}
+enum LinkMode {
+    Auto,
+    None,
+    Explicit(String),
 }
 #[derive(Deserialize)]
 pub struct GamePatch {
@@ -1686,23 +1784,70 @@ pub async fn library_scan(state: Store<'_>, root: PathBuf, depth: u8) -> Reply<V
     reply(found.await.map_err(|e| e.to_string())?)
 }
 #[tauri::command]
-pub fn library_add(
-    _app: AppHandle,
-    state: Store<'_>,
+pub async fn library_add(
+    app: AppHandle,
     folder: PathBuf,
     exe: String,
     codepage: u32,
     title: String,
+    link_game_id: Option<String>,
 ) -> Reply<LibraryGame> {
-    let mut library = state.lock().unwrap();
-    let game = reply(library.add(&folder, &exe, codepage, &title))?;
-    #[cfg(not(windows))]
-    if let Err(error) = crate::network::joined(library.data_dir(), &game) {
-        log::warn!("network: {error}");
-    }
-    #[cfg(windows)]
-    crate::game_windows::tray::refresh(&_app);
-    Ok(library.present(game))
+    let mode = match link_game_id {
+        None => LinkMode::Auto,
+        Some(id) if id.is_empty() => LinkMode::None,
+        Some(id) => LinkMode::Explicit(id),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = reply(fs::canonicalize(&folder))?;
+        let exe = exe.replace('\\', "/");
+        let valid_exe = match &mode {
+            LinkMode::None => false,
+            LinkMode::Auto | LinkMode::Explicit(_) => unlinked::validate_exe(&dir, &exe).is_ok(),
+        };
+        let auto_target = if matches!(mode, LinkMode::Auto) && valid_exe {
+            let (games, data) = {
+                let state = app.state::<Mutex<Library>>();
+                let lib = state.lock().unwrap();
+                if lib.games.iter().any(|g| g.folder.as_os_str().is_empty())
+                    && !lib.games.iter().any(|g| g.folder == dir)
+                {
+                    (Some(lib.games.clone()), lib.data_dir().to_owned())
+                } else {
+                    (None, PathBuf::new())
+                }
+            };
+            games.and_then(|games| {
+                let sync_state = crate::save_sync::load_sync_state(&data).unwrap_or_default();
+                unlinked::match_folder(&games, &sync_state, &dir, &exe, codepage, &title)
+                    .map(|idx| games[idx].id.clone())
+            })
+        } else {
+            None
+        };
+        let resolved = match mode {
+            LinkMode::Explicit(id) if valid_exe => Some((id, true)),
+            LinkMode::Auto => auto_target.map(|id| (id, false)),
+            _ => None,
+        };
+        let (data_dir, game) = {
+            let state = app.state::<Mutex<Library>>();
+            let mut library = state.lock().unwrap();
+            let game = reply(library.add_canonical(dir, exe, codepage, &title, resolved))?;
+            let data_dir = library.data_dir().to_owned();
+            (data_dir, game)
+        };
+        #[cfg(not(windows))]
+        if let Err(error) = crate::network::joined(&data_dir, &game) {
+            log::warn!("network: {error}");
+        }
+        #[cfg(windows)]
+        crate::game_windows::tray::refresh(&app);
+        let mut presented = present_game(game);
+        presented.external = external(&data_dir, &presented.folder);
+        Ok(presented)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub fn library_update(
@@ -3316,6 +3461,7 @@ mod tests {
         unlinked::annotate_inspection(&lib.games, &sync_state, &mut info);
         assert_eq!(info.link_game_id.as_deref(), Some("mobile-chs-card"));
         assert_eq!(info.link_game_title.as_deref(), Some("月光物语"));
+        assert_eq!(info.link_game_exe.as_deref(), Some("game_chs.exe"));
         let suggested = info.suggested.expect("matched exe must be suggested");
         assert_eq!(info.exes[suggested].path, "game_chs.exe");
         assert_eq!(info.exes[suggested].codepage, 936);
@@ -3326,6 +3472,7 @@ mod tests {
             .iter()
             .find(|r| r.link_game_id.as_deref() == Some("mobile-chs-card"))
             .expect("scan row must annotate existing card");
+        assert_eq!(row.link_game_exe.as_deref(), Some("game_chs.exe"));
         assert_eq!(
             row.exe.as_ref().map(|e| e.path.as_str()),
             Some("game_chs.exe")
@@ -3340,6 +3487,90 @@ mod tests {
         );
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_add_respects_explicit_and_disabled_link_modes() {
+        let (dir, mut lib) = fixture("explicit-link-modes");
+        let folder_a = dir.join("Moonlight Story");
+        let folder_b = dir.join("Moonlight Story Alt");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+        pe(&folder_a, "game.exe", 0x14c, 100);
+        pe(&folder_a, "other.exe", 0x14c, 100);
+        pe(&folder_b, "game.exe", 0x14c, 100);
+
+        lib.games.push(LibraryGame {
+            id: "unlinked-1".into(),
+            title: "Moonlight Story".into(),
+            exe: "game.exe".into(),
+            codepage: 932,
+            ..Default::default()
+        });
+        lib.save().unwrap();
+
+        // Explicit none creates a new card even when folder/title matches an unlinked card.
+        let separate = lib
+            .add_with_link(
+                &folder_a,
+                "other.exe",
+                932,
+                "Moonlight Story",
+                LinkMode::None,
+            )
+            .unwrap();
+        assert_ne!(separate.id, "unlinked-1");
+        assert!(lib.games[0].folder.as_os_str().is_empty());
+
+        // Explicit link binds the chosen unlinked card and applies an edited title.
+        let linked = lib
+            .add_with_link(
+                &folder_b,
+                "game.exe",
+                936,
+                "Edited Moonlight Title",
+                LinkMode::Explicit("unlinked-1".into()),
+            )
+            .unwrap();
+        assert_eq!(linked.id, "unlinked-1");
+        assert_eq!(linked.title, "Edited Moonlight Title");
+        assert_eq!(linked.codepage, 936);
+        assert_eq!(linked.folder, fs::canonicalize(&folder_b).unwrap());
+        assert_eq!(lib.games.len(), 2);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-14
+    #[cfg(windows)]
+    #[test]
+    fn windows_external_folder_classifies_unc_and_drive_types() {
+        assert!(!windows_external_folder(Path::new(""), |_| 2));
+        assert!(windows_external_folder(
+            Path::new(r"\\nas\games\Title"),
+            |_| panic!("UNC should not query drive type")
+        ));
+        assert!(windows_external_folder(
+            Path::new(r"\\?\UNC\nas\games\Title"),
+            |_| panic!("verbatim UNC should not query drive type")
+        ));
+        assert!(windows_external_folder(
+            Path::new(r"\\?\C:\Games\Title"),
+            |root| {
+                assert_eq!(root, Path::new(r"C:\"));
+                2
+            }
+        ));
+        assert!(windows_external_folder(Path::new(r"C:\Games\Title"), |_| 4));
+        assert!(windows_external_folder(Path::new(r"C:\Games\Title"), |_| 5));
+        assert!(!windows_external_folder(
+            Path::new(r"C:\Games\Title"),
+            |_| 3
+        ));
+        assert!(!windows_external_folder(
+            Path::new(r"C:\Games\Title"),
+            |_| 1
+        ));
     }
 }
 

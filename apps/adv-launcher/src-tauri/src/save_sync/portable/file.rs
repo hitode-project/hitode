@@ -329,10 +329,15 @@ pub(crate) async fn save_sync_import_portable_file(
     tauri::async_runtime::spawn_blocking(move || {
         let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
         let archive = read_archive(&path)?;
-        archive.import(
+        let result = archive.import(
             &data,
             &mut app.state::<Mutex<library::Library>>().lock().unwrap(),
-        )
+        )?;
+        #[cfg(windows)]
+        if result.added_games > 0 || result.updated_games > 0 {
+            crate::game_windows::tray::refresh(&app);
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| e.to_string())?

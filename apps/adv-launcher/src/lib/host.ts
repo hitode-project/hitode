@@ -63,7 +63,7 @@ export interface ExeCandidate {
 export interface FolderInspection {
   folder: string; title: string; exes: ExeCandidate[];
   suggested: number | null; inLibrary: string | null;
-  linkGameId?: string | null; linkGameTitle?: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null; linkGameExe?: string | null;
   registryFiles?: string[];
 }
 export interface RegistryImportResult {
@@ -72,7 +72,7 @@ export interface RegistryImportResult {
 export interface ScanFound {
   folder: string; relative: string; depth: number; title: string;
   exe: ExeCandidate | null; exes: ExeCandidate[]; setup: boolean; inLibrary: string | null;
-  linkGameId?: string | null; linkGameTitle?: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null; linkGameExe?: string | null;
 }
 export interface GamePatch {
   title?: string; codepage?: Codepage; favorite?: boolean; nsfw?: boolean;
@@ -115,8 +115,14 @@ export function libraryInspect(folder: string): Promise<FolderInspection | null>
 export function libraryScan(root: string, depth: number): Promise<ScanFound[]> {
   return call("library_scan", { root, depth }, []);
 }
-export function libraryAdd(folder: string, exe: string, codepage: Codepage, title: string): Promise<LibraryGame | null> {
-  return call("library_add", { folder, exe, codepage, title }, null);
+export function libraryAdd(
+  folder: string,
+  exe: string,
+  codepage: Codepage,
+  title: string,
+  linkGameId?: string | null,
+): Promise<LibraryGame | null> {
+  return call("library_add", { folder, exe, codepage, title, ...(linkGameId !== undefined ? { linkGameId } : {}) }, null);
 }
 export function libraryInspectDisc(path: string): Promise<DiscInspection | null> {
   return call("library_inspect_disc", { path }, null);

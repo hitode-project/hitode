@@ -1047,7 +1047,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
     width: 100%;
     z-index: 1;
   }
-  @media (max-width: 1279px) {
+  @media (max-width: 1479px) {
     .collage .commands {
       display: flex;
       align-items: center;

@@ -69,6 +69,7 @@
           {#each scan.list as g (g.id)}
             {@const locked = scanLocked(g)}
             {@const on = scan.isOn(g)}
+            {@const link = locked ? null : scan.activeLink(g)}
             <div class="row" transition:unfold class:on class:off={locked && !g.setup}>
               <label class="pick">
                 <input type="checkbox" checked={on} disabled={locked} onchange={() => scan.toggle(g)} />
@@ -76,8 +77,8 @@
                 <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
                   <span lang={textLang(g.name)} class="ell" style="font-size: 15px">{g.name}</span>
                   <span class="mono ell" lang="ja">{displayWinPath(g.path)}</span>
-                  {#if !locked && g.linkTitle}
-                    <span class="link-note ell">{g.linkTitle === g.name ? t("将关联已有游戏") : t("将关联已有游戏「{0}」", g.linkTitle)}</span>
+                  {#if link}
+                    <span class="link-note ell">{link.title === g.name ? t("将关联已有游戏") : t("将关联已有游戏「{0}」", link.title)}</span>
                   {/if}
                 </span>
               </label>

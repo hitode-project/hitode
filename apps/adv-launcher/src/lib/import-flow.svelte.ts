@@ -206,6 +206,15 @@ export class ScanPick {
     return g.found.exes.find((e) => e.path === (picked ?? g.exe)) ?? null;
   }
 
+  activeLink(g: ScanRow): { id: string; title: string } | null {
+    const id = g.found.linkGameId;
+    const targetExe = g.found.linkGameExe;
+    if (!id || !targetExe) return null;
+    const currentExe = this.exeOf(g)?.path;
+    if (!currentExe || currentExe.toLowerCase() !== targetExe.toLowerCase()) return null;
+    return { id, title: g.found.linkGameTitle || g.name };
+  }
+
   encOf(g: ScanRow): Enc {
     return this.enc[g.id] ?? encOfCodepage(this.exeOf(g)?.codepage ?? 932);
   }
@@ -256,8 +265,15 @@ export class ScanPick {
         const exe = this.exeOf(g);
         if (!exe) continue;
         const codepage = CODEPAGES[this.encOf(g)];
+        const link = this.activeLink(g);
         if (inTauri) {
-          const added = await libraryAdd(g.found.folder, exe.path, codepage, g.name);
+          const added = await libraryAdd(
+            g.found.folder,
+            exe.path,
+            codepage,
+            link ? link.title : g.name,
+            link ? link.id : "",
+          );
           if (!added) throw new Error(t("读不到这个文件夹"));
           library.put(added);
         } else {
@@ -321,6 +337,14 @@ export class ImportPick {
   readonly editingId = $derived(this.#created[this.exes[this.exe]?.name ?? ""]);
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
+  /** The unlinked library entry this selection will bind in place. */
+  readonly linkedGame = $derived.by((): { id: string; title: string } | null => {
+    const info = this.inspection;
+    if (!info || info.inLibrary !== null || !info.linkGameId || !info.linkGameExe) return null;
+    const currentExe = this.exes[this.exe]?.name;
+    if (!currentExe || currentExe.toLowerCase() !== info.linkGameExe.toLowerCase()) return null;
+    return { id: info.linkGameId, title: info.linkGameTitle || info.title };
+  });
   readonly addLabel = $derived(this.adding ? t("正在添加…")
     : this.addedId && device.canLaunch ? t("开始游戏")
     : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看")
@@ -501,7 +525,7 @@ export class ImportPick {
         const codepage = CODEPAGES[this.enc];
         const added = this.editingId
           ? await libraryUpdate(this.editingId, { title, codepage })
-          : await libraryAdd(inspection.folder, exe.name, codepage, title);
+          : await libraryAdd(inspection.folder, exe.name, codepage, title, this.linkedGame?.id ?? "");
         if (added) {
           this.addedId = library.put(added).id;
           this.#created[exe.name] = added.id;

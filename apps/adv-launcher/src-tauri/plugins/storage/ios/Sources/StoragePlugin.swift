@@ -175,7 +175,8 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         let url = URL(fileURLWithPath: args.path)
         let temporary = args.deleteAfterShare ?? false
         guard let presenter = self.manager.viewController,
-              !temporary || (presenter.viewIfLoaded?.window != nil && presenter.presentedViewController == nil) else {
+              presenter.viewIfLoaded?.window != nil,
+              presenter.presentedViewController == nil else {
           if temporary { try FileManager.default.removeItem(at: url) }
           throw StorageError("Cannot present the share sheet")
         }

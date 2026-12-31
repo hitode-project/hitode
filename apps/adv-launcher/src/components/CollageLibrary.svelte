@@ -772,13 +772,22 @@
           {@const p = layout.positions[i]!}
           {@const blocked = permissionBlocked(game)}
           {@const active = selected?.id === game.id}
+          {@const offlineLabel = game.offline === "unlinked"
+            ? `${game.title} · ${t("未在本机")}`
+            : game.offline === "disk"
+              ? `${game.title}，${t("磁盘未连接")}`
+              : blocked
+                ? `${game.title}，${t("需要文件访问权限")}`
+                : game.offline
+                  ? `${game.title}，${t("找不到文件夹")}`
+                  : game.title}
           <button
             class="sticker card"
             class:chosen={active}
             data-id={game.id}
             data-row={p.row}
             aria-pressed={active}
-            aria-label={withBadges(game.title, game)}
+            aria-label={withBadges(offlineLabel, game)}
             title={game.title}
             style:left={p.x + "px"}
             style:top={p.y + "px"}

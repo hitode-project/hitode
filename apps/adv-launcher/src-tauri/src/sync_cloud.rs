@@ -3793,12 +3793,14 @@ pub async fn save_sync_cloud_overwrite(
     game_id: String,
 ) -> Result<GameSyncReport, String> {
     use tauri::Manager;
-    let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let activity_lease = app_clone
+            .state::<crate::game_storage::Activity>()
+            .acquire()?;
         let (dest, expected_gen) = {
             let _guard = lock_cloud_state();
             let dest = active_destination_id_unlocked(&data_dir)
@@ -3843,6 +3845,7 @@ pub async fn save_sync_cloud_overwrite(
                 }
             }
         })?;
+        drop(activity_lease);
         save_sync::portable::apply_pending(&app_clone)?;
         Ok(report)
     })

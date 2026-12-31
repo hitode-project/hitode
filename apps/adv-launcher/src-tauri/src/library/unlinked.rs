@@ -88,17 +88,27 @@ pub(crate) async fn library_add_unlinked_work(
     .map_err(|e| e.to_string())?
 }
 
-pub(super) fn validate(lib: &Library, folder: &Path, exe: &str) -> Reply<()> {
-    if lib.games.iter().any(|g| g.folder == folder)
-        || !reply(inspect(&vec![], folder))?
-            .exes
-            .iter()
-            .any(|e| e.supported() && e.path.eq_ignore_ascii_case(exe))
-        || !reply(fs::symlink_metadata(folder.join(exe)))?.is_file()
+pub(super) fn validate_exe(folder: &Path, exe: &str) -> Reply<()> {
+    let mut comps = Path::new(exe).components();
+    let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && exe.to_ascii_lowercase().ends_with(".exe");
+    let path = folder.join(exe);
+    if !single_normal
+        || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        || fs::File::open(&path).is_err()
+        || !(cfg!(windows) || machine(&path) == "x86")
     {
         return Err("Choose an unused folder and a supported top-level executable".into());
     }
     Ok(())
+}
+
+pub(super) fn validate(lib: &Library, folder: &Path, exe: &str) -> Reply<()> {
+    if lib.games.iter().any(|g| g.folder == folder) {
+        return Err("Choose an unused folder and a supported top-level executable".into());
+    }
+    validate_exe(folder, exe)
 }
 
 fn preserved_codepage(game: &LibraryGame, detected: u32) -> u32 {
@@ -336,6 +346,7 @@ pub(super) fn annotate_inspection(
         in_library: None,
         link_game_id: None,
         link_game_title: None,
+        link_game_exe: None,
     };
     let mut matches = preview_slice(games, state, std::slice::from_ref(&row));
     if matches.len() != 1 {
@@ -344,6 +355,7 @@ pub(super) fn annotate_inspection(
     let m = matches.pop().unwrap();
     info.link_game_id = Some(m.input.game_id);
     info.link_game_title = Some(m.game_title);
+    info.link_game_exe = Some(m.input.exe.clone());
     if let Some((idx, matched_exe)) = info
         .exes
         .iter_mut()
@@ -367,6 +379,7 @@ pub(super) fn annotate_scan(
         if let Some(row) = rows.iter_mut().find(|r| r.folder == m.input.folder) {
             row.link_game_id = Some(m.input.game_id);
             row.link_game_title = Some(m.game_title);
+            row.link_game_exe = Some(m.input.exe.clone());
             if let Some(matched_exe) = row
                 .exes
                 .iter_mut()
@@ -426,10 +439,16 @@ pub(crate) async fn library_match_unlinked(
 }
 #[tauri::command]
 pub(crate) fn library_apply_unlinked_matches(
+    _app: AppHandle,
     state: Store<'_>,
     activity: State<'_, crate::game_storage::Activity>,
     matches: Vec<UnlinkedMatchInput>,
 ) -> Reply<usize> {
     let _lease = activity.acquire()?;
-    apply(&mut state.lock().unwrap(), matches)
+    let count = apply(&mut state.lock().unwrap(), matches)?;
+    #[cfg(windows)]
+    if count > 0 {
+        crate::game_windows::tray::refresh(&_app);
+    }
+    Ok(count)
 }

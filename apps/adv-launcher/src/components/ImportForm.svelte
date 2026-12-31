@@ -47,8 +47,8 @@
         <button class="quiet" style="margin: 4px 0 0 -8px" onclick={() => void pick.copyToHitode()}>{t("复制到 Hitode…")}</button>
       {/if}
       {#if pick.inspection.inLibrary !== null}<div class="hint" style="margin-top: 6px">{t("这个文件夹里已有游戏")}</div>{/if}
-      {#if pick.inspection.inLibrary === null && pick.inspection.linkGameTitle}
-        <div class="hint" style="margin-top: 6px; color: var(--accent)">{t("将关联已有游戏「{0}」", pick.inspection.linkGameTitle)}</div>
+      {#if pick.linkedGame}
+        <div class="hint" style="margin-top: 6px; color: var(--accent)">{t("将关联已有游戏「{0}」", pick.linkedGame.title)}</div>
       {/if}
     </header>
 

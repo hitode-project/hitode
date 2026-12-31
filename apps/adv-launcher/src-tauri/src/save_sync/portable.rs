@@ -755,12 +755,18 @@ fn commit_games(
 pub(crate) fn apply_pending(app: &AppHandle) -> Result<(), String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     if !load_sync_state(&data)?.portable.pending.is_empty() {
-        apply(
+        let applied = apply(
             &data,
             &app.state::<Mutex<library::Library>>(),
             &app.state::<Activity>(),
             &[],
         )?;
+        #[cfg(windows)]
+        if applied.is_some_and(|res| res.added_games > 0 || res.updated_games > 0) {
+            crate::game_windows::tray::refresh(app);
+        }
+        #[cfg(not(windows))]
+        let _ = applied;
     }
     Ok(())
 }
@@ -901,6 +907,10 @@ fn run(app: AppHandle, operation: Operation) -> Result<PortableSyncResult, Strin
     }
     let mut result = apply(&data, &store, &app.state::<Activity>(), &sources.docs)?
         .ok_or("Portable library update deferred because the library is busy or changed")?;
+    #[cfg(windows)]
+    if result.added_games > 0 || result.updated_games > 0 {
+        crate::game_windows::tray::refresh(&app);
+    }
     result.older_peers = sources.older_peers;
     result.reachable_sources = sources.reachable;
     result.errors = sources.errors;
