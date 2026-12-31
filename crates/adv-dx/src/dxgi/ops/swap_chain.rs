@@ -9,7 +9,7 @@ use crate::dxgi::{
 };
 use adv_abi::types::DXGI_MATRIX_3X2_F;
 
-pub fn services(env: &Env<'_>) -> Result<&'static dyn Buffers, Error> {
+pub fn services(env: &ServiceEnv<'_>) -> Result<&'static dyn Buffers, Error> {
     Ok(env
         .ext
         .try_get::<Services>()
@@ -17,7 +17,7 @@ pub fn services(env: &Env<'_>) -> Result<&'static dyn Buffers, Error> {
         .buffers)
 }
 
-fn window_state(env: &Env<'_>, window: u32, size: [u32; 2]) -> Result<Window, Error> {
+fn window_state(env: &ServiceEnv<'_>, window: u32, size: [u32; 2]) -> Result<Window, Error> {
     let services = env
         .ext
         .try_get::<Services>()
@@ -28,7 +28,7 @@ fn window_state(env: &Env<'_>, window: u32, size: [u32; 2]) -> Result<Window, Er
             minimized: false,
         });
     }
-    (services.window)(env.ext, &env.sys.objects, window).ok_or(Error::InvalidCall)
+    (services.window)(env.ext, &env.services.objects, window).ok_or(Error::InvalidCall)
 }
 
 fn coverage(build: u32) -> SwapCoverage {
@@ -43,7 +43,7 @@ fn coverage(build: u32) -> SwapCoverage {
 
 /// Whether a device can present through composition at all, which is settled
 /// before the caller's description is read.
-pub fn admit_composition(env: &mut Env<'_>, device: u32) -> Result<(), Error> {
+pub fn admit_composition(env: &mut ServiceEnv<'_>, device: u32) -> Result<(), Error> {
     if env.ext.get::<Services>().reported_build < 9200 {
         return Err(Error::NotImplemented);
     }
@@ -55,7 +55,7 @@ pub fn admit_composition(env: &mut Env<'_>, device: u32) -> Result<(), Error> {
 
 /// Create a composition chain, restricted to an output unless `restrict` is null.
 pub fn create_composition(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     factory: u32,
     device: u32,
     restrict: u32,
@@ -78,7 +78,7 @@ pub fn create_composition(
 }
 
 /// Why a CoreWindow chain cannot be created.
-pub fn core_window(env: &Env<'_>) -> Error {
+pub fn core_window(env: &ServiceEnv<'_>) -> Error {
     if env.ext.get::<Services>().reported_build < 9200 {
         Error::NotImplemented
     } else {
@@ -101,7 +101,7 @@ pub const WINDOWED: DXGI_SWAP_CHAIN_FULLSCREEN_DESC = DXGI_SWAP_CHAIN_FULLSCREEN
 /// Create a chain from the description of the original interface, which
 /// states the window and fullscreen mode as well.
 pub fn create_legacy(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     factory: u32,
     device: u32,
     legacy: DXGI_SWAP_CHAIN_DESC,
@@ -155,7 +155,7 @@ pub enum Destination {
 }
 
 pub fn create(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     factory: u32,
     device: u32,
     destination: Destination,
@@ -177,7 +177,6 @@ pub fn create(
         Description::new(desc, window_state, backend.caps(env.ext)?, coverage(build))?;
     check_factory(env, factory)?;
     backend.retain_device(env, device)?;
-    let vtable = env.ext.get::<State>().swap_chain_vtable;
     let actual = description.desc();
     let chain = Chain {
         device,
@@ -211,7 +210,7 @@ pub fn create(
     let extended = (build >= 9600).then_some(IID_IDXGISWAPCHAIN2);
     let kind = Kind::SwapChain(Box::new(chain));
     let interfaces = base.into_iter().chain(extended);
-    let pointer = super::create(env, vtable, kind, Some(factory), interfaces)
+    let pointer = super::create(env, VtableKind::SwapChain, kind, Some(factory), interfaces)
         .inspect_err(|_| backend.drop_device_ref(env, device))?;
     // The chain owns each part as soon as there is one, so that giving it up
     // gives up them all.
@@ -222,7 +221,7 @@ pub fn create(
         }
         chain_mut(env, pointer)?.buffers = backend.create(env, device, actual)?;
         if desc.Flags & 64 != 0 {
-            let waitable = env.sys.objects.insert(adv_machine::Object::Timer {
+            let waitable = env.services.objects.insert(adv_machine::Object::Timer {
                 manual_reset: false,
                 signaled: true,
                 deadline: None,
@@ -250,7 +249,7 @@ pub fn create(
 
 /// Destroy a chain of `device` that no caller has seen. A failed creation has
 /// no guest call to make, so what the chain held is let go of here.
-fn discard(env: &mut Env<'_>, pointer: u32, device: u32) {
+fn discard(env: &mut ServiceEnv<'_>, pointer: u32, device: u32) {
     let backend = env.ext.get::<Services>().buffers;
     let mut interfaces = Vec::new();
     let mut interfaces64 = Vec::new();
@@ -264,7 +263,7 @@ fn discard(env: &mut Env<'_>, pointer: u32, device: u32) {
     }
 }
 
-pub fn chain<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Chain, Error> {
+pub fn chain<'a>(env: &'a ServiceEnv<'_>, this: u32) -> Result<&'a Chain, Error> {
     match &object(env, this)?.kind {
         Kind::SwapChain(chain) => Ok(chain),
         Kind::Factory(_) | Kind::Adapter(_) | Kind::Output | Kind::Duplication(_) => {
@@ -272,7 +271,7 @@ pub fn chain<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Chain, Error> {
         }
     }
 }
-pub fn chain_mut<'a>(env: &'a mut Env<'_>, this: u32) -> Result<&'a mut Chain, Error> {
+pub fn chain_mut<'a>(env: &'a mut ServiceEnv<'_>, this: u32) -> Result<&'a mut Chain, Error> {
     match &mut object_mut(env, this)?.kind {
         Kind::SwapChain(chain) => Ok(chain),
         Kind::Factory(_) | Kind::Adapter(_) | Kind::Output | Kind::Duplication(_) => {
@@ -282,12 +281,12 @@ pub fn chain_mut<'a>(env: &'a mut Env<'_>, this: u32) -> Result<&'a mut Chain, E
 }
 
 /// The device behind a chain, as the interface `iid`.
-pub fn device(env: &mut Env<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
+pub fn device(env: &mut ServiceEnv<'_>, this: u32, iid: Iid) -> Result<u32, Error> {
     let pointer = chain(env, this)?.device;
     services(env)?.query(env, pointer, iid)
 }
 
-pub fn buffer(env: &mut Env<'_>, this: u32, index: u32, iid: Iid) -> Result<u32, Error> {
+pub fn buffer(env: &mut ServiceEnv<'_>, this: u32, index: u32, iid: Iid) -> Result<u32, Error> {
     let chain = chain(env, this)?;
     let index = chain.description.buffer(index)?;
     let pointer = chain.buffers[index as usize];
@@ -295,7 +294,7 @@ pub fn buffer(env: &mut Env<'_>, this: u32, index: u32, iid: Iid) -> Result<u32,
 }
 
 /// Present, blocking until the queue has room unless `flags` forbid it.
-pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outcome {
+pub fn present(env: &mut ServiceEnv<'_>, this: u32, interval: u32, flags: u32) -> ServiceOutcome {
     let result = (|| {
         let chain = chain(env, this)?;
         let desc = chain.description;
@@ -306,7 +305,7 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
         }
         let status = desc.present_status(window);
         if status != 0 || flags & 1 != 0 {
-            return Ok(Outcome::Return(status));
+            return Ok(ServiceOutcome::Return(status));
         }
         let backend = services(env)?;
         let device = chain.device;
@@ -327,15 +326,16 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
             chain.latency
         };
         let latency = latency.max(1);
-        let now = env.sys.clock.now_us();
+        let now = env.services.clock.now_us();
         if let Some(deadline) = chain_mut(env, this)?.queue.available(now, latency) {
             if flags & 8 != 0 {
-                return Ok(Outcome::Return(0x887a000a));
+                return Ok(ServiceOutcome::Return(0x887a000a));
             }
-            crate::win64::keep_exact_deadline(env.sys);
-            return Ok(Outcome::block(Wait::Until(deadline), move |env, _| {
-                present(env, this, interval, flags)
-            }));
+            env.services.mark_exact_deadline();
+            return Ok(ServiceOutcome::block(
+                Wait::Until(deadline),
+                move |env, _| present(env, this, interval, flags),
+            ));
         }
         let serial = env.ext.get::<State>().presentation + 1;
         #[cfg(feature = "gpu")]
@@ -358,20 +358,21 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
                         ));
                     }
                     let deadline = now + 1000;
-                    crate::win64::keep_exact_deadline(env.sys);
-                    return Ok(Outcome::block(Wait::Until(deadline), move |env, _| {
-                        present(env, this, interval, flags)
-                    }));
+                    env.services.mark_exact_deadline();
+                    return Ok(ServiceOutcome::block(
+                        Wait::Until(deadline),
+                        move |env, _| present(env, this, interval, flags),
+                    ));
                 }
                 Err(error) => return Err(error),
             };
-        if crate::text::on(env)
+        if crate::text::on_ext(env.ext)
             && let Some(store) = backend.text_store(env, buffer)
         {
             let rect = |[w, h]: [u32; 2]| adv_device::surface::Rect { x: 0, y: 0, w, h };
             let (client, read) = (rect(window.client), rect(source));
             if let Some(map) = crate::text::rect_map(client, read) {
-                crate::text::presented(env, store, hwnd, client, map);
+                crate::text::presented_service(env, store, hwnd, client, map);
             }
         }
         let chain = chain_mut(env, this)?;
@@ -382,19 +383,23 @@ pub fn present(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outco
         update_latency_timer(env, this)?;
         Ok(complete_present(env, hwnd, completed_serial))
     })();
-    result.unwrap_or_else(|error: Error| Outcome::Return(error.hresult()))
+    result.unwrap_or_else(|error: Error| ServiceOutcome::Return(error.hresult()))
 }
 
-pub fn complete_present(env: &mut Env<'_>, hwnd: u32, serial: Option<u64>) -> Outcome {
+pub fn complete_present(
+    env: &mut ServiceEnv<'_>,
+    hwnd: u32,
+    serial: Option<u64>,
+) -> ServiceOutcome {
     env.ext
         .get::<Services>()
         .completed
         .zip(serial)
         .and_then(|(completed, serial)| completed(env, hwnd, serial))
-        .unwrap_or(Outcome::Return(0))
+        .unwrap_or(ServiceOutcome::Return(0))
 }
 
-pub fn alt_enter(env: &mut Env<'_>, window: u32) -> bool {
+pub fn alt_enter(env: &mut ServiceEnv<'_>, window: u32) -> bool {
     let state = env.ext.get::<State>();
     let Some(pointer) = state
         .chains
@@ -422,7 +427,7 @@ pub fn alt_enter(env: &mut Env<'_>, window: u32) -> bool {
 }
 
 pub fn change_fullscreen(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     full: bool,
     target: u32,
@@ -471,7 +476,7 @@ pub fn change_fullscreen(
 
 /// Retain the output a chain fills, choosing the device's own one if the
 /// application named none. Null in windowed mode.
-pub fn fullscreen_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
+pub fn fullscreen_output(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, Error> {
     let chain = chain(env, this)?;
     let (pointer, device) = (chain.target, chain.device);
     if pointer == 0 && chain.fullscreen.Windowed == 0 {
@@ -484,7 +489,7 @@ pub fn fullscreen_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
 }
 
 /// Retain the output a composition chain is restricted to, if any.
-pub fn restrict_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
+pub fn restrict_output(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, Error> {
     let pointer = chain(env, this)?.composition.unwrap_or(0);
     if pointer != 0 {
         retain(env, pointer)?;
@@ -492,7 +497,7 @@ pub fn restrict_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
     Ok(pointer)
 }
 
-pub fn hwnd(env: &Env<'_>, this: u32) -> Result<u32, Error> {
+pub fn hwnd(env: &ServiceEnv<'_>, this: u32) -> Result<u32, Error> {
     match chain(env, this)?.window {
         0 => Err(Error::InvalidCall),
         window => Ok(window),
@@ -500,13 +505,13 @@ pub fn hwnd(env: &Env<'_>, this: u32) -> Result<u32, Error> {
 }
 
 pub fn resize_buffers(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     buffers: u32,
     size: [u32; 2],
     format: i32,
     flags: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     let mut release = Vec::new();
     let result = (|| {
         let backend = services(env)?;
@@ -547,11 +552,11 @@ pub fn resize_buffers(
     release_interfaces(env, release, status)
 }
 
-pub fn resize_target(env: &mut Env<'_>, this: u32, mode: DXGI_MODE_DESC) -> Outcome {
+pub fn resize_target(env: &mut ServiceEnv<'_>, this: u32, mode: DXGI_MODE_DESC) -> ServiceOutcome {
     let window = match chain(env, this) {
         Ok(chain) if chain.composition.is_none() => chain.window,
-        Ok(_) => return Outcome::Return(Error::InvalidCall.hresult()),
-        Err(error) => return Outcome::Return(error.hresult()),
+        Ok(_) => return ServiceOutcome::Return(Error::InvalidCall.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     let resize = env.ext.get::<Services>().resize;
     resize(
@@ -560,10 +565,10 @@ pub fn resize_target(env: &mut Env<'_>, this: u32, mode: DXGI_MODE_DESC) -> Outc
         mode,
         Box::new(move |env, result| {
             if result.value() == 0 {
-                return Outcome::Return(Error::InvalidCall.hresult());
+                return ServiceOutcome::Return(Error::InvalidCall.hresult());
             }
             let Ok(chain) = chain_mut(env, this) else {
-                return Outcome::Return(Error::InvalidCall.hresult());
+                return ServiceOutcome::Return(Error::InvalidCall.hresult());
             };
             let fullscreen = &mut chain.fullscreen;
             fullscreen.RefreshRate = mode.RefreshRate;
@@ -572,12 +577,12 @@ pub fn resize_target(env: &mut Env<'_>, this: u32, mode: DXGI_MODE_DESC) -> Outc
             if fullscreen.Windowed == 0 {
                 output_mode_changed(env.ext);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }),
     )
 }
 
-pub fn containing_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
+pub fn containing_output(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, Error> {
     let chain = chain(env, this)?;
     if chain.composition.is_some() {
         return Err(Error::InvalidCall);
@@ -585,7 +590,7 @@ pub fn containing_output(env: &mut Env<'_>, this: u32) -> Result<u32, Error> {
     services(env)?.output(env, chain.device)
 }
 
-pub fn statistics(env: &Env<'_>, this: u32) -> Result<DXGI_FRAME_STATISTICS, Error> {
+pub fn statistics(env: &ServiceEnv<'_>, this: u32) -> Result<DXGI_FRAME_STATISTICS, Error> {
     let queue = &chain(env, this)?.queue;
     if queue.count == 0 {
         return Err(Error::FrameStatisticsDisjoint);
@@ -601,7 +606,7 @@ pub fn statistics(env: &Env<'_>, this: u32) -> Result<DXGI_FRAME_STATISTICS, Err
     })
 }
 
-pub fn set_rotation(env: &mut Env<'_>, this: u32, rotation: u32) -> Result<(), Error> {
+pub fn set_rotation(env: &mut ServiceEnv<'_>, this: u32, rotation: u32) -> Result<(), Error> {
     if !(1..=4).contains(&rotation) {
         return Err(Error::InvalidArgument);
     }
@@ -610,7 +615,7 @@ pub fn set_rotation(env: &mut Env<'_>, this: u32, rotation: u32) -> Result<(), E
 }
 
 pub fn set_source_size(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     [width, height]: [u32; 2],
 ) -> Result<(), Error> {
@@ -623,7 +628,7 @@ pub fn set_source_size(
     Ok(())
 }
 
-pub fn set_latency(env: &mut Env<'_>, this: u32, latency: u32) -> Result<(), Error> {
+pub fn set_latency(env: &mut ServiceEnv<'_>, this: u32, latency: u32) -> Result<(), Error> {
     let chain = chain_mut(env, this)?;
     if chain.waitable == 0 || !(1..=16).contains(&latency) {
         return Err(Error::InvalidCall);
@@ -632,7 +637,7 @@ pub fn set_latency(env: &mut Env<'_>, this: u32, latency: u32) -> Result<(), Err
     update_latency_timer(env, this)
 }
 
-pub fn latency(env: &Env<'_>, this: u32) -> Result<u32, Error> {
+pub fn latency(env: &ServiceEnv<'_>, this: u32) -> Result<u32, Error> {
     let chain = chain(env, this)?;
     if chain.waitable == 0 {
         return Err(Error::InvalidCall);
@@ -640,26 +645,30 @@ pub fn latency(env: &Env<'_>, this: u32) -> Result<u32, Error> {
     Ok(chain.latency)
 }
 
-fn update_latency_timer(env: &mut Env<'_>, this: u32) -> Result<(), Error> {
-    let now = env.sys.clock.now_us();
+fn update_latency_timer(env: &mut ServiceEnv<'_>, this: u32) -> Result<(), Error> {
+    let now = env.services.clock.now_us();
     let chain = chain_mut(env, this)?;
     let handle = chain.waitable;
     if handle != 0 {
         let deadline = chain.queue.available(now, chain.latency).unwrap_or(now);
-        env.sys.arm_timer(handle, deadline, 0);
+        env.services.arm_timer(handle, deadline, 0);
     }
     Ok(())
 }
 
 /// A new handle to the chain's latency timer, or null without one.
-pub fn waitable(env: &mut Env<'_>, this: u32) -> u32 {
+pub fn waitable(env: &mut ServiceEnv<'_>, this: u32) -> u32 {
     match chain(env, this).map_or(0, |chain| chain.waitable) {
         0 => 0,
-        handle => env.sys.objects.duplicate(handle).unwrap_or(0),
+        handle => env.services.objects.duplicate(handle).unwrap_or(0),
     }
 }
 
-pub fn set_matrix(env: &mut Env<'_>, this: u32, matrix: DXGI_MATRIX_3X2_F) -> Result<(), Error> {
+pub fn set_matrix(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    matrix: DXGI_MATRIX_3X2_F,
+) -> Result<(), Error> {
     let chain = chain_mut(env, this)?;
     if chain.composition.is_none() || matrix._12 != 0.0 || matrix._21 != 0.0 {
         return Err(Error::InvalidCall);
@@ -668,7 +677,7 @@ pub fn set_matrix(env: &mut Env<'_>, this: u32, matrix: DXGI_MATRIX_3X2_F) -> Re
     Ok(())
 }
 
-pub fn matrix(env: &Env<'_>, this: u32) -> Result<DXGI_MATRIX_3X2_F, Error> {
+pub fn matrix(env: &ServiceEnv<'_>, this: u32) -> Result<DXGI_MATRIX_3X2_F, Error> {
     let chain = chain(env, this)?;
     if chain.composition.is_none() {
         return Err(Error::InvalidCall);

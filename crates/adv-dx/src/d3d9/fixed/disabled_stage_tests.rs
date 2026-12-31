@@ -14,8 +14,8 @@ mod disabled_stage_tests {
         };
         let (pointer, _, _, _) = crate::d3d9::tests::setup(&mut env);
         let this = GuestPtr::new(pointer);
-        let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
-        let original = current(&env, pointer).unwrap().stage.clone();
+        let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
+        let original = env.with_service_env(|e| current(e, pointer).unwrap().stage.clone());
         for stage in 1..8 {
             for (kind, default) in [(1, 1), (2, 2), (3, 1), (4, 1), (5, 2), (6, 1)] {
                 assert_eq!(get_stage(&mut env, this, stage, kind, output), 0);
@@ -60,8 +60,14 @@ mod disabled_stage_tests {
         assert_eq!(set_render(&mut env, this, 128, 0), 0);
         assert_eq!(set_render(&mut env, this, 128, 15), UNAVAILABLE);
         assert_eq!(set_render(&mut env, this, 128, 16), INVALID);
-        assert_eq!(current(&env, pointer).unwrap().stage, original);
-        assert_eq!(current(&env, pointer).unwrap().render[&128], 0);
+        assert_eq!(
+            env.with_service_env(|e| current(e, pointer).unwrap().stage.clone()),
+            original
+        );
+        assert_eq!(
+            env.with_service_env(|e| current(e, pointer).unwrap().render[&128]),
+            0
+        );
         assert!(env.ext.get::<State>().pending.is_empty());
     }
 
@@ -78,7 +84,7 @@ mod disabled_stage_tests {
         };
         let (pointer, _, _, _) = crate::d3d9::tests::setup(&mut env);
         let this = GuestPtr::new(pointer);
-        let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+        let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         for state in 128..=135 {
             assert_eq!(get_render(&mut env, this, state, output), 0);
             assert_eq!(output.read(env.cpu).unwrap(), 0);
@@ -111,19 +117,21 @@ mod disabled_stage_tests {
         };
         let (pointer, _, _, _) = crate::d3d9::tests::setup(&mut env);
         let this = GuestPtr::new(pointer);
-        let second = |env: &Env<'_>| {
-            let stages = current(env, pointer).unwrap().stages([true, true]);
-            stages
-                .validate()
-                .map(|()| stages.second())
-                .map_err(|e| Rejected::from(e).code)
+        let second = |env: &mut Env<'_>| {
+            env.with_service_env(|e| {
+                let stages = current(e, pointer).unwrap().stages([true, true]);
+                stages
+                    .validate()
+                    .map(|()| stages.second())
+                    .map_err(|e| Rejected::from(e).code)
+            })
         };
-        assert_eq!(second(&env), Ok(None));
+        assert_eq!(second(&mut env), Ok(None));
         for op in [12, 13] {
             for kind in [1, 4] {
                 assert_eq!(set_stage(&mut env, this, 0, kind, op), 0);
             }
-            assert!(!programmable::active(&env, pointer));
+            assert!(!env.with_service_env(|e| programmable::active(e, pointer)));
         }
         assert_eq!(set_stage(&mut env, this, 0, 1, 4), 0);
         assert_eq!(set_stage(&mut env, this, 0, 4, 2), 0);
@@ -137,27 +145,27 @@ mod disabled_stage_tests {
         assert_eq!(set_stage(&mut env, this, 1, 11, 8), INVALID);
         // Defaults: TEXTURE and CURRENT for both color and alpha.
         assert_eq!(
-            second(&env),
+            second(&mut env),
             Ok(Some([10, 2 | 1 << 8, 10 | 2 << 8 | 1 << 16, 3]))
         );
-        assert!(!programmable::active(&env, pointer));
+        assert!(!env.with_service_env(|e| programmable::active(e, pointer)));
         // A disabled first stage ends the cascade before stage one.
         assert_eq!(set_stage(&mut env, this, 0, 1, 1), 0);
-        assert_eq!(second(&env), Ok(None));
-        assert!(!programmable::active(&env, pointer));
+        assert_eq!(second(&mut env), Ok(None));
+        assert!(!env.with_service_env(|e| programmable::active(e, pointer)));
         assert_eq!(set_stage(&mut env, this, 0, 1, 4), 0);
         // Specular and temporary arguments are not combined; modified
         // supported sources are (GFX-FIXED-2).
         for value in [4, 5, 0x14, 0x25] {
             assert_eq!(set_stage(&mut env, this, 1, 2, value), 0);
-            assert_eq!(second(&env), Err(UNAVAILABLE));
+            assert_eq!(second(&mut env), Err(UNAVAILABLE));
         }
         for value in [3, 0x12, 0x21] {
             assert_eq!(set_stage(&mut env, this, 1, 2, value), 0);
-            assert_eq!(second(&env).unwrap().unwrap()[1] & 0xff, value);
+            assert_eq!(second(&mut env).unwrap().unwrap()[1] & 0xff, value);
         }
         assert_eq!(set_stage(&mut env, this, 1, 2, 0), 0);
-        assert_eq!(second(&env).unwrap().unwrap()[1], 1 << 8);
+        assert_eq!(second(&mut env).unwrap().unwrap()[1], 1 << 8);
     }
 
     #[test]
@@ -172,7 +180,7 @@ mod disabled_stage_tests {
         };
         let (pointer, _, _, _) = crate::d3d9::tests::setup(&mut env);
         let this = GuestPtr::new(pointer);
-        let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+        let output = GuestPtr::<u32>::new(env.with_service_env(|e| alloc(e, 4)).unwrap());
         for kind in 1..=3 {
             assert_eq!(set_stage(&mut env, this, 2, 2, 2), 0);
             assert_eq!(stateblocks::create(&mut env, this, kind, output), 0);
@@ -181,7 +189,7 @@ mod disabled_stage_tests {
             assert_eq!(stateblocks::apply(&mut env, block), 0);
             assert_eq!(get_stage(&mut env, this, 2, 2, output), 0);
             assert_eq!(output.read(env.cpu).unwrap(), if kind == 3 { 0 } else { 2 });
-            release(&mut env, block.addr());
+            env.with_service_env(|e| release(e, block.addr()));
         }
         assert_eq!(set_stage(&mut env, this, 1, 3, 1), 0);
         assert_eq!(stateblocks::begin(&mut env, this), 0);
@@ -203,6 +211,6 @@ mod disabled_stage_tests {
         assert_eq!(stateblocks::apply(&mut env, block), 0);
         assert_eq!(get_stage(&mut env, this, 1, 3, output), 0);
         assert_eq!(output.read(env.cpu).unwrap(), 2);
-        release(&mut env, block.addr());
+        env.with_service_env(|e| release(e, block.addr()));
     }
 }

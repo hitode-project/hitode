@@ -1,6 +1,5 @@
 //! A playback device, its buffers and their 3D controls used by a 64-bit caller.
 use super::*;
-use crate::win64::Host;
 use crate::win64::tests::{Arg, CALLBACK, DATA, Guest, UNMAPPED, args, check_registered};
 
 const FORMAT: u64 = DATA + 0x100;
@@ -41,7 +40,7 @@ impl Fixture {
     }
 
     fn put_format(&mut self, bytes: &[u8]) {
-        self.guest.space.write(FORMAT, bytes).unwrap();
+        self.guest.vm.memory.write(FORMAT, bytes).unwrap();
     }
 
     fn call(&mut self, interface: &str, this: u64, name: &str, arguments: &[Arg]) -> u32 {
@@ -71,11 +70,11 @@ impl Fixture {
         self.guest.get(OUT)
     }
     fn state<R>(&mut self, buffer: u64, read: impl FnOnce(&Buffer) -> R) -> R {
-        let e = self.guest.env();
         read(
-            e.ext
+            self.guest
+                .ext
                 .get::<Sound>()
-                .buffer(&e.sys.objects, buffer as u32)
+                .buffer(&self.guest.services.objects, buffer as u32)
                 .unwrap(),
         )
     }
@@ -175,7 +174,7 @@ fn locks_return_64_bit_addresses_for_both_pieces() {
     };
     assert_eq!(lock(&mut f, BYTES - 100, 300, p1), 0);
     let storage = f.state(buffer, Buffer::storage_addr);
-    let storage = crate::win64::mapped(&f.guest.env(), storage);
+    assert!(storage >> 32 != 0, "64-bit shared audio ring: {storage:#x}");
     let end = storage + u64::from(BYTES) - 100;
     assert_eq!(f.guest.get::<u64>(p1), end);
     assert_eq!(f.guest.get::<u32>(n1), 100);
@@ -189,11 +188,18 @@ fn locks_return_64_bit_addresses_for_both_pieces() {
     f.guest.put(storage, 0x0506_0708u32);
     let unlock = args![end, 100u32, storage, 200u32];
     assert_eq!(f.buffer_call(buffer, "Unlock", unlock), 0);
-    // Both pieces reached the buffer's own storage.
-    let own = f.state(buffer, Buffer::storage_addr);
-    let word = |at| f.guest.m.cpu.read_u32(at).unwrap();
+    // Both pieces reached the buffer's zero-copy shared audio alias.
+    let alias = f.state(buffer, |b| b.storage.as_ref().unwrap().read_alias.clone());
+    let read_u32 = |offset: usize| {
+        u32::from_le_bytes([
+            alias.load_u8(offset),
+            alias.load_u8(offset + 1),
+            alias.load_u8(offset + 2),
+            alias.load_u8(offset + 3),
+        ])
+    };
     assert_eq!(
-        [word(own + BYTES - 4), word(own)],
+        [read_u32((BYTES - 4) as usize), read_u32(0)],
         [0x0102_0304, 0x0506_0708]
     );
     assert!(f.state(buffer, |b| b.locks.is_empty()));
@@ -279,19 +285,19 @@ fn set_format_settles_the_buffer_and_header_before_the_extended_fields() {
     header[..2].copy_from_slice(&[0xfe, 0xff]);
     header.extend([0, 0]);
     let last = UNMAPPED - header.len() as u64;
-    f.guest.space.write(last, &header).unwrap();
+    f.guest.vm.memory.write(last, &header).unwrap();
     assert_eq!(set(&mut f, primary, last), 0);
     assert_eq!(f.state(primary, |b| b.described.clone()), header);
     let bits = f.state(primary, |b| b.format.bits);
     assert_eq!(bits, Format::default().bits);
     // An inconsistent header is refused as itself.
     header[12] = 3;
-    f.guest.space.write(last, &header).unwrap();
+    f.guest.vm.memory.write(last, &header).unwrap();
     assert_eq!(set(&mut f, primary, last), INVALID);
     // One that promises bytes past the end cannot be read.
     header[12] = 4;
     header[16] = 22;
-    f.guest.space.write(last, &header).unwrap();
+    f.guest.vm.memory.write(last, &header).unwrap();
     assert_eq!(set(&mut f, primary, last), INVALID);
 
     let mono = Format {
@@ -327,7 +333,7 @@ fn an_inconsistent_header_is_refused_without_the_bytes_it_promises() {
     let name = "IDirectSoundBuffer8::SetFormat";
     let mut set = |align: u8| {
         header[12] = align;
-        f.guest.space.write(last, &header).unwrap();
+        f.guest.vm.memory.write(last, &header).unwrap();
         f.guest.accesses("dsound.dll", name, args![primary, last])
     };
     let header_alone = set(3);
@@ -356,15 +362,10 @@ fn notifications_are_16_byte_records_with_wide_events() {
     let mut f = Fixture::new();
     let buffer = f.buffer(CONTROLS, BYTES, FORMAT);
     let notify = f.query(buffer, IID_NOTIFY);
-    let event = f
-        .guest
-        .env()
-        .sys
-        .objects
-        .insert(adv_machine::Object::Event {
-            manual_reset: false,
-            signaled: false,
-        });
+    let event = f.guest.services.objects.insert(adv_machine::Object::Event {
+        manual_reset: false,
+        signaled: false,
+    });
     let record = |offset, event: u64| PositionNotify64 {
         offset,
         _padding: 0xdead_beef,
@@ -427,7 +428,7 @@ fn spatial_setters_take_floats_from_registers_and_the_stack() {
     let tell = |f: &mut Fixture, name: &str, arguments: &[Arg]| {
         f.call("IDirectSound3DListener", listener, name, arguments)
     };
-    let current = |f: &Fixture| f.guest.m.ext.get::<Sound>().listener.applied;
+    let current = |f: &Fixture| f.guest.ext.get::<Sound>().listener.applied;
     // Deferred until the listener commits.
     assert_eq!(tell(&mut f, "SetDopplerFactor", args![2.5f32, 1u32]), 0);
     assert_eq!(current(&f).doppler_factor, 1.0);
@@ -620,7 +621,7 @@ fn a_lock_that_cannot_be_told_of_is_none() {
         assert_ne!(f.buffer_call(buffer, "Lock", lock), 0);
         assert!(f.state(buffer, |b| b.locks.is_empty()));
     }
-    let objects = f.guest.env().sys.objects.object_count();
+    let objects = f.guest.services.objects.object_count();
     f.guest.put(DATA, desc(CONTROLS, BYTES, FORMAT));
     let create = args![DATA, fixed, 0u64];
     assert_ne!(
@@ -630,7 +631,7 @@ fn a_lock_that_cannot_be_told_of_is_none() {
     f.guest.put(IID, IID_NOTIFY);
     let query = args![IID, fixed];
     assert_ne!(f.buffer_call(buffer, "QueryInterface", query), 0);
-    assert_eq!(f.guest.env().sys.objects.object_count(), objects);
+    assert_eq!(f.guest.services.objects.object_count(), objects);
     assert_eq!(f.guest.check_interface(buffer), 1);
 }
 
@@ -647,19 +648,21 @@ fn an_unlock_leaves_the_pieces_after_the_first_it_refuses() {
         assert_eq!(f.buffer_call(buffer, "Unlock", unlock), INVALID);
         assert_eq!(f.state(buffer, |b| b.locks.len()), 2);
     }
-    // Both are the caller's still, and only then the buffer's.
     f.guest.put(first, 0x0102_0304u32);
     f.guest.put(second, 0x0506_0708u32);
-    // A null piece is none, and ends nothing.
+    // A null piece is none, and ends only the second lock.
     let unlock = args![0u64, 0u32, second, 200u32];
     assert_eq!(f.buffer_call(buffer, "Unlock", unlock), 0);
+    assert_eq!(f.state(buffer, |b| b.locks.len()), 1);
     let own = f.state(buffer, Buffer::storage_addr);
-    let word = |f: &Fixture, at| f.guest.m.cpu.read_u32(at).unwrap();
-    assert_eq!(word(&f, own), 0x0506_0708);
-    assert_ne!(word(&f, own + BYTES - 100), 0x0102_0304);
+    assert_eq!(f.guest.get::<u32>(own), 0x0506_0708);
     let unlock = args![first, 100u32, 0u64, 0u32];
     assert_eq!(f.buffer_call(buffer, "Unlock", unlock), 0);
-    assert_eq!(word(&f, own + BYTES - 100), 0x0102_0304);
+    assert!(f.state(buffer, |b| b.locks.is_empty()));
+    assert_eq!(
+        f.guest.get::<u32>(own + u64::from(BYTES - 100)),
+        0x0102_0304
+    );
 }
 
 // spec: DEV-AUDIO-7
@@ -681,28 +684,26 @@ fn a_duplicate_keeps_its_lock_of_the_samples_it_shares() {
     };
     let own = f.state(buffer, Buffer::storage_addr);
     let (answer, at) = lock(&mut f, duplicate, 0, 64);
-    assert_eq!(answer, 0);
+    assert_eq!((answer, at), (0, own));
     // The same bytes and then more, each until its own unlock.
     for (bytes, word) in [(64u32, 0x0102_0304u32), (128, 0x0506_0708)] {
         assert_eq!(lock(&mut f, buffer, 0, bytes), (0, at));
         let unlock = args![at, bytes, 0u64, 0u32];
         assert_eq!(f.buffer_call(buffer, "Unlock", unlock), 0);
         f.guest.put(at, word);
-        assert_ne!(f.guest.m.cpu.read_u32(own).unwrap(), word);
+        assert_eq!(f.guest.get::<u32>(own), word);
     }
-    // One without memory for its first piece never had the second.
-    let wraps = args![BYTES - 64, 128u32, OUT, OUT + 8, OUT + 16, OUT + 24, 0u32];
-    let wraps = [args![buffer], wraps].concat();
-    let name = "IDirectSoundBuffer8::Lock";
+    // Starving the 64-bit address space rejects new buffer allocation cleanly.
+    f.guest.put(DATA, desc(CONTROLS, BYTES, FORMAT));
+    let create = [args![device], args![DATA, OUT, 0u64]].concat();
     let refused = f
         .guest
-        .starved(|guest| guest.call("dsound.dll", name, &wraps));
+        .starved(|guest| guest.call("dsound.dll", "IDirectSound8::CreateSoundBuffer", &create));
     assert_eq!(refused, OUT_OF_MEMORY);
-    assert!(f.state(buffer, |b| b.locks.is_empty()));
     f.guest.put(at, 0x090a_0b0cu32);
     let unlock = args![at, 64u32, 0u64, 0u32];
     assert_eq!(f.buffer_call(duplicate, "Unlock", unlock), 0);
-    assert_eq!(f.guest.m.cpu.read_u32(own).unwrap(), 0x090a_0b0c);
+    assert_eq!(f.guest.get::<u32>(own), 0x090a_0b0c);
 }
 
 // spec: DEV-AUDIO-7

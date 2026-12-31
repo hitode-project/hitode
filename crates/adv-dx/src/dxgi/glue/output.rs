@@ -15,7 +15,7 @@ use std::sync::mpsc::TryRecvError;
 #[cfg(feature = "gpu")]
 use {crate::dxgi::object::Publication, adv_device::surface::SurfaceStore};
 
-fn output_adapter(env: &Env<'_>, this: u32) -> Result<Adapter, Error> {
+fn output_adapter(env: &ServiceEnv<'_>, this: u32) -> Result<Adapter, Error> {
     let output = ops::object(env, this)?;
     if !matches!(output.kind, Kind::Output) {
         return Err(Error::InvalidCall);
@@ -26,7 +26,7 @@ fn output_adapter(env: &Env<'_>, this: u32) -> Result<Adapter, Error> {
 pub(super) struct OutputDevices;
 
 pub(super) fn take_ownership(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     device: u32,
     exclusive: bool,
@@ -49,7 +49,7 @@ pub(super) fn take_ownership(
     ops::claim_output(env, this, device, true)
 }
 
-pub(super) fn release_ownership(env: &mut Env<'_>) -> Outcome {
+pub(super) fn release_ownership(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let mut interfaces = Vec::new();
     if let Some(claimant) = env
         .ext
@@ -64,7 +64,9 @@ pub(super) fn release_ownership(env: &mut Env<'_>) -> Outcome {
     ops::release_interfaces(env, interfaces, 0)
 }
 
-pub(super) fn gamma_caps(env: &Env<'_>) -> Result<(DXGI_GAMMA_CONTROL_CAPABILITIES, usize), Error> {
+pub(super) fn gamma_caps(
+    env: &ServiceEnv<'_>,
+) -> Result<(DXGI_GAMMA_CONTROL_CAPABILITIES, usize), Error> {
     fullscreen_owner(env)?;
     let mut positions = [0.0; 1025];
     for (i, point) in positions[..256].iter_mut().enumerate() {
@@ -82,7 +84,7 @@ pub(super) fn gamma_caps(env: &Env<'_>) -> Result<(DXGI_GAMMA_CONTROL_CAPABILITI
     Ok((caps, written))
 }
 
-pub(super) fn set_gamma(env: &mut Env<'_>, gamma: DXGI_GAMMA_CONTROL) -> Result<(), Error> {
+pub(super) fn set_gamma(env: &mut ServiceEnv<'_>, gamma: DXGI_GAMMA_CONTROL) -> Result<(), Error> {
     fullscreen_owner(env)?;
     let output = &mut env.ext.get_mut::<State>().output;
     output.gamma = Some(Box::new(gamma));
@@ -90,7 +92,7 @@ pub(super) fn set_gamma(env: &mut Env<'_>, gamma: DXGI_GAMMA_CONTROL) -> Result<
     Ok(())
 }
 
-pub(super) fn get_gamma(env: &Env<'_>) -> Result<DXGI_GAMMA_CONTROL, Error> {
+pub(super) fn get_gamma(env: &ServiceEnv<'_>) -> Result<DXGI_GAMMA_CONTROL, Error> {
     fullscreen_owner(env)?;
     let output = &env.ext.get::<State>().output;
     output.gamma.as_deref().copied().ok_or(Error::InvalidCall)
@@ -114,39 +116,40 @@ pub(super) fn select_duplication_format(flags: u32, formats: &[i32]) -> Result<i
 }
 
 impl crate::dxgi::Devices for OutputDevices {
-    fn invoke(&self, env: &mut Env<'_>, invocation: DeviceCall) -> Outcome {
+    fn invoke(&self, env: &mut ServiceEnv<'_>, invocation: DeviceCall) -> ServiceOutcome {
         use DeviceOperation::*;
         let this = invocation.this;
         let [first, second, third, fourth, fifth, _] = invocation.arguments;
         match invocation.operation {
-            TakeOwnership => call(|| take_ownership(env, this, first, second != 0)),
+            TakeOwnership => service_call(|| take_ownership(env, this, first, second != 0)),
             ReleaseOwnership => release_ownership(env),
-            GetGammaControlCapabilities => call(|| {
+            GetGammaControlCapabilities => service_call(|| {
                 let (caps, written) = gamma_caps(env)?;
-                env.cpu
-                    .write(first, &bytemuck::bytes_of(&caps)[..written])
+                env.vm
+                    .mem_mut()
+                    .write(u64::from(first), &bytemuck::bytes_of(&caps)[..written])
                     .map_err(|_| Error::InvalidCall)
             }),
-            SetGammaControl => call(|| {
-                let gamma = read(env, first)?;
+            SetGammaControl => service_call(|| {
+                let gamma = read_service(env, first)?;
                 set_gamma(env, gamma)
             }),
-            GetGammaControl => call(|| write(env, first, get_gamma(env)?)),
+            GetGammaControl => service_call(|| write_service(env, first, get_gamma(env)?)),
             SetDisplaySurface => set_display_surface(env, this, first),
             GetDisplaySurfaceData | GetDisplaySurfaceData1 => {
                 #[cfg(feature = "gpu")]
-                return call(|| display_surface(env, first));
+                return service_call(|| display_surface(env, first));
                 #[cfg(not(feature = "gpu"))]
                 return ops::device_unavailable(invocation.operation);
             }
-            DuplicateOutput => call(|| duplicate(env, this, first, 87, second)),
-            DuplicateOutput1 => call(|| {
+            DuplicateOutput => service_call(|| duplicate(env, this, first, 87, second)),
+            DuplicateOutput1 => service_call(|| {
                 if second & !1 != 0 {
                     return Err(Error::InvalidArgument);
                 }
                 let mut formats = Vec::with_capacity(third as usize);
                 for index in 0..third {
-                    formats.push(read(env, fourth + 4 * index)?);
+                    formats.push(read_service(env, fourth + 4 * index)?);
                 }
                 let format = select_duplication_format(second, &formats)?;
                 duplicate(env, this, first, format, fifth)
@@ -160,7 +163,11 @@ impl crate::dxgi::Devices for OutputDevices {
     }
 }
 
-pub(super) fn set_display_surface(env: &mut Env<'_>, this: u32, pointer: u32) -> Outcome {
+pub(super) fn set_display_surface(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    pointer: u32,
+) -> ServiceOutcome {
     let result = (|| {
         let device = owned(env)?;
         let backend = chains::services(env)?;
@@ -196,9 +203,9 @@ pub(super) fn set_display_surface(env: &mut Env<'_>, this: u32, pointer: u32) ->
     })();
     let (backend, surface, window, resize) = match result {
         Ok(args) => args,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
-    let scanout = move |env: &mut Env<'_>| {
+    let scanout = move |env: &mut ServiceEnv<'_>| {
         let result = (|| {
             let serial = env.ext.get::<State>().presentation + 1;
             let completed = backend.scanout(env, surface, serial)?;
@@ -207,7 +214,7 @@ pub(super) fn set_display_surface(env: &mut Env<'_>, this: u32, pointer: u32) ->
         })();
         match result {
             Ok(completed) => chains::complete_present(env, window, completed),
-            Err(error) => Outcome::Return(error.hresult()),
+            Err(error) => ServiceOutcome::Return(error.hresult()),
         }
     };
     let Some(mode) = resize else {
@@ -220,7 +227,7 @@ pub(super) fn set_display_surface(env: &mut Env<'_>, this: u32, pointer: u32) ->
         mode,
         Box::new(move |env, result| {
             if result.value() == 0 {
-                return Outcome::Return(Error::InvalidCall.hresult());
+                return ServiceOutcome::Return(Error::InvalidCall.hresult());
             }
             ops::output_mode_changed(env.ext);
             scanout(env)
@@ -242,7 +249,7 @@ pub(crate) fn gamma(ext: &adv_machine::Ext, device: u32) -> Option<(u64, &DXGI_G
 }
 
 #[cfg(feature = "gpu")]
-pub(super) fn display_surface(env: &mut Env<'_>, surface: u32) -> Result<(), Error> {
+pub(super) fn display_surface(env: &mut ServiceEnv<'_>, surface: u32) -> Result<(), Error> {
     let device = owned(env)?;
     let backend = chains::services(env)?;
     let (surface, parent) = backend.surface_owner(env, surface)?;
@@ -251,7 +258,7 @@ pub(super) fn display_surface(env: &mut Env<'_>, surface: u32) -> Result<(), Err
     }
     backend.copy_display(env, surface)
 }
-fn owned(env: &Env<'_>) -> Result<u32, Error> {
+fn owned(env: &ServiceEnv<'_>) -> Result<u32, Error> {
     env.ext
         .get::<State>()
         .output
@@ -261,7 +268,7 @@ fn owned(env: &Env<'_>) -> Result<u32, Error> {
         .ok_or(Error::InvalidCall)
 }
 
-fn fullscreen_owner(env: &Env<'_>) -> Result<(), Error> {
+fn fullscreen_owner(env: &ServiceEnv<'_>) -> Result<(), Error> {
     env.ext
         .get::<State>()
         .output
@@ -290,7 +297,7 @@ pub(super) const SLOTS: &[Slot] = vtable!("IDXGIOutputDuplication",
     ReleaseFrame => release_frame State,
 );
 
-fn mode(env: &Env<'_>, output: u32) -> Result<DXGI_MODE_DESC, Error> {
+fn mode(env: &ServiceEnv<'_>, output: u32) -> Result<DXGI_MODE_DESC, Error> {
     let display = ops::output_display(env, output)?;
     let [left, top, right, bottom] = display.physical_rect;
     let size = ((right - left) as u32, (bottom - top) as u32);
@@ -311,7 +318,7 @@ fn mode(env: &Env<'_>, output: u32) -> Result<DXGI_MODE_DESC, Error> {
 }
 
 pub(super) fn create_duplication(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     device: u32,
     format: i32,
@@ -341,11 +348,10 @@ pub(super) fn create_duplication(
         #[cfg(feature = "gpu")]
         capture: None,
     };
-    let vtable = state.duplication_vtable;
     backend.retain_device(env, device)?;
     let pointer = ops::create(
         env,
-        vtable,
+        ops::VtableKind::Duplication,
         Kind::Duplication(Box::new(duplicate)),
         Some(this),
         [IID_IDXGIOUTPUTDUPLICATION],
@@ -363,19 +369,22 @@ pub(super) fn create_duplication(
 }
 
 fn duplicate(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     device: u32,
     format: i32,
     out: u32,
 ) -> Result<(), Error> {
     // Nobody has a duplication that cannot be handed out.
-    write(env, out, 0u32)?;
+    write_service(env, out, 0u32)?;
     let pointer = create_duplication(env, this, device, format)?;
-    write(env, out, pointer)
+    write_service(env, out, pointer)
 }
 
-pub(super) fn duplication<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Duplication, Error> {
+pub(super) fn duplication<'a>(
+    env: &'a ServiceEnv<'_>,
+    this: u32,
+) -> Result<&'a Duplication, Error> {
     let object = ops::object(env, this)?;
     let Kind::Duplication(duplicate) = &object.kind else {
         return Err(Error::InvalidCall);
@@ -400,7 +409,7 @@ pub(super) fn duplication<'a>(env: &'a Env<'_>, this: u32) -> Result<&'a Duplica
 }
 
 pub(super) fn duplication_mut<'a>(
-    env: &'a mut Env<'_>,
+    env: &'a mut ServiceEnv<'_>,
     this: u32,
 ) -> Result<&'a mut Duplication, Error> {
     let Kind::Duplication(duplicate) = &mut ops::object_mut(env, this)?.kind else {
@@ -411,18 +420,18 @@ pub(super) fn duplication_mut<'a>(
 
 fn description(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    if let Ok(object) = ops::object(env, this)
-        && let Kind::Duplication(duplicate) = &object.kind
-    {
-        let _ = write(
-            env,
-            out,
-            DXGI_OUTDUPL_DESC {
-                ModeDesc: duplicate.mode,
-                Rotation: 1,
-                DesktopImageInSystemMemory: 0,
-            },
-        );
+    if let Some(desc) = env.with_service_env(|senv| {
+        let object = ops::object(senv, this).ok()?;
+        let Kind::Duplication(duplicate) = &object.kind else {
+            return None;
+        };
+        Some(DXGI_OUTDUPL_DESC {
+            ModeDesc: duplicate.mode,
+            Rotation: 1,
+            DesktopImageInSystemMemory: 0,
+        })
+    }) {
+        let _ = write(env, out, desc);
     }
     Outcome::Return(0)
 }
@@ -442,11 +451,11 @@ fn acquire(env: &mut Env<'_>) -> Outcome {
     }
     let deadline =
         (timeout != u32::MAX).then(|| env.sys.clock.now_us() + u64::from(timeout) * 1000);
-    acquire_frame(env, this, deadline, info, out)
+    crate::run_service_with(env, |senv| acquire_frame(senv, this, deadline, info, out))
 }
 
 #[cfg(feature = "gpu")]
-fn publication(env: &Env<'_>) -> Publication {
+fn publication(env: &ServiceEnv<'_>) -> Publication {
     (
         env.ext.get::<State>().presentation,
         env.ext
@@ -457,7 +466,7 @@ fn publication(env: &Env<'_>) -> Publication {
 
 #[cfg(feature = "gpu")]
 pub(super) fn try_acquire_frame(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
 ) -> Result<Option<(DXGI_OUTDUPL_FRAME_INFO, u32, Publication)>, Error> {
     let duplicate = duplication(env, this)?;
@@ -491,7 +500,7 @@ pub(super) fn try_acquire_frame(
             .clamp(1, u64::from(u32::MAX)) as u32
     });
     let frame_info = DXGI_OUTDUPL_FRAME_INFO {
-        LastPresentTime: env.sys.clock.qpc() as i64,
+        LastPresentTime: env.services.clock.qpc() as i64,
         AccumulatedFrames: age,
         RectsCoalesced: 1,
         TotalMetadataBufferSize: size_of::<RECT>() as u32,
@@ -502,7 +511,7 @@ pub(super) fn try_acquire_frame(
 
 #[cfg(feature = "gpu")]
 pub(super) fn finish_acquire_frame(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     captured: Publication,
 ) -> Result<(), Error> {
@@ -514,39 +523,39 @@ pub(super) fn finish_acquire_frame(
 
 #[cfg(feature = "gpu")]
 fn acquire_frame(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     deadline: Option<u64>,
     info: u32,
     out: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     let result: Result<bool, Error> = (|| {
         let Some((frame_info, resource, captured)) = try_acquire_frame(env, this)? else {
             return Ok(false);
         };
-        write(env, info, frame_info)?;
-        write(env, out, resource)?;
+        write_service(env, info, frame_info)?;
+        write_service(env, out, resource)?;
         finish_acquire_frame(env, this, captured)?;
         Ok(true)
     })();
     match result {
-        Ok(true) => Outcome::Return(0),
+        Ok(true) => ServiceOutcome::Return(0),
         Ok(false) => {
-            let now = env.sys.clock.now_us();
+            let now = env.services.clock.now_us();
             if deadline.is_some_and(|deadline| deadline <= now) {
-                return Outcome::Return(Error::WaitTimeout.hresult());
+                return ServiceOutcome::Return(Error::WaitTimeout.hresult());
             }
             let next = deadline.map_or(now + 1000, |deadline| deadline.min(now + 1000));
-            crate::win64::keep_exact_deadline(env.sys);
-            Outcome::block(Wait::Until(next), move |env, _| {
+            env.services.mark_exact_deadline();
+            ServiceOutcome::block(Wait::Until(next), move |env, _| {
                 acquire_frame(env, this, deadline, info, out)
             })
         }
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-pub(super) fn held(env: &Env<'_>, this: u32) -> Result<DXGI_MODE_DESC, Error> {
+pub(super) fn held(env: &ServiceEnv<'_>, this: u32) -> Result<DXGI_MODE_DESC, Error> {
     let duplicate = duplication(env, this)?;
     if !duplicate.held {
         return Err(Error::InvalidCall);
@@ -556,7 +565,8 @@ pub(super) fn held(env: &Env<'_>, this: u32) -> Result<DXGI_MODE_DESC, Error> {
 
 fn dirty_rects(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        let mode = held(env, env.arg(0))?;
+        let this = env.arg(0);
+        let mode = env.with_service_env(|senv| held(senv, this))?;
         if env.arg(2) == 0 {
             return Err(Error::InvalidArgument);
         }
@@ -579,7 +589,8 @@ fn dirty_rects(env: &mut Env<'_>) -> Outcome {
 
 fn move_rects(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        held(env, env.arg(0))?;
+        let this = env.arg(0);
+        env.with_service_env(|senv| held(senv, this))?;
         if env.arg(2) == 0 {
             return Err(Error::InvalidArgument);
         }
@@ -589,7 +600,8 @@ fn move_rects(env: &mut Env<'_>) -> Outcome {
 
 fn pointer_shape(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        held(env, env.arg(0))?;
+        let this = env.arg(0);
+        env.with_service_env(|senv| held(senv, this))?;
         if env.arg(2) == 0 || env.arg(4) == 0 {
             return Err(Error::InvalidArgument);
         }
@@ -599,14 +611,16 @@ fn pointer_shape(env: &mut Env<'_>) -> Outcome {
 
 fn map_desktop(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        held(env, env.arg(0))?;
+        let this = env.arg(0);
+        env.with_service_env(|senv| held(senv, this))?;
         Err(Error::Unsupported)
     })
 }
 
 fn unmap_desktop(env: &mut Env<'_>) -> Outcome {
     call(|| {
-        duplication(env, env.arg(0))?;
+        let this = env.arg(0);
+        env.with_service_env(|senv| duplication(senv, this).map(|_| ()))?;
         Err(Error::InvalidCall)
     })
 }
@@ -614,8 +628,10 @@ fn unmap_desktop(env: &mut Env<'_>) -> Outcome {
 fn release_frame(env: &mut Env<'_>) -> Outcome {
     call(|| {
         let this = env.arg(0);
-        held(env, this)?;
-        duplication_mut(env, this)?.held = false;
-        Ok(())
+        env.with_service_env(|senv| {
+            held(senv, this)?;
+            duplication_mut(senv, this)?.held = false;
+            Ok(())
+        })
     })
 }

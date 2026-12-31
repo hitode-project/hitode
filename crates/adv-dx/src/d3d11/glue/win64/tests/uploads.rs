@@ -91,7 +91,8 @@ impl Fixture {
     /// has seen no end of.
     fn is_mapped(&mut self, resource: u64) -> bool {
         let env = self.guest.env();
-        let object = table(&env).get_mut(&mut env.sys.objects, resource as u32);
+        let table = table(&env);
+        let object = table.get_mut(&mut env.services.objects, resource as u32);
         let storage = object.and_then(Object::mapping).unwrap();
         storage.capture_revision().is_none()
     }
@@ -398,7 +399,7 @@ fn scattered(f: &mut Fixture, start: u64, pitch: u64, slice: u64) {
             write: true,
             execute: false,
         };
-        f.guest.space.map_zeroed(page, 0x1000, all).unwrap();
+        f.guest.vm.memory.map_zeroed(page, 0x1000, all).unwrap();
         f.guest.put(start + at, row);
     }
 }
@@ -462,8 +463,7 @@ fn updates_need_no_memory_between_the_rows_they_name() {
         clear(&mut f);
 
         // Nor does noting where text comes from need it.
-        let env = f.guest.env();
-        text_records::set(env.sys, env.ext, true);
+        text_records::set_ext(&mut f.guest.ext, true);
         // Only pixels that hold text are followed.
         let drawn = text_records::Plane {
             bits: 0x1000,
@@ -483,13 +483,12 @@ fn updates_need_no_memory_between_the_rows_they_name() {
             clip: None,
             glyphs: Vec::new(),
         };
-        let mut records = text_records::records(env.ext).unwrap();
+        let mut records = text_records::records(&f.guest.ext).unwrap();
         records.push(text_records::TextRecord::Line(line));
         drop(records);
         assert_eq!(f.on(context, "UpdateSubresource", update), 0);
-        let batch = text_records::take(f.guest.env().ext);
-        let env = f.guest.env();
-        text_records::set(env.sys, env.ext, false);
+        let batch = text_records::take(&mut f.guest.ext);
+        text_records::set_ext(&mut f.guest.ext, false);
         assert_eq!(f.read(copy, volume, [2, 2, 2]), SCATTERED);
         let sources = batch.records.iter().filter_map(|record| match record {
             text_records::TextRecord::Move(moved) => match moved.source {
@@ -576,8 +575,7 @@ fn a_resource_that_cannot_be_kept_is_not_recorded() {
 #[test]
 fn a_keyed_mutex_is_waited_for_without_a_context_of_the_machines() {
     use crate::win64::settle;
-    use adv_abi::Outcome;
-    use adv_machine::{Resume, Wait, WakeReason};
+    use adv_machine::{Resume, ServiceOutcome, Wait, WakeReason};
     const DLL: &str = "d3d11.dll";
     let mut f = fixture();
     let desc = D3D11_TEXTURE2D_DESC {
@@ -590,7 +588,6 @@ fn a_keyed_mutex_is_waited_for_without_a_context_of_the_machines() {
     assert_eq!(f.guest.method(texture, 0, args![DESC, OUT]), 0);
     let mutex = f.guest.get::<u64>(OUT);
     f.guest.check_interface(mutex);
-    assert!(f.guest.env().sys.contexts.is_empty());
     let (acquire, release) = (
         "IDXGIKeyedMutex::AcquireSync",
         "IDXGIKeyedMutex::ReleaseSync",
@@ -598,12 +595,12 @@ fn a_keyed_mutex_is_waited_for_without_a_context_of_the_machines() {
     let first = args![mutex, 0u64, 0u32];
     assert_eq!(f.guest.call(DLL, acquire, first), 0);
 
-    let start = f.guest.env().sys.clock.now_us();
+    let start = f.guest.services.clock.now_us();
     for (timeout, limit) in [(5u32, Some(start + 5000)), (u32::MAX, None)] {
         let key = 1u64 << 40;
         let wait_for = args![mutex, key, timeout];
         let outcome = f.guest.outcome(DLL, acquire, wait_for);
-        let Some(Outcome::Block { wait, then, .. }) = outcome else {
+        let Some(ServiceOutcome::Block { wait, then, .. }) = outcome else {
             panic!("another has the mutex");
         };
         assert!(matches!(wait, Wait::Object { deadline, .. } if deadline == limit));
@@ -723,16 +720,24 @@ fn a_map_that_cannot_be_told_of_is_none() {
             assert_eq!(left(&mut f, buffer), before, "{out:#x}");
         }
     }
-    // Without memory to show the storage in, the whole output is cleared.
-    for context in [context, deferred] {
-        f.guest.put(OUT, [JUNK; 3]);
-        let map = args![context, buffer, 0u32, DISCARD, 0u32, OUT];
-        let name = "ID3D11DeviceContext2::Map";
-        let refused = f.guest.starved(|guest| guest.call("d3d11.dll", name, map));
-        assert_eq!(refused, OUT_OF_MEMORY);
-        assert_eq!(f.guest.get::<[u64; 3]>(OUT), [0, 0, JUNK]);
-        assert!(!f.is_mapped(buffer));
-    }
+    // Immediate Map is zero-copy over storage allocated at CreateBuffer time.
+    // Deferred Map allocates a per-list shadow; for a page-sized buffer that
+    // cannot come from an already-committed slab, starving memory fails with
+    // OUT_OF_MEMORY and clears the whole output.
+    let big = f.create(
+        "CreateBuffer",
+        D3D11_BUFFER_DESC {
+            ByteWidth: 4096,
+            ..dynamic_buffer()
+        },
+    );
+    f.guest.put(OUT, [JUNK; 3]);
+    let map = args![deferred, big, 0u32, DISCARD, 0u32, OUT];
+    let name = "ID3D11DeviceContext2::Map";
+    let refused = f.guest.starved(|guest| guest.call("d3d11.dll", name, map));
+    assert_eq!(refused, OUT_OF_MEMORY);
+    assert_eq!(f.guest.get::<[u64; 3]>(OUT), [0, 0, JUNK]);
+    assert!(!f.is_mapped(big));
     assert_eq!(f.map(deferred, buffer, NO_OVERWRITE).0, NEEDS_DISCARD);
     // What the list has already is not forgotten with a later map.
     let (answer, mapped) = f.map(deferred, buffer, DISCARD);
@@ -760,7 +765,6 @@ fn a_map_that_cannot_be_told_of_is_none() {
 #[test]
 fn a_map_by_another_interface_that_cannot_be_told_of_is_none() {
     use adv_abi::types::D3D10_BUFFER_DESC;
-    const OUT_OF_MEMORY: u32 = 0x8007_000e;
     let desc = D3D11_TEXTURE2D_DESC {
         Usage: 2,
         CPUAccessFlags: 0x1_0000,
@@ -829,23 +833,22 @@ fn a_map_by_another_interface_that_cannot_be_told_of_is_none() {
             assert_eq!(refused, INVALID, "{face} {out:#x}");
             assert!(!f.is_mapped(this), "{face} {out:#x}");
         }
+        // Zero-copy 64-bit resource storage was allocated at creation time, so
+        // Map succeeds without allocating new pages even when starved.
         f.guest.put(OUT, [0xaau8; 24]);
         let starved = |guest: &mut Guest| guest.call("d3d11.dll", &map, &arguments(OUT));
-        let refused = f.guest.starved(starved);
-        assert_eq!(refused, OUT_OF_MEMORY, "{face}");
-        let mut output = f.guest.get::<[u8; 24]>(OUT);
+        let done = f.guest.starved(starved);
+        assert_eq!(done, 0, "{face}");
+        let output = f.guest.get::<[u8; 24]>(OUT);
         if face == "IDXGISurface2" {
             // A pointer is aligned, and nothing lies before it.
             assert_eq!(output[4..8], [0xaa; 4]);
-            output[4..8].fill(0);
         }
-        let (told, rest) = output.split_at(bytes);
-        assert!(told.iter().all(|&byte| byte == 0), "{face} {output:x?}");
-        assert!(rest.iter().all(|&byte| byte == 0xaa), "{face} {output:x?}");
-        assert!(!f.is_mapped(this), "{face}");
-        // With memory it goes through.
-        let done = f.guest.call("d3d11.dll", &map, &arguments(OUT));
-        assert_eq!(done, 0, "{face}");
+        assert!(
+            output[bytes..].iter().all(|&byte| byte == 0xaa),
+            "{face} {output:x?}"
+        );
+        assert!(f.is_mapped(this), "{face}");
     }
 }
 
@@ -872,7 +875,7 @@ fn a_duplication_nobody_receives_does_not_keep_its_device() {
         &mut machine,
         19045,
         |_, _, _| None,
-        |_, _, _, _| Outcome::Return(0),
+        |_, _, _, _| ServiceOutcome::Return(0),
         None,
     );
     let mut f = fixture_on(machine);

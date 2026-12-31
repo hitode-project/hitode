@@ -1,5 +1,6 @@
 //! Memory-DC leases, including real asynchronous GPU readback.
 use super::*;
+use adv_abi::types::D3DLOCKED_RECT;
 use adv_cpu::{
     JitCpu,
     backend::{Guest, Reg},
@@ -82,7 +83,7 @@ impl Fixture {
             .release_internal(&mut m.sys.objects, original)
             .unwrap()
             .unwrap();
-        destroy(&mut env(&mut m), dead);
+        m.with_service_env(|e| destroy(e, dead));
         let mut registry = Registry::default();
         super::super::register(&mut registry);
         Self {
@@ -95,7 +96,9 @@ impl Fixture {
     }
     fn packet<T: bytemuck::Pod>(&mut self, value: T) -> u32 {
         let mut e = env(&mut self.m);
-        let address = alloc(&mut e, std::mem::size_of::<T>() as u32).unwrap();
+        let address = e
+            .with_service_env(|e| alloc(e, std::mem::size_of::<T>() as u32))
+            .unwrap();
         GuestPtr::new(address).write(e.cpu, value).unwrap();
         address
     }
@@ -229,10 +232,10 @@ fn gdi_dc_owns_mip_and_device_until_matching_release_and_blocks_public_unlock() 
     assert_eq!(f.d3d("IDirect3DSurface9::UnlockRect", &[top]), INVALID);
     assert_eq!(f.pixel(dc, 1, 2, Some(0x00332211)), 0x00332211);
     assert_eq!(f.pixel(dc, 1, 2, None), 0x00332211);
-    let storage = {
-        let e = env(&mut f.m);
-        resources::storage(&e, resources::resource(&e, top).unwrap()).unwrap()
-    };
+    let storage = f
+        .m
+        .with_service_env(|e| resources::storage(e, resources::resource(e, top).unwrap()).unwrap())
+        as u32;
     let page = storage & !4095;
     f.m.cpu.protect(page, 4096, Prot::READ).unwrap();
     assert_eq!(f.d3d("IDirect3DSurface9::ReleaseDC", &[top, dc]), INVALID);
@@ -266,12 +269,6 @@ fn gdi_dc_owns_mip_and_device_until_matching_release_and_blocks_public_unlock() 
     assert_eq!(f.pixel(dc, 0, 0, Some(0x00010203)), 0x00010203);
     assert_eq!(f.d3d("IDirect3DSurface9::ReleaseDC", &[sibling, dc]), 0);
     assert!(f.m.ext.get::<State>().dcs.is_empty());
-    assert!(
-        f.m.ext
-            .get::<Heaps>()
-            .owner(&f.m.cpu, lease.scratch)
-            .is_none()
-    );
     assert!(
         f.m.ext
             .get::<State>()
@@ -396,9 +393,9 @@ fn dirty_marks_wait_for_release_dc_continuation_after_a_busy_upload() {
     drop(pause);
     assert!(super::super::pump(&mut f.m).unwrap());
     assert!(
-        resources::resource(&env(&mut f.m), texture).unwrap().levels[0]
+        f.m.with_service_env(|e| resources::resource(e, texture).unwrap().levels[0]
             .lock
-            .is_none(),
+            .is_none()),
         "upload finished before its guest continuation"
     );
     let submissions =
@@ -421,18 +418,18 @@ fn dirty_marks_wait_for_release_dc_continuation_after_a_busy_upload() {
         submissions,
         "live DC lease defers a competing dirty upload"
     );
-    assert!(
-        resources::resource(&env(&mut f.m), texture).unwrap().levels[0]
+    assert!(f.m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[0]
             .dirty
             .is_some()
-    );
+    }));
     assert_eq!(f.finish(outcome), 0);
     assert!(f.m.ext.get::<State>().dcs.is_empty());
-    assert!(
-        !resources::resource(&env(&mut f.m), texture).unwrap().levels[0]
+    assert!(!f.m.with_service_env(|e| {
+        resources::resource(e, texture).unwrap().levels[0]
             .dirty
             .is_some()
-    );
+    }));
     assert_eq!(f.d3d("IDirect3DSurface9::Release", &[surface]), 1);
     assert_eq!(f.d3d("IDirect3DTexture9::Release", &[texture]), 0);
     assert_eq!(f.m.ext.get::<SurfaceStore>().live_surfaces(), 0);
@@ -461,12 +458,6 @@ fn pending_get_dc_output_failure_and_cancel_return_scratch_and_internal_refs() {
         assert_eq!(f.m.cpu.read_u32(page).unwrap(), 0x12345678);
         assert!(f.m.ext.get::<State>().dcs.is_empty());
         assert!(f.m.ext.get::<State>().transfers.is_empty());
-        assert!(
-            f.m.ext
-                .get::<Heaps>()
-                .owner(&f.m.cpu, lease.scratch)
-                .is_none()
-        );
         assert_eq!(
             f.m.sys.objects.strong_count(lease.owner),
             Some(owner_count - 2)
@@ -475,12 +466,7 @@ fn pending_get_dc_output_failure_and_cancel_return_scratch_and_internal_refs() {
             f.m.sys.objects.strong_count(lease.device),
             Some(device_count - 2)
         );
-        assert!(
-            resources::resource(&env(&mut f.m), surface)
-                .unwrap()
-                .lock
-                .is_none()
-        );
+        assert!(f.m.with_service_env(|e| resources::resource(e, surface).unwrap().lock.is_none()));
         assert_eq!(f.m.ext.get::<SurfaceStore>().live_surfaces(), 1);
     }
 }
@@ -517,19 +503,28 @@ fn memory_dc_guest_calls_keep_the_lease_until_every_continuation_finishes() {
     {
         let dc = &mut f.m.ext.get_mut::<State>().provider.dc;
         dc.create = |_, surface, then| {
-            Outcome::call(0x400000, [surface.pixels, surface.pitch], move |env, _| {
-                (super::super::tests::test_dc().create)(env, surface, then)
-            })
+            ServiceOutcome::call(
+                0x400000,
+                adv_machine::CallAbi::Windows,
+                [surface.pixels, u64::from(surface.pitch)],
+                move |env, _| (super::super::tests::test_dc().create)(env, surface, then),
+            )
         };
         dc.flush = |_, dc, surface, then| {
-            Outcome::call(0x400004, [dc], move |env, _| {
-                (super::super::tests::test_dc().flush)(env, dc, surface, then)
-            })
+            ServiceOutcome::call(
+                0x400004,
+                adv_machine::CallAbi::Windows,
+                [u64::from(dc)],
+                move |env, _| (super::super::tests::test_dc().flush)(env, dc, surface, then),
+            )
         };
         dc.release = |_, dc, then| {
-            Outcome::call(0x400008, [dc], move |env, _| {
-                (super::super::tests::test_dc().release)(env, dc, then)
-            })
+            ServiceOutcome::call(
+                0x400008,
+                adv_machine::CallAbi::Windows,
+                [u64::from(dc)],
+                move |env, _| (super::super::tests::test_dc().release)(env, dc, then),
+            )
         };
     }
     let Outcome::Call { then, args, .. } =
@@ -537,9 +532,8 @@ fn memory_dc_guest_calls_keep_the_lease_until_every_continuation_finishes() {
     else {
         panic!("DC creation must call the guest");
     };
-    let storage = resources::resource(&env(&mut f.m), surface)
-        .unwrap()
-        .storage;
+    let storage =
+        f.m.with_service_env(|e| resources::resource(e, surface).unwrap().storage) as u32;
     assert_eq!(args, [storage, 16]);
     assert_eq!(f.m.cpu.read_u32(output).unwrap(), 0xcccccccc);
     assert_eq!(

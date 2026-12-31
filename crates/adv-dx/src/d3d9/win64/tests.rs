@@ -1,6 +1,5 @@
 //! A 64-bit caller draws and presents through the full handlers.
 use super::*;
-use crate::d3d9::stretch::tests::Fixture;
 use crate::win64::tests::{Arg, CALLBACK, DATA, Guest, UNMAPPED, args, slot};
 use adv_cpu::body::Stop;
 use adv_device::gpu::test_support;
@@ -14,27 +13,142 @@ const REGION: u64 = DATA + 0x200;
 #[derive(Default)]
 struct Presents(u64);
 
-fn fixture() -> Fixture {
-    let mut f = Fixture::build_on(Default::default(), false, Dialect::D3D9, |mut m| {
-        let registry = m.sys.thunks.resolver_mut::<adv_abi::Registry>().unwrap();
-        crate::d3d9::register(registry);
-        let tables = crate::d3d9::publish_tables(&mut m).unwrap();
-        m.ext.get_mut::<State>().tables = tables;
-        // The process enters its realm before it has any objects.
-        Guest::new(m).suspend()
-    });
-    f.m.ext.insert(Presents::default());
-    let provider = &mut f.m.ext.get_mut::<State>().provider;
-    provider.present = |env, _, surface, _, gpu| {
+#[derive(Default)]
+struct Surfaces {
+    next: u32,
+    targets: BTreeMap<u32, Target>,
+}
+
+struct Win64Fixture {
+    guest: Guest,
+    device: u64,
+    back: u32,
+    _service: adv_sync::background::Service,
+}
+
+impl Win64Fixture {
+    fn image(&mut self, surface: u32) -> adv_device::gpu::Image {
+        let env = self.guest.env();
+        let surface_id = resources::resource(&env, surface).unwrap().surface.unwrap();
+        env.ext.get::<Surfaces>().targets[&surface_id].image.clone()
+    }
+
+    fn pixels(&mut self, image: &adv_device::gpu::Image) -> Vec<u8> {
+        let mut env = self.guest.env();
+        let ids: Vec<_> = env
+            .services
+            .objects
+            .hosts_in::<adv_abi::com::ComObject<Payload>>(com(&env).namespace())
+            .filter_map(|(id, _)| {
+                matches!(
+                    com(&env).get_identity(&env.services.objects, id),
+                    Some(Payload::Device(_))
+                )
+                .then_some(id)
+            })
+            .collect();
+        for id in ids {
+            let _ = dirty::flush_all(&mut env, id, |_| ServiceOutcome::Return(0));
+            let token = 1;
+            let _ = recording::flush(&mut env, id, token, recording::Reason::Readback);
+            recording::unlock(&mut env, id, token);
+        }
+        let mut transfer = env
+            .ext
+            .get_mut::<State>()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .readback(image, None)
+            .unwrap();
+        transfer.take_completion_job().unwrap()();
+        transfer.poll().unwrap().unwrap()
+    }
+}
+
+fn fixture() -> Win64Fixture {
+    let mut m = crate::d3d9::tests::machine();
+    m.sys.objects = Objects::default();
+    m.ext.get_mut::<State>().com = Com::new(&mut m.sys.objects).unwrap();
+    let gpu = adv_device::gpu::test_support::request(!cfg!(any(
+        target_os = "macos",
+        target_os = "android"
+    )))
+    .unwrap();
+    let wake = std::sync::Arc::new(adv_sync::WakeEvent::new().unwrap());
+    let mut builder = adv_sync::background::Builder::new((*wake).clone()).unwrap();
+    let sender = builder.sender(8, 8).unwrap();
+    let service = builder.start().unwrap();
+    m.ext.insert(Surfaces::default());
+    m.ext.insert(Presents::default());
+    let state = m.ext.get_mut::<State>();
+    state.gpu = Some(gpu);
+    state.sender = Some(Rc::new(RefCell::new(sender)));
+    state.wake = Some(wake);
+    state.provider.insert = |ext, target| {
+        let s = ext.get_mut::<Surfaces>();
+        s.next += 1;
+        s.targets.insert(s.next, target);
+        Ok(s.next)
+    };
+    state.provider.target = |ext, surface| ext.get::<Surfaces>().targets.get(&surface).cloned();
+    state.provider.replace = |ext, surface, target| {
+        *ext.get_mut::<Surfaces>().targets.get_mut(&surface).unwrap() = target;
+        Ok(())
+    };
+    state.provider.remove = |ext, _, surface| {
+        ext.get_mut::<Surfaces>().targets.remove(&surface).unwrap();
+        Ok(())
+    };
+    state.provider.present = |env, _, surface, _, gpu| {
         let target = (env.ext.get::<State>().provider.target)(env.ext, surface).unwrap();
         let serial = env.ext.get::<Presents>().0 + 1;
         test_support::present(gpu, &target.image, None, serial)?;
         env.ext.get_mut::<Presents>().0 = serial;
         Ok(serial)
     };
-    provider.present_copy = provider.present;
-    provider.presentation_serial = |ext, _, _| Some(ext.get::<Presents>().0);
-    f
+    state.provider.present_copy = state.provider.present;
+    state.provider.presentation_serial = |ext, _, _| Some(ext.get::<Presents>().0);
+    let mut guest = Guest::new(m);
+    let factory = guest.call64("d3d9.dll", "Direct3DCreate9", args![32u32]);
+    assert_ne!(factory, 0);
+    let params = PresentParameters64::from_nine(D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 16,
+        BackBufferHeight: 12,
+        BackBufferFormat: 22,
+        BackBufferCount: 1,
+        SwapEffect: 1,
+        hDeviceWindow: 0x7788,
+        Windowed: 1,
+        ..D3DPRESENT_PARAMETERS::default()
+    });
+    guest.put(RECORD, params);
+    let created = guest.method(
+        factory,
+        slot("IDirect3D9", "CreateDevice"),
+        args![0u32, 1i32, 0x7788u64, 0x22u32, RECORD, OUT],
+    );
+    assert_eq!(created, 0);
+    let device = guest.get::<u64>(OUT);
+    assert_ne!(device, 0);
+    let back = {
+        let env = guest.env();
+        let id = super::device(&env, device as u32)
+            .unwrap()
+            .chain
+            .back_buffer
+            .unwrap();
+        let Some(Payload::Resource(r)) = com(&env).get_identity(&env.services.objects, id) else {
+            panic!()
+        };
+        r.pointer
+    };
+    Win64Fixture {
+        guest,
+        device,
+        back,
+        _service: service,
+    }
 }
 
 /// Call a method of `device` through its 64-bit vtable.
@@ -53,7 +167,7 @@ fn buffer(guest: &mut Guest, device: u64, face: &str, format: u32, bytes: &[u8])
     let mut call = |name, arguments: &[Arg]| guest.method(buffer, slot(&face, name), arguments);
     assert_eq!(call("Lock", args![0u32, 0u32, OUT, 0u32]), 0);
     let at = guest.get::<u64>(OUT);
-    guest.space.write(at, bytes).unwrap();
+    guest.vm.memory.write(at, bytes).unwrap();
     let mut call = |name, arguments: &[Arg]| guest.method(buffer, slot(&face, name), arguments);
     assert_eq!(call("Unlock", args![]), 0);
     buffer
@@ -64,7 +178,7 @@ fn buffer(guest: &mut Guest, device: u64, face: &str, format: u32, bytes: &[u8])
 fn draws_reach_the_target_with_and_without_indices() {
     const FVF: u32 = 0x44; // D3DFVF_XYZRHW | D3DFVF_DIFFUSE
     let mut f = fixture();
-    let device = u64::from(f.device);
+    let device = f.device;
     let mut vertices = Vec::new();
     // The second triangle is the first in another color.
     for color in [0xff40_80c0u32, 0xffc0_8040] {
@@ -74,18 +188,15 @@ fn draws_reach_the_target_with_and_without_indices() {
         }
     }
     let vertices = bytemuck::cast_slice(&vertices);
-    let mut guest = Guest::new(f.m);
-    let vertices = buffer(&mut guest, device, "VertexBuffer", FVF, vertices);
+    let vertices = buffer(&mut f.guest, device, "VertexBuffer", FVF, vertices);
     let indices = [0xffffu16, 0, 1, 2];
     let indices = bytemuck::cast_slice(&indices);
-    let indices = buffer(&mut guest, device, "IndexBuffer", 101, indices);
-    f.m = guest.suspend();
+    let indices = buffer(&mut f.guest, device, "IndexBuffer", 101, indices);
 
     let mut pixel = [[0; 4]; 2];
     for (indexed, pixel) in pixel.iter_mut().enumerate() {
-        let mut guest = Guest::new(f.m);
         let mut call =
-            |name: &str, arguments: &[Arg]| device_call(&mut guest, device, name, arguments);
+            |name: &str, arguments: &[Arg]| device_call(&mut f.guest, device, name, arguments);
         assert_eq!(call("SetFVF", args![FVF]), 0);
         assert_eq!(call("SetRenderState", args![22u32, 1u32]), 0);
         let stream = args![0u32, vertices, 0u32, 20u32];
@@ -104,7 +215,6 @@ fn draws_reach_the_target_with_and_without_indices() {
         };
         assert_eq!(drawn, 0);
         assert_eq!(call("EndScene", args![]), 0);
-        f.m = guest.suspend();
         let back = f.image(f.back);
         let at = (2 * 16 + 2) * 4;
         pixel.copy_from_slice(&f.pixels(&back)[at..at + 4]);
@@ -115,16 +225,16 @@ fn draws_reach_the_target_with_and_without_indices() {
 // spec: GFX-REC-1
 #[test]
 fn presents_read_64_bit_regions_once_the_device_is_known() {
-    let f = fixture();
-    let device = u64::from(f.device);
-    let mut guest = Guest::new(f.m);
-    let presents = |guest: &Guest| guest.m.ext.get::<Presents>().0;
+    let mut f = fixture();
+    let device = f.device;
+    let guest = &mut f.guest;
+    let presents = |guest: &Guest| guest.ext.get::<Presents>().0;
     let present = |guest: &mut Guest, source: u64, dirty: u64| {
         let present = args![source, 0u64, 0u64, dirty];
         device_call(guest, device, "Present", present)
     };
-    assert_eq!(present(&mut guest, 0, 0), 0);
-    assert_eq!(presents(&guest), 1);
+    assert_eq!(present(guest, 0, 0), 0);
+    assert_eq!(presents(guest), 1);
     let rect = |right| RECT {
         left: 2,
         top: 2,
@@ -132,8 +242,8 @@ fn presents_read_64_bit_regions_once_the_device_is_known() {
         bottom: 6,
     };
     guest.put(RECTS, rect(8));
-    assert_eq!(present(&mut guest, RECTS, 0), 0);
-    assert_eq!(presents(&guest), 2);
+    assert_eq!(present(guest, RECTS, 0), 0);
+    assert_eq!(presents(guest), 2);
 
     guest.put(RECTS, rect(2));
     guest.put(REGION, [32u32, 1, 0, 0, 0, 0, 0, 0]);
@@ -144,24 +254,24 @@ fn presents_read_64_bit_regions_once_the_device_is_known() {
         (0, REGION),
         (0, UNMAPPED - 16),
     ] {
-        assert_eq!(present(&mut guest, source, dirty), INVALID);
+        assert_eq!(present(guest, source, dirty), INVALID);
     }
     let name = "IDirect3DDevice9::Present";
     let nobody = args![device + 8, 0u64, 0u64, 0u64, 0u64];
     assert_eq!(guest.call("d3d9.dll", name, nobody), INVALID);
     let elsewhere = args![0u64, 0u64, 1u64 << 32 | 0x7788, 0u64];
-    let elsewhere = device_call(&mut guest, device, "Present", elsewhere);
+    let elsewhere = device_call(guest, device, "Present", elsewhere);
     assert_eq!(elsewhere, UNAVAILABLE);
     let name = "IDirect3DDevice9Ex::PresentEx";
     let flags = args![device, 0u64, 0u64, 0u64, 0u64, 0x8000u32];
     assert_eq!(guest.call("d3d9.dll", name, flags), INVALID);
-    assert_eq!(presents(&guest), 2);
+    assert_eq!(presents(guest), 2);
 }
 
 #[test]
 fn dirty_regions_are_measured_before_they_are_read() {
-    let f = fixture();
-    let mut guest = Guest::new(f.m);
+    let mut f = fixture();
+    let guest = &mut f.guest;
     let header = |size, kind, count, bytes| [size, kind, count, bytes, 0u32, 0, 0, 0];
     let mut read = |at: u64, header: [u32; 8]| {
         guest.put(at, header);
@@ -169,7 +279,7 @@ fn dirty_regions_are_measured_before_they_are_read() {
             let (dirty,) = call.arguments::<(GuestPtr64<()>,)>()?;
             let null = GuestPtr64::default();
             let read = regions(call, (null, null, dirty));
-            Ok(Outcome::Return(read.map_or_else(|code| code, |_| 0)))
+            Ok(ServiceOutcome::Return(read.map_or_else(|code| code, |_| 0)))
         };
         guest.run(entry, args![at])
     };
@@ -211,7 +321,7 @@ impl Record {
     }
     fn put(&self, guest: &mut Guest) {
         let bytes = bytemuck::cast_slice(&self.words);
-        guest.space.write(RECORD, bytes).unwrap();
+        guest.vm.memory.write(RECORD, bytes).unwrap();
     }
 }
 
@@ -244,7 +354,7 @@ fn records() -> Vec<Record> {
 
 fn body(guest: &mut Guest, device: u64, name: &str, arguments: &[Arg]) -> Result<u32, Stop> {
     let mut services = adv_cpu::body::Services::default();
-    direct::body_services(&guest.m.sys, &guest.m.ext, &mut services);
+    direct::body_services_ext(&guest.ext, &mut services);
     let name = format!("IDirect3DDevice9::{name}");
     let arguments = [args![device], arguments].concat();
     guest.body("d3d9.dll", &name, &arguments, services)
@@ -254,11 +364,9 @@ fn body(guest: &mut Guest, device: u64, name: &str, arguments: &[Arg]) -> Result
 #[test]
 fn calls_a_recording_device_stops_finish_in_their_full_entries() {
     let mut f = fixture();
-    f.okay("IDirect3DDevice9::BeginStateBlock", &[f.device]);
-    let device = u64::from(f.device);
-    let output = f.packet(0u32);
-    let Fixture { m, .. } = f;
-    let mut guest = Guest::new(m);
+    let device = f.device;
+    let guest = &mut f.guest;
+    assert_eq!(device_call(guest, device, "BeginStateBlock", args![]), 0);
     let read = |guest: &mut Guest, record: &Record| {
         let (get, arguments) = (record.get, record.arguments(OUT));
         guest.put(OUT, [0xccu8; 128]);
@@ -273,20 +381,18 @@ fn calls_a_recording_device_stops_finish_in_their_full_entries() {
         read.to_vec()
     };
     for record in &records() {
-        let before = read(&mut guest, record);
+        let before = read(guest, record);
         assert_ne!(before, record.words, "{}", record.get);
-        record.put(&mut guest);
+        record.put(guest);
         let (set, arguments) = (record.set, record.arguments(RECORD));
-        let stopped = body(&mut guest, device, set, &arguments);
+        let stopped = body(guest, device, set, &arguments);
         assert_eq!(stopped, Err(Stop::Guest), "{set}");
-        assert_eq!(device_call(&mut guest, device, set, &arguments), 0, "{set}");
+        assert_eq!(device_call(guest, device, set, &arguments), 0, "{set}");
         // Recorded, not made.
-        assert_eq!(read(&mut guest, record), before, "{}", record.get);
+        assert_eq!(read(guest, record), before, "{}", record.get);
     }
-    let env = &mut crate::win64::Host::env(&mut guest);
-    let ended = stateblocks::end(env, GuestPtr::new(device as u32), GuestPtr::new(output));
-    assert_eq!(ended, 0);
-    let block = u64::from(guest.m.cpu.read_u32(output).unwrap());
+    assert_eq!(device_call(guest, device, "EndStateBlock", args![OUT]), 0);
+    let block = guest.get::<u64>(OUT);
     let mut call = |name: &str| {
         let name = format!("IDirect3DStateBlock9::{name}");
         guest.call("d3d9.dll", &name, args![block])
@@ -294,19 +400,19 @@ fn calls_a_recording_device_stops_finish_in_their_full_entries() {
     assert_eq!(call("Apply"), 0);
     assert_eq!(call("Capture"), 0);
     for record in &records() {
-        assert_eq!(read(&mut guest, record), record.words, "{}", record.get);
+        assert_eq!(read(guest, record), record.words, "{}", record.get);
     }
 }
 
 // spec: GFX-REC-1
 #[test]
 fn full_entries_settle_the_device_then_judge_what_they_read() {
-    let f = fixture();
-    let device = u64::from(f.device);
-    let mut guest = Guest::new(f.m);
+    let mut f = fixture();
+    let device = f.device;
+    let guest = &mut f.guest;
     for record in &records() {
         let (set, get) = (record.set, record.get);
-        record.put(&mut guest);
+        record.put(guest);
         let mut call = |this: u64, name: &str, at: u64| {
             let arguments = [args![this], &record.arguments(at)].concat();
             let name = format!("IDirect3DDevice9::{name}");
@@ -323,7 +429,7 @@ fn full_entries_settle_the_device_then_judge_what_they_read() {
         let read = guest.get::<[u32; 32]>(OUT);
         assert_eq!(read[..record.words.len()], record.words, "{get}");
     }
-    let mut call = |name: &str, arguments: &[Arg]| device_call(&mut guest, device, name, arguments);
+    let mut call = |name: &str, arguments: &[Arg]| device_call(guest, device, name, arguments);
     // Values no device takes, and names it does not have.
     assert_eq!(call("SetTransform", args![1u32, RECORD]), UNAVAILABLE);
     assert_eq!(call("MultiplyTransform", args![1u32, RECORD]), UNAVAILABLE);
@@ -337,7 +443,7 @@ fn full_entries_settle_the_device_then_judge_what_they_read() {
     assert_eq!(call("SetPixelShaderConstantF", none), 0);
     assert_eq!(call("GetPixelShaderConstantF", none), 0);
     guest.put(RECORD, [f32::NAN; 16]);
-    let mut call = |name: &str, arguments: &[Arg]| device_call(&mut guest, device, name, arguments);
+    let mut call = |name: &str, arguments: &[Arg]| device_call(guest, device, name, arguments);
     assert_eq!(call("SetTransform", args![2u32, RECORD]), INVALID);
     assert_eq!(call("MultiplyTransform", args![2u32, RECORD]), INVALID);
     assert_eq!(call("SetClipPlane", args![0u32, RECORD]), INVALID);
@@ -347,12 +453,11 @@ fn full_entries_settle_the_device_then_judge_what_they_read() {
 #[test]
 fn scalar_getters_and_texture_levels_answer_without_their_bodies() {
     let mut f = fixture();
-    let output = f.packet(0u32);
-    let create = [f.device, 8, 4, 2, 0, 21, 1, output, 0];
-    f.okay("IDirect3DDevice9::CreateTexture", &create);
-    let texture = u64::from(f.m.cpu.read_u32(output).unwrap());
-    let device = u64::from(f.device);
-    let mut guest = Guest::new(f.m);
+    let device = f.device;
+    let guest = &mut f.guest;
+    let create = args![8u32, 4u32, 2u32, 0u32, 21u32, 1u32, OUT, 0u64];
+    assert_eq!(device_call(guest, device, "CreateTexture", create), 0);
+    let texture = guest.get::<u64>(OUT);
     for (set, get, option, value) in [
         ("SetRenderState", "GetRenderState", args![22u32], 1u32),
         (
@@ -366,10 +471,10 @@ fn scalar_getters_and_texture_levels_answer_without_their_bodies() {
         ("SetStreamSourceFreq", "GetStreamSourceFreq", args![0u32], 1),
     ] {
         let arguments = [option, args![value]].concat();
-        assert_eq!(device_call(&mut guest, device, set, &arguments), 0, "{set}");
+        assert_eq!(device_call(guest, device, set, &arguments), 0, "{set}");
         let mut get_at = |at: u64| {
             let arguments = [option, args![at]].concat();
-            device_call(&mut guest, device, get, &arguments)
+            device_call(guest, device, get, &arguments)
         };
         assert_eq!(get_at(UNMAPPED), INVALID, "{get}");
         assert_eq!(get_at(OUT), 0, "{get}");

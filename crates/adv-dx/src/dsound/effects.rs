@@ -286,23 +286,23 @@ impl Parameters {
 }
 
 /// How many DWORDs the parameters of the effect object at `pointer` take.
-pub(super) fn parameter_words(e: &Env<'_>, pointer: u32) -> Option<u64> {
+pub(super) fn parameter_words(e: &ServiceEnv<'_>, pointer: u32) -> Option<u64> {
     let com = e.ext.get::<Sound>().com;
-    let object = com.get::<Object>(&e.sys.objects, pointer.into())?;
+    let object = com.get::<Object>(&e.services.objects, pointer.into())?;
     Some(object.effect.as_ref()?.words.len() as u64)
 }
 
-pub(super) fn get_parameters(e: &Env<'_>, pointer: u32) -> Option<Vec<u32>> {
+pub(super) fn get_parameters(e: &ServiceEnv<'_>, pointer: u32) -> Option<Vec<u32>> {
     let com = e.ext.get::<Sound>().com;
-    let object = com.get::<Object>(&e.sys.objects, pointer.into())?;
+    let object = com.get::<Object>(&e.services.objects, pointer.into())?;
     Some(object.effect.as_ref()?.words.clone())
 }
 
-pub(super) fn set_parameters(e: &mut Env<'_>, pointer: u32, words: Vec<u32>) -> u32 {
+pub(super) fn set_parameters(e: &mut ServiceEnv<'_>, pointer: u32, words: Vec<u32>) -> u32 {
     let s = e.ext.get::<Sound>();
     let Some(parameters) = s
         .com
-        .get_mut::<Object>(&mut e.sys.objects, pointer.into())
+        .get_mut::<Object>(&mut e.services.objects, pointer.into())
         .and_then(|object| object.effect.as_mut())
     else {
         return INVALID;
@@ -330,20 +330,24 @@ pub(super) fn method(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, C
         return Ok(NULL_POINTER);
     }
     if name == "GetAllParameters" {
-        let words = get_parameters(e, pointer).expect("an effect object has parameters");
+        let words = e
+            .with_service_env(|senv| get_parameters(senv, pointer))
+            .expect("an effect object has parameters");
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         e.cpu.write(data, &bytes)?;
         return Ok(0);
     }
-    let count = parameter_words(e, pointer).expect("an effect object has parameters") as u32;
+    let count = e
+        .with_service_env(|senv| parameter_words(senv, pointer))
+        .expect("an effect object has parameters") as u32;
     let words = (0..count)
         .map(|index| e.cpu.read_u32(data + index * 4))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(set_parameters(e, pointer, words))
+    Ok(e.with_service_env(|senv| set_parameters(senv, pointer, words)))
 }
 
 /// A new object for `class`, which its buffer keeps alive at zero references.
-fn create(e: &mut Env<'_>, parameters: Parameters) -> Result<Option<u32>, String> {
+fn create(e: &mut ServiceEnv<'_>, parameters: Parameters) -> Result<Option<u32>, String> {
     let Some(pointer) = interface(e, TABLE)? else {
         return Ok(None);
     };
@@ -353,27 +357,29 @@ fn create(e: &mut Env<'_>, parameters: Parameters) -> Result<Option<u32>, String
         effect: Some(parameters),
         ..Object::new(Kind::Effect, pointer)
     };
-    let Some(id) = com.create(&mut e.sys.objects, pointer.into(), iid, object) else {
+    let Some(id) = com.create(&mut e.services.objects, pointer.into(), iid, object) else {
         free(e, pointer);
         return Ok(None);
     };
-    com.enable_guest(e, id);
-    let kept = com.retain_internal(&mut e.sys.objects, id);
+    if !e.is_64() {
+        com.enable_guest_in(e.vm, e.services, id);
+    }
+    let kept = com.retain_internal(&mut e.services.objects, id);
     release(e, pointer);
     Ok(kept.then_some(pointer))
 }
 /// Drop a buffer's hold on its effect objects.
-pub(super) fn detach(e: &mut Env<'_>, pointers: Vec<u32>) {
+pub(super) fn detach(e: &mut ServiceEnv<'_>, pointers: Vec<u32>) {
     let com = e.ext.get::<Sound>().com;
     for pointer in pointers {
         if let Some(parameters) = com
-            .get_mut::<Object>(&mut e.sys.objects, pointer.into())
+            .get_mut::<Object>(&mut e.services.objects, pointer.into())
             .and_then(|object| object.effect.as_mut())
         {
             parameters.place = None;
         }
-        if let Some(id) = com.identity::<Object>(&e.sys.objects, pointer.into())
-            && let Some(Some(ended)) = com.release_internal(&mut e.sys.objects, id)
+        if let Some(id) = com.identity::<Object>(&e.services.objects, pointer.into())
+            && let Some(Some(ended)) = com.release_internal(&mut e.services.objects, id)
         {
             retire(e, ended);
         }
@@ -381,11 +387,11 @@ pub(super) fn detach(e: &mut Env<'_>, pointers: Vec<u32>) {
 }
 /// Give the buffer at `pointer` the effect objects `effects` in place of its
 /// own.
-fn replace(e: &mut Env<'_>, pointer: u32, effects: Vec<u32>) {
+fn replace(e: &mut ServiceEnv<'_>, pointer: u32, effects: Vec<u32>) {
     let s = e.ext.get::<Sound>();
     let buffer = s
         .com
-        .get_mut::<Object>(&mut e.sys.objects, pointer.into())
+        .get_mut::<Object>(&mut e.services.objects, pointer.into())
         .and_then(|object| object.buffer.as_mut())
         .expect("SetFX found the buffer");
     let (voice, format) = (buffer.audio_id, buffer.format);
@@ -398,7 +404,9 @@ fn replace(e: &mut Env<'_>, pointer: u32, effects: Vec<u32>) {
         .iter()
         .enumerate()
         .filter_map(|(index, &effect)| {
-            let object = s.com.get_mut::<Object>(&mut e.sys.objects, effect.into())?;
+            let object = s
+                .com
+                .get_mut::<Object>(&mut e.services.objects, effect.into())?;
             let parameters = object.effect.as_mut()?;
             parameters.place = Some((voice, index));
             Some(parameters.effect())
@@ -411,10 +419,10 @@ fn replace(e: &mut Env<'_>, pointer: u32, effects: Vec<u32>) {
     detach(e, old);
 }
 
-pub(super) fn check_fx_buffer(e: &Env<'_>, pointer: u32) -> Result<(), u32> {
+pub(super) fn check_fx_buffer(e: &ServiceEnv<'_>, pointer: u32) -> Result<(), u32> {
     let com = e.ext.get::<Sound>().com;
     let buffer = com
-        .get::<Object>(&e.sys.objects, pointer.into())
+        .get::<Object>(&e.services.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())
         .ok_or(INVALID)?;
     if buffer.flags & CTRL_FX == 0 {
@@ -424,14 +432,14 @@ pub(super) fn check_fx_buffer(e: &Env<'_>, pointer: u32) -> Result<(), u32> {
 }
 
 pub(super) fn lookup_object_in_path(
-    e: &Env<'_>,
+    e: &ServiceEnv<'_>,
     pointer: u32,
     class: [u8; 16],
     index: u32,
 ) -> Option<u32> {
     let com = e.ext.get::<Sound>().com;
     let buffer = com
-        .get::<Object>(&e.sys.objects, pointer.into())
+        .get::<Object>(&e.services.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())?;
     buffer
         .effects
@@ -439,7 +447,7 @@ pub(super) fn lookup_object_in_path(
         .filter(|&&effect| {
             class == ALL_OBJECTS
                 || com
-                    .get::<Object>(&e.sys.objects, effect.into())
+                    .get::<Object>(&e.services.objects, effect.into())
                     .and_then(|object| object.effect.as_ref())
                     .is_some_and(|parameters| parameters.class.guids().0 == class)
         })
@@ -448,18 +456,18 @@ pub(super) fn lookup_object_in_path(
 }
 
 pub(super) fn query_object_in_path(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     effect: u32,
     iid: [u8; 16],
 ) -> Result<u32, u32> {
     let com = e.ext.get::<Sound>().com;
-    match com.query::<Object>(&mut e.sys.objects, effect.into(), iid) {
+    match com.query::<Object>(&mut e.services.objects, effect.into(), iid) {
         Ok(object) => Ok(object as u32),
         Err(QueryError::ReferenceLimit) => Err(OUT_OF_MEMORY),
         Err(_) => {
             // Windows's effects are media objects too.
             if CLASSES.iter().all(|&(.., known)| known != iid) {
-                adv_abi::warn_unavailable(
+                adv_abi::warn_unavailable_service(
                     e,
                     "dsound.dll!IDirectSoundBuffer8::GetObjectInPath",
                     "effects have only their DirectSound interface",
@@ -472,7 +480,7 @@ pub(super) fn query_object_in_path(
 
 pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
     let [class, index, iid, output] = std::array::from_fn(|i| e.arg(i as u32 + 1));
-    if let Err(hr) = check_fx_buffer(e, pointer) {
+    if let Err(hr) = e.with_service_env(|senv| check_fx_buffer(senv, pointer)) {
         return Ok(hr);
     }
     if class == 0 || iid == 0 || output == 0 {
@@ -486,13 +494,13 @@ pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, C
     };
     let (class, iid) = (read(class)?, read(iid)?);
     check_range(e.cpu, output, 4, Prot::WRITE)?;
-    let found = lookup_object_in_path(e, pointer, class, index);
+    let found = e.with_service_env(|senv| lookup_object_in_path(senv, pointer, class, index));
     // A missing effect keeps the caller's output.
     let Some(effect) = found else {
         return Ok(OBJECT_NOT_FOUND);
     };
     e.cpu.write_u32(output, 0)?;
-    match query_object_in_path(e, effect, iid) {
+    match e.with_service_env(|senv| query_object_in_path(senv, effect, iid)) {
         Ok(object) => {
             e.cpu.write_u32(output, object)?;
             Ok(0)
@@ -501,10 +509,10 @@ pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, C
     }
 }
 
-pub(super) fn check_set_fx(e: &Env<'_>, pointer: u32) -> Result<(u32, bool), u32> {
+pub(super) fn check_set_fx(e: &ServiceEnv<'_>, pointer: u32) -> Result<(u32, bool), u32> {
     let com = e.ext.get::<Sound>().com;
     let buffer = com
-        .get::<Object>(&e.sys.objects, pointer.into())
+        .get::<Object>(&e.services.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())
         .ok_or(INVALID)?;
     if buffer.flags & CTRL_FX == 0 {
@@ -513,7 +521,7 @@ pub(super) fn check_set_fx(e: &Env<'_>, pointer: u32) -> Result<(u32, bool), u32
     let rate = buffer.format.rate;
     let deferred = buffer.flags & LOC_DEFER != 0;
     let playing =
-        buffer.playing && !buffer.finished(buffer.playback_clock.now_us(e.sys.clock.now_us()));
+        buffer.playing && !buffer.finished(buffer.playback_clock.now_us(e.services.clock.now_us()));
     if playing || !buffer.locks.is_empty() {
         return Err(INVALID_CALL);
     }
@@ -521,7 +529,7 @@ pub(super) fn check_set_fx(e: &Env<'_>, pointer: u32) -> Result<(u32, bool), u32
 }
 
 pub(super) fn apply_fx(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     pointer: u32,
     rate: u32,
     deferred: bool,
@@ -558,7 +566,7 @@ pub(super) fn apply_fx(
                     .try_get::<adv_os::com::ClassFactories>()
                     .is_some_and(|factories| factories.get(&guid).is_some());
                 if registered {
-                    adv_abi::warn_unavailable(e, api, "a program's own effects do not run");
+                    adv_abi::warn_unavailable_service(e, api, "a program's own effects do not run");
                     (UNSUPPORTED, UNKNOWN)
                 } else {
                     (CLASS_NOT_REGISTERED, UNKNOWN)
@@ -586,7 +594,7 @@ pub(super) fn apply_fx(
 
 pub(super) fn set_fx(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
     let [count, descriptions, results] = std::array::from_fn(|i| e.arg(i as u32 + 1));
-    let (rate, deferred) = match check_set_fx(e, pointer) {
+    let (rate, deferred) = match e.with_service_env(|senv| check_set_fx(senv, pointer)) {
         Ok(state) => state,
         Err(hr) => return Ok(hr),
     };
@@ -620,7 +628,8 @@ pub(super) fn set_fx(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
         let class: [u8; 16] = description[8..24].try_into().unwrap();
         wanted.push((class, word(4)));
     }
-    let (hr, codes) = apply_fx(e, pointer, rate, deferred, &wanted)?;
+    let (hr, codes) =
+        e.with_service_env(|senv| apply_fx(senv, pointer, rate, deferred, &wanted))?;
     if results != 0 {
         for (index, code) in codes.into_iter().enumerate() {
             e.cpu.write_u32(results + index as u32 * 4, code)?;
@@ -641,7 +650,7 @@ pub(super) fn acquire(
     if (count == 0) != (results == 0) {
         return Ok(INVALID);
     }
-    let (hr, places) = claim(e, pointer, hardware, count);
+    let (hr, places) = e.with_service_env(|senv| claim(senv, pointer, hardware, count));
     for (index, place) in places.enumerate() {
         e.cpu.write_u32(results + index as u32 * 4, place)?;
     }
@@ -650,14 +659,14 @@ pub(super) fn acquire(
 
 /// [`acquire`]'s result, and where each effect the caller asks of runs.
 pub(super) fn claim(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     pointer: u32,
     hardware: bool,
     count: u32,
 ) -> (u32, RepeatN<u32>) {
     let com = e.ext.get::<Sound>().com;
     let buffer = com
-        .get_mut::<Object>(&mut e.sys.objects, pointer.into())
+        .get_mut::<Object>(&mut e.services.objects, pointer.into())
         .and_then(|object| object.buffer.as_mut())
         .expect("a buffer's method runs on it");
     let deferred = buffer.flags & LOC_DEFER != 0;

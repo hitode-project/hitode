@@ -113,10 +113,13 @@ pub(super) const KEYED_MUTEX: (&str, &[Slot]) = (
     ],
 );
 
-pub(super) fn attach_resource_face(env: &mut Env<'_>, resource: u32) -> Result<(), ObjectError> {
+pub(super) fn attach_resource_face(
+    env: &mut ServiceEnv<'_>,
+    resource: u32,
+) -> Result<(), ObjectError> {
     use super::super::desc::Misc;
     let description = table(env)
-        .get(&env.sys.objects, resource)
+        .get(&env.services.objects, resource)
         .unwrap()
         .resource()
         .unwrap();
@@ -142,14 +145,17 @@ pub(super) fn attach_resource_face(env: &mut Env<'_>, resource: u32) -> Result<(
 
 fn subresource_surface(env: &mut Env<'_>) -> Outcome {
     let (resource, subresource, out) = (env.arg(0), env.arg(1), env.arg(2));
-    call((|| {
-        write(env, out, 0u32)?;
-        if subresource != 0 {
-            return Err(dxgi::Error::InvalidCall.into());
-        }
-        let surface = table(env).query(&mut env.sys.objects, resource, IID_IDXGISURFACE2)?;
-        write(env, out, surface)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            write(env, out, 0u32)?;
+            if subresource != 0 {
+                return Err(dxgi::Error::InvalidCall.into());
+            }
+            let surface =
+                table(env).query(&mut env.services.objects, resource, IID_IDXGISURFACE2)?;
+            write(env, out, surface)
+        })())
+    })
 }
 
 macro_rules! sharing_methods {
@@ -170,56 +176,62 @@ sharing_methods!(create_shared_handle, acquire_sync, release_sync);
 fn resource_usage(env: &mut Env<'_>) -> Outcome {
     use super::super::desc::Bind;
     let (pointer, out) = (env.arg(0), env.arg(1));
-    call((|| {
-        let desc = ops::object(env, table(env), pointer)?.resource().unwrap();
-        let mut usage = 0;
-        for (bind, flag) in [
-            (Bind::SHADER, 16),
-            (Bind::RENDER_TARGET, 32),
-            (Bind::UNORDERED, 1024),
-        ] {
-            if desc.bind().contains(bind) {
-                usage |= flag;
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let desc = ops::object(env, table(env), pointer)?.resource().unwrap();
+            let mut usage = 0;
+            for (bind, flag) in [
+                (Bind::SHADER, 16),
+                (Bind::RENDER_TARGET, 32),
+                (Bind::UNORDERED, 1024),
+            ] {
+                if desc.bind().contains(bind) {
+                    usage |= flag;
+                }
             }
-        }
-        if desc.misc().shared() {
-            usage |= 128;
-        }
-        write(env, out, usage)
-    })())
+            if desc.misc().shared() {
+                usage |= 128;
+            }
+            write(env, out, usage)
+        })())
+    })
 }
 
 fn eviction_priority(env: &mut Env<'_>) -> Outcome {
     let (pointer, out) = (env.arg(0), env.arg(1));
-    call((|| {
-        let priority = ops::object(env, table(env), pointer)?.priority().unwrap();
-        write(env, out, priority)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let priority = ops::object(env, table(env), pointer)?.priority().unwrap();
+            write(env, out, priority)
+        })())
+    })
 }
 
 fn shared_handle(env: &mut Env<'_>) -> Outcome {
     let (pointer, out) = (env.arg(0), env.arg(1));
-    call((|| {
-        use super::super::desc::Misc;
-        let resource = ops::object(env, table(env), pointer)?.resource().unwrap();
-        if resource.misc().contains(Misc::SHARED_NTHANDLE) {
-            return Err(Error::InvalidArgument);
-        }
-        if !resource.misc().shared() {
-            return write(env, out, 0u32);
-        }
-        #[cfg(feature = "gpu")]
-        {
-            let handle = shared::legacy_handle(env, pointer)?;
-            write(env, out, handle)
-        }
-        #[cfg(not(feature = "gpu"))]
-        Err(dxgi::Error::InvalidCall.into())
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            use super::super::desc::Misc;
+            let resource = ops::object(env, table(env), pointer)?.resource().unwrap();
+            if resource.misc().contains(Misc::SHARED_NTHANDLE) {
+                return Err(Error::InvalidArgument);
+            }
+            if !resource.misc().shared() {
+                return write(env, out, 0u32);
+            }
+            #[cfg(feature = "gpu")]
+            {
+                let handle = shared::legacy_handle(env, pointer)?;
+                write(env, out, handle)
+            }
+            #[cfg(not(feature = "gpu"))]
+            Err(dxgi::Error::InvalidCall.into())
+        })())
+    })
 }
 
 pub(super) fn attach_device_face(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: u32,
     adapter: Adapter,
 ) -> Result<(), Error> {
@@ -244,29 +256,36 @@ pub(super) fn attach_device_face(
     Ok(())
 }
 
-fn get_state<'a>(env: &'a Env<'_>) -> Result<&'a super::super::object::Device, Error> {
-    ops::object(env, table(env), env.arg(0))?
+fn get_state<'a>(
+    env: &'a ServiceEnv<'_>,
+    this: u32,
+) -> Result<&'a super::super::object::Device, Error> {
+    ops::object(env, table(env), this)?
         .device_state()
         .ok_or(Error::InvalidArgument)
 }
 
 fn adapter(env: &mut Env<'_>) -> Outcome {
-    let out = env.arg(1);
-    match get_state(env).map(|state| state.adapter) {
-        Ok(pointer) => retain_adapter(env, pointer, IID_IDXGIADAPTER, out),
-        Err(error) => Outcome::Return(error.hresult()),
-    }
+    let (this, out) = (env.arg(0), env.arg(1));
+    crate::run_service_with(env, |env| {
+        match get_state(env, this).map(|state| state.adapter) {
+            Ok(pointer) => retain_adapter(env, pointer, IID_IDXGIADAPTER, out),
+            Err(error) => ServiceOutcome::Return(error.hresult()),
+        }
+    })
 }
 
 fn parent(env: &mut Env<'_>) -> Outcome {
-    let out = env.arg(2);
-    match (get_state(env), read(env, env.arg(1))) {
-        (Ok(state), Ok(iid)) => retain_adapter(env, state.adapter, iid, out),
-        (Err(error), _) | (_, Err(error)) => Outcome::Return(error.hresult()),
-    }
+    let (this, iid_ptr, out) = (env.arg(0), env.arg(1), env.arg(2));
+    crate::run_service_with(env, |env| {
+        match (get_state(env, this), read(env, iid_ptr)) {
+            (Ok(state), Ok(iid)) => retain_adapter(env, state.adapter, iid, out),
+            (Err(error), _) | (_, Err(error)) => ServiceOutcome::Return(error.hresult()),
+        }
+    })
 }
 
-fn retain_adapter(env: &mut Env<'_>, adapter: u32, iid: Iid, out: u32) -> Outcome {
+fn retain_adapter(env: &mut ServiceEnv<'_>, adapter: u32, iid: Iid, out: u32) -> ServiceOutcome {
     call((|| {
         write(env, out, 0u32)?;
         let pointer = dxgi::query_adapter(env, adapter, iid)?;
@@ -276,23 +295,25 @@ fn retain_adapter(env: &mut Env<'_>, adapter: u32, iid: Iid, out: u32) -> Outcom
 
 fn residency(env: &mut Env<'_>) -> Outcome {
     let (this, pointers, output, count) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
-    call((|| {
-        validate_resources(env, this, pointers, count)?;
-        for index in 0..count {
-            write(env, output + 4 * index, 1u32)?;
-        }
-        Ok(())
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            validate_resources(env, this, pointers, count)?;
+            for index in 0..count {
+                write(env, output + 4 * index, 1u32)?;
+            }
+            Ok(())
+        })())
+    })
 }
 
 pub(super) fn validate_resources_slice(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     device: u32,
     resources: &[u32],
 ) -> Result<(), Error> {
     let table = table(env);
     let owner = table
-        .canonical(&env.sys.objects, device)
+        .canonical(&env.services.objects, device)
         .ok_or(Error::InvalidArgument)?;
     for &resource in resources {
         let object = ops::object(env, table, resource)?;
@@ -303,49 +324,62 @@ pub(super) fn validate_resources_slice(
     Ok(())
 }
 
-fn validate_resources(env: &Env<'_>, device: u32, pointers: u32, count: u32) -> Result<(), Error> {
+fn validate_resources(
+    env: &ServiceEnv<'_>,
+    device: u32,
+    pointers: u32,
+    count: u32,
+) -> Result<(), Error> {
     let resources = array::<u32>(env, pointers, count)?;
     validate_resources_slice(env, device, &resources)
 }
 
 fn offer_resources(env: &mut Env<'_>) -> Outcome {
     let [device, count, pointers, priority] = std::array::from_fn(|i| env.arg(i as u32));
-    // Offering permits reclamation of the backing. Retain its contents.
-    call(if (1..=3).contains(&priority) {
-        validate_resources(env, device, pointers, count)
-    } else {
-        Err(Error::InvalidArgument)
+    crate::run_service_with(env, |env| {
+        // Offering permits reclamation of the backing. Retain its contents.
+        call(if (1..=3).contains(&priority) {
+            validate_resources(env, device, pointers, count)
+        } else {
+            Err(Error::InvalidArgument)
+        })
     })
 }
 
 fn reclaim_resources(env: &mut Env<'_>) -> Outcome {
     let [device, count, pointers, output] = std::array::from_fn(|i| env.arg(i as u32));
-    call((|| {
-        validate_resources(env, device, pointers, count)?;
-        if output != 0 {
-            for index in 0..count {
-                write(env, output + 4 * index, 0u32)?;
+    crate::run_service_with(env, |env| {
+        call((|| {
+            validate_resources(env, device, pointers, count)?;
+            if output != 0 {
+                for index in 0..count {
+                    write(env, output + 4 * index, 0u32)?;
+                }
             }
-        }
-        Ok(())
-    })())
+            Ok(())
+        })())
+    })
 }
 
 fn enqueue_event(env: &mut Env<'_>) -> Outcome {
     #[cfg(feature = "gpu")]
-    return call((|| {
-        let event = env.arg(1);
-        if event == 0 {
-            return Err(Error::InvalidArgument);
-        }
-        if get_state(env)?.null_device {
-            let signal = env.ext.get::<State>().signal_event;
-            return signal(env, event)
-                .then_some(())
-                .ok_or(Error::InvalidArgument);
-        }
-        gpu::enqueue_event(env.ext, event)
-    })());
+    {
+        let (this, event) = (env.arg(0), env.arg(1));
+        crate::run_service_with(env, |env| {
+            call((|| {
+                if event == 0 {
+                    return Err(Error::InvalidArgument);
+                }
+                if get_state(env, this)?.null_device {
+                    let signal = env.ext.get::<State>().signal_event;
+                    return signal(env, event)
+                        .then_some(())
+                        .ok_or(Error::InvalidArgument);
+                }
+                gpu::enqueue_event(env.ext, event)
+            })())
+        })
+    }
     #[cfg(not(feature = "gpu"))]
     {
         let _ = env;
@@ -365,50 +399,58 @@ fn trim(env: &mut Env<'_>) -> Outcome {
 
 fn set_priority(env: &mut Env<'_>) -> Outcome {
     let (this, value) = (env.arg(0), env.arg(1) as i32);
-    call((|| {
-        if !(-7..=7).contains(&value) {
-            return Err(Error::InvalidArgument);
-        }
-        let state = ops::object_mut(env, table(env), this)?
-            .device_state_mut()
-            .ok_or(Error::InvalidArgument)?;
-        state.priority = value;
-        Ok(())
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            if !(-7..=7).contains(&value) {
+                return Err(Error::InvalidArgument);
+            }
+            let state = ops::object_mut(env, table(env), this)?
+                .device_state_mut()
+                .ok_or(Error::InvalidArgument)?;
+            state.priority = value;
+            Ok(())
+        })())
+    })
 }
 
 fn get_priority(env: &mut Env<'_>) -> Outcome {
-    let out = env.arg(1);
-    call((|| {
-        let value = get_state(env)?.priority;
-        write(env, out, value)
-    })())
+    let (this, out) = (env.arg(0), env.arg(1));
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let value = get_state(env, this)?.priority;
+            write(env, out, value)
+        })())
+    })
 }
 
 fn set_latency(env: &mut Env<'_>) -> Outcome {
     let (this, value) = (env.arg(0), env.arg(1));
-    call((|| {
-        if value > 16 {
-            return Err(Error::InvalidArgument);
-        }
-        let state = ops::object_mut(env, table(env), this)?
-            .device_state_mut()
-            .ok_or(Error::InvalidArgument)?;
-        state.latency = if value == 0 { 3 } else { value };
-        Ok(())
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            if value > 16 {
+                return Err(Error::InvalidArgument);
+            }
+            let state = ops::object_mut(env, table(env), this)?
+                .device_state_mut()
+                .ok_or(Error::InvalidArgument)?;
+            state.latency = if value == 0 { 3 } else { value };
+            Ok(())
+        })())
+    })
 }
 
 fn get_latency(env: &mut Env<'_>) -> Outcome {
-    let out = env.arg(1);
-    call((|| {
-        let value = get_state(env)?.latency;
-        write(env, out, value)
-    })())
+    let (this, out) = (env.arg(0), env.arg(1));
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let value = get_state(env, this)?.latency;
+            write(env, out, value)
+        })())
+    })
 }
 
 pub(super) fn create_surface_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     face: u32,
     desc: adv_abi::types::DXGI_SURFACE_DESC,
     count: u32,
@@ -417,7 +459,7 @@ pub(super) fn create_surface_op(
     use super::super::desc::{Bind, Texture};
     let table = table(env);
     let device = table
-        .canonical(&env.sys.objects, face)
+        .canonical(&env.services.objects, face)
         .ok_or(Error::InvalidArgument)?;
     let report = device::report(env, device)?;
     let staging = usage & 256 != 0;
@@ -454,14 +496,14 @@ pub(super) fn create_surface_op(
             Ok(pointer) => pointer,
             Err(error) => {
                 for pointer in surfaces {
-                    let released = table.release(&mut env.sys.objects, pointer);
+                    let released = table.release(&mut env.services.objects, pointer);
                     retire(env, released);
                 }
                 return Err(error.into());
             }
         };
-        let face = table.query(&mut env.sys.objects, resource, IID_IDXGISURFACE)?;
-        let released = table.release(&mut env.sys.objects, resource);
+        let face = table.query(&mut env.services.objects, resource, IID_IDXGISURFACE)?;
+        let released = table.release(&mut env.services.objects, resource);
         retire(env, released);
         surfaces.push(face);
     }
@@ -472,19 +514,27 @@ fn create_surface(env: &mut Env<'_>) -> Outcome {
     use adv_abi::types::DXGI_SURFACE_DESC;
     let [face, desc, count, usage, shared, out] =
         std::array::from_fn(|index| env.arg(index as u32));
-    call((|| {
-        if count == 0 || shared != 0 || usage & !(16 | 32 | 256 | 1024) != 0 {
-            return Err(Error::Dxgi(dxgi::Error::InvalidCall));
-        }
-        let desc: DXGI_SURFACE_DESC = read(env, desc)?;
-        let bytes = count.checked_mul(4).ok_or(Error::InvalidArgument)?;
-        adv_abi::guest::check_range(env.cpu, out, bytes, Prot::WRITE)
-            .map_err(|_| Error::InvalidArgument)?;
-        let surfaces = create_surface_op(env, face, desc, count, usage)?;
-        env.cpu
-            .write(out, bytemuck::cast_slice(&surfaces))
-            .map_err(|_| Error::InvalidArgument)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            if count == 0 || shared != 0 || usage & !(16 | 32 | 256 | 1024) != 0 {
+                return Err(Error::Dxgi(dxgi::Error::InvalidCall));
+            }
+            let desc: DXGI_SURFACE_DESC = read(env, desc)?;
+            let bytes = count.checked_mul(4).ok_or(Error::InvalidArgument)?;
+            if !env
+                .vm
+                .mem()
+                .accessible(u64::from(out), bytes as usize, Prot::WRITE)
+            {
+                return Err(Error::InvalidArgument);
+            }
+            let surfaces = create_surface_op(env, face, desc, count, usage)?;
+            env.vm
+                .mem_mut()
+                .write(u64::from(out), bytemuck::cast_slice(&surfaces))
+                .map_err(|_| Error::InvalidArgument)
+        })())
+    })
 }
 
 #[cfg(feature = "gpu")]
@@ -492,23 +542,23 @@ pub(super) struct SwapBuffers;
 
 #[cfg(feature = "gpu")]
 impl dxgi::swap::Buffers for SwapBuffers {
-    fn identity(&self, env: &Env<'_>, device: u32) -> Result<u32, dxgi::Error> {
+    fn identity(&self, env: &ServiceEnv<'_>, device: u32) -> Result<u32, dxgi::Error> {
         device_state(env, device)?;
         table(env)
-            .canonical(&env.sys.objects, device)
+            .canonical(&env.services.objects, device)
             .ok_or(dxgi::Error::InvalidArgument)
     }
 
-    fn adapter(&self, env: &Env<'_>, device: u32) -> Result<Adapter, dxgi::Error> {
+    fn adapter(&self, env: &ServiceEnv<'_>, device: u32) -> Result<Adapter, dxgi::Error> {
         dxgi::adapter_kind(env, device_state(env, device)?.adapter)
     }
 
-    fn surface_owner(&self, env: &Env<'_>, pointer: u32) -> Result<(u32, u32), dxgi::Error> {
+    fn surface_owner(&self, env: &ServiceEnv<'_>, pointer: u32) -> Result<(u32, u32), dxgi::Error> {
         let table = table(env);
         let surface = table
-            .canonical(&env.sys.objects, pointer)
+            .canonical(&env.services.objects, pointer)
             .ok_or(dxgi::Error::InvalidCall)?;
-        let object = table.get(&env.sys.objects, surface).unwrap();
+        let object = table.get(&env.services.objects, surface).unwrap();
         if !matches!(object.resource(), Some(Resource::Texture(texture)) if texture.kind() == TextureKind::D2)
         {
             return Err(dxgi::Error::InvalidCall);
@@ -518,12 +568,12 @@ impl dxgi::swap::Buffers for SwapBuffers {
 
     fn scanout(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         surface: u32,
         serial: u64,
     ) -> Result<Option<u64>, dxgi::Error> {
         let Some(Resource::Texture(texture)) = table(env)
-            .get(&env.sys.objects, surface)
+            .get(&env.services.objects, surface)
             .and_then(Object::resource)
         else {
             return Err(dxgi::Error::InvalidCall);
@@ -533,13 +583,13 @@ impl dxgi::swap::Buffers for SwapBuffers {
             .map(|(_, completed)| completed)
     }
 
-    fn capture(&self, env: &mut Env<'_>) -> Result<adv_device::frame::Waker, dxgi::Error> {
+    fn capture(&self, env: &mut ServiceEnv<'_>) -> Result<adv_device::frame::Waker, dxgi::Error> {
         gpu::capture(env.ext).map_err(|_| dxgi::Error::Unavailable)
     }
 
-    fn copy_display(&self, env: &mut Env<'_>, surface: u32) -> Result<(), dxgi::Error> {
+    fn copy_display(&self, env: &mut ServiceEnv<'_>, surface: u32) -> Result<(), dxgi::Error> {
         let resource = table(env)
-            .get(&env.sys.objects, surface)
+            .get(&env.services.objects, surface)
             .unwrap()
             .resource()
             .unwrap();
@@ -557,7 +607,7 @@ impl dxgi::swap::Buffers for SwapBuffers {
 
     fn desktop_resource(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         device: u32,
         mode: adv_abi::types::DXGI_MODE_DESC,
         frame: &adv_device::frame::Captured,
@@ -589,16 +639,16 @@ impl dxgi::swap::Buffers for SwapBuffers {
             .map_err(capture_error)
             .and_then(|()| {
                 table
-                    .query(&mut env.sys.objects, resource, IID_IDXGIRESOURCE)
+                    .query(&mut env.services.objects, resource, IID_IDXGIRESOURCE)
                     .map_err(com_error)
             });
-        let released = table.release(&mut env.sys.objects, resource);
+        let released = table.release(&mut env.services.objects, resource);
         retire(env, released);
         result
     }
 
-    fn drop_device_ref(&self, env: &mut Env<'_>, device: u32) {
-        let released = table(env).release(&mut env.sys.objects, device);
+    fn drop_device_ref(&self, env: &mut ServiceEnv<'_>, device: u32) {
+        let released = table(env).release(&mut env.services.objects, device);
         retire(env, released);
     }
 
@@ -606,22 +656,22 @@ impl dxgi::swap::Buffers for SwapBuffers {
         gpu::caps(ext).ok_or(dxgi::Error::Unsupported)
     }
 
-    fn retain_device(&self, env: &mut Env<'_>, device: u32) -> Result<(), dxgi::Error> {
+    fn retain_device(&self, env: &mut ServiceEnv<'_>, device: u32) -> Result<(), dxgi::Error> {
         table(env)
-            .add_ref(&mut env.sys.objects, device)
+            .add_ref(&mut env.services.objects, device)
             .map(|_| ())
             .map_err(com_error)
     }
 
     fn create(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         device: u32,
         desc: adv_abi::types::DXGI_SWAP_CHAIN_DESC1,
     ) -> Result<Vec<u32>, dxgi::Error> {
         use super::super::desc::{Bind, Misc, Texture};
         let device = table(env)
-            .canonical(&env.sys.objects, device)
+            .canonical(&env.services.objects, device)
             .ok_or(dxgi::Error::InvalidArgument)?;
         let report = device::report(env, device).map_err(|_| dxgi::Error::InvalidArgument)?;
         let texture = Texture::new_2d(
@@ -654,8 +704,8 @@ impl dxgi::swap::Buffers for SwapBuffers {
             let buffer =
                 attach_resource(env, device, Resource::Texture(texture)).and_then(|pointer| {
                     let table = table(env);
-                    let bound = table.retain_bound(&mut env.sys.objects, pointer);
-                    let released = table.release(&mut env.sys.objects, pointer);
+                    let bound = table.retain_bound(&mut env.services.objects, pointer);
+                    let released = table.release(&mut env.services.objects, pointer);
                     retire(env, released);
                     bound.map(|()| pointer)
                 });
@@ -663,7 +713,7 @@ impl dxgi::swap::Buffers for SwapBuffers {
                 Ok(pointer) => result.push(pointer),
                 Err(error) => {
                     for pointer in result {
-                        let released = table(env).release_bound(&mut env.sys.objects, pointer);
+                        let released = table(env).release_bound(&mut env.services.objects, pointer);
                         retire(env, released);
                     }
                     return Err(com_error(error));
@@ -673,31 +723,37 @@ impl dxgi::swap::Buffers for SwapBuffers {
         Ok(result)
     }
 
-    fn query(&self, env: &mut Env<'_>, pointer: u32, iid: Iid) -> Result<u32, dxgi::Error> {
+    fn query(&self, env: &mut ServiceEnv<'_>, pointer: u32, iid: Iid) -> Result<u32, dxgi::Error> {
         table(env)
-            .query(&mut env.sys.objects, pointer, iid)
+            .query(&mut env.services.objects, pointer, iid)
             .map_err(com_error)
     }
 
-    fn referenced(&self, env: &Env<'_>, pointer: u32) -> bool {
-        table(env).buffer_referenced(&env.sys.objects, pointer)
+    fn referenced(&self, env: &ServiceEnv<'_>, pointer: u32) -> bool {
+        table(env).buffer_referenced(&env.services.objects, pointer)
     }
 
-    fn unbind(&self, env: &mut Env<'_>, device: u32, buffers: &[u32], interfaces: &mut Vec<u32>) {
+    fn unbind(
+        &self,
+        env: &mut ServiceEnv<'_>,
+        device: u32,
+        buffers: &[u32],
+        interfaces: &mut Vec<u32>,
+    ) {
         let mut released = Release::default();
         context::unbind_buffers(env, device, buffers, &mut released);
         interfaces.extend(reclaim(env, released));
     }
 
-    fn release(&self, env: &mut Env<'_>, pointer: u32, interfaces: &mut Vec<u32>) {
+    fn release(&self, env: &mut ServiceEnv<'_>, pointer: u32, interfaces: &mut Vec<u32>) {
         gpu::release_presentation(env.ext, pointer);
-        let released = table(env).release_bound(&mut env.sys.objects, pointer);
+        let released = table(env).release_bound(&mut env.services.objects, pointer);
         interfaces.extend(reclaim(env, released));
     }
 
     fn present(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         resource: u32,
         size: [u32; 2],
         serial: u64,
@@ -707,7 +763,7 @@ impl dxgi::swap::Buffers for SwapBuffers {
         if device_state(
             env,
             table(env)
-                .get(&env.sys.objects, resource)
+                .get(&env.services.objects, resource)
                 .and_then(Object::device)
                 .unwrap(),
         )?
@@ -726,7 +782,11 @@ impl dxgi::swap::Buffers for SwapBuffers {
         })
     }
 
-    fn text_store(&self, env: &Env<'_>, buffer: u32) -> Option<adv_machine::text_records::Store> {
+    fn text_store(
+        &self,
+        env: &ServiceEnv<'_>,
+        buffer: u32,
+    ) -> Option<adv_machine::text_records::Store> {
         #[cfg(feature = "gpu")]
         return Some(gpu::text_store(env, buffer));
         #[cfg(not(feature = "gpu"))]
@@ -736,7 +796,7 @@ impl dxgi::swap::Buffers for SwapBuffers {
         }
     }
 
-    fn latency(&self, env: &Env<'_>, device: u32) -> u32 {
+    fn latency(&self, env: &ServiceEnv<'_>, device: u32) -> u32 {
         device_state(env, device).unwrap().latency
     }
 
@@ -753,18 +813,18 @@ impl dxgi::swap::Buffers for SwapBuffers {
 
     fn wait_for_present(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         generation: u64,
-        then: adv_machine::Continuation,
-    ) -> Outcome {
+        then: adv_machine::ServiceContinuation,
+    ) -> ServiceOutcome {
         gpu::wait_for_present(env, generation, then)
     }
 
-    fn shared_adapter(&self, env: &Env<'_>, handle: u32) -> Result<Adapter, dxgi::Error> {
+    fn shared_adapter(&self, env: &ServiceEnv<'_>, handle: u32) -> Result<Adapter, dxgi::Error> {
         shared::adapter(env, handle).ok_or(dxgi::Error::InvalidSharedHandle)
     }
 
-    fn output(&self, env: &mut Env<'_>, device: u32) -> Result<u32, dxgi::Error> {
+    fn output(&self, env: &mut ServiceEnv<'_>, device: u32) -> Result<u32, dxgi::Error> {
         let adapter = device_state(env, device)?.adapter;
         dxgi::device_output(env, adapter)
     }
@@ -780,11 +840,11 @@ fn capture_error(error: Error) -> dxgi::Error {
 
 #[cfg(feature = "gpu")]
 fn device_state<'a>(
-    env: &'a Env<'_>,
+    env: &'a ServiceEnv<'_>,
     pointer: u32,
 ) -> Result<&'a super::super::object::Device, dxgi::Error> {
     table(env)
-        .get(&env.sys.objects, pointer)
+        .get(&env.services.objects, pointer)
         .and_then(Object::device_state)
         .ok_or(dxgi::Error::InvalidArgument)
 }
@@ -874,7 +934,10 @@ pub(super) const SURFACE: (&str, &[Slot]) = (
     ],
 );
 
-pub(super) fn attach_surface_face(env: &mut Env<'_>, resource: u32) -> Result<(), ObjectError> {
+pub(super) fn attach_surface_face(
+    env: &mut ServiceEnv<'_>,
+    resource: u32,
+) -> Result<(), ObjectError> {
     attach_face(
         env,
         resource,
@@ -891,75 +954,84 @@ pub(super) fn attach_surface_face(env: &mut Env<'_>, resource: u32) -> Result<()
 
 fn surface_resource(env: &mut Env<'_>) -> Outcome {
     let (surface, iid, out, subresource) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
-    call((|| {
-        write(env, out, 0u32)?;
-        context::optional(env, subresource, 0u32)?;
-        let iid = read(env, iid)?;
-        let resource = table(env).query(&mut env.sys.objects, surface, iid)?;
-        write(env, out, resource)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            write(env, out, 0u32)?;
+            context::optional(env, subresource, 0u32)?;
+            let iid = read(env, iid)?;
+            let resource = table(env).query(&mut env.services.objects, surface, iid)?;
+            write(env, out, resource)
+        })())
+    })
 }
 
 fn surface_device(env: &mut Env<'_>) -> Outcome {
-    let table = table(env);
-    let (surface, iid, out) = (env.arg(0), read::<Iid>(env, env.arg(1)), env.arg(2));
-    call((|| {
-        write(env, out, 0u32)?;
-        let device = ops::object(env, table, surface)?
-            .device()
-            .ok_or(Error::InvalidArgument)?;
-        let pointer = table.query(&mut env.sys.objects, device, iid?)?;
-        write(env, out, pointer)
-    })())
+    let (surface, iid_ptr, out) = (env.arg(0), env.arg(1), env.arg(2));
+    crate::run_service_with(env, |env| {
+        let table = table(env);
+        let iid = read::<Iid>(env, iid_ptr);
+        call((|| {
+            write(env, out, 0u32)?;
+            let device = ops::object(env, table, surface)?
+                .device()
+                .ok_or(Error::InvalidArgument)?;
+            let pointer = table.query(&mut env.services.objects, device, iid?)?;
+            write(env, out, pointer)
+        })())
+    })
 }
 
 fn surface_desc(env: &mut Env<'_>) -> Outcome {
     let (surface, out) = (env.arg(0), env.arg(1));
-    call((|| {
-        let Resource::Texture(texture) = ops::object(env, table(env), surface)?
-            .resource()
-            .ok_or(Error::InvalidArgument)?
-        else {
-            return Err(Error::InvalidArgument);
-        };
-        let desc = texture.desc_2d();
-        write(
-            env,
-            out,
-            adv_abi::types::DXGI_SURFACE_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                Format: desc.Format,
-                SampleDesc: desc.SampleDesc,
-            },
-        )
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let Resource::Texture(texture) = ops::object(env, table(env), surface)?
+                .resource()
+                .ok_or(Error::InvalidArgument)?
+            else {
+                return Err(Error::InvalidArgument);
+            };
+            let desc = texture.desc_2d();
+            write(
+                env,
+                out,
+                adv_abi::types::DXGI_SURFACE_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    Format: desc.Format,
+                    SampleDesc: desc.SampleDesc,
+                },
+            )
+        })())
+    })
 }
 
 fn surface_map(env: &mut Env<'_>) -> Outcome {
     let (surface, out, flags) = (env.arg(0), env.arg(1), env.arg(2));
-    call((|| {
-        let mode = match flags {
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            6 => 4,
-            _ => return Err(dxgi::Error::InvalidCall.into()),
-        };
-        let pointer = table(env)
-            .canonical(&env.sys.objects, surface)
-            .ok_or(Error::InvalidArgument)?;
-        writable::<adv_abi::types::DXGI_MAPPED_RECT>(env, out)?;
-        let mapped = context::map_subresource(env, pointer, 0, mode, 0)?;
-        write(
-            env,
-            out,
-            adv_abi::types::DXGI_MAPPED_RECT {
-                Pitch: mapped.RowPitch as i32,
-                pBits: mapped.pData,
-            },
-        )
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let mode = match flags {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                6 => 4,
+                _ => return Err(dxgi::Error::InvalidCall.into()),
+            };
+            let pointer = table(env)
+                .canonical(&env.services.objects, surface)
+                .ok_or(Error::InvalidArgument)?;
+            writable::<adv_abi::types::DXGI_MAPPED_RECT>(env, out)?;
+            let mapped = context::map_subresource(env, pointer, 0, mode, 0)?;
+            write(
+                env,
+                out,
+                adv_abi::types::DXGI_MAPPED_RECT {
+                    Pitch: mapped.row_pitch as i32,
+                    pBits: mapped.data as u32,
+                },
+            )
+        })())
+    })
 }
 
 fn surface_unmap(_: &mut Env<'_>) -> Outcome {

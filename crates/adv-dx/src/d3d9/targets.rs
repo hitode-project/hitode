@@ -9,17 +9,17 @@ pub(super) fn register(registry: &mut Registry) {
     }
 }
 
-fn current(env: &Env<'_>, this: u32) -> Result<Id, u32> {
+fn current(env: &ServiceEnv<'_>, this: u32) -> Result<Id, u32> {
     let d = device(env, this).ok_or(INVALID)?;
     d.render_target.or(d.chain.back_buffer).ok_or(INVALID)
 }
 
-pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
+pub(super) fn draw_target(env: &ServiceEnv<'_>, this: u32) -> Result<Target, u32> {
     let d = device(env, this).ok_or(INVALID)?;
     draw_target_of(env, d)
 }
 
-fn target_surface(env: &Env<'_>, r: &Resource) -> Result<Target, u32> {
+fn target_surface(env: &ServiceEnv<'_>, r: &Resource) -> Result<Target, u32> {
     // Authored native D3D9 permits Clear/draw while a lockable back buffer is
     // locked. Other default-pool resource locks still prohibit GPU drawing.
     if dc::leased(env, r)
@@ -33,7 +33,7 @@ fn target_surface(env: &Env<'_>, r: &Resource) -> Result<Target, u32> {
         .ok_or(INVALID)
 }
 
-fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u32> {
+fn validate_surface(env: &ServiceEnv<'_>, device_id: Id, address: u32) -> Result<Id, u32> {
     let Some(r) = resources::resource(env, address) else {
         return Err(INVALID);
     };
@@ -42,20 +42,21 @@ fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u3
         return Err(INVALID);
     }
     Ok(com(env)
-        .identity::<Payload>(&env.sys.objects, address.into())
+        .identity::<Payload>(&env.services.objects, address.into())
         .unwrap())
 }
 
-pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
+pub(super) fn draw_target_of(env: &ServiceEnv<'_>, d: &Device) -> Result<Target, u32> {
     let id = d.render_target.or(d.chain.back_buffer).ok_or(INVALID)?;
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return Err(INVALID);
     };
     let target = target_surface(env, r)?;
     let Some(secondary_id) = d.secondary_render_target else {
         return Ok(target);
     };
-    let Some(Payload::Resource(sr)) = com(env).get_identity(&env.sys.objects, secondary_id) else {
+    let Some(Payload::Resource(sr)) = com(env).get_identity(&env.services.objects, secondary_id)
+    else {
         return Err(INVALID);
     };
     let secondary = target_surface(env, sr)?;
@@ -64,34 +65,34 @@ pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
         .map_err(|_| INVALID)
 }
 
-pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
+pub(super) fn release_binding(env: &mut ServiceEnv<'_>, binding: Option<Id>) {
     if let Some(id) = binding {
         let owner = resources::binding_owner(env, id);
-        if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, owner) {
+        if let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, owner) {
             super::destroy(env, dead);
         }
     }
 }
 
-pub(super) fn primary_size(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
+pub(super) fn primary_size(env: &ServiceEnv<'_>, this: u32) -> Result<(u32, u32), u32> {
     let d = device(env, this).ok_or(INVALID)?;
     let id = d.render_target.or(d.chain.back_buffer).ok_or(INVALID)?;
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return Err(INVALID);
     };
     let target = target_surface(env, r)?;
     Ok((target.image.width(), target.image.height()))
 }
 
-pub(super) fn refresh_hot_id(env: &Env<'_>, device_id: Id) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device_id) else {
+pub(super) fn refresh_hot_id(env: &ServiceEnv<'_>, device_id: Id) {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, device_id) else {
         return;
     };
     d.hot.borrow_mut().target_size = primary_size(env, d.pointer).ok();
 }
 
-pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
-    let (old, secondary) = match com(env).get_identity_mut(&mut env.sys.objects, device) {
+pub(super) fn reset_binding(env: &mut ServiceEnv<'_>, device: Id) {
+    let (old, secondary) = match com(env).get_identity_mut(&mut env.services.objects, device) {
         Some(Payload::Device(d)) => (d.render_target.take(), d.secondary_render_target.take()),
         _ => (None, None),
     };
@@ -104,9 +105,13 @@ pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
 /// Native GPU images begin with undefined contents (on Apple Silicon Metal,
 /// unwritten lossless-compressed render targets decode as opaque #FF00FF), so
 /// dispatch an initial clear for each newly allocated color level.
-pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>) -> Outcome {
+pub(super) fn clear_initial(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    mut views: Vec<Target>,
+) -> ServiceOutcome {
     let Some(target) = views.pop() else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     let rectangle = adv_device::surface::Rect {
         x: 0,
@@ -134,7 +139,7 @@ pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>
 }
 
 pub(super) fn create_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     width: u32,
     height: u32,
@@ -168,7 +173,7 @@ pub(super) fn create_op(
         Ok(target) => target,
         Err(error) => {
             return Err(match gpu_error(error) {
-                Outcome::Return(code) => code,
+                ServiceOutcome::Return(code) => code,
                 _ => DEVICE_LOST,
             });
         }
@@ -179,7 +184,7 @@ pub(super) fn create_op(
         Err(_) => return Err(OUT_OF_MEMORY),
     };
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     let Some((pointer, _)) = resources::make(
         env,
@@ -234,49 +239,55 @@ pub(super) fn create(
     if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
-    let (pointer, owner, target) = match create_op(
-        env,
-        this.addr(),
-        width,
-        height,
-        format,
-        samples,
-        quality,
-        lockable,
-        !shared.is_null(),
-    ) {
+    let (pointer, owner, target) = match env.with_service_env(|env| {
+        create_op(
+            env,
+            this.addr(),
+            width,
+            height,
+            format,
+            samples,
+            quality,
+            lockable,
+            !shared.is_null(),
+        )
+    }) {
         Ok(created) => created,
         Err(code) => return Outcome::Return(code),
     };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return Outcome::Return(INVALID);
     }
-    clear_initial(env, owner, vec![target])
+    crate::run_service_with(env, |env| clear_initial(env, owner, vec![target]))
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderTarget",level=state)]
 pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    env.with_service_env(|env| set_op(env, this.addr(), index, surface.addr()))
+}
+
+pub(super) fn set_op(env: &mut ServiceEnv<'_>, this: u32, index: u32, surface: u32) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
-    if index >= 4 || (index == 0 && surface.is_null()) {
+    if index >= 4 || (index == 0 && surface == 0) {
         return INVALID;
     }
     if index >= 2 {
         // NumSimultaneousRTs is 2: still accept NULL on slots 2..=3 so engines
         // clearing all four D3D9 slots succeed, and reject non-null bindings.
-        return if surface.is_null() { 0 } else { INVALID };
+        return if surface == 0 { 0 } else { INVALID };
     }
     if index == 1 {
         let old = d.secondary_render_target;
         let device_id = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr().into())
+            .identity::<Payload>(&env.services.objects, this.into())
             .unwrap();
-        let new = if surface.is_null() {
+        let new = if surface == 0 {
             None
         } else {
-            match validate_surface(env, device_id, surface.addr()) {
+            match validate_surface(env, device_id, surface) {
                 Ok(id) => Some(id),
                 Err(error) => return error,
             }
@@ -284,12 +295,12 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
         if old != new {
             if let Some(new_id) = new {
                 let owner = resources::binding_owner(env, new_id);
-                if !com(env).retain_internal(&mut env.sys.objects, owner) {
+                if !com(env).retain_internal(&mut env.services.objects, owner) {
                     return OUT_OF_MEMORY;
                 }
             }
             if let Some(Payload::Device(d)) =
-                com(env).get_identity_mut(&mut env.sys.objects, device_id)
+                com(env).get_identity_mut(&mut env.services.objects, device_id)
             {
                 d.secondary_render_target = new;
                 d.hot.borrow_mut().target_version += 1;
@@ -300,23 +311,25 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     }
     let old = d.render_target;
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
-    let new = match validate_surface(env, device_id, surface.addr()) {
+    let new = match validate_surface(env, device_id, surface) {
         Ok(id) => id,
         Err(error) => return error,
     };
-    let Some(r) = resources::resource(env, surface.addr()) else {
+    let Some(r) = resources::resource(env, surface) else {
         return INVALID;
     };
     let (width, height) = (r.desc.Width, r.desc.Height);
     if old != Some(new) {
         let owner = resources::binding_owner(env, new);
-        if !com(env).retain_internal(&mut env.sys.objects, owner) {
+        if !com(env).retain_internal(&mut env.services.objects, owner) {
             return OUT_OF_MEMORY;
         }
     }
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
+    if let Some(Payload::Device(d)) =
+        com(env).get_identity_mut(&mut env.services.objects, device_id)
+    {
         d.render_target = Some(new);
         {
             let mut hot = d.hot.borrow_mut();
@@ -339,7 +352,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     0
 }
 
-pub(super) fn get_op(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, u32> {
+pub(super) fn get_op(env: &mut ServiceEnv<'_>, this: u32, index: u32) -> Result<u32, u32> {
     if index >= 4 {
         return Err(INVALID);
     }
@@ -354,7 +367,7 @@ pub(super) fn get_op(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, u3
             _ => return Err(resources::NOT_FOUND),
         }
     };
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.services.objects, id) else {
         return Err(INVALID);
     };
     let pointer = r.pointer;
@@ -369,12 +382,12 @@ pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: Gue
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let pointer = match get_op(env, this.addr(), index) {
+    let pointer = match env.with_service_env(|env| get_op(env, this.addr(), index)) {
         Ok(pointer) => pointer,
         Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0

@@ -17,7 +17,7 @@ impl Fixture {
         let guest = Guest::new(crate::d3d9::tests::machine());
         let mut hot = HotDevice::new(fixed::CachedFixed::new(Dialect::D3D9, 64, 48));
         hot.target_size = Some((64, 48));
-        let state = guest.m.ext.get::<State>();
+        let state = guest.ext.get::<State>();
         let hot = Rc::new(RefCell::new(hot));
         state
             .shared
@@ -28,8 +28,7 @@ impl Fixture {
 
     fn body(&mut self, name: &str, arguments: &[Arg]) -> Result<u32, Stop> {
         let mut services = Services::default();
-        let m = &self.guest.m;
-        body_services(&m.sys, &m.ext, &mut services);
+        body_services_ext(&self.guest.ext, &mut services);
         self.guest.body("d3d9.dll", name, arguments, services)
     }
 
@@ -40,7 +39,7 @@ impl Fixture {
     }
 
     fn hot<R>(&self, f: impl FnOnce(&mut HotDevice) -> R) -> R {
-        let shared = &self.guest.m.ext.get::<State>().shared;
+        let shared = &self.guest.ext.get::<State>().shared;
         f(&mut shared.borrow().device(DEVICE as u32).unwrap().borrow_mut())
     }
     fn versions(&self) -> [u64; 15] {

@@ -144,20 +144,28 @@ impl DrawParameters {
 }
 
 pub(in crate::d3d11::glue) fn draw(env: &mut Env<'_>) -> Result<(), Error> {
-    draw_args(env, env.arg(1), env.arg(2))
+    let (context, vertices, start) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| draw_args(env, vertices, start))
+    })
 }
 pub(in crate::d3d11::glue) fn draw_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     vertices: u32,
     start: u32,
 ) -> Result<(), Error> {
     render(env, false, DrawRange::direct(vertices, start, 1, 0, 0)?)
 }
 pub(in crate::d3d11::glue) fn draw_indexed(env: &mut Env<'_>) -> Result<(), Error> {
-    draw_indexed_args(env, env.arg(1), env.arg(2), env.arg(3) as i32)
+    let (context, count, start, base) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3) as i32);
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_indexed_args(env, count, start, base)
+        })
+    })
 }
 pub(in crate::d3d11::glue) fn draw_indexed_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     count: u32,
     start: u32,
     base: i32,
@@ -165,10 +173,16 @@ pub(in crate::d3d11::glue) fn draw_indexed_args(
     render(env, true, DrawRange::direct(count, start, 1, 0, base)?)
 }
 pub(in crate::d3d11::glue) fn draw_instanced(env: &mut Env<'_>) -> Result<(), Error> {
-    draw_instanced_args(env, env.arg(1), env.arg(2), env.arg(3), env.arg(4))
+    let (context, vertices, instances, start_vertex, start_instance) =
+        (env.arg(0), env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_instanced_args(env, vertices, instances, start_vertex, start_instance)
+        })
+    })
 }
 pub(in crate::d3d11::glue) fn draw_instanced_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     vertices: u32,
     instances: u32,
     start_vertex: u32,
@@ -181,17 +195,29 @@ pub(in crate::d3d11::glue) fn draw_instanced_args(
     )
 }
 pub(in crate::d3d11::glue) fn draw_indexed_instanced(env: &mut Env<'_>) -> Result<(), Error> {
-    draw_indexed_instanced_args(
-        env,
+    let (context, count, instances, start_index, base_vertex, start_instance) = (
+        env.arg(0),
         env.arg(1),
         env.arg(2),
         env.arg(3),
         env.arg(4) as i32,
         env.arg(5),
-    )
+    );
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_indexed_instanced_args(
+                env,
+                count,
+                instances,
+                start_index,
+                base_vertex,
+                start_instance,
+            )
+        })
+    })
 }
 pub(in crate::d3d11::glue) fn draw_indexed_instanced_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     count: u32,
     instances: u32,
     start_index: u32,
@@ -206,10 +232,13 @@ pub(in crate::d3d11::glue) fn draw_indexed_instanced_args(
 }
 
 pub(in crate::d3d11::glue) fn draw_indirect(env: &mut Env<'_>) -> Result<(), Error> {
-    draw_indirect_args(env, env.arg(1), env.arg(2))
+    let (context, pointer, offset) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| draw_indirect_args(env, pointer, offset))
+    })
 }
 pub(in crate::d3d11::glue) fn draw_indirect_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     offset: u32,
 ) -> Result<(), Error> {
@@ -220,10 +249,15 @@ pub(in crate::d3d11::glue) fn draw_indirect_args(
     render(env, false, DrawRange::Indirect(args, resource, None))
 }
 pub(in crate::d3d11::glue) fn draw_indexed_indirect(env: &mut Env<'_>) -> Result<(), Error> {
-    draw_indexed_indirect_args(env, env.arg(1), env.arg(2))
+    let (context, pointer, offset) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            draw_indexed_indirect_args(env, pointer, offset)
+        })
+    })
 }
 pub(in crate::d3d11::glue) fn draw_indexed_indirect_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     offset: u32,
 ) -> Result<(), Error> {
@@ -235,6 +269,11 @@ pub(in crate::d3d11::glue) fn draw_indexed_indirect_args(
 }
 
 pub(in crate::d3d11::glue) fn draw_auto(env: &mut Env<'_>) -> Result<(), Error> {
+    let context = env.arg(0);
+    env.with_service_env(|env| context::with_context(env, context, draw_auto_args))
+}
+
+pub(in crate::d3d11::glue) fn draw_auto_args(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
@@ -284,7 +323,7 @@ pub(in crate::d3d11::glue) fn draw_auto(env: &mut Env<'_>) -> Result<(), Error> 
 }
 
 fn indirect(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     offset: u32,
     length: u32,
@@ -314,7 +353,7 @@ fn indirect(
 }
 
 fn bound_shader<'a>(
-    env: &'a Env<'_>,
+    env: &'a ServiceEnv<'_>,
     snapshot: &'a Snapshot,
     stage: Stage,
 ) -> Option<&'a crate::d3d11::desc::Shader> {
@@ -325,8 +364,8 @@ fn bound_shader<'a>(
         .or_else(|| context::owned(env, group.shader).and_then(Object::shader))
 }
 
-fn pipeline<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a PipelineState> {
-    table(env).get(&env.sys.objects, pointer)?.pipeline()
+fn pipeline<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a PipelineState> {
+    table(env).get(&env.services.objects, pointer)?.pipeline()
 }
 
 #[derive(Default)]
@@ -381,7 +420,7 @@ fn indexed_vertices(bytes: &[u8], stride: usize, base_vertex: i32, strip: bool) 
 }
 
 fn ensure_index(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     state: &Snapshot,
     args: &mut DrawRange,
     strip: bool,
@@ -476,19 +515,19 @@ fn ensure_index(
     })
 }
 
-fn captures_shadow(env: &Env<'_>, pointer: u32, desc: Resource) -> bool {
+fn captures_shadow(env: &ServiceEnv<'_>, pointer: u32, desc: Resource) -> bool {
     desc.usage() == Usage::Dynamic && !context::owned(env, pointer).unwrap().dynamic_shadow_stale()
 }
 
 fn capture_shadow(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     pointer: u32,
     resource: ResourceKey,
     range: Range<u32>,
 ) -> Result<CapturedWindow, Error> {
     let shadow = context::owned(env, pointer).unwrap().shadow();
     let revision = shadow.capture_revision();
-    let address = shadow.pointer() + range.start;
+    let address = shadow.pointer() + u64::from(range.start);
     let size = range.end - range.start;
     let key = (resource, range);
     let mut cache = device_state(env)?.captures.borrow_mut();
@@ -506,10 +545,9 @@ fn capture_shadow(
         exec.count_capture_reuse();
         Ok(window.clone())
     } else {
+        let mem = env.vm.mem();
         let window = exec.gpu.capture_window(size, |bytes| {
-            env.cpu
-                .read(address, bytes)
-                .map_err(|_| Error::InvalidArgument)
+            mem.read(address, bytes).map_err(|_| Error::InvalidArgument)
         })?;
         #[cfg(feature = "d3d9-counters")]
         exec.count_capture_bytes(u64::from(size));
@@ -521,7 +559,7 @@ fn capture_shadow(
 }
 
 fn capture_buffer(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     range: Range<u32>,
     capture: &mut IaCapture,
@@ -578,14 +616,14 @@ fn vertex_capture(
 }
 
 fn capture_texture(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     desc: Resource,
     texture: Texture,
 ) -> Result<Backing, Error> {
     let table = table(env);
     let write = key(env, pointer, 0);
-    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+    let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
     let current = object.backing().unwrap().clone();
     let storage = object.mapping().unwrap();
     let base = storage.pointer();
@@ -596,7 +634,8 @@ fn capture_texture(
     let row = width.div_ceil(u32::from(format.alignment[0])) * u32::from(format.aligned_unit_bytes);
     // A discard map may rewrite identical texels. Include row padding in
     // the identity so a pitched shadow needs no packing on a hit.
-    let shadow = env.cpu.shared_bytes(
+    let mem = env.vm.mem();
+    let shadow = mem.shared_bytes(
         layout.slice(base, 0),
         (layout.depth_pitch() * depth) as usize,
     );
@@ -613,9 +652,9 @@ fn capture_texture(
         packed = vec![0; (row * rows * depth) as usize];
         for (index, output) in packed.chunks_mut(row as usize).enumerate() {
             let index = index as u32;
-            let address = layout.slice(base, index / rows) + (index % rows) * layout.row_pitch();
-            env.cpu
-                .read(address, output)
+            let address = layout.slice(base, index / rows)
+                + u64::from(index % rows) * u64::from(layout.row_pitch());
+            mem.read(address, output)
                 .map_err(|_| Error::InvalidArgument)?;
         }
         &packed
@@ -647,7 +686,7 @@ fn capture_texture(
 }
 
 fn slots_for(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     snapshot: &Snapshot,
     stage: Stage,
     (reflection, locations, counters): (&Reflection, &[BindingLocation], &[(u32, u32)]),
@@ -894,7 +933,7 @@ fn bindings(translation: &Translation) -> (&Reflection, &[BindingLocation], &[(u
     )
 }
 
-fn sampler_description(env: &Env<'_>, pointer: u32) -> D3D11_SAMPLER_DESC {
+fn sampler_description(env: &ServiceEnv<'_>, pointer: u32) -> D3D11_SAMPLER_DESC {
     match pipeline(env, pointer) {
         Some(PipelineState::Sampler(desc)) => *desc,
         _ => D3D11_SAMPLER_DESC {
@@ -930,7 +969,7 @@ struct ViewOptions {
 
 impl ShaderViews {
     fn new(
-        env: &Env<'_>,
+        env: &ServiceEnv<'_>,
         snapshot: &Snapshot,
         stage: Stage,
         reflection: &Reflection,
@@ -1014,7 +1053,7 @@ impl ShaderViews {
         Ok(views)
     }
 
-    fn writes(&self, env: &Env<'_>, writes: &mut Vec<(ResourceKey, bool)>) {
+    fn writes(&self, env: &ServiceEnv<'_>, writes: &mut Vec<(ResourceKey, bool)>) {
         writes.extend(
             self.writable
                 .iter()
@@ -1055,7 +1094,12 @@ struct Sampling {
 }
 
 impl Sampling {
-    fn new(env: &Env<'_>, snapshot: &Snapshot, stage: Stage, reflection: &Reflection) -> Self {
+    fn new(
+        env: &ServiceEnv<'_>,
+        snapshot: &Snapshot,
+        stage: Stage,
+        reflection: &Reflection,
+    ) -> Self {
         use crate::dxgi::formats::{Channel, Interpretation};
         let gpu_caps = caps(env.ext).unwrap();
         let mut state = Self::default();
@@ -1464,7 +1508,7 @@ fn depth_stencil(
     }
 }
 
-fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), Error> {
+fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Result<(), Error> {
     if null_device(env)?
         || matches!(&args, DrawRange::Direct { vertices, instances, .. } if vertices.is_empty() || instances.is_empty())
     {
@@ -2642,7 +2686,7 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
     )?;
     // The recorder has no affine map for a D3D11 draw's samples.
     let draw = adv_machine::text_records::MoveKind::Draw;
-    crate::text::drew(env, draw, scissor, &writes, &reads, |_| None);
+    crate::text::drew_service(env, draw, scissor, &writes, &reads, |_| None);
     Ok(())
 }
 
@@ -2668,7 +2712,7 @@ pub(super) fn attachment_layer(
 }
 
 fn read_indirect_draw(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     arguments: &BufferRange,
     indexed: bool,
 ) -> Result<DrawRange, Error> {
@@ -2714,7 +2758,7 @@ fn resolve_indirect_bounds(
 }
 
 fn indirect_bounds(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     snapshot: &Snapshot,
     fetches: &[VertexFetch],
     index_extent: Option<u32>,
@@ -2765,10 +2809,13 @@ fn shader_error(error: crate::shader::ir::Error) -> Error {
 }
 
 pub(in crate::d3d11::glue) fn dispatch(env: &mut Env<'_>) -> Result<(), Error> {
-    dispatch_args(env, env.arg(1), env.arg(2), env.arg(3))
+    let (context, x, y, z) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| dispatch_args(env, x, y, z))
+    })
 }
 pub(in crate::d3d11::glue) fn dispatch_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     x: u32,
     y: u32,
     z: u32,
@@ -2776,10 +2823,15 @@ pub(in crate::d3d11::glue) fn dispatch_args(
     compute(env, DispatchArguments::Direct([x, y, z]), None)
 }
 pub(in crate::d3d11::glue) fn dispatch_indirect(env: &mut Env<'_>) -> Result<(), Error> {
-    dispatch_indirect_args(env, env.arg(1), env.arg(2))
+    let (context, pointer, offset) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            dispatch_indirect_args(env, pointer, offset)
+        })
+    })
 }
 pub(in crate::d3d11::glue) fn dispatch_indirect_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     offset: u32,
 ) -> Result<(), Error> {
@@ -2791,7 +2843,7 @@ pub(in crate::d3d11::glue) fn dispatch_indirect_args(
 }
 
 fn compute(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     arguments: DispatchArguments,
     indirect_read: Option<ResourceKey>,
 ) -> Result<(), Error> {

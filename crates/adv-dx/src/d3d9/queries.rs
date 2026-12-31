@@ -20,8 +20,8 @@ pub(super) struct Query {
     submission: Option<u64>,
     value: u64,
 }
-fn query_object<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Query> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
+fn query_object<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a Query> {
+    match com(env).get::<Payload>(&env.services.objects, pointer.into())? {
         Payload::Query(q) => Some(q),
         _ => None,
     }
@@ -57,7 +57,7 @@ unknown!(
     "IDirect3DQuery9::Release"
 );
 pub(super) fn create_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     kind: i32,
     want_object: bool,
@@ -66,7 +66,7 @@ pub(super) fn create_op(
         return Err(INVALID);
     }
     if !matches!(kind, 8..=12) {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::CreateQuery",
             &format!("unsupported query type {kind}"),
@@ -77,10 +77,10 @@ pub(super) fn create_op(
         return Ok(0);
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     if com(env)
-        .add_ref_identity(&mut env.sys.objects, owner)
+        .add_ref_identity(&mut env.services.objects, owner)
         .is_none()
     {
         return Err(OUT_OF_MEMORY);
@@ -97,7 +97,7 @@ pub(super) fn create_op(
             value: u64::from(kind == 8),
         }),
     ) else {
-        let _ = com(env).release_identity(&mut env.sys.objects, owner);
+        let _ = com(env).release_identity(&mut env.services.objects, owner);
         return Err(OUT_OF_MEMORY);
     };
     Ok(pointer)
@@ -107,18 +107,19 @@ fn create(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, output: GuestPtr<u32
     if !output.is_null() && output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let pointer = match create_op(env, this.addr(), kind, !output.is_null()) {
-        Ok(0) => return 0,
-        Ok(pointer) => pointer,
-        Err(code) => return code,
-    };
+    let pointer =
+        match env.with_service_env(|env| create_op(env, this.addr(), kind, !output.is_null())) {
+            Ok(0) => return 0,
+            Ok(pointer) => pointer,
+            Err(code) => return code,
+        };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
 }
-pub(super) fn get_device_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+pub(super) fn get_device_op(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, u32> {
     let Some(q) = query_object(env, this) else {
         return Err(INVALID);
     };
@@ -126,29 +127,37 @@ pub(super) fn get_device_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
 }
 #[win32(d3d9, name = "IDirect3DQuery9::GetDevice", level = implement)]
 fn get_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some(q) = query_object(env, this.addr()) else {
-        return INVALID;
-    };
-    child_device(env, q.device, output)
+    env.with_service_env(|env| {
+        let Some(q) = query_object(env, this.addr()) else {
+            return INVALID;
+        };
+        child_device(env, q.device, output)
+    })
+}
+pub(super) fn get_type_op(env: &ServiceEnv<'_>, this: u32) -> i32 {
+    query_object(env, this).map_or(0, |q| q.kind)
 }
 #[win32(d3d9, name = "IDirect3DQuery9::GetType", level = implement)]
 pub(super) fn get_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
-    query_object(env, this.addr()).map_or(0, |q| q.kind)
+    env.with_service_env(|env| get_type_op(env, this.addr()))
+}
+pub(super) fn data_size_op(env: &ServiceEnv<'_>, this: u32) -> u32 {
+    query_object(env, this).map_or(0, |q| size(q.kind))
 }
 #[win32(d3d9, name = "IDirect3DQuery9::GetDataSize", level = implement)]
 pub(super) fn data_size(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    query_object(env, this.addr()).map_or(0, |q| size(q.kind))
+    env.with_service_env(|env| data_size_op(env, this.addr()))
 }
-#[win32(d3d9, name = "IDirect3DQuery9::Issue", level = implement)]
-pub(super) fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
-    let Some(q) = query_object(env, this.addr()) else {
+pub(super) fn issue_op(env: &mut ServiceEnv<'_>, this: u32, flags: u32) -> u32 {
+    let Some(q) = query_object(env, this) else {
         return INVALID;
     };
     let (owner, kind, begin) = (q.device, q.kind, q.begin);
     if flags != 1 && !(flags == 2 && matches!(kind, 9 | 11)) {
         return INVALID;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, owner)
+    else {
         return INVALID;
     };
     let pixels = if kind == 9 {
@@ -177,7 +186,7 @@ pub(super) fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
         _ => unreachable!(),
     };
     let Some(Payload::Query(q)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
         unreachable!()
     };
@@ -186,16 +195,21 @@ pub(super) fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
     q.value = value;
     0
 }
-pub(super) fn destroy(env: &mut Env<'_>, q: Query) {
+#[win32(d3d9, name = "IDirect3DQuery9::Issue", level = implement)]
+pub(super) fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
+    env.with_service_env(|env| issue_op(env, this.addr(), flags))
+}
+pub(super) fn destroy(env: &mut ServiceEnv<'_>, q: Query) {
     if q.kind == 9
         && q.begin.is_some()
-        && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, q.device)
+        && let Some(Payload::Device(d)) =
+            com(env).get_identity_mut(&mut env.services.objects, q.device)
     {
         d.queries.active -= 1;
     }
 }
 pub(super) fn get_data_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     bytes: u32,
     has_output: bool,
@@ -213,7 +227,7 @@ pub(super) fn get_data_op(
         return Err(1);
     }
     if let Some(submission) = submission {
-        let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
             return Err(INVALID);
         };
         if d.gpu_lost || d.needs_reset {
@@ -228,12 +242,13 @@ pub(super) fn get_data_op(
                 Err(Error::Busy) => return Err(1),
                 Err(error) => {
                     return Err(match gpu_error(error) {
-                        Outcome::Return(code) => code,
+                        ServiceOutcome::Return(code) => code,
                         _ => unreachable!(),
                     });
                 }
             }
-            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+            let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner)
+            else {
                 unreachable!()
             };
             if d.queries.submitted < submission {
@@ -252,7 +267,7 @@ pub(super) fn get_data_op(
             Err(_) => return Err(DEVICE_LOST),
         }
         if let Some(Payload::Query(q)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+            com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
         {
             q.submission = None;
         }
@@ -272,7 +287,8 @@ fn get_data(
     {
         return INVALID;
     }
-    match get_data_op(env, this.addr(), bytes, !output.is_null(), flags) {
+    match env.with_service_env(|env| get_data_op(env, this.addr(), bytes, !output.is_null(), flags))
+    {
         Ok(Some(value)) => env
             .cpu
             .write(output.addr(), &value.to_le_bytes()[..bytes as usize])

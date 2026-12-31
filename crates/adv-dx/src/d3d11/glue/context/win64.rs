@@ -1,12 +1,10 @@
 //! Microsoft x64 entries for `ID3D11DeviceContext2`.
 use super::super::win64::{
-    Interfaces, Mapping, Output, add_ref, array, check_write, get_private, interfaces, optional,
+    Interfaces, Output, add_ref, array, check_write, get_private, interfaces, optional,
     output_array, query, read, reference_array, related, release, retire64, set_private,
     set_private_interface, write,
 };
 use super::{bindings, *};
-#[cfg(feature = "gpu")]
-use crate::win64::beside_storage;
 use crate::win64::{Call, Entry, Interface, entries};
 use adv_abi::guest::GuestPtr64;
 use adv_abi::types::D3D11_BOX;
@@ -191,8 +189,8 @@ entries!(pub(in crate::d3d11::glue) fn method {
 pub(in crate::d3d11::glue) type Words = GuestPtr64<u32>;
 
 /// The outcome of a binding, or of failing to decode one.
-fn settle(result: Result<Outcome, Error>) -> Outcome {
-    result.unwrap_or_else(|error| Outcome::Return(error.hresult()))
+fn settle(result: Result<ServiceOutcome, Error>) -> ServiceOutcome {
+    result.unwrap_or_else(|error| ServiceOutcome::Return(error.hresult()))
 }
 
 /// Settle that `context` is one, before anything its caller points to is read.
@@ -205,29 +203,32 @@ fn optional_array(call: &mut Call<'_>, at: Words, count: u32) -> Result<Option<V
     (!at.is_null()).then(|| array(call, at, count)).transpose()
 }
 
-fn no_effect(_: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
-    Outcome::Return(0)
+fn no_effect(_: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(0)
 }
 
-fn invalid_tile_operation(_: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
-    Outcome::Return(Error::InvalidArgument.hresult())
+fn invalid_tile_operation(_: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(Error::InvalidArgument.hresult())
 }
 
-pub(in crate::d3d11::glue) fn clear(call: &mut Call<'_>, (context,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn clear(
+    call: &mut Call<'_>,
+    (context,): (Interface,),
+) -> ServiceOutcome {
     bindings::clear(&mut call.env(), context.0)
 }
 
 pub(in crate::d3d11::glue) fn set_layout(
     call: &mut Call<'_>,
     (context, layout): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     bindings::set_input_layout(&mut call.env(), context.0, layout.0)
 }
 
 pub(in crate::d3d11::glue) fn get_layout(
     call: &mut Call<'_>,
     (context, out): (Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let layout = bindings::groups(&call.env(), context.0)?.ia.layout;
         reference_array(call, out, &[layout])
@@ -244,7 +245,7 @@ pub(in crate::d3d11::glue) fn set_vertices(
         Words,
         Words,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         range(first, count, STREAMS)?;
@@ -274,7 +275,7 @@ pub(in crate::d3d11::glue) fn set_vertices(
 pub(in crate::d3d11::glue) fn get_vertices(
     call: &mut Call<'_>,
     (context, first, count, buffers, strides, offsets): (Interface, u32, u32, Output, Words, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, STREAMS)?;
         let (refs, strides_data, offsets_data): (Vec<_>, Vec<_>, Vec<_>) = {
@@ -295,7 +296,7 @@ pub(in crate::d3d11::glue) fn get_vertices(
 pub(in crate::d3d11::glue) fn set_index(
     call: &mut Call<'_>,
     (context, buffer, format, offset): (Interface, Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let indices = IndexBuffer {
         buffer: buffer.0,
         format,
@@ -307,7 +308,7 @@ pub(in crate::d3d11::glue) fn set_index(
 pub(in crate::d3d11::glue) fn get_index(
     call: &mut Call<'_>,
     (context, buffer, format, offset): (Interface, Output, Words, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let index = bindings::groups(&call.env(), context.0)?.ia.indices;
         reference_array(call, buffer, &[index.buffer])?;
@@ -319,14 +320,14 @@ pub(in crate::d3d11::glue) fn get_index(
 pub(in crate::d3d11::glue) fn set_topology(
     call: &mut Call<'_>,
     (context, topology): (Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call(bindings::set_topology(&mut call.env(), context.0, topology))
 }
 
 pub(in crate::d3d11::glue) fn get_topology(
     call: &mut Call<'_>,
     (context, out): (Interface, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let topology = bindings::groups(&call.env(), context.0)?.ia.topology;
         write(call, out, topology)
@@ -338,7 +339,7 @@ pub(in crate::d3d11::glue) fn set_shader(
     call: &mut Call<'_>,
     stage: Stage,
     (context, shader, instances, count): (Interface, Interface, Interfaces, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         let new = bindings::stage_shader(&call.env(), context.0, stage, shader.0)?;
         if count > 256 {
@@ -358,7 +359,7 @@ pub(in crate::d3d11::glue) fn get_shader(
     call: &mut Call<'_>,
     stage: Stage,
     (context, out, instances, count): (Interface, Output, Output, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let stage = bindings::groups(&call.env(), context.0)?.stages[stage as usize].clone();
         reference_array(call, out, &[stage.shader])?;
@@ -378,7 +379,7 @@ pub(in crate::d3d11::glue) fn set_constants(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, buffers): (Interface, u32, u32, Interfaces),
-) -> Outcome {
+) -> ServiceOutcome {
     let null = Words::default();
     set_constants1(call, stage, (context, first, count, buffers, null, null))
 }
@@ -395,7 +396,7 @@ fn set_constants1(
         Words,
         Words,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         range(first, count, CONSTANTS)?;
@@ -426,7 +427,7 @@ pub(in crate::d3d11::glue) fn get_constants(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, buffers): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let null = Words::default();
     get_constants1(call, stage, (context, first, count, buffers, null, null))
 }
@@ -435,7 +436,7 @@ fn get_constants1(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, buffers, starts, sizes): (Interface, u32, u32, Output, Words, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, CONSTANTS)?;
         let (refs, first_data, sizes_data): (Vec<_>, Vec<_>, Vec<_>) = {
@@ -458,7 +459,7 @@ pub(in crate::d3d11::glue) fn set_samplers(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, samplers): (Interface, u32, u32, Interfaces),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         range(first, count, SAMPLERS)?;
@@ -478,7 +479,7 @@ pub(in crate::d3d11::glue) fn get_samplers(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, out): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, SAMPLERS)?;
         let samplers = bindings::groups(&call.env(), context.0)?.stages[stage as usize].samplers
@@ -526,7 +527,7 @@ pub(in crate::d3d11::glue) fn set_srvs(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, pointers): (Interface, u32, u32, Interfaces),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         let slots = range(first, count, SRVS)?;
@@ -539,7 +540,7 @@ pub(in crate::d3d11::glue) fn get_srvs(
     call: &mut Call<'_>,
     stage: Stage,
     (context, first, count, out): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, SRVS)?;
         view_outputs(call, context, slots, out, |index| {
@@ -570,7 +571,7 @@ fn reset_counters(
 fn set_compute_uavs(
     call: &mut Call<'_>,
     (context, first, count, pointers, counters): (Interface, u32, u32, Interfaces, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         let length = bindings::compute_uav_slots(&call.env(), context.0)?;
         let slots = range(first, count, UAVS)?;
@@ -587,7 +588,7 @@ fn set_compute_uavs(
 fn get_compute_uavs(
     call: &mut Call<'_>,
     (context, first, count, out): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let slots = range(first, count, UAVS)?;
         view_outputs(call, context, slots, out, ViewSlot::cs_uav)
@@ -612,7 +613,7 @@ fn target_views(
 pub(in crate::d3d11::glue) fn set_targets(
     call: &mut Call<'_>,
     (context, count, targets, depth): (Interface, u32, Interfaces, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         let binds = target_views(call, count, targets, depth)?;
@@ -638,7 +639,7 @@ fn target_outputs(
 pub(in crate::d3d11::glue) fn get_targets(
     call: &mut Call<'_>,
     (context, count, out, depth): (Interface, u32, Output, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call(target_outputs(call, context, count, out, depth))
 }
 
@@ -656,7 +657,7 @@ fn set_targets_and_uavs(
         Interfaces,
         Words,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         let mut binds = if count == u32::MAX {
@@ -686,7 +687,7 @@ fn get_targets_and_uavs(
         u32,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         target_outputs(call, context, count, out, depth)?;
         let slots = range(first, uavs, UAVS)?;
@@ -697,14 +698,14 @@ fn get_targets_and_uavs(
 pub(in crate::d3d11::glue) fn set_rasterizer(
     call: &mut Call<'_>,
     (context, state): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     bindings::set_rasterizer(&mut call.env(), context.0, state.0)
 }
 
 pub(in crate::d3d11::glue) fn get_rasterizer(
     call: &mut Call<'_>,
     (context, out): (Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let state = bindings::groups(&call.env(), context.0)?.rs.state;
         reference_array(call, out, &[state])
@@ -714,7 +715,7 @@ pub(in crate::d3d11::glue) fn get_rasterizer(
 pub(in crate::d3d11::glue) fn set_viewports(
     call: &mut Call<'_>,
     (context, count, viewports): (Interface, u32, GuestPtr64<D3D11_VIEWPORT>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, context)?;
         range(0, count, VIEWPORTS)?;
@@ -727,7 +728,7 @@ pub(in crate::d3d11::glue) fn set_viewports(
 pub(in crate::d3d11::glue) fn set_scissors(
     call: &mut Call<'_>,
     (context, count, scissors): (Interface, u32, GuestPtr64<RECT>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, context)?;
         range(0, count, VIEWPORTS)?;
@@ -756,7 +757,7 @@ fn counted_output<T: Pod>(
 fn get_viewports(
     call: &mut Call<'_>,
     (context, count, out): (Interface, Words, GuestPtr64<D3D11_VIEWPORT>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let rs = bindings::groups(&call.env(), context.0)?.rs.clone();
         counted_output(call, count, out, &rs.viewports[..rs.viewport_count])
@@ -766,7 +767,7 @@ fn get_viewports(
 pub(in crate::d3d11::glue) fn get_scissors(
     call: &mut Call<'_>,
     (context, count, out): (Interface, Words, GuestPtr64<RECT>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let rs = bindings::groups(&call.env(), context.0)?.rs.clone();
         counted_output(call, count, out, &rs.scissors[..rs.scissor_count])
@@ -776,7 +777,7 @@ pub(in crate::d3d11::glue) fn get_scissors(
 pub(in crate::d3d11::glue) fn set_blend(
     call: &mut Call<'_>,
     (context, blend, factor, mask): (Interface, Interface, GuestPtr64<[f32; 4]>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         let factor = if factor.is_null() {
@@ -792,7 +793,7 @@ pub(in crate::d3d11::glue) fn set_blend(
 pub(in crate::d3d11::glue) fn get_blend(
     call: &mut Call<'_>,
     (context, out, factor, mask): (Interface, Output, GuestPtr64<[f32; 4]>, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let om = bindings::groups(&call.env(), context.0)?.om.clone();
         reference_array(call, out, &[om.blend])?;
@@ -804,14 +805,14 @@ pub(in crate::d3d11::glue) fn get_blend(
 pub(in crate::d3d11::glue) fn set_depth(
     call: &mut Call<'_>,
     (context, state, reference): (Interface, Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     bindings::set_depth_stencil(&mut call.env(), context.0, state.0, reference)
 }
 
 pub(in crate::d3d11::glue) fn get_depth(
     call: &mut Call<'_>,
     (context, out, reference): (Interface, Output, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let om = bindings::groups(&call.env(), context.0)?.om.clone();
         reference_array(call, out, &[om.depth_stencil])?;
@@ -822,14 +823,14 @@ pub(in crate::d3d11::glue) fn get_depth(
 pub(in crate::d3d11::glue) fn set_predication(
     call: &mut Call<'_>,
     (context, predicate, value): (Interface, Interface, i32),
-) -> Outcome {
+) -> ServiceOutcome {
     bindings::set_predication(&mut call.env(), context.0, predicate.0, value != 0)
 }
 
 pub(in crate::d3d11::glue) fn get_predication(
     call: &mut Call<'_>,
     (context, out, value): (Interface, Output, GuestPtr64<i32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let predication = *bindings::groups(&call.env(), context.0)?.predication;
         reference_array(call, out, &[predication.predicate])?;
@@ -840,7 +841,7 @@ pub(in crate::d3d11::glue) fn get_predication(
 pub(in crate::d3d11::glue) fn set_stream_output(
     call: &mut Call<'_>,
     (context, count, targets, offsets): (Interface, u32, Interfaces, Words),
-) -> Outcome {
+) -> ServiceOutcome {
     settle((|| {
         admit(call, context)?;
         range(0, count, STREAM_OUTPUTS)?;
@@ -858,7 +859,7 @@ pub(in crate::d3d11::glue) fn set_stream_output(
 pub(in crate::d3d11::glue) fn get_stream_output(
     call: &mut Call<'_>,
     (context, count, out): (Interface, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let slots = range(0, count, STREAM_OUTPUTS)?;
         let buffers = bindings::groups(&call.env(), context.0)?.so.buffers;
@@ -869,7 +870,7 @@ pub(in crate::d3d11::glue) fn get_stream_output(
 fn set_min_lod(
     call: &mut Call<'_>,
     (context, resource, lod): (Interface, Interface, f32),
-) -> Outcome {
+) -> ServiceOutcome {
     let env = &mut call.env();
     #[cfg(feature = "gpu")]
     if is_recording(env, context.0) {
@@ -877,7 +878,6 @@ fn set_min_lod(
             env,
             context.0,
             "set_min_lod",
-            "ID3D11DeviceContext2::SetResourceMinLOD",
             vec![context.0, resource.0, lod.to_bits()],
             Vec::new(),
         ));
@@ -885,22 +885,25 @@ fn set_min_lod(
     super::call(bindings::set_min_lod(env, context.0, resource.0, lod))
 }
 
-fn get_min_lod(call: &mut Call<'_>, (context, resource): (Interface, Interface)) -> Outcome {
+fn get_min_lod(call: &mut Call<'_>, (context, resource): (Interface, Interface)) -> ServiceOutcome {
     let lod = bindings::owned(&call.env(), context.0, resource.0)
         .and_then(Object::min_lod)
         .unwrap_or_default();
-    Outcome::ReturnF32(lod)
+    call.return_f32(lod)
 }
 
-fn get_type(call: &mut Call<'_>, (context,): (Interface,)) -> Outcome {
-    Outcome::Return(u32::from(is_recording(&call.env(), context.0)))
+fn get_type(call: &mut Call<'_>, (context,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(u32::from(is_recording(&call.env(), context.0)))
 }
 
-fn get_context_flags(call: &mut Call<'_>, (context,): (Interface,)) -> Outcome {
-    Outcome::Return(deferred::current(&call.env(), context.0).map_or(0, |list| list.flags))
+fn get_context_flags(call: &mut Call<'_>, (context,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(deferred::current(&call.env(), context.0).map_or(0, |list| list.flags))
 }
 
-fn finish_list(call: &mut Call<'_>, (context, restore, out): (Interface, i32, Output)) -> Outcome {
+fn finish_list(
+    call: &mut Call<'_>,
+    (context, restore, out): (Interface, i32, Output),
+) -> ServiceOutcome {
     let mut released = Release::default();
     let result = (|| {
         optional(call, out, 0u64)?;
@@ -925,35 +928,33 @@ fn finish_list(call: &mut Call<'_>, (context, restore, out): (Interface, i32, Ou
 fn execute_list(
     call: &mut Call<'_>,
     (context, list, restore): (Interface, Interface, i32),
-) -> Outcome {
+) -> ServiceOutcome {
     let valid = bindings::owned(&call.env(), context.0, list.0)
         .and_then(Object::command_list)
         .is_some();
     if !valid {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     #[cfg(feature = "gpu")]
     {
-        let replayed = beside_storage(call, |env| {
-            with_context(env, context.0, |env| {
-                deferred::replay(env, context.0, list.0)
-            })
+        let replayed = with_context(&mut call.env(), context.0, |env| {
+            deferred::replay(env, context.0, list.0)
         });
         if let Err(error) = replayed {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
     }
     if restore == 0 {
         bindings::clear(&mut call.env(), context.0)
     } else {
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 fn swap_state(
     call: &mut Call<'_>,
     (context, next, out): (Interface, Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let mut released = Release::default();
     let result = (|| {
         if next.0 == 0 {
@@ -983,50 +984,44 @@ fn map_resource(
         u32,
         GuestPtr64<MappedSubresource64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         if bindings::owned(&call.env(), context.0, resource.0).is_none() {
             return Err(Error::InvalidArgument);
         }
         check_write(call, out)?;
-        let mapped =
-            Mapping::context(context.0, resource.0, subresource).map_with(call, mode, |env| {
-                if is_recording(env, context.0) {
-                    #[cfg(feature = "gpu")]
-                    {
-                        let mapped = deferred::map_resource(
-                            env,
-                            context.0,
-                            resource.0,
-                            subresource,
-                            mode,
-                            flags,
-                        )?;
-                        #[cfg(feature = "d3d9-counters")]
-                        gpu::count_map(env.ext, false);
-                        Ok(mapped)
-                    }
-                    #[cfg(not(feature = "gpu"))]
-                    Err(Error::InvalidArgument)
-                } else {
-                    #[cfg(feature = "gpu")]
-                    {
-                        with_context(env, context.0, |env| {
-                            map_subresource(env, resource.0, subresource, mode, flags)
+        let mapped = {
+            let env = &mut call.env();
+            if is_recording(env, context.0) {
+                #[cfg(feature = "gpu")]
+                {
+                    deferred::map_resource(env, context.0, resource.0, subresource, mode, flags)
+                        .inspect(|_| {
+                            #[cfg(feature = "d3d9-counters")]
+                            gpu::count_map(env.ext, false);
                         })
-                    }
-                    #[cfg(not(feature = "gpu"))]
-                    map_subresource(env, resource.0, subresource, mode, flags)
                 }
-            });
+                #[cfg(not(feature = "gpu"))]
+                Err(Error::InvalidArgument)
+            } else {
+                #[cfg(feature = "gpu")]
+                {
+                    with_context(env, context.0, |env| {
+                        map_subresource(env, resource.0, subresource, mode, flags)
+                    })
+                }
+                #[cfg(not(feature = "gpu"))]
+                map_subresource(env, resource.0, subresource, mode, flags)
+            }
+        };
         match mapped {
-            Ok((data, row_pitch, depth_pitch)) => write(
+            Ok(mapped) => write(
                 call,
                 out,
                 MappedSubresource64 {
-                    data,
-                    row_pitch,
-                    depth_pitch,
+                    data: mapped.data,
+                    row_pitch: mapped.row_pitch,
+                    depth_pitch: mapped.depth_pitch,
                 },
             ),
             Err(Error::Object(ObjectError::Exhausted)) => {
@@ -1049,103 +1044,94 @@ fn map_resource(
 fn unmap_resource(
     call: &mut Call<'_>,
     (context, resource, subresource): (Interface, Interface, u32),
-) -> Outcome {
-    Mapping::context(context.0, resource.0, subresource).unmap_with(call, |env| {
-        #[cfg(feature = "gpu")]
-        {
-            super::call(if is_recording(env, context.0) {
-                deferred::unmap_resource(env, context.0, resource.0, subresource)
-            } else {
-                with_context(env, context.0, |env| {
-                    gpu::unmap_buffer(env, resource.0, subresource)
-                })
+) -> ServiceOutcome {
+    #[cfg(feature = "gpu")]
+    {
+        let env = &mut call.env();
+        super::call(if is_recording(env, context.0) {
+            deferred::unmap_resource(env, context.0, resource.0, subresource)
+        } else {
+            with_context(env, context.0, |env| {
+                gpu::unmap_buffer(env, resource.0, subresource)
             })
-        }
-        #[cfg(not(feature = "gpu"))]
-        {
-            let _ = env;
-            Outcome::Return(0)
-        }
-    })
+        })
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (call, context, resource, subresource);
+        ServiceOutcome::Return(0)
+    }
 }
 
-/// Run an immediate GPU operation with `context` active (and mirror storage in
-/// sight if anything is lent), or record it onto a deferred context.
+/// Run an immediate GPU operation with `context` active, or record it onto a deferred context.
 #[cfg(feature = "gpu")]
 fn gpu_op(
     call: &mut Call<'_>,
     context: Interface,
-    method: &str,
-    binding: &str,
+    method: &'static str,
     recorded_args: impl FnOnce() -> (Vec<u32>, Vec<(usize, Vec<u8>)>),
-    immediate: impl FnOnce(&mut Env<'_>) -> Result<(), Error>,
-) -> Outcome {
+    immediate: impl FnOnce(&mut ServiceEnv<'_>) -> Result<(), Error>,
+) -> ServiceOutcome {
     if is_recording(&call.env(), context.0) {
         let (args, data) = recorded_args();
         return super::call(deferred::record_args(
             &mut call.env(),
             context.0,
             method,
-            binding,
             args,
             data,
         ));
     }
-    super::call(beside_storage(call, |env| {
-        with_context(env, context.0, immediate)
-    }))
+    super::call(with_context(&mut call.env(), context.0, immediate))
 }
 
 pub(in crate::d3d11::glue) fn draw(
     call: &mut Call<'_>,
     (context, vertices, start): (Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw",
-        "ID3D11DeviceContext2::Draw",
         || (vec![context.0, vertices, start], Vec::new()),
         |env| gpu::draw_args(env, vertices, start),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, vertices, start);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn draw_indexed(
     call: &mut Call<'_>,
     (context, count, start, base): (Interface, u32, u32, i32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw_indexed",
-        "ID3D11DeviceContext2::DrawIndexed",
         || (vec![context.0, count, start, base as u32], Vec::new()),
         |env| gpu::draw_indexed_args(env, count, start, base),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, count, start, base);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn draw_instanced(
     call: &mut Call<'_>,
     (context, vertices, instances, start_v, start_i): (Interface, u32, u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw_instanced",
-        "ID3D11DeviceContext2::DrawInstanced",
         || {
             (
                 vec![context.0, vertices, instances, start_v, start_i],
@@ -1157,20 +1143,19 @@ pub(in crate::d3d11::glue) fn draw_instanced(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, vertices, instances, start_v, start_i);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn draw_indexed_instanced(
     call: &mut Call<'_>,
     (context, count, instances, start_i, base_v, start_inst): (Interface, u32, u32, u32, i32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw_indexed_instanced",
-        "ID3D11DeviceContext2::DrawIndexedInstanced",
         || {
             (
                 vec![
@@ -1189,121 +1174,118 @@ pub(in crate::d3d11::glue) fn draw_indexed_instanced(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, count, instances, start_i, base_v, start_inst);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
-pub(in crate::d3d11::glue) fn draw_auto(call: &mut Call<'_>, (context,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn draw_auto(
+    call: &mut Call<'_>,
+    (context,): (Interface,),
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw_auto",
-        "ID3D11DeviceContext2::DrawAuto",
         || (vec![context.0], Vec::new()),
-        gpu::draw_auto,
+        gpu::draw_auto_args,
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 fn draw_indirect(
     call: &mut Call<'_>,
     (context, buffer, offset): (Interface, Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw_indirect",
-        "ID3D11DeviceContext2::DrawInstancedIndirect",
         || (vec![context.0, buffer.0, offset], Vec::new()),
         |env| gpu::draw_indirect_args(env, buffer.0, offset),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, buffer, offset);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 fn draw_indexed_indirect(
     call: &mut Call<'_>,
     (context, buffer, offset): (Interface, Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "draw_indexed_indirect",
-        "ID3D11DeviceContext2::DrawIndexedInstancedIndirect",
         || (vec![context.0, buffer.0, offset], Vec::new()),
         |env| gpu::draw_indexed_indirect_args(env, buffer.0, offset),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, buffer, offset);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
-fn dispatch(call: &mut Call<'_>, (context, x, y, z): (Interface, u32, u32, u32)) -> Outcome {
+fn dispatch(call: &mut Call<'_>, (context, x, y, z): (Interface, u32, u32, u32)) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "dispatch",
-        "ID3D11DeviceContext2::Dispatch",
         || (vec![context.0, x, y, z], Vec::new()),
         |env| gpu::dispatch_args(env, x, y, z),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, x, y, z);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 fn dispatch_indirect(
     call: &mut Call<'_>,
     (context, buffer, offset): (Interface, Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "dispatch_indirect",
-        "ID3D11DeviceContext2::DispatchIndirect",
         || (vec![context.0, buffer.0, offset], Vec::new()),
         |env| gpu::dispatch_indirect_args(env, buffer.0, offset),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, buffer, offset);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn copy_resource(
     call: &mut Call<'_>,
     (context, dst, src): (Interface, Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "copy_resource",
-        "ID3D11DeviceContext2::CopyResource",
         || (vec![context.0, dst.0, src.0], Vec::new()),
         |env| gpu::copy_resource_args(env, dst.0, src.0),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, dst, src);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
@@ -1321,21 +1303,20 @@ pub(in crate::d3d11::glue) fn copy_region(
         u32,
         GuestPtr64<D3D11_BOX>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
         if let Err(error) = admit(call, context) {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
         let area = match (!area.is_null()).then(|| read(call, area)).transpose() {
             Ok(area) => area,
-            Err(error) => return Outcome::Return(error.hresult()),
+            Err(error) => return ServiceOutcome::Return(error.hresult()),
         };
         gpu_op(
             call,
             context,
             "copy_region",
-            "ID3D11DeviceContext2::CopySubresourceRegion",
             || {
                 let mut data = Vec::new();
                 if let Some(area) = area {
@@ -1352,48 +1333,46 @@ pub(in crate::d3d11::glue) fn copy_region(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, dst, dst_sub, x, y, z, src, src_sub, area);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 fn copy_structure_count(
     call: &mut Call<'_>,
     (context, dst, offset, view): (Interface, Interface, u32, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "copy_structure_count",
-        "ID3D11DeviceContext2::CopyStructureCount",
         || (vec![context.0, dst.0, offset, view.0], Vec::new()),
         |env| gpu::copy_structure_count_args(env, dst.0, offset, view.0),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, dst, offset, view);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn clear_color(
     call: &mut Call<'_>,
     (context, view, value): (Interface, Interface, GuestPtr64<[f32; 4]>),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
         if let Err(error) = admit(call, context) {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
         let value = match read(call, value) {
             Ok(value) => value,
-            Err(error) => return Outcome::Return(error.hresult()),
+            Err(error) => return ServiceOutcome::Return(error.hresult()),
         };
         gpu_op(
             call,
             context,
             "clear_color",
-            "ID3D11DeviceContext2::ClearRenderTargetView",
             || {
                 (
                     vec![context.0, view.0, 0],
@@ -1406,7 +1385,7 @@ pub(in crate::d3d11::glue) fn clear_color(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, view, value);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
@@ -1414,32 +1393,25 @@ fn clear_uav(
     call: &mut Call<'_>,
     integer: bool,
     (context, view, value): (Interface, Interface, GuestPtr64<[u32; 4]>),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
         if let Err(error) = admit(call, context) {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
         let value = match read(call, value) {
             Ok(value) => value,
-            Err(error) => return Outcome::Return(error.hresult()),
+            Err(error) => return ServiceOutcome::Return(error.hresult()),
         };
-        let (method, binding) = if integer {
-            (
-                "clear_uav_uint",
-                "ID3D11DeviceContext2::ClearUnorderedAccessViewUint",
-            )
+        let method = if integer {
+            "clear_uav_uint"
         } else {
-            (
-                "clear_uav_float",
-                "ID3D11DeviceContext2::ClearUnorderedAccessViewFloat",
-            )
+            "clear_uav_float"
         };
         gpu_op(
             call,
             context,
             method,
-            binding,
             || {
                 (
                     vec![context.0, view.0, 0],
@@ -1452,20 +1424,19 @@ fn clear_uav(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, integer, context, view, value);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn clear_depth(
     call: &mut Call<'_>,
     (context, view, flags, depth, stencil): (Interface, Interface, u32, f32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "clear_depth",
-        "ID3D11DeviceContext2::ClearDepthStencilView",
         || {
             (
                 vec![context.0, view.0, flags, depth.to_bits(), stencil & 255],
@@ -1477,7 +1448,7 @@ pub(in crate::d3d11::glue) fn clear_depth(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, view, flags, depth, stencil);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
@@ -1490,11 +1461,11 @@ fn clear_view(
         GuestPtr64<RECT>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
         if let Err(error) = admit(call, context) {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
         let decoded: Result<_, Error> = (|| {
             let value = read(call, value)?;
@@ -1507,13 +1478,12 @@ fn clear_view(
         })();
         let (value, rects) = match decoded {
             Ok(decoded) => decoded,
-            Err(error) => return Outcome::Return(error.hresult()),
+            Err(error) => return ServiceOutcome::Return(error.hresult()),
         };
         gpu_op(
             call,
             context,
             "clear_view",
-            "ID3D11DeviceContext2::ClearView",
             || {
                 let mut data = vec![(2, bytemuck::bytes_of(&value).to_vec())];
                 if !rects.is_empty() {
@@ -1527,40 +1497,38 @@ fn clear_view(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, view, value, rects, count);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn generate_mips(
     call: &mut Call<'_>,
     (context, view): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "generate_mips",
-        "ID3D11DeviceContext2::GenerateMips",
         || (vec![context.0, view.0], Vec::new()),
         |env| gpu::generate_mips_args(env, view.0),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, view);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn resolve(
     call: &mut Call<'_>,
     (context, dst, dst_sub, src, src_sub, format): (Interface, Interface, u32, Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "resolve",
-        "ID3D11DeviceContext2::ResolveSubresource",
         || {
             (
                 vec![context.0, dst.0, dst_sub, src.0, src_sub, format],
@@ -1572,73 +1540,73 @@ pub(in crate::d3d11::glue) fn resolve(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, dst, dst_sub, src, src_sub, format);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
-pub(in crate::d3d11::glue) fn flush(call: &mut Call<'_>, (context,): (Interface,)) -> Outcome {
+pub(in crate::d3d11::glue) fn flush(
+    call: &mut Call<'_>,
+    (context,): (Interface,),
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "flush",
-        "ID3D11DeviceContext2::Flush",
         || (vec![context.0], Vec::new()),
-        gpu::flush,
+        gpu::flush_args,
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn begin_query(
     call: &mut Call<'_>,
     (context, query_obj): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "begin_query",
-        "ID3D11DeviceContext2::Begin",
         || (vec![context.0, query_obj.0], Vec::new()),
         |env| gpu::begin_query_args(env, query_obj.0),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, query_obj);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn end_query(
     call: &mut Call<'_>,
     (context, query_obj): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return gpu_op(
         call,
         context,
         "end_query",
-        "ID3D11DeviceContext2::End",
         || (vec![context.0, query_obj.0], Vec::new()),
         |env| gpu::end_query_args(env, query_obj.0),
     );
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, query_obj);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 pub(in crate::d3d11::glue) fn get_data(
     call: &mut Call<'_>,
     (context, query_obj, out, size, flags): (Interface, Interface, GuestPtr64<u8>, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if is_recording(&call.env(), context.0) {
-        return Outcome::Return(Error::InvalidArgument.hresult());
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
     }
     #[cfg(feature = "gpu")]
     {
@@ -1656,7 +1624,7 @@ pub(in crate::d3d11::glue) fn get_data(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, context, query_obj, out, size, flags);
-        Outcome::Return(1)
+        ServiceOutcome::Return(1)
     }
 }
 
@@ -1674,7 +1642,7 @@ type UpdateCall = (
 
 /// An update reads the caller's rows, and nothing between them, into the one
 /// packed copy the upload takes or a deferred context keeps.
-fn update(call: &mut Call<'_>, arguments: UpdateCall) -> Outcome {
+fn update(call: &mut Call<'_>, arguments: UpdateCall) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
         let (context, resource, subresource, area, data, row_pitch, slice_pitch) = arguments;
@@ -1688,21 +1656,14 @@ fn update(call: &mut Call<'_>, arguments: UpdateCall) -> Outcome {
             let layout = update.layout();
             let bytes = packed(call, data, layout, (row_pitch, slice_pitch))?;
             let env = &mut call.env();
-            // Records name memory in Win32 terms, which not every address has.
-            let source = match crate::win64::named(env, data.addr()) {
-                u32::MAX => data.narrow().map(|data| data.addr()),
-                mapped => Some(mapped),
-            };
             if is_recording(env, context.0) {
-                let source = source.unwrap_or(0);
-                let pixels = (layout, bytes);
-                return deferred::record_update(env, context.0, target, area, source, pixels);
+                return deferred::record_update(env, context.0, target, area, bytes);
             }
-            gpu::upload(env, update, gpu::Pixels::Packed(bytes))?;
-            if let Some(source) = source
-                && crate::text::on(env)
-            {
-                update.note(env, source, row_pitch);
+            with_context(env, context.0, |env| {
+                gpu::upload(env, update, gpu::Pixels::Packed(bytes))
+            })?;
+            if crate::text::on_ext(env.ext) {
+                update.note(env, data.addr(), row_pitch);
             }
             Ok(())
         })())
@@ -1710,19 +1671,19 @@ fn update(call: &mut Call<'_>, arguments: UpdateCall) -> Outcome {
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, arguments);
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 /// The same update of a Direct3D 10 device, which is its own context.
-fn update_10(call: &mut Call<'_>, mut arguments: UpdateCall) -> Outcome {
+fn update_10(call: &mut Call<'_>, mut arguments: UpdateCall) -> ServiceOutcome {
     match d3d10::active_context(&call.env(), arguments.0.0) {
         Ok(Some(context)) => {
             arguments.0 = Interface(context);
             update(call, arguments)
         }
-        Ok(None) => Outcome::Return(0),
-        Err(error) => Outcome::Return(error.hresult()),
+        Ok(None) => ServiceOutcome::Return(0),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 

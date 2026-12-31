@@ -75,7 +75,7 @@ fn deferred_buffers_preserve_caps_and_use_the_shared_software_voice_lifecycle() 
         .get::<Sound>()
         .buffer(&m.sys.objects, b)
         .unwrap()
-        .storage_addr();
+        .storage_addr() as u32;
     m.cpu.write(bytes, &[192; 100]).unwrap();
     for (priority, flags, expected) in [(0, 2, INVALID_CALL), (0, 6, INVALID), (3, 0, 0), (3, 4, 0)]
     {

@@ -20,7 +20,7 @@ pub(super) struct Buffer {
     pub pointer: u32,
     pub device: Id,
     pub kind: Kind,
-    pub storage: u32,
+    pub storage: u64,
     pub len: u32,
     pub usage: u32,
     pub pool: i32,
@@ -116,33 +116,35 @@ unknown!(
     "IDirect3DIndexBuffer9::AddRef",
     "IDirect3DIndexBuffer9::Release"
 );
-pub(super) fn buffer<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Buffer> {
-    match com(env).get::<Payload>(&env.sys.objects, pointer.into())? {
+pub(super) fn buffer<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a Buffer> {
+    match com(env).get::<Payload>(&env.services.objects, pointer.into())? {
         Payload::Buffer(buffer) => Some(buffer),
         _ => None,
     }
 }
 /// End a lock whose caller never got its address.
-pub(super) fn drop_lock(env: &mut Env<'_>, pointer: u32) {
-    if let Some(Payload::Buffer(buffer)) = com(env).get_mut(&mut env.sys.objects, pointer.into()) {
+pub(super) fn drop_lock(env: &mut ServiceEnv<'_>, pointer: u32) {
+    if let Some(Payload::Buffer(buffer)) =
+        com(env).get_mut(&mut env.services.objects, pointer.into())
+    {
         buffer.locks = buffer.locks.saturating_sub(1);
     }
 }
-pub(super) fn parent_on_last_public_release(env: &Env<'_>, pointer: u32) -> Option<Id> {
+pub(super) fn parent_on_last_public_release(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
     let buffer = buffer(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
-    (com(env).references(&env.sys.objects, id)? == 1).then_some(buffer.device)
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    (com(env).references(&env.services.objects, id)? == 1).then_some(buffer.device)
 }
-pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Option<Id> {
+pub(super) fn parent_on_first_public_retain(env: &ServiceEnv<'_>, pointer: u32) -> Option<Id> {
     let buffer = buffer(env, pointer)?;
-    let id = com(env).identity::<Payload>(&env.sys.objects, pointer.into())?;
-    (com(env).references(&env.sys.objects, id)? == 0).then_some(buffer.device)
+    let id = com(env).identity::<Payload>(&env.services.objects, pointer.into())?;
+    (com(env).references(&env.services.objects, id)? == 0).then_some(buffer.device)
 }
-pub(super) fn destroy(env: &mut Env<'_>, buffer: Buffer) {
+pub(super) fn destroy(env: &mut ServiceEnv<'_>, buffer: Buffer) {
     resources::destroy_common(env, buffer.common);
-    free(env, buffer.storage);
+    free_storage(env, buffer.storage);
 }
-pub(super) fn release_bindings(env: &mut Env<'_>, bindings: Bindings) {
+pub(super) fn release_bindings(env: &mut ServiceEnv<'_>, bindings: Bindings) {
     for id in bindings
         .streams
         .into_iter()
@@ -150,14 +152,14 @@ pub(super) fn release_bindings(env: &mut Env<'_>, bindings: Bindings) {
         .chain(bindings.indices)
         .chain(bindings.declaration)
     {
-        if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id) {
+        if let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id) {
             super::destroy(env, dead);
         }
     }
 }
 
 pub(super) fn create_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     len: u32,
     usage: u32,
@@ -168,7 +170,7 @@ pub(super) fn create_op(
     shared: bool,
 ) -> Result<u32, u32> {
     let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .filter(|_| super::device(env, this).is_some())
     else {
         return Err(INVALID);
@@ -189,14 +191,14 @@ pub(super) fn create_op(
     if kind == Kind::Index && !matches!(format, 101 | 102) {
         return Err(INVALID);
     }
-    let Some(storage) = alloc(env, len) else {
+    let Some(storage) = alloc_storage(env, len) else {
         return Err(OUT_OF_MEMORY);
     };
     if com(env)
-        .add_ref_identity(&mut env.sys.objects, device)
+        .add_ref_identity(&mut env.services.objects, device)
         .is_none()
     {
-        free(env, storage);
+        free_storage(env, storage);
         return Err(OUT_OF_MEMORY);
     }
     let (interface, iid) = if kind == Kind::Vertex {
@@ -218,11 +220,12 @@ pub(super) fn create_op(
         common: resources::Common::default(),
     };
     let Some((pointer, id)) = object(env, interface, iid, Payload::Buffer(payload)) else {
-        free(env, storage);
-        let _ = com(env).release_identity(&mut env.sys.objects, device);
+        free_storage(env, storage);
+        let _ = com(env).release_identity(&mut env.services.objects, device);
         return Err(OUT_OF_MEMORY);
     };
-    if let Some(Payload::Buffer(buffer)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+    if let Some(Payload::Buffer(buffer)) = com(env).get_identity_mut(&mut env.services.objects, id)
+    {
         buffer.pointer = pointer;
     }
     if !register_base(env, id, resources::IID_RESOURCE, pointer) {
@@ -247,22 +250,24 @@ fn create(
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let pointer = match create_op(
-        env,
-        this,
-        len,
-        usage,
-        pool,
-        format,
-        fvf,
-        kind,
-        !shared.is_null(),
-    ) {
+    let pointer = match env.with_service_env(|env| {
+        create_op(
+            env,
+            this,
+            len,
+            usage,
+            pool,
+            format,
+            fvf,
+            kind,
+            !shared.is_null(),
+        )
+    }) {
         Ok(pointer) => pointer,
         Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
@@ -315,7 +320,7 @@ pub(super) fn create_index(
         shared,
     )
 }
-pub(super) fn vertex_desc_value(env: &Env<'_>, this: u32) -> Option<D3DVERTEXBUFFER_DESC> {
+pub(super) fn vertex_desc_value(env: &ServiceEnv<'_>, this: u32) -> Option<D3DVERTEXBUFFER_DESC> {
     let b = buffer(env, this).filter(|b| b.kind == Kind::Vertex)?;
     Some(D3DVERTEXBUFFER_DESC {
         Format: b.format as u32,
@@ -326,7 +331,7 @@ pub(super) fn vertex_desc_value(env: &Env<'_>, this: u32) -> Option<D3DVERTEXBUF
         FVF: b.fvf,
     })
 }
-pub(super) fn index_desc_value(env: &Env<'_>, this: u32) -> Option<D3DINDEXBUFFER_DESC> {
+pub(super) fn index_desc_value(env: &ServiceEnv<'_>, this: u32) -> Option<D3DINDEXBUFFER_DESC> {
     let b = buffer(env, this).filter(|b| b.kind == Kind::Index)?;
     Some(D3DINDEXBUFFER_DESC {
         Format: b.format as u32,
@@ -342,27 +347,27 @@ fn vertex_desc(
     this: GuestPtr<()>,
     output: GuestPtr<D3DVERTEXBUFFER_DESC>,
 ) -> u32 {
-    let Some(desc) = vertex_desc_value(env, this.addr()) else {
+    let Some(desc) = env.with_service_env(|env| vertex_desc_value(env, this.addr())) else {
         return INVALID;
     };
     output.write(env.cpu, desc).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9,name="IDirect3DIndexBuffer9::GetDesc",level=implement)]
 fn index_desc(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DINDEXBUFFER_DESC>) -> u32 {
-    let Some(desc) = index_desc_value(env, this.addr()) else {
+    let Some(desc) = env.with_service_env(|env| index_desc_value(env, this.addr())) else {
         return INVALID;
     };
     output.write(env.cpu, desc).map_or(INVALID, |()| 0)
 }
 
 pub(super) fn lock_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     kind: Kind,
     offset: u32,
     size: u32,
     flags: u32,
-) -> Result<(u32, u32, u32), u32> {
+) -> Result<(u64, u64, u32), u32> {
     let Some(b) = buffer(env, this).filter(|b| b.kind == kind) else {
         return Err(INVALID);
     };
@@ -381,10 +386,11 @@ pub(super) fn lock_op(
         return Err(OUT_OF_MEMORY);
     };
     let storage = b.storage;
-    let Some(pointer) = storage.checked_add(offset) else {
+    let Some(pointer) = storage.checked_add(u64::from(offset)) else {
         return Err(INVALID);
     };
-    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+    let Some(Payload::Buffer(b)) =
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
         return Err(INVALID);
     };
@@ -405,18 +411,20 @@ fn lock(
     if adv_abi::guest::check_range(env.cpu, output.addr(), 4, Prot::WRITE).is_err() {
         return INVALID;
     }
-    let (_, pointer, _) = match lock_op(env, this, kind, offset, size, flags) {
-        Ok(locked) => locked,
-        Err(code) => return code,
-    };
-    if output.write(env.cpu, pointer).is_err() {
-        drop_lock(env, this);
+    let (_, pointer, _) =
+        match env.with_service_env(|env| lock_op(env, this, kind, offset, size, flags)) {
+            Ok(locked) => locked,
+            Err(code) => return code,
+        };
+    if output.write(env.cpu, pointer as u32).is_err() {
+        env.with_service_env(|env| drop_lock(env, this));
         return INVALID;
     }
     0
 }
-pub(super) fn unlock(env: &mut Env<'_>, this: u32, kind: Kind) -> u32 {
-    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+pub(super) fn unlock(env: &mut ServiceEnv<'_>, this: u32, kind: Kind) -> u32 {
+    let Some(Payload::Buffer(b)) =
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
         return INVALID;
     };
@@ -450,11 +458,11 @@ fn index_lock(
 }
 #[win32(d3d9,name="IDirect3DVertexBuffer9::Unlock",level=implement)]
 fn vertex_unlock(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    unlock(env, this.addr(), Kind::Vertex)
+    env.with_service_env(|env| unlock(env, this.addr(), Kind::Vertex))
 }
 #[win32(d3d9,name="IDirect3DIndexBuffer9::Unlock",level=implement)]
 fn index_unlock(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    unlock(env, this.addr(), Kind::Index)
+    env.with_service_env(|env| unlock(env, this.addr(), Kind::Index))
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetStreamSource",level=state)]
@@ -466,20 +474,31 @@ pub(super) fn set_stream(
     offset: u32,
     stride: u32,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    env.with_service_env(|env| {
+        set_stream_op(env, this.addr(), stream, pointer.addr(), offset, stride)
+    })
+}
+pub(super) fn set_stream_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    stream: u32,
+    pointer: u32,
+    offset: u32,
+    stride: u32,
+) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     let Some(old) = d.hot.borrow().buffers.streams.get(stream as usize).copied() else {
         return INVALID;
     };
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
-    let new = if pointer.is_null() {
+    let new = if pointer == 0 {
         None
     } else {
-        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
-        else {
+        let Some(new) = com(env).identity::<Payload>(&env.services.objects, pointer.into()) else {
             return INVALID;
         };
         Some(new)
@@ -491,7 +510,7 @@ pub(super) fn set_stream(
         return 0;
     }
     let (new_ptr, new_len) = if let Some(new) = new {
-        let Some(Payload::Buffer(b)) = com(env).get_identity(&env.sys.objects, new) else {
+        let Some(Payload::Buffer(b)) = com(env).get_identity(&env.services.objects, new) else {
             return INVALID;
         };
         if b.kind != Kind::Vertex || b.device != device || offset > b.len || stride > 2048 {
@@ -511,11 +530,12 @@ pub(super) fn set_stream(
         return result;
     }
     if new != old.buffer
-        && new.is_some_and(|id| !com(env).retain_internal(&mut env.sys.objects, id))
+        && new.is_some_and(|id| !com(env).retain_internal(&mut env.services.objects, id))
     {
         return OUT_OF_MEMORY;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) else {
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, device)
+    else {
         return INVALID;
     };
     {
@@ -531,14 +551,14 @@ pub(super) fn set_stream(
     }
     if new != old.buffer
         && let Some(id) = old.buffer
-        && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)
+        && let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id)
     {
         super::destroy(env, dead);
     }
     0
 }
 pub(super) fn get_stream_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     stream: u32,
 ) -> Result<(u32, u32, u32), u32> {
@@ -552,7 +572,7 @@ pub(super) fn get_stream_op(
         return Err(INVALID);
     };
     let pointer = match s.buffer {
-        Some(id) => match com(env).get_identity(&env.sys.objects, id) {
+        Some(id) => match com(env).get_identity(&env.services.objects, id) {
             Some(Payload::Buffer(b)) => b.pointer,
             _ => return Err(INVALID),
         },
@@ -578,10 +598,11 @@ pub(super) fn get_stream(
     {
         return INVALID;
     }
-    let (pointer, off, strd) = match get_stream_op(env, this.addr(), stream) {
-        Ok(values) => values,
-        Err(code) => return code,
-    };
+    let (pointer, off, strd) =
+        match env.with_service_env(|env| get_stream_op(env, this.addr(), stream)) {
+            Ok(values) => values,
+            Err(code) => return code,
+        };
     if output
         .write(env.cpu, pointer)
         .and_then(|()| offset.write(env.cpu, off))
@@ -589,7 +610,7 @@ pub(super) fn get_stream(
         .is_err()
     {
         if pointer != 0 {
-            release(env, pointer);
+            env.with_service_env(|env| release(env, pointer));
         }
         return INVALID;
     }
@@ -613,13 +634,21 @@ pub(super) fn set_stream_freq(
     stream: u32,
     setting: u32,
 ) -> u32 {
-    if device(env, this.addr()).is_none() {
+    env.with_service_env(|env| set_stream_freq_op(env, this.addr(), stream, setting))
+}
+pub(super) fn set_stream_freq_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    stream: u32,
+    setting: u32,
+) -> u32 {
+    if device(env, this).is_none() {
         return INVALID;
     }
     match check_stream_freq(stream, setting) {
         Err(code) => return code,
         Ok(false) => {
-            adv_abi::warn_unavailable(
+            adv_abi::warn_unavailable_service(
                 env,
                 "IDirect3DDevice9::SetStreamSourceFreq",
                 "stream divisors other than one are unavailable",
@@ -629,7 +658,7 @@ pub(super) fn set_stream_freq(
         Ok(true) => {}
     }
     let Some(Payload::Device(d)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
+        com(env).get_mut::<Payload>(&mut env.services.objects, this.into())
     else {
         return INVALID;
     };
@@ -644,6 +673,15 @@ pub(super) fn set_stream_freq(
     }
     0
 }
+pub(super) fn get_stream_freq_op(env: &ServiceEnv<'_>, this: u32, stream: u32) -> Option<u32> {
+    let d = device(env, this)?;
+    d.hot
+        .borrow()
+        .buffers
+        .frequencies
+        .get(stream as usize)
+        .copied()
+}
 #[win32(d3d9, name = "IDirect3DDevice9::GetStreamSourceFreq", level = implement)]
 fn get_stream_freq(
     env: &mut Env<'_>,
@@ -651,25 +689,23 @@ fn get_stream_freq(
     stream: u32,
     output: GuestPtr<u32>,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
-    };
-    let Some(&setting) = d.hot.borrow().buffers.frequencies.get(stream as usize) else {
+    let Some(setting) = env.with_service_env(|env| get_stream_freq_op(env, this.addr(), stream))
+    else {
         return INVALID;
     };
     output.write(env.cpu, setting).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetIndices",level=state)]
 pub(super) fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
-    set_indices_from(env, this, pointer, 0)
+    env.with_service_env(|env| set_indices_from(env, this.addr(), pointer.addr(), 0))
 }
 pub(super) fn set_indices_from(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    pointer: GuestPtr<()>,
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    pointer: u32,
     base: u32,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     let (old, old_base) = {
@@ -677,13 +713,12 @@ pub(super) fn set_indices_from(
         (hot.buffers.indices, hot.buffers.base_vertex)
     };
     let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
-    let new = if pointer.is_null() {
+    let new = if pointer == 0 {
         None
     } else {
-        let Some(new) = com(env).identity::<Payload>(&env.sys.objects, pointer.addr().into())
-        else {
+        let Some(new) = com(env).identity::<Payload>(&env.services.objects, pointer.into()) else {
             return INVALID;
         };
         Some(new)
@@ -692,7 +727,7 @@ pub(super) fn set_indices_from(
         return 0;
     }
     let new_ptr = match new {
-        Some(new) => match com(env).get_identity(&env.sys.objects, new) {
+        Some(new) => match com(env).get_identity(&env.services.objects, new) {
             Some(Payload::Buffer(b)) if b.kind == Kind::Index && b.device == device => b.pointer,
             _ => return INVALID,
         },
@@ -701,10 +736,12 @@ pub(super) fn set_indices_from(
     if let Some(result) = super::shaders::stateblocks::record_indices(env, device, new, base) {
         return result;
     }
-    if new != old && new.is_some_and(|id| !com(env).retain_internal(&mut env.sys.objects, id)) {
+    if new != old && new.is_some_and(|id| !com(env).retain_internal(&mut env.services.objects, id))
+    {
         return OUT_OF_MEMORY;
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) else {
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, device)
+    else {
         return INVALID;
     };
     {
@@ -716,18 +753,18 @@ pub(super) fn set_indices_from(
     }
     if new != old
         && let Some(id) = old
-        && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)
+        && let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id)
     {
         super::destroy(env, dead);
     }
     0
 }
-pub(super) fn get_indices_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+pub(super) fn get_indices_op(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, u32> {
     let Some(d) = device(env, this) else {
         return Err(INVALID);
     };
     let pointer = match d.hot.borrow().buffers.indices {
-        Some(id) => match com(env).get_identity(&env.sys.objects, id) {
+        Some(id) => match com(env).get_identity(&env.services.objects, id) {
             Some(Payload::Buffer(b)) => b.pointer,
             _ => return Err(INVALID),
         },
@@ -743,19 +780,19 @@ pub(super) fn get_indices(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPt
     if adv_abi::guest::check_range(env.cpu, output.addr(), 4, Prot::WRITE).is_err() {
         return INVALID;
     }
-    let pointer = match get_indices_op(env, this.addr()) {
+    let pointer = match env.with_service_env(|env| get_indices_op(env, this.addr())) {
         Ok(pointer) => pointer,
         Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
         if pointer != 0 {
-            release(env, pointer);
+            env.with_service_env(|env| release(env, pointer));
         }
         return INVALID;
     }
     0
 }
-pub(super) fn clear_up_bindings(env: &mut Env<'_>, this: u32, indexed: bool) {
+pub(super) fn clear_up_bindings(env: &mut ServiceEnv<'_>, this: u32, indexed: bool) {
     let Some(d) = device(env, this) else {
         return;
     };
@@ -763,8 +800,8 @@ pub(super) fn clear_up_bindings(env: &mut Env<'_>, this: u32, indexed: bool) {
     release_up_bindings(env, stream, indices);
 }
 
-pub(super) fn clear_up_bindings_of(env: &mut Env<'_>, owner: Id, indexed: bool) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+pub(super) fn clear_up_bindings_of(env: &mut ServiceEnv<'_>, owner: Id, indexed: bool) {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return;
     };
     let (stream, indices) = clear_up_hot(&d.hot, indexed);
@@ -808,20 +845,29 @@ pub(super) fn clear_up_hot(
     (stream, indices)
 }
 
-pub(super) fn release_up_bindings(env: &mut Env<'_>, stream: Option<Id>, indices: Option<Id>) {
+pub(super) fn release_up_bindings(
+    env: &mut ServiceEnv<'_>,
+    stream: Option<Id>,
+    indices: Option<Id>,
+) {
     if stream.is_none() && indices.is_none() {
         return;
     }
     for id in [stream, indices].into_iter().flatten() {
-        if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id) {
+        if let Some(Some(dead)) = com(env).release_internal(&mut env.services.objects, id) {
             super::destroy(env, dead);
         }
     }
 }
 
-fn submit(env: &mut Env<'_>, this: u32, draw: fixed::Draw, up: Option<bool>) -> Outcome {
+fn submit(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    draw: fixed::Draw,
+    up: Option<bool>,
+) -> ServiceOutcome {
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     if let Some(indexed) = up {
         clear_up_bindings(env, this, indexed);
@@ -836,14 +882,23 @@ pub(super) fn draw(
     start: u32,
     count: u32,
 ) -> Outcome {
+    crate::run_service_with(env, |env| draw_op(env, this.addr(), kind, start, count))
+}
+pub(super) fn draw_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    kind: i32,
+    start: u32,
+    count: u32,
+) -> ServiceOutcome {
     if count == 0 {
-        return Outcome::Return(
-            fixed::empty_draw(env, this.addr(), kind).map_or_else(|e| e, |()| 0),
+        return ServiceOutcome::Return(
+            fixed::empty_draw(env, this, kind).map_or_else(|e| e, |()| 0),
         );
     }
-    dirty::flush_bound(env, this.addr(), move |env| {
-        recording::bound(env, this.addr(), kind, count, start, |env| {
-            fixed::prepare_bound(env, this.addr(), kind, count, start, None)
+    dirty::flush_bound(env, this, move |env| {
+        recording::bound(env, this, kind, count, start, |env| {
+            fixed::prepare_bound(env, this, kind, count, start, None)
         })
     })
 }
@@ -896,8 +951,8 @@ pub(super) fn decode_indices_slice(
 }
 
 fn decode_indices(
-    env: &mut Env<'_>,
-    data: u32,
+    env: &mut ServiceEnv<'_>,
+    data: u64,
     format: i32,
     count: u32,
     minimum: u32,
@@ -910,13 +965,16 @@ fn decode_indices(
         _ => return Err(INVALID),
     };
     let bytes = count.checked_mul(width).ok_or(INVALID)?;
-    adv_abi::guest::check_range(env.cpu, data, bytes, Prot::READ).map_err(|_| INVALID)?;
+    env.vm
+        .mem()
+        .check_read(data, u64::from(bytes))
+        .map_err(|_| INVALID)?;
     let mut owned;
-    let raw = if let Some(raw) = env.cpu.shared_bytes(data, bytes as usize) {
+    let raw = if let Some(raw) = env.vm.mem().shared_bytes(data, bytes as usize) {
         raw
     } else {
         owned = vec![0; bytes as usize];
-        env.cpu.read(data, &mut owned).map_err(|_| INVALID)?;
+        env.vm.mem().read(data, &mut owned).map_err(|_| INVALID)?;
         &owned
     };
     decode_indices_slice(
@@ -939,33 +997,56 @@ pub(super) fn draw_indexed(
     start: u32,
     count: u32,
 ) -> Outcome {
-    if count == 0 {
-        return Outcome::Return(
-            fixed::empty_draw(env, this.addr(), kind).map_or_else(|e| e, |()| 0),
-        );
-    }
-    dirty::flush_bound(env, this.addr(), move |env| {
-        draw_indexed_body(env, this, kind, base, minimum, vertices, start, count)
+    crate::run_service_with(env, |env| {
+        draw_indexed_op(
+            env,
+            this.addr(),
+            kind,
+            base,
+            minimum,
+            vertices,
+            start,
+            count,
+        )
     })
 }
-#[allow(clippy::too_many_arguments)]
-fn draw_indexed_body(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+pub(super) fn draw_indexed_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     kind: i32,
     base: i32,
     minimum: u32,
     vertices: u32,
     start: u32,
     count: u32,
-) -> Outcome {
+) -> ServiceOutcome {
+    if count == 0 {
+        return ServiceOutcome::Return(
+            fixed::empty_draw(env, this, kind).map_or_else(|e| e, |()| 0),
+        );
+    }
+    dirty::flush_bound(env, this, move |env| {
+        draw_indexed_body(env, this, kind, base, minimum, vertices, start, count)
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_indexed_body(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    kind: i32,
+    base: i32,
+    minimum: u32,
+    vertices: u32,
+    start: u32,
+    count: u32,
+) -> ServiceOutcome {
     let result = (|| {
         if kind == 1 {
             return Err(INVALID);
         }
-        let d = device(env, this.addr()).ok_or(INVALID)?;
+        let d = device(env, this).ok_or(INVALID)?;
         let Some(Payload::Buffer(b)) = com(env).get_identity(
-            &env.sys.objects,
+            &env.services.objects,
             d.hot.borrow().buffers.indices.ok_or(INVALID)?,
         ) else {
             return Err(INVALID);
@@ -985,7 +1066,7 @@ fn draw_indexed_body(
         }
         let indices = decode_indices(
             env,
-            b.storage.checked_add(first).ok_or(INVALID)?,
+            b.storage.checked_add(u64::from(first)).ok_or(INVALID)?,
             b.format,
             length,
             minimum,
@@ -996,20 +1077,20 @@ fn draw_indexed_body(
     })();
     let indices = match result {
         Ok(indices) => indices,
-        Err(error) => return Outcome::Return(error),
+        Err(error) => return ServiceOutcome::Return(error),
     };
-    if super::programmable::active(env, this.addr())
-        || device(env, this.addr())
+    if super::programmable::active(env, this)
+        || device(env, this)
             .is_some_and(|d| d.hot.borrow().buffers.frequencies[0] & INDEXED_DATA != 0)
     {
-        return recording::indexed(env, this.addr(), (kind, count, &indices), |env| {
-            super::programmable::prepare(env, this.addr(), kind, count, None, Some(&indices), 0)
+        return recording::indexed(env, this, (kind, count, &indices), |env| {
+            super::programmable::prepare(env, this, kind, count, None, Some(&indices), 0)
         });
     }
-    let result = fixed::prepare_bound(env, this.addr(), kind, count, 0, Some(&indices));
+    let result = fixed::prepare_bound(env, this, kind, count, 0, Some(&indices));
     match result {
-        Ok(draw) => submit(env, this.addr(), draw, None),
-        Err(error) => Outcome::Return(error),
+        Ok(draw) => submit(env, this, draw, None),
+        Err(error) => ServiceOutcome::Return(error),
     }
 }
 #[win32(d3d9,name="IDirect3DDevice9::DrawIndexedPrimitiveUP",level=implement)]
@@ -1025,37 +1106,60 @@ fn draw_indexed_up(
     data: GuestPtr<u8>,
     stride: u32,
 ) -> Outcome {
-    if count == 0 {
-        if let Err(error) = fixed::empty_draw(env, this.addr(), kind) {
-            return Outcome::Return(error);
-        }
-        clear_up_bindings(env, this.addr(), true);
-        return Outcome::Return(0);
-    }
-    dirty::flush_bound(env, this.addr(), move |env| {
-        let indices = (|| {
-            if kind == 1 || data.is_null() {
-                return Err(INVALID);
-            }
-            let length = fixed::primitive_length(kind, count)?;
-            decode_indices(env, indices.addr(), format, length, minimum, vertices, 0)
-        })();
-        let indices = match indices {
-            Ok(indices) => indices,
-            Err(error) => return Outcome::Return(error),
-        };
-        recording::indexed_up(
+    crate::run_service_with(env, |env| {
+        draw_indexed_up_op(
             env,
             this.addr(),
-            (kind, count, &indices),
-            data.addr(),
+            kind,
+            minimum,
+            vertices,
+            count,
+            u64::from(indices.addr()),
+            format,
+            u64::from(data.addr()),
             stride,
-            |env| fixed::prepare(env, this.addr(), kind, count, data, stride, Some(&indices)),
         )
     })
 }
-pub(super) fn reset_bindings(env: &mut Env<'_>, device: Id) {
-    let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, device)
+pub(super) fn draw_indexed_up_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    kind: i32,
+    minimum: u32,
+    vertices: u32,
+    count: u32,
+    indices_addr: u64,
+    format: i32,
+    data: u64,
+    stride: u32,
+) -> ServiceOutcome {
+    if count == 0 {
+        if let Err(error) = fixed::empty_draw(env, this, kind) {
+            return ServiceOutcome::Return(error);
+        }
+        clear_up_bindings(env, this, true);
+        return ServiceOutcome::Return(0);
+    }
+    dirty::flush_bound(env, this, move |env| {
+        let indices = (|| {
+            if kind == 1 || data == 0 {
+                return Err(INVALID);
+            }
+            let length = fixed::primitive_length(kind, count)?;
+            decode_indices(env, indices_addr, format, length, minimum, vertices, 0)
+        })();
+        let indices = match indices {
+            Ok(indices) => indices,
+            Err(error) => return ServiceOutcome::Return(error),
+        };
+        recording::indexed_up(env, this, (kind, count, &indices), data, stride, |env| {
+            fixed::prepare(env, this, kind, count, data, stride, Some(&indices))
+        })
+    })
+}
+pub(super) fn reset_bindings(env: &mut ServiceEnv<'_>, device: Id) {
+    let Some(Payload::Device(device)) =
+        com(env).get_identity_mut(&mut env.services.objects, device)
     else {
         return;
     };
@@ -1069,14 +1173,14 @@ pub(super) fn reset_bindings(env: &mut Env<'_>, device: Id) {
     };
     release_bindings(env, bindings);
 }
-pub(super) fn has_outstanding_default(env: &Env<'_>, device: Id) -> bool {
+pub(super) fn has_outstanding_default(env: &ServiceEnv<'_>, device: Id) -> bool {
     let com = com(env);
-    let Some(Payload::Device(d)) = com.get_identity(&env.sys.objects, device) else {
+    let Some(Payload::Device(d)) = com.get_identity(&env.services.objects, device) else {
         return false;
     };
     d.hot.borrow().children.values().any(|&id| {
-        matches!(com.get_identity(&env.sys.objects, id),
+        matches!(com.get_identity(&env.services.objects, id),
             Some(Payload::Buffer(buffer)) if buffer.pool == 0
-                && com.references(&env.sys.objects, id).is_some_and(|n| n != 0))
+                && com.references(&env.services.objects, id).is_some_and(|n| n != 0))
     })
 }

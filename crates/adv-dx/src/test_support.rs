@@ -167,7 +167,6 @@ fn open(env: &mut Env<'_>) -> Outcome {
 
 #[cfg(feature = "gpu")]
 pub mod dc {
-    use super::*;
     use adv_dx::interop::MemoryDc;
     use std::collections::BTreeMap;
 
@@ -180,7 +179,7 @@ pub mod dc {
         MemoryDc {
             create: |env, surface, then| {
                 let mut bytes = vec![0; (surface.pitch * surface.height) as usize];
-                env.cpu.read(surface.pixels, &mut bytes).unwrap();
+                env.vm.mem().read(surface.pixels, &mut bytes).unwrap();
                 let state = env.ext.get_or_default::<State>();
                 state.next += 1;
                 let dc = state.next;
@@ -188,15 +187,16 @@ pub mod dc {
                 then(env, Ok(dc))
             },
             flush: |env, dc, surface, then| {
-                let bytes = &env.ext.get::<State>().pixels[&dc];
-                let result = if env.cpu.accessible(
+                let bytes = env.ext.get::<State>().pixels[&dc].clone();
+                let result = if env.vm.mem().accessible(
                     surface.pixels,
-                    bytes.len() as u32,
+                    bytes.len(),
                     adv_cpu::backend::Prot::WRITE,
                 ) {
-                    env.cpu
-                        .write(surface.pixels, bytes)
-                        .map_err(|error| error.to_string())
+                    env.vm
+                        .mem_mut()
+                        .write(surface.pixels, &bytes)
+                        .map_err(|error| format!("{error:?}"))
                 } else {
                     Err("DC writeback is not writable".into())
                 };
@@ -209,7 +209,7 @@ pub mod dc {
             discard,
         }
     }
-    fn discard(env: &mut Env<'_>, dc: u32) {
+    fn discard(env: &mut adv_machine::ServiceEnv<'_>, dc: u32) {
         env.ext.get_mut::<State>().pixels.remove(&dc).unwrap();
     }
 }

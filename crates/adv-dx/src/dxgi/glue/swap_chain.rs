@@ -48,7 +48,7 @@ pub(super) fn create(env: &mut Env<'_>, invocation: DeviceCall) -> Option<Outcom
     Some(match invocation.operation {
         CreateSwapChain => {
             let [device, desc, out, ..] = invocation.arguments;
-            call(|| create_legacy(env, factory, device, desc, out))
+            call(|| env.with_service_env(|senv| create_legacy(senv, factory, device, desc, out)))
         }
         CreateSwapChainForHwnd => {
             let [device, window, desc, fullscreen, _, out] = invocation.arguments;
@@ -60,17 +60,24 @@ pub(super) fn create(env: &mut Env<'_>, invocation: DeviceCall) -> Option<Outcom
                     read(env, fullscreen)?
                 };
                 let window = Destination::Window(window);
-                let pointer = chains::create(env, factory, device, window, desc, fullscreen)?;
+                let pointer = env.with_service_env(|senv| {
+                    chains::create(senv, factory, device, window, desc, fullscreen)
+                })?;
                 write(env, out, pointer)
             })
         }
-        CreateSwapChainForCoreWindow => Outcome::Return(chains::core_window(env).hresult()),
+        CreateSwapChainForCoreWindow => Outcome::Return(
+            env.with_service_env(|senv| chains::core_window(senv))
+                .hresult(),
+        ),
         CreateSwapChainForComposition => {
             let [device, desc, restrict, out, ..] = invocation.arguments;
             call(|| {
-                chains::admit_composition(env, device)?;
+                env.with_service_env(|senv| chains::admit_composition(senv, device))?;
                 let desc = read(env, desc)?;
-                let pointer = chains::create_composition(env, factory, device, restrict, desc)?;
+                let pointer = env.with_service_env(|senv| {
+                    chains::create_composition(senv, factory, device, restrict, desc)
+                })?;
                 write(env, out, pointer)
             })
         }
@@ -89,15 +96,15 @@ pub(super) fn create(env: &mut Env<'_>, invocation: DeviceCall) -> Option<Outcom
 }
 
 pub(super) fn create_legacy(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     factory: u32,
     device: u32,
     desc: u32,
     output: u32,
 ) -> Result<(), Error> {
-    let desc = read(env, desc)?;
+    let desc = read_service(env, desc)?;
     let pointer = chains::create_legacy(env, factory, device, desc)?;
-    write(env, output, pointer)
+    write_service(env, output, pointer)
 }
 
 fn device(env: &mut Env<'_>) -> Outcome {
@@ -110,7 +117,8 @@ fn buffer(env: &mut Env<'_>) -> Outcome {
 }
 
 fn present(env: &mut Env<'_>) -> Outcome {
-    chains::present(env, env.arg(0), env.arg(1), env.arg(2))
+    let (this, interval, flags) = (env.arg(0), env.arg(1), env.arg(2));
+    crate::run_service_with(env, |senv| chains::present(senv, this, interval, flags))
 }
 fn present1(env: &mut Env<'_>) -> Outcome {
     let params = read::<DXGI_PRESENT_PARAMETERS>(env, env.arg(3));
@@ -122,18 +130,20 @@ fn present1(env: &mut Env<'_>) -> Outcome {
 
 fn set_fullscreen(env: &mut Env<'_>) -> Outcome {
     let (this, full, target) = (env.arg(0), env.arg(1) != 0, env.arg(2));
-    call(|| chains::change_fullscreen(env, this, full, target))
+    call(|| env.with_service_env(|senv| chains::change_fullscreen(senv, this, full, target)))
 }
 
 fn fullscreen(env: &mut Env<'_>) -> Outcome {
     let (this, status, target) = (env.arg(0), env.arg(1), env.arg(2));
     call(|| {
-        let full = i32::from(chain(env, this)?.fullscreen.Windowed == 0);
+        let full = env.with_service_env(|senv| {
+            Ok::<_, Error>(i32::from(chain(senv, this)?.fullscreen.Windowed == 0))
+        })?;
         if status != 0 {
             write(env, status, full)?;
         }
         if target != 0 {
-            let pointer = chains::fullscreen_output(env, this)?;
+            let pointer = env.with_service_env(|senv| chains::fullscreen_output(senv, this))?;
             write(env, target, pointer)?;
         }
         Ok(())
@@ -142,26 +152,43 @@ fn fullscreen(env: &mut Env<'_>) -> Outcome {
 
 fn description(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chains::legacy_description(chain(env, this)?)))
+    call(|| {
+        let desc = env.with_service_env(|senv| {
+            Ok::<_, Error>(chains::legacy_description(chain(senv, this)?))
+        })?;
+        write(env, out, desc)
+    })
 }
 
 fn description1(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chain(env, this)?.description.desc()))
+    call(|| {
+        let desc =
+            env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.description.desc()))?;
+        write(env, out, desc)
+    })
 }
 fn fullscreen_description(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chain(env, this)?.fullscreen))
+    call(|| {
+        let desc = env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.fullscreen))?;
+        write(env, out, desc)
+    })
 }
 fn hwnd(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chains::hwnd(env, this)?))
+    call(|| {
+        let hwnd = env.with_service_env(|senv| chains::hwnd(senv, this))?;
+        write(env, out, hwnd)
+    })
 }
 fn core_window(env: &mut Env<'_>) -> Outcome {
-    let out = env.arg(2);
+    let (this, out) = (env.arg(0), env.arg(2));
     call(|| {
         write(env, out, 0u32)?;
-        if chain(env, env.arg(0))?.composition.is_some() {
+        let composition =
+            env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.composition.is_some()))?;
+        if composition {
             return Err(Error::InvalidCall);
         }
         Err(Error::NoInterface)
@@ -174,12 +201,14 @@ fn restrict_output(env: &mut Env<'_>) -> Outcome {
 
 fn resize_buffers(env: &mut Env<'_>) -> Outcome {
     let [this, buffers, width, height, format, flags] = std::array::from_fn(|i| env.arg(i as u32));
-    chains::resize_buffers(env, this, buffers, [width, height], format as i32, flags)
+    crate::run_service_with(env, |senv| {
+        chains::resize_buffers(senv, this, buffers, [width, height], format as i32, flags)
+    })
 }
 fn resize_target(env: &mut Env<'_>) -> Outcome {
     let this = env.arg(0);
     match read(env, env.arg(1)) {
-        Ok(mode) => chains::resize_target(env, this, mode),
+        Ok(mode) => crate::run_service_with(env, |senv| chains::resize_target(senv, this, mode)),
         Err(error) => Outcome::Return(error.hresult()),
     }
 }
@@ -190,41 +219,56 @@ fn containing_output(env: &mut Env<'_>) -> Outcome {
 
 fn statistics(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chains::statistics(env, this)?))
+    call(|| {
+        let stats = env.with_service_env(|senv| chains::statistics(senv, this))?;
+        write(env, out, stats)
+    })
 }
 fn present_count(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chain(env, this)?.queue.count))
+    call(|| {
+        let count = env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.queue.count))?;
+        write(env, out, count)
+    })
 }
 
 fn set_background(env: &mut Env<'_>) -> Outcome {
     let (this, raw) = (env.arg(0), read::<[f32; 4]>(env, env.arg(1)));
     call(|| {
-        chain_mut(env, this)?.background = raw?;
-        Ok(())
+        let raw = raw?;
+        env.with_service_env(|senv| {
+            chain_mut(senv, this)?.background = raw;
+            Ok(())
+        })
     })
 }
 fn background(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chain(env, this)?.background))
+    call(|| {
+        let bg = env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.background))?;
+        write(env, out, bg)
+    })
 }
 fn set_rotation(env: &mut Env<'_>) -> Outcome {
     let (this, rotation) = (env.arg(0), env.arg(1));
-    call(|| chains::set_rotation(env, this, rotation))
+    call(|| env.with_service_env(|senv| chains::set_rotation(senv, this, rotation)))
 }
 fn rotation(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chain(env, this)?.rotation))
+    call(|| {
+        let rot = env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.rotation))?;
+        write(env, out, rot)
+    })
 }
 
 fn set_source_size(env: &mut Env<'_>) -> Outcome {
     let (this, size) = (env.arg(0), [env.arg(1), env.arg(2)]);
-    call(|| chains::set_source_size(env, this, size))
+    call(|| env.with_service_env(|senv| chains::set_source_size(senv, this, size)))
 }
 fn source_size(env: &mut Env<'_>) -> Outcome {
     let (this, width, height) = (env.arg(0), env.arg(1), env.arg(2));
     call(|| {
-        let [w, h] = chain(env, this)?.source;
+        let [w, h] = env.with_service_env(|senv| Ok::<_, Error>(chain(senv, this)?.source))?;
         write(env, width, w)?;
         write(env, height, h)
     })
@@ -232,21 +276,31 @@ fn source_size(env: &mut Env<'_>) -> Outcome {
 
 fn set_latency(env: &mut Env<'_>) -> Outcome {
     let (this, latency) = (env.arg(0), env.arg(1));
-    call(|| chains::set_latency(env, this, latency))
+    call(|| env.with_service_env(|senv| chains::set_latency(senv, this, latency)))
 }
 fn latency(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chains::latency(env, this)?))
+    call(|| {
+        let lat = env.with_service_env(|senv| chains::latency(senv, this))?;
+        write(env, out, lat)
+    })
 }
 fn waitable(env: &mut Env<'_>) -> Outcome {
-    Outcome::Return(chains::waitable(env, env.arg(0)))
+    let this = env.arg(0);
+    Outcome::Return(env.with_service_env(|senv| chains::waitable(senv, this)))
 }
 
 fn set_matrix(env: &mut Env<'_>) -> Outcome {
     let (this, matrix) = (env.arg(0), read(env, env.arg(1)));
-    call(|| chains::set_matrix(env, this, matrix?))
+    call(|| {
+        let matrix = matrix?;
+        env.with_service_env(|senv| chains::set_matrix(senv, this, matrix))
+    })
 }
 fn matrix(env: &mut Env<'_>) -> Outcome {
     let (this, out) = (env.arg(0), env.arg(1));
-    call(|| write(env, out, chains::matrix(env, this)?))
+    call(|| {
+        let m = env.with_service_env(|senv| chains::matrix(senv, this))?;
+        write(env, out, m)
+    })
 }

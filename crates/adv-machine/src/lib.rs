@@ -149,9 +149,6 @@ pub struct Sys {
     pub contexts: Vec<Context>,
     /// The context currently running (or last run).
     pub current: CtxId,
-    /// The PEB new threads point at. A personality that lays out its own
-    /// process environment block moves it before the first spawn.
-    pub peb: u32,
     /// The pages each thread's TEB block holds. A personality whose threads
     /// keep data after the TEB, as Wine's keep their debug buffers, widens
     /// it before the first spawn.
@@ -328,6 +325,15 @@ impl Env<'_> {
 
     /// Run `f` with an architecture-neutral [`ServiceEnv`] view of this Win32 environment.
     pub fn with_service_env<R>(&mut self, f: impl FnOnce(&mut ServiceEnv<'_>) -> R) -> R {
+        self.sys.services.current_audio_service_us = self.sys.observe_audio_service(self.context);
+        self.sys.services.current_thread_id = if crate::text_records::records(self.ext).is_some()
+            && (self.sys.current as usize) < self.sys.contexts.len()
+        {
+            let teb = self.sys.contexts[self.context as usize].teb;
+            self.cpu.read_u32(teb + 0x24).unwrap_or(0)
+        } else {
+            0
+        };
         let result = {
             let mut vm = Vm32::new(&mut self.sys.vm, self.cpu);
             let mut senv = ServiceEnv {
@@ -343,8 +349,21 @@ impl Env<'_> {
         for _ in 0..frames {
             self.sys.complete_frame();
         }
+        if std::mem::take(&mut self.sys.services.keep_exact_deadline)
+            && (self.sys.current as usize) < self.sys.contexts.len()
+        {
+            self.sys.keep_exact_deadline();
+        }
+        if std::mem::take(&mut self.sys.services.pending_submitted_frame)
+            && (self.sys.current as usize) < self.sys.contexts.len()
+        {
+            self.sys.submitted_frame();
+        }
         if std::mem::take(&mut self.sys.services.service_poll_work) {
             self.sys.poll_work();
+        }
+        if std::mem::take(&mut self.sys.services.pending_timer_wake) {
+            self.sys.wake();
         }
         let signal = self.sys.services.pending_signal.take();
         let now = self.sys.services.clock.now_us();
@@ -2690,7 +2709,6 @@ impl<B: Backend> Machine<B> {
             frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
-            peb: PEB_ADDR,
             teb_pages: 1,
             next_tid: 0x1004,
             images: Images::default(),
@@ -3228,6 +3246,18 @@ impl<B: Backend> Machine<B> {
             }
         }
         None
+    }
+
+    /// Run `f` with an architecture-neutral [`ServiceEnv`] view of this machine.
+    pub fn with_service_env<R>(&mut self, f: impl FnOnce(&mut ServiceEnv<'_>) -> R) -> R {
+        Env {
+            context: self.sys.current,
+            cpu: &mut self.cpu,
+            sys: &mut self.sys,
+            ext: &mut self.ext,
+            thunk: 0,
+        }
+        .with_service_env(f)
     }
 
     /// Run guest contexts until all are blocked, the process exits, or something fails.

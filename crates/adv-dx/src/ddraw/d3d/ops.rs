@@ -504,7 +504,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
         let slots = signature::com_signatures()
             .iter()
             .filter(|sig| sig.module == face.name());
-        let mut memory = (state.provider.memory)(&mut machine.cpu);
+        let mut memory = crate::win32_surface_memory(&mut machine.cpu);
         let table = store.alloc(slots.clone().count() as u32 * 4, &mut memory)?;
         d3d.tables.insert(face, table);
         for sig in slots {
@@ -517,7 +517,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
                     &format!("{}::{}", face.name(), sig.name),
                 )
                 .map_err(|e| e.to_string())?;
-            let mut memory = (state.provider.memory)(&mut machine.cpu);
+            let mut memory = crate::win32_surface_memory(&mut machine.cpu);
             memory.put_u32(table + u32::from(sig.com_slot.unwrap()) * 4, entry)?;
         }
     }
@@ -532,7 +532,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
 }
 
 fn dispatch(env: &mut Env<'_>) -> Outcome {
-    if let Err(error) = front::State::sync_activation(env) {
+    if let Err(error) = env.with_service_env(front::State::sync_activation) {
         return error.outcome(env);
     }
     let binding = env.sys.thunks.get(env.thunk).f;
@@ -552,7 +552,7 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
     let recording = crate::text::on(env);
     let (result, mut moves) = {
         let (state, store) = env.ext.get2_installed_mut::<front::State, SurfaceStore>();
-        let mut memory = (state.provider.memory)(env.cpu);
+        let mut memory = crate::win32_surface_memory(env.cpu);
         state.draw.text.begin(recording);
         let result = Calls {
             draw: &mut state.draw,

@@ -11,7 +11,7 @@ use crate::d3d11::{
     resource::{self, Backing},
 };
 use adv_abi::types::D3D11_BOX;
-use adv_cpu::backend::Guest;
+use adv_cpu::GuestMem;
 use adv_device::{
     gpu::{BufferRange, BufferWindow, Gpu, ModernTransfer, TransferBuffer, UniformWindow},
     surface::{Access, Rect, Region},
@@ -21,14 +21,14 @@ use adv_gpu::{
     resource::{BufferDesc, BufferUsage, Memory},
 };
 use adv_machine::{
-    Ext, Object as WaitObject, Wait,
+    Ext, Object as WaitObject, ServiceContinuation, ServiceEnv, ServiceOutcome, Wait,
     text_records::{Map, MoveKind, Plane, Store},
 };
 pub(super) use draw::{
     dispatch, dispatch_args, dispatch_indirect, dispatch_indirect_args, draw, draw_args, draw_auto,
-    draw_indexed, draw_indexed_args, draw_indexed_indirect, draw_indexed_indirect_args,
-    draw_indexed_instanced, draw_indexed_instanced_args, draw_indirect, draw_indirect_args,
-    draw_instanced, draw_instanced_args,
+    draw_auto_args, draw_indexed, draw_indexed_args, draw_indexed_indirect,
+    draw_indexed_indirect_args, draw_indexed_instanced, draw_indexed_instanced_args, draw_indirect,
+    draw_indirect_args, draw_instanced, draw_instanced_args,
 };
 pub(super) use queries::{
     begin_query, begin_query_args, end_query, end_query_args, get_data, get_data_args,
@@ -178,7 +178,11 @@ impl Execution {
         let generation = wake.generation();
         let mut progress = false;
         self.present_waits.retain_mut(|wait| {
-            if crate::win64::has_ended(sys, wait.context) {
+            if sys
+                .contexts
+                .get(wait.context as usize)
+                .is_some_and(|c| c.is_done())
+            {
                 sys.objects.close(wait.event);
                 return false;
             }
@@ -239,16 +243,16 @@ struct PresentWait {
 }
 
 pub(super) fn wait_for_present(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     generation: u64,
-    then: adv_machine::Continuation,
-) -> Outcome {
-    let event = env.sys.objects.insert(WaitObject::Event {
+    then: ServiceContinuation,
+) -> ServiceOutcome {
+    let event = env.services.objects.insert(WaitObject::Event {
         manual_reset: true,
         signaled: false,
     });
     if event == 0 {
-        return Outcome::Return(crate::dxgi::Error::OutOfMemory.hresult());
+        return ServiceOutcome::Return(crate::dxgi::Error::OutOfMemory.hresult());
     }
     env.ext
         .get_mut::<State>()
@@ -261,13 +265,13 @@ pub(super) fn wait_for_present(
             event,
             generation: Some(generation),
         });
-    Outcome::block(
+    ServiceOutcome::block(
         Wait::Object {
             handle: event,
             deadline: None,
         },
         move |env, result| {
-            env.sys.objects.close(event);
+            env.services.objects.close(event);
             env.ext
                 .get_mut::<State>()
                 .execution
@@ -375,46 +379,46 @@ pub fn traffic(ext: &Ext) -> Option<adv_device::gpu::Traffic> {
     Some(ext.try_get::<State>()?.execution.as_ref()?.gpu.traffic())
 }
 
-fn context_device(env: &Env<'_>) -> Result<u32, Error> {
+fn context_device(env: &ServiceEnv<'_>) -> Result<u32, Error> {
     context::owner(env)
 }
 
-fn device_state<'a>(env: &'a Env<'_>) -> Result<&'a crate::d3d11::object::Device, Error> {
+fn device_state<'a>(env: &'a ServiceEnv<'_>) -> Result<&'a crate::d3d11::object::Device, Error> {
     let object = ops::object(env, table(env), context_device(env)?)?;
     Ok(object.device_state().unwrap())
 }
 
-fn null_device(env: &Env<'_>) -> Result<bool, Error> {
+fn null_device(env: &ServiceEnv<'_>) -> Result<bool, Error> {
     Ok(device_state(env)?.null_device)
 }
 
 /// [`null_device`] for a caller that holds its context as a value.
-fn null_context(env: &Env<'_>, context: u32) -> Result<bool, Error> {
+fn null_context(env: &ServiceEnv<'_>, context: u32) -> Result<bool, Error> {
     let device = context::bindings::owner(env, context)?;
     Ok(device::state(env, device)?.null_device)
 }
 
-fn description(env: &Env<'_>, pointer: u32) -> Result<Resource, Error> {
+fn description(env: &ServiceEnv<'_>, pointer: u32) -> Result<Resource, Error> {
     context::owned(env, pointer)
         .and_then(Object::resource)
         .ok_or(Error::InvalidArgument)
 }
 
-fn key(env: &Env<'_>, pointer: u32, subresource: u32) -> ResourceKey {
+fn key(env: &ServiceEnv<'_>, pointer: u32, subresource: u32) -> ResourceKey {
     let identity = table(env)
-        .allocation_key(&env.sys.objects, pointer)
+        .allocation_key(&env.services.objects, pointer)
         .unwrap();
     ResourceKey(identity, u64::from(subresource), 0)
 }
 
 pub(super) fn backing(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     resource: Resource,
 ) -> Result<Backing, Error> {
     let table = table(env);
     let execution = execution(env.ext)?;
-    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+    let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
     if let Some(backing) = object.backing().unwrap() {
         return Ok(backing.clone());
     }
@@ -423,11 +427,10 @@ pub(super) fn backing(
     {
         let shadow = object.mapping().map(|storage| storage.pointer());
         let initial = object.initial_data(0);
+        let mem = env.vm.mem();
         let window = execution.gpu.uniform_window(buffer.size(), |out| {
             if let Some(address) = shadow {
-                env.cpu
-                    .read(address, out)
-                    .map_err(|_| Error::InvalidArgument)?;
+                mem.read(address, out).map_err(|_| Error::InvalidArgument)?;
             } else if let Some(initial) = initial {
                 out.copy_from_slice(initial);
             } else {
@@ -490,9 +493,9 @@ pub(super) fn backing(
     Ok(backing)
 }
 
-fn replace_constants(env: &mut Env<'_>, pointer: u32, window: UniformWindow) {
+fn replace_constants(env: &mut ServiceEnv<'_>, pointer: u32, window: UniformWindow) {
     let table = table(env);
-    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+    let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
     object.take_initial_data();
     *object.backing().unwrap() = Some(Backing::Constant(window));
     if let Some(shadow) = object.mapping() {
@@ -500,7 +503,11 @@ fn replace_constants(env: &mut Env<'_>, pointer: u32, window: UniformWindow) {
     }
 }
 
-pub(super) fn unmap_buffer(env: &mut Env<'_>, pointer: u32, subresource: u32) -> Result<(), Error> {
+pub(super) fn unmap_buffer(
+    env: &mut ServiceEnv<'_>,
+    pointer: u32,
+    subresource: u32,
+) -> Result<(), Error> {
     let resource = context::owned(env, pointer).and_then(Object::resource);
     let Some(resource @ Resource::Buffer(buffer)) = resource else {
         return Ok(());
@@ -509,7 +516,7 @@ pub(super) fn unmap_buffer(env: &mut Env<'_>, pointer: u32, subresource: u32) ->
         return Ok(());
     }
     table(env)
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .mapping()
         .unwrap()
@@ -518,13 +525,13 @@ pub(super) fn unmap_buffer(env: &mut Env<'_>, pointer: u32, subresource: u32) ->
         return Ok(());
     }
     let address = table(env)
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .mapping()
         .unwrap()
         .pointer();
-    let cpu = &*env.cpu;
-    let write = |out: &mut [u8]| cpu.read(address, out).map_err(|_| Error::InvalidArgument);
+    let mem = env.vm.mem();
+    let write = |out: &mut [u8]| mem.read(address, out).map_err(|_| Error::InvalidArgument);
     let window = execution(env.ext)?
         .gpu
         .uniform_window(buffer.size(), write)?;
@@ -533,14 +540,14 @@ pub(super) fn unmap_buffer(env: &mut Env<'_>, pointer: u32, subresource: u32) ->
 }
 
 pub(super) fn wait_staging(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     subresource: u32,
     wait: bool,
 ) -> Result<(), Error> {
     let table = table(env);
     let pending = table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .pending();
     let Some(entry) = pending.get_mut(&subresource) else {
@@ -564,10 +571,10 @@ pub(super) fn wait_staging(
     Ok(())
 }
 
-pub(super) fn clear_staging_pending(env: &mut Env<'_>, pointer: u32, subresource: u32) {
+pub(super) fn clear_staging_pending(env: &mut ServiceEnv<'_>, pointer: u32, subresource: u32) {
     let table = table(env);
     let removed = table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .pending()
         .remove(&subresource);
@@ -599,7 +606,7 @@ pub(super) fn retire_pending(
 
 pub(super) fn finish_pre_readback(
     ext: &mut Ext,
-    cpu: &mut dyn Guest,
+    mem: &mut dyn GuestMem,
     entry: &mut Option<crate::d3d11::object::PendingStaging>,
     resource: Resource,
     subresource: u32,
@@ -635,14 +642,14 @@ pub(super) fn finish_pre_readback(
     let bytes = unsafe { readback.as_ref() };
     let write_res = if rb.pitch == layout.row_pitch() && rb.row == rb.pitch {
         let len = (u64::from(rb.rows) * u64::from(rb.pitch)) as usize;
-        cpu.write(layout.slice(base, 0), &bytes[..len])
+        mem.write(layout.slice(base, 0), &bytes[..len])
             .map_err(|_| Error::InvalidArgument)
     } else {
         let mut res = Ok(());
         for line in 0..rb.rows {
             let src = (u64::from(line) * u64::from(rb.pitch)) as usize;
-            let dst = layout.slice(base, 0) + line * layout.row_pitch();
-            if cpu.write(dst, &bytes[src..src + rb.row as usize]).is_err() {
+            let dst = layout.slice(base, 0) + u64::from(line) * u64::from(layout.row_pitch());
+            if mem.write(dst, &bytes[src..src + rb.row as usize]).is_err() {
                 res = Err(Error::InvalidArgument);
                 break;
             }
@@ -682,7 +689,7 @@ fn pixel_region(
 
 #[derive(Clone, Copy)]
 pub(super) struct Shadow {
-    pub base: u32,
+    pub base: u64,
     pub layout: map::Layout,
     pub slice: u32,
     /// How text records name the transfer, while they are on.
@@ -697,16 +704,21 @@ pub(super) struct ShadowText {
     key: ResourceKey,
 }
 
-pub(super) fn shadow_text(env: &Env<'_>, pointer: u32, subresource: u32) -> Option<ShadowText> {
+pub(super) fn shadow_text(
+    env: &ServiceEnv<'_>,
+    pointer: u32,
+    subresource: u32,
+) -> Option<ShadowText> {
     Some(ShadowText {
-        noter: crate::text::Noter::new(env)?,
+        noter: crate::text::Noter::new_service(env)?,
         key: key(env, pointer, subresource),
     })
 }
 
 /// Guest memory a texture subresource is laid out in at `bits`, when its
 /// format addresses single pixels.
-fn texture_plane(texture: Texture, subresource: u32, bits: u32, row_pitch: u32) -> Option<Plane> {
+fn texture_plane(texture: Texture, subresource: u32, bits: u64, row_pitch: u32) -> Option<Plane> {
+    let bits = u32::try_from(bits).ok()?;
     let format = texture.format();
     if format.alignment[..2] != [1, 1] {
         return None;
@@ -752,7 +764,7 @@ impl Shadow {
 
 pub(super) fn download(
     ext: &mut Ext,
-    cpu: &mut dyn Guest,
+    mem: &mut dyn GuestMem,
     backing: &Backing,
     resource: Resource,
     subresource: u32,
@@ -781,9 +793,9 @@ pub(super) fn download(
             );
             for (line, bytes) in packed.chunks_exact(row as usize).enumerate() {
                 let dst = layout.slice(base, slice)
-                    + (rect.y + line as u32) * layout.row_pitch()
-                    + rect.x * unit;
-                cpu.write(dst, bytes).map_err(|_| Error::InvalidArgument)?;
+                    + u64::from(rect.y + line as u32) * u64::from(layout.row_pitch())
+                    + u64::from(rect.x * unit);
+                mem.write(dst, bytes).map_err(|_| Error::InvalidArgument)?;
             }
         }
         shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
@@ -955,17 +967,18 @@ pub(super) fn download(
                 && plan.transfer_row == plan.pitch
             {
                 let src = plan.depth_offset as usize;
-                let dst = layout.slice(base, slice) + rect.y * layout.row_pitch();
+                let dst =
+                    layout.slice(base, slice) + u64::from(rect.y) * u64::from(layout.row_pitch());
                 let len = (u64::from(rect.h) * u64::from(plan.pitch)) as usize;
-                cpu.write(dst, &bytes[src..src + len])
+                mem.write(dst, &bytes[src..src + len])
                     .map_err(|_| Error::InvalidArgument)?;
                 continue;
             }
             for line in 0..rect.h {
                 let src = (plan.depth_offset + u64::from(line) * u64::from(plan.pitch)) as usize;
                 let dst = layout.slice(base, slice)
-                    + (rect.y + line) * layout.row_pitch()
-                    + rect.x * unit;
+                    + u64::from(rect.y + line) * u64::from(layout.row_pitch())
+                    + u64::from(rect.x * unit);
                 let mut row = &bytes[src..src + plan.transfer_row as usize];
                 if let Some((d24, format)) = depth_stencil {
                     let stencil = (plan.stencil_offset
@@ -986,7 +999,7 @@ pub(super) fn download(
                     resource::readback_row(texture, image.desc().format, row, &mut packed);
                     row = &packed;
                 }
-                cpu.write(dst, row).map_err(|_| Error::InvalidArgument)?;
+                mem.write(dst, row).map_err(|_| Error::InvalidArgument)?;
             }
         }
         if let Some(buf) = shared_buffer {
@@ -1002,7 +1015,7 @@ pub(super) fn download(
 mod depth_stencil;
 
 pub(super) fn staging_access(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     resource: Resource,
     subresource: u32,
@@ -1016,15 +1029,16 @@ pub(super) fn staging_access(
     let text = shadow_text(env, pointer, subresource);
     let table = table(env);
     let store = table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .mapping()
         .unwrap();
     let base = store.pointer();
     if store.take_needs_zero(subresource) {
         let layout = store.layout(subresource);
-        env.cpu
-            .fill_memory(layout.slice(base, 0), 0, layout.size() as usize)
+        env.vm
+            .mem_mut()
+            .fill(layout.slice(base, 0), 0, layout.size() as usize)
             .map_err(|_| Error::InvalidArgument)?;
     }
     let mut transfer_error = None;
@@ -1039,7 +1053,7 @@ pub(super) fn staging_access(
             }
             upload_shadow(
                 env.ext,
-                env.cpu,
+                env.vm.mem(),
                 backing,
                 resource,
                 subresource,
@@ -1065,7 +1079,7 @@ pub(super) fn staging_access(
 
 fn upload_shadow(
     ext: &mut Ext,
-    cpu: &dyn Guest,
+    mem: &dyn GuestMem,
     backing: &Backing,
     resource: Resource,
     subresource: u32,
@@ -1083,9 +1097,9 @@ fn upload_shadow(
         let mut bytes = vec![0u8; (row * rect.h) as usize];
         for (line, output) in bytes.chunks_exact_mut(row as usize).enumerate() {
             let address = shadow.layout.slice(shadow.base, shadow.slice)
-                + (rect.y + line as u32) * shadow.layout.row_pitch()
-                + rect.x * unit;
-            cpu.read(address, output)
+                + u64::from(rect.y + line as u32) * u64::from(shadow.layout.row_pitch())
+                + u64::from(rect.x * unit);
+            mem.read(address, output)
                 .map_err(|_| Error::InvalidArgument)?;
         }
         let transfer = match (backing, resource) {
@@ -1131,12 +1145,16 @@ struct Location {
 }
 
 impl Location {
-    fn new(env: &Env<'_>, pointer: u32, subresource: u32) -> Result<Self, Error> {
+    fn new(env: &ServiceEnv<'_>, pointer: u32, subresource: u32) -> Result<Self, Error> {
         Self::of(env, context::current_id(env), (pointer, subresource))
     }
 
     /// [`Self::new`] for a caller that holds its context as a value.
-    fn of(env: &Env<'_>, context: u32, (pointer, subresource): (u32, u32)) -> Result<Self, Error> {
+    fn of(
+        env: &ServiceEnv<'_>,
+        context: u32,
+        (pointer, subresource): (u32, u32),
+    ) -> Result<Self, Error> {
         let resource = context::bindings::owned(env, context, pointer)
             .and_then(Object::resource)
             .ok_or(Error::InvalidArgument)?;
@@ -1157,7 +1175,7 @@ impl Location {
         }
     }
 
-    fn acquire(self, env: &mut Env<'_>, read: bool) -> Result<Backing, Error> {
+    fn acquire(self, env: &mut ServiceEnv<'_>, read: bool) -> Result<Backing, Error> {
         let backing = backing(env, self.pointer, self.resource)?;
         if read {
             if self.resource.usage() == Usage::Dynamic
@@ -1166,7 +1184,7 @@ impl Location {
                 let text = shadow_text(env, self.pointer, self.subresource);
                 let table = table(env);
                 let shadow = table
-                    .get_mut(&mut env.sys.objects, self.pointer)
+                    .get_mut(&mut env.services.objects, self.pointer)
                     .unwrap()
                     .mapping()
                     .unwrap();
@@ -1174,7 +1192,7 @@ impl Location {
                 shadow.sync_dynamic(self.subresource, |layout, slice, parts| {
                     upload_shadow(
                         env.ext,
-                        env.cpu,
+                        env.vm.mem(),
                         &backing,
                         self.resource,
                         self.subresource,
@@ -1201,20 +1219,25 @@ impl Location {
         Ok(backing)
     }
 
-    fn invalidate_indices(self, env: &mut Env<'_>) {
+    fn invalidate_indices(self, env: &mut ServiceEnv<'_>) {
         if self.resource.bind().contains(Bind::INDEX) {
             table(env)
-                .get_mut(&mut env.sys.objects, self.pointer)
+                .get_mut(&mut env.services.objects, self.pointer)
                 .unwrap()
                 .take_initial_data();
         }
     }
 
-    fn written(self, env: &mut Env<'_>, backing: &Backing, whole: bool) -> Result<(), Error> {
+    fn written(
+        self,
+        env: &mut ServiceEnv<'_>,
+        backing: &Backing,
+        whole: bool,
+    ) -> Result<(), Error> {
         if self.resource.usage() == Usage::Dynamic {
             let table = table(env);
             table
-                .get_mut(&mut env.sys.objects, self.pointer)
+                .get_mut(&mut env.services.objects, self.pointer)
                 .unwrap()
                 .mapping()
                 .unwrap()
@@ -1228,7 +1251,7 @@ impl Location {
         if whole {
             let table = table(env);
             table
-                .get_mut(&mut env.sys.objects, self.pointer)
+                .get_mut(&mut env.services.objects, self.pointer)
                 .unwrap()
                 .mapping()
                 .unwrap()
@@ -1297,7 +1320,7 @@ impl Location {
         let completion = execution.gpu.completion()?;
         let table = table(env);
         table
-            .get_mut(&mut env.sys.objects, self.pointer)
+            .get_mut(&mut env.services.objects, self.pointer)
             .unwrap()
             .pending()
             .insert(
@@ -1321,7 +1344,7 @@ fn extent_rect(size: [u32; 3]) -> Rect {
 }
 
 fn submit_copy(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     source: Location,
     destination: Location,
     origin: [u32; 3],
@@ -1465,11 +1488,16 @@ fn submit_copy(
 }
 
 pub(super) fn copy_resource(env: &mut Env<'_>) -> Result<(), Error> {
-    copy_resource_args(env, env.arg(1), env.arg(2))
+    let (context, destination, source) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            copy_resource_args(env, destination, source)
+        })
+    })
 }
 
 pub(super) fn copy_resource_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     destination: u32,
     source: u32,
 ) -> Result<(), Error> {
@@ -1495,14 +1523,14 @@ pub(super) fn copy_resource_args(
 /// Note for text records a completed copy of `size` from `origin` in
 /// `source` to `at` in `destination`.
 fn note_copy(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     source: Location,
     destination: Location,
     origin: [u32; 3],
     at: [u32; 3],
     size: [u32; 3],
 ) {
-    if !crate::text::on(env) || !matches!(destination.resource, Resource::Texture(_)) {
+    if !crate::text::on_ext(env.ext) || !matches!(destination.resource, Resource::Texture(_)) {
         return;
     }
     let read = key(env, source.pointer, source.subresource);
@@ -1517,7 +1545,7 @@ fn note_copy(
         origin[0] as i32 - at[0] as i32,
         origin[1] as i32 - at[1] as i32,
     );
-    crate::text::drew(
+    crate::text::drew_service(
         env,
         MoveKind::DeviceCopy,
         rect,
@@ -1528,7 +1556,7 @@ fn note_copy(
 }
 
 pub(super) fn write_dynamic(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     subresource: u32,
     bytes: &[u8],
@@ -1540,13 +1568,14 @@ pub(super) fn write_dynamic(
     let size = location.extent();
     let table = table(env);
     let shadow = table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .mapping()
         .unwrap();
     let layout = shadow.layout(subresource);
     let base = layout.slice(shadow.pointer(), 0);
-    env.cpu
+    env.vm
+        .mem_mut()
         .write(base, bytes)
         .map_err(|_| Error::InvalidArgument)?;
     shadow.shadow_written(subresource);
@@ -1589,14 +1618,14 @@ pub(super) fn write_dynamic(
         let write = key(env, pointer, subresource);
         execution(env.ext)?.append(Command::Transfer(transfer), extent_rect(size), None, write)?;
         if let Resource::Texture(texture) = location.resource
-            && crate::text::on(env)
+            && crate::text::on_ext(env.ext)
             && let Some(plane) = texture_plane(texture, subresource, base, layout.row_pitch())
         {
-            crate::text::uploaded(env, plane, write, extent_rect(size));
+            crate::text::uploaded_service(env, plane, write, extent_rect(size));
         }
     }
     table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .unwrap()
         .mapping()
         .unwrap()
@@ -1624,24 +1653,21 @@ fn box_extent(input: D3D11_BOX) -> ([u32; 3], [u32; 3]) {
 }
 
 pub(super) fn copy_region(env: &mut Env<'_>) -> Result<(), Error> {
-    if null_device(env)? {
-        return Ok(());
-    }
-    let area = env.arg(8);
-    let area = (area != 0).then(|| read(env, area)).transpose()?;
-    copy_region_args(
-        env,
-        env.arg(1),
-        env.arg(2),
-        [env.arg(3), env.arg(4), env.arg(5)],
-        env.arg(6),
-        env.arg(7),
-        area,
-    )
+    let [context, dst, dst_sub, x, y, z, src, src_sub, area] =
+        std::array::from_fn(|i| env.arg(i as u32));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            if null_device(env)? {
+                return Ok(());
+            }
+            let area = (area != 0).then(|| read(env, area)).transpose()?;
+            copy_region_args(env, dst, dst_sub, [x, y, z], src, src_sub, area)
+        })
+    })
 }
 
 pub(super) fn copy_region_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     dst: u32,
     dst_sub: u32,
     at: [u32; 3],
@@ -1661,30 +1687,51 @@ pub(super) fn copy_region_args(
 }
 
 pub(super) fn update_resource(env: &mut Env<'_>) -> Result<(), Error> {
-    update_pixels(env)?;
-    if crate::text::on(env) {
-        note_update(env)?;
-    }
-    Ok(())
+    let [
+        context,
+        resource,
+        subresource,
+        area,
+        data,
+        row_pitch,
+        slice_pitch,
+    ] = std::array::from_fn(|i| env.arg(i as u32));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            if null_device(env)? {
+                return Ok(());
+            }
+            let area = (area != 0).then(|| read(env, area)).transpose()?;
+            let Some(update) = Update::new(env, context, (resource, subresource), area)? else {
+                return Ok(());
+            };
+            let pixels = Pixels::Guest {
+                data: u64::from(data),
+                row_pitch,
+                slice_pitch,
+            };
+            upload(env, update, pixels)?;
+            if crate::text::on_ext(env.ext) {
+                update.note(env, u64::from(data), row_pitch);
+            }
+            Ok(())
+        })
+    })
 }
 
-/// Note for text records the guest pixels a completed UpdateSubresource
-/// read, rereading its arguments.
-fn note_update(env: &Env<'_>) -> Result<(), Error> {
-    let destination = Location::new(env, env.arg(1), env.arg(2))?;
-    let (area, data, row_pitch) = (env.arg(3), env.arg(4), env.arg(5));
-    let (origin, size) = if area == 0 {
-        ([0; 3], destination.extent())
-    } else {
-        box_extent(read(env, area)?)
-    };
-    let update = Update {
-        destination,
-        origin,
-        size,
-    };
-    update.note(env, data, row_pitch);
-    Ok(())
+pub(super) fn update_packed(
+    env: &mut ServiceEnv<'_>,
+    context: u32,
+    target: (u32, u32),
+    area: Option<D3D11_BOX>,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    context::with_context(env, context, |env| {
+        let Some(update) = Update::new(env, context, target, area)? else {
+            return Ok(());
+        };
+        upload(env, update, Pixels::Packed(bytes.to_vec()))
+    })
 }
 
 /// The part of a subresource an UpdateSubresource replaces.
@@ -1697,9 +1744,9 @@ pub(super) struct Update {
 
 /// The pixels of an [`Update`].
 pub(super) enum Pixels {
-    /// Rows a Win32 caller laid out.
+    /// Rows a caller laid out in guest memory.
     Guest {
-        data: u32,
+        data: u64,
         row_pitch: u32,
         slice_pitch: u32,
     },
@@ -1710,7 +1757,7 @@ pub(super) enum Pixels {
 impl Update {
     /// Validate an update of `target`, or `None` where nothing is to change.
     pub(super) fn new(
-        env: &Env<'_>,
+        env: &ServiceEnv<'_>,
         context: u32,
         target: (u32, u32),
         area: Option<D3D11_BOX>,
@@ -1745,7 +1792,7 @@ impl Update {
     }
 
     /// Note for text records that a completed update read its pixels at `data`.
-    pub(super) fn note(&self, env: &Env<'_>, data: u32, row_pitch: u32) {
+    pub(super) fn note(&self, env: &ServiceEnv<'_>, data: u64, row_pitch: u32) {
         let Self {
             destination,
             origin,
@@ -1763,7 +1810,7 @@ impl Update {
                 w: size[0],
                 h: size[1],
             };
-            crate::text::uploaded(env, plane, write, rect);
+            crate::text::uploaded_service(env, plane, write, rect);
         }
     }
 
@@ -1784,38 +1831,11 @@ fn update_layout(resource: Resource, size: [u32; 3]) -> [u64; 3] {
     [row, rows.into(), size[2].into()]
 }
 
-/// The bytes from the first to the last that an update of `size` reads.
-pub(super) fn update_span(
-    resource: Resource,
-    size: [u32; 3],
-    (row_pitch, slice_pitch): (u32, u32),
-) -> Option<u32> {
-    let [row, rows, slices] = update_layout(resource, size);
-    let above = rows.checked_sub(1)?.checked_mul(row_pitch.into())?;
-    let before = slices.checked_sub(1)?.checked_mul(slice_pitch.into())?;
-    let bytes = above.checked_add(before)?.checked_add(row)?;
-    u32::try_from(bytes).ok()
-}
-
-fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
-    if null_device(env)? {
-        return Ok(());
-    }
-    let area = env.arg(3);
-    let area = (area != 0).then(|| read(env, area)).transpose()?;
-    let target = (env.arg(1), env.arg(2));
-    let Some(update) = Update::new(env, env.arg(0), target, area)? else {
-        return Ok(());
-    };
-    let pixels = Pixels::Guest {
-        data: env.arg(4),
-        row_pitch: env.arg(5),
-        slice_pitch: env.arg(6),
-    };
-    upload(env, update, pixels)
-}
-
-pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Result<(), Error> {
+pub(super) fn upload(
+    env: &mut ServiceEnv<'_>,
+    update: Update,
+    pixels: Pixels,
+) -> Result<(), Error> {
     let [row, rows, slices] = update.layout();
     let Update {
         destination,
@@ -1824,12 +1844,12 @@ pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Resul
     } = update;
     let extent = destination.extent();
     if destination.resource.bind().contains(Bind::CONSTANT) {
-        let cpu = &*env.cpu;
+        let mem = env.vm.mem();
         let source = execution(env.ext)?
             .gpu
             .uniform_window(size[0], |out| match &pixels {
                 Pixels::Guest { data, .. } => {
-                    cpu.read(*data, out).map_err(|_| Error::InvalidArgument)
+                    mem.read(*data, out).map_err(|_| Error::InvalidArgument)
                 }
                 Pixels::Packed(bytes) => {
                     out.copy_from_slice(bytes);
@@ -1857,12 +1877,12 @@ pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Resul
     let backing = destination.acquire(env, !whole)?;
     let transfer = match (&backing, destination.resource) {
         (Backing::Buffer(buffer), Resource::Buffer(_)) if size[0] > 0 && size[0] <= 2 << 20 => {
-            let cpu = &*env.cpu;
+            let mem = env.vm.mem();
             let source = execution(env.ext)?
                 .gpu
                 .uniform_window(size[0], |out| match &pixels {
                     Pixels::Guest { data, .. } => {
-                        cpu.read(*data, out).map_err(|_| Error::InvalidArgument)
+                        mem.read(*data, out).map_err(|_| Error::InvalidArgument)
                     }
                     Pixels::Packed(bytes) => {
                         out.copy_from_slice(bytes);
@@ -1880,7 +1900,11 @@ pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Resul
         }
         (Backing::Buffer(buffer), Resource::Buffer(_)) => {
             let bytes = match pixels {
-                Pixels::Guest { data, .. } => array::<u8>(env, data, size[0])?,
+                Pixels::Guest { data, .. } => {
+                    let mut out = vec![0u8; size[0] as usize];
+                    read_bytes_into(env, data, &mut out)?;
+                    out
+                }
                 Pixels::Packed(bytes) => bytes,
             };
             let source = resource::upload(
@@ -1916,8 +1940,7 @@ pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Resul
                     for z in 0..slices {
                         for y in 0..rows {
                             let offset = z * u64::from(slice_pitch) + y * u64::from(row_pitch);
-                            let addr = u32::try_from(u64::from(data) + offset)
-                                .map_err(|_| Error::InvalidArgument)?;
+                            let addr = data.checked_add(offset).ok_or(Error::InvalidArgument)?;
                             read_bytes_into(env, addr, &mut packed[dst..dst + row_len])?;
                             dst += row_len;
                         }
@@ -1958,7 +1981,7 @@ pub(super) fn upload(env: &mut Env<'_>, update: Update, pixels: Pixels) -> Resul
 }
 
 pub(super) fn stage_backing_view(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     resource: u32,
     backing: &Backing,
     view: &View,
@@ -1973,7 +1996,7 @@ pub(super) fn stage_backing_view(
 }
 
 fn image_view(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     kind: ViewKind,
 ) -> Result<(ImageView, ResourceKey), Error> {
@@ -1990,7 +2013,7 @@ fn image_view(
     let backing = backing(env, resource, desc)?;
     if map::coherent(desc) {
         let table = table(env);
-        let object = table.get_mut(&mut env.sys.objects, resource).unwrap();
+        let object = table.get_mut(&mut env.services.objects, resource).unwrap();
         if *object.dc().unwrap() != 0 {
             return Err(Error::InvalidArgument);
         }
@@ -2010,15 +2033,20 @@ fn view_rect(view: &ImageView) -> Rect {
 }
 
 pub(super) fn clear_color(env: &mut Env<'_>) -> Result<(), Error> {
-    if null_device(env)? {
-        return Ok(());
-    }
-    let (pointer, value) = (env.arg(1), read::<[f32; 4]>(env, env.arg(2))?);
-    clear_color_args(env, pointer, value)
+    let (context, pointer, value_ptr) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            if null_device(env)? {
+                return Ok(());
+            }
+            let value = read::<[f32; 4]>(env, value_ptr)?;
+            clear_color_args(env, pointer, value)
+        })
+    })
 }
 
 pub(super) fn clear_color_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     value: [f32; 4],
 ) -> Result<(), Error> {
@@ -2038,7 +2066,11 @@ pub(super) fn clear_color_args(
     Ok(())
 }
 
-fn clear_slices(env: &Env<'_>, pointer: u32, view: ImageView) -> Result<Vec<ImageView>, Error> {
+fn clear_slices(
+    env: &ServiceEnv<'_>,
+    pointer: u32,
+    view: ImageView,
+) -> Result<Vec<ImageView>, Error> {
     let (_, desc) = context::owned(env, pointer).and_then(Object::view).unwrap();
     let layers = desc.attachment_layers().len();
     if layers == 1 {
@@ -2050,11 +2082,17 @@ fn clear_slices(env: &Env<'_>, pointer: u32, view: ImageView) -> Result<Vec<Imag
 }
 
 pub(super) fn clear_depth(env: &mut Env<'_>) -> Result<(), Error> {
-    clear_depth_args(env, env.arg(1), env.arg(2), env.arg(3), env.arg(4))
+    let (context, pointer, flags, depth, stencil) =
+        (env.arg(0), env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            clear_depth_args(env, pointer, flags, depth, stencil)
+        })
+    })
 }
 
 pub(super) fn clear_depth_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     flags: u32,
     depth: u32,
@@ -2077,7 +2115,7 @@ pub(super) fn clear_depth_args(
 }
 
 fn resolve_view(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     location: Location,
     format: adv_gpu::Format,
 ) -> Result<ImageView, Error> {
@@ -2103,18 +2141,16 @@ fn resolve_view(
 }
 
 pub(super) fn resolve(env: &mut Env<'_>) -> Result<(), Error> {
-    resolve_args(
-        env,
-        env.arg(1),
-        env.arg(2),
-        env.arg(3),
-        env.arg(4),
-        env.arg(5),
-    )
+    let [context, dst, dst_sub, src, src_sub, dxgi] = std::array::from_fn(|i| env.arg(i as u32));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            resolve_args(env, dst, dst_sub, src, src_sub, dxgi)
+        })
+    })
 }
 
 pub(super) fn resolve_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     dst: u32,
     dst_sub: u32,
     src: u32,
@@ -2172,10 +2208,13 @@ pub(super) fn resolve_args(
 }
 
 pub(super) fn generate_mips(env: &mut Env<'_>) -> Result<(), Error> {
-    generate_mips_args(env, env.arg(1))
+    let (context, pointer) = (env.arg(0), env.arg(1));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| generate_mips_args(env, pointer))
+    })
 }
 
-pub(super) fn generate_mips_args(env: &mut Env<'_>, pointer: u32) -> Result<(), Error> {
+pub(super) fn generate_mips_args(env: &mut ServiceEnv<'_>, pointer: u32) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
@@ -2266,11 +2305,16 @@ fn filter_image(
     )
 }
 
-pub(super) fn flush_shared(env: &mut Env<'_>) -> Result<(), Error> {
+pub(super) fn flush_shared(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
     execution(env.ext)?.barrier(Boundary::Flush)
 }
 
 pub(super) fn flush(env: &mut Env<'_>) -> Result<(), Error> {
+    let context = env.arg(0);
+    env.with_service_env(|env| context::with_context(env, context, flush_args))
+}
+
+pub(super) fn flush_args(env: &mut ServiceEnv<'_>) -> Result<(), Error> {
     if null_device(env)? {
         return Ok(());
     }
@@ -2286,15 +2330,20 @@ pub(super) fn clear_uav_float(env: &mut Env<'_>) -> Result<(), Error> {
 }
 
 fn clear_uav(env: &mut Env<'_>, integer: bool) -> Result<(), Error> {
-    if null_device(env)? {
-        return Ok(());
-    }
-    let (pointer, raw) = (env.arg(1), read::<[u32; 4]>(env, env.arg(2))?);
-    clear_uav_args(env, pointer, raw, integer)
+    let (context, pointer, raw_ptr) = (env.arg(0), env.arg(1), env.arg(2));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            if null_device(env)? {
+                return Ok(());
+            }
+            let raw = read::<[u32; 4]>(env, raw_ptr)?;
+            clear_uav_args(env, pointer, raw, integer)
+        })
+    })
 }
 
 pub(super) fn clear_uav_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     raw: [u32; 4],
     integer: bool,
@@ -2325,12 +2374,12 @@ pub(super) fn caps(ext: &Ext) -> Option<&adv_gpu::Caps> {
 }
 
 /// How text records name `buffer`'s first subresource.
-pub(super) fn text_store(env: &Env<'_>, buffer: u32) -> Store {
+pub(super) fn text_store(env: &ServiceEnv<'_>, buffer: u32) -> Store {
     crate::text::resource(key(env, buffer, 0))
 }
 
 pub(super) fn present(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     source: [u32; 2],
     serial: u64,
@@ -2516,7 +2565,7 @@ pub(super) fn capture(ext: &mut Ext) -> Result<adv_device::frame::Waker, Error> 
 }
 
 pub(super) fn copy_capture(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     description: Resource,
     frame: &adv_device::frame::Captured,
@@ -2557,21 +2606,26 @@ pub(super) fn copy_capture(
 }
 
 pub(super) fn clear_view(env: &mut Env<'_>) -> Result<(), Error> {
-    if null_device(env)? {
-        return Ok(());
-    }
-    let (pointer, value, rectangles, count) = (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
-    let value = read::<[f32; 4]>(env, value)?;
-    let rects = if count == 0 {
-        Vec::new()
-    } else {
-        array::<RECT>(env, rectangles, count)?
-    };
-    clear_view_args(env, pointer, value, &rects)
+    let [context, pointer, value_ptr, rectangles, count] =
+        std::array::from_fn(|i| env.arg(i as u32));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            if null_device(env)? {
+                return Ok(());
+            }
+            let value = read::<[f32; 4]>(env, value_ptr)?;
+            let rects = if count == 0 {
+                Vec::new()
+            } else {
+                array::<RECT>(env, rectangles, count)?
+            };
+            clear_view_args(env, pointer, value, &rects)
+        })
+    })
 }
 
 pub(super) fn clear_view_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     pointer: u32,
     value: [f32; 4],
     rects: &[RECT],
@@ -2649,9 +2703,9 @@ pub(super) fn check(ext: &Ext) -> Result<(), Error> {
     Ok(())
 }
 
-fn stream_cursor(env: &mut Env<'_>, pointer: u32) -> Result<BufferRange, Error> {
+fn stream_cursor(env: &mut ServiceEnv<'_>, pointer: u32) -> Result<BufferRange, Error> {
     let cursor = table(env)
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .and_then(Object::stream_cursor)
         .ok_or(Error::InvalidArgument)?;
     let buffer = if let Some(buffer) = cursor {
@@ -2669,7 +2723,7 @@ fn stream_cursor(env: &mut Env<'_>, pointer: u32) -> Result<BufferRange, Error> 
 }
 
 pub(super) fn reset_stream_cursors(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     context: u32,
     output: &super::super::state::StreamOutput,
 ) -> Result<(), Error> {
@@ -2696,10 +2750,10 @@ pub(super) fn reset_stream_cursors(
     Ok(())
 }
 
-pub(super) fn counter_buffer(env: &mut Env<'_>, pointer: u32) -> Result<Buffer, Error> {
+pub(super) fn counter_buffer(env: &mut ServiceEnv<'_>, pointer: u32) -> Result<Buffer, Error> {
     let table = table(env);
     let counter = table
-        .get_mut(&mut env.sys.objects, pointer)
+        .get_mut(&mut env.services.objects, pointer)
         .and_then(Object::counter)
         .ok_or(Error::InvalidArgument)?;
     if let Some(buffer) = counter {
@@ -2712,7 +2766,7 @@ pub(super) fn counter_buffer(env: &mut Env<'_>, pointer: u32) -> Result<Buffer, 
 }
 
 pub(super) fn reset_counter_values(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     context: u32,
     counters: impl IntoIterator<Item = (u32, u32)>,
 ) -> Result<(), Error> {
@@ -2742,11 +2796,16 @@ pub(super) fn reset_counter_values(
 }
 
 pub(super) fn copy_structure_count(env: &mut Env<'_>) -> Result<(), Error> {
-    copy_structure_count_args(env, env.arg(1), env.arg(2), env.arg(3))
+    let (context, destination, offset, view) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
+    env.with_service_env(|env| {
+        context::with_context(env, context, |env| {
+            copy_structure_count_args(env, destination, offset, view)
+        })
+    })
 }
 
 pub(super) fn copy_structure_count_args(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     destination: u32,
     offset: u32,
     view: u32,

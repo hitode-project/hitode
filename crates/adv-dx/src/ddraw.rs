@@ -240,6 +240,17 @@ enum Loss {
     Activation,
 }
 
+pub(super) struct Win64Com {
+    pub(super) dd: u64,
+    pub(super) old_dd: u64,
+    pub(super) surface: u64,
+    pub(super) clipper: u64,
+    pub(super) palette: u64,
+    pub(super) spare: Vec<u32>,
+    pub(super) allocated: Vec<u32>,
+    pub(super) freed: Vec<u32>,
+}
+
 pub struct DirectDraw {
     pub(super) context: u32,
     submitted: Option<u32>,
@@ -248,8 +259,8 @@ pub struct DirectDraw {
     /// Text records' surface moves for the call in progress (WINE-UNIX-8).
     pub(crate) text: crate::text::SurfaceMoves,
     com: Option<CommonCom>,
-    /// Where interfaces go in a 64-bit process.
-    interfaces: Option<crate::win64::Interfaces>,
+    /// Pure 64-bit COM vtable pointers and slot staging for Win64 callers.
+    pub(super) win64: Option<Win64Com>,
     pending_guest: Vec<ComIdentity<ComState>>,
     #[cfg(feature = "gpu")]
     d3d: Option<d3d::State>,
@@ -360,7 +371,7 @@ impl DirectDraw {
             primary_origin: None,
             display: None,
             palette_table: 0,
-            interfaces: None,
+            win64: None,
             surface_palettes: BTreeMap::new(),
             creation_modes: BTreeMap::new(),
             lost: BTreeMap::new(),
@@ -802,25 +813,29 @@ fn surface_version(device: u8) -> u8 {
     }
 }
 
-/// Put the interfaces of a 64-bit process where its callers find them.
-pub(crate) fn use_interfaces(ext: &mut adv_machine::Ext, interfaces: &crate::win64::Interfaces) {
-    if let Some(state) = ext.try_get_mut::<front::State>() {
-        state.draw.interfaces = Some(interfaces.clone());
-    }
-}
-
 impl DirectDraw {
-    /// A new interface with the methods in `table`.
+    /// A new interface with the methods in `table` (or `table64` on Win64).
     fn alloc_interface<P: Presenter>(
-        &self,
+        &mut self,
         surfaces: &mut Surfaces<P>,
         table: u32,
+        table64: u64,
         m: &mut dyn SurfaceMemory,
     ) -> Result<u32, String> {
-        let pointer = match &self.interfaces {
-            Some(interfaces) => interfaces.alloc().ok_or("no room for an interface")?,
-            None => surfaces.alloc(16, m)?,
-        };
+        if let Some(w64) = &mut self.win64 {
+            let pointer = w64.spare.pop().ok_or("no room for an interface")?;
+            let header = adv_abi::com::Header64 {
+                vtable: adv_abi::guest::GuestPtr64::new(table64),
+                counter: adv_abi::guest::GuestPtr64::default(),
+            };
+            if let Err(error) = m.write_wide(u64::from(pointer), bytemuck::bytes_of(&header)) {
+                w64.spare.push(pointer);
+                return Err(error);
+            }
+            w64.allocated.push(pointer);
+            return Ok(pointer);
+        }
+        let pointer = surfaces.alloc(16, m)?;
         let written = m
             .put_u32(pointer, table)
             .and_then(|()| m.put_u32(pointer + 4, 0));
@@ -831,14 +846,17 @@ impl DirectDraw {
         Ok(pointer)
     }
 
-    fn free_interface<P: Presenter>(&self, surfaces: &mut Surfaces<P>, pointer: u32) {
-        let freed = self
-            .interfaces
-            .as_ref()
-            .is_some_and(|all| all.free(pointer));
-        if !freed {
-            surfaces.release(pointer, 16);
+    fn free_interface<P: Presenter>(&mut self, surfaces: &mut Surfaces<P>, pointer: u32) {
+        if let Some(w64) = &mut self.win64 {
+            if let Some(pos) = w64.allocated.iter().rposition(|&p| p == pointer) {
+                w64.allocated.swap_remove(pos);
+                w64.spare.push(pointer);
+            } else {
+                w64.freed.push(pointer);
+            }
+            return;
         }
+        surfaces.release(pointer, 16);
     }
 
     fn table<P: Presenter>(
@@ -982,62 +1000,81 @@ impl DirectDraw {
                 .add_ref::<ComState>(objects, pointer.into())
                 .map(|_| pointer));
         }
-        let vtable = if matches!(kind, Kind::Clipper) {
-            if let Some(table) = self.clipper_vtable {
-                table
-            } else {
-                let table = surfaces.alloc(9 * 4, m)?;
-                for slot in 0..9 {
-                    let entry = self
-                        .entries
-                        .get(&(600 + slot))
-                        .or_else(|| self.entries.get(&api::UNIMPLEMENTED_COM))
-                        .ok_or("missing generated clipper thunk")?;
-                    m.put_u32(table + slot * 4, *entry)?;
-                }
-                for (slot, id) in [
-                    (0, api::QUERY),
-                    (1, api::ADDREF),
-                    (2, api::RELEASE),
-                    (4, api::CLIPPER_GET_HWND),
-                    (5, api::CLIPPER_INITIALIZE),
-                    (7, api::CLIPPER_SET_CLIP_LIST),
-                    (8, api::CLIPPER_SET_HWND),
-                ] {
-                    if slot >= 3 || !self.entries.contains_key(&600) {
-                        m.put_u32(table + slot * 4, self.entries[&id])?;
-                    }
-                }
-                self.clipper_vtable = Some(table);
-                table
-            }
-        } else {
-            self.table(surfaces, matches!(kind, Kind::Surface(_)), legacy, m)?
-        };
         // Like Windows, every interface version has its own pointer and
         // reference count; all share the canonical IUnknown and the object.
-        let mut layouts = match kind {
-            Kind::Clipper => vec![(1, IID_CLIPPER, vtable)],
-            Kind::Surface(_) => vec![
-                (1, IID_SURFACE, vtable),
-                (2, IID_SURFACE2, vtable),
-                (3, IID_SURFACE3, vtable),
-                (4, IID_SURFACE4, vtable),
-                (7, IID_SURFACE7, vtable),
-            ],
-            Kind::Device => {
-                let modern = self.table(surfaces, false, false, m)?;
-                vec![
-                    (1, IID_DDRAW, self.table(surfaces, false, true, m)?),
-                    (2, IID_DDRAW2, modern),
-                    (4, IID_DDRAW4, modern),
-                    (7, IID_DDRAW7, modern),
-                ]
+        let mut layouts: Vec<(u8, [u8; 16], u32, u64)> = if let Some(w64) = &self.win64 {
+            match kind {
+                Kind::Clipper => vec![(1, IID_CLIPPER, 0, w64.clipper)],
+                Kind::Surface(_) => vec![
+                    (1, IID_SURFACE, 0, w64.surface),
+                    (2, IID_SURFACE2, 0, w64.surface),
+                    (3, IID_SURFACE3, 0, w64.surface),
+                    (4, IID_SURFACE4, 0, w64.surface),
+                    (7, IID_SURFACE7, 0, w64.surface),
+                ],
+                Kind::Device => vec![
+                    (1, IID_DDRAW, 0, w64.old_dd),
+                    (2, IID_DDRAW2, 0, w64.dd),
+                    (4, IID_DDRAW4, 0, w64.dd),
+                    (7, IID_DDRAW7, 0, w64.dd),
+                ],
+            }
+        } else {
+            let vtable = if matches!(kind, Kind::Clipper) {
+                if let Some(table) = self.clipper_vtable {
+                    table
+                } else {
+                    let table = surfaces.alloc(9 * 4, m)?;
+                    for slot in 0..9 {
+                        let entry = self
+                            .entries
+                            .get(&(600 + slot))
+                            .or_else(|| self.entries.get(&api::UNIMPLEMENTED_COM))
+                            .ok_or("missing generated clipper thunk")?;
+                        m.put_u32(table + slot * 4, *entry)?;
+                    }
+                    for (slot, id) in [
+                        (0, api::QUERY),
+                        (1, api::ADDREF),
+                        (2, api::RELEASE),
+                        (4, api::CLIPPER_GET_HWND),
+                        (5, api::CLIPPER_INITIALIZE),
+                        (7, api::CLIPPER_SET_CLIP_LIST),
+                        (8, api::CLIPPER_SET_HWND),
+                    ] {
+                        if slot >= 3 || !self.entries.contains_key(&600) {
+                            m.put_u32(table + slot * 4, self.entries[&id])?;
+                        }
+                    }
+                    self.clipper_vtable = Some(table);
+                    table
+                }
+            } else {
+                self.table(surfaces, matches!(kind, Kind::Surface(_)), legacy, m)?
+            };
+            match kind {
+                Kind::Clipper => vec![(1, IID_CLIPPER, vtable, 0)],
+                Kind::Surface(_) => vec![
+                    (1, IID_SURFACE, vtable, 0),
+                    (2, IID_SURFACE2, vtable, 0),
+                    (3, IID_SURFACE3, vtable, 0),
+                    (4, IID_SURFACE4, vtable, 0),
+                    (7, IID_SURFACE7, vtable, 0),
+                ],
+                Kind::Device => {
+                    let modern = self.table(surfaces, false, false, m)?;
+                    vec![
+                        (1, IID_DDRAW, self.table(surfaces, false, true, m)?, 0),
+                        (2, IID_DDRAW2, modern, 0),
+                        (4, IID_DDRAW4, modern, 0),
+                        (7, IID_DDRAW7, modern, 0),
+                    ]
+                }
             }
         };
         let mut pointers = Vec::new();
-        for (_, _, table) in &mut layouts {
-            match self.alloc_interface(surfaces, *table, m) {
+        for (_, _, table, table64) in &mut layouts {
+            match self.alloc_interface(surfaces, *table, *table64, m) {
                 Ok(p) => {
                     pointers.push(p);
                     *table = p;
@@ -1052,10 +1089,10 @@ impl DirectDraw {
         }
         let old = pointers[0];
         let modern = *pointers.last().unwrap();
-        let &(_, initial_iid, canonical) = layouts
+        let &(_, initial_iid, canonical, _) = layouts
             .iter()
             .rev()
-            .find(|&&(v, _, _)| v <= version)
+            .find(|&&(v, _, _, _)| v <= version)
             .unwrap_or(&layouts[0]);
         let device_id = if matches!(kind, Kind::Device) {
             let id = self.next_device_id;
@@ -1079,7 +1116,7 @@ impl DirectDraw {
             creator: 0,
             #[cfg(feature = "gpu")]
             d3d_device_faces: [0; 2],
-            versions: layouts.iter().map(|&(v, _, p)| (v, p)).collect(),
+            versions: layouts.iter().map(|&(v, _, p, _)| (v, p)).collect(),
         };
         let Some(identity) = com.create(objects, canonical.into(), initial_iid, value) else {
             for p in pointers {
@@ -1089,8 +1126,8 @@ impl DirectDraw {
         };
         if !layouts
             .into_iter()
-            .filter(|&(_, _, p)| p != canonical)
-            .all(|(_, iid, p)| com.register_separate(objects, identity, iid, p.into()))
+            .filter(|&(_, _, p, _)| p != canonical)
+            .all(|(_, iid, p, _)| com.register_separate(objects, identity, iid, p.into()))
         {
             com.release_identity(objects, identity);
             for p in pointers {
@@ -1101,7 +1138,7 @@ impl DirectDraw {
         // Direct3D before version 8 has no 64-bit interfaces.
         #[cfg(feature = "gpu")]
         if let Some(state) = &self.d3d
-            && self.interfaces.is_none()
+            && self.win64.is_none()
         {
             let caps = match kind {
                 Kind::Surface(sid) => self.caps(sid)[0],

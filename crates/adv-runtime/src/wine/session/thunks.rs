@@ -1,14 +1,17 @@
 //! A Win64 thunk borrows the calling thread and its address space for one
-//! invocation. The DirectX fronts retain their own object and service state,
-//! and [`adv_dx::win64`] shows it to the guest; the scheduler carries out what
-//! their calls ask for.
+//! invocation. The DirectX fronts execute directly on the caller's 64-bit
+//! [`adv_machine::amd64::Vm64`] through [`adv_machine::ServiceEnv`], with zero
+//! 32-bit shadow CPU involvement; the scheduler carries out any waits their
+//! calls ask for.
 use super::Session64;
+use crate::wine::dc64::PendingFrontWaits;
 use adv_abi::guest::ms_x64::{DirectBody64, Invocation, direct};
 use adv_cpu::{Cpu, GuestVa, body::Stop};
-use adv_dx::win64::{self, Entry, Host};
-use adv_machine::amd64::{MemoryError, Placement, RX};
-use adv_machine::layout::{THUNK_BASE, THUNK_STRIDE};
-use adv_machine::{Continuation, Env, Machine, Outcome, Wait};
+use adv_dx::win64::{self, Entry, Host, HostParts};
+use adv_machine::amd64::{MemoryError, Placement, RX, Vm64};
+use adv_machine::{
+    Continuation, Machine, Outcome, Resume, ServiceContinuation, ServiceEnv, ServiceOutcome, Wait,
+};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 /// A DirectX method or export where the guest enters it.
@@ -121,7 +124,7 @@ impl Session64 {
     }
 
     /// Bind a method or export of the installed DirectX fronts. The same
-    /// owner supplies the hot body's services and its full handler's Env.
+    /// owner supplies the hot body's services and its full handler's `Services`/`Ext`.
     pub fn register_dx(
         &mut self,
         fronts: &Rc<RefCell<Machine<Cpu>>>,
@@ -175,17 +178,35 @@ impl Session64 {
     pub(super) fn run_front(&mut self, entry: u64, settled: Option<Outcome>) -> Result<(), String> {
         let front = &self.fronts.dx[&entry];
         let scheduled = Rc::ptr_eq(&front.owner, &self.services);
+        let context = self.current as u32;
+        let mut owner = front.owner.borrow_mut();
         let mut host = DxCall {
-            call: Invocation {
-                state: &mut self.machine.state,
-                space: &mut self.machine.vm.memory,
-            },
-            owner: &mut front.owner.borrow_mut(),
+            context,
+            state: &mut self.machine.state,
+            vm: &mut self.machine.vm,
+            owner: &mut owner,
             thunk: front.thunk,
             methods: &self.fronts.bindings,
         };
         let mut pending = match settled {
-            Some(outcome) => win64::settle(&mut host, outcome),
+            Some(_) => {
+                let Some((then, resume)) = host
+                    .owner
+                    .ext
+                    .get_or_default::<PendingFrontWaits>()
+                    .waits
+                    .remove(&context)
+                else {
+                    return Err(format!(
+                        "missing parked Win64 front wait on context {context}"
+                    ));
+                };
+                let outcome = {
+                    let mut env = host.service_env();
+                    then(&mut env, resume.unwrap_or(Resume::Returned(0)))
+                };
+                win64::settle(&mut host, outcome)
+            }
             None => {
                 if host.answered(front.body)? {
                     return Ok(());
@@ -194,29 +215,28 @@ impl Session64 {
             }
         };
         while let Some(outcome) = pending {
-            let (wait, then, skip): (_, Continuation, bool) = match outcome {
-                Outcome::Fail(error) => return Err(error),
-                Outcome::Defer { then } => {
-                    let result = then(&mut host.env());
+            let (wait, then, skip): (_, ServiceContinuation, bool) = match outcome {
+                ServiceOutcome::Fail(error) => return Err(error),
+                ServiceOutcome::ExitProcess(code) => {
+                    drop(owner);
+                    self.finished = Some(code);
+                    return Ok(());
+                }
+                ServiceOutcome::Defer { then } => {
+                    let result = {
+                        let mut env = host.service_env();
+                        then(&mut env)
+                    };
                     pending = win64::settle(&mut host, result);
                     continue;
                 }
-                // The bridge starts guest callbacks itself. What it declines is
-                // a registered service, such as the Release of a DXGI adapter.
-                Outcome::Call {
-                    target, args, then, ..
-                } => {
-                    let result = service(&mut host.env(), target, args, then);
-                    pending = win64::settle(&mut host, result);
-                    continue;
-                }
-                Outcome::Block {
+                ServiceOutcome::Block {
                     wait,
                     then,
                     allow_time_skip,
                 } if scheduled => (wait, then, allow_time_skip),
                 // The scheduler serves the host between any two threads.
-                Outcome::HostRequest { then } if scheduled => {
+                ServiceOutcome::HostRequest { then } if scheduled => {
                     (Wait::Yield, Box::new(move |env, _| then(env)), false)
                 }
                 _ => {
@@ -224,7 +244,24 @@ impl Session64 {
                     return Err(format!("unsupported Win64 continuation in {name}"));
                 }
             };
-            self.threads[self.current].wait_front(wait, then, entry, skip);
+            host.owner
+                .ext
+                .get_or_default::<PendingFrontWaits>()
+                .waits
+                .insert(context, (then, None));
+            let bridge: Continuation = Box::new(move |env, resume| {
+                if let Some(slot) = env
+                    .ext
+                    .get_or_default::<PendingFrontWaits>()
+                    .waits
+                    .get_mut(&context)
+                {
+                    slot.1 = Some(resume);
+                }
+                Outcome::Return(0)
+            });
+            drop(owner);
+            self.threads[self.current].wait_front(wait, bridge, entry, skip);
             return Ok(());
         }
         Ok(())
@@ -278,20 +315,10 @@ fn lend(owner: &Machine<Cpu>) -> direct::Host<'_> {
     unsafe { direct::Host::lending(owner.sys.services(&owner.ext)) }
 }
 
-/// Run a service of the machine's own by its [`THUNK_BASE`] address.
-fn service(env: &mut Env<'_>, target: u32, args: Vec<u32>, then: Continuation) -> Outcome {
-    let id = target
-        .checked_sub(THUNK_BASE)
-        .filter(|offset| offset.is_multiple_of(THUNK_STRIDE))
-        .map(|offset| offset / THUNK_STRIDE);
-    match id.filter(|&id| id < env.sys.thunks.len()) {
-        Some(id) => env.invoke_host_u32(id, args, then),
-        None => Outcome::Fail(format!("invalid service callback {target:#x}")),
-    }
-}
-
 struct DxCall<'a> {
-    call: Invocation<'a>,
+    context: u32,
+    state: &'a mut adv_cpu::amd64::ScalarState,
+    vm: &'a mut Vm64,
     owner: &'a mut Machine<Cpu>,
     thunk: u32,
     methods: &'a BTreeMap<(String, String), GuestVa>,
@@ -301,12 +328,12 @@ impl DxCall<'_> {
     /// Whether the method's faster form answered. It is not asked about what else
     /// comes through this entry: other methods' calls and callbacks' returns.
     fn answered(&mut self, body: Option<DirectBody64>) -> Result<bool, String> {
-        let Some(body) = body.filter(|_| win64::is_own_call(self.call.state)) else {
+        let Some(body) = body.filter(|_| win64::is_own_call(self.state)) else {
             return Ok(false);
         };
         let invocation = Invocation {
-            state: self.call.state,
-            space: self.call.space,
+            state: self.state,
+            space: &mut self.vm.memory,
         };
         match body.run(invocation, lend(self.owner)) {
             Ok(()) => Ok(true),
@@ -314,21 +341,25 @@ impl DxCall<'_> {
             Err(stop) => Err(format!("AMD64 body {}: {stop:?}", self.thunk)),
         }
     }
+
+    fn service_env(&mut self) -> ServiceEnv<'_> {
+        ServiceEnv {
+            context: self.context,
+            vm: self.vm,
+            services: &mut self.owner.sys.services,
+            ext: &mut self.owner.ext,
+            thunk: self.thunk,
+        }
+    }
 }
 
 impl Host for DxCall<'_> {
-    fn invocation(&mut self) -> Invocation<'_> {
-        Invocation {
-            state: self.call.state,
-            space: self.call.space,
-        }
-    }
-
-    fn env(&mut self) -> Env<'_> {
-        Env {
-            context: self.owner.sys.current,
-            cpu: &mut self.owner.cpu,
-            sys: &mut self.owner.sys,
+    fn parts(&mut self) -> HostParts<'_> {
+        HostParts {
+            context: self.context,
+            state: self.state,
+            vm: self.vm,
+            services: &mut self.owner.sys.services,
             ext: &mut self.owner.ext,
             thunk: self.thunk,
         }

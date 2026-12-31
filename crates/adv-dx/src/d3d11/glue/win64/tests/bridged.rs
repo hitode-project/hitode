@@ -291,7 +291,7 @@ fn outputs_that_cannot_be_written_change_nothing() {
     let fixed = f.guest.read_only([JUNK; 2]);
     let everything = |f: &mut Fixture| {
         let objects = [f.device, f.context, buffer].map(|this| f.guest.check_interface(this));
-        (f.guest.env().sys.objects.object_count(), objects)
+        (f.guest.services.objects.object_count(), objects)
     };
     let before = everything(&mut f);
     for (name, desc) in [

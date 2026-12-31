@@ -21,7 +21,7 @@ pub struct Created {
 }
 
 /// Decode `D3D_DRIVER_TYPE`, which is settled before the level array is read.
-pub fn driver(env: &Env<'_>, raw: u32) -> Result<Driver, Error> {
+pub fn driver(env: &ServiceEnv<'_>, raw: u32) -> Result<Driver, Error> {
     if env.ext.get::<State>().force_d3d9 {
         return Err(crate::d3d11::caps::Error::Unsupported.into());
     }
@@ -38,7 +38,7 @@ pub fn driver(env: &Env<'_>, raw: u32) -> Result<Driver, Error> {
 
 /// Choose a level and adapter. `core` applies D3D10CoreCreateDevice's rules.
 pub fn select(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     adapter: u32,
     request: DeviceRequest<'_>,
     core: bool,
@@ -73,10 +73,14 @@ pub fn select(
     })
 }
 
-pub fn create(env: &mut Env<'_>, selection: Selection, flags: u32) -> Result<Created, Error> {
+pub fn create(
+    env: &mut ServiceEnv<'_>,
+    selection: Selection,
+    flags: u32,
+) -> Result<Created, Error> {
     let device = alloc(env, FACE.0)?;
     let table = table(env);
-    if let Err(error) = table.attach_device(&mut env.sys.objects, device, selection.report) {
+    if let Err(error) = table.attach_device(&mut env.services.objects, device, selection.report) {
         free(env, device);
         return Err(error.into());
     }
@@ -100,21 +104,21 @@ pub fn create(env: &mut Env<'_>, selection: Selection, flags: u32) -> Result<Cre
 /// Release a reference its caller never received. No guest code has reached
 /// what dies with it, so the one interface that can hold, a device's adapter,
 /// is released here and not by a guest call.
-pub fn drop_reference(env: &mut Env<'_>, pointer: u32) {
-    let released = table(env).release(&mut env.sys.objects, pointer);
+pub fn drop_reference(env: &mut ServiceEnv<'_>, pointer: u32) {
+    let released = table(env).release(&mut env.services.objects, pointer);
     for adapter in reclaim(env, released) {
         crate::dxgi::release_device_adapter(env, adapter);
     }
 }
 
-fn attach_context(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Error> {
+fn attach_context(env: &mut ServiceEnv<'_>, device: u32, flags: u32) -> Result<u32, Error> {
     let table = table(env);
     let context = alloc(env, context::FACE.0)?;
-    if let Err(error) = table.attach_context(&mut env.sys.objects, context, device) {
+    if let Err(error) = table.attach_context(&mut env.services.objects, context, device) {
         free(env, context);
         return Err(error.into());
     }
-    if let Err(error) = table.retain_bound(&mut env.sys.objects, context) {
+    if let Err(error) = table.retain_bound(&mut env.services.objects, context) {
         drop_reference(env, context);
         return Err(error.into());
     }
@@ -126,11 +130,11 @@ fn attach_context(env: &mut Env<'_>, device: u32, flags: u32) -> Result<u32, Err
     Ok(context)
 }
 
-fn attach_multithread(env: &mut Env<'_>, device: u32, flags: u32) -> Result<(), Error> {
+fn attach_multithread(env: &mut ServiceEnv<'_>, device: u32, flags: u32) -> Result<(), Error> {
     use adv_abi::gfx_iids::{IID_ID3D10MULTITHREAD, IID_ID3D11MULTITHREAD};
     let iids = [IID_ID3D11MULTITHREAD, IID_ID3D10MULTITHREAD];
     attach_face(env, device, MULTITHREAD.0, &iids)?;
-    let handle = env.sys.objects.insert(adv_machine::Object::Mutex {
+    let handle = env.services.objects.insert(adv_machine::Object::Mutex {
         owner: None,
         recursion: 0,
     });
@@ -138,7 +142,7 @@ fn attach_multithread(env: &mut Env<'_>, device: u32, flags: u32) -> Result<(), 
         return Err(ObjectError::Exhausted.into());
     }
     let state = table(env)
-        .get_mut(&mut env.sys.objects, device)
+        .get_mut(&mut env.services.objects, device)
         .unwrap()
         .device_state_mut()
         .unwrap();
@@ -147,20 +151,23 @@ fn attach_multithread(env: &mut Env<'_>, device: u32, flags: u32) -> Result<(), 
     Ok(())
 }
 
-pub fn report<'a>(env: &'a Env<'_>, device: u32) -> Result<&'a Report, Error> {
+pub fn report<'a>(env: &'a ServiceEnv<'_>, device: u32) -> Result<&'a Report, Error> {
     ops::object(env, table(env), device)?
         .report()
         .ok_or(Error::InvalidArgument)
 }
 
-pub fn state<'a>(env: &'a Env<'_>, device: u32) -> Result<&'a crate::d3d11::object::Device, Error> {
+pub fn state<'a>(
+    env: &'a ServiceEnv<'_>,
+    device: u32,
+) -> Result<&'a crate::d3d11::object::Device, Error> {
     ops::object(env, table(env), device)?
         .device_state()
         .ok_or(Error::InvalidArgument)
 }
 
 fn state_mut<'a>(
-    env: &'a mut Env<'_>,
+    env: &'a mut ServiceEnv<'_>,
     device: u32,
 ) -> Result<&'a mut crate::d3d11::object::Device, Error> {
     ops::object_mut(env, table(env), device)?
@@ -238,17 +245,20 @@ impl Source {
 
 /// Create a resource holding packed `data`, one entry per subresource or none.
 pub fn resource(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: u32,
     resource: Resource,
     data: Vec<Vec<u8>>,
 ) -> Result<u32, Error> {
     let pointer = attach_resource(env, device, resource)?;
-    let object = table(env).get_mut(&mut env.sys.objects, pointer).unwrap();
+    let object = table(env)
+        .get_mut(&mut env.services.objects, pointer)
+        .unwrap();
     if let Some(storage) = object.mapping() {
         for (subresource, bytes) in data.iter().enumerate() {
             storage.initialize(subresource as u32, bytes, |address, data| {
-                env.cpu
+                env.vm
+                    .mem_mut()
                     .write(address, data)
                     .map_err(|_| Error::InvalidArgument)
             })?;
@@ -259,10 +269,14 @@ pub fn resource(
     Ok(pointer)
 }
 
-pub fn input_layout(env: &mut Env<'_>, device: u32, layout: InputLayout) -> Result<u32, Error> {
+pub fn input_layout(
+    env: &mut ServiceEnv<'_>,
+    device: u32,
+    layout: InputLayout,
+) -> Result<u32, Error> {
     let pointer = alloc(env, "ID3D11InputLayout")?;
     if let Err(error) =
-        table(env).attach_input_layout(&mut env.sys.objects, pointer, device, layout)
+        table(env).attach_input_layout(&mut env.services.objects, pointer, device, layout)
     {
         free(env, pointer);
         return Err(error.into());
@@ -271,9 +285,9 @@ pub fn input_layout(env: &mut Env<'_>, device: u32, layout: InputLayout) -> Resu
 }
 
 /// The resource of `device` a view names, settled before its description is read.
-pub fn viewed(env: &Env<'_>, device: u32, resource: u32) -> Result<(u32, Resource), Error> {
+pub fn viewed(env: &ServiceEnv<'_>, device: u32, resource: u32) -> Result<(u32, Resource), Error> {
     let resource = table(env)
-        .canonical(&env.sys.objects, resource)
+        .canonical(&env.services.objects, resource)
         .ok_or(Error::InvalidArgument)?;
     let object = ops::object(env, table(env), resource)?;
     if object.device() != Some(device) {
@@ -282,10 +296,10 @@ pub fn viewed(env: &Env<'_>, device: u32, resource: u32) -> Result<(u32, Resourc
     Ok((resource, object.resource().ok_or(Error::InvalidArgument)?))
 }
 
-pub fn validate_linkage(env: &Env<'_>, device: u32, linkage: u32) -> Result<(), Error> {
+pub fn validate_linkage(env: &ServiceEnv<'_>, device: u32, linkage: u32) -> Result<(), Error> {
     if linkage != 0
         && !table(env)
-            .get(&env.sys.objects, linkage)
+            .get(&env.services.objects, linkage)
             .is_some_and(|object| {
                 object.device() == Some(device) && object.class_linkage().is_some()
             })
@@ -296,15 +310,15 @@ pub fn validate_linkage(env: &Env<'_>, device: u32, linkage: u32) -> Result<(), 
 }
 
 pub fn shader(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     device: u32,
-    face: &str,
+    face: &'static str,
     shader: Shader,
     linkage: u32,
 ) -> Result<u32, Error> {
     let pointer = alloc(env, face)?;
     if let Err(error) =
-        table(env).attach_shader(&mut env.sys.objects, pointer, device, shader, linkage)
+        table(env).attach_shader(&mut env.services.objects, pointer, device, shader, linkage)
     {
         free(env, pointer);
         return Err(error.into());
@@ -312,23 +326,28 @@ pub fn shader(
     Ok(pointer)
 }
 
-pub fn query(env: &mut Env<'_>, device: u32, face: &str, query: Query) -> Result<u32, Error> {
+pub fn query(
+    env: &mut ServiceEnv<'_>,
+    device: u32,
+    face: &'static str,
+    query: Query,
+) -> Result<u32, Error> {
     let pointer = alloc(env, face)?;
-    if let Err(error) = table(env).attach_query(&mut env.sys.objects, pointer, device, query) {
+    if let Err(error) = table(env).attach_query(&mut env.services.objects, pointer, device, query) {
         free(env, pointer);
         return Err(error.into());
     }
     Ok(pointer)
 }
 
-pub fn removed_reason(env: &mut Env<'_>, device: u32) -> Result<(), Error> {
+pub fn removed_reason(env: &mut ServiceEnv<'_>, device: u32) -> Result<(), Error> {
     state(env, device)?;
     #[cfg(feature = "gpu")]
     gpu::check(env.ext)?;
     Ok(())
 }
 
-pub fn set_exception_mode(env: &mut Env<'_>, device: u32, flags: u32) -> Result<(), Error> {
+pub fn set_exception_mode(env: &mut ServiceEnv<'_>, device: u32, flags: u32) -> Result<(), Error> {
     if flags & !1 != 0 {
         return Err(Error::InvalidArgument);
     }
@@ -337,30 +356,30 @@ pub fn set_exception_mode(env: &mut Env<'_>, device: u32, flags: u32) -> Result<
 }
 
 /// Take the lock an application holds across several calls.
-pub fn enter(env: &Env<'_>, device: u32) -> Outcome {
+pub fn enter(env: &ServiceEnv<'_>, device: u32) -> ServiceOutcome {
     match state(env, device) {
-        Ok(state) => Outcome::block_then_return(
+        Ok(state) => ServiceOutcome::block(
             adv_machine::Wait::Object {
                 handle: state.thread_lock,
                 deadline: None,
             },
-            0,
+            |_, _| ServiceOutcome::Return(0),
         ),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-pub fn leave(env: &mut Env<'_>, device: u32) -> Result<(), Error> {
+pub fn leave(env: &mut ServiceEnv<'_>, device: u32) -> Result<(), Error> {
     let mutex = state(env, device)?.thread_lock;
-    if matches!(env.sys.objects.get(mutex), Some(adv_machine::Object::Mutex { owner: Some(owner), .. }) if *owner == env.context)
+    if matches!(env.services.objects.get(mutex), Some(adv_machine::Object::Mutex { owner: Some(owner), .. }) if *owner == env.context)
     {
-        env.sys.release_mutex(mutex);
+        env.services.release_mutex(mutex);
     }
     Ok(())
 }
 
 /// Set whether the device locks itself, returning whether it did.
-pub fn set_protected(env: &mut Env<'_>, device: u32, value: bool) -> Result<bool, Error> {
+pub fn set_protected(env: &mut ServiceEnv<'_>, device: u32, value: bool) -> Result<bool, Error> {
     let state = state_mut(env, device)?;
     Ok(std::mem::replace(&mut state.multithreaded, value))
 }

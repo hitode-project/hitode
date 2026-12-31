@@ -61,10 +61,18 @@ fn same_api(left: &str, right: &str) -> bool {
 /// Delay an explicit same-API warning until its final result is known. This
 /// retains the frontend's specific reason and avoids a second fallback event.
 pub(crate) fn defer_warning(env: &mut Env<'_>, api: &str, reason: &str) -> bool {
-    let Some(scope) = env
-        .ext
+    defer_warning_ext(env.ext, env.context, api, reason)
+}
+
+pub(crate) fn defer_warning_ext(
+    ext: &mut adv_machine::Ext,
+    context: adv_machine::CtxId,
+    api: &str,
+    reason: &str,
+) -> bool {
+    let Some(scope) = ext
         .try_get_mut::<Scopes>()
-        .and_then(|scopes| scopes.0.get_mut(&env.context))
+        .and_then(|scopes| scopes.0.get_mut(&context))
         .and_then(|stack| stack.last_mut())
     else {
         return false;

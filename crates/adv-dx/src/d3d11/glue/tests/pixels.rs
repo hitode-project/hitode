@@ -1317,24 +1317,29 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
     let mut machine = machine();
     let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
     machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+    struct Reenter(u32);
+    machine.ext.insert(Reenter(0));
     configure_surface_dc(
         &mut machine,
         MemoryDc {
             create: |env, surface, done| {
-                assert_eq!(env.cpu.read_u32(surface.pixels).unwrap(), 0xffff0000);
+                assert_eq!(env.vm.mem().read_u32(surface.pixels).unwrap(), 0xffff0000);
                 done(env, Ok(7))
             },
             // A second ReleaseDC finishes while the first is waiting for GdiFlush.
             flush: |env, _, _, done| {
                 env.ext.get_mut::<MemoryDc>().flush = |env, dc, surface, done| {
                     assert_eq!(dc, 7);
-                    env.cpu.write_u32(surface.pixels, 0xff0000ff).unwrap();
+                    env.vm
+                        .mem_mut()
+                        .write_u32(surface.pixels, 0xff0000ff)
+                        .unwrap();
                     done(env, Ok(()))
                 };
-                env.invoke_host_u32(env.thunk, vec![env.arg(0), 0], move |env, result| {
-                    assert_eq!(result.value(), 0);
-                    done(env, Ok(()))
-                })
+                let surface = env.ext.get::<Reenter>().0;
+                let inner = dxgi::dc::release_op(env, surface);
+                assert!(matches!(inner, ServiceOutcome::Return(0)));
+                done(env, Ok(()))
             },
             release: |env, dc, done| {
                 assert_eq!(dc, 7);
@@ -1366,6 +1371,7 @@ fn gdi_surface_dc_reads_gpu_output_and_uploads_gdi_writes() {
     machine.cpu.write(IID, &IID_IDXGISURFACE1).unwrap();
     assert_eq!(method(&mut machine, target, 0, &[IID, OUT]), 0);
     let surface = machine.cpu.read_u32(OUT).unwrap();
+    machine.ext.get_mut::<Reenter>().0 = surface;
     assert_eq!(method(&mut machine, surface, 11, &[0, OUT]), 0);
     assert_eq!(machine.cpu.read_u32(OUT).unwrap(), 7);
     let leased = refs(&mut machine, surface);
@@ -1411,7 +1417,6 @@ fn alt_enter_respects_window_association_and_toggles_exclusive_mode() {
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory: |_| unreachable!(),
             window: |_, _, _| None,
             submitted: |_, _, _, _| (),
             completed: |_, _| None,
@@ -1917,7 +1922,6 @@ fn guest_output_ownership_gamma_surface_copy_and_duplication_share_the_display()
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory: |_| unreachable!(),
             window: |_, _, _| None,
             submitted: |_, _, _, _| (),
             completed: |_, _| None,

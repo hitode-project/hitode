@@ -1,9 +1,9 @@
 //! Assembly dependencies and factory state.
 use super::abi::DXGI_GAMMA_CONTROL;
 use super::caps::{AdapterInfo, Display, PhysicalMode};
-use adv_abi::{Env, Outcome, com::Com};
+use adv_abi::com::Com;
 use adv_device::surface::SurfaceStore;
-use adv_machine::{Ext, Objects};
+use adv_machine::{Ext, Objects, ServiceEnv, ServiceOutcome};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -20,7 +20,7 @@ pub struct Provider {
 
 /// Device-backed calls forwarded to the graphics device front.
 pub trait Devices: Sync {
-    fn invoke(&self, env: &mut Env<'_>, call: DeviceCall) -> Outcome;
+    fn invoke(&self, env: &mut ServiceEnv<'_>, call: DeviceCall) -> ServiceOutcome;
 }
 
 #[derive(Clone, Copy, Debug)]

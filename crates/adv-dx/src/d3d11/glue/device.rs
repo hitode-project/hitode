@@ -145,70 +145,72 @@ fn create_device(
         level_out,
         context_out,
     ] = arguments;
-    status((|| {
-        if let Some((desc, out)) = swap
-            && out != 0
-        {
-            write(env, out, 0u32)?;
-            if desc == 0 {
-                return Err(Error::InvalidArgument);
-            }
-        }
-
-        for pointer in [device_out, context_out] {
-            if pointer != 0 {
-                write(env, pointer, 0u32)?;
-            }
-        }
-        if level_out != 0 {
-            write(env, level_out, 0u32)?;
-        }
-        let driver = calls::driver(env, driver)?;
-        let levels = (levels != 0)
-            .then(|| array::<u32>(env, levels, count))
-            .transpose()?;
-        let request = DeviceRequest {
-            driver,
-            has_adapter: adapter != 0,
-            has_software_module: module != 0,
-            levels: levels.as_deref(),
-            flags,
-            sdk_version: sdk,
-            level_count: count,
-            wants_device: device_out != 0 || swap.is_some_and(|(_, out)| out != 0),
-            wants_context: context_out != 0,
-        };
-        let selection = calls::select(env, adapter, request, core)?;
-        if level_out != 0 {
-            write(env, level_out, selection.level as u32)?;
-        }
-        if selection.status != 0 {
-            return Ok(selection.status);
-        }
-
-        let Created { device, context } = calls::create(env, selection, flags)?;
-        if let Some((desc, output)) = swap.filter(|(_, output)| *output != 0) {
-            let adapter = calls::state(env, device)?.adapter;
-            if let Err(error) =
-                crate::dxgi::create_device_swap_chain(env, adapter, device, desc, output)
+    crate::run_service_with(env, |env| {
+        status((|| {
+            if let Some((desc, out)) = swap
+                && out != 0
             {
-                calls::drop_reference(env, context);
-                calls::drop_reference(env, device);
-                return Err(error.into());
+                write(env, out, 0u32)?;
+                if desc == 0 {
+                    return Err(Error::InvalidArgument);
+                }
             }
-        }
-        if context_out != 0 {
-            write(env, context_out, context)?;
-        } else {
-            calls::drop_reference(env, context);
-        }
-        if device_out != 0 {
-            write(env, device_out, device)?;
-        } else {
-            calls::drop_reference(env, device);
-        }
-        Ok(0)
-    })())
+
+            for pointer in [device_out, context_out] {
+                if pointer != 0 {
+                    write(env, pointer, 0u32)?;
+                }
+            }
+            if level_out != 0 {
+                write(env, level_out, 0u32)?;
+            }
+            let driver = calls::driver(env, driver)?;
+            let levels = (levels != 0)
+                .then(|| array::<u32>(env, levels, count))
+                .transpose()?;
+            let request = DeviceRequest {
+                driver,
+                has_adapter: adapter != 0,
+                has_software_module: module != 0,
+                levels: levels.as_deref(),
+                flags,
+                sdk_version: sdk,
+                level_count: count,
+                wants_device: device_out != 0 || swap.is_some_and(|(_, out)| out != 0),
+                wants_context: context_out != 0,
+            };
+            let selection = calls::select(env, adapter, request, core)?;
+            if level_out != 0 {
+                write(env, level_out, selection.level as u32)?;
+            }
+            if selection.status != 0 {
+                return Ok(selection.status);
+            }
+
+            let Created { device, context } = calls::create(env, selection, flags)?;
+            if let Some((desc, output)) = swap.filter(|(_, output)| *output != 0) {
+                let adapter = calls::state(env, device)?.adapter;
+                if let Err(error) =
+                    crate::dxgi::create_device_swap_chain(env, adapter, device, desc, output)
+                {
+                    calls::drop_reference(env, context);
+                    calls::drop_reference(env, device);
+                    return Err(error.into());
+                }
+            }
+            if context_out != 0 {
+                write(env, context_out, context)?;
+            } else {
+                calls::drop_reference(env, context);
+            }
+            if device_out != 0 {
+                write(env, device_out, device)?;
+            } else {
+                calls::drop_reference(env, device);
+            }
+            Ok(0)
+        })())
+    })
 }
 
 fn resource<T: Pod>(
@@ -216,28 +218,30 @@ fn resource<T: Pod>(
     validate: impl FnOnce(T, bool, &Report, u64) -> Result<Resource, super::super::desc::Error>,
 ) -> Outcome {
     let (device, desc, initial, out) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
-    status((|| {
-        let max_size = env.ext.get::<State>().devices.max_buffer_size;
-        let resource = validate(
-            read(env, desc)?,
-            initial != 0,
-            report(env, device)?,
-            max_size,
-        )?;
-        let initial = if initial == 0 {
-            Vec::new()
-        } else {
-            array::<D3D11_SUBRESOURCE_DATA>(env, initial, resource.subresources())?
-        };
-        output(env, out, |env| {
-            let data = initial_data(env, resource, &initial)?;
-            calls::resource(env, device, resource, data)
-        })
-    })())
+    crate::run_service_with(env, |env| {
+        status((|| {
+            let max_size = env.ext.get::<State>().devices.max_buffer_size;
+            let resource = validate(
+                read(env, desc)?,
+                initial != 0,
+                report(env, device)?,
+                max_size,
+            )?;
+            let initial = if initial == 0 {
+                Vec::new()
+            } else {
+                array::<D3D11_SUBRESOURCE_DATA>(env, initial, resource.subresources())?
+            };
+            output(env, out, |env| {
+                let data = initial_data(env, resource, &initial)?;
+                calls::resource(env, device, resource, data)
+            })
+        })())
+    })
 }
 
 fn initial_data(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     resource: Resource,
     initial: &[D3D11_SUBRESOURCE_DATA],
 ) -> Result<Vec<Vec<u8>>, Error> {
@@ -275,21 +279,23 @@ texture!(texture_3d, new_3d);
 fn input_layout(env: &mut Env<'_>) -> Outcome {
     let [device, elements, count, bytecode, size, out] =
         std::array::from_fn(|index| env.arg(index as u32));
-    status((|| {
-        if count > 32 {
-            return Err(Error::InvalidArgument);
-        }
-        let entries = array::<D3D11_INPUT_ELEMENT_DESC>(env, elements, count)?
-            .into_iter()
-            .map(|entry| semantic_name(env, entry.SemanticName).map(|name| (name, entry)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let signature = array::<u8>(env, bytecode, size)?;
-        let layout = InputLayout::new(entries, &signature, report(env, device)?)?;
-        output(env, out, |env| calls::input_layout(env, device, layout))
-    })())
+    crate::run_service_with(env, |env| {
+        status((|| {
+            if count > 32 {
+                return Err(Error::InvalidArgument);
+            }
+            let entries = array::<D3D11_INPUT_ELEMENT_DESC>(env, elements, count)?
+                .into_iter()
+                .map(|entry| semantic_name(env, entry.SemanticName).map(|name| (name, entry)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let signature = array::<u8>(env, bytecode, size)?;
+            let layout = InputLayout::new(entries, &signature, report(env, device)?)?;
+            output(env, out, |env| calls::input_layout(env, device, layout))
+        })())
+    })
 }
 
-pub(super) fn semantic_name(env: &Env<'_>, pointer: u32) -> Result<Vec<u8>, Error> {
+pub(super) fn semantic_name(env: &ServiceEnv<'_>, pointer: u32) -> Result<Vec<u8>, Error> {
     terminated(|offset| {
         let address = pointer.checked_add(offset).ok_or(Error::InvalidArgument)?;
         read(env, address)
@@ -311,14 +317,16 @@ fn terminated(mut byte: impl FnMut(u32) -> Result<u8, Error>) -> Result<Vec<u8>,
 
 fn view<T: Pod + Into<ViewDesc>>(env: &mut Env<'_>, kind: ViewKind) -> Outcome {
     let (device, resource, desc, out) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
-    status((|| {
-        let (resource, description) = calls::viewed(env, device, resource)?;
-        let desc = (desc != 0)
-            .then(|| read::<T>(env, desc).map(Into::into))
-            .transpose()?;
-        let view = View::new(kind, description, desc, report(env, device)?)?;
-        output(env, out, |env| Ok(attach_view(env, resource, view)?))
-    })())
+    crate::run_service_with(env, |env| {
+        status((|| {
+            let (resource, description) = calls::viewed(env, device, resource)?;
+            let desc = (desc != 0)
+                .then(|| read::<T>(env, desc).map(Into::into))
+                .transpose()?;
+            let view = View::new(kind, description, desc, report(env, device)?)?;
+            output(env, out, |env| Ok(attach_view(env, resource, view)?))
+        })())
+    })
 }
 
 fn srv(env: &mut Env<'_>) -> Outcome {
@@ -334,17 +342,19 @@ fn dsv(env: &mut Env<'_>) -> Outcome {
     view::<D3D11_DEPTH_STENCIL_VIEW_DESC>(env, ViewKind::DepthStencil)
 }
 
-fn shader(env: &mut Env<'_>, stage: Stage, face: &str) -> Outcome {
+fn shader(env: &mut Env<'_>, stage: Stage, face: &'static str) -> Outcome {
     let (device, bytes, length, linkage, out) =
         (env.arg(0), env.arg(1), env.arg(2), env.arg(3), env.arg(4));
-    status((|| {
-        calls::validate_linkage(env, device, linkage)?;
-        let bytecode = array::<u8>(env, bytes, length)?;
-        let shader = Shader::new(stage, &bytecode, linkage != 0, report(env, device)?)?;
-        output(env, out, |env| {
-            calls::shader(env, device, face, shader, linkage)
-        })
-    })())
+    crate::run_service_with(env, |env| {
+        status((|| {
+            calls::validate_linkage(env, device, linkage)?;
+            let bytecode = array::<u8>(env, bytes, length)?;
+            let shader = Shader::new(stage, &bytecode, linkage != 0, report(env, device)?)?;
+            output(env, out, |env| {
+                calls::shader(env, device, face, shader, linkage)
+            })
+        })())
+    })
 }
 
 fn stream_output_shader(env: &mut Env<'_>) -> Outcome {
@@ -361,34 +371,36 @@ fn stream_output_shader(env: &mut Env<'_>) -> Outcome {
         linkage,
         out,
     ] = std::array::from_fn(|index| env.arg(index as u32));
-    status((|| {
-        if count > 512 || stride_count > 4 {
-            return Err(Error::InvalidArgument);
-        }
-        calls::validate_linkage(env, device, linkage)?;
-        let entries = array::<D3D11_SO_DECLARATION_ENTRY>(env, entries, count)?
-            .into_iter()
-            .map(|entry| {
-                let name = (entry.SemanticName != 0)
-                    .then(|| semantic_name(env, entry.SemanticName))
-                    .transpose()?;
-                Ok((name, entry))
+    crate::run_service_with(env, |env| {
+        status((|| {
+            if count > 512 || stride_count > 4 {
+                return Err(Error::InvalidArgument);
+            }
+            calls::validate_linkage(env, device, linkage)?;
+            let entries = array::<D3D11_SO_DECLARATION_ENTRY>(env, entries, count)?
+                .into_iter()
+                .map(|entry| {
+                    let name = (entry.SemanticName != 0)
+                        .then(|| semantic_name(env, entry.SemanticName))
+                        .transpose()?;
+                    Ok((name, entry))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let bytes = array::<u8>(env, bytecode, size)?;
+            let strides = array::<u32>(env, strides, stride_count)?;
+            let shader = Shader::with_stream_output(
+                &bytes,
+                linkage != 0,
+                report(env, device)?,
+                &entries,
+                &strides,
+                rasterized,
+            )?;
+            output(env, out, |env| {
+                calls::shader(env, device, "ID3D11GeometryShader", shader, linkage)
             })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let bytes = array::<u8>(env, bytecode, size)?;
-        let strides = array::<u32>(env, strides, stride_count)?;
-        let shader = Shader::with_stream_output(
-            &bytes,
-            linkage != 0,
-            report(env, device)?,
-            &entries,
-            &strides,
-            rasterized,
-        )?;
-        output(env, out, |env| {
-            calls::shader(env, device, "ID3D11GeometryShader", shader, linkage)
-        })
-    })())
+        })())
+    })
 }
 
 fn vertex_shader(env: &mut Env<'_>) -> Outcome {
@@ -415,10 +427,12 @@ fn pipeline<T: Pod>(
     validate: impl FnOnce(T, FeatureLevel) -> Result<PipelineState, super::super::desc::Error>,
 ) -> Outcome {
     let (device, description, out) = (env.arg(0), env.arg(1), env.arg(2));
-    status((|| {
-        let state = validate(read(env, description)?, report(env, device)?.level)?;
-        output(env, out, |env| Ok(attach_pipeline(env, device, state)?))
-    })())
+    crate::run_service_with(env, |env| {
+        status((|| {
+            let state = validate(read(env, description)?, report(env, device)?.level)?;
+            output(env, out, |env| Ok(attach_pipeline(env, device, state)?))
+        })())
+    })
 }
 
 fn blend(env: &mut Env<'_>) -> Outcome {
@@ -442,11 +456,13 @@ fn sampler(env: &mut Env<'_>) -> Outcome {
 
 fn format_support(env: &mut Env<'_>) -> Outcome {
     let (device, format, out) = (env.arg(0), env.arg(1), env.arg(2));
-    call((|| {
-        let support = report(env, device)?.check_format(format);
-        write(env, out, support.unwrap_or(0))?;
-        Ok(support.map(|_| ())?)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let support = report(env, device)?.check_format(format);
+            write(env, out, support.unwrap_or(0))?;
+            Ok(support.map(|_| ())?)
+        })())
+    })
 }
 
 fn multisample_quality(env: &mut Env<'_>) -> Outcome {
@@ -467,71 +483,90 @@ fn sample_quality(
     tiled: bool,
     out: u32,
 ) -> Outcome {
-    call((|| {
-        let quality = report(env, device)?.multisample_quality(format, count)?;
-        write(env, out, if tiled { 0 } else { quality })
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let quality = report(env, device)?.multisample_quality(format, count)?;
+            write(env, out, if tiled { 0 } else { quality })
+        })())
+    })
 }
 
 fn resource_tiling(env: &mut Env<'_>) -> Outcome {
     let [tiles, packed, shape, count] = std::array::from_fn(|i| env.arg(i as u32 + 2));
     // Ordinary resources have no tile shape or subresource tilings.
-    call((|| {
-        for out in [tiles, count] {
-            if out != 0 {
-                write(env, out, 0u32)?;
+    crate::run_service_with(env, |env| {
+        call((|| {
+            for out in [tiles, count] {
+                if out != 0 {
+                    write(env, out, 0u32)?;
+                }
             }
-        }
-        if packed != 0 {
-            write(env, packed, D3D11_PACKED_MIP_DESC::default())?;
-        }
-        if shape != 0 {
-            write(env, shape, D3D11_TILE_SHAPE::default())?;
-        }
-        Ok(())
-    })())
+            if packed != 0 {
+                write(env, packed, D3D11_PACKED_MIP_DESC::default())?;
+            }
+            if shape != 0 {
+                write(env, shape, D3D11_TILE_SHAPE::default())?;
+            }
+            Ok(())
+        })())
+    })
 }
 
 fn counter_info(env: &mut Env<'_>) -> Outcome {
     let (device, out) = (env.arg(0), env.arg(1));
-    call((|| {
-        let info = report(env, device)?.counter_info();
-        write(env, out, info)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let info = report(env, device)?.counter_info();
+            write(env, out, info)
+        })())
+    })
 }
 
 fn check_counter(env: &mut Env<'_>) -> Outcome {
-    call((|| {
-        read::<D3D11_COUNTER_DESC>(env, env.arg(1))?;
-        Ok(report(env, env.arg(0))?.check_counter()?)
-    })())
+    let (device, desc) = (env.arg(0), env.arg(1));
+    crate::run_service_with(env, |env| {
+        call((|| {
+            read::<D3D11_COUNTER_DESC>(env, desc)?;
+            Ok(report(env, device)?.check_counter()?)
+        })())
+    })
 }
 
 fn feature_support(env: &mut Env<'_>) -> Outcome {
     let (device, feature, data, size) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
-    call((|| {
-        let format = if matches!(feature, 2 | 3) {
-            read(env, data)?
-        } else {
-            0
-        };
-        let answer = report(env, device)?.check_feature(feature, size as usize, format)?;
-        env.cpu
-            .write(data, bytemuck::cast_slice(answer.words()))
-            .map_err(|_| Error::InvalidArgument)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let format = if matches!(feature, 2 | 3) {
+                read(env, data)?
+            } else {
+                0
+            };
+            let answer = report(env, device)?.check_feature(feature, size as usize, format)?;
+            env.vm
+                .mem_mut()
+                .write(u64::from(data), bytemuck::cast_slice(answer.words()))
+                .map_err(|_| Error::InvalidArgument)
+        })())
+    })
 }
 
 fn feature_level(env: &mut Env<'_>) -> Outcome {
-    status(report(env, env.arg(0)).map(|report| report.level as u32))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| {
+        status(report(env, device).map(|report| report.level as u32))
+    })
 }
 
 fn creation_flags(env: &mut Env<'_>) -> Outcome {
-    status(calls::state(env, env.arg(0)).map(|state| state.flags))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| {
+        status(calls::state(env, device).map(|state| state.flags))
+    })
 }
 
 fn removed_reason(env: &mut Env<'_>) -> Outcome {
-    call(calls::removed_reason(env, env.arg(0)))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| call(calls::removed_reason(env, device)))
 }
 
 fn immediate_context(env: &mut Env<'_>) -> Outcome {
@@ -540,39 +575,48 @@ fn immediate_context(env: &mut Env<'_>) -> Outcome {
 
 fn set_exception_mode(env: &mut Env<'_>) -> Outcome {
     let (device, flags) = (env.arg(0), env.arg(1));
-    call(calls::set_exception_mode(env, device, flags))
+    crate::run_service_with(env, |env| {
+        call(calls::set_exception_mode(env, device, flags))
+    })
 }
 
 fn exception_mode(env: &mut Env<'_>) -> Outcome {
-    status(calls::state(env, env.arg(0)).map(|state| state.exception_mode))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| {
+        status(calls::state(env, device).map(|state| state.exception_mode))
+    })
 }
 
 #[cfg(not(feature = "gpu"))]
 fn unsupported_output(env: &mut Env<'_>, slot: u32, error: u32) -> Outcome {
     let output = env.arg(slot);
     if output != 0 {
-        let _ = write(env, output, 0u32);
+        env.with_service_env(|env| {
+            let _ = write(env, output, 0u32);
+        });
     }
     Outcome::Return(error)
 }
 
 fn open_shared(env: &mut Env<'_>) -> Outcome {
     let (device, handle, iid, out) = (env.arg(0), env.arg(1), env.arg(2), env.arg(3));
-    call((|| {
-        write(env, out, 0u32)?;
-        #[cfg(feature = "gpu")]
-        {
-            report(env, device)?;
-            let iid = read(env, iid)?;
-            let resource = dxgi::shared::open_legacy(env, device, handle, iid)?;
-            write(env, out, resource)
-        }
-        #[cfg(not(feature = "gpu"))]
-        {
-            let _ = (device, handle, iid);
-            Err(Error::InvalidArgument)
-        }
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            write(env, out, 0u32)?;
+            #[cfg(feature = "gpu")]
+            {
+                report(env, device)?;
+                let iid = read(env, iid)?;
+                let resource = dxgi::shared::open_legacy(env, device, handle, iid)?;
+                write(env, out, resource)
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                let _ = (device, handle, iid);
+                Err(Error::InvalidArgument)
+            }
+        })())
+    })
 }
 fn open_shared_nt(env: &mut Env<'_>) -> Outcome {
     #[cfg(feature = "gpu")]
@@ -598,35 +642,42 @@ fn create_predicate(env: &mut Env<'_>) -> Outcome {
 
 fn new_query(env: &mut Env<'_>, predicate: bool) -> Outcome {
     let (device, desc, out) = (env.arg(0), env.arg(1), env.arg(2));
-    status((|| {
-        report(env, device)?;
-        let query = Query::new(read(env, desc)?, predicate)?;
-        let face = if predicate {
-            "ID3D11Predicate"
-        } else {
-            "ID3D11Query"
-        };
-        output(env, out, |env| calls::query(env, device, face, query))
-    })())
+    crate::run_service_with(env, |env| {
+        status((|| {
+            report(env, device)?;
+            let query = Query::new(read(env, desc)?, predicate)?;
+            let face = if predicate {
+                "ID3D11Predicate"
+            } else {
+                "ID3D11Query"
+            };
+            output(env, out, |env| calls::query(env, device, face, query))
+        })())
+    })
 }
 
 pub(super) fn query_size(env: &mut Env<'_>) -> Outcome {
-    status(ops::object(env, table(env), env.arg(0)).and_then(|object| {
-        object
-            .query()
-            .map(|query| query.kind.size())
-            .ok_or(Error::InvalidArgument)
-    }))
+    let this = env.arg(0);
+    crate::run_service_with(env, |env| {
+        status(ops::object(env, table(env), this).and_then(|object| {
+            object
+                .query()
+                .map(|query| query.kind.size())
+                .ok_or(Error::InvalidArgument)
+        }))
+    })
 }
 
 pub(super) fn query_desc(env: &mut Env<'_>) -> Outcome {
     let (pointer, out) = (env.arg(0), env.arg(1));
-    call((|| {
-        let query = ops::object(env, table(env), pointer)?
-            .query()
-            .ok_or(Error::InvalidArgument)?;
-        write(env, out, query.desc)
-    })())
+    crate::run_service_with(env, |env| {
+        call((|| {
+            let query = ops::object(env, table(env), pointer)?
+                .query()
+                .ok_or(Error::InvalidArgument)?;
+            write(env, out, query.desc)
+        })())
+    })
 }
 
 pub(super) const MULTITHREAD: (&str, &[Slot]) = (
@@ -671,15 +722,22 @@ pub(super) const MULTITHREAD: (&str, &[Slot]) = (
 );
 
 fn enter(env: &mut Env<'_>) -> Outcome {
-    calls::enter(env, env.arg(0))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| calls::enter(env, device))
 }
 fn leave(env: &mut Env<'_>) -> Outcome {
-    call(calls::leave(env, env.arg(0)))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| call(calls::leave(env, device)))
 }
 fn set_protected(env: &mut Env<'_>) -> Outcome {
     let (device, value) = (env.arg(0), env.arg(1) != 0);
-    status(calls::set_protected(env, device, value).map(u32::from))
+    crate::run_service_with(env, |env| {
+        status(calls::set_protected(env, device, value).map(u32::from))
+    })
 }
 fn protected(env: &mut Env<'_>) -> Outcome {
-    status(calls::state(env, env.arg(0)).map(|state| u32::from(state.multithreaded)))
+    let device = env.arg(0);
+    crate::run_service_with(env, |env| {
+        status(calls::state(env, device).map(|state| u32::from(state.multithreaded)))
+    })
 }

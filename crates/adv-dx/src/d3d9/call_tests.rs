@@ -690,29 +690,25 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         f.m.cpu.read(out_buf, &mut mem).unwrap();
         outs.push(mem);
         results.push(f.m.ext.get::<Hresults>().0.clone());
-        let env_now = Env {
-            context: f.m.sys.current,
-            cpu: &mut f.m.cpu,
-            sys: &mut f.m.sys,
-            ext: &mut f.m.ext,
-            thunk: 0,
-        };
-        let d = device(&env_now, this).unwrap();
-        let id_of = |ptr: u32| com(&env_now).identity::<Payload>(&env_now.sys.objects, ptr.into());
-        let hot = d.hot.borrow();
-        assert_eq!(hot.shaders.vertex, id_of(vs));
-        assert_eq!(hot.shaders.pixel, id_of(ps));
-        assert_eq!(hot.buffers.declaration, None);
-        assert_eq!(hot.buffers.streams[0].buffer, id_of(vb));
-        assert_eq!(hot.buffers.streams[0].offset, 32);
-        assert_eq!(hot.buffers.streams[0].stride, 16);
-        assert_eq!(hot.buffers.frequencies[0], 0x4000_0002);
-        assert_eq!(hot.buffers.indices, id_of(ib));
-        assert_eq!(hot.texture, id_of(tex));
-        assert_eq!(hot.shaders.textures[0], None);
-        keys.push(hot.fixed.key());
-        versions.push(hot.versions);
-        fingerprints.push(hot.fingerprints());
+        f.m.with_service_env(|env_now| {
+            let d = device(env_now, this).unwrap();
+            let id_of =
+                |ptr: u32| com(env_now).identity::<Payload>(&env_now.services.objects, ptr.into());
+            let hot = d.hot.borrow();
+            assert_eq!(hot.shaders.vertex, id_of(vs));
+            assert_eq!(hot.shaders.pixel, id_of(ps));
+            assert_eq!(hot.buffers.declaration, None);
+            assert_eq!(hot.buffers.streams[0].buffer, id_of(vb));
+            assert_eq!(hot.buffers.streams[0].offset, 32);
+            assert_eq!(hot.buffers.streams[0].stride, 16);
+            assert_eq!(hot.buffers.frequencies[0], 0x4000_0002);
+            assert_eq!(hot.buffers.indices, id_of(ib));
+            assert_eq!(hot.texture, id_of(tex));
+            assert_eq!(hot.shaders.textures[0], None);
+            keys.push(hot.fixed.key());
+            versions.push(hot.versions);
+            fingerprints.push(hot.fingerprints());
+        });
     }
 
     assert_eq!(results[0], results[1]);
@@ -732,18 +728,11 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         .insert("IDirect3DTexture9", 0);
     let this = f.device;
     f.okay("IDirect3DDevice9::SetRenderState", &[this, 22, 1]);
-    let (v0, key0) = {
-        let e = Env {
-            context: f.m.sys.current,
-            cpu: &mut f.m.cpu,
-            sys: &mut f.m.sys,
-            ext: &mut f.m.ext,
-            thunk: 0,
-        };
-        let d = device(&e, this).unwrap();
+    let (v0, key0) = f.m.with_service_env(|e| {
+        let d = device(e, this).unwrap();
         let hot = d.hot.borrow();
         (hot.versions, hot.fixed.key())
-    };
+    });
     let mut code = Asm::new(CODE);
     call(
         &mut f,
@@ -759,17 +748,12 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
     );
     call(&mut f, &mut code, "exit", &[]);
     run(&mut f, code);
-    let e = Env {
-        context: f.m.sys.current,
-        cpu: &mut f.m.cpu,
-        sys: &mut f.m.sys,
-        ext: &mut f.m.ext,
-        thunk: 0,
-    };
-    let d = device(&e, this).unwrap();
-    let hot = d.hot.borrow();
-    assert_eq!(hot.versions, v0);
-    assert_eq!(hot.fixed.key(), key0);
+    f.m.with_service_env(|e| {
+        let d = device(e, this).unwrap();
+        let hot = d.hot.borrow();
+        assert_eq!(hot.versions, v0);
+        assert_eq!(hot.fixed.key(), key0);
+    });
 }
 
 // spec: GFX-REC-6, PROC-MACH-8, A64-CALL-6
@@ -826,8 +810,8 @@ fn shared_bindings_transfer_repeated_slots_and_defer_final_release() {
     assert_eq!(invoke(&mut f, direct::STATEBLOCK_APPLY, block, 0, 0), Ok(0));
     assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(4));
     let mut env = stretch::tests::env(&mut f.m);
-    assert_eq!(release(&mut env, block), 0);
-    assert_eq!(release(&mut env, tex), 0);
+    assert_eq!(env.with_service_env(|e| release(e, block)), 0);
+    assert_eq!(env.with_service_env(|e| release(e, tex)), 0);
     f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
     assert_eq!(
         invoke(&mut f, direct::SET_TEXTURE, d, 3, 0),
@@ -895,9 +879,11 @@ fn d3d9_direct_bodies_fall_back_for_stateblock_recording_dirty_managed_texture_r
             Conv::Stdcall { argc: 0 },
             |env| {
                 let this = env.ext.get::<FallbackChecks>().device;
-                let d = device(env, this).unwrap();
-                assert_eq!(d.hot.borrow().fixed.render[&22], 3);
-                assert_eq!(d.hot.borrow().shaders.vertex_constants.floats[2], [0.; 4]);
+                env.with_service_env(|e| {
+                    let d = device(e, this).unwrap();
+                    assert_eq!(d.hot.borrow().fixed.render[&22], 3);
+                    assert_eq!(d.hot.borrow().shaders.vertex_constants.floats[2], [0.; 4]);
+                });
                 Outcome::Return(0)
             },
         );
@@ -907,12 +893,14 @@ fn d3d9_direct_bodies_fall_back_for_stateblock_recording_dirty_managed_texture_r
             Conv::Stdcall { argc: 0 },
             |env| {
                 let this = env.ext.get::<FallbackChecks>().device;
-                let d = device(env, this).unwrap();
-                assert_eq!(d.hot.borrow().fixed.render[&22], 1);
-                assert_eq!(
-                    d.hot.borrow().shaders.vertex_constants.floats[2],
-                    [0.5, 0.25, 0.125, 1.0]
-                );
+                env.with_service_env(|e| {
+                    let d = device(e, this).unwrap();
+                    assert_eq!(d.hot.borrow().fixed.render[&22], 1);
+                    assert_eq!(
+                        d.hot.borrow().shaders.vertex_constants.floats[2],
+                        [0.5, 0.25, 0.125, 1.0]
+                    );
+                });
                 Outcome::Return(0)
             },
         );
@@ -922,9 +910,9 @@ fn d3d9_direct_bodies_fall_back_for_stateblock_recording_dirty_managed_texture_r
             Conv::Stdcall { argc: 0 },
             |env| {
                 let tex = env.ext.get::<FallbackChecks>().tex;
-                let r = resources::resource(env, tex).unwrap();
-                let target =
-                    (env.ext.get::<State>().provider.target)(env.ext, r.surface.unwrap()).unwrap();
+                let surface =
+                    env.with_service_env(|e| resources::resource(e, tex).unwrap().surface.unwrap());
+                let target = (env.ext.get::<State>().provider.target)(env.ext, surface).unwrap();
                 env.ext.get_mut::<FallbackChecks>().tex_img = Some(target.image);
                 Outcome::Return(0)
             },
@@ -935,9 +923,11 @@ fn d3d9_direct_bodies_fall_back_for_stateblock_recording_dirty_managed_texture_r
             Conv::Stdcall { argc: 0 },
             |env| {
                 let this = env.ext.get::<FallbackChecks>().device;
-                let d = device(env, this).unwrap();
-                assert_eq!(d.hot.borrow().fixed.render[&22], 2);
-                assert!(d.hot.borrow().texture.is_none());
+                env.with_service_env(|e| {
+                    let d = device(e, this).unwrap();
+                    assert_eq!(d.hot.borrow().fixed.render[&22], 2);
+                    assert!(d.hot.borrow().texture.is_none());
+                });
                 Outcome::Return(0)
             },
         );
@@ -1149,7 +1139,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
         fast_forward: |_| false,
         display: |_| (16, 12, 60),
         monitor: 0x0001_0001,
-        mode_changed: |_, _, _, _| Outcome::Return(0),
+        mode_changed: |_, _, _, _| ServiceOutcome::Return(0),
         device_released: |_, _| {},
         completed: |_, _| None,
     };
@@ -1188,19 +1178,16 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
     m.cpu.map(CODE, 4096, Prot::RX).unwrap();
     m.cpu.map(STACK, 4096, Prot::RW).unwrap();
     let data = m.sys.vm.alloc(&mut m.cpu, 4096, Prot::RW).unwrap();
-    let (factory, _) = object(
-        &mut Env {
-            context: m.sys.current,
-            cpu: &mut m.cpu,
-            sys: &mut m.sys,
-            ext: &mut m.ext,
-            thunk: 0,
-        },
-        "IDirect3D9",
-        IID_FACTORY,
-        Payload::Factory(Dialect::D3D9),
-    )
-    .unwrap();
+    let (factory, _) = m
+        .with_service_env(|e| {
+            object(
+                e,
+                "IDirect3D9",
+                IID_FACTORY,
+                Payload::Factory(Dialect::D3D9),
+            )
+        })
+        .unwrap();
     let pp_ptr = data;
     let dev_slot = data + 128;
     let vb_slot = data + 132;

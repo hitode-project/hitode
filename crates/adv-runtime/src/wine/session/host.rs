@@ -357,10 +357,6 @@ impl Host {
         let shared_data =
             adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
                 .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))?;
-        // The executable has the addresses it asked for. Nothing mapped after it
-        // may take those where the DirectX fronts map their pages later.
-        adv_dx::win64::reserve_realm(&mut machine.vm)
-            .map_err(|e| format!("DirectX address ranges: {e:?}"))?;
         let preferred = GuestVa(ntdll.preferred_image_base());
         let headers = ntdll.headers();
         let placement = if !headers.dirs[dir::BASERELOC].is_present()

@@ -43,7 +43,7 @@ pub(super) fn register(registry: &mut Registry) {
 }
 
 pub(super) fn modes_for(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     adapter: u32,
     filter: D3DDISPLAYMODEFILTER,
@@ -60,13 +60,13 @@ pub(super) fn modes_for(
 }
 
 fn modes(
-    env: &Env<'_>,
+    env: &mut Env<'_>,
     this: u32,
     adapter: u32,
     filter: GuestPtr<D3DDISPLAYMODEFILTER>,
 ) -> Vec<D3DDISPLAYMODE> {
     if let Ok(filter) = filter.read(env.cpu) {
-        modes_for(env, this, adapter, filter)
+        env.with_service_env(|env| modes_for(env, this, adapter, filter))
     } else {
         Vec::new()
     }
@@ -144,15 +144,17 @@ fn adapter_display(
     output: GuestPtr<D3DDISPLAYMODEEX>,
     rotation: GuestPtr<u32>,
 ) -> u32 {
-    if !capabilities::factory(env, this.addr(), adapter) {
+    let Some(mode) = env.with_service_env(|env| {
+        capabilities::factory(env, this.addr(), adapter).then(|| capabilities::mode_value(env))
+    }) else {
         return INVALID;
-    }
-    write_mode(env, output, rotation, capabilities::mode_value(env))
+    };
+    write_mode(env, output, rotation, mode)
 }
 
 #[win32(d3d9,name="IDirect3D9Ex::GetAdapterLUID",level=implement)]
 fn adapter_luid(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32, output: GuestPtr<u64>) -> u32 {
-    if !capabilities::factory(env, this.addr(), adapter) {
+    if !env.with_service_env(|env| capabilities::factory(env, this.addr(), adapter)) {
         return INVALID;
     }
     // The sole display adapter has the same LUID as DXGI's hardware adapter.
@@ -167,14 +169,16 @@ pub(super) fn device_display(
     output: GuestPtr<D3DDISPLAYMODEEX>,
     rotation: GuestPtr<u32>,
 ) -> u32 {
-    if swap != 0 || device(env, this.addr()).is_none() {
+    let Some(mode) = env.with_service_env(|env| {
+        (swap == 0 && device(env, this.addr()).is_some()).then(|| capabilities::mode_value(env))
+    }) else {
         return INVALID;
-    }
-    write_mode(env, output, rotation, capabilities::mode_value(env))
+    };
+    write_mode(env, output, rotation, mode)
 }
 
 pub(super) fn valid_mode_values(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     p: D3DPRESENT_PARAMETERS,
     mode: Option<D3DDISPLAYMODEEX>,
 ) -> bool {
@@ -200,7 +204,7 @@ pub(super) fn valid_mode_values(
 }
 
 fn valid_mode(
-    env: &Env<'_>,
+    env: &mut Env<'_>,
     parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
     mode: GuestPtr<D3DDISPLAYMODEEX>,
 ) -> bool {
@@ -215,7 +219,7 @@ fn valid_mode(
             Err(_) => return false,
         }
     };
-    valid_mode_values(env, p, display)
+    env.with_service_env(|env| valid_mode_values(env, p, display))
 }
 
 #[win32(d3d9, name = "IDirect3D9Ex::CreateDeviceEx", level = implement)]
@@ -244,21 +248,24 @@ fn reset_ex(
     parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
     mode: GuestPtr<D3DDISPLAYMODEEX>,
 ) -> Outcome {
-    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr().into())
-    else {
-        return Outcome::Return(INVALID);
-    };
-    // A successful reset clears this flag after installing the new buffers.
-    d.needs_reset = true;
-    if !valid_mode(env, parameters, mode) {
+    let marked = env.with_service_env(|env| {
+        let Some(Payload::Device(d)) =
+            com(env).get_mut(&mut env.services.objects, this.addr().into())
+        else {
+            return false;
+        };
+        // A successful reset clears this flag after installing the new buffers.
+        d.needs_reset = true;
+        true
+    });
+    if !marked || !valid_mode(env, parameters, mode) {
         return Outcome::Return(INVALID);
     }
     reset(env, this, parameters)
 }
 
-#[win32(d3d9,name="IDirect3DDevice9Ex::CheckDeviceState",level=implement)]
-pub(super) fn check_state(env: &mut Env<'_>, this: GuestPtr<()>, window: Handle) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+pub(super) fn check_state_op(env: &ServiceEnv<'_>, this: u32, window: Handle) -> u32 {
+    let Some(d) = device(env, this) else {
         return INVALID;
     };
     let state = env.ext.get::<State>();
@@ -274,9 +281,14 @@ pub(super) fn check_state(env: &mut Env<'_>, this: GuestPtr<()>, window: Handle)
     0
 }
 
-pub(super) fn window_occluded(env: &Env<'_>, hwnd: u32) -> bool {
+#[win32(d3d9,name="IDirect3DDevice9Ex::CheckDeviceState",level=implement)]
+pub(super) fn check_state(env: &mut Env<'_>, this: GuestPtr<()>, window: Handle) -> u32 {
+    env.with_service_env(|env| check_state_op(env, this.addr(), window))
+}
+
+pub(super) fn window_occluded(env: &ServiceEnv<'_>, hwnd: u32) -> bool {
     hwnd != 0
-        && (env.ext.get::<State>().provider.visible)(env.ext, &env.sys.objects, hwnd, None)
+        && (env.ext.get::<State>().provider.visible)(env.ext, &env.services.objects, hwnd, None)
             == Some(false)
 }
 
@@ -300,33 +312,38 @@ pub(super) fn present_ex(
         return Outcome::Return(INVALID);
     }
     let regions = Regions::at(source, destination, dirty);
-    present_with_flags(env, this, regions, window, flags)
+    crate::run_service_with(env, |env| {
+        present_with_flags(env, this, regions, window, flags)
+    })
+}
+
+pub(super) fn wait_vblank_op(env: &mut ServiceEnv<'_>, this: u32, swap: u32) -> ServiceOutcome {
+    let Some(d) = device(env, this).filter(|_| swap == 0) else {
+        return ServiceOutcome::Return(INVALID);
+    };
+    let (_, _, hz) = capabilities::effective_display(env, d.chain.parameters);
+    let vsync = (env.ext.get::<State>().provider.vsync)(env.ext);
+    match pacing::deadline(env.services.clock.now_us(), 1, hz, false, vsync, None) {
+        Ok(deadline) => pacing::finish(env, deadline, 0, false),
+        Err(()) => ServiceOutcome::Return(UNAVAILABLE),
+    }
 }
 
 #[win32(d3d9,name="IDirect3DDevice9Ex::WaitForVBlank",level=implement)]
 pub(super) fn wait_vblank(env: &mut Env<'_>, this: GuestPtr<()>, swap: u32) -> Outcome {
-    let Some(d) = device(env, this.addr()).filter(|_| swap == 0) else {
-        return Outcome::Return(INVALID);
-    };
-    let (_, _, hz) = capabilities::effective_display(env, d.chain.parameters);
-    let vsync = (env.ext.get::<State>().provider.vsync)(env.ext);
-    match pacing::deadline(env.sys.clock.now_us(), 1, hz, false, vsync, None) {
-        Ok(deadline) => pacing::finish(env, deadline, 0, false),
-        Err(()) => Outcome::Return(UNAVAILABLE),
-    }
+    crate::run_service_with(env, |env| wait_vblank_op(env, this.addr(), swap))
 }
 
 #[win32(d3d9,name="IDirect3DDevice9Ex::GetMaximumFrameLatency",level=implement)]
 fn get_latency(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
+    let Some(latency) = env.with_service_env(|env| device(env, this.addr()).map(|d| d.max_latency))
+    else {
         return INVALID;
     };
-    capabilities::put(env, output, d.max_latency)
+    capabilities::put(env, output, latency)
 }
-#[win32(d3d9,name="IDirect3DDevice9Ex::SetMaximumFrameLatency",level=state)]
-pub(super) fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -> u32 {
-    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr().into())
-    else {
+pub(super) fn set_latency_op(env: &mut ServiceEnv<'_>, this: u32, latency: u32) -> u32 {
+    let Some(Payload::Device(d)) = com(env).get_mut(&mut env.services.objects, this.into()) else {
         return INVALID;
     };
     d.max_latency = match latency {
@@ -335,6 +352,10 @@ pub(super) fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -
         _ => return INVALID,
     };
     0
+}
+#[win32(d3d9,name="IDirect3DDevice9Ex::SetMaximumFrameLatency",level=state)]
+pub(super) fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -> u32 {
+    env.with_service_env(|env| set_latency_op(env, this.addr(), latency))
 }
 
 pub(super) fn surface_error_code(format: u32, usage: u32) -> u32 {

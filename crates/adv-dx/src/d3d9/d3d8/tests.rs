@@ -155,8 +155,8 @@ fn direct3d8_objects_answer_only_direct3d8_interfaces() {
 fn windowed_direct3d8_presents_immediately_unless_it_asks_for_copy_vsync() {
     let mut f = Eight::new();
     let parameters = |f: &mut Eight| {
-        let e = super::super::stretch::tests::env(&mut f.0.m);
-        device(&e, f.0.device).unwrap().chain.parameters
+        f.0.m
+            .with_service_env(|e| device(e, f.0.device).unwrap().chain.parameters)
     };
     let created = parameters(&mut f);
     assert_eq!(created.SwapEffect, 1);
@@ -198,8 +198,7 @@ fn direct3d8_caps_are_the_direct3d9_prefix_within_direct3d8_shader_models() {
     let output = f.packet(<Caps as bytemuck::Zeroable>::zeroed());
     f.okay("IDirect3DDevice8::GetDeviceCaps", &[device, output]);
     let caps: Caps = f.read(output);
-    let e = super::super::stretch::tests::env(&mut f.0.m);
-    let nine = capabilities::caps(&e).unwrap();
+    let nine = f.0.m.with_service_env(|e| capabilities::caps(e).unwrap());
     assert_eq!(caps.DeviceType, nine.DeviceType);
     assert_eq!(caps.DevCaps, nine.DevCaps);
     assert_eq!(caps.RasterCaps, nine.RasterCaps | 0x4000);
@@ -505,10 +504,10 @@ fn retired_states_keep_their_direct3d8_meaning() {
         f.get("IDirect3DDevice8::GetTextureStageState", &[device, 1, 13]),
         3
     );
-    let e = super::super::stretch::tests::env(&mut f.0.m);
-    let hot = device_ref(&e, device).hot.borrow();
-    assert_eq!(fixed::sampler_value(&hot.fixed, 1, 1), Some(3));
-    drop(hot);
+    f.0.m.with_service_env(|e| {
+        let hot = super::super::device(e, device).unwrap().hot.borrow();
+        assert_eq!(fixed::sampler_value(&hot.fixed, 1, 1), Some(3));
+    });
     // ZBIAS steps follow the bound depth format.
     let surface = f.packet(0u32);
     f.okay(
@@ -517,18 +516,24 @@ fn retired_states_keep_their_direct3d8_meaning() {
     );
     let surface = f.read::<u32>(surface);
     f.okay("IDirect3DDevice8::SetRenderTarget", &[device, 0, surface]);
-    let e = super::super::stretch::tests::env(&mut f.0.m);
     assert_eq!(
-        device_ref(&e, device).hot.borrow().zbias_scale,
+        f.0.m.with_service_env(|e| super::super::device(e, device)
+            .unwrap()
+            .hot
+            .borrow()
+            .zbias_scale),
         Some(1. / 65535.)
     );
     f.okay("IDirect3DDevice8::SetRenderTarget", &[device, 0, 0]);
-    let e = super::super::stretch::tests::env(&mut f.0.m);
-    assert_eq!(device_ref(&e, device).hot.borrow().zbias_scale, None);
+    assert_eq!(
+        f.0.m.with_service_env(|e| super::super::device(e, device)
+            .unwrap()
+            .hot
+            .borrow()
+            .zbias_scale),
+        None
+    );
     f.call("IDirect3DSurface8::Release", &[surface]);
-}
-fn device_ref<'a>(env: &'a Env<'_>, pointer: u32) -> &'a Device {
-    device(env, pointer).unwrap()
 }
 
 impl Eight {

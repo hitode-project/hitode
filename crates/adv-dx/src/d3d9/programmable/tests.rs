@@ -521,16 +521,13 @@ fn d3d9_package_d_instanced_offsets_match_two_draws() {
                 &[f.device, stream, 1],
             );
         }
-        let e = Env {
-            context: f.m.sys.current,
-            cpu: &mut f.m.cpu,
-            sys: &mut f.m.sys,
-            ext: &mut f.m.ext,
-            thunk: 0,
-        };
-        let binding = device(&e, f.device).unwrap().hot.borrow().buffers.streams[1];
+        let binding =
+            f.m.with_service_env(|e| device(e, f.device).unwrap().hot.borrow().buffers.streams[1]);
         let Some(Payload::Buffer(buffer)) =
-            com(&e).get_identity(&e.sys.objects, binding.buffer.unwrap())
+            f.m.ext
+                .get::<State>()
+                .com
+                .get_identity(&f.m.sys.objects, binding.buffer.unwrap())
         else {
             panic!()
         };

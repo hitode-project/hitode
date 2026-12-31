@@ -144,9 +144,9 @@ impl RasterPoll {
     }
 }
 
-fn raster_display(env: &Env<'_>, owner: Option<Id>) -> (u32, u32) {
+fn raster_display(env: &ServiceEnv<'_>, owner: Option<Id>) -> (u32, u32) {
     if let Some(id) = owner
-        && let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id)
+        && let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, id)
     {
         let (_, height, hz) = capabilities::effective_display(env, d.chain.parameters);
         return (height, hz);
@@ -162,56 +162,60 @@ pub(super) enum RasterOutput {
 }
 
 impl RasterOutput {
-    fn write(self, env: &mut Env<'_>, value: [u32; 2]) -> Result<(), ()> {
-        match self {
-            Self::Win32(out) => out.write(env.cpu, value).map_err(drop),
-            Self::Win64(out) => crate::win64::caller_memory(env.ext)
-                .ok_or(())
-                .and_then(|space| out.write(&mut space.borrow_mut(), value).map_err(drop)),
-        }
+    fn write(self, env: &mut ServiceEnv<'_>, value: [u32; 2]) -> Result<(), ()> {
+        let addr = match self {
+            Self::Win32(out) => u64::from(out.addr()),
+            Self::Win64(out) => out.addr(),
+        };
+        env.vm
+            .mem_mut()
+            .write(addr, bytemuck::bytes_of(&value))
+            .map_err(drop)
     }
 }
 
 pub(super) fn raster_status(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Option<Id>,
     output: GuestPtr<[u32; 2]>,
-) -> Outcome {
+) -> ServiceOutcome {
     raster_status_op(env, owner, RasterOutput::Win32(output))
 }
 
 pub(super) fn raster_status_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Option<Id>,
     output: RasterOutput,
-) -> Outcome {
+) -> ServiceOutcome {
     let provider = env.ext.get::<State>().provider;
     let (height, hz) = raster_display(env, owner);
     let vsync = (provider.vsync)(env.ext);
-    let now = env.sys.clock.now_us();
+    let now = env.services.clock.now_us();
     let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
     if blank {
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     }
     if output.write(env, [0, line]).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let ctx = env.context;
     let streak = env.ext.get_mut::<State>().raster_poll.record(ctx, now);
     if streak < RASTER_POLL_STREAK {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     if (provider.fast_forward)(env.ext) {
         if streak == RASTER_POLL_STREAK && height > 0 {
-            return Outcome::Return(output.write(env, [0, height - 1]).map_or(INVALID, |()| 0));
+            return ServiceOutcome::Return(
+                output.write(env, [0, height - 1]).map_or(INVALID, |()| 0),
+            );
         }
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     }
     let Some(vblank_us) = crate::pacing::next_vblank_us(height, hz, now, vsync) else {
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     };
     let pre_vblank_us = vblank_us.saturating_sub(200);
     let wake_us = if now.saturating_add(RASTER_POLL_STEP_US) >= vblank_us
@@ -221,12 +225,12 @@ pub(super) fn raster_status_op(
     } else {
         vblank_us.min(now.saturating_add(RASTER_POLL_STEP_US))
     };
-    crate::win64::keep_exact_deadline(env.sys);
-    Outcome::block_timed(Wait::Until(wake_us), move |env, _| {
-        let now = env.sys.clock.now_us();
+    env.services.mark_exact_deadline();
+    ServiceOutcome::block_timed(Wait::Until(wake_us), move |env, _| {
+        let now = env.services.clock.now_us();
         if now >= vblank_us {
             env.ext.get_mut::<State>().raster_poll.reset();
-            return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
+            return ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
         }
         let provider = env.ext.get::<State>().provider;
         let (height, hz) = raster_display(env, owner);
@@ -234,10 +238,10 @@ pub(super) fn raster_status_op(
         let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
         if blank {
             env.ext.get_mut::<State>().raster_poll.reset();
-            Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0))
         } else {
             env.ext.get_mut::<State>().raster_poll.last_us = now;
-            Outcome::Return(output.write(env, [0, line]).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(output.write(env, [0, line]).map_or(INVALID, |()| 0))
         }
     })
 }
@@ -362,31 +366,34 @@ pub(super) fn take_input(ext: &mut Ext) -> bool {
 
 /// Only the presenting context waits. The ordinary slot stays unchanged
 /// so input never owes missed slots.
-pub(super) fn repeat(env: &mut Env<'_>, extension: Extension) -> Option<Outcome> {
-    if !env.sys.has_frame_pacer() || env.sys.frame_pacer_input_held() || take_input(env.ext) {
+pub(super) fn repeat(env: &mut ServiceEnv<'_>, extension: Extension) -> Option<ServiceOutcome> {
+    if !env.services.has_frame_pacer()
+        || env.services.frame_pacer_input_held()
+        || take_input(env.ext)
+    {
         return None;
     }
-    let now = env.sys.clock.now_us();
+    let now = env.services.clock.now_us();
     // PROC-MACH-8: charge guest references on the same clock as audio traps.
     let horizon = (u64::from(WINDOW) * 1_000_000).div_ceil(u64::from(extension.slot.hz));
     if extension.slot.end <= now
         || env
-            .sys
-            .observe_audio_service(env.context)
+            .services
+            .last_audio_service_us()
             .is_some_and(|at| now.saturating_sub(at) <= horizon)
         || env
             .ext
             .try_get::<crate::dsound::Sound>()
-            .is_some_and(|s| s.feeds_playback(&env.sys.objects, env.context, now))
+            .is_some_and(|s| s.feeds_playback(&env.services.objects, env.context, now))
     {
         return None;
     }
     let at = extension.deadline(now, (env.ext.get::<State>().provider.vsync)(env.ext))?;
     let handle = if let Some(wait) = env.ext.try_get_mut::<RepeatWait>() {
-        env.sys.reset_event(wait.event);
+        env.services.reset_event(wait.event);
         wait.event
     } else {
-        let event = env.sys.objects.insert(adv_machine::Object::Event {
+        let event = env.services.objects.insert(adv_machine::Object::Event {
             manual_reset: true,
             signaled: false,
         });
@@ -399,36 +406,38 @@ pub(super) fn repeat(env: &mut Env<'_>, extension: Extension) -> Option<Outcome>
         });
         event
     };
-    crate::win64::keep_exact_deadline(env.sys);
-    Some(Outcome::block_then_return(
+    env.services.mark_exact_deadline();
+    Some(ServiceOutcome::block(
         Wait::Object {
             handle,
             deadline: Some(at),
         },
-        0,
+        |_, _| ServiceOutcome::Return(0),
     ))
 }
 
 pub(super) fn finish(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     deadline: Option<u64>,
     result: u32,
     fast_forward: bool,
-) -> Outcome {
+) -> ServiceOutcome {
     if fast_forward {
         // Present acceleration is independent of idle virtual-time jumping:
         // another runnable guest must not hold the rendering thread at 60 Hz.
-        return Outcome::Return(result);
+        return ServiceOutcome::Return(result);
     }
     match deadline {
-        Some(time) if time > env.sys.clock.now_us() => {
+        Some(time) if time > env.services.clock.now_us() => {
             // This remains the single Machine timed-wait path. GPU fence/object
             // waits retain their distinct, non-skippable completion semantics.
             // Display boundaries are not timer ticks.
-            crate::win64::keep_exact_deadline(env.sys);
-            Outcome::block_then_return(Wait::Until(time), result)
+            env.services.mark_exact_deadline();
+            ServiceOutcome::block(Wait::Until(time), move |_, _| {
+                ServiceOutcome::Return(result)
+            })
         }
-        _ => Outcome::Return(result),
+        _ => ServiceOutcome::Return(result),
     }
 }
 
@@ -589,7 +598,7 @@ mod tests {
             )
             .unwrap();
             let held = mode.held.load(Ordering::Acquire);
-            finish(env, at, 0, held)
+            crate::run_service_with(env, |env| finish(env, at, 0, held))
         });
         registry.add("pacing", "release", Conv::Stdcall { argc: 0 }, |env| {
             env.ext.get::<Mode>().held.store(false, Ordering::Release);
@@ -1006,7 +1015,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
             let out = GuestPtr::new(env.arg(0));
-            raster_status(env, None, out)
+            crate::run_service_with(env, |env| raster_status(env, None, out))
         });
         registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
             Outcome::ExitProcess(0)
@@ -1076,7 +1085,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
             let out = GuestPtr::new(env.arg(0));
-            raster_status(env, None, out)
+            crate::run_service_with(env, |env| raster_status(env, None, out))
         });
         registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
             Outcome::ExitProcess(0)

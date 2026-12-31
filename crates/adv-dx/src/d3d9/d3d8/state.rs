@@ -14,7 +14,7 @@ fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> 
         return creation::set_software(env, this, value as i32);
     }
     let setting = fixed::state_map::render(Dialect::D3D8, state, value);
-    fixed::update_fixed(env, this.addr(), setting)
+    env.with_service_env(|env| fixed::update_fixed(env, this.addr(), setting))
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetRenderState", level = implement)]
 fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPtr<u32>) -> u32 {
@@ -22,11 +22,13 @@ fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPt
     if state as u32 == direct::DEBUG_MONITOR_TOKEN {
         return 0;
     }
-    let value = if state as u32 == direct::SOFTWARE_VERTEX_PROCESSING {
-        device(env, this.addr()).map(|d| u32::from(d.creation.software()))
-    } else {
-        fixed::current(env, this.addr()).and_then(|f| f.render.get(&state).copied())
-    };
+    let value = env.with_service_env(|env| {
+        if state as u32 == direct::SOFTWARE_VERTEX_PROCESSING {
+            device(env, this.addr()).map(|d| u32::from(d.creation.software()))
+        } else {
+            fixed::current(env, this.addr()).and_then(|f| f.render.get(&state).copied())
+        }
+    });
     match value {
         Some(value) => output.write(env.cpu, value).map_or(INVALID, |()| 0),
         None => INVALID,
@@ -35,7 +37,7 @@ fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPt
 #[win32(d3d8, name = "IDirect3DDevice8::SetTextureStageState", level = state)]
 fn set_stage(env: &mut Env<'_>, this: GuestPtr<()>, stage: u32, kind: i32, value: u32) -> u32 {
     let setting = fixed::state_map::stage(Dialect::D3D8, stage, kind, value);
-    fixed::update_fixed(env, this.addr(), setting)
+    env.with_service_env(|env| fixed::update_fixed(env, this.addr(), setting))
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetTextureStageState", level = implement)]
 fn get_stage(
@@ -45,8 +47,10 @@ fn get_stage(
     kind: i32,
     output: GuestPtr<u32>,
 ) -> u32 {
-    let value = fixed::current(env, this.addr())
-        .and_then(|f| fixed::stage_value(&f, Dialect::D3D8, stage, kind));
+    let value = env.with_service_env(|env| {
+        fixed::current(env, this.addr())
+            .and_then(|f| fixed::stage_value(&f, Dialect::D3D8, stage, kind))
+    });
     match value {
         Some(value) => output.write(env.cpu, value).map_or(INVALID, |()| 0),
         None => INVALID,
@@ -91,7 +95,7 @@ fn get_stream(
 }
 #[win32(d3d8, name = "IDirect3DDevice8::SetIndices", level = state)]
 fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, buffer: GuestPtr<()>, base: u32) -> u32 {
-    buffers::set_indices_from(env, this, buffer, base)
+    env.with_service_env(|env| buffers::set_indices_from(env, this.addr(), buffer.addr(), base))
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetIndices", level = implement)]
 fn get_indices(
@@ -100,7 +104,9 @@ fn get_indices(
     output: GuestPtr<u32>,
     base: GuestPtr<u32>,
 ) -> u32 {
-    let Some(value) = device(env, this.addr()).map(|d| d.hot.borrow().buffers.base_vertex) else {
+    let Some(value) = env.with_service_env(|env| {
+        device(env, this.addr()).map(|d| d.hot.borrow().buffers.base_vertex)
+    }) else {
         return INVALID;
     };
     if base.write(env.cpu, value).is_err() {
@@ -119,7 +125,9 @@ fn draw_indexed(
     start: u32,
     count: u32,
 ) -> Outcome {
-    let Some(base) = device(env, this.addr()).map(|d| d.hot.borrow().buffers.base_vertex) else {
+    let Some(base) = env.with_service_env(|env| {
+        device(env, this.addr()).map(|d| d.hot.borrow().buffers.base_vertex)
+    }) else {
         return Outcome::Return(INVALID);
     };
     buffers::draw_indexed(

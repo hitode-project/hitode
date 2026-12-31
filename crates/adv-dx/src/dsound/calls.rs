@@ -17,7 +17,7 @@ pub struct BufferSpec {
 }
 
 /// Why no buffer can have `flags`.
-pub fn refuse_flags(e: &mut Env<'_>, flags: u32) -> Option<u32> {
+pub fn refuse_flags(e: &mut ServiceEnv<'_>, api: &str, flags: u32) -> Option<u32> {
     // Software PCM supports 3D and effects, without hardware voices. Like
     // Windows, a primary buffer ignores DSBCAPS_LOCHARDWARE.
     let ignored = if flags & 1 != 0 { 0x4 } else { 0 };
@@ -39,19 +39,18 @@ pub fn refuse_flags(e: &mut Env<'_>, flags: u32) -> Option<u32> {
             | LOC_DEFER
             | 0x80000);
     if flags & LOC_DEFER != 0 && flags & 0xc != 0 {
-        count_create_failure(e, CreateFailure::Flags);
+        count_create_failure_ext(e.ext, CreateFailure::Flags);
         return Some(INVALID); // Deferred and fixed allocation are mutually exclusive.
     }
     if flags & (CTRL_3D | MUTE_3D_AT_MAX_DISTANCE) == MUTE_3D_AT_MAX_DISTANCE {
-        count_create_failure(e, CreateFailure::Flags);
+        count_create_failure_ext(e.ext, CreateFailure::Flags);
         return Some(INVALID);
     }
     if unsupported != 0 {
-        count_create_failure(e, CreateFailure::Flags);
-        let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
-        adv_abi::warn_unavailable(
+        count_create_failure_ext(e.ext, CreateFailure::Flags);
+        adv_abi::warn_unavailable_service(
             e,
-            &api,
+            api,
             &format!(
                 "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
             ),
@@ -62,17 +61,17 @@ pub fn refuse_flags(e: &mut Env<'_>, flags: u32) -> Option<u32> {
 }
 
 /// The primary buffer `device` already has, retained for the caller, or null.
-pub fn existing_primary(e: &mut Env<'_>, device: u32) -> Result<u32, u32> {
+pub fn existing_primary(e: &mut ServiceEnv<'_>, device: u32) -> Result<u32, u32> {
     let com = e.ext.get::<Sound>().com;
     let existing = com
-        .get::<Object>(&e.sys.objects, device.into())
+        .get::<Object>(&e.services.objects, device.into())
         .map_or(0, |o| o.primary);
     if existing != 0
         && com
-            .add_ref::<Object>(&mut e.sys.objects, existing.into())
+            .add_ref::<Object>(&mut e.services.objects, existing.into())
             .is_none()
     {
-        count_create_failure(e, CreateFailure::ComAllocation);
+        count_create_failure_ext(e.ext, CreateFailure::ComAllocation);
         return Err(OUT_OF_MEMORY);
     }
     Ok(existing)
@@ -80,7 +79,7 @@ pub fn existing_primary(e: &mut Env<'_>, device: u32) -> Result<u32, u32> {
 
 /// The length a buffer of `format` gets when its caller asks for `len`.
 pub fn buffer_length(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     version8: bool,
     flags: u32,
     len: u32,
@@ -94,11 +93,11 @@ pub fn buffer_length(
         && flags & CTRL_3D != 0
         && (format.channels != 1 || flags & CTRL_PAN != 0)
     {
-        count_create_failure(e, CreateFailure::Format);
+        count_create_failure_ext(e.ext, CreateFailure::Format);
         return Err(INVALID);
     }
     if (!primary && (len == 0 || len > DSBSIZE_MAX)) || (primary && len != 0) {
-        count_create_failure(e, CreateFailure::Size);
+        count_create_failure_ext(e.ext, CreateFailure::Size);
         return Err(INVALID);
     }
     // Like Windows, a length between whole frames rounds up to one.
@@ -107,23 +106,23 @@ pub fn buffer_length(
 
 /// Why a buffer cannot have effects. `average` is its described byte rate.
 pub fn refuse_effects(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
+    api: &str,
     flags: u32,
     len: u32,
     format: &Format,
     average: u32,
 ) -> Option<u32> {
     if average != format.rate * format.align() {
-        count_create_failure(e, CreateFailure::Format);
+        count_create_failure_ext(e.ext, CreateFailure::Format);
         return Some(0x88780064); // DSERR_BADFORMAT, no publication.
     }
     // Effects take mono or stereo 8- or 16-bit PCM, as on Windows.
     if !matches!(format.bits, 8 | 16) || format.float || format.channels > 2 {
-        count_create_failure(e, CreateFailure::Effects);
-        let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
-        adv_abi::warn_unavailable(
+        count_create_failure_ext(e.ext, CreateFailure::Effects);
+        adv_abi::warn_unavailable_service(
             e,
-            &api,
+            api,
             &format!(
                 "CTRLFX empty-chain profile requires 8- or 16-bit PCM: flags=0x{flags:08x}, bytes={len}, rate={}, channels={}, bits={} (HRESULT=0x80004001)",
                 format.rate, format.channels, format.bits,
@@ -132,7 +131,7 @@ pub fn refuse_effects(
         return Some(UNSUPPORTED);
     }
     if u64::from(len) * 1000 < u64::from(format.rate) * u64::from(format.align()) * 150 {
-        count_create_failure(e, CreateFailure::Effects);
+        count_create_failure_ext(e.ext, CreateFailure::Effects);
         return Some(0x887800b4); // DSERR_BUFFERTOOSMALL; preserve output.
     }
     None
@@ -140,7 +139,7 @@ pub fn refuse_effects(
 
 /// Create a buffer of `device`, stopped and silent.
 pub fn create_buffer(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     device: u32,
     spec: BufferSpec,
 ) -> Result<Result<u32, u32>, CallError> {
@@ -152,10 +151,11 @@ pub fn create_buffer(
         level,
     } = spec;
     let primary = flags & 1 != 0;
+    let wide = e.is_64();
     let com = e.ext.get::<Sound>().com;
     let audio_id = e.ext.get::<Sound>().next_audio_id;
     let Some(next_audio_id) = e.ext.get::<Sound>().next_source_id() else {
-        count_create_failure(e, CreateFailure::SourceId);
+        count_create_failure_ext(e.ext, CreateFailure::SourceId);
         return Ok(Err(OUT_OF_MEMORY));
     };
     let Some(ptr) = object(
@@ -165,30 +165,41 @@ pub fn create_buffer(
         spatial_interface(flags),
         primary,
     )
-    .inspect_err(|_| count_create_failure(e, CreateFailure::ComAllocation))?
+    .inspect_err(|_| count_create_failure_ext(e.ext, CreateFailure::ComAllocation))?
     else {
-        count_create_failure(e, CreateFailure::ComAllocation);
+        count_create_failure_ext(e.ext, CreateFailure::ComAllocation);
         return Ok(Err(OUT_OF_MEMORY));
     };
     let (base, region) = if primary {
-        (0, None)
+        (0u64, None)
     } else {
         let mapped_len = adv_machine::vm::align_up(len, 4096);
-        let Some(base) = e.sys.vm.reserve(mapped_len) else {
-            count_create_failure(e, CreateFailure::GuestReservation);
-            release(e, ptr);
-            return Ok(Err(OUT_OF_MEMORY));
-        };
-        let region = match e.cpu.map_shared_audio(base, mapped_len) {
-            Ok(region) => region,
-            Err(error) => {
-                count_create_failure(e, CreateFailure::SharedMapping);
-                let _ = e.sys.vm.free(e.cpu, base);
+        if let Some((vm, cpu)) = e.vm.as_win32_mut() {
+            let Some(base32) = vm.reserve(mapped_len) else {
+                count_create_failure_ext(e.ext, CreateFailure::GuestReservation);
                 release(e, ptr);
-                return Err(CallError::Fail(format!("shared audio mapping: {error}")));
+                return Ok(Err(OUT_OF_MEMORY));
+            };
+            let region = match cpu.map_shared_audio(base32, mapped_len) {
+                Ok(region) => region,
+                Err(error) => {
+                    count_create_failure_ext(e.ext, CreateFailure::SharedMapping);
+                    let _ = vm.free(cpu, base32);
+                    release(e, ptr);
+                    return Err(CallError::Fail(format!("shared audio mapping: {error}")));
+                }
+            };
+            (u64::from(base32), Some(region))
+        } else {
+            match e.vm.map_shared_audio_region(mapped_len) {
+                Ok((base64, region)) => (base64, Some(region)),
+                Err(_) => {
+                    count_create_failure_ext(e.ext, CreateFailure::GuestReservation);
+                    release(e, ptr);
+                    return Ok(Err(OUT_OF_MEMORY));
+                }
             }
-        };
-        (base, Some(region))
+        }
     };
     if !primary && format.bits == 8 {
         const SILENCE_CHUNK: [u8; 4096] = [128; 4096];
@@ -196,18 +207,18 @@ pub fn create_buffer(
         let mut write_err = None;
         while written < len {
             let chunk = (len - written).min(SILENCE_CHUNK.len() as u32) as usize;
-            if let Err(error) = e.cpu.write(base + written, &SILENCE_CHUNK[..chunk]) {
+            if let Err(error) =
+                e.vm.mem_mut()
+                    .write(base + u64::from(written), &SILENCE_CHUNK[..chunk])
+            {
                 write_err = Some(error);
                 break;
             }
             written += chunk as u32;
         }
         if let Some(error) = write_err {
-            count_create_failure(e, CreateFailure::PcmInitialization);
-            e.sys
-                .vm
-                .free(e.cpu, base)
-                .map_err(|error| error.to_string())?;
+            count_create_failure_ext(e.ext, CreateFailure::PcmInitialization);
+            e.vm.free_storage(base);
             release(e, ptr);
             return Err(CallError::Fail(error.to_string()));
         }
@@ -251,14 +262,9 @@ pub fn create_buffer(
             if let Some(trace) = s.trace.as_mut() {
                 let _ = writeln!(trace, "create-buffer rejected: {error}");
             }
-            count_create_failure(e, CreateFailure::MixerAdmission);
-            // add_ring publishes nothing on failure, so there is no
-            // callback-owned alias requiring deferred retirement.
+            count_create_failure_ext(e.ext, CreateFailure::MixerAdmission);
             if base != 0 {
-                e.sys
-                    .vm
-                    .free(e.cpu, base)
-                    .map_err(|error| error.to_string())?;
+                e.vm.free_storage(base);
             }
             release(e, ptr);
             return Ok(Err(OUT_OF_MEMORY));
@@ -272,6 +278,7 @@ pub fn create_buffer(
             storage_id,
             StorageRecord {
                 addr: base,
+                wide,
                 live_buffers: 1,
                 pending_voices: std::collections::BTreeSet::new(),
             },
@@ -283,8 +290,12 @@ pub fn create_buffer(
             read_alias: region.read_alias,
         }
     });
-    let id = com.identity::<Object>(&e.sys.objects, ptr.into()).unwrap();
-    com.get_identity_mut(&mut e.sys.objects, id).unwrap().buffer = Some(Buffer {
+    let id = com
+        .identity::<Object>(&e.services.objects, ptr.into())
+        .unwrap();
+    com.get_identity_mut(&mut e.services.objects, id)
+        .unwrap()
+        .buffer = Some(Buffer {
         audio_id,
         voice,
         playback_clock: s.playback_clock.clone(),
@@ -316,12 +327,12 @@ pub fn create_buffer(
     s.buffer_ids.insert(audio_id, id);
     if primary {
         // The device keeps its primary buffer at zero references.
-        if !com.retain_internal(&mut e.sys.objects, id) {
-            count_create_failure(e, CreateFailure::ComAllocation);
+        if !com.retain_internal(&mut e.services.objects, id) {
+            count_create_failure_ext(e.ext, CreateFailure::ComAllocation);
             release(e, ptr);
             return Ok(Err(OUT_OF_MEMORY));
         }
-        com.get_mut::<Object>(&mut e.sys.objects, device.into())
+        com.get_mut::<Object>(&mut e.services.objects, device.into())
             .unwrap()
             .primary = ptr;
     }
@@ -329,9 +340,12 @@ pub fn create_buffer(
 }
 
 /// Create a buffer sharing the samples of `original`.
-pub fn duplicate_buffer(e: &mut Env<'_>, original: u32) -> Result<Result<u32, u32>, CallError> {
+pub fn duplicate_buffer(
+    e: &mut ServiceEnv<'_>,
+    original: u32,
+) -> Result<Result<u32, u32>, CallError> {
     let com = e.ext.get::<Sound>().com;
-    let Some(orig_id) = com.identity::<Object>(&e.sys.objects, original.into()) else {
+    let Some(orig_id) = com.identity::<Object>(&e.services.objects, original.into()) else {
         return Ok(Err(INVALID));
     };
     let (
@@ -344,7 +358,7 @@ pub fn duplicate_buffer(e: &mut Env<'_>, original: u32) -> Result<Result<u32, u3
         orig_freq,
         orig_spatial,
     ) = match com
-        .get_identity(&e.sys.objects, orig_id)
+        .get_identity(&e.services.objects, orig_id)
         .and_then(|o| o.buffer.as_ref())
     {
         Some(buf) => (
@@ -382,7 +396,7 @@ pub fn duplicate_buffer(e: &mut Env<'_>, original: u32) -> Result<Result<u32, u3
     };
     let s = e.ext.get_mut::<Sound>();
     let orig_described = com
-        .get_identity(&e.sys.objects, orig_id)
+        .get_identity(&e.services.objects, orig_id)
         .and_then(|o| o.buffer.as_ref())
         .map_or_else(|| orig_format.bytes(), |b| b.described.clone());
     let storage_id = sample_storage.id;
@@ -444,8 +458,12 @@ pub fn duplicate_buffer(e: &mut Env<'_>, original: u32) -> Result<Result<u32, u3
         record.live_buffers += 1;
     }
     dup_buffer.voice = Some(voice);
-    let id = com.identity::<Object>(&e.sys.objects, ptr.into()).unwrap();
-    com.get_identity_mut(&mut e.sys.objects, id).unwrap().buffer = Some(dup_buffer);
+    let id = com
+        .identity::<Object>(&e.services.objects, ptr.into())
+        .unwrap();
+    com.get_identity_mut(&mut e.services.objects, id)
+        .unwrap()
+        .buffer = Some(dup_buffer);
     s.buffer_ids.insert(audio_id, id);
     Ok(Ok(ptr))
 }
@@ -470,18 +488,18 @@ pub fn device_capabilities() -> [u8; 96] {
     caps
 }
 
-pub fn set_level(e: &mut Env<'_>, device: u32, level: u32) -> u32 {
+pub fn set_level(e: &mut ServiceEnv<'_>, device: u32, level: u32) -> u32 {
     if !(1..=4).contains(&level) {
         return INVALID;
     }
     let com = e.ext.get::<Sound>().com;
     let state = com
-        .get_mut::<Object>(&mut e.sys.objects, device.into())
+        .get_mut::<Object>(&mut e.services.objects, device.into())
         .unwrap();
     state.level = level;
     let primary = state.primary;
     if let Some(buffer) = com
-        .get_mut::<Object>(&mut e.sys.objects, primary.into())
+        .get_mut::<Object>(&mut e.services.objects, primary.into())
         .and_then(|o| o.buffer.as_mut())
     {
         buffer.level = level;
@@ -490,8 +508,12 @@ pub fn set_level(e: &mut Env<'_>, device: u32, level: u32) -> u32 {
 }
 
 /// The length notifications of `parent` must lie in, unless it is playing.
-pub fn notified_length(e: &Env<'_>, parent: u32) -> Result<u32, u32> {
-    let buffer = e.ext.get::<Sound>().buffer(&e.sys.objects, parent).unwrap();
+pub fn notified_length(e: &ServiceEnv<'_>, parent: u32) -> Result<u32, u32> {
+    let buffer = e
+        .ext
+        .get::<Sound>()
+        .buffer(&e.services.objects, parent)
+        .unwrap();
     if buffer.playing {
         return Err(INVALID_CALL);
     }
@@ -499,20 +521,20 @@ pub fn notified_length(e: &Env<'_>, parent: u32) -> Result<u32, u32> {
 }
 
 /// Whether `handle` can be signaled at `offset`, `u32::MAX` meaning a stop.
-pub fn valid_notification(e: &mut Env<'_>, len: u32, offset: u32, handle: u32) -> bool {
+pub fn valid_notification(e: &mut ServiceEnv<'_>, len: u32, offset: u32, handle: u32) -> bool {
     let event = match e.ext.get::<Sound>().host.events {
         Some(events) => (events.valid)(e, handle),
         None => matches!(
-            e.sys.objects.get(handle),
+            e.services.objects.get(handle),
             Some(adv_machine::Object::Event { .. })
         ),
     };
     event && (offset == u32::MAX || offset < len)
 }
 
-pub fn set_notifications(e: &mut Env<'_>, parent: u32, entries: Vec<(u32, u32)>, now: u64) {
+pub fn set_notifications(e: &mut ServiceEnv<'_>, parent: u32, entries: Vec<(u32, u32)>, now: u64) {
     let s = e.ext.get_mut::<Sound>();
-    let buffer = buffer_mut(s.com, &mut e.sys.objects, parent);
+    let buffer = buffer_mut(s.com, &mut e.services.objects, parent);
     buffer.notifications = entries;
     s.audio
         .set_notifications(buffer.audio_id, buffer.notifications.clone());
@@ -535,14 +557,14 @@ pub(super) fn buffer_mut(com: Com, objects: &mut Objects, pointer: u32) -> &mut 
 
 /// Why a buffer cannot be played as asked.
 pub fn refuse_play(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     pointer: u32,
     reserved: u32,
     priority: u32,
     flags: u32,
 ) -> Option<u32> {
     let s = e.ext.get::<Sound>();
-    let deferred = s.buffer(&e.sys.objects, pointer).unwrap().flags & LOC_DEFER != 0;
+    let deferred = s.buffer(&e.services.objects, pointer).unwrap().flags & LOC_DEFER != 0;
     let allocation = flags & !1;
     if reserved != 0
         || (!deferred && (priority != 0 || allocation != 0))
@@ -551,7 +573,7 @@ pub fn refuse_play(
         return Some(INVALID);
     }
     if allocation == 2 {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             e,
             "dsound.dll!IDirectSoundBuffer8::Play",
             "deferred hardware voices are unavailable",
@@ -726,7 +748,7 @@ pub fn set_position(s: &Sound, buf: &mut Buffer, position: u32) -> Result<(), u3
 
 /// Play a buffer from where it stands, or from its start once it has ended.
 pub fn play(
-    cpu: &dyn Guest,
+    mem: &dyn GuestMem,
     s: &mut Sound,
     buf: &mut Buffer,
     pointer: u32,
@@ -754,7 +776,7 @@ pub fn play(
         if let Some(trace) = s.trace.as_mut() {
             let mut bytes = vec![0; buf.len as usize];
             if buf.len != 0 {
-                cpu.read(buf.storage_addr(), &mut bytes)
+                mem.read(buf.storage_addr(), &mut bytes)
                     .map_err(|error| error.to_string())?;
             }
             let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
@@ -799,7 +821,7 @@ pub fn play(
         }
         if s.capture_digests && s.digests.len() < 4 && buf.len != 0 {
             let mut bytes = vec![0; buf.len as usize];
-            cpu.read(buf.storage_addr(), &mut bytes)
+            mem.read(buf.storage_addr(), &mut bytes)
                 .map_err(|error| error.to_string())?;
             let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
                 (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
@@ -844,24 +866,30 @@ pub fn stop(s: &mut Sound, buf: &mut Buffer, now: u64) {
 pub struct Lock {
     offset: u32,
     len: u32,
-    storage: u32,
+    storage: u64,
     /// The pieces as (offset, length), the second empty without a wrap.
     pieces: [(u32, u32); 2],
 }
 
 impl Lock {
     /// The pieces as (address, length), null for none.
-    pub fn outputs(&self) -> [(u32, u32); 2] {
+    pub fn outputs(&self) -> [(u64, u32); 2] {
         let [(offset, n1), (_, n2)] = self.pieces;
         let second = if n2 != 0 { self.storage } else { 0 };
-        [(self.storage + offset, n1), (second, n2)]
+        [(self.storage + u64::from(offset), n1), (second, n2)]
     }
 }
 
 impl Buffer {
     /// Whether a piece of the samples is locked that starts at `address`.
-    pub fn is_locked_at(&self, address: u32) -> bool {
-        let at = address.wrapping_sub(self.storage_addr());
+    #[allow(dead_code)]
+    pub fn is_locked_at(&self, address: u64) -> bool {
+        let Some(at) = address
+            .checked_sub(self.storage_addr())
+            .and_then(|off| u32::try_from(off).ok())
+        else {
+            return false;
+        };
         self.locks.iter().any(|&(start, ..)| start == at)
     }
 }
@@ -967,13 +995,13 @@ fn for_each_sharer(
 /// Each address ends the lock starting there, whatever its size; the first one
 /// matching no lock stops with the earlier ones ended.
 pub fn unlock(
-    cpu: &dyn Guest,
+    mem: &dyn GuestMem,
     objects: &mut Objects,
     s: &mut Sound,
     pointer: u32,
     context: adv_machine::CtxId,
     now: u64,
-    pieces: [(u32, u32); 2],
+    pieces: [(u64, u32); 2],
 ) -> Result<u32, CallError> {
     let buf = buffer_mut(s.com, objects, pointer);
     let storage_addr = buf.storage_addr();
@@ -984,7 +1012,13 @@ pub fn unlock(
         if address == 0 {
             continue;
         }
-        let at = address.wrapping_sub(storage_addr);
+        let Some(at) = address
+            .checked_sub(storage_addr)
+            .and_then(|off| u32::try_from(off).ok())
+        else {
+            result = INVALID;
+            break;
+        };
         let Some(i) = buf.locks.iter().position(|&(start, _, _)| start == at) else {
             result = INVALID;
             break;
@@ -1002,7 +1036,7 @@ pub fn unlock(
         for &(start, len, _) in ended {
             if len != 0 {
                 let mut bytes = vec![0; len as usize];
-                cpu.read(storage_addr + start, &mut bytes)
+                mem.read(storage_addr + u64::from(start), &mut bytes)
                     .map_err(|error| error.to_string())?;
                 dump.writer
                     .write_all(&bytes)
@@ -1032,20 +1066,20 @@ pub fn unlock(
 }
 
 /// Change the listener, now or at the next [`commit_deferred`].
-pub fn set_listener(e: &mut Env<'_>, apply: u32, change: impl Fn(&mut Listener)) {
+pub fn set_listener(e: &mut ServiceEnv<'_>, apply: u32, change: impl Fn(&mut Listener)) {
     if e.ext.get_mut::<Sound>().listener.set(apply, change) {
         refresh_sources(e);
     }
 }
 
 /// Apply every deferred change to the listener and its sources.
-pub fn commit_deferred(e: &mut Env<'_>) {
+pub fn commit_deferred(e: &mut ServiceEnv<'_>) {
     let s = e.ext.get_mut::<Sound>();
     s.listener.commit();
     for &id in s.buffer_ids.values() {
         if let Some(source) = s
             .com
-            .get_identity_mut(&mut e.sys.objects, id)
+            .get_identity_mut(&mut e.services.objects, id)
             .and_then(|object| object.buffer.as_mut())
             .and_then(|buffer| buffer.spatial.as_mut())
         {
@@ -1055,12 +1089,12 @@ pub fn commit_deferred(e: &mut Env<'_>) {
     refresh_sources(e);
 }
 
-fn refresh_sources(e: &mut Env<'_>) {
+fn refresh_sources(e: &mut ServiceEnv<'_>) {
     let s = e.ext.get::<Sound>();
     for &id in s.buffer_ids.values() {
         if let Some(buffer) = s
             .com
-            .get_identity_mut(&mut e.sys.objects, id)
+            .get_identity_mut(&mut e.services.objects, id)
             .and_then(|object| object.buffer.as_mut())
             .filter(|buffer| buffer.spatial.is_some())
         {
@@ -1071,7 +1105,7 @@ fn refresh_sources(e: &mut Env<'_>) {
 
 /// Change a 3D buffer's source, checked as it would be after the change.
 pub fn set_source(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     id: ComIdentity<Object>,
     apply: u32,
     update: impl Fn(&mut Source),
@@ -1079,7 +1113,7 @@ pub fn set_source(
     let s = e.ext.get::<Sound>();
     let buffer = s
         .com
-        .get_identity_mut(&mut e.sys.objects, id)
+        .get_identity_mut(&mut e.services.objects, id)
         .and_then(|object| object.buffer.as_mut())
         .unwrap();
     let source = buffer.spatial.as_mut().unwrap();
@@ -1097,21 +1131,21 @@ pub fn set_source(
 /// Answer a setter of the listener or the 3D buffer behind the 3D interface of
 /// buffer `parent`, when it takes its `values` rather than a structure.
 pub fn set_spatial(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     name: &str,
     parent: u32,
     values: [u32; 6],
     apply: u32,
 ) -> Result<u32, CallError> {
     let com = e.ext.get::<Sound>().com;
-    let Some(id) = com.identity::<Object>(&e.sys.objects, parent.into()) else {
+    let Some(id) = com.identity::<Object>(&e.services.objects, parent.into()) else {
         return Ok(INVALID);
     };
     if apply > spatial::DEFERRED {
         return Ok(INVALID);
     }
     let buffer = com
-        .get_identity(&e.sys.objects, id)
+        .get_identity(&e.services.objects, id)
         .and_then(|object| object.buffer.as_ref());
     if buffer.is_some_and(|buffer| buffer.flags & 1 != 0) {
         return set_listener_values(e, name, values, apply);
@@ -1123,7 +1157,7 @@ pub fn set_spatial(
 }
 
 fn set_listener_values(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     name: &str,
     values: [u32; 6],
     apply: u32,
@@ -1169,7 +1203,7 @@ fn set_listener_values(
 }
 
 fn set_source_values(
-    e: &mut Env<'_>,
+    e: &mut ServiceEnv<'_>,
     id: ComIdentity<Object>,
     name: &str,
     values: [u32; 6],

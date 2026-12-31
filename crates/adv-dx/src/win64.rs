@@ -1,49 +1,45 @@
-//! Microsoft x64 entries over the calls each front shares between conventions.
+//! Pure 64-bit Microsoft x64 DirectX entries over [`ServiceEnv`] and [`Vm64`].
 //!
-//! An [`Entry`] decodes one method's arguments and moves the caller's 64-bit
-//! memory; the front's own calls, on decoded values, do the rest. An entry
-//! settles the object it is called on before it reads what the caller points to.
-//! From there it reads and refuses in the order of its Win32 counterpart, so
-//! both give a caller the same HRESULT and leave the same outputs behind.
+//! An [`Entry`] decodes one method's arguments and operates directly on the
+//! caller's 64-bit [`Vm64`] address space through [`ServiceEnv`], with zero
+//! 32-bit shadow [`adv_machine::Machine`], zero address-space mirroring, and
+//! zero copy-in/copy-out staging.
 //!
 //! [`lookup`] finds an entry by the name its method is registered under, and
 //! [`dispatch`] runs it against a [`Host`]. [`body`] finds the faster form of a
 //! hot method, which the machine tries first. Interfaces are the `u32` keys of
-//! [`adv_abi::com::InterfaceLayout::Win64`]. No method here returns a
-//! structure, so none takes a hidden return pointer.
-mod lens;
-mod realm;
+//! [`adv_abi::com::InterfaceLayout::Win64`] allocated dynamically below 4 GiB
+//! by [`ComArena64`].
+mod com64;
 
-pub use lens::{CallerMemory, GuestArgument, call_guest, caller_memory};
-pub(crate) use lens::{beside_storage, with_storage};
-#[cfg(feature = "gpu")]
-pub(crate) use realm::has_ended;
-pub use realm::{DcPixels, reserve_realm};
-pub(crate) use realm::{
-    Interfaces, Loan, SURFACES, forget, has_context, holds_surfaces, interfaces, is_wide,
-    keep_exact_deadline, keep_pixels, lend, lend_direct, mapped, mirror_resident, named, reclaim,
-    retain_surfaces, submitted_frame, unlend_exact,
-};
+pub(crate) use com64::ComArena64;
 
 use adv_abi::com::Header64;
 use adv_abi::guest::ms_x64::{
     Arguments, Callee, Class, DirectBody64, Frame, Gpr, Invocation, Outgoing, ReturnValue, Scalar,
 };
 use adv_abi::guest::{GuestPtr64, Handle, Handle64};
-use adv_abi::{Env, Outcome};
 use adv_cpu::amd64::{Access, MemoryError, ScalarState};
-use adv_machine::Ext;
+use adv_machine::amd64::Vm64;
+use adv_machine::{
+    CallAbi, CtxId, Ext, Resume, ServiceContinuation, ServiceEnv, ServiceOutcome, Services,
+};
 use bytemuck::Pod;
 
-/// A process stopped at a method's first instruction.
-///
-/// The guest's address space and the memory the environment's CPU sees are lent one
-/// at a time, since both can belong to one processor. They are apart all the same:
-/// a handler that needs both gets the first while the second is empty.
+/// Borrowed Win64 process state for one DirectX invocation — zero 32-bit shadow machine.
+pub struct HostParts<'a> {
+    pub context: CtxId,
+    pub state: &'a mut ScalarState,
+    pub vm: &'a mut Vm64,
+    pub services: &'a mut Services,
+    pub ext: &'a mut Ext,
+    pub thunk: u32,
+}
+
+/// A 64-bit process stopped at a DirectX method or export's first instruction.
 pub trait Host {
-    fn invocation(&mut self) -> Invocation<'_>;
-    /// Its `thunk` must be the method's, which diagnostics name.
-    fn env(&mut self) -> Env<'_>;
+    fn parts(&mut self) -> HostParts<'_>;
+
     /// Where guest code enters a method directly, if the machine has such a place.
     /// Without one, the method's vtable slots lead through the entry the process
     /// first called, for [`dispatch`] to tell apart.
@@ -51,6 +47,9 @@ pub trait Host {
         let _ = (module, name);
         None
     }
+
+    #[cfg(test)]
+    fn note_access(&mut self) {}
 }
 
 /// A call an entry is answering.
@@ -59,7 +58,7 @@ pub struct Call<'a> {
 }
 
 /// Answers a call, or fails where its stack arguments are out of reach.
-pub type Entry = fn(&mut Call<'_>) -> Result<Outcome, MemoryError>;
+pub type Entry = fn(&mut Call<'_>) -> Result<ServiceOutcome, MemoryError>;
 
 /// The entry for a method or export, named as the registry names it.
 pub fn lookup(module: &str, name: &str) -> Option<Entry> {
@@ -93,32 +92,32 @@ fn may_return(state: &ScalarState) -> bool {
 /// the process first called, and callbacks return to one: only [`dispatch`] tells
 /// what those are for.
 pub fn is_own_call(state: &ScalarState) -> bool {
-    !may_return(state) && !realm::is_through_stub(state)
+    !may_return(state) && !ComArena64::is_through_stub(state)
 }
 
 /// Run `entry` and [`settle`] what it asks for. The guest also comes back here
 /// from a callback of the method, whose call then goes on.
-pub fn dispatch(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
+pub fn dispatch(entry: Entry, host: &mut dyn Host) -> Option<ServiceOutcome> {
     if let Some((thunk, outcome)) = resume_native(host) {
-        return settle(&mut realm::Through { host, thunk }, outcome);
+        return settle(&mut Through { host, thunk }, outcome);
     }
-    if let Some((thunk, entry)) = realm::arrived(host) {
-        let host = &mut realm::Through { host, thunk };
+    if let Some((id, _module, name, entry)) = ComArena64::arrived(host) {
+        let host = &mut Through { host, thunk: id };
         return match entry {
             Some(entry) => answer(entry, host),
-            None => {
-                let env = host.env();
-                let name = &env.sys.thunks.get(thunk).name;
-                Some(Outcome::Fail(format!("{name} has no 64-bit entry")))
-            }
+            None => Some(ServiceOutcome::Fail(format!("{name} has no 64-bit entry"))),
         };
     }
     answer(entry, host)
 }
 
-fn answer(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
-    if let Err(error) = realm::enter(host) {
-        return Some(fault(error));
+fn answer(entry: Entry, host: &mut dyn Host) -> Option<ServiceOutcome> {
+    {
+        let parts = host.parts();
+        let gate = parts.state.rip;
+        if let Err(error) = ComArena64::enter(parts.vm, parts.ext, gate) {
+            return Some(fault(error));
+        }
     }
     abandon_native(host);
     let outcome = entry(&mut Call { host }).unwrap_or_else(fault);
@@ -127,43 +126,43 @@ fn answer(entry: Entry, host: &mut dyn Host) -> Option<Outcome> {
 
 enum Transfer {
     Entered,
-    Answered(Outcome),
-    Declined(Outcome),
+    Answered(ServiceOutcome),
+    Declined(ServiceOutcome),
 }
 
 /// Return a finished call to its caller, or leave the guest at the callback the
 /// call asks for, which gives `None`.
 ///
 /// Any other outcome is the machine's to carry out. Once it has, it runs the
-/// outcome's continuation, on the thread that made the call, with
-/// [`env`](Host::env) of a host that has not moved, and settles what that answers
-/// here. A handler's continuation needs its caller's memory, so all this one does
-/// is ask to be settled. The time of a [`Block`](Outcome::Block) is exact, and
-/// waiting beyond it for a timer tick is the machine's choice. A machine that
-/// drops a continuation cancels its call, and nothing of it is left.
-pub fn settle(host: &mut dyn Host, mut outcome: Outcome) -> Option<Outcome> {
+/// outcome's continuation on the calling thread and settles what that answers
+/// here.
+pub fn settle(host: &mut dyn Host, mut outcome: ServiceOutcome) -> Option<ServiceOutcome> {
     let result = loop {
         outcome = match outcome {
-            Outcome::Call { .. } => match transfer_native(host, outcome) {
+            ServiceOutcome::Call { .. } => match transfer_native(host, outcome) {
                 Ok(Transfer::Entered) => return None,
-                Ok(Transfer::Answered(outcome)) => outcome,
+                Ok(Transfer::Answered(next)) => next,
                 Ok(Transfer::Declined(outcome)) => break Err(outcome),
                 Err(error) => return Some(fault(error)),
             },
-            Outcome::Return(value) => break Ok(ReturnValue::scalar(value)),
-            Outcome::Return64(value) => break Ok(ReturnValue::scalar(value)),
-            Outcome::ReturnF32(value) => break Ok(ReturnValue::scalar(value)),
-            Outcome::ReturnF64(value) => break Ok(ReturnValue::scalar(value)),
-            Outcome::Fail(_) => return Some(outcome),
+            ServiceOutcome::Return(value) => break Ok(ReturnValue::scalar(value)),
+            ServiceOutcome::Return64(value) => break Ok(ReturnValue::scalar(value)),
+            ServiceOutcome::Fail(_) => return Some(outcome),
             unfinished => break Err(unfinished),
         };
     };
-    // Other threads run while a call waits, and may find what it made so far.
-    if let Err(error) = realm::publish(host) {
+    if let Err(error) = ComArena64::patch_direct(host) {
         return Some(fault(error));
     }
     match result {
-        Ok(value) => host.invocation().finish(Some(value)).err().map(fault),
+        Ok(value) => {
+            let parts = host.parts();
+            let invocation = Invocation {
+                state: parts.state,
+                space: &mut parts.vm.memory,
+            };
+            invocation.finish(Some(value)).err().map(fault)
+        }
         Err(unfinished) => Some(unfinished),
     }
 }
@@ -176,11 +175,14 @@ pub fn abandon(ext: &mut Ext, teb: u64) {
     }
 }
 
-const CONTINUE_CALL: u32 = u32::MAX - 2;
-const NATIVE_GUEST_CALL: u32 = u32::MAX - 3;
+const NATIVE_GUEST_CALL: u64 = u64::MAX - 1;
 
-type NativeContinuation = Box<dyn FnOnce(&mut Call<'_>, u32) -> Outcome>;
-type ResumeCall = Box<dyn FnOnce(&mut Call<'_>) -> Outcome>;
+type NativeCallContinuation = Box<dyn FnOnce(&mut Call<'_>, u32) -> ServiceOutcome>;
+
+enum PendingContinuation {
+    Call(NativeCallContinuation),
+    Service(ServiceContinuation),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NativeStack {
@@ -188,13 +190,12 @@ struct NativeStack {
     base: Option<u64>,
 }
 
-fn native_stack(host: &mut dyn Host) -> NativeStack {
-    let invocation = host.invocation();
-    let teb = invocation.state.gs_base;
+fn native_stack(parts: &HostParts<'_>) -> NativeStack {
+    let teb = parts.state.gs_base;
     let base = teb.checked_add(8).map(GuestPtr64::<u64>::new);
     NativeStack {
         teb,
-        base: base.and_then(|base| base.read(invocation.space).ok()),
+        base: base.and_then(|base| base.read(&parts.vm.memory).ok()),
     }
 }
 
@@ -203,164 +204,97 @@ struct PendingNative {
     returned: u64,
     entered: u64,
     thunk: u32,
-    then: NativeContinuation,
+    then: PendingContinuation,
 }
 
 struct NativeGuestCall {
     code: u64,
     rsp: Option<u64>,
     args: Vec<u64>,
-    then: NativeContinuation,
+    then: NativeCallContinuation,
 }
 
 #[derive(Default)]
 struct NativeCalls {
     pending: Vec<PendingNative>,
     entering: Option<NativeGuestCall>,
-    continuations: Vec<(u32, ResumeCall)>,
-    #[allow(dead_code)]
-    next_continuation: u32,
 }
 
-/// Continue a waiting Win64 entry with full access to its caller's memory.
-#[allow(dead_code)]
-pub(crate) fn with_call(
-    env: &mut Env<'_>,
-    body: impl FnOnce(&mut Call<'_>) -> Outcome + 'static,
-) -> Outcome {
-    let calls = env.ext.get_or_default::<NativeCalls>();
-    let index = calls.next_continuation;
-    calls.next_continuation = index.wrapping_add(1);
-    calls.continuations.push((index, Box::new(body)));
-    Outcome::call(CONTINUE_CALL, [index], |_, _| {
-        Outcome::Fail("a Win64 continuation was not settled".into())
-    })
+struct Through<'a> {
+    host: &'a mut dyn Host,
+    thunk: u32,
 }
 
-/// Run `body` inside [`with_storage`] and re-enter storage across any
-/// guest callback, wait, or deferral its outcome starts.
-pub(crate) fn in_storage(
-    call: &mut Call<'_>,
-    body: impl FnOnce(&mut Env<'_>) -> Outcome,
-) -> Outcome {
-    keep_storage(with_storage(call, body))
-}
-
-fn keep_storage(outcome: Outcome) -> Outcome {
-    match outcome {
-        Outcome::Call {
-            target,
-            args,
-            then,
-            stack,
-            unwindable,
-        } if target != CONTINUE_CALL
-            && target != NATIVE_GUEST_CALL
-            && target != lens::GUEST_CALL =>
-        {
-            Outcome::Call {
-                target,
-                args,
-                stack,
-                unwindable,
-                then: Box::new(move |env, resume| {
-                    with_call(env, move |call| {
-                        in_storage(call, move |env| then(env, resume))
-                    })
-                }),
-            }
+impl Host for Through<'_> {
+    fn parts(&mut self) -> HostParts<'_> {
+        HostParts {
+            thunk: self.thunk,
+            ..self.host.parts()
         }
-        Outcome::Block {
-            wait,
-            then,
-            allow_time_skip,
-        } => Outcome::Block {
-            wait,
-            allow_time_skip,
-            then: Box::new(move |env, resume| {
-                with_call(env, move |call| {
-                    in_storage(call, move |env| then(env, resume))
-                })
-            }),
-        },
-        Outcome::Defer { then } => {
-            Outcome::defer(move |env| with_call(env, move |call| in_storage(call, then)))
-        }
-        other => other,
+    }
+
+    fn method(&mut self, module: &str, name: &str) -> Option<u64> {
+        self.host.method(module, name)
+    }
+
+    #[cfg(test)]
+    fn note_access(&mut self) {
+        self.host.note_access();
     }
 }
 
 fn abandon_native(host: &mut dyn Host) {
-    let waiting = host
-        .env()
+    let parts = host.parts();
+    let waiting = parts
         .ext
         .try_get::<NativeCalls>()
         .is_some_and(|calls| !calls.pending.is_empty());
     if !waiting {
         return;
     }
-    let stack = native_stack(host);
-    let rsp = host.invocation().state.regs[Gpr::Rsp as usize];
-    let pending = &mut host.env().ext.get_mut::<NativeCalls>().pending;
+    let stack = native_stack(&parts);
+    let rsp = parts.state.regs[Gpr::Rsp as usize];
+    let pending = &mut parts.ext.get_mut::<NativeCalls>().pending;
     pending.retain(|call| call.stack != stack || call.returned > rsp);
 }
 
-fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<Transfer, MemoryError> {
-    let Outcome::Call {
+fn transfer_native(host: &mut dyn Host, outcome: ServiceOutcome) -> Result<Transfer, MemoryError> {
+    let ServiceOutcome::Call {
         target,
-        ref args,
+        abi,
+        args,
         then,
-        stack: scratch,
-        unwindable,
     } = outcome
     else {
         return Ok(Transfer::Declined(outcome));
     };
-    if target == CONTINUE_CALL {
-        let index = args.first().copied();
-        let body = host
-            .env()
-            .ext
-            .try_get_mut::<NativeCalls>()
-            .and_then(|calls| {
-                let pos = calls
-                    .continuations
-                    .iter()
-                    .position(|(id, _)| Some(*id) == index)?;
-                Some(calls.continuations.remove(pos).1)
-            });
-        if let Some(body) = body {
-            return Ok(Transfer::Answered(body(&mut Call { host })));
-        }
-    }
     if target == NATIVE_GUEST_CALL {
         let entering = host
-            .env()
+            .parts()
             .ext
             .try_get_mut::<NativeCalls>()
             .and_then(|calls| calls.entering.take());
         if let Some(call) = entering {
-            let thunk = host.env().thunk;
-            realm::publish(host)?;
-            let stack = native_stack(host);
-            let invocation = host.invocation();
-            let entered = invocation.state.regs[Gpr::Rsp as usize];
-            let method = invocation.state.rip;
+            ComArena64::patch_direct(host)?;
+            let parts = host.parts();
+            let thunk = parts.thunk;
+            let stack = native_stack(&parts);
+            let entered = parts.state.regs[Gpr::Rsp as usize];
+            let method = parts.state.rip;
             if let Some(rsp) = call.rsp {
-                invocation.state.regs[Gpr::Rsp as usize] = rsp;
+                parts.state.regs[Gpr::Rsp as usize] = rsp;
             }
             let mut outgoing = Outgoing::new(false);
             for arg in call.args {
                 outgoing.push(arg);
             }
-            if let Err(error) =
-                outgoing.enter(invocation.state, invocation.space, call.code, method)
+            if let Err(error) = outgoing.enter(parts.state, &mut parts.vm.memory, call.code, method)
             {
-                invocation.state.regs[Gpr::Rsp as usize] = entered;
+                parts.state.regs[Gpr::Rsp as usize] = entered;
                 return Err(error);
             }
-            let returned = invocation.state.regs[Gpr::Rsp as usize] + 8;
-            host.env()
+            let returned = parts.state.regs[Gpr::Rsp as usize] + 8;
+            parts
                 .ext
                 .get_or_default::<NativeCalls>()
                 .pending
@@ -369,110 +303,208 @@ fn transfer_native(host: &mut dyn Host, outcome: Outcome) -> Result<Transfer, Me
                     returned,
                     entered,
                     thunk,
-                    then: call.then,
+                    then: PendingContinuation::Call(call.then),
                 });
             return Ok(Transfer::Entered);
         }
     }
-    if target == lens::GUEST_CALL {
-        let guest_call = host
-            .env()
-            .ext
-            .try_get_mut::<lens::StorageState>()
-            .and_then(|s| s.guest.take());
-        if let Some(gc) = guest_call {
-            let thunk = host.env().thunk;
-            realm::publish(host)?;
-            let stack = native_stack(host);
-            let invocation = host.invocation();
-            let entered = invocation.state.regs[Gpr::Rsp as usize];
-            let method = invocation.state.rip;
-            invocation.state.regs[Gpr::Rsp as usize] = gc.rsp;
-            let mut outgoing = Outgoing::new(false);
-            outgoing.push(gc.argument);
-            if let Err(error) = outgoing.enter(invocation.state, invocation.space, gc.code, method)
-            {
-                invocation.state.regs[Gpr::Rsp as usize] = entered;
-                return Err(error);
+    if abi != CallAbi::Windows {
+        return Ok(Transfer::Declined(ServiceOutcome::Call {
+            target,
+            abi,
+            args,
+            then,
+        }));
+    }
+    if let Some((id, Some(entry))) = ComArena64::stub_entry(host.parts().ext, target)
+        && args.len() <= 4
+    {
+        let saved = {
+            let parts = host.parts();
+            let saved = parts.state.clone();
+            for (reg, &val) in [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9].iter().zip(&args) {
+                parts.state.regs[*reg as usize] = val;
             }
-            let returned = invocation.state.regs[Gpr::Rsp as usize] + 8;
-            host.env()
-                .ext
-                .get_or_default::<NativeCalls>()
-                .pending
-                .push(PendingNative {
-                    stack,
-                    returned,
-                    entered,
-                    thunk,
-                    then: Box::new(move |call, value| {
-                        in_storage(call, move |env| {
-                            then(env, adv_machine::Resume::Returned(value))
-                        })
-                    }),
-                });
-            return Ok(Transfer::Entered);
-        }
+            saved
+        };
+        let inner = {
+            let mut through = Through { host, thunk: id };
+            entry(&mut Call { host: &mut through }).unwrap_or_else(fault)
+        };
+        *host.parts().state = saved;
+        let next = match inner {
+            ServiceOutcome::Return(v) => {
+                let parts = host.parts();
+                let mut env = ServiceEnv {
+                    context: parts.context,
+                    vm: parts.vm,
+                    services: parts.services,
+                    ext: parts.ext,
+                    thunk: parts.thunk,
+                };
+                then(&mut env, Resume::Returned(v))
+            }
+            ServiceOutcome::Return64(v) => {
+                let parts = host.parts();
+                let mut env = ServiceEnv {
+                    context: parts.context,
+                    vm: parts.vm,
+                    services: parts.services,
+                    ext: parts.ext,
+                    thunk: parts.thunk,
+                };
+                then(&mut env, Resume::Returned(v as u32))
+            }
+            other => chain_service_outcome(other, then),
+        };
+        return Ok(Transfer::Answered(next));
     }
-    Ok(Transfer::Declined(Outcome::Call {
-        target,
-        args: args.clone(),
-        then,
-        stack: scratch,
-        unwindable,
-    }))
+    ComArena64::patch_direct(host)?;
+    let parts = host.parts();
+    let thunk = parts.thunk;
+    let stack = native_stack(&parts);
+    let entered = parts.state.regs[Gpr::Rsp as usize];
+    let method = parts.state.rip;
+    let mut outgoing = Outgoing::new(false);
+    for arg in args {
+        outgoing.push(arg);
+    }
+    if let Err(error) = outgoing.enter(parts.state, &mut parts.vm.memory, target, method) {
+        parts.state.regs[Gpr::Rsp as usize] = entered;
+        return Err(error);
+    }
+    let returned = parts.state.regs[Gpr::Rsp as usize] + 8;
+    parts
+        .ext
+        .get_or_default::<NativeCalls>()
+        .pending
+        .push(PendingNative {
+            stack,
+            returned,
+            entered,
+            thunk,
+            then: PendingContinuation::Service(then),
+        });
+    Ok(Transfer::Entered)
 }
 
-fn resume_native(host: &mut dyn Host) -> Option<(u32, Outcome)> {
-    let empty = host
-        .env()
-        .ext
-        .try_get::<NativeCalls>()
-        .is_none_or(|calls| calls.pending.is_empty());
-    if empty {
-        return None;
-    }
-    let state = host.invocation().state;
-    let rsp = state.regs[Gpr::Rsp as usize];
-    if !may_return(state) {
-        return None;
-    }
-    let stack = native_stack(host);
-    let call = {
-        let pending = &mut host.env().ext.get_mut::<NativeCalls>().pending;
+fn resume_native(host: &mut dyn Host) -> Option<(u32, ServiceOutcome)> {
+    let (call, value) = {
+        let parts = host.parts();
+        let empty = parts
+            .ext
+            .try_get::<NativeCalls>()
+            .is_none_or(|calls| calls.pending.is_empty());
+        if empty {
+            return None;
+        }
+        let rsp = parts.state.regs[Gpr::Rsp as usize];
+        if !may_return(parts.state) {
+            return None;
+        }
+        let stack = native_stack(&parts);
+        let pending = &mut parts.ext.get_mut::<NativeCalls>().pending;
         let waits = |call: &PendingNative| call.stack == stack && call.returned == rsp;
         let index = pending.iter().rposition(waits)?;
-        pending.remove(index)
+        let call = pending.remove(index);
+        let regs = &mut parts.state.regs;
+        regs[Gpr::Rsp as usize] = call.entered;
+        let value = regs[Gpr::Rax as usize] as u32;
+        (call, value)
     };
-    let regs = &mut host.invocation().state.regs;
-    regs[Gpr::Rsp as usize] = call.entered;
-    let value = regs[Gpr::Rax as usize] as u32;
     let thunk = call.thunk;
-    let mut through = realm::Through { host, thunk };
-    Some((thunk, (call.then)(&mut Call { host: &mut through }, value)))
+    let mut through = Through { host, thunk };
+    let outcome = match call.then {
+        PendingContinuation::Call(then) => then(&mut Call { host: &mut through }, value),
+        PendingContinuation::Service(then) => {
+            let parts = through.parts();
+            let mut env = ServiceEnv {
+                context: parts.context,
+                vm: parts.vm,
+                services: parts.services,
+                ext: parts.ext,
+                thunk: parts.thunk,
+            };
+            then(&mut env, Resume::Returned(value))
+        }
+    };
+    Some((thunk, outcome))
 }
 
-fn fault(error: MemoryError) -> Outcome {
-    Outcome::Fail(format!("ABI guest memory fault: {error:?}"))
+fn chain_service_outcome(outcome: ServiceOutcome, after: ServiceContinuation) -> ServiceOutcome {
+    match outcome {
+        ServiceOutcome::Return(v) => {
+            ServiceOutcome::defer(move |env| after(env, Resume::Returned(v)))
+        }
+        ServiceOutcome::Return64(v) => {
+            ServiceOutcome::defer(move |env| after(env, Resume::Returned(v as u32)))
+        }
+        ServiceOutcome::Call {
+            target,
+            abi,
+            args,
+            then,
+        } => ServiceOutcome::Call {
+            target,
+            abi,
+            args,
+            then: Box::new(move |env, resume| chain_service_outcome(then(env, resume), after)),
+        },
+        ServiceOutcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => ServiceOutcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| chain_service_outcome(then(env, resume), after)),
+        },
+        ServiceOutcome::Defer { then } => ServiceOutcome::Defer {
+            then: Box::new(move |env| chain_service_outcome(then(env), after)),
+        },
+        ServiceOutcome::HostRequest { then } => ServiceOutcome::HostRequest {
+            then: Box::new(move |env| chain_service_outcome(then(env), after)),
+        },
+        other => other,
+    }
+}
+
+fn fault(error: MemoryError) -> ServiceOutcome {
+    ServiceOutcome::Fail(format!("ABI guest memory fault: {error:?}"))
 }
 
 impl Call<'_> {
-    pub fn env(&mut self) -> Env<'_> {
-        self.host.env()
+    pub fn env(&mut self) -> ServiceEnv<'_> {
+        let parts = self.host.parts();
+        ServiceEnv {
+            context: parts.context,
+            vm: parts.vm,
+            services: parts.services,
+            ext: parts.ext,
+            thunk: parts.thunk,
+        }
     }
 
     /// The arguments of a method or function, `this` included.
     pub fn arguments<T: Parameters>(&mut self) -> Result<T, MemoryError> {
-        let invocation = self.host.invocation();
+        let parts = self.host.parts();
+        let invocation = Invocation {
+            state: parts.state,
+            space: &mut parts.vm.memory,
+        };
         T::decode(&mut invocation.arguments(Callee::Method, Some(Class::Integer)))
     }
 
     pub fn read<T: Pod>(&mut self, at: GuestPtr64<T>) -> Result<T, MemoryError> {
-        at.read(self.host.invocation().space)
+        #[cfg(test)]
+        self.host.note_access();
+        at.read(&self.host.parts().vm.memory)
     }
 
     pub fn write<T: Pod>(&mut self, at: GuestPtr64<T>, value: T) -> Result<(), MemoryError> {
-        at.write(self.host.invocation().space, value)
+        #[cfg(test)]
+        self.host.note_access();
+        at.write(&mut self.host.parts().vm.memory, value)
     }
 
     /// Whether a whole value could be read or written.
@@ -489,8 +521,11 @@ impl Call<'_> {
         // The range is mapped before its size is allocated.
         self.range(at, bytes, Access::Read)?;
         let mut values = vec![T::zeroed(); count as usize];
-        let space = self.host.invocation().space;
-        space.read(at.addr(), bytemuck::cast_slice_mut(&mut values))?;
+        self.host
+            .parts()
+            .vm
+            .memory
+            .read(at.addr(), bytemuck::cast_slice_mut(&mut values))?;
         Ok(values)
     }
 
@@ -506,13 +541,17 @@ impl Call<'_> {
 
     pub fn read_bytes(&mut self, at: GuestPtr64<u8>, bytes: &mut [u8]) -> Result<(), MemoryError> {
         self.range(at, bytes.len(), Access::Read)?;
-        self.host.invocation().space.read(at.addr(), bytes)
+        #[cfg(test)]
+        self.host.note_access();
+        self.host.parts().vm.memory.read(at.addr(), bytes)
     }
 
     /// Write every byte or none.
     pub fn write_bytes(&mut self, at: GuestPtr64<u8>, bytes: &[u8]) -> Result<(), MemoryError> {
         self.range(at, bytes.len(), Access::Write)?;
-        self.host.invocation().space.write(at.addr(), bytes)
+        #[cfg(test)]
+        self.host.note_access();
+        self.host.parts().vm.memory.write(at.addr(), bytes)
     }
 
     /// Whether `length` bytes could be read or written.
@@ -522,15 +561,22 @@ impl Call<'_> {
         length: usize,
         access: Access,
     ) -> Result<(), MemoryError> {
+        #[cfg(test)]
+        self.host.note_access();
         if length != 0 && at.is_null() {
             return Err(MemoryError::Unmapped(0));
         }
-        let space = self.host.invocation().space;
-        space.check(at.addr(), length, access)
+        self.host.parts().vm.memory.check(at.addr(), length, access)
     }
 
     pub fn rsp(&mut self) -> u64 {
-        self.host.invocation().state.regs[Gpr::Rsp as usize]
+        self.host.parts().state.regs[Gpr::Rsp as usize]
+    }
+
+    /// Return a single-precision float in `xmm0` for a Win64 ABI method.
+    pub fn return_f32(&mut self, value: f32) -> ServiceOutcome {
+        self.host.parts().state.xmm[0] = u128::from(value.to_bits()).to_le_bytes();
+        ServiceOutcome::Return(0)
     }
 
     /// Enter a 64-bit guest function with `args`, optionally below `rsp`, and
@@ -540,16 +586,20 @@ impl Call<'_> {
         code: u64,
         rsp: Option<u64>,
         args: &[u64],
-        then: impl FnOnce(&mut Call<'_>, u32) -> Outcome + 'static,
-    ) -> Outcome {
-        self.env().ext.get_or_default::<NativeCalls>().entering = Some(NativeGuestCall {
+        then: impl FnOnce(&mut Call<'_>, u32) -> ServiceOutcome + 'static,
+    ) -> ServiceOutcome {
+        self.host
+            .parts()
+            .ext
+            .get_or_default::<NativeCalls>()
+            .entering = Some(NativeGuestCall {
             code,
             rsp,
             args: args.to_vec(),
             then: Box::new(then),
         });
-        Outcome::call(NATIVE_GUEST_CALL, [], |_, _| {
-            Outcome::Fail("a Win64 guest call was not settled".into())
+        ServiceOutcome::call(NATIVE_GUEST_CALL, CallAbi::Windows, [], |_, _| {
+            ServiceOutcome::Fail("a Win64 guest call was not settled".into())
         })
     }
 
@@ -558,13 +608,13 @@ impl Call<'_> {
         &mut self,
         interface: u64,
         slot: u16,
-        then: impl FnOnce(&mut Call<'_>, u32) -> Outcome + 'static,
-    ) -> Result<Outcome, MemoryError> {
+        then: impl FnOnce(&mut Call<'_>, u32) -> ServiceOutcome + 'static,
+    ) -> Result<ServiceOutcome, MemoryError> {
         if interface == 0 {
             return Ok(then(self, 1));
         }
         let code =
-            GuestPtr64::<Header64>::new(interface).method(self.host.invocation().space, slot)?;
+            GuestPtr64::<Header64>::new(interface).method(&self.host.parts().vm.memory, slot)?;
         Ok(self.enter_guest_at(code, None, &[interface], then))
     }
 }

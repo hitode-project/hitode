@@ -35,32 +35,32 @@ struct Fixture {
 
 struct Device;
 impl Buffers for Device {
-    fn identity(&self, _: &Env<'_>, device: u32) -> Result<u32, Error> {
+    fn identity(&self, _: &ServiceEnv<'_>, device: u32) -> Result<u32, Error> {
         (device == DEVICE)
             .then_some(device)
             .ok_or(Error::InvalidArgument)
     }
-    fn adapter(&self, _: &Env<'_>, _: u32) -> Result<crate::dxgi::caps::Adapter, Error> {
+    fn adapter(&self, _: &ServiceEnv<'_>, _: u32) -> Result<crate::dxgi::caps::Adapter, Error> {
         Ok(crate::dxgi::caps::Adapter::Hardware)
     }
-    fn surface_owner(&self, _: &Env<'_>, _: u32) -> Result<(u32, u32), Error> {
+    fn surface_owner(&self, _: &ServiceEnv<'_>, _: u32) -> Result<(u32, u32), Error> {
         Err(Error::InvalidArgument)
     }
-    fn scanout(&self, _: &mut Env<'_>, _: u32, _: u64) -> Result<Option<u64>, Error> {
+    fn scanout(&self, _: &mut ServiceEnv<'_>, _: u32, _: u64) -> Result<Option<u64>, Error> {
         Err(Error::InvalidArgument)
     }
     #[cfg(feature = "gpu")]
-    fn capture(&self, _: &mut Env<'_>) -> Result<adv_device::frame::Waker, Error> {
+    fn capture(&self, _: &mut ServiceEnv<'_>) -> Result<adv_device::frame::Waker, Error> {
         Err(Error::Unsupported)
     }
     #[cfg(feature = "gpu")]
-    fn copy_display(&self, _: &mut Env<'_>, _: u32) -> Result<(), Error> {
+    fn copy_display(&self, _: &mut ServiceEnv<'_>, _: u32) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
     #[cfg(feature = "gpu")]
     fn desktop_resource(
         &self,
-        _: &mut Env<'_>,
+        _: &mut ServiceEnv<'_>,
         _: u32,
         _: DXGI_MODE_DESC,
         _: &adv_device::frame::Captured,
@@ -70,16 +70,16 @@ impl Buffers for Device {
     fn caps<'a>(&self, ext: &'a Ext) -> Result<&'a Caps, Error> {
         Ok(&ext.get::<Fixture>().caps)
     }
-    fn drop_device_ref(&self, env: &mut Env<'_>, _: u32) {
+    fn drop_device_ref(&self, env: &mut ServiceEnv<'_>, _: u32) {
         env.ext.get_mut::<Fixture>().held[0] -= 1;
     }
-    fn retain_device(&self, env: &mut Env<'_>, _: u32) -> Result<(), Error> {
+    fn retain_device(&self, env: &mut ServiceEnv<'_>, _: u32) -> Result<(), Error> {
         env.ext.get_mut::<Fixture>().held[0] += 1;
         Ok(())
     }
     fn create(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         _: u32,
         desc: DXGI_SWAP_CHAIN_DESC1,
     ) -> Result<Vec<u32>, Error> {
@@ -92,19 +92,19 @@ impl Buffers for Device {
             .map(|index| BUFFERS + 0x10 * index)
             .collect())
     }
-    fn query(&self, _: &mut Env<'_>, pointer: u32, iid: Iid) -> Result<u32, Error> {
+    fn query(&self, _: &mut ServiceEnv<'_>, pointer: u32, iid: Iid) -> Result<u32, Error> {
         (iid[0] != 0).then_some(pointer).ok_or(Error::NoInterface)
     }
-    fn referenced(&self, _: &Env<'_>, _: u32) -> bool {
+    fn referenced(&self, _: &ServiceEnv<'_>, _: u32) -> bool {
         false
     }
-    fn unbind(&self, _: &mut Env<'_>, _: u32, _: &[u32], _: &mut Vec<u32>) {}
-    fn release(&self, env: &mut Env<'_>, _: u32, _: &mut Vec<u32>) {
+    fn unbind(&self, _: &mut ServiceEnv<'_>, _: u32, _: &[u32], _: &mut Vec<u32>) {}
+    fn release(&self, env: &mut ServiceEnv<'_>, _: u32, _: &mut Vec<u32>) {
         env.ext.get_mut::<Fixture>().held[1] -= 1;
     }
     fn present(
         &self,
-        env: &mut Env<'_>,
+        env: &mut ServiceEnv<'_>,
         _: u32,
         size: [u32; 2],
         serial: u64,
@@ -120,16 +120,25 @@ impl Buffers for Device {
         None
     }
     #[cfg(feature = "gpu")]
-    fn wait_for_present(&self, _: &mut Env<'_>, _: u64, _: adv_machine::Continuation) -> Outcome {
+    fn wait_for_present(
+        &self,
+        _: &mut ServiceEnv<'_>,
+        _: u64,
+        _: adv_machine::ServiceContinuation,
+    ) -> ServiceOutcome {
         unreachable!("presents complete at once")
     }
-    fn latency(&self, _: &Env<'_>, _: u32) -> u32 {
+    fn latency(&self, _: &ServiceEnv<'_>, _: u32) -> u32 {
         3
     }
-    fn shared_adapter(&self, _: &Env<'_>, _: u32) -> Result<crate::dxgi::caps::Adapter, Error> {
+    fn shared_adapter(
+        &self,
+        _: &ServiceEnv<'_>,
+        _: u32,
+    ) -> Result<crate::dxgi::caps::Adapter, Error> {
         Err(Error::Unsupported)
     }
-    fn output(&self, _: &mut Env<'_>, _: u32) -> Result<u32, Error> {
+    fn output(&self, _: &mut ServiceEnv<'_>, _: u32) -> Result<u32, Error> {
         Err(Error::NotFound)
     }
 }
@@ -166,7 +175,7 @@ fn guest_with_limits(limits: adv_machine::ObjectLimits) -> (Guest, u32) {
                     minimized: false,
                 })
             },
-            resize: |_, _, _, _| Outcome::Return(0),
+            resize: |_, _, _, _| ServiceOutcome::Return(0),
             completed: None,
         },
     );
@@ -176,8 +185,15 @@ fn guest_with_limits(limits: adv_machine::ObjectLimits) -> (Guest, u32) {
     (guest, factory)
 }
 
-fn host(guest: &mut Guest) -> Env<'_> {
-    crate::win64::Host::env(guest)
+fn host(guest: &mut Guest) -> ServiceEnv<'_> {
+    let parts = crate::win64::Host::parts(guest);
+    ServiceEnv {
+        context: parts.context,
+        vm: parts.vm,
+        services: parts.services,
+        ext: parts.ext,
+        thunk: parts.thunk,
+    }
 }
 
 fn desc() -> SwapChainDesc64 {
@@ -372,14 +388,14 @@ fn chain_state_changes_through_every_argument_kind() {
     assert_eq!(guest.get::<[u32; 2]>(OUT), [100, 50]);
 
     assert_eq!(hr(&mut guest, chain, "Present", args![0u32, 0u32]), 0);
-    assert_eq!(guest.m.ext.get::<Fixture>().presents, [([100, 50], 1)]);
+    assert_eq!(guest.ext.get::<Fixture>().presents, [([100, 50], 1)]);
     assert_eq!(
         hr(&mut guest, chain, "Present", args![5u32, 0u32]),
         INVALID_CALL
     );
     let bad = args![0u32, 0u32, UNMAPPED];
     assert_eq!(hr(&mut guest, chain, "Present1", bad), INVALID_CALL);
-    assert_eq!(guest.m.ext.get::<Fixture>().presents.len(), 1);
+    assert_eq!(guest.ext.get::<Fixture>().presents.len(), 1);
     assert_eq!(hr(&mut guest, chain, "GetLastPresentCount", args![OUT]), 0);
     assert_eq!(guest.get::<u32>(OUT), 1);
     // The flip-model chain has two buffers, but Present does not rotate them.
@@ -416,7 +432,7 @@ fn a_waitable_chain_returns_a_whole_handle() {
     let name = "IDXGISwapChain2::GetFrameLatencyWaitableObject";
     let handle = guest.call64("dxgi.dll", name, args![chain]);
     let narrow = Handle64(handle).narrow().unwrap().0;
-    assert!(host(&mut guest).sys.objects.get(narrow).is_some());
+    assert!(host(&mut guest).services.objects.get(narrow).is_some());
     assert_ne!(narrow, 0);
 }
 
@@ -483,13 +499,19 @@ fn a_chain_is_settled_before_its_caller_is_read() {
 fn an_output_that_cannot_be_returned_is_not_retained() {
     let (mut guest, chain) = chain_guest();
     let env = &mut host(&mut guest);
-    let vtable = env.ext.get::<State>().output_vtable;
-    let output = ops::create(env, vtable, Kind::Output, None, [IID_IDXGIOBJECT]).unwrap();
+    let output = ops::create(
+        env,
+        ops::VtableKind::Output,
+        Kind::Output,
+        None,
+        [IID_IDXGIOBJECT],
+    )
+    .unwrap();
     chain_mut(env, chain as u32).unwrap().target = output;
     let references = |guest: &mut Guest| {
         let env = &mut host(guest);
         ops::add_ref(env, output);
-        let Outcome::Return(count) = ops::release(env, output) else {
+        let ServiceOutcome::Return(count) = ops::release(env, output) else {
             panic!("a reference is released at once");
         };
         count
@@ -508,24 +530,24 @@ fn an_output_that_cannot_be_returned_is_not_retained() {
     assert_eq!(references(&mut guest), before + 1);
 }
 
-fn references(env: &Env<'_>, this: u32) -> u32 {
+fn references(env: &ServiceEnv<'_>, this: u32) -> u32 {
     let com = env.ext.get::<State>().com;
     let identity = com
-        .identity::<Object>(&env.sys.objects, this.into())
+        .identity::<Object>(&env.services.objects, this.into())
         .unwrap();
-    com.references(&env.sys.objects, identity).unwrap()
+    com.references(&env.services.objects, identity).unwrap()
 }
 
 /// Take every reference `this` has left to give.
-fn exhaust(env: &mut Env<'_>, this: u32) {
+fn exhaust(env: &mut ServiceEnv<'_>, this: u32) {
     while ops::add_ref(env, this) != 0 {}
 }
 
 /// All that a failed call could leave behind: objects, references to the
 /// device, buffers and references to `objects`.
-fn owned(env: &Env<'_>, objects: &[u32]) -> (usize, [usize; 2], Vec<u32>) {
+fn owned(env: &ServiceEnv<'_>, objects: &[u32]) -> (usize, [usize; 2], Vec<u32>) {
     (
-        env.sys.objects.object_count(),
+        env.services.objects.object_count(),
         env.ext.get::<Fixture>().held,
         objects.iter().map(|&this| references(env, this)).collect(),
     )
@@ -565,7 +587,7 @@ fn a_factory_without_a_reference_to_give_makes_nothing() {
         if limit > 2 {
             ops::release(env, factory);
             assert_eq!(factory_call(&mut guest, factory, DEVICE, DESC, OUT), 0);
-            assert_eq!(guest.m.ext.get::<Fixture>().held, [1, 2]);
+            assert_eq!(guest.ext.get::<Fixture>().held, [1, 2]);
         }
     }
 }
@@ -579,7 +601,7 @@ fn a_chain_that_cannot_be_finished_gives_back_its_parts() {
     let output = ops::enum_output(env, adapter, 0).unwrap();
     let kept = [factory, adapter, output];
     let before = owned(env, &kept);
-    let composition = |env: &mut Env<'_>| {
+    let composition = |env: &mut ServiceEnv<'_>| {
         chains::create_composition(env, factory, DEVICE, output, modern())
             .map_err(|error| error.hresult())
     };
@@ -617,7 +639,7 @@ fn a_chain_that_cannot_be_finished_gives_back_its_parts() {
 #[test]
 fn a_waitable_chain_needs_room_for_its_handle() {
     // The buffers of this fixture take no room, so the chain takes the last.
-    let objects = host(&mut guest().0).sys.objects.object_count() + 1;
+    let objects = host(&mut guest().0).services.objects.object_count() + 1;
     let (mut guest, factory) = guest_with_limits(adv_machine::ObjectLimits {
         objects,
         ..Default::default()
@@ -628,7 +650,7 @@ fn a_waitable_chain_needs_room_for_its_handle() {
     let hr = factory_call(&mut guest, factory, DEVICE, DESC, OUT);
     assert_eq!((hr, guest.get::<u64>(OUT)), (OUT_OF_MEMORY, 0));
     assert_eq!(owned(&host(&mut guest), &[factory]), before);
-    assert!(guest.m.ext.get::<State>().chains.is_empty());
+    assert!(guest.ext.get::<State>().chains.is_empty());
 
     guest.put(DESC, SwapChainDesc64 { flags: 0, ..desc() });
     assert_eq!(factory_call(&mut guest, factory, DEVICE, DESC, OUT), 0);
@@ -832,24 +854,22 @@ fn a_frame_that_is_yet_to_come_is_waited_for() {
         unreachable!()
     };
     state.capture = Some(((0, 0), capture));
-    // The threads of a 64-bit process are none of the machine's contexts.
-    assert!(env.sys.contexts.is_empty());
 
     let (info, out) = (SCRATCH, OUT);
-    let start = env.sys.clock.now_us();
+    let start = env.services.clock.now_us();
     guest.put(out, JUNK);
     let acquire = args![duplication, 2u32, info, out];
     let name = "IDXGIOutputDuplication::AcquireNextFrame";
     let mut outcome = guest.outcome("dxgi.dll", name, acquire);
     // It looks again each millisecond, up to the time its caller gave it.
     for passed in [1000, 2000] {
-        let Some(Outcome::Block { wait, then, .. }) = outcome else {
+        let Some(ServiceOutcome::Block { wait, then, .. }) = outcome else {
             panic!("a frame is there before it is made");
         };
         assert!(matches!(wait, Wait::Until(at) if at == start + passed));
         assert_eq!(guest.get::<u64>(out), 0);
         let env = &mut host(&mut guest);
-        env.sys.clock.advance_to(start + passed);
+        env.services.clock.advance_to(start + passed);
         let resumed = then(env, Resume::Woke(WakeReason::Timeout));
         outcome = settle(&mut guest, resumed);
     }

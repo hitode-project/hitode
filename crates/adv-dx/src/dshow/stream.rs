@@ -1288,7 +1288,10 @@ fn deliver(
 /// Other threads can redraw the same video between Receive calls. Keep the
 /// association on the stream so it ends with this segment or graph.
 #[cfg(feature = "gpu")]
-pub(crate) fn presented_video(env: &mut Env<'_>, device: (u64, u64)) -> Option<(u32, u32)> {
+pub(crate) fn presented_video(
+    env: &mut adv_machine::ServiceEnv<'_>,
+    device: (u64, u64),
+) -> Option<(u32, u32)> {
     let state = env.ext.try_get_mut::<State>()?;
     for stream in state.sessions.values_mut() {
         if stream.stopping || stream.ended {

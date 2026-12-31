@@ -151,10 +151,15 @@ impl<T: bytemuck::Pod> Argument<T> {
             Self::Read(value) => value.is_none(),
         }
     }
-    fn read(self, env: &Env<'_>) -> Result<Option<T>, u32> {
+    fn read(self, env: &ServiceEnv<'_>) -> Result<Option<T>, u32> {
         match self {
             Self::At(pointer) if pointer.is_null() => Ok(None),
-            Self::At(pointer) => pointer.read(env.cpu).map(Some).map_err(|_| INVALID),
+            Self::At(pointer) => env
+                .vm
+                .mem()
+                .read_pod(u64::from(pointer.addr()))
+                .map(Some)
+                .map_err(|_| INVALID),
             Self::Read(value) => Ok(value),
         }
     }
@@ -183,18 +188,23 @@ impl Regions {
     }
 }
 
-fn dirty_region(env: &Env<'_>, dirty: Argument<()>) -> Result<(), u32> {
+fn dirty_region(env: &ServiceEnv<'_>, dirty: Argument<()>) -> Result<(), u32> {
     let Argument::At(dirty) = dirty else {
         return Ok(());
     };
     if dirty.is_null() {
         return Ok(());
     }
-    let header = GuestPtr::<RegionHeader>::new(dirty.addr())
-        .read(env.cpu)
+    let header: RegionHeader = env
+        .vm
+        .mem()
+        .read_pod(u64::from(dirty.addr()))
         .map_err(|_| INVALID)?;
     let length = region_length(header)?;
-    adv_abi::guest::check_range(env.cpu, dirty.addr(), length, Prot::READ).map_err(|_| INVALID)
+    env.vm
+        .mem()
+        .check_read(u64::from(dirty.addr()), u64::from(length))
+        .map_err(|_| INVALID)
 }
 
 /// `RGNDATAHEADER`, the same in 32- and 64-bit processes.
@@ -210,7 +220,7 @@ pub(super) fn region_length(header: RegionHeader) -> Result<u32, u32> {
 }
 
 pub(super) fn validate(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     parameters: D3DPRESENT_PARAMETERS,
     source: impl Into<Argument<RECT>>,
     destination: impl Into<Argument<RECT>>,
@@ -238,7 +248,7 @@ pub(super) fn validate(
     } else {
         override_window
     };
-    let (width, height) = (provider.window)(env.ext, &env.sys.objects, window, None)
+    let (width, height) = (provider.window)(env.ext, &env.services.objects, window, None)
         .filter(|&(width, height)| width != 0 && height != 0)
         .ok_or(INVALID)?;
     for rectangle in [source, destination].into_iter().flatten() {
@@ -247,7 +257,7 @@ pub(super) fn validate(
         }
     }
     if window != parameters.hDeviceWindow {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::Present",
             "presentation to another destination window is unavailable",
@@ -346,7 +356,7 @@ pub(super) fn validate(
 /// Reserve the initial front before publishing. Only a successful Present
 /// advances the queue, including when the GPU suspends and retries a frame.
 pub(super) fn prepare_flip(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
     swap: swapchain::SwapTarget,
 ) -> Result<bool, Error> {
@@ -376,7 +386,12 @@ pub(super) fn prepare_flip(
 }
 
 /// Rotate storage through the stable COM surfaces, including the front.
-pub(super) fn flip(env: &mut Env<'_>, owner: Id, swap: swapchain::SwapTarget, composed: bool) {
+pub(super) fn flip(
+    env: &mut ServiceEnv<'_>,
+    owner: Id,
+    swap: swapchain::SwapTarget,
+    composed: bool,
+) {
     let Some(chain) = swapchain::chain(env, owner, swap) else {
         return;
     };
@@ -384,7 +399,8 @@ pub(super) fn flip(env: &mut Env<'_>, owner: Id, swap: swapchain::SwapTarget, co
     let mut next = chain.flip_front.unwrap();
     let mut first = next;
     for id in buffers.into_iter().rev() {
-        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.services.objects, id)
+        else {
             unreachable!()
         };
         first = next;
@@ -425,7 +441,7 @@ fn translated_parts<'a>(
 }
 
 pub(super) fn execute(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     gpu: &mut Gpu,
     device: Id,
     swap: swapchain::SwapTarget,
@@ -434,7 +450,7 @@ pub(super) fn execute(
     copy: Copy,
 ) -> Result<u64, Error> {
     let provider = env.ext.get::<State>().provider;
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, device) else {
         return Err(Error::Invalid("COPY device no longer exists".into()));
     };
     let damage = recording::changed(&d.frame);
@@ -529,10 +545,10 @@ pub(super) fn execute(
     Ok(serial)
 }
 
-pub(super) fn release(env: &mut Env<'_>, front: Option<u32>) {
+pub(super) fn release(env: &mut ServiceEnv<'_>, front: Option<u32>) {
     if let Some(front) = front {
         let provider = env.ext.get::<State>().provider;
-        let _ = (provider.remove)(env.ext, env.cpu, front);
+        let _ = (provider.remove)(env.ext, env.vm.mem_mut(), front);
     }
 }
 

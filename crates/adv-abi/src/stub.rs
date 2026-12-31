@@ -1,6 +1,6 @@
 //! Stubs return a reviewed or return-type-derived failure. No fabricated success or output objects.
 use crate::{ExportClass, Registry, personality, signature, trace};
-use adv_machine::{Env, Outcome, layout::teb};
+use adv_machine::{Env, Outcome, ServiceEnv, layout::teb};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -179,6 +179,46 @@ pub fn record_probe_rejection(env: &mut Env<'_>, api: &str, detail: &str) {
     } else if diagnostics.probe_rejections.len() < 32 {
         diagnostics.probe_rejections.insert(key, 1);
     }
+}
+
+/// Architecture-neutral [`warn_unavailable`] over [`ServiceEnv`].
+pub fn warn_unavailable_service(env: &mut ServiceEnv<'_>, api: &str, reason: &str) {
+    if crate::capability::defer_warning_ext(env.ext, env.context, api, reason) {
+        return;
+    }
+    let diagnostics = env.ext.get_or_default::<ApiDiagnostics>();
+    let key = (api.to_owned(), reason.to_owned());
+    if let Some(count) = diagnostics.warnings.get_mut(&key) {
+        *count = count.saturating_add(1);
+    } else if diagnostics.warnings.len() < 64 {
+        diagnostics.warnings.insert(key, 1);
+        eprintln!("warning: {api}: {reason} (repetitions counted in report)");
+    } else {
+        diagnostics.unrecorded_warnings = diagnostics.unrecorded_warnings.saturating_add(1);
+        if diagnostics.unrecorded_warnings == 1 {
+            eprintln!(
+                "warning: additional distinct compatibility warnings omitted; see report count"
+            );
+        }
+    }
+}
+
+/// Architecture-neutral [`record_probe_rejection`] over [`ServiceEnv`].
+pub fn record_probe_rejection_service(env: &mut ServiceEnv<'_>, api: &str, detail: &str) {
+    let diagnostics = env.ext.get_or_default::<ApiDiagnostics>();
+    let key = (api.to_owned(), detail.to_owned());
+    if let Some(count) = diagnostics.probe_rejections.get_mut(&key) {
+        *count = count.saturating_add(1);
+    } else if diagnostics.probe_rejections.len() < 32 {
+        diagnostics.probe_rejections.insert(key, 1);
+    }
+}
+
+/// Architecture-neutral [`warn_structural`] over [`ServiceEnv`].
+pub fn warn_structural_service(env: &mut ServiceEnv<'_>, api: &str, reason: &str) {
+    let diagnostics = env.ext.get_or_default::<ApiDiagnostics>();
+    diagnostics.structural_mismatches = diagnostics.structural_mismatches.saturating_add(1);
+    warn_unavailable_service(env, api, reason);
 }
 
 /// Structural mismatches disqualify acceptance even if a host frontend returns

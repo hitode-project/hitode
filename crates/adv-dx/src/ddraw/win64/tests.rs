@@ -5,7 +5,6 @@ use crate::ddraw::{
     IID_DDRAW, IID_DDRAW2, IID_DDRAW4, IID_DDRAW7, IID_SURFACE, IID_SURFACE2, IID_SURFACE3,
     IID_SURFACE4, IID_SURFACE7, INVALID,
 };
-use crate::win64::Host;
 use crate::win64::tests::{Arg, CALLBACK, DATA, Guest, UNMAPPED, args};
 use adv_abi::Registry;
 use adv_abi::com::Header64;
@@ -487,7 +486,7 @@ fn outputs_that_cannot_be_written_change_nothing() {
     let mut f = Fixture::new();
     let surface = f.create();
     let references = [f.device, surface].map(|this| f.guest.check_interface(this));
-    let count = |f: &mut Fixture| f.guest.env().sys.objects.object_count();
+    let count = |f: &mut Fixture| f.guest.services.objects.object_count();
     let objects = count(&mut f);
     let fixed = f.guest.read_only([DESC_SIZE; 2]);
     f.guest.put(IID, IID_SURFACE);
@@ -528,8 +527,7 @@ fn a_palette_method_needs_a_palette_even_before_there_is_directdraw() {
             .get("ddraw.dll", "IDirectDrawPalette::GetCaps")
             .is_some()
     );
-    *guest.m.sys.thunks.resolver_mut::<Registry>().unwrap() = registry;
-    assert!(guest.m.ext.try_get::<State>().is_none());
+    assert!(guest.ext.try_get::<State>().is_none());
     for this in [0u64, DATA, 0xe000_0000, 0x1_e000_0000] {
         for name in ["GetCaps", "GetEntries", "SetEntries", "QueryInterface"] {
             let name = format!("IDirectDrawPalette::{name}");
@@ -576,7 +574,8 @@ fn a_description_leaves_out_what_a_surface_keeps() {
         execute: false,
     };
     f.guest
-        .space
+        .vm
+        .memory
         .map_zeroed(PLACE, 0x120_0000, writable)
         .unwrap();
     for [height, width, pitch] in [[4u32, 8, 40], LARGE] {

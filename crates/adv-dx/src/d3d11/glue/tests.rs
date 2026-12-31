@@ -3,7 +3,7 @@ use crate::d3d11::{
     caps::{FeatureLevel, tests::fixture_report},
     desc::{Bind, Texture},
 };
-use adv_abi::{Conv, gfx_iids::*};
+use adv_abi::{Conv, GuestPtr, gfx_iids::*};
 use adv_cpu::{
     JitCpu,
     backend::{Guest, asm::Asm},
@@ -69,34 +69,37 @@ pub(super) fn machine_with_limits(limits: adv_machine::ObjectLimits) -> Machine<
         "create_resource_view",
         Conv::Stdcall { argc: 0 },
         |env| {
-            let table = table(env);
-            let report = Arc::new(fixture_report(FeatureLevel::L11_0));
-            table
-                .attach_device(&mut env.sys.objects, DEVICE, report.clone())
-                .unwrap();
-            let texture = Resource::Texture(
-                Texture::new_2d(
-                    D3D11_TEXTURE2D_DESC {
-                        Width: 16,
-                        Height: 16,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: 28,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
+            let (texture, view) = env.with_service_env(|env| {
+                let table = table(env);
+                let report = Arc::new(fixture_report(FeatureLevel::L11_0));
+                table
+                    .attach_device(&mut env.services.objects, DEVICE, report.clone())
+                    .unwrap();
+                let texture = Resource::Texture(
+                    Texture::new_2d(
+                        D3D11_TEXTURE2D_DESC {
+                            Width: 16,
+                            Height: 16,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: 28,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            BindFlags: Bind::RENDER_TARGET,
+                            ..Default::default()
                         },
-                        BindFlags: Bind::RENDER_TARGET,
-                        ..Default::default()
-                    },
-                    false,
-                    &report,
-                )
-                .unwrap(),
-            );
-            let view = View::new(ViewKind::RenderTarget, texture, None, &report).unwrap();
-            let texture = attach_resource(env, DEVICE, texture).unwrap();
-            let view = attach_view(env, texture, view).unwrap();
+                        false,
+                        &report,
+                    )
+                    .unwrap(),
+                );
+                let view = View::new(ViewKind::RenderTarget, texture, None, &report).unwrap();
+                let texture = attach_resource(env, DEVICE, texture).unwrap();
+                let view = attach_view(env, texture, view).unwrap();
+                (texture, view)
+            });
             env.cpu.write_u32(OUT, texture).unwrap();
             env.cpu.write_u32(OUT + 4, view).unwrap();
             Outcome::Return(0)

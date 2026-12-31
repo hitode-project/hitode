@@ -5,9 +5,8 @@ use adv_cpu::{
     JitCpu,
     backend::{Guest, GuestExt, Prot, Reg},
 };
-use adv_device::surface::{MemoryOperations, MemoryView, Snapshot, SurfaceStore};
+use adv_device::surface::{Snapshot, SurfaceStore};
 use adv_machine::{Clock, Machine, layout::PARK_ADDR};
-use std::borrow::Cow;
 
 const DATA: u32 = 0x410000;
 const STACK: u32 = DATA + 0xc00;
@@ -15,25 +14,6 @@ const OUT: u32 = DATA + 0x20;
 
 struct Fixture {
     machine: Machine<JitCpu>,
-}
-
-fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
-    MemoryView::new(
-        cpu,
-        MemoryOperations {
-            read: |cpu, address, len| {
-                let mut bytes = vec![0; len];
-                cpu.read(address, &mut bytes).map_err(|e| e.to_string())?;
-                Ok(Cow::Owned(bytes))
-            },
-            write: |cpu, address, bytes| cpu.write(address, bytes).map_err(|e| e.to_string()),
-            writable: |cpu, address, len| {
-                adv_abi::guest::check_range(cpu, address, len as u32, Prot::WRITE)
-                    .map_err(|e| e.to_string())
-            },
-            copy: |cpu, src, dst, len| cpu.copy_memory(src, dst, len).map_err(|e| e.to_string()),
-        },
-    )
 }
 
 impl Fixture {
@@ -64,7 +44,6 @@ impl Fixture {
                     release: |_, _, _| unreachable!(),
                     discard: |_, _| unreachable!(),
                 },
-                memory,
                 window: |_, _, _| None,
                 submitted: |_, _, _, _| {},
                 completed: |_, _| None,

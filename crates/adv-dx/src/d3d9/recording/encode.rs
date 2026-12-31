@@ -175,7 +175,7 @@ fn combine<'a>(
     merged
 }
 
-pub(super) fn run(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
+pub(super) fn run(env: &mut ServiceEnv<'_>, owner: Id) -> Result<bool, Error> {
     let f = frame(env, owner);
     let start = f.core.cursor.ops;
     let Some((first, scissors)) = draw_at(f, start) else {

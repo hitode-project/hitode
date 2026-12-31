@@ -104,6 +104,26 @@ impl Ext {
             )
         })
     }
+
+    /// Borrow two installed states and an optional third state mutably at once.
+    pub fn get2_and_optional_mut<A: 'static, B: 'static, C: 'static>(
+        &mut self,
+    ) -> (&mut A, &mut B, Option<&mut C>) {
+        let (a_id, b_id, c_id) = (TypeId::of::<A>(), TypeId::of::<B>(), TypeId::of::<C>());
+        assert!(
+            a_id != b_id && a_id != c_id && b_id != c_id,
+            "mutable borrows of duplicate types"
+        );
+        let [a, b, c] = self.map.get_disjoint_mut([&a_id, &b_id, &c_id]);
+        let a = a
+            .and_then(|a| a.downcast_mut())
+            .unwrap_or_else(|| panic!("{} not installed", std::any::type_name::<A>()));
+        let b = b
+            .and_then(|b| b.downcast_mut())
+            .unwrap_or_else(|| panic!("{} not installed", std::any::type_name::<B>()));
+        let c = c.and_then(|c| c.downcast_mut());
+        (a, b, c)
+    }
 }
 
 #[cfg(test)]

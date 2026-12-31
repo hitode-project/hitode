@@ -458,6 +458,11 @@ fn services(_: &Sys, ext: &Ext, services: &mut adv_cpu::body::Services) {
 /// turning them off discards them.
 pub fn set(sys: &mut Sys, ext: &mut Ext, enabled: bool) {
     sys.add_body_services(services);
+    set_ext(ext, enabled);
+}
+
+/// Turn records on or off without registering Win32 direct-body services.
+pub fn set_ext(ext: &mut Ext, enabled: bool) {
     let text = &mut ext.get_or_default::<TextServices>().0;
     if !enabled {
         *text = None;

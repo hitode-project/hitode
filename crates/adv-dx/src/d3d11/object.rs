@@ -305,14 +305,6 @@ impl Object {
         }
     }
 
-    /// Where a resource's maps find its contents, if it has such a place.
-    pub(super) fn mapped_storage(&self) -> Option<&map::Storage> {
-        match &self.kind {
-            Kind::Resource { mapping, .. } => mapping.as_ref(),
-            _ => None,
-        }
-    }
-
     #[cfg(feature = "gpu")]
     pub(super) fn shadow(&self) -> &map::Storage {
         let Kind::Resource { mapping, .. } = &self.kind else {
@@ -569,6 +561,7 @@ impl Object {
 pub struct Release {
     pub references: u32,
     pub allocations: Vec<u32>,
+    pub storage: Vec<u64>,
     pub private_interfaces: Vec<u32>,
     pub private_interfaces64: Vec<u64>,
     #[cfg(feature = "gpu")]
@@ -1214,7 +1207,7 @@ impl Table {
                 mapping: Some(mapping),
                 ..
             } => {
-                result.allocations.push(mapping.allocation());
+                result.storage.push(mapping.allocation());
             }
             Kind::Device(owner) => {
                 if owner.thread_lock != 0 {
@@ -1267,7 +1260,7 @@ impl Table {
         #[cfg(feature = "gpu")]
         {
             let mut recording = list.recording;
-            result.allocations.extend(recording.release_mappings());
+            result.storage.extend(recording.release_mappings());
             for pointer in recording.references {
                 self.release_internal(objects, pointer, result);
             }

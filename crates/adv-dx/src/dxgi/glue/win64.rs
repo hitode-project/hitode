@@ -181,7 +181,7 @@ fn create_factory(
     call: &mut Call<'_>,
     origin: FactoryOrigin,
     (iid, out): (GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let iid = read(call, iid);
     interface_out(call, out, |env| ops::create_factory(env, origin, iid?))
 }
@@ -189,7 +189,7 @@ fn create_factory(
 fn create_factory2(
     call: &mut Call<'_>,
     (flags, iid, out): (u32, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     const DXGI_CREATE_FACTORY_DEBUG: u32 = 1;
     answer((|| {
         write(call, out, 0)?;
@@ -402,16 +402,16 @@ fn writable<T>(call: &mut Call<'_>, at: GuestPtr64<T>) -> Result<(), Error> {
         .map_err(|_| Error::InvalidCall)
 }
 
-fn answer(result: Result<(), Error>) -> Outcome {
-    super::call(|| result)
+fn answer(result: Result<(), Error>) -> ServiceOutcome {
+    super::call_service(|| result)
 }
 
 /// Write what `value` reads from the receiver, once it proves to be one.
 fn get<T: Pod>(
     call: &mut Call<'_>,
     out: GuestPtr64<T>,
-    value: impl FnOnce(&mut Env<'_>) -> Result<T, Error>,
-) -> Outcome {
+    value: impl FnOnce(&mut ServiceEnv<'_>) -> Result<T, Error>,
+) -> ServiceOutcome {
     let value = value(&mut call.env());
     answer(value.and_then(|value| write(call, out, value)))
 }
@@ -420,10 +420,10 @@ fn get<T: Pod>(
 fn interface_out(
     call: &mut Call<'_>,
     out: Output,
-    make: impl FnOnce(&mut Env<'_>) -> Result<u32, Error>,
-) -> Outcome {
+    make: impl FnOnce(&mut ServiceEnv<'_>) -> Result<u32, Error>,
+) -> ServiceOutcome {
     if let Err(error) = write(call, out, 0) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     get(call, out, |env| make(env).map(u64::from))
 }
@@ -434,18 +434,18 @@ fn release_all(
     mut interfaces64: Vec<u64>,
     interfaces32: Vec<u32>,
     result: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     match interfaces64.pop() {
         Some(pointer) => call
             .call_interface(pointer, 2, move |call, _| {
                 release_all(call, interfaces64, interfaces32, result)
             })
-            .unwrap_or_else(|_| Outcome::Return(Error::InvalidCall.hresult())),
+            .unwrap_or_else(|_| ServiceOutcome::Return(Error::InvalidCall.hresult())),
         None => ops::release_interfaces(&mut call.env(), interfaces32, result),
     }
 }
 
-fn release_object(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn release_object(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     let (refs, interfaces32, interfaces64) = ops::destroy64(&mut call.env(), this.0);
     release_all(call, interfaces64, interfaces32, refs)
 }
@@ -453,9 +453,9 @@ fn release_object(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
 fn query_object(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = ops::object(&call.env(), this.0) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     let iid = read(call, iid);
     interface_out(call, out, |env| ops::query(env, this.0, iid?))
@@ -464,28 +464,31 @@ fn query_object(
 fn parent_object(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = ops::object(&call.env(), this.0) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     let iid = read(call, iid);
     interface_out(call, out, |env| ops::parent(env, this.0, iid?))
 }
 
-fn finish_private64(call: &mut Call<'_>, result: Result<(u32, Option<u64>), Error>) -> Outcome {
+fn finish_private64(
+    call: &mut Call<'_>,
+    result: Result<(u32, Option<u64>), Error>,
+) -> ServiceOutcome {
     match result {
         Ok((code, Some(old))) => call
-            .call_interface(old, 2, move |_, _| Outcome::Return(code))
-            .unwrap_or_else(|_| Outcome::Return(Error::InvalidCall.hresult())),
-        Ok((code, None)) => Outcome::Return(code),
-        Err(error) => Outcome::Return(error.hresult()),
+            .call_interface(old, 2, move |_, _| ServiceOutcome::Return(code))
+            .unwrap_or_else(|_| ServiceOutcome::Return(Error::InvalidCall.hresult())),
+        Ok((code, None)) => ServiceOutcome::Return(code),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn set_private(
     call: &mut Call<'_>,
     (this, name, size, data): (Interface, GuestPtr64<Iid>, u32, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     let parsed: Result<(Iid, Option<PrivateData>), Error> = (|| {
         ops::object(&call.env(), this.0)?;
         let iid = read(call, name)?;
@@ -502,21 +505,21 @@ fn set_private(
             let result = ops::swap_private64(&mut call.env(), this.0, iid, value);
             finish_private64(call, result)
         }
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn set_private_interface(
     call: &mut Call<'_>,
     (this, name, unknown): (Interface, GuestPtr64<Iid>, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     let parsed: Result<Iid, Error> = (|| {
         ops::object(&call.env(), this.0)?;
         read(call, name)
     })();
     let iid = match parsed {
         Ok(iid) => iid,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     if unknown == 0 {
         let result = ops::swap_private64(&mut call.env(), this.0, iid, None);
@@ -532,17 +535,19 @@ fn set_private_interface(
         match result {
             Ok((code, old)) => finish_private64(call, Ok((code, old))),
             Err(error) => call
-                .call_interface(unknown, 2, move |_, _| Outcome::Return(error.hresult()))
-                .unwrap_or_else(|_| Outcome::Return(error.hresult())),
+                .call_interface(unknown, 2, move |_, _| {
+                    ServiceOutcome::Return(error.hresult())
+                })
+                .unwrap_or_else(|_| ServiceOutcome::Return(error.hresult())),
         }
     })
-    .unwrap_or_else(|_| Outcome::Return(Error::InvalidCall.hresult()))
+    .unwrap_or_else(|_| ServiceOutcome::Return(Error::InvalidCall.hresult()))
 }
 
 fn get_private(
     call: &mut Call<'_>,
     (this, name, size, output): (Interface, GuestPtr64<Iid>, GuestPtr64<u32>, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     enum Retained {
         None,
         Host(u32),
@@ -581,24 +586,27 @@ fn get_private(
         }
     })();
     match copied {
-        Ok(Retained::None) => Outcome::Return(0),
+        Ok(Retained::None) => ServiceOutcome::Return(0),
         Ok(Retained::Host(pointer)) => ops::retain_private(&mut call.env(), pointer),
         Ok(Retained::Guest(pointer)) => call
-            .call_interface(pointer, 1, |_, _| Outcome::Return(0))
-            .unwrap_or_else(|_| Outcome::Return(Error::InvalidCall.hresult())),
-        Err(error) => Outcome::Return(error.hresult()),
+            .call_interface(pointer, 1, |_, _| ServiceOutcome::Return(0))
+            .unwrap_or_else(|_| ServiceOutcome::Return(Error::InvalidCall.hresult())),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-fn yes(_: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
-    Outcome::Return(1)
+fn yes(_: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(1)
 }
 
-fn zero(_: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
-    Outcome::Return(0)
+fn zero(_: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(0)
 }
 
-fn enum_adapters(call: &mut Call<'_>, (this, index, out): (Interface, u32, Output)) -> Outcome {
+fn enum_adapters(
+    call: &mut Call<'_>,
+    (this, index, out): (Interface, u32, Output),
+) -> ServiceOutcome {
     interface_out(call, out, |env| {
         ops::enum_adapter(env, this.0, ops::adapter_at(index)?)
     })
@@ -607,7 +615,7 @@ fn enum_adapters(call: &mut Call<'_>, (this, index, out): (Interface, u32, Outpu
 fn enum_adapter_by_luid(
     call: &mut Call<'_>,
     (this, luid, iid, out): (Interface, u64, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let iid = read(call, iid);
     interface_out(call, out, |env| {
         let adapter = ops::adapter_by_luid(env, luid);
@@ -618,7 +626,7 @@ fn enum_adapter_by_luid(
 fn enum_warp(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let iid = read(call, iid);
     interface_out(call, out, |env| {
         ops::enum_adapter_as(env, this.0, Ok(Adapter::Software), iid?)
@@ -628,7 +636,7 @@ fn enum_warp(
 fn enum_adapter_by_preference(
     call: &mut Call<'_>,
     (this, index, preference, iid, out): (Interface, u32, u32, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let iid = read(call, iid);
     interface_out(call, out, |env| {
         let adapter = ops::adapter_by_preference(index, preference);
@@ -639,7 +647,7 @@ fn enum_adapter_by_preference(
 fn associate_window(
     call: &mut Call<'_>,
     (this, window, flags): (Interface, Handle64, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let window = if window.0 == 0 { 0 } else { handle(window) };
     answer(ops::associate_window(
         &mut call.env(),
@@ -652,20 +660,20 @@ fn associate_window(
 fn window_association(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<Handle64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| ops::window(env, this.0).map(wide_handle))
 }
 
 fn software_adapter(
     call: &mut Call<'_>,
     (this, module, out): (Interface, Handle64, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     interface_out(call, out, |env| {
         ops::check_factory(env, this.0)?;
         Err(if module.0 == 0 {
             Error::InvalidCall
         } else {
-            adv_abi::warn_unavailable(
+            adv_abi::warn_unavailable_service(
                 env,
                 "IDXGIFactory::CreateSoftwareAdapter",
                 "guest software rasterizer DLLs are outside the adapter set",
@@ -678,7 +686,7 @@ fn software_adapter(
 fn factory_feature(
     call: &mut Call<'_>,
     (this, feature, data, size): (Interface, i32, GuestPtr64<u32>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         ops::check_factory(&call.env(), this.0)?;
         if feature != 0 || size != 4 {
@@ -691,18 +699,18 @@ fn factory_feature(
 fn shared_resource_luid(
     call: &mut Call<'_>,
     (this, resource, out): (Interface, Handle64, GuestPtr64<LUID>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = writable(call, out) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     if resource.0 == 0 {
-        return Outcome::Return(Error::InvalidCall.hresult());
+        return ServiceOutcome::Return(Error::InvalidCall.hresult());
     }
     let handle = handle(resource);
     let result = {
         let env = &call.env();
         if let Err(error) = ops::check_factory(env, this.0) {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
         let Some(services) = env.ext.try_get::<crate::dxgi::swap::Services>() else {
             return ops::device_unavailable(DeviceOperation::GetSharedResourceAdapterLuid);
@@ -719,7 +727,7 @@ fn register_window(
     call: &mut Call<'_>,
     kind: Notification,
     (this, window, _msg, cookie): (Interface, Handle64, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         writable(call, cookie)?;
         let handle = if window.0 == 0 { 0 } else { handle(window) };
@@ -732,7 +740,7 @@ fn register_event(
     call: &mut Call<'_>,
     kind: Notification,
     (this, event, cookie): (Interface, Handle64, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         writable(call, cookie)?;
         let handle = if event.0 == 0 { 0 } else { handle(event) };
@@ -745,16 +753,16 @@ fn unregister_void(
     call: &mut Call<'_>,
     kind: Notification,
     (this, cookie): (Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let _ = ops::unregister_notification(&mut call.env(), this.0, kind, cookie);
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn unregister_result(
     call: &mut Call<'_>,
     kind: Notification,
     (this, cookie): (Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(ops::unregister_notification(
         &mut call.env(),
         this.0,
@@ -763,14 +771,17 @@ fn unregister_result(
     ))
 }
 
-fn enum_outputs(call: &mut Call<'_>, (this, index, out): (Interface, u32, Output)) -> Outcome {
+fn enum_outputs(
+    call: &mut Call<'_>,
+    (this, index, out): (Interface, u32, Output),
+) -> ServiceOutcome {
     interface_out(call, out, |env| ops::enum_output(env, this.0, index))
 }
 
 fn adapter_desc(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<AdapterDesc64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         ops::adapter_desc(env, this.0).map(AdapterDesc64::from)
     })
@@ -779,7 +790,7 @@ fn adapter_desc(
 fn adapter_desc1(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<AdapterDesc1_64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         let desc = ops::adapter_desc(env, this.0)?;
         Ok(AdapterDesc1_64 {
@@ -793,7 +804,7 @@ fn adapter_desc1(
 fn adapter_desc2(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<AdapterDesc2_64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         let desc = ops::adapter_desc(env, this.0)?;
         Ok(AdapterDesc2_64 {
@@ -809,7 +820,7 @@ fn adapter_desc2(
 fn check_interface(
     call: &mut Call<'_>,
     (this, iid, version): (Interface, GuestPtr64<Iid>, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         ops::adapter(&call.env(), this.0)?;
         let iid = read(call, iid)?;
@@ -829,7 +840,7 @@ fn video_memory(
         u32,
         GuestPtr64<DXGI_QUERY_VIDEO_MEMORY_INFO>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         ops::video_memory(env, this.0, node, segment)
     })
@@ -838,7 +849,7 @@ fn video_memory(
 fn reserve_memory(
     call: &mut Call<'_>,
     (this, node, segment, amount): (Interface, u32, u32, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(ops::reserve_memory(
         &call.env(),
         this.0,
@@ -848,7 +859,10 @@ fn reserve_memory(
     ))
 }
 
-fn output_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<OutputDesc64>)) -> Outcome {
+fn output_desc(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<OutputDesc64>),
+) -> ServiceOutcome {
     get(call, out, |env| {
         Ok(ops::output_display(env, this.0)?.description().into())
     })
@@ -857,7 +871,7 @@ fn output_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<OutputDe
 fn output_desc1(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<OutputDesc1_64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         Ok(ops::output_display(env, this.0)?.description1().into())
     })
@@ -872,7 +886,7 @@ fn mode_list(
         GuestPtr64<u32>,
         GuestPtr64<DXGI_MODE_DESC>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         let request = ModeRequest::new(format, flags, false)?;
         let modes = ops::mode_list(&call.env(), this.0, request)?;
@@ -903,7 +917,7 @@ fn mode_list1(
         GuestPtr64<u32>,
         GuestPtr64<DXGI_MODE_DESC1>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         let request = ModeRequest::new(format, flags, true)?;
         let modes = ops::mode_list(&call.env(), this.0, request)?;
@@ -932,7 +946,7 @@ fn closest_mode(
         GuestPtr64<DXGI_MODE_DESC>,
         Interface,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         ops::output_display(&call.env(), this.0)?;
         let input = read(call, input)?;
@@ -958,7 +972,7 @@ fn closest_mode1(
         GuestPtr64<DXGI_MODE_DESC1>,
         Interface,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         ops::output_display(&call.env(), this.0)?;
         let request = desc::closest_request(read(call, input)?)?;
@@ -967,26 +981,26 @@ fn closest_mode1(
     })())
 }
 
-fn wait_vblank(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn wait_vblank(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     ops::wait_vblank(&call.env(), this.0)
 }
 
-fn has_devices(env: &Env<'_>) -> bool {
+fn has_devices(env: &ServiceEnv<'_>) -> bool {
     env.ext.get::<State>().provider.devices.is_some()
 }
 
 fn take_ownership(
     call: &mut Call<'_>,
     (this, device, exclusive): (Interface, Interface, i32),
-) -> Outcome {
+) -> ServiceOutcome {
     let env = &mut call.env();
     if !has_devices(env) {
         return ops::device_unavailable(DeviceOperation::TakeOwnership);
     }
-    super::call(|| output::take_ownership(env, this.0, device.0, exclusive != 0))
+    super::call_service(|| output::take_ownership(env, this.0, device.0, exclusive != 0))
 }
 
-fn release_ownership(call: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
+fn release_ownership(call: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
     let env = &mut call.env();
     if !has_devices(env) {
         return ops::device_unavailable(DeviceOperation::ReleaseOwnership);
@@ -997,9 +1011,9 @@ fn release_ownership(call: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
 fn gamma_caps(
     call: &mut Call<'_>,
     (_this, out): (Interface, GuestPtr64<DXGI_GAMMA_CONTROL_CAPABILITIES>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = writable(call, out) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     let env = &call.env();
     if !has_devices(env) {
@@ -1015,24 +1029,24 @@ fn gamma_caps(
 fn set_gamma(
     call: &mut Call<'_>,
     (_this, gamma): (Interface, GuestPtr64<DXGI_GAMMA_CONTROL>),
-) -> Outcome {
+) -> ServiceOutcome {
     let gamma = match read(call, gamma) {
         Ok(gamma) => gamma,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     let env = &mut call.env();
     if !has_devices(env) {
         return ops::device_unavailable(DeviceOperation::SetGammaControl);
     }
-    super::call(|| output::set_gamma(env, gamma))
+    super::call_service(|| output::set_gamma(env, gamma))
 }
 
 fn get_gamma(
     call: &mut Call<'_>,
     (_this, out): (Interface, GuestPtr64<DXGI_GAMMA_CONTROL>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = writable(call, out) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     let env = &call.env();
     if !has_devices(env) {
@@ -1042,9 +1056,9 @@ fn get_gamma(
     answer(result.and_then(|gamma| write(call, out, gamma)))
 }
 
-fn set_surface(call: &mut Call<'_>, (this, surface): (Interface, Interface)) -> Outcome {
+fn set_surface(call: &mut Call<'_>, (this, surface): (Interface, Interface)) -> ServiceOutcome {
     if surface.0 == 0 {
-        return Outcome::Return(Error::InvalidArgument.hresult());
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
     }
     let env = &mut call.env();
     if !has_devices(env) {
@@ -1057,16 +1071,16 @@ fn get_surface(
     call: &mut Call<'_>,
     operation: DeviceOperation,
     (_this, surface): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     if surface.0 == 0 {
-        return Outcome::Return(Error::InvalidArgument.hresult());
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
     }
     let env = &mut call.env();
     if !has_devices(env) {
         return ops::device_unavailable(operation);
     }
     #[cfg(feature = "gpu")]
-    return super::call(|| output::display_surface(env, surface.0));
+    return super::call_service(|| output::display_surface(env, surface.0));
     #[cfg(not(feature = "gpu"))]
     ops::device_unavailable(operation)
 }
@@ -1074,7 +1088,7 @@ fn get_surface(
 fn output_statistics(
     call: &mut Call<'_>,
     (_this, out): (Interface, GuestPtr64<DXGI_FRAME_STATISTICS>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         writable(call, out)?;
         Err(Error::FrameStatisticsDisjoint)
@@ -1084,12 +1098,12 @@ fn output_statistics(
 fn duplicate_output(
     call: &mut Call<'_>,
     (this, device, out): (Interface, Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = write(call, out, 0) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     if device.0 == 0 {
-        return Outcome::Return(Error::InvalidArgument.hresult());
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
     }
     if !has_devices(&call.env()) {
         return ops::device_unavailable(DeviceOperation::DuplicateOutput);
@@ -1109,16 +1123,16 @@ fn duplicate_output1(
         GuestPtr64<i32>,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = write(call, out, 0) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     if device.0 == 0 {
-        return Outcome::Return(Error::InvalidArgument.hresult());
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
     }
     let formats = match call.array(formats, u64::from(count)) {
         Ok(formats) => formats,
-        Err(_) => return Outcome::Return(Error::InvalidArgument.hresult()),
+        Err(_) => return ServiceOutcome::Return(Error::InvalidArgument.hresult()),
     };
     if !has_devices(&call.env()) {
         return ops::device_unavailable(DeviceOperation::DuplicateOutput1);
@@ -1132,7 +1146,7 @@ fn duplicate_output1(
 fn overlay_support(
     call: &mut Call<'_>,
     (_this, _format, device, flags): (Interface, i32, Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         writable(call, flags)?;
         if device.0 == 0 {
@@ -1151,7 +1165,7 @@ fn overlay_color_space_support(
         Interface,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         writable(call, flags)?;
         if device.0 == 0 {
@@ -1164,14 +1178,14 @@ fn overlay_color_space_support(
 fn composition_support(
     call: &mut Call<'_>,
     (_this, flags): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(write(call, flags, 0u32))
 }
 
 fn duplication_desc(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<DXGI_OUTDUPL_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     let desc = ops::object(&call.env(), this.0).ok().and_then(|object| {
         let Kind::Duplication(duplicate) = &object.kind else {
             return None;
@@ -1185,73 +1199,75 @@ fn duplication_desc(
     if let Some(desc) = desc {
         let _ = write(call, out, desc);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 #[cfg(not(feature = "gpu"))]
 fn acquire_next_frame(
     _: &mut Call<'_>,
     (_this, _timeout, _info, _out): (Interface, u32, GuestPtr64<u8>, Output),
-) -> Outcome {
-    Outcome::Return(Error::Unsupported.hresult())
+) -> ServiceOutcome {
+    ServiceOutcome::Return(Error::Unsupported.hresult())
 }
 
 #[cfg(feature = "gpu")]
 fn acquire_next_frame(
     call: &mut Call<'_>,
     (this, timeout, info, out): (Interface, u32, GuestPtr64<DXGI_OUTDUPL_FRAME_INFO>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if writable(call, info).is_err() || write(call, out, 0).is_err() {
-        return Outcome::Return(Error::InvalidArgument.hresult());
+        return ServiceOutcome::Return(Error::InvalidArgument.hresult());
     }
+    let env = &mut call.env();
     let deadline =
-        (timeout != u32::MAX).then(|| call.env().sys.clock.now_us() + u64::from(timeout) * 1000);
-    acquire_frame64(call, this.0, deadline, info, out)
+        (timeout != u32::MAX).then(|| env.services.clock.now_us() + u64::from(timeout) * 1000);
+    acquire_frame64(env, this.0, deadline, info, out)
 }
 
 #[cfg(feature = "gpu")]
 fn acquire_frame64(
-    call: &mut Call<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     deadline: Option<u64>,
     info: GuestPtr64<DXGI_OUTDUPL_FRAME_INFO>,
     out: Output,
-) -> Outcome {
+) -> ServiceOutcome {
     let result: Result<bool, Error> = (|| {
-        let Some((frame_info, resource, captured)) =
-            output::try_acquire_frame(&mut call.env(), this)?
-        else {
+        let Some((frame_info, resource, captured)) = output::try_acquire_frame(env, this)? else {
             return Ok(false);
         };
-        write(call, info, frame_info)?;
-        write(call, out, u64::from(resource))?;
-        output::finish_acquire_frame(&mut call.env(), this, captured)?;
+        env.vm
+            .mem_mut()
+            .write(info.addr(), bytemuck::bytes_of(&frame_info))
+            .map_err(|_| Error::InvalidCall)?;
+        env.vm
+            .mem_mut()
+            .write(out.addr(), &u64::from(resource).to_le_bytes())
+            .map_err(|_| Error::InvalidCall)?;
+        output::finish_acquire_frame(env, this, captured)?;
         Ok(true)
     })();
     match result {
-        Ok(true) => Outcome::Return(0),
+        Ok(true) => ServiceOutcome::Return(0),
         Ok(false) => {
-            let env = &mut call.env();
-            let now = env.sys.clock.now_us();
+            let now = env.services.clock.now_us();
             if deadline.is_some_and(|deadline| deadline <= now) {
-                return Outcome::Return(Error::WaitTimeout.hresult());
+                return ServiceOutcome::Return(Error::WaitTimeout.hresult());
             }
             let next = deadline.map_or(now + 1000, |deadline| deadline.min(now + 1000));
-            crate::win64::keep_exact_deadline(env.sys);
-            Outcome::block(Wait::Until(next), move |env, _| {
-                crate::win64::with_call(env, move |call| {
-                    acquire_frame64(call, this, deadline, info, out)
-                })
+            env.services.mark_exact_deadline();
+            ServiceOutcome::block(Wait::Until(next), move |env, _| {
+                acquire_frame64(env, this, deadline, info, out)
             })
         }
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn dirty_rects(
     call: &mut Call<'_>,
     (this, size, buffer, required): (Interface, u32, GuestPtr64<RECT>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         let mode = output::held(&call.env(), this.0)?;
         if buffer.is_null() {
@@ -1277,7 +1293,7 @@ fn dirty_rects(
 fn move_rects(
     call: &mut Call<'_>,
     (this, _size, buffer, required): (Interface, u32, GuestPtr64<u8>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         output::held(&call.env(), this.0)?;
         if buffer.is_null() {
@@ -1296,7 +1312,7 @@ fn pointer_shape(
         GuestPtr64<u32>,
         GuestPtr64<u8>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         output::held(&call.env(), this.0)?;
         if buffer.is_null() || info.is_null() {
@@ -1306,21 +1322,21 @@ fn pointer_shape(
     })())
 }
 
-fn map_desktop(call: &mut Call<'_>, (this, _rect): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn map_desktop(call: &mut Call<'_>, (this, _rect): (Interface, GuestPtr64<u8>)) -> ServiceOutcome {
     answer((|| {
         output::held(&call.env(), this.0)?;
         Err(Error::Unsupported)
     })())
 }
 
-fn unmap_desktop(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn unmap_desktop(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     answer((|| {
         output::duplication(&call.env(), this.0)?;
         Err(Error::InvalidCall)
     })())
 }
 
-fn release_frame(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn release_frame(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     answer((|| {
         output::held(&call.env(), this.0)?;
         output::duplication_mut(&mut call.env(), this.0)?.held = false;
@@ -1347,7 +1363,7 @@ fn admit_creation(
 fn create(
     call: &mut Call<'_>,
     (factory, device, desc, out): (Interface, Interface, GuestPtr64<SwapChainDesc64>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         admit_creation(call, factory, device, out)?;
         let desc = read(call, desc)?;
@@ -1385,7 +1401,7 @@ fn create_for_window(
         Interface,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         admit_creation(call, factory, device, out)?;
         if window.0 == 0 {
@@ -1414,7 +1430,7 @@ fn create_for_core_window(
         Interface,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         admit_creation(call, factory, device, out)?;
         readable(call, desc)?;
@@ -1433,7 +1449,7 @@ fn create_for_composition(
         Interface,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         admit_creation(call, factory, device, out)?;
         readable(call, desc)?;
@@ -1447,53 +1463,62 @@ fn create_for_composition(
     })())
 }
 
-fn query(call: &mut Call<'_>, (this, iid, out): (Interface, GuestPtr64<Iid>, Output)) -> Outcome {
+fn query(
+    call: &mut Call<'_>,
+    (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
+) -> ServiceOutcome {
     let iid = given(call, this, iid);
     interface_out(call, out, |env| ops::query(env, this.0, iid?))
 }
-fn add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(ops::add_ref(&mut call.env(), this.0))
+fn add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(ops::add_ref(&mut call.env(), this.0))
 }
-fn parent(call: &mut Call<'_>, (this, iid, out): (Interface, GuestPtr64<Iid>, Output)) -> Outcome {
+fn parent(
+    call: &mut Call<'_>,
+    (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
+) -> ServiceOutcome {
     let iid = given(call, this, iid);
     interface_out(call, out, |env| ops::parent(env, this.0, iid?))
 }
-fn device(call: &mut Call<'_>, (this, iid, out): (Interface, GuestPtr64<Iid>, Output)) -> Outcome {
+fn device(
+    call: &mut Call<'_>,
+    (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
+) -> ServiceOutcome {
     let iid = given(call, this, iid);
     interface_out(call, out, |env| chains::device(env, this.0, iid?))
 }
 fn buffer(
     call: &mut Call<'_>,
     (this, index, iid, out): (Interface, u32, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let iid = given(call, this, iid);
     interface_out(call, out, |env| chains::buffer(env, this.0, index, iid?))
 }
 
-fn present(call: &mut Call<'_>, (this, interval, flags): (Interface, u32, u32)) -> Outcome {
+fn present(call: &mut Call<'_>, (this, interval, flags): (Interface, u32, u32)) -> ServiceOutcome {
     chains::present(&mut call.env(), this.0, interval, flags)
 }
 fn present1(
     call: &mut Call<'_>,
     (this, interval, flags, parameters): (Interface, u32, u32, GuestPtr64<PresentParameters64>),
-) -> Outcome {
+) -> ServiceOutcome {
     match given(call, this, parameters) {
         Ok(_) => present(call, (this, interval, flags)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn set_fullscreen(
     call: &mut Call<'_>,
     (this, full, target): (Interface, i32, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     let env = &mut call.env();
     answer(chains::change_fullscreen(env, this.0, full != 0, target.0))
 }
 fn fullscreen(
     call: &mut Call<'_>,
     (this, status, target): (Interface, GuestPtr64<i32>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         let full = i32::from(chain(&call.env(), this.0)?.fullscreen.Windowed == 0);
         if !status.is_null() {
@@ -1513,7 +1538,7 @@ fn fullscreen(
 fn description(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<SwapChainDesc64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         Ok(chains::legacy_description(chain(env, this.0)?).into())
     })
@@ -1521,22 +1546,22 @@ fn description(
 fn description1(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<DXGI_SWAP_CHAIN_DESC1>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| Ok(chain(env, this.0)?.description.desc()))
 }
 fn fullscreen_description(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<DXGI_SWAP_CHAIN_FULLSCREEN_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| Ok(chain(env, this.0)?.fullscreen))
 }
-fn hwnd(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<Handle64>)) -> Outcome {
+fn hwnd(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<Handle64>)) -> ServiceOutcome {
     get(call, out, |env| chains::hwnd(env, this.0).map(wide_handle))
 }
 fn core_window(
     call: &mut Call<'_>,
     (this, _iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     interface_out(call, out, |env| {
         Err(if chain(env, this.0)?.composition.is_some() {
             Error::InvalidCall
@@ -1545,71 +1570,77 @@ fn core_window(
         })
     })
 }
-fn temporary_mono(_: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
-    Outcome::Return(0)
+fn temporary_mono(_: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(0)
 }
-fn restrict_output(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn restrict_output(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     interface_out(call, out, |env| chains::restrict_output(env, this.0))
 }
 
 fn resize_buffers(
     call: &mut Call<'_>,
     (this, buffers, width, height, format, flags): (Interface, u32, u32, u32, i32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let env = &mut call.env();
     chains::resize_buffers(env, this.0, buffers, [width, height], format, flags)
 }
 fn resize_target(
     call: &mut Call<'_>,
     (this, mode): (Interface, GuestPtr64<DXGI_MODE_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     match given(call, this, mode) {
         Ok(mode) => chains::resize_target(&mut call.env(), this.0, mode),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
-fn containing_output(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn containing_output(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     interface_out(call, out, |env| chains::containing_output(env, this.0))
 }
 
 fn statistics(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<DXGI_FRAME_STATISTICS>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| chains::statistics(env, this.0))
 }
-fn present_count(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn present_count(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     get(call, out, |env| Ok(chain(env, this.0)?.queue.count))
 }
 
 fn set_background(
     call: &mut Call<'_>,
     (this, color): (Interface, GuestPtr64<[f32; 4]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         let color = given(call, this, color)?;
         chain_mut(&mut call.env(), this.0)?.background = color;
         Ok(())
     })())
 }
-fn background(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<[f32; 4]>)) -> Outcome {
+fn background(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<[f32; 4]>),
+) -> ServiceOutcome {
     get(call, out, |env| Ok(chain(env, this.0)?.background))
 }
-fn set_rotation(call: &mut Call<'_>, (this, rotation): (Interface, u32)) -> Outcome {
+fn set_rotation(call: &mut Call<'_>, (this, rotation): (Interface, u32)) -> ServiceOutcome {
     answer(chains::set_rotation(&mut call.env(), this.0, rotation))
 }
-fn rotation(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<i32>)) -> Outcome {
+fn rotation(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<i32>)) -> ServiceOutcome {
     get(call, out, |env| Ok(chain(env, this.0)?.rotation))
 }
 
-fn set_source_size(call: &mut Call<'_>, (this, width, height): (Interface, u32, u32)) -> Outcome {
+fn set_source_size(
+    call: &mut Call<'_>,
+    (this, width, height): (Interface, u32, u32),
+) -> ServiceOutcome {
     let env = &mut call.env();
     answer(chains::set_source_size(env, this.0, [width, height]))
 }
 fn source_size(
     call: &mut Call<'_>,
     (this, width, height): (Interface, GuestPtr64<u32>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer((|| {
         let [w, h] = chain(&call.env(), this.0)?.source;
         write(call, width, w)?;
@@ -1617,25 +1648,28 @@ fn source_size(
     })())
 }
 
-fn set_latency(call: &mut Call<'_>, (this, latency): (Interface, u32)) -> Outcome {
+fn set_latency(call: &mut Call<'_>, (this, latency): (Interface, u32)) -> ServiceOutcome {
     answer(chains::set_latency(&mut call.env(), this.0, latency))
 }
-fn latency(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn latency(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     get(call, out, |env| chains::latency(env, this.0))
 }
-fn waitable(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn waitable(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     let handle = chains::waitable(&mut call.env(), this.0);
-    Outcome::Return64(wide_handle(handle).0)
+    ServiceOutcome::Return64(wide_handle(handle).0)
 }
 
 fn set_matrix(
     call: &mut Call<'_>,
     (this, matrix): (Interface, GuestPtr64<DXGI_MATRIX_3X2_F>),
-) -> Outcome {
+) -> ServiceOutcome {
     let matrix = given(call, this, matrix);
     answer(matrix.and_then(|matrix| chains::set_matrix(&mut call.env(), this.0, matrix)))
 }
-fn matrix(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<DXGI_MATRIX_3X2_F>)) -> Outcome {
+fn matrix(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<DXGI_MATRIX_3X2_F>),
+) -> ServiceOutcome {
     get(call, out, |env| chains::matrix(env, this.0))
 }
 

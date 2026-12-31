@@ -48,7 +48,7 @@ pub(super) fn call(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
 
 /// Consume the observations for one Present. The same event must have
 /// participated in the preceding message wait and been armed for this frame.
-pub(in crate::wine) fn take(env: &mut Env<'_>) -> bool {
+pub(in crate::wine) fn take(env: &mut adv_machine::ServiceEnv<'_>) -> bool {
     let wait = env
         .ext
         .try_get_mut::<MessageWaitEvents>()

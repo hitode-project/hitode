@@ -1,6 +1,5 @@
 //! A device and its immediate context driven by a 64-bit caller.
 use super::*;
-use crate::win64::Host;
 use crate::win64::tests::{Arg, DATA, Guest, UNMAPPED, args, check_registered, slot};
 use adv_abi::types::{DXGI_MODE_DESC, DXGI_SWAP_CHAIN_DESC};
 
@@ -379,20 +378,12 @@ fn swap_chain_desc() -> crate::dxgi::SwapChainDesc64 {
     .into()
 }
 
-/// The objects there are, and the interfaces and blocks of the heap.
-fn owned(env: &Env<'_>) -> (usize, usize) {
-    let heaps = env.ext.get::<adv_os::Heaps>();
-    let (mut after, mut flags) = (0, 0);
-    let mut busy = crate::win64::interfaces(env.ext).unwrap().live();
-    while let Some(row) = heaps
-        .walk(env.cpu, &env.sys.vm, heaps.process_heap, after, flags)
-        .unwrap()
-    {
-        after = u32::from_le_bytes(row[..4].try_into().unwrap());
-        flags = u16::from_le_bytes([row[10], row[11]]);
-        busy += usize::from(flags & 4 != 0);
-    }
-    (env.sys.objects.object_count(), busy)
+/// The objects there are, and the live 64-bit COM interfaces.
+fn owned(env: &ServiceEnv<'_>) -> (usize, usize) {
+    (
+        env.services.objects.object_count(),
+        crate::win64::ComArena64::live_count(env.ext),
+    )
 }
 
 /// A machine with room for few addresses and handles.
@@ -414,7 +405,7 @@ fn create_with_growing_room(guest: &mut Guest, adapter: u32) -> (u32, usize) {
     };
     let mut fillers = Vec::new();
     loop {
-        match guest.m.sys.objects.insert(filler()) {
+        match guest.services.objects.insert(filler()) {
             0 => break,
             handle => fillers.push(handle),
         }
@@ -451,7 +442,7 @@ fn create_with_growing_room(guest: &mut Guest, adapter: u32) -> (u32, usize) {
         if hr != 0x8007_000e {
             return (hr, room);
         }
-        guest.m.sys.objects.close(fillers.pop().unwrap());
+        guest.services.objects.close(fillers.pop().unwrap());
     }
     unreachable!()
 }
@@ -511,7 +502,7 @@ fn faces_an_object_has_no_room_for_are_not_left_behind() {
             recursion: 0,
         };
         let mut last = 0;
-        while let handle @ 1.. = env.sys.objects.insert(mutex()) {
+        while let handle @ 1.. = env.services.objects.insert(mutex()) {
             last = handle;
         }
         for room in 0..needed {
@@ -519,10 +510,10 @@ fn faces_an_object_has_no_room_for_are_not_left_behind() {
             let made = attach_resource(env, device, texture);
             assert_eq!(made, Err(ObjectError::Exhausted), "room for {room}");
             assert_eq!(owned(env), before, "room for {room}");
-            env.sys.objects.close(last - 4 * room);
+            env.services.objects.close(last - 4 * room);
         }
         assert!(attach_resource(env, device, texture).is_ok());
-        assert_eq!(env.sys.objects.insert(mutex()), 0, "all room is used");
+        assert_eq!(env.services.objects.insert(mutex()), 0, "all room is used");
     }
 }
 

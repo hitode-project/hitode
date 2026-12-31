@@ -85,13 +85,17 @@ impl Chain {
 }
 
 /// The state of the chain `target` names, unless it is gone.
-pub(super) fn chain<'a>(env: &'a Env<'_>, owner: Id, target: SwapTarget) -> Option<&'a Chain> {
+pub(super) fn chain<'a>(
+    env: &'a ServiceEnv<'_>,
+    owner: Id,
+    target: SwapTarget,
+) -> Option<&'a Chain> {
     match target {
-        SwapTarget::Implicit => match com(env).get_identity(&env.sys.objects, owner)? {
+        SwapTarget::Implicit => match com(env).get_identity(&env.services.objects, owner)? {
             Payload::Device(d) => Some(&d.chain),
             _ => None,
         },
-        SwapTarget::Additional(id) => match com(env).get_identity(&env.sys.objects, id)? {
+        SwapTarget::Additional(id) => match com(env).get_identity(&env.services.objects, id)? {
             Payload::SwapChain(SwapChain::Additional(additional)) => Some(&additional.chain),
             _ => None,
         },
@@ -99,29 +103,35 @@ pub(super) fn chain<'a>(env: &'a Env<'_>, owner: Id, target: SwapTarget) -> Opti
 }
 
 pub(super) fn chain_mut<'a>(
-    env: &'a mut Env<'_>,
+    env: &'a mut ServiceEnv<'_>,
     owner: Id,
     target: SwapTarget,
 ) -> Option<&'a mut Chain> {
     match target {
-        SwapTarget::Implicit => match com(env).get_identity_mut(&mut env.sys.objects, owner)? {
-            Payload::Device(d) => Some(&mut d.chain),
-            _ => None,
-        },
-        SwapTarget::Additional(id) => match com(env).get_identity_mut(&mut env.sys.objects, id)? {
-            Payload::SwapChain(SwapChain::Additional(additional)) => Some(&mut additional.chain),
-            _ => None,
-        },
+        SwapTarget::Implicit => {
+            match com(env).get_identity_mut(&mut env.services.objects, owner)? {
+                Payload::Device(d) => Some(&mut d.chain),
+                _ => None,
+            }
+        }
+        SwapTarget::Additional(id) => {
+            match com(env).get_identity_mut(&mut env.services.objects, id)? {
+                Payload::SwapChain(SwapChain::Additional(additional)) => {
+                    Some(&mut additional.chain)
+                }
+                _ => None,
+            }
+        }
     }
 }
 
 /// The device's chains other than `presenting`.
 pub(super) fn others(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     owner: Id,
     presenting: SwapTarget,
 ) -> smallvec::SmallVec<[SwapTarget; 2]> {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
         return Default::default();
     };
     if d.additional.is_empty() {
@@ -152,12 +162,12 @@ impl SwapChain {
     }
 }
 
-pub(super) fn destroy(env: &mut Env<'_>, id: Option<Id>, chain: SwapChain) {
+pub(super) fn destroy(env: &mut ServiceEnv<'_>, id: Option<Id>, chain: SwapChain) {
     let SwapChain::Additional(additional) = chain else {
         return;
     };
     let AdditionalSwapChain { device, chain } = *additional;
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) {
+    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, device) {
         d.additional.retain(|&live| Some(live) != id);
     }
     for binding in chain
@@ -165,7 +175,8 @@ pub(super) fn destroy(env: &mut Env<'_>, id: Option<Id>, chain: SwapChain) {
         .into_iter()
         .chain(chain.extra_back_buffers)
     {
-        if let Some(Some(resource)) = com(env).release_internal(&mut env.sys.objects, binding) {
+        if let Some(Some(resource)) = com(env).release_internal(&mut env.services.objects, binding)
+        {
             super::destroy(env, resource);
         }
     }
@@ -201,8 +212,8 @@ unknown!(
     "IDirect3DSwapChain9::AddRef",
     "IDirect3DSwapChain9::Release"
 );
-pub(super) fn resolve(env: &Env<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
-    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer.into())? {
+pub(super) fn resolve(env: &ServiceEnv<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
+    match com(env).resolve_alias::<Payload>(&env.services.objects, pointer.into())? {
         (_, Payload::SwapChain(SwapChain::Implicit(owner))) => Some((*owner, SwapTarget::Implicit)),
         (id, Payload::SwapChain(SwapChain::Additional(chain))) => {
             Some((chain.device, SwapTarget::Additional(id)))
@@ -210,19 +221,19 @@ pub(super) fn resolve(env: &Env<'_>, pointer: u32) -> Option<(Id, SwapTarget)> {
         _ => None,
     }
 }
-fn device_pointer(env: &Env<'_>, owner: Id) -> Option<GuestPtr<()>> {
+fn device_pointer(env: &ServiceEnv<'_>, owner: Id) -> Option<GuestPtr<()>> {
     com(env)
-        .canonical(&env.sys.objects, owner)
+        .canonical(&env.services.objects, owner)
         .map(|p| GuestPtr::new(p as u32))
 }
-pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
-    let (existing, extended) = match com(env).get_identity(&env.sys.objects, owner)? {
+pub(super) fn ensure_implicit(env: &mut ServiceEnv<'_>, owner: Id) -> Option<u32> {
+    let (existing, extended) = match com(env).get_identity(&env.services.objects, owner)? {
         Payload::Device(d) => (d.swap_chain, d.extended),
         _ => return None,
     };
     if let Some(chain) = existing {
         return com(env)
-            .canonical(&env.sys.objects, chain)
+            .canonical(&env.services.objects, chain)
             .map(|p| p as u32);
     }
     let (pointer, chain) = object(
@@ -238,8 +249,9 @@ pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
     if extended {
         assert!(register_base(env, chain, IID_SWAP_CHAIN_EX, pointer));
     }
-    if !com(env).retain_internal(&mut env.sys.objects, chain) {
-        if let Some(released) = com(env).release::<Payload>(&mut env.sys.objects, pointer.into())
+    if !com(env).retain_internal(&mut env.services.objects, chain) {
+        if let Some(released) =
+            com(env).release::<Payload>(&mut env.services.objects, pointer.into())
             && let Some(dead) = released.destroyed
         {
             super::destroy(env, dead);
@@ -248,18 +260,18 @@ pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
     }
     // The internal ref keeps the implicit chain alive until device teardown;
     // the caller adds a public ref (and its paired device ref) separately.
-    let _ = com(env).release::<Payload>(&mut env.sys.objects, pointer.into());
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) {
+    let _ = com(env).release::<Payload>(&mut env.services.objects, pointer.into());
+    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.services.objects, owner) {
         d.swap_chain = Some(chain);
     }
     Some(pointer)
 }
-pub(super) fn get_op(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, u32> {
+pub(super) fn get_op(env: &mut ServiceEnv<'_>, this: u32, index: u32) -> Result<u32, u32> {
     if device(env, this).is_none() || index != 0 {
         return Err(INVALID);
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.into())
+        .identity::<Payload>(&env.services.objects, this.into())
         .unwrap();
     let Some(pointer) = ensure_implicit(env, owner) else {
         return Err(OUT_OF_MEMORY);
@@ -274,12 +286,12 @@ fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>)
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let pointer = match get_op(env, this.addr(), index) {
+    let pointer = match env.with_service_env(|env| get_op(env, this.addr(), index)) {
         Ok(pointer) => pointer,
         Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
@@ -294,7 +306,7 @@ pub(super) fn additional(
     additional_from(env, this, d3d8::Presentation::Nine(parameters), output)
 }
 pub(super) fn additional_core(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     input: D3DPRESENT_PARAMETERS,
 ) -> Result<(u32, D3DPRESENT_PARAMETERS), u32> {
@@ -316,7 +328,7 @@ pub(super) fn additional_core(
             if e == UNAVAILABLE {
                 let copy = env.ext.get::<State>().copy;
                 let reason = presentation_unavailable(input, copy, extended).unwrap();
-                adv_abi::warn_unavailable(
+                adv_abi::warn_unavailable_service(
                     env,
                     "IDirect3DDevice9::CreateAdditionalSwapChain",
                     &reason,
@@ -329,7 +341,7 @@ pub(super) fn additional_core(
             let provider = env.ext.get::<State>().provider;
             if e == INVALID
                 && (input.BackBufferWidth == 0 || input.BackBufferHeight == 0)
-                && (provider.window)(env.ext, &env.sys.objects, window, None)
+                && (provider.window)(env.ext, &env.services.objects, window, None)
                     .is_some_and(|(width, height)| width == 0 || height == 0)
             {
                 return Err(E_INVALIDARG);
@@ -344,7 +356,7 @@ pub(super) fn additional_core(
             false,
         ),
         None => {
-            adv_abi::warn_unavailable(
+            adv_abi::warn_unavailable_service(
                 env,
                 "IDirect3DDevice9::CreateAdditionalSwapChain",
                 "GPU backend is not installed",
@@ -366,10 +378,10 @@ pub(super) fn additional_core(
         Err(_) => return Err(OUT_OF_MEMORY),
     };
     if com(env)
-        .add_ref_identity(&mut env.sys.objects, device_id)
+        .add_ref_identity(&mut env.services.objects, device_id)
         .is_none()
     {
-        let _ = (provider.remove)(env.ext, env.cpu, surface);
+        let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
         return Err(OUT_OF_MEMORY);
     }
     let chain = AdditionalSwapChain {
@@ -386,12 +398,12 @@ pub(super) fn additional_core(
         IID_SWAP_CHAIN,
         Payload::SwapChain(SwapChain::Additional(Box::new(chain))),
     ) else {
-        if let Some(released) = com(env).release_identity(&mut env.sys.objects, device_id)
+        if let Some(released) = com(env).release_identity(&mut env.services.objects, device_id)
             && let Some(dead) = released.destroyed
         {
             super::destroy(env, dead);
         }
-        let _ = (provider.remove)(env.ext, env.cpu, surface);
+        let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
         return Err(OUT_OF_MEMORY);
     };
     if extended {
@@ -405,7 +417,7 @@ pub(super) fn additional_core(
         true,
         resources::BackBuffer::Additional(chain_id),
     ) else {
-        let _ = (provider.remove)(env.ext, env.cpu, surface);
+        let _ = (provider.remove)(env.ext, env.vm.mem_mut(), surface);
         release(env, pointer);
         return Err(OUT_OF_MEMORY);
     };
@@ -417,7 +429,9 @@ pub(super) fn additional_core(
     ) {
         Ok(buffers) => buffers,
         Err(error) => {
-            if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, back_buffer) {
+            if let Some(Some(dead)) =
+                com(env).release_internal(&mut env.services.objects, back_buffer)
+            {
                 super::destroy(env, dead);
             }
             release(env, pointer);
@@ -428,7 +442,9 @@ pub(super) fn additional_core(
         chain.back_buffer = Some(back_buffer);
         chain.extra_back_buffers = extra_back_buffers;
     }
-    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
+    if let Some(Payload::Device(d)) =
+        com(env).get_identity_mut(&mut env.services.objects, device_id)
+    {
         d.additional.push(chain_id);
     }
     Ok((pointer, normalized))
@@ -442,7 +458,7 @@ pub(super) fn additional_from(
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    if device_with_id(env, this.addr()).is_none() {
+    if env.with_service_env(|env| device_with_id(env, this.addr()).is_none()) {
         return INVALID;
     }
     let Ok(input) = parameters.read(env.cpu) else {
@@ -451,12 +467,13 @@ pub(super) fn additional_from(
     if !parameters.writable(env.cpu) {
         return INVALID;
     }
-    let (pointer, normalized) = match additional_core(env, this.addr(), input) {
-        Ok(created) => created,
-        Err(code) => return code,
-    };
+    let (pointer, normalized) =
+        match env.with_service_env(|env| additional_core(env, this.addr(), input)) {
+            Ok(created) => created,
+            Err(code) => return code,
+        };
     if parameters.write(env.cpu, normalized).is_err() || output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
+        env.with_service_env(|env| release(env, pointer));
         return INVALID;
     }
     0
@@ -472,21 +489,23 @@ pub(super) fn chain_present(
     flags: u32,
 ) -> Outcome {
     let regions = Regions::at(source, destination, dirty);
-    present_regions(env, this, regions, window, flags)
+    crate::run_service_with(env, |env| {
+        present_regions(env, this.addr(), regions, window, flags)
+    })
 }
 
 pub(super) fn present_regions(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
+    env: &mut ServiceEnv<'_>,
+    this: u32,
     regions: Regions,
     window: Handle,
     flags: u32,
-) -> Outcome {
-    let Some((owner, target)) = resolve(env, this.addr()) else {
-        return Outcome::Return(INVALID);
+) -> ServiceOutcome {
+    let Some((owner, target)) = resolve(env, this) else {
+        return ServiceOutcome::Return(INVALID);
     };
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        return Outcome::Return(INVALID);
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.services.objects, owner) else {
+        return ServiceOutcome::Return(INVALID);
     };
     let extended = d.extended;
     // LINEAR_CONTENT has no effect without D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION,
@@ -497,7 +516,7 @@ pub(super) fn present_regions(
         ex::DONOTWAIT | LINEAR_CONTENT | VIDEO_RESTRICT_TO_MONITOR
     };
     if flags & !accepted != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     present_chain(env, owner, target, regions, window, flags)
 }
@@ -509,18 +528,20 @@ fn back_buffer(
     kind: i32,
     output: GuestPtr<u32>,
 ) -> Outcome {
-    let Some((owner, target)) = resolve(env, this.addr()) else {
-        let _ = output.write(env.cpu, 0);
-        return Outcome::Return(INVALID);
-    };
-    resources::back_buffer_of(env, owner, target, index, kind, output)
+    crate::run_service_with(env, |env| {
+        let Some((owner, target)) = resolve(env, this.addr()) else {
+            let _ = env.vm.mem_mut().write_u32(output.addr().into(), 0);
+            return ServiceOutcome::Return(INVALID);
+        };
+        resources::back_buffer_of(env, owner, target, index, kind, output)
+    })
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetDisplayMode", level = implement)]
 fn display(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DDISPLAYMODE>) -> u32 {
-    let Some((owner, _)) = resolve(env, this.addr()) else {
-        return INVALID;
-    };
-    let Some(device) = device_pointer(env, owner) else {
+    let Some(device) = env.with_service_env(|env| {
+        let (owner, _) = resolve(env, this.addr())?;
+        device_pointer(env, owner)
+    }) else {
         return INVALID;
     };
     capabilities::device_display(env, device, 0, output)
@@ -531,34 +552,40 @@ fn parameters(
     this: GuestPtr<()>,
     output: GuestPtr<D3DPRESENT_PARAMETERS>,
 ) -> u32 {
-    let Some((owner, target)) = resolve(env, this.addr()) else {
-        return INVALID;
-    };
-    let Some(value) = chain(env, owner, target).map(|chain| chain.parameters) else {
+    let Some(value) = env.with_service_env(|env| {
+        let (owner, target) = resolve(env, this.addr())?;
+        chain(env, owner, target).map(|chain| chain.parameters)
+    }) else {
         return INVALID;
     };
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetRasterStatus", level = implement)]
 fn raster(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<[u32; 2]>) -> Outcome {
-    let Some((owner, _)) = resolve(env, this.addr()) else {
-        return Outcome::Return(INVALID);
-    };
-    pacing::raster_status(env, Some(owner), output)
+    crate::run_service_with(env, |env| {
+        let Some((owner, _)) = resolve(env, this.addr()) else {
+            return ServiceOutcome::Return(INVALID);
+        };
+        pacing::raster_status(env, Some(owner), output)
+    })
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetFrontBufferData", level = implement)]
 fn front(env: &mut Env<'_>, this: GuestPtr<()>, destination: GuestPtr<()>) -> Outcome {
-    let Some((owner, target)) = resolve(env, this.addr()) else {
-        return Outcome::Return(INVALID);
-    };
-    readback::front_target(env, owner, target, destination)
+    crate::run_service_with(env, |env| {
+        let Some((owner, target)) = resolve(env, this.addr()) else {
+            return ServiceOutcome::Return(INVALID);
+        };
+        readback::front_target(env, owner, target, destination.addr())
+    })
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetDevice", level = implement)]
 fn get_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some((owner, _)) = resolve(env, this.addr()) else {
-        return INVALID;
-    };
-    child_device(env, owner, output)
+    env.with_service_env(|env| {
+        let Some((owner, _)) = resolve(env, this.addr()) else {
+            return INVALID;
+        };
+        child_device(env, owner, output)
+    })
 }
 
 #[win32(d3d9,name="IDirect3DSwapChain9Ex::GetDisplayModeEx",level=implement)]
@@ -571,20 +598,20 @@ fn display_ex(
     if output.is_null() {
         return INVALID;
     }
-    let Some((owner, _)) = resolve(env, this.addr()) else {
-        return INVALID;
-    };
-    let Some(device) = device_pointer(env, owner) else {
+    let Some(device) = env.with_service_env(|env| {
+        let (owner, _) = resolve(env, this.addr())?;
+        device_pointer(env, owner)
+    }) else {
         return INVALID;
     };
     ex::device_display(env, device, 0, output, rotation)
 }
 #[win32(d3d9,name="IDirect3DSwapChain9Ex::GetLastPresentCount",level=implement)]
 fn present_count(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some((owner, target)) = resolve(env, this.addr()) else {
-        return INVALID;
-    };
-    let Some(count) = chain(env, owner, target).map(|chain| chain.present_count) else {
+    let Some(count) = env.with_service_env(|env| {
+        let (owner, target) = resolve(env, this.addr())?;
+        chain(env, owner, target).map(|chain| chain.present_count)
+    }) else {
         return INVALID;
     };
     capabilities::put(env, output, count)

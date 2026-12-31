@@ -652,7 +652,6 @@ mod active_tests {
             frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
-            peb: crate::layout::PEB_ADDR,
             teb_pages: 1,
             next_tid: 0x1004,
             images: Images::default(),

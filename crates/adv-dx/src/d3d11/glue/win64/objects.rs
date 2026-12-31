@@ -5,8 +5,8 @@ use super::super::device::win64 as dev64;
 #[cfg(feature = "gpu")]
 use super::super::win64::read_wide_string;
 use super::super::win64::{
-    Interfaces, Mapping, Output, add_ref, array, check_write, found, get_private, interfaces,
-    optional, output, output_array, query, read, related, release, retire64, set_private,
+    Interfaces, Output, add_ref, array, check_write, found, get_private, interfaces, optional,
+    output, output_array, query, read, related, release, retire64, set_private,
     set_private_interface, write,
 };
 use super::super::*;
@@ -18,7 +18,7 @@ use crate::d3d11::{
 use crate::dxgi as dxgi_front;
 use crate::win64::{Call, Entry, Interface, entries};
 #[cfg(feature = "gpu")]
-use crate::win64::{handle, wide_handle, with_storage};
+use crate::win64::{handle, wide_handle};
 use adv_abi::gfx_iids::*;
 use adv_abi::guest::{GuestPtr64, Handle64, Usize64};
 use adv_abi::types::*;
@@ -461,19 +461,19 @@ pub(super) fn method_tables() -> [&'static [&'static str]; 4] {
 // Direct3D 11 child object methods
 // =========================================================================
 
-fn list_flags(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn list_flags(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     let env = &call.env();
     let flags = table(env)
-        .get(&env.sys.objects, this.0)
+        .get(&env.services.objects, this.0)
         .and_then(Object::command_list)
         .map_or(0, |list| list.flags);
-    Outcome::Return(flags)
+    ServiceOutcome::Return(flags)
 }
 
 fn get_class_instance(
     call: &mut Call<'_>,
     (linkage_iface, name, index, out): (Interface, GuestPtr64<u8>, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         {
             let env = &call.env();
@@ -501,7 +501,7 @@ fn create_class_instance(
         u32,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         {
             let env = &call.env();
@@ -519,7 +519,7 @@ fn create_class_instance(
     })())
 }
 
-fn get_class_linkage(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn get_class_linkage(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     found(call, out, |env| {
         ops::related(env, table(env), this.0, |object| {
             object.class_instance().map(|instance| instance.linkage)
@@ -530,7 +530,7 @@ fn get_class_linkage(call: &mut Call<'_>, (this, out): (Interface, Output)) -> O
 fn class_desc(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<D3D11_CLASS_INSTANCE_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let desc = {
             let env = &call.env();
@@ -546,14 +546,14 @@ fn class_desc(
 fn instance_name(
     call: &mut Call<'_>,
     args: (Interface, GuestPtr64<u8>, GuestPtr64<Usize64>),
-) -> Outcome {
+) -> ServiceOutcome {
     class_name(call, args, |instance| &instance.name)
 }
 
 fn type_name(
     call: &mut Call<'_>,
     args: (Interface, GuestPtr64<u8>, GuestPtr64<Usize64>),
-) -> Outcome {
+) -> ServiceOutcome {
     class_name(call, args, |instance| &instance.class)
 }
 
@@ -561,7 +561,7 @@ fn class_name(
     call: &mut Call<'_>,
     (this, out, size): (Interface, GuestPtr64<u8>, GuestPtr64<Usize64>),
     select: impl FnOnce(&ClassInstance) -> &[u8],
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let mut bytes = {
             let env = &call.env();
@@ -585,7 +585,7 @@ fn class_name(
     })())
 }
 
-fn query_size(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn query_size(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     let env = &call.env();
     status(ops::object(env, table(env), this.0).and_then(|object| {
         object
@@ -598,7 +598,7 @@ fn query_size(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
 fn query_desc(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<D3D11_QUERY_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let desc = {
             let env = &call.env();
@@ -611,7 +611,7 @@ fn query_desc(
     })())
 }
 
-fn resource_type(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn resource_type(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     super::call((|| {
         let dim = {
             let env = &call.env();
@@ -624,17 +624,17 @@ fn resource_type(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>))
     })())
 }
 
-fn set_eviction_priority(call: &mut Call<'_>, (this, value): (Interface, u32)) -> Outcome {
+fn set_eviction_priority(call: &mut Call<'_>, (this, value): (Interface, u32)) -> ServiceOutcome {
     let env = &mut call.env();
     if let Ok(obj) = ops::object_mut(env, table(env), this.0) {
         obj.set_priority(value);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn get_eviction_priority(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn get_eviction_priority(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     let env = &call.env();
-    Outcome::Return(
+    ServiceOutcome::Return(
         ops::object(env, table(env), this.0)
             .ok()
             .and_then(Object::priority)
@@ -642,7 +642,7 @@ fn get_eviction_priority(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome 
     )
 }
 
-fn resource_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn resource_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> ServiceOutcome {
     super::call((|| {
         let resource = {
             let env = &call.env();
@@ -661,7 +661,7 @@ fn resource_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) 
     })())
 }
 
-fn get_resource(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn get_resource(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     found(call, out, |env| {
         ops::related(env, table(env), this.0, |obj| {
             obj.view().map(|(resource, _)| resource)
@@ -669,7 +669,7 @@ fn get_resource(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcom
     })
 }
 
-fn view_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn view_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> ServiceOutcome {
     super::call((|| {
         let view = {
             let env = &call.env();
@@ -692,7 +692,7 @@ fn pipeline_desc(
     call: &mut Call<'_>,
     version1: bool,
     (this, out): (Interface, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let pipeline = {
             let env = &call.env();
@@ -743,7 +743,7 @@ fn pipeline_desc(
 // =========================================================================
 
 fn dxgi_device_state<'a>(
-    env: &'a Env<'_>,
+    env: &'a ServiceEnv<'_>,
     this: Interface,
 ) -> Result<&'a super::super::super::object::Device, Error> {
     ops::object(env, table(env), this.0)?
@@ -751,30 +751,30 @@ fn dxgi_device_state<'a>(
         .ok_or(Error::InvalidArgument)
 }
 
-fn dxgi_retain_adapter(call: &mut Call<'_>, adapter: u32, iid: Iid, out: Output) -> Outcome {
+fn dxgi_retain_adapter(call: &mut Call<'_>, adapter: u32, iid: Iid, out: Output) -> ServiceOutcome {
     found(call, out, |env| {
         Ok(dxgi_front::query_adapter(env, adapter, iid)?)
     })
 }
 
-fn dxgi_device_adapter(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn dxgi_device_adapter(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     match dxgi_device_state(&call.env(), this).map(|state| state.adapter) {
         Ok(pointer) => dxgi_retain_adapter(call, pointer, IID_IDXGIADAPTER, out),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn dxgi_device_parent(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let adapter = match dxgi_device_state(&call.env(), this) {
         Ok(state) => state.adapter,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     let iid = match read(call, iid) {
         Ok(iid) => iid,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     dxgi_retain_adapter(call, adapter, iid, out)
 }
@@ -789,7 +789,7 @@ fn dxgi_create_surface(
         GuestPtr64<u8>,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         dxgi_device_state(&call.env(), face)?;
         if count == 0 || !shared.is_null() || usage & !(16 | 32 | 256 | 1024) != 0 {
@@ -811,7 +811,7 @@ fn dxgi_create_surface(
 fn dxgi_residency(
     call: &mut Call<'_>,
     (this, pointers, out, count): (Interface, Interfaces, GuestPtr64<u32>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         dxgi_device_state(&call.env(), this)?;
         let resources = interfaces(call, pointers, count)?;
@@ -821,7 +821,7 @@ fn dxgi_residency(
     })())
 }
 
-fn dxgi_set_priority(call: &mut Call<'_>, (this, value): (Interface, i32)) -> Outcome {
+fn dxgi_set_priority(call: &mut Call<'_>, (this, value): (Interface, i32)) -> ServiceOutcome {
     super::call((|| {
         if !(-7..=7).contains(&value) {
             return Err(Error::InvalidArgument);
@@ -835,14 +835,17 @@ fn dxgi_set_priority(call: &mut Call<'_>, (this, value): (Interface, i32)) -> Ou
     })())
 }
 
-fn dxgi_get_priority(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<i32>)) -> Outcome {
+fn dxgi_get_priority(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<i32>),
+) -> ServiceOutcome {
     super::call((|| {
         let value = dxgi_device_state(&call.env(), this)?.priority;
         write(call, out, value)
     })())
 }
 
-fn dxgi_set_latency(call: &mut Call<'_>, (this, value): (Interface, u32)) -> Outcome {
+fn dxgi_set_latency(call: &mut Call<'_>, (this, value): (Interface, u32)) -> ServiceOutcome {
     super::call((|| {
         if value > 16 {
             return Err(Error::InvalidArgument);
@@ -856,7 +859,10 @@ fn dxgi_set_latency(call: &mut Call<'_>, (this, value): (Interface, u32)) -> Out
     })())
 }
 
-fn dxgi_get_latency(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn dxgi_get_latency(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     super::call((|| {
         let value = dxgi_device_state(&call.env(), this)?.latency;
         write(call, out, value)
@@ -866,7 +872,7 @@ fn dxgi_get_latency(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32
 fn dxgi_offer_resources(
     call: &mut Call<'_>,
     (this, count, pointers, priority): (Interface, u32, Interfaces, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         dxgi_device_state(&call.env(), this)?;
         if !(1..=3).contains(&priority) {
@@ -880,7 +886,7 @@ fn dxgi_offer_resources(
 fn dxgi_reclaim_resources(
     call: &mut Call<'_>,
     (this, count, pointers, out): (Interface, u32, Interfaces, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         dxgi_device_state(&call.env(), this)?;
         let resources = interfaces(call, pointers, count)?;
@@ -893,7 +899,7 @@ fn dxgi_reclaim_resources(
     })())
 }
 
-fn dxgi_enqueue_event(call: &mut Call<'_>, (this, event): (Interface, Handle64)) -> Outcome {
+fn dxgi_enqueue_event(call: &mut Call<'_>, (this, event): (Interface, Handle64)) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return super::call((|| {
         let event = handle(event);
@@ -912,24 +918,24 @@ fn dxgi_enqueue_event(call: &mut Call<'_>, (this, event): (Interface, Handle64))
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, this, event);
-        Outcome::Return(dxgi_front::Error::Unavailable.hresult())
+        ServiceOutcome::Return(dxgi_front::Error::Unavailable.hresult())
     }
 }
 
-fn dxgi_trim(call: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
+fn dxgi_trim(call: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     if let Ok(execution) = gpu::execution(call.env().ext) {
         execution.trim();
     }
     #[cfg(not(feature = "gpu"))]
     let _ = call;
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn dxgi_surface_device(
     call: &mut Call<'_>,
     (surface, iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let device = {
         let env = &call.env();
         ops::object(env, table(env), surface.0)
@@ -938,14 +944,14 @@ fn dxgi_surface_device(
     let iid = device.and_then(|device| Ok((device, read(call, iid)?)));
     found(call, out, |env| {
         let (device, iid) = iid?;
-        Ok(table(env).query(&mut env.sys.objects, device, iid)?)
+        Ok(table(env).query(&mut env.services.objects, device, iid)?)
     })
 }
 
 fn dxgi_surface_desc(
     call: &mut Call<'_>,
     (surface, out): (Interface, GuestPtr64<DXGI_SURFACE_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let desc = {
             let env = &call.env();
@@ -970,7 +976,7 @@ fn dxgi_surface_desc(
 fn dxgi_surface_map(
     call: &mut Call<'_>,
     (surface, out, flags): (Interface, GuestPtr64<u8>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let mode = match flags {
             1 => 1,
@@ -982,20 +988,18 @@ fn dxgi_surface_map(
         let pointer = {
             let env = &call.env();
             table(env)
-                .canonical(&env.sys.objects, surface.0)
+                .canonical(&env.services.objects, surface.0)
                 .ok_or(Error::InvalidArgument)?
         };
         // DXGI_MAPPED_RECT in Win64: Pitch (i32 @ 0), pad (4 @ 4), pBits (u64 @ 8).
         call.range(out, 16, Access::Write)
             .map_err(|_| Error::InvalidArgument)?;
         let bits_at = out.offset(8).ok_or(Error::InvalidArgument)?.cast::<u64>();
-        let mapped = Mapping::of(pointer, 0).map_with(call, mode, |env| {
-            context::map_subresource(env, pointer, 0, mode, 0)
-        });
+        let mapped = context::map_subresource(&mut call.env(), pointer, 0, mode, 0);
         match mapped {
-            Ok((bits, pitch, _)) => {
-                write(call, out.cast::<i32>(), pitch as i32)?;
-                write(call, bits_at, bits)
+            Ok(mapped) => {
+                write(call, out.cast::<i32>(), mapped.row_pitch as i32)?;
+                write(call, bits_at, mapped.data)
             }
             Err(Error::Object(ObjectError::Exhausted)) => {
                 let _ = write(call, out.cast::<i32>(), 0i32);
@@ -1007,14 +1011,14 @@ fn dxgi_surface_map(
     })())
 }
 
-fn dxgi_surface_unmap(call: &mut Call<'_>, (surface,): (Interface,)) -> Outcome {
-    Mapping::of(surface.0, 0).unmap_with(call, |_| Outcome::Return(0))
+fn dxgi_surface_unmap(_call: &mut Call<'_>, (_surface,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(0)
 }
 
 fn dxgi_surface_get_dc(
     call: &mut Call<'_>,
     (this, discard, out): (Interface, i32, GuestPtr64<Handle64>),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     {
         if call
@@ -1023,49 +1027,50 @@ fn dxgi_surface_get_dc(
             .try_get::<crate::interop::MemoryDc>()
             .is_none()
         {
-            return Outcome::Return(dxgi_front::Error::Unavailable.hresult());
+            return ServiceOutcome::Return(dxgi_front::Error::Unavailable.hresult());
         }
         if let Err(error) = write(call, out, Handle64(0)) {
-            return Outcome::Return(error.hresult());
+            return ServiceOutcome::Return(error.hresult());
         }
-        with_storage(call, |env| {
-            dxgi::dc::get_op(env, this.0, discard != 0, move |env, result| {
-                crate::win64::with_call(env, move |call| {
-                    super::call(result.and_then(|dc| write(call, out, wide_handle(dc))))
-                })
-            })
+        dxgi::dc::get_op(&mut call.env(), this.0, discard != 0, move |env, result| {
+            super::call(result.and_then(|dc| {
+                env.vm
+                    .mem_mut()
+                    .write(out.addr(), bytemuck::bytes_of(&wide_handle(dc)))
+                    .map_err(|_| Error::InvalidArgument)
+            }))
         })
     }
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, this, discard, out);
-        Outcome::Return(dxgi_front::Error::Unavailable.hresult())
+        ServiceOutcome::Return(dxgi_front::Error::Unavailable.hresult())
     }
 }
 
 fn dxgi_surface_release_dc(
     call: &mut Call<'_>,
     (this, _dirty): (Interface, GuestPtr64<RECT>),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
-    return with_storage(call, |env| dxgi::dc::release_op(env, this.0));
+    return dxgi::dc::release_op(&mut call.env(), this.0);
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, this, _dirty);
-        Outcome::Return(dxgi_front::Error::Unavailable.hresult())
+        ServiceOutcome::Return(dxgi_front::Error::Unavailable.hresult())
     }
 }
 
 fn dxgi_surface_resource(
     call: &mut Call<'_>,
     (surface, iid, out, subresource): (Interface, GuestPtr64<Iid>, Output, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         write(call, out, 0)?;
         optional(call, subresource, 0u32)?;
         let iid = read(call, iid)?;
         let env = &mut call.env();
-        let resource = table(env).query(&mut env.sys.objects, surface.0, iid)?;
+        let resource = table(env).query(&mut env.services.objects, surface.0, iid)?;
         write(call, out, u64::from(resource))
     })())
 }
@@ -1073,7 +1078,7 @@ fn dxgi_surface_resource(
 fn dxgi_resource_shared_handle(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<Handle64>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         use super::super::super::desc::Misc;
         let resource = {
@@ -1098,7 +1103,10 @@ fn dxgi_resource_shared_handle(
     })())
 }
 
-fn dxgi_resource_usage(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn dxgi_resource_usage(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     use super::super::super::desc::Bind;
     super::call((|| {
         let desc = {
@@ -1127,7 +1135,7 @@ fn dxgi_resource_usage(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<
 fn dxgi_eviction_priority(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let priority = {
             let env = &call.env();
@@ -1142,12 +1150,12 @@ fn dxgi_eviction_priority(
 fn dxgi_subresource_surface(
     call: &mut Call<'_>,
     (resource, subresource, out): (Interface, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     found(call, out, |env| {
         if subresource != 0 {
             return Err(dxgi_front::Error::InvalidCall.into());
         }
-        Ok(table(env).query(&mut env.sys.objects, resource.0, IID_IDXGISURFACE2)?)
+        Ok(table(env).query(&mut env.services.objects, resource.0, IID_IDXGISURFACE2)?)
     })
 }
 
@@ -1160,7 +1168,7 @@ fn dxgi_create_shared_handle(
         GuestPtr64<u16>,
         GuestPtr64<Handle64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return super::call((|| {
         write(call, out, Handle64(0))?;
@@ -1188,27 +1196,30 @@ fn dxgi_create_shared_handle(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, resource, attributes, access, name, out);
-        Outcome::Return(dxgi_front::Error::InvalidCall.hresult())
+        ServiceOutcome::Return(dxgi_front::Error::InvalidCall.hresult())
     }
 }
 
-fn dxgi_acquire_sync(call: &mut Call<'_>, (this, key, ms): (Interface, u64, u32)) -> Outcome {
+fn dxgi_acquire_sync(
+    call: &mut Call<'_>,
+    (this, key, ms): (Interface, u64, u32),
+) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return dxgi::shared::acquire_sync_op(&mut call.env(), this.0, key, ms);
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, this, key, ms);
-        Outcome::Return(dxgi_front::Error::InvalidCall.hresult())
+        ServiceOutcome::Return(dxgi_front::Error::InvalidCall.hresult())
     }
 }
 
-fn dxgi_release_sync(call: &mut Call<'_>, (this, key): (Interface, u64)) -> Outcome {
+fn dxgi_release_sync(call: &mut Call<'_>, (this, key): (Interface, u64)) -> ServiceOutcome {
     #[cfg(feature = "gpu")]
     return dxgi::shared::release_sync_op(&mut call.env(), this.0, key);
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (call, this, key);
-        Outcome::Return(dxgi_front::Error::InvalidCall.hresult())
+        ServiceOutcome::Return(dxgi_front::Error::InvalidCall.hresult())
     }
 }
 
@@ -1218,7 +1229,11 @@ fn dxgi_release_sync(call: &mut Call<'_>, (this, key): (Interface, u64)) -> Outc
 
 /// Replace D3D11 interface pointers written to 64-bit guest `outputs` with their
 /// D3D10 counterparts, retaining the D3D10 face and releasing the D3D11 one.
-fn translate_outputs64(call: &mut Call<'_>, outputs: &[(Output, u32)], result: u32) -> Outcome {
+fn translate_outputs64(
+    call: &mut Call<'_>,
+    outputs: &[(Output, u32)],
+    result: u32,
+) -> ServiceOutcome {
     let mut retired = Release::default();
     for &(address, count) in outputs {
         if address.is_null() {
@@ -1238,18 +1253,21 @@ fn translate_outputs64(call: &mut Call<'_>, outputs: &[(Output, u32)], result: u
             let target = {
                 let env = &mut call.env();
                 let table = table(env);
-                let target = table.get(&env.sys.objects, pointer).unwrap().d3d10_face;
+                let target = table
+                    .get(&env.services.objects, pointer)
+                    .unwrap()
+                    .d3d10_face;
                 if target == pointer {
                     continue;
                 }
-                if target != 0 && table.add_ref(&mut env.sys.objects, target).is_err() {
+                if target != 0 && table.add_ref(&mut env.services.objects, target).is_err() {
                     continue;
                 }
                 target
             };
             let _ = call.write(at, u64::from(target));
             let env = &mut call.env();
-            let released = table(env).release(&mut env.sys.objects, pointer);
+            let released = table(env).release(&mut env.services.objects, pointer);
             retired.allocations.extend(released.allocations);
             retired
                 .private_interfaces
@@ -1274,7 +1292,7 @@ fn canonical_device10(call: &mut Call<'_>, this: Interface) -> Result<Interface,
     let env = &call.env();
     let table = table(env);
     let device = table
-        .canonical(&env.sys.objects, this.0)
+        .canonical(&env.services.objects, this.0)
         .ok_or(Error::InvalidArgument)?;
     ops::object(env, table, device)?
         .device_state()
@@ -1285,23 +1303,23 @@ fn canonical_device10(call: &mut Call<'_>, this: Interface) -> Result<Interface,
 fn d3d10_device_query(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(error) = canonical_device10(call, this) {
-        return Outcome::Return(error.hresult());
+        return ServiceOutcome::Return(error.hresult());
     }
     query(call, (this, iid, out))
 }
 
-fn d3d10_device_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_device_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     if canonical_device10(call, this).is_err() {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     add_ref(call, (this,))
 }
 
-fn d3d10_device_release(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_device_release(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     if canonical_device10(call, this).is_err() {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     release(call, (this,))
 }
@@ -1310,12 +1328,12 @@ fn d3d10_device_release(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
 fn with_active10(
     call: &mut Call<'_>,
     device: Interface,
-    body: impl FnOnce(&mut Call<'_>, Interface) -> Outcome,
-) -> Outcome {
+    body: impl FnOnce(&mut Call<'_>, Interface) -> ServiceOutcome,
+) -> ServiceOutcome {
     match d3d10::active_context(&call.env(), device.0) {
         Ok(Some(context)) => body(call, Interface(context)),
-        Ok(None) => Outcome::Return(0),
-        Err(error) => Outcome::Return(error.hresult()),
+        Ok(None) => ServiceOutcome::Return(0),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
@@ -1324,11 +1342,11 @@ fn with_active10_get(
     call: &mut Call<'_>,
     device: Interface,
     outputs: &[(Output, u32)],
-    body: impl FnOnce(&mut Call<'_>, Interface) -> Outcome,
-) -> Outcome {
+    body: impl FnOnce(&mut Call<'_>, Interface) -> ServiceOutcome,
+) -> ServiceOutcome {
     with_active10(call, device, |call, context| {
         let outcome = body(call, context);
-        if matches!(outcome, Outcome::Return(0)) {
+        if matches!(outcome, ServiceOutcome::Return(0)) {
             translate_outputs64(call, outputs, 0)
         } else {
             outcome
@@ -1342,14 +1360,14 @@ fn with_device10_create(
     call: &mut Call<'_>,
     this: Interface,
     out: Output,
-    body: impl FnOnce(&mut Call<'_>, Interface) -> Outcome,
-) -> Outcome {
+    body: impl FnOnce(&mut Call<'_>, Interface) -> ServiceOutcome,
+) -> ServiceOutcome {
     let device = match canonical_device10(call, this) {
         Ok(device) => device,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     let outcome = body(call, device);
-    if matches!(outcome, Outcome::Return(0)) && !out.is_null() {
+    if matches!(outcome, ServiceOutcome::Return(0)) && !out.is_null() {
         translate_outputs64(call, &[(out, 1)], 0)
     } else {
         outcome
@@ -1362,7 +1380,7 @@ fn d3d10_set_constants(
     call: &mut Call<'_>,
     stage: Stage,
     (device, first, count, buffers): (Interface, u32, u32, Interfaces),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_constants(call, stage, (ctx, first, count, buffers))
     })
@@ -1372,7 +1390,7 @@ fn d3d10_set_srvs(
     call: &mut Call<'_>,
     stage: Stage,
     (device, first, count, srvs): (Interface, u32, u32, Interfaces),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_srvs(call, stage, (ctx, first, count, srvs))
     })
@@ -1382,7 +1400,7 @@ fn d3d10_set_samplers(
     call: &mut Call<'_>,
     stage: Stage,
     (device, first, count, samplers): (Interface, u32, u32, Interfaces),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_samplers(call, stage, (ctx, first, count, samplers))
     })
@@ -1392,13 +1410,16 @@ fn d3d10_set_shader(
     call: &mut Call<'_>,
     stage: Stage,
     (device, shader): (Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_shader(call, stage, (ctx, shader, Interfaces::default(), 0))
     })
 }
 
-fn d3d10_draw(call: &mut Call<'_>, (device, vertices, start): (Interface, u32, u32)) -> Outcome {
+fn d3d10_draw(
+    call: &mut Call<'_>,
+    (device, vertices, start): (Interface, u32, u32),
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::draw(call, (ctx, vertices, start))
     })
@@ -1407,7 +1428,7 @@ fn d3d10_draw(call: &mut Call<'_>, (device, vertices, start): (Interface, u32, u
 fn d3d10_draw_indexed(
     call: &mut Call<'_>,
     (device, count, start, base): (Interface, u32, u32, i32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::draw_indexed(call, (ctx, count, start, base))
     })
@@ -1416,7 +1437,7 @@ fn d3d10_draw_indexed(
 fn d3d10_draw_instanced(
     call: &mut Call<'_>,
     (device, vertices, instances, start_v, start_i): (Interface, u32, u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::draw_instanced(call, (ctx, vertices, instances, start_v, start_i))
     })
@@ -1425,17 +1446,20 @@ fn d3d10_draw_instanced(
 fn d3d10_draw_indexed_instanced(
     call: &mut Call<'_>,
     (device, count, instances, start_i, base_v, start_inst): (Interface, u32, u32, u32, i32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::draw_indexed_instanced(call, (ctx, count, instances, start_i, base_v, start_inst))
     })
 }
 
-fn d3d10_draw_auto(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+fn d3d10_draw_auto(call: &mut Call<'_>, (device,): (Interface,)) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| ctx64::draw_auto(call, (ctx,)))
 }
 
-fn d3d10_set_layout(call: &mut Call<'_>, (device, layout): (Interface, Interface)) -> Outcome {
+fn d3d10_set_layout(
+    call: &mut Call<'_>,
+    (device, layout): (Interface, Interface),
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_layout(call, (ctx, layout))
     })
@@ -1451,7 +1475,7 @@ fn d3d10_set_vertices(
         ctx64::Words,
         ctx64::Words,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_vertices(call, (ctx, first, count, buffers, strides, offsets))
     })
@@ -1460,13 +1484,13 @@ fn d3d10_set_vertices(
 fn d3d10_set_index(
     call: &mut Call<'_>,
     (device, buffer, format, offset): (Interface, Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_index(call, (ctx, buffer, format, offset))
     })
 }
 
-fn d3d10_set_topology(call: &mut Call<'_>, (device, topology): (Interface, u32)) -> Outcome {
+fn d3d10_set_topology(call: &mut Call<'_>, (device, topology): (Interface, u32)) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_topology(call, (ctx, topology))
     })
@@ -1475,7 +1499,7 @@ fn d3d10_set_topology(call: &mut Call<'_>, (device, topology): (Interface, u32))
 fn d3d10_set_predication(
     call: &mut Call<'_>,
     (device, predicate, value): (Interface, Interface, i32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_predication(call, (ctx, predicate, value))
     })
@@ -1484,7 +1508,7 @@ fn d3d10_set_predication(
 fn d3d10_set_targets(
     call: &mut Call<'_>,
     (device, count, targets, depth): (Interface, u32, Interfaces, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_targets(call, (ctx, count, targets, depth))
     })
@@ -1493,7 +1517,7 @@ fn d3d10_set_targets(
 fn d3d10_set_blend(
     call: &mut Call<'_>,
     (device, blend, factor, mask): (Interface, Interface, GuestPtr64<[f32; 4]>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_blend(call, (ctx, blend, factor, mask))
     })
@@ -1502,7 +1526,7 @@ fn d3d10_set_blend(
 fn d3d10_set_depth(
     call: &mut Call<'_>,
     (device, state, reference): (Interface, Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_depth(call, (ctx, state, reference))
     })
@@ -1511,13 +1535,16 @@ fn d3d10_set_depth(
 fn d3d10_set_stream_output(
     call: &mut Call<'_>,
     (device, count, targets, offsets): (Interface, u32, Interfaces, ctx64::Words),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_stream_output(call, (ctx, count, targets, offsets))
     })
 }
 
-fn d3d10_set_rasterizer(call: &mut Call<'_>, (device, state): (Interface, Interface)) -> Outcome {
+fn d3d10_set_rasterizer(
+    call: &mut Call<'_>,
+    (device, state): (Interface, Interface),
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_rasterizer(call, (ctx, state))
     })
@@ -1526,13 +1553,13 @@ fn d3d10_set_rasterizer(call: &mut Call<'_>, (device, state): (Interface, Interf
 fn d3d10_set_viewports(
     call: &mut Call<'_>,
     (device, count, viewports): (Interface, u32, GuestPtr64<D3D10_VIEWPORT>),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         if count > VIEWPORTS as u32 {
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         }
         let Ok(viewports) = array(call, viewports, count) else {
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         };
         let converted: Vec<D3D11_VIEWPORT> = viewports
             .into_iter()
@@ -1555,7 +1582,7 @@ fn d3d10_set_viewports(
 fn d3d10_set_scissors(
     call: &mut Call<'_>,
     (device, count, scissors): (Interface, u32, GuestPtr64<RECT>),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::set_scissors(call, (ctx, count, scissors))
     })
@@ -1575,7 +1602,7 @@ fn d3d10_copy_region(
         u32,
         GuestPtr64<D3D11_BOX>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::copy_region(call, (ctx, dst, dst_sub, x, y, z, src, src_sub, area))
     })
@@ -1584,7 +1611,7 @@ fn d3d10_copy_region(
 fn d3d10_copy_resource(
     call: &mut Call<'_>,
     (device, dst, src): (Interface, Interface, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::copy_resource(call, (ctx, dst, src))
     })
@@ -1593,7 +1620,7 @@ fn d3d10_copy_resource(
 fn d3d10_clear_color(
     call: &mut Call<'_>,
     (device, view, value): (Interface, Interface, GuestPtr64<[f32; 4]>),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::clear_color(call, (ctx, view, value))
     })
@@ -1602,13 +1629,16 @@ fn d3d10_clear_color(
 fn d3d10_clear_depth(
     call: &mut Call<'_>,
     (device, view, flags, depth, stencil): (Interface, Interface, u32, f32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::clear_depth(call, (ctx, view, flags, depth, stencil))
     })
 }
 
-fn d3d10_generate_mips(call: &mut Call<'_>, (device, view): (Interface, Interface)) -> Outcome {
+fn d3d10_generate_mips(
+    call: &mut Call<'_>,
+    (device, view): (Interface, Interface),
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::generate_mips(call, (ctx, view))
     })
@@ -1617,17 +1647,17 @@ fn d3d10_generate_mips(call: &mut Call<'_>, (device, view): (Interface, Interfac
 fn d3d10_resolve(
     call: &mut Call<'_>,
     (device, dst, dst_sub, src, src_sub, format): (Interface, Interface, u32, Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::resolve(call, (ctx, dst, dst_sub, src, src_sub, format))
     })
 }
 
-fn d3d10_clear_state(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+fn d3d10_clear_state(call: &mut Call<'_>, (device,): (Interface,)) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| ctx64::clear(call, (ctx,)))
 }
 
-fn d3d10_flush(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+fn d3d10_flush(call: &mut Call<'_>, (device,): (Interface,)) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| ctx64::flush(call, (ctx,)))
 }
 
@@ -1637,7 +1667,7 @@ fn d3d10_get_constants(
     call: &mut Call<'_>,
     stage: Stage,
     (device, first, count, out): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, count)], |call, ctx| {
         ctx64::get_constants(call, stage, (ctx, first, count, out))
     })
@@ -1647,7 +1677,7 @@ fn d3d10_get_srvs(
     call: &mut Call<'_>,
     stage: Stage,
     (device, first, count, out): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, count)], |call, ctx| {
         ctx64::get_srvs(call, stage, (ctx, first, count, out))
     })
@@ -1657,7 +1687,7 @@ fn d3d10_get_samplers(
     call: &mut Call<'_>,
     stage: Stage,
     (device, first, count, out): (Interface, u32, u32, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, count)], |call, ctx| {
         ctx64::get_samplers(call, stage, (ctx, first, count, out))
     })
@@ -1667,7 +1697,7 @@ fn d3d10_get_shader(
     call: &mut Call<'_>,
     stage: Stage,
     (device, out): (Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, 1)], |call, ctx| {
         ctx64::get_shader(
             call,
@@ -1677,7 +1707,7 @@ fn d3d10_get_shader(
     })
 }
 
-fn d3d10_get_layout(call: &mut Call<'_>, (device, out): (Interface, Output)) -> Outcome {
+fn d3d10_get_layout(call: &mut Call<'_>, (device, out): (Interface, Output)) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, 1)], |call, ctx| {
         ctx64::get_layout(call, (ctx, out))
     })
@@ -1693,7 +1723,7 @@ fn d3d10_get_vertices(
         ctx64::Words,
         ctx64::Words,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(buffers, count)], |call, ctx| {
         ctx64::get_vertices(call, (ctx, first, count, buffers, strides, offsets))
     })
@@ -1702,13 +1732,16 @@ fn d3d10_get_vertices(
 fn d3d10_get_index(
     call: &mut Call<'_>,
     (device, buffer, format, offset): (Interface, Output, ctx64::Words, ctx64::Words),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(buffer, 1)], |call, ctx| {
         ctx64::get_index(call, (ctx, buffer, format, offset))
     })
 }
 
-fn d3d10_get_topology(call: &mut Call<'_>, (device, out): (Interface, ctx64::Words)) -> Outcome {
+fn d3d10_get_topology(
+    call: &mut Call<'_>,
+    (device, out): (Interface, ctx64::Words),
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::get_topology(call, (ctx, out))
     })
@@ -1717,7 +1750,7 @@ fn d3d10_get_topology(call: &mut Call<'_>, (device, out): (Interface, ctx64::Wor
 fn d3d10_get_predication(
     call: &mut Call<'_>,
     (device, out, value): (Interface, Output, GuestPtr64<i32>),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, 1)], |call, ctx| {
         ctx64::get_predication(call, (ctx, out, value))
     })
@@ -1726,7 +1759,7 @@ fn d3d10_get_predication(
 fn d3d10_get_targets(
     call: &mut Call<'_>,
     (device, count, out, depth): (Interface, u32, Output, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, count), (depth, 1)], |call, ctx| {
         ctx64::get_targets(call, (ctx, count, out, depth))
     })
@@ -1735,7 +1768,7 @@ fn d3d10_get_targets(
 fn d3d10_get_blend(
     call: &mut Call<'_>,
     (device, out, factor, mask): (Interface, Output, GuestPtr64<[f32; 4]>, ctx64::Words),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, 1)], |call, ctx| {
         ctx64::get_blend(call, (ctx, out, factor, mask))
     })
@@ -1744,7 +1777,7 @@ fn d3d10_get_blend(
 fn d3d10_get_depth(
     call: &mut Call<'_>,
     (device, out, reference): (Interface, Output, ctx64::Words),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, 1)], |call, ctx| {
         ctx64::get_depth(call, (ctx, out, reference))
     })
@@ -1753,13 +1786,13 @@ fn d3d10_get_depth(
 fn d3d10_get_stream_output(
     call: &mut Call<'_>,
     (device, count, out, offsets): (Interface, u32, Output, ctx64::Words),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, count)], |call, ctx| {
         if !offsets.is_null() {
             let values = {
                 let env = &call.env();
                 table(env)
-                    .get(&env.sys.objects, ctx.0)
+                    .get(&env.services.objects, ctx.0)
                     .unwrap()
                     .context_data()
                     .unwrap()
@@ -1774,7 +1807,7 @@ fn d3d10_get_stream_output(
     })
 }
 
-fn d3d10_get_rasterizer(call: &mut Call<'_>, (device, out): (Interface, Output)) -> Outcome {
+fn d3d10_get_rasterizer(call: &mut Call<'_>, (device, out): (Interface, Output)) -> ServiceOutcome {
     with_active10_get(call, device, &[(out, 1)], |call, ctx| {
         ctx64::get_rasterizer(call, (ctx, out))
     })
@@ -1783,7 +1816,7 @@ fn d3d10_get_rasterizer(call: &mut Call<'_>, (device, out): (Interface, Output))
 fn d3d10_get_viewports(
     call: &mut Call<'_>,
     (device, count, out): (Interface, ctx64::Words, GuestPtr64<D3D10_VIEWPORT>),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         super::call((|| {
             let rs = context::bindings::groups(&call.env(), ctx.0)?.rs.clone();
@@ -1813,7 +1846,7 @@ fn d3d10_get_viewports(
 fn d3d10_get_scissors(
     call: &mut Call<'_>,
     (device, count, out): (Interface, ctx64::Words, GuestPtr64<RECT>),
-) -> Outcome {
+) -> ServiceOutcome {
     with_active10(call, device, |call, ctx| {
         ctx64::get_scissors(call, (ctx, count, out))
     })
@@ -1824,7 +1857,7 @@ fn d3d10_get_scissors(
 fn d3d10_create_buffer(
     call: &mut Call<'_>,
     (this, desc, initial, out): dev64::ResourceCall<D3D10_BUFFER_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::resource(
             call,
@@ -1840,7 +1873,7 @@ fn d3d10_create_buffer(
 fn d3d10_create_texture_1d(
     call: &mut Call<'_>,
     (this, desc, initial, out): dev64::ResourceCall<D3D11_TEXTURE1D_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::resource(
             call,
@@ -1856,7 +1889,7 @@ fn d3d10_create_texture_1d(
 fn d3d10_create_texture_2d(
     call: &mut Call<'_>,
     (this, desc, initial, out): dev64::ResourceCall<D3D11_TEXTURE2D_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::resource(
             call,
@@ -1872,7 +1905,7 @@ fn d3d10_create_texture_2d(
 fn d3d10_create_texture_3d(
     call: &mut Call<'_>,
     (this, desc, initial, out): dev64::ResourceCall<D3D11_TEXTURE3D_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::resource(
             call,
@@ -1888,7 +1921,7 @@ fn d3d10_create_texture_3d(
 fn d3d10_create_srv(
     call: &mut Call<'_>,
     (this, resource, desc, out): dev64::ViewCall<D3D11_SHADER_RESOURCE_VIEW_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::view(
             call,
@@ -1901,7 +1934,7 @@ fn d3d10_create_srv(
 fn d3d10_create_rtv(
     call: &mut Call<'_>,
     (this, resource, desc, out): dev64::ViewCall<D3D11_RENDER_TARGET_VIEW_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::view(call, ViewKind::RenderTarget, (device, resource, desc, out))
     })
@@ -1910,7 +1943,7 @@ fn d3d10_create_rtv(
 fn d3d10_create_dsv(
     call: &mut Call<'_>,
     (this, resource, desc, out): dev64::ViewCall<D3D10_DEPTH_STENCIL_VIEW_DESC>,
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         status((|| {
             let (resource, description) = device::calls::viewed(&call.env(), device.0, resource.0)?;
@@ -1949,7 +1982,7 @@ fn d3d10_create_input_layout(
         Usize64,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::input_layout(call, (device, elements, count, bytecode, size, out))
     })
@@ -1958,9 +1991,9 @@ fn d3d10_create_input_layout(
 fn d3d10_create_shader(
     call: &mut Call<'_>,
     stage: crate::shader::ir::Stage,
-    face: &str,
+    face: &'static str,
     (this, bytecode, size, out): (Interface, GuestPtr64<u8>, Usize64, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::shader(
             call,
@@ -1983,7 +2016,7 @@ fn d3d10_create_so_shader(
         u32,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         status((|| {
             if count > 512 {
@@ -2026,7 +2059,7 @@ fn d3d10_create_so_shader(
 fn d3d10_create_blend(
     call: &mut Call<'_>,
     (this, desc, out): (Interface, GuestPtr64<D3D10_BLEND_DESC>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::pipeline(
             call,
@@ -2058,7 +2091,7 @@ fn d3d10_create_blend(
 fn d3d10_create_blend1(
     call: &mut Call<'_>,
     (this, desc, out): (Interface, GuestPtr64<D3D10_BLEND_DESC1>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::pipeline(
             call,
@@ -2071,7 +2104,7 @@ fn d3d10_create_blend1(
 fn d3d10_create_depth_stencil(
     call: &mut Call<'_>,
     (this, desc, out): (Interface, GuestPtr64<D3D11_DEPTH_STENCIL_DESC>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::pipeline(
             call,
@@ -2084,7 +2117,7 @@ fn d3d10_create_depth_stencil(
 fn d3d10_create_rasterizer(
     call: &mut Call<'_>,
     (this, desc, out): (Interface, GuestPtr64<D3D11_RASTERIZER_DESC>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::pipeline(call, PipelineState::rasterizer, (device, desc, out))
     })
@@ -2093,7 +2126,7 @@ fn d3d10_create_rasterizer(
 fn d3d10_create_sampler(
     call: &mut Call<'_>,
     (this, desc, out): (Interface, GuestPtr64<D3D11_SAMPLER_DESC>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::pipeline(call, PipelineState::sampler, (device, desc, out))
     })
@@ -2103,7 +2136,7 @@ fn d3d10_create_query(
     call: &mut Call<'_>,
     predicate: bool,
     (this, desc, out): (Interface, GuestPtr64<D3D11_QUERY_DESC>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     with_device10_create(call, this, out, |call, device| {
         dev64::new_query(call, predicate, (device, desc, out))
     })
@@ -2112,23 +2145,23 @@ fn d3d10_create_query(
 fn d3d10_check_counter(
     call: &mut Call<'_>,
     (this, desc): (Interface, GuestPtr64<D3D11_COUNTER_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::check_counter(call, (device, desc)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn d3d10_check_format_support(
     call: &mut Call<'_>,
     (this, format, out): (Interface, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     let device = match canonical_device10(call, this) {
         Ok(device) => device,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     let outcome = dev64::format_support(call, (device, format, out));
-    if matches!(outcome, Outcome::Return(0)) {
+    if matches!(outcome, ServiceOutcome::Return(0)) {
         return super::call((|| {
             let flags = read(call, out)?;
             write(call, out, flags & 0x01ff_ffff)
@@ -2140,30 +2173,30 @@ fn d3d10_check_format_support(
 fn d3d10_multisample_quality(
     call: &mut Call<'_>,
     (this, format, count, out): (Interface, u32, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::multisample_quality(call, (device, format, count, out)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn d3d10_counter_info(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<D3D11_COUNTER_INFO>),
-) -> Outcome {
+) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::counter_info(call, (device, out)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-fn d3d10_creation_flags(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_creation_flags(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     let device = match canonical_device10(call, this) {
         Ok(device) => device,
-        Err(error) => return Outcome::Return(error.hresult()),
+        Err(error) => return ServiceOutcome::Return(error.hresult()),
     };
     match dev64::creation_flags(call, (device,)) {
-        Outcome::Return(flags) => Outcome::Return(flags & !d3d10::CREATE_FLAGS),
+        ServiceOutcome::Return(flags) => ServiceOutcome::Return(flags & !d3d10::CREATE_FLAGS),
         other => other,
     }
 }
@@ -2171,22 +2204,22 @@ fn d3d10_creation_flags(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
 fn d3d10_open_shared(
     call: &mut Call<'_>,
     (this, shared_handle, iid, out): (Interface, Handle64, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::open_shared(call, (device, shared_handle, iid, out)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn d3d10_set_text_filter(
     call: &mut Call<'_>,
     (this, width, height): (Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let device = canonical_device10(call, this)?;
         let env = &mut call.env();
         let state = table(env)
-            .get_mut(&mut env.sys.objects, device.0)
+            .get_mut(&mut env.services.objects, device.0)
             .unwrap()
             .device_state_mut()
             .unwrap();
@@ -2198,13 +2231,13 @@ fn d3d10_set_text_filter(
 fn d3d10_get_text_filter(
     call: &mut Call<'_>,
     (this, width, height): (Interface, GuestPtr64<u32>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let device = canonical_device10(call, this)?;
         let [w, h] = {
             let env = &call.env();
             table(env)
-                .get(&env.sys.objects, device.0)
+                .get(&env.services.objects, device.0)
                 .unwrap()
                 .device_state()
                 .unwrap()
@@ -2215,67 +2248,70 @@ fn d3d10_get_text_filter(
     })())
 }
 
-fn d3d10_feature_level(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_feature_level(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::feature_level(call, (device,)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-fn d3d10_removed_reason(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_removed_reason(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::removed_reason(call, (device,)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-fn d3d10_set_exception_mode(call: &mut Call<'_>, (this, flags): (Interface, u32)) -> Outcome {
+fn d3d10_set_exception_mode(
+    call: &mut Call<'_>,
+    (this, flags): (Interface, u32),
+) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::set_exception_mode(call, (device, flags)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-fn d3d10_exception_mode(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_exception_mode(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     match canonical_device10(call, this) {
         Ok(device) => dev64::exception_mode(call, (device,)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 // --- ID3D10 child faces ---
 
-fn d3d10_child_device(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn d3d10_child_device(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     found(call, out, |env| {
         let table = table(env);
         let device = ops::object(env, table, this.0)?
             .device()
             .ok_or(Error::InvalidArgument)?;
-        Ok(table.query(&mut env.sys.objects, device, IID_ID3D10DEVICE)?)
+        Ok(table.query(&mut env.services.objects, device, IID_ID3D10DEVICE)?)
     })
 }
 
-fn d3d10_child_resource(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn d3d10_child_resource(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     found(call, out, |env| {
         let table = table(env);
         let (resource, _) = ops::object(env, table, this.0)?
             .view()
             .ok_or(Error::InvalidArgument)?;
-        Ok(table.query(&mut env.sys.objects, resource, IID_ID3D10RESOURCE)?)
+        Ok(table.query(&mut env.services.objects, resource, IID_ID3D10RESOURCE)?)
     })
 }
 
 fn d3d10_map_buffer(
     call: &mut Call<'_>,
     (this, mode, flags, out): (Interface, u32, u32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     d3d10_map_ptr(call, this, 0, mode, flags, out)
 }
 
 fn d3d10_map_texture1d(
     call: &mut Call<'_>,
     (this, subresource, mode, flags, out): (Interface, u32, u32, u32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     d3d10_map_ptr(call, this, subresource, mode, flags, out)
 }
 
@@ -2286,14 +2322,12 @@ fn d3d10_map_ptr(
     mode: u32,
     flags: u32,
     out: GuestPtr64<u64>,
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         check_write(call, out)?;
-        let mapped = Mapping::of(this.0, subresource).map_with(call, mode, |env| {
-            context::map_subresource(env, this.0, subresource, mode, flags)
-        });
+        let mapped = context::map_subresource(&mut call.env(), this.0, subresource, mode, flags);
         match mapped {
-            Ok((data, _, _)) => write(call, out, data),
+            Ok(mapped) => write(call, out, mapped.data),
             Err(Error::Object(ObjectError::Exhausted)) => {
                 let _ = write(call, out, 0u64);
                 Err(Error::Object(ObjectError::Exhausted))
@@ -2306,20 +2340,18 @@ fn d3d10_map_ptr(
 fn d3d10_map_texture2d(
     call: &mut Call<'_>,
     (this, subresource, mode, flags, out): (Interface, u32, u32, u32, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         // D3D10_MAPPED_TEXTURE2D in Win64: pData (u64 @ 0), RowPitch (u32 @ 8).
         // Leave trailing 4-byte padding untouched.
         call.range(out, 12, Access::Write)
             .map_err(|_| Error::InvalidArgument)?;
         let pitch_at = out.offset(8).ok_or(Error::InvalidArgument)?.cast::<u32>();
-        let mapped = Mapping::of(this.0, subresource).map_with(call, mode, |env| {
-            context::map_subresource(env, this.0, subresource, mode, flags)
-        });
+        let mapped = context::map_subresource(&mut call.env(), this.0, subresource, mode, flags);
         match mapped {
-            Ok((data, row_pitch, _)) => {
-                write(call, out.cast::<u64>(), data)?;
-                write(call, pitch_at, row_pitch)
+            Ok(mapped) => {
+                write(call, out.cast::<u64>(), mapped.data)?;
+                write(call, pitch_at, mapped.row_pitch)
             }
             Err(Error::Object(ObjectError::Exhausted)) => {
                 let _ = write(call, out.cast::<u64>(), 0u64);
@@ -2340,20 +2372,18 @@ fn d3d10_map_texture3d(
         u32,
         GuestPtr64<MappedTexture3D64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         check_write(call, out)?;
-        let mapped = Mapping::of(this.0, subresource).map_with(call, mode, |env| {
-            context::map_subresource(env, this.0, subresource, mode, flags)
-        });
+        let mapped = context::map_subresource(&mut call.env(), this.0, subresource, mode, flags);
         match mapped {
-            Ok((data, row_pitch, depth_pitch)) => write(
+            Ok(mapped) => write(
                 call,
                 out,
                 MappedTexture3D64 {
-                    data,
-                    row_pitch,
-                    depth_pitch,
+                    data: mapped.data,
+                    row_pitch: mapped.row_pitch,
+                    depth_pitch: mapped.depth_pitch,
                 },
             ),
             Err(Error::Object(ObjectError::Exhausted)) => {
@@ -2373,15 +2403,21 @@ fn d3d10_map_texture3d(
     })())
 }
 
-fn d3d10_unmap_buffer(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Mapping::of(this.0, 0).unmap_with(call, |_| Outcome::Return(0))
+fn d3d10_unmap_buffer(_call: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(0)
 }
 
-fn d3d10_unmap_texture(call: &mut Call<'_>, (this, subresource): (Interface, u32)) -> Outcome {
-    Mapping::of(this.0, subresource).unmap_with(call, |_| Outcome::Return(0))
+fn d3d10_unmap_texture(
+    _call: &mut Call<'_>,
+    (_this, _subresource): (Interface, u32),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(0)
 }
 
-fn d3d10_resource_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn d3d10_resource_desc(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u8>),
+) -> ServiceOutcome {
     super::call((|| {
         let resource = {
             let env = &call.env();
@@ -2425,14 +2461,17 @@ fn d3d10_resource_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<
     })())
 }
 
-fn d3d10_view_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn d3d10_view_desc(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u8>),
+) -> ServiceOutcome {
     let view = {
         let env = &call.env();
         match ops::object(env, table(env), this.0)
             .and_then(|object| object.view().ok_or(Error::InvalidArgument))
         {
             Ok((_, view)) => view.clone(),
-            Err(error) => return Outcome::Return(error.hresult()),
+            Err(error) => return ServiceOutcome::Return(error.hresult()),
         }
     };
     if view.kind() == ViewKind::DepthStencil {
@@ -2454,7 +2493,7 @@ fn d3d10_view_desc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)
 fn d3d10_blend_desc(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<D3D10_BLEND_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let desc = {
             let env = &call.env();
@@ -2482,7 +2521,7 @@ fn d3d10_blend_desc(
 fn d3d10_blend_desc1(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<D3D10_BLEND_DESC1>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let desc = {
             let env = &call.env();
@@ -2525,26 +2564,26 @@ fn d3d10_query_immediate(call: &mut Call<'_>, query_obj: Interface) -> Result<In
     Ok(Interface(immediate))
 }
 
-fn d3d10_query_begin(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_query_begin(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     match d3d10_query_immediate(call, this) {
         Ok(ctx) => ctx64::begin_query(call, (ctx, this)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
-fn d3d10_query_end(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn d3d10_query_end(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     match d3d10_query_immediate(call, this) {
         Ok(ctx) => ctx64::end_query(call, (ctx, this)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }
 
 fn d3d10_query_get_data(
     call: &mut Call<'_>,
     (this, out, size, flags): (Interface, GuestPtr64<u8>, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     match d3d10_query_immediate(call, this) {
         Ok(ctx) => ctx64::get_data(call, (ctx, this, out, size, flags)),
-        Err(error) => Outcome::Return(error.hresult()),
+        Err(error) => ServiceOutcome::Return(error.hresult()),
     }
 }

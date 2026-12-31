@@ -1830,6 +1830,23 @@ impl<P: Presenter> Surfaces<P> {
         self.arena.extend(address, length)
     }
 
+    /// Whether the arena already holds at least one region above 4 GiB.
+    pub fn is_wide_arena(&self) -> bool {
+        self.arena
+            .regions
+            .iter()
+            .any(|&(base, _)| base >= (1u64 << 32))
+    }
+
+    /// Replace an empty Win32 bootstrap arena with a 64-bit guest range.
+    pub fn reset_arena_wide(&mut self, address: GuestAddr, length: u64) -> Result<(), String> {
+        if !self.surfaces.is_empty() {
+            return Err("cannot reset arena with live surfaces".into());
+        }
+        self.arena = Arena::new(address, length)?;
+        Ok(())
+    }
+
     pub fn set_palette(
         &mut self,
         id: u32,

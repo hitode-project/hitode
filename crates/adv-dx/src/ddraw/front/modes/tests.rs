@@ -292,7 +292,6 @@ pub(in crate::ddraw) fn setup(
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory,
             window: |_, _, _| None,
             submitted: |_, _, _, _| {},
             completed: |_, _| None,
@@ -1588,13 +1587,13 @@ fn exclusive_mode_completes_pending_frame_before_placing_window() {
     assert_eq!(store.stats.presentations, 0);
     let state = m.ext.get_mut::<front::State>();
     state.provider.completed = |env, serial| {
-        env.sys.frame = serial as u32;
+        env.services.frame = serial as u32;
         None
     };
     state.set_window_rect_provider(|env, hwnd, rect, _| {
         assert_eq!((hwnd, rect), (7, [0, 0, 32, 24]));
-        assert_eq!(env.sys.frame, 1);
-        Outcome::Return(0)
+        assert_eq!(env.services.frame, 1);
+        adv_machine::ServiceOutcome::Return(0)
     });
     assert!(matches!(
         front::call(
@@ -1642,7 +1641,6 @@ fn exclusive_mode_submits_non_shared_and_preserves_flip_chain_geometry() {
                 release: |_, _, _| unreachable!(),
                 discard: |_, _| unreachable!(),
             },
-            memory,
             window: |_, _, hwnd| {
                 (hwnd == 7).then_some(front::WindowGeometry {
                     hwnd: 7,

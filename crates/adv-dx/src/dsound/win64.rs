@@ -1,12 +1,10 @@
 //! Microsoft x64 entries for DirectSound playback, 3D controls, effects,
 //! enumeration, capture stubs, and property sets.
 use super::*;
-use crate::win64::{
-    Call, Entry, Interface, Loan, entries, handle, lend, mapped, named, reclaim, with_storage,
-};
+use crate::win64::{Call, Entry, Interface, entries, handle};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_cpu::amd64::{Access, MemoryError};
-use adv_cpu::backend::MemFault;
+use adv_machine::{ServiceEnv, ServiceOutcome};
 
 /// Where a caller wants an interface pointer.
 type Output = GuestPtr64<u64>;
@@ -226,35 +224,36 @@ impl From<String> for Refusal {
 }
 type Answer = Result<u32, Refusal>;
 
-fn sync_clock(e: &Env<'_>) {
+fn sync_clock(e: &mut ServiceEnv<'_>) {
+    drain_retired_storage64(e);
     let audio = &e.ext.get::<Sound>().audio;
-    audio.sync_clock(e.sys.clock.now_us());
+    audio.sync_clock(e.services.clock.now_us());
 }
 
 /// Bring the mixer to the guest's time, then answer.
-fn answer(call: &mut Call<'_>, body: impl FnOnce(&mut Call<'_>) -> Answer) -> Outcome {
-    sync_clock(&call.env());
+fn answer(call: &mut Call<'_>, body: impl FnOnce(&mut Call<'_>) -> Answer) -> ServiceOutcome {
+    sync_clock(&mut call.env());
     match body(call) {
-        Ok(hr) | Err(Refusal::Code(hr)) => Outcome::Return(hr),
-        Err(Refusal::Error(error)) => error.outcome(&mut call.env()),
+        Ok(hr) | Err(Refusal::Code(hr)) => ServiceOutcome::Return(hr),
+        Err(Refusal::Error(error)) => error.service_outcome(&mut call.env(), "dsound.dll"),
     }
 }
 
-fn now(e: &Env<'_>) -> u64 {
+fn now(e: &ServiceEnv<'_>) -> u64 {
     let clock = &e.ext.get::<Sound>().playback_clock;
-    clock.now_us(e.sys.clock.now_us())
+    clock.now_us(e.services.clock.now_us())
 }
 
-fn role(e: &Env<'_>, this: u32) -> Result<Kind, u32> {
+fn role(e: &ServiceEnv<'_>, this: u32) -> Result<Kind, u32> {
     let com = e.ext.get::<Sound>().com;
     let object = com
-        .get::<Object>(&e.sys.objects, this.into())
+        .get::<Object>(&e.services.objects, this.into())
         .ok_or(INVALID)?;
     Ok(object.role(this))
 }
 
 /// Whether initialized device `this` has version 8's rules.
-fn device(e: &Env<'_>, this: u32) -> Result<bool, u32> {
+fn device(e: &ServiceEnv<'_>, this: u32) -> Result<bool, u32> {
     match role(e, this)? {
         Kind::Device {
             initialized: true,
@@ -265,7 +264,7 @@ fn device(e: &Env<'_>, this: u32) -> Result<bool, u32> {
     }
 }
 
-fn check_buffer(e: &Env<'_>, this: u32) -> Result<(), u32> {
+fn check_buffer(e: &ServiceEnv<'_>, this: u32) -> Result<(), u32> {
     match role(e, this)? {
         Kind::Buffer => Ok(()),
         _ => Err(INVALID),
@@ -282,7 +281,7 @@ fn with_buffer<R>(
     check_buffer(e, this.0)?;
     let now = now(e);
     let s = e.ext.get_mut::<Sound>();
-    let buffer = calls::buffer_mut(s.com, &mut e.sys.objects, this.0);
+    let buffer = calls::buffer_mut(s.com, &mut e.services.objects, this.0);
     Ok(body(s, buffer, now))
 }
 
@@ -298,7 +297,7 @@ fn change(
     call: &mut Call<'_>,
     this: Interface,
     body: impl FnOnce(&mut Sound, &mut Buffer, u64) -> Result<(), u32>,
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         with_buffer(call, this, body)??;
         settled(call, 0)
@@ -314,7 +313,9 @@ fn format_at<'a>(
 }
 
 fn check_device(call: &mut Call<'_>, guid: GuestPtr64<[u8; 16]>) -> Result<(), u32> {
-    enumeration::check_playback_device(&mut call.env(), 0)?;
+    if !call.env().ext.get::<Sound>().enabled {
+        return Err(NO_DRIVER);
+    }
     if guid.is_null() {
         return Ok(());
     }
@@ -325,7 +326,7 @@ fn create_device(
     call: &mut Call<'_>,
     version8: bool,
     (guid, out, outer): (GuestPtr64<[u8; 16]>, Output, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         call.write(out, 0)?;
         if outer.0 != 0 {
@@ -345,7 +346,7 @@ fn create_device(
 fn query(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<[u8; 16]>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         role(&call.env(), this.0)?;
         call.write(out, 0)?;
@@ -353,7 +354,7 @@ fn query(
         let e = &mut call.env();
         let com = e.ext.get::<Sound>().com;
         let pointer = com
-            .query::<Object>(&mut e.sys.objects, this.0.into(), iid)
+            .query::<Object>(&mut e.services.objects, this.0.into(), iid)
             .map_err(|error| match error {
                 QueryError::NoInterface => NO_INTERFACE,
                 QueryError::ReferenceLimit => OUT_OF_MEMORY,
@@ -364,17 +365,17 @@ fn query(
     })
 }
 
-fn add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     answer(call, |call| {
         let e = &mut call.env();
         role(e, this.0)?;
         let com = e.ext.get::<Sound>().com;
-        let count = com.add_ref::<Object>(&mut e.sys.objects, this.0.into());
+        let count = com.add_ref::<Object>(&mut e.services.objects, this.0.into());
         Ok(count.unwrap_or(0))
     })
 }
 
-fn release_interface(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn release_interface(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     answer(call, |call| {
         let e = &mut call.env();
         role(e, this.0)?;
@@ -385,11 +386,11 @@ fn release_interface(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
 fn create_buffer(
     call: &mut Call<'_>,
     (this, desc, out, outer): (Interface, GuestPtr64<BufferDesc64>, Output, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let result = new_buffer(call, this.0, desc, out, outer);
         if matches!(result, Err(Refusal::Error(CallError::Argument(_)))) {
-            count_create_failure(&mut call.env(), CreateFailure::Argument);
+            count_create_failure_ext(call.env().ext, CreateFailure::Argument);
         }
         result
     })
@@ -403,7 +404,7 @@ fn new_buffer(
     outer: Interface,
 ) -> Answer {
     let refuse = |call: &mut Call<'_>, reason, hr| {
-        count_create_failure(&mut call.env(), reason);
+        count_create_failure_ext(call.env().ext, reason);
         Err(Refusal::Code(hr))
     };
     let device = device(&call.env(), this);
@@ -429,7 +430,8 @@ fn new_buffer(
     if !fx {
         call.write(out, 0)?;
     }
-    if let Some(hr) = calls::refuse_flags(&mut call.env(), flags) {
+    let api = "dsound.dll!IDirectSound8::CreateSoundBuffer";
+    if let Some(hr) = calls::refuse_flags(&mut call.env(), api, flags) {
         return Ok(hr);
     }
     if fx && (!version8 || primary) {
@@ -462,12 +464,12 @@ fn new_buffer(
     let e = &mut call.env();
     let com = e.ext.get::<Sound>().com;
     let level = com
-        .get::<Object>(&e.sys.objects, this.into())
+        .get::<Object>(&e.services.objects, this.into())
         .map_or(NORMAL, |object| object.level);
     let len = calls::buffer_length(e, version8, flags, desc.bytes, &format)?;
     if fx {
         let average = u32::from_le_bytes(described[8..12].try_into().unwrap());
-        if let Some(hr) = calls::refuse_effects(e, flags, len, &format, average) {
+        if let Some(hr) = calls::refuse_effects(e, api, flags, len, &format, average) {
             return Ok(hr);
         }
         call.write(out, 0)?;
@@ -487,7 +489,7 @@ fn new_buffer(
 fn duplicate(
     call: &mut Call<'_>,
     (this, original, out): (Interface, Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         device(&call.env(), this.0)?;
         if out.is_null() {
@@ -503,7 +505,10 @@ fn duplicate(
     })
 }
 
-fn device_capabilities(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn device_capabilities(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u8>),
+) -> ServiceOutcome {
     answer(call, |call| {
         device(&call.env(), this.0)?;
         let caps = calls::device_capabilities();
@@ -515,7 +520,10 @@ fn device_capabilities(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<
     })
 }
 
-fn set_level(call: &mut Call<'_>, (this, _window, level): (Interface, Handle64, u32)) -> Outcome {
+fn set_level(
+    call: &mut Call<'_>,
+    (this, _window, level): (Interface, Handle64, u32),
+) -> ServiceOutcome {
     answer(call, |call| {
         let e = &mut call.env();
         device(e, this.0)?;
@@ -523,33 +531,37 @@ fn set_level(call: &mut Call<'_>, (this, _window, level): (Interface, Handle64, 
     })
 }
 
-fn compact(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn compact(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     answer(call, |call| {
         let e = &call.env();
         device(e, this.0)?;
         let com = e.ext.get::<Sound>().com;
-        let object = com.get::<Object>(&e.sys.objects, this.0.into());
+        let object = com.get::<Object>(&e.services.objects, this.0.into());
         let normal = object.is_some_and(|object| object.level == NORMAL);
         Ok(if normal { PRIORITY_NEEDED } else { 0 })
     })
 }
 
 /// Write a device's constant `value`.
-fn constant(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>), value: u32) -> Outcome {
+fn constant(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+    value: u32,
+) -> ServiceOutcome {
     answer(call, |call| {
         device(&call.env(), this.0)?;
         call.write(out, value)?;
         Ok(0)
     })
 }
-fn speakers(call: &mut Call<'_>, arguments: (Interface, GuestPtr64<u32>)) -> Outcome {
+fn speakers(call: &mut Call<'_>, arguments: (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     constant(call, arguments, 4) // DSSPEAKER_STEREO
 }
-fn certification(call: &mut Call<'_>, arguments: (Interface, GuestPtr64<u32>)) -> Outcome {
+fn certification(call: &mut Call<'_>, arguments: (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     constant(call, arguments, 1) // DS_UNCERTIFIED
 }
 
-fn set_speakers(call: &mut Call<'_>, (this, config): (Interface, u32)) -> Outcome {
+fn set_speakers(call: &mut Call<'_>, (this, config): (Interface, u32)) -> ServiceOutcome {
     answer(call, |call| {
         device(&call.env(), this.0)?;
         Ok(if config & 0xff == 4 { 0 } else { UNSUPPORTED })
@@ -559,7 +571,7 @@ fn set_speakers(call: &mut Call<'_>, (this, config): (Interface, u32)) -> Outcom
 fn initialize_device(
     call: &mut Call<'_>,
     (this, guid): (Interface, GuestPtr64<[u8; 16]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let version8 = match role(&call.env(), this.0)? {
             Kind::Device {
@@ -572,7 +584,7 @@ fn initialize_device(
         check_device(call, guid)?;
         let e = &mut call.env();
         let com = e.ext.get::<Sound>().com;
-        let object = com.get_mut::<Object>(&mut e.sys.objects, this.0.into());
+        let object = com.get_mut::<Object>(&mut e.services.objects, this.0.into());
         object.unwrap().kind = Kind::Device {
             initialized: true,
             version8,
@@ -584,7 +596,7 @@ fn initialize_device(
 fn buffer_capabilities(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<[u32; 5]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let caps = with_buffer(call, this, |_, buffer, _| {
             calls::buffer_capabilities(buffer)
@@ -597,20 +609,11 @@ fn buffer_capabilities(
     })
 }
 
-/// Let a loop that only watches the clock wait for it.
-fn observe_clock(call: &mut Call<'_>, this: Interface) -> Result<(), u32> {
-    let e = &mut call.env();
-    check_buffer(e, this.0)?;
-    e.sys.poll_observation(adv_machine::Observation::Clock);
-    Ok(())
-}
-
 fn position(
     call: &mut Call<'_>,
     (this, play, write): (Interface, GuestPtr64<u32>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
-        observe_clock(call, this)?;
         let cursors = with_buffer(call, this, |s, buffer, now| {
             buffer.cursors(now, s.audio.device_connected())
         })?;
@@ -626,7 +629,7 @@ fn position(
 fn format(
     call: &mut Call<'_>,
     (this, out, size, written): (Interface, GuestPtr64<u8>, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let bytes = with_buffer(call, this, |_, buffer, _| buffer.described.clone())?;
         let needed = bytes.len() as u32;
@@ -647,11 +650,8 @@ fn reading(
     call: &mut Call<'_>,
     reading: calls::Reading,
     (this, out): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
-        if reading == calls::Reading::Status {
-            observe_clock(call, this)?;
-        }
         let value = with_buffer(call, this, |_, buffer, now| {
             calls::read(buffer, reading, !out.is_null(), now)
         })??;
@@ -663,7 +663,7 @@ fn reading(
 fn initialize_buffer(
     call: &mut Call<'_>,
     (this, _device, _desc): (Interface, Interface, GuestPtr64<()>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         check_buffer(&call.env(), this.0)?;
         settled(call, 0x8878_0082) // DSERR_ALREADYINITIALIZED
@@ -685,7 +685,7 @@ fn lock(
         GuestPtr64<u32>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if with_buffer(call, this, |_, buffer, _| buffer.len == 0)? {
             return Ok(INVALID_CALL);
@@ -704,77 +704,14 @@ fn lock(
         let lock = with_buffer(call, this, |s, buffer, now| {
             calls::plan_lock(s, buffer, now, offset, len, flags)
         })??;
-        let pieces = lock.outputs();
-        let [first, second] =
-            with_storage(call, |e| lend_pieces(e, this.0, pieces)).map_err(|_| OUT_OF_MEMORY)?;
+        let [first, second] = lock.outputs();
         put_piece(call, (p1, n1), first)?;
         put_piece(call, (p2, n2), second)?;
         let e = &mut call.env();
         let s = e.ext.get::<Sound>();
-        calls::commit_lock(&mut e.sys.objects, s, this.0, e.context, lock);
+        calls::commit_lock(&mut e.services.objects, s, this.0, e.context, lock);
         settled(call, 0)
     })
-}
-
-/// Lend a caller the samples of `owner` it locks, and tell where it has them.
-fn lend_pieces(
-    e: &mut Env<'_>,
-    owner: u32,
-    pieces: [(u32, u32); 2],
-) -> Result<[(u64, u32); 2], MemFault> {
-    let mut lent = [(0, 0); 2];
-    for (index, (at, length)) in pieces.into_iter().enumerate() {
-        let loan = Loan {
-            owner,
-            at,
-            length,
-            read: true,
-            written: true,
-        };
-        if length == 0 {
-            continue;
-        }
-        if let Err(fault) = lend(e, loan) {
-            // Only what is lent already is to take back.
-            for (at, length) in pieces.into_iter().take(index) {
-                let _ = reclaim(e, at, length);
-            }
-            lend_locked(e, owner);
-            return Err(fault);
-        }
-        lent[index] = (mapped(e, at), length);
-    }
-    Ok(lent)
-}
-
-/// Lend what is locked of the samples `this` plays. Its duplicates share them, and
-/// a loan taken back from one buffer may have been another's too.
-fn lend_locked(e: &mut Env<'_>, this: u32) {
-    let s = e.ext.get::<Sound>();
-    let objects = &e.sys.objects;
-    let samples = |buffer: &Buffer| buffer.storage.as_ref().map(|storage| storage.id);
-    let shared = s.buffer(objects, this).and_then(samples);
-    let mut loans = Vec::new();
-    for &id in s.buffer_ids.values() {
-        let buffer = s.com.get_identity(objects, id);
-        let buffer = buffer.and_then(|object| object.buffer.as_ref());
-        if let Some(buffer) = buffer.filter(|&buffer| samples(buffer) == shared)
-            && let Some(owner) = s.com.canonical(objects, id)
-        {
-            let storage = buffer.storage_addr();
-            loans.extend(buffer.locks.iter().map(|&(start, length, _)| Loan {
-                owner: owner as u32,
-                at: storage + start,
-                length,
-                read: true,
-                written: true,
-            }));
-        }
-    }
-    for loan in loans {
-        // Memory the caller took from itself is its own to miss.
-        let _ = lend(e, loan);
-    }
 }
 
 /// Tell a caller the address and length of a locked piece, where it asks.
@@ -795,29 +732,22 @@ fn put_piece(
 fn unlock(
     call: &mut Call<'_>,
     (this, p1, n1, p2, n2): (Interface, GuestPtr64<u8>, u32, GuestPtr64<u8>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
-        check_buffer(&call.env(), this.0)?;
-        let hr = with_storage(call, |e| -> Answer {
-            let pieces = [(p1, n1), (p2, n2)].map(|(at, n)| (named(e, at.addr()), n));
-            for (at, _) in pieces.into_iter().filter(|&(at, _)| at != 0) {
-                let s = e.ext.get::<Sound>();
-                let buffer = s.buffer(&e.sys.objects, this.0);
-                // The first piece that is not locked ends the call, and leaves
-                // those after it.
-                if !buffer.is_some_and(|buffer| buffer.is_locked_at(at)) {
-                    break;
-                }
-                // Memory the caller took from itself is its own to miss.
-                let _ = reclaim(e, at, 1);
-            }
-            let now = now(e);
-            let s = e.ext.get_mut::<Sound>();
-            let objects = &mut e.sys.objects;
-            let result = calls::unlock(e.cpu, objects, s, this.0, e.context, now, pieces);
-            lend_locked(e, this.0);
-            Ok(result?)
-        })?;
+        let e = &mut call.env();
+        check_buffer(e, this.0)?;
+        let now = now(e);
+        let pieces = [(p1.addr(), n1), (p2.addr(), n2)];
+        let s = e.ext.get_mut::<Sound>();
+        let hr = calls::unlock(
+            e.vm.mem(),
+            &mut e.services.objects,
+            s,
+            this.0,
+            e.context,
+            now,
+            pieces,
+        )?;
         settled(call, hr)
     })
 }
@@ -825,7 +755,7 @@ fn unlock(
 fn play(
     call: &mut Call<'_>,
     (this, reserved, priority, flags): (Interface, u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let e = &mut call.env();
         check_buffer(e, this.0)?;
@@ -834,41 +764,41 @@ fn play(
         }
         let now = now(e);
         let s = e.ext.get_mut::<Sound>();
-        let buffer = calls::buffer_mut(s.com, &mut e.sys.objects, this.0);
-        calls::play(e.cpu, s, buffer, this.0, now, flags & 1 != 0)?;
+        let buffer = calls::buffer_mut(s.com, &mut e.services.objects, this.0);
+        calls::play(e.vm.mem(), s, buffer, this.0, now, flags & 1 != 0)?;
         settled(call, 0)
     })
 }
 
-fn stop(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn stop(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     change(call, this, |s, buffer, now| {
         calls::stop(s, buffer, now);
         Ok(())
     })
 }
-fn restore(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn restore(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     change(call, this, |_, _, _| Ok(()))
 }
-fn set_position(call: &mut Call<'_>, (this, position): (Interface, u32)) -> Outcome {
+fn set_position(call: &mut Call<'_>, (this, position): (Interface, u32)) -> ServiceOutcome {
     change(call, this, |s, buffer, _| {
         calls::set_position(s, buffer, position)
     })
 }
-fn set_volume(call: &mut Call<'_>, (this, volume): (Interface, i32)) -> Outcome {
+fn set_volume(call: &mut Call<'_>, (this, volume): (Interface, i32)) -> ServiceOutcome {
     change(call, this, |s, buffer, _| {
         calls::set_volume(s, buffer, volume)
     })
 }
-fn set_pan(call: &mut Call<'_>, (this, pan): (Interface, i32)) -> Outcome {
+fn set_pan(call: &mut Call<'_>, (this, pan): (Interface, i32)) -> ServiceOutcome {
     change(call, this, |s, buffer, _| calls::set_pan(s, buffer, pan))
 }
-fn set_frequency(call: &mut Call<'_>, (this, frequency): (Interface, u32)) -> Outcome {
+fn set_frequency(call: &mut Call<'_>, (this, frequency): (Interface, u32)) -> ServiceOutcome {
     change(call, this, |s, buffer, _| {
         calls::set_frequency(s, buffer, frequency)
     })
 }
 
-fn set_format(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn set_format(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<u8>)) -> ServiceOutcome {
     answer(call, |call| {
         with_buffer(call, this, |_, buffer, _| calls::admit_format(buffer))??;
         if at.is_null() {
@@ -892,7 +822,7 @@ fn set_format(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<u8>)) -> O
 fn acquire(
     call: &mut Call<'_>,
     (this, flags, count, results): (Interface, u32, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         check_buffer(&call.env(), this.0)?;
         if flags & !6 != 0 || flags == 6 || (count == 0) != results.is_null() {
@@ -905,7 +835,7 @@ fn acquire(
             call.write(at.ok_or(MemoryError::AddressOverflow)?, place)?;
         }
         if hr == 0 && hardware {
-            adv_abi::warn_unavailable(
+            adv_abi::warn_unavailable_service(
                 &mut call.env(),
                 "dsound.dll!IDirectSoundBuffer8::AcquireResources",
                 "deferred hardware voices are unavailable",
@@ -919,7 +849,7 @@ fn acquire(
 fn set_notifications(
     call: &mut Call<'_>,
     (this, count, at): (Interface, u32, GuestPtr64<PositionNotify64>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let e = &call.env();
         let Kind::Notify(parent) = role(e, this.0)? else {
@@ -947,7 +877,7 @@ fn set_notifications(
 }
 
 /// The buffer whose 3D interface `this` is.
-fn spatial_parent(e: &Env<'_>, this: Interface) -> Result<u32, u32> {
+fn spatial_parent(e: &ServiceEnv<'_>, this: Interface) -> Result<u32, u32> {
     match role(e, this.0)? {
         Kind::Spatial(parent) => Ok(parent),
         _ => Err(INVALID),
@@ -960,7 +890,7 @@ fn set_spatial(
     this: Interface,
     values: [u32; 6],
     apply: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let e = &mut call.env();
         let parent = spatial_parent(e, this)?;
@@ -971,39 +901,39 @@ fn set_word(
     call: &mut Call<'_>,
     name: &str,
     (this, value, apply): (Interface, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     set_spatial(call, name, this, [value, 0, 0, 0, 0, 0], apply)
 }
 fn set_float(
     call: &mut Call<'_>,
     name: &str,
     (this, value, apply): (Interface, f32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     set_word(call, name, (this, value.to_bits(), apply))
 }
 fn set_vector(
     call: &mut Call<'_>,
     name: &str,
     (this, x, y, z, apply): (Interface, f32, f32, f32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let values = [x, y, z, 0.0, 0.0, 0.0].map(f32::to_bits);
     set_spatial(call, name, this, values, apply)
 }
 fn set_orientation(
     call: &mut Call<'_>,
     (this, x1, y1, z1, x2, y2, z2, apply): (Interface, f32, f32, f32, f32, f32, f32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let values = [x1, y1, z1, x2, y2, z2].map(f32::to_bits);
     set_spatial(call, "SetOrientation", this, values, apply)
 }
 fn set_cone_angles(
     call: &mut Call<'_>,
     (this, inside, outside, apply): (Interface, u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let values = [inside, outside, 0, 0, 0, 0];
     set_spatial(call, "SetConeAngles", this, values, apply)
 }
-fn commit_deferred(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn commit_deferred(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     answer(call, |call| {
         let e = &mut call.env();
         spatial_parent(e, this)?;
@@ -1015,16 +945,17 @@ fn commit_deferred(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
 fn create_capture(
     call: &mut Call<'_>,
     (_guid, out, outer): (GuestPtr64<[u8; 16]>, Output, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     if out.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if outer.0 != 0 {
-        return Outcome::Return(capture::NO_AGGREGATION);
+        return ServiceOutcome::Return(capture::NO_AGGREGATION);
     }
     match call.write(out, 0) {
-        Ok(()) => Outcome::Return(NO_DRIVER),
-        Err(error) => CallError::from(error).outcome(&mut call.env()),
+        Ok(()) => ServiceOutcome::Return(NO_DRIVER),
+        Err(error) => CallError::from(error)
+            .service_outcome(&mut call.env(), "dsound.dll!DirectSoundCaptureCreate"),
     }
 }
 
@@ -1043,7 +974,7 @@ fn create_full_duplex(
         Output,
         Interface,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let result: Answer = (|| {
         if out.is_null() {
             return Ok(INVALID);
@@ -1060,17 +991,19 @@ fn create_full_duplex(
         Ok(NO_DRIVER)
     })();
     match result {
-        Ok(hr) | Err(Refusal::Code(hr)) => Outcome::Return(hr),
-        Err(Refusal::Error(error)) => error.outcome(&mut call.env()),
+        Ok(hr) | Err(Refusal::Code(hr)) => ServiceOutcome::Return(hr),
+        Err(Refusal::Error(error)) => {
+            error.service_outcome(&mut call.env(), "dsound.dll!DirectSoundFullDuplexCreate")
+        }
     }
 }
 
-fn enumerate(call: &mut Call<'_>, wide: bool, (callback, context): (u64, u64)) -> Outcome {
+fn enumerate(call: &mut Call<'_>, wide: bool, (callback, context): (u64, u64)) -> ServiceOutcome {
     if call
         .range(GuestPtr64::<u8>::new(callback), 1, Access::Execute)
         .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let available = call
         .env()
@@ -1078,7 +1011,7 @@ fn enumerate(call: &mut Call<'_>, wide: bool, (callback, context): (u64, u64)) -
         .try_get::<Sound>()
         .is_some_and(|sound| sound.enabled);
     if !available {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             &mut call.env(),
             if wide {
                 "DirectSoundEnumerateW"
@@ -1087,7 +1020,7 @@ fn enumerate(call: &mut Call<'_>, wide: bool, (callback, context): (u64, u64)) -
             },
             "DirectSound audio is unavailable; no playback devices are enumerated",
         );
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     enumerate_next(call, callback, context, wide, 0, 1)
 }
@@ -1099,9 +1032,9 @@ fn enumerate_next(
     wide: bool,
     delivered: usize,
     keep_going: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     if keep_going == 0 || delivered == 2 {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     let (guid, description, module) = match delivered {
         0 => (None, "Primary Sound Driver", ""),
@@ -1121,10 +1054,10 @@ fn enumerate_next(
         .checked_sub(bytes.len() as u64 + 16)
         .map(|sp| sp & !15)
     else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return ServiceOutcome::Return(OUT_OF_MEMORY);
     };
     if call.write_bytes(GuestPtr64::new(scratch), &bytes).is_err() {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return ServiceOutcome::Return(OUT_OF_MEMORY);
     }
     let guid_ptr = guid.map_or(0, |_| scratch);
     let desc_ptr = scratch + desc_offset;
@@ -1142,28 +1075,28 @@ fn enumerate_next(
 fn get_device_id(
     call: &mut Call<'_>,
     (src, dest): (GuestPtr64<[u8; 16]>, GuestPtr64<[u8; 16]>),
-) -> Outcome {
+) -> ServiceOutcome {
     let installed = call.env().ext.try_get::<Sound>().is_some();
     if !installed {
-        return Outcome::Return(NO_DRIVER);
+        return ServiceOutcome::Return(NO_DRIVER);
     }
     if src.is_null() || dest.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(guid) = call.read(src) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call.check(dest, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let enabled = call.env().ext.get::<Sound>().enabled;
     if !enabled || !enumeration::playback(&guid) {
-        return Outcome::Return(NO_DRIVER);
+        return ServiceOutcome::Return(NO_DRIVER);
     }
     if call.write(dest, enumeration::PLAYBACK_DEVICE).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn set_fx(
@@ -1174,14 +1107,14 @@ fn set_fx(
         GuestPtr64<EffectDesc64>,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let (rate, deferred) = effects::check_set_fx(&call.env(), this.0)?;
         if (count == 0) != descriptions.is_null() || (count == 0 && !results.is_null()) {
             return Ok(INVALID);
         }
         if count > MAX_FX_DESCRIPTORS {
-            adv_abi::warn_unavailable(
+            adv_abi::warn_unavailable_service(
                 &mut call.env(),
                 "dsound.dll!IDirectSoundBuffer8::SetFX",
                 "effect descriptor count exceeds the bounded 64-effect profile; no chain was changed",
@@ -1225,7 +1158,7 @@ fn get_object_in_path(
         GuestPtr64<[u8; 16]>,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         effects::check_fx_buffer(&call.env(), this.0)?;
         if class.is_null() || iid.is_null() || out.is_null() {
@@ -1244,7 +1177,10 @@ fn get_object_in_path(
     })
 }
 
-fn effect_get_all(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn effect_get_all(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Effect) {
             return Ok(INVALID);
@@ -1258,7 +1194,10 @@ fn effect_get_all(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)
     })
 }
 
-fn effect_set_all(call: &mut Call<'_>, (this, data): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn effect_set_all(
+    call: &mut Call<'_>,
+    (this, data): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Effect) {
             return Ok(INVALID);
@@ -1272,11 +1211,11 @@ fn effect_set_all(call: &mut Call<'_>, (this, data): (Interface, GuestPtr64<u32>
     })
 }
 
-fn listener_state(e: &Env<'_>, this: Interface) -> Result<Listener, u32> {
+fn listener_state(e: &ServiceEnv<'_>, this: Interface) -> Result<Listener, u32> {
     let parent = spatial_parent(e, this)?;
     let com = e.ext.get::<Sound>().com;
     let primary = com
-        .get::<Object>(&e.sys.objects, parent.into())
+        .get::<Object>(&e.services.objects, parent.into())
         .and_then(|object| object.buffer.as_ref())
         .is_some_and(|buffer| buffer.flags & 1 != 0);
     if !primary {
@@ -1285,14 +1224,14 @@ fn listener_state(e: &Env<'_>, this: Interface) -> Result<Listener, u32> {
     Ok(e.ext.get::<Sound>().listener.applied)
 }
 
-fn source_state(e: &Env<'_>, this: Interface) -> Result<(ComIdentity<Object>, Source), u32> {
+fn source_state(e: &ServiceEnv<'_>, this: Interface) -> Result<(ComIdentity<Object>, Source), u32> {
     let parent = spatial_parent(e, this)?;
     let com = e.ext.get::<Sound>().com;
     let id = com
-        .identity::<Object>(&e.sys.objects, parent.into())
+        .identity::<Object>(&e.services.objects, parent.into())
         .ok_or(INVALID)?;
     let buffer = com
-        .get_identity(&e.sys.objects, id)
+        .get_identity(&e.services.objects, id)
         .and_then(|object| object.buffer.as_ref())
         .ok_or(INVALID)?;
     if buffer.flags & 1 != 0 {
@@ -1302,7 +1241,10 @@ fn source_state(e: &Env<'_>, this: Interface) -> Result<(ComIdentity<Object>, So
     Ok((id, source))
 }
 
-fn listener_get_all(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn listener_get_all(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     answer(call, |call| {
         let listener = listener_state(&call.env(), this)?;
         if out.is_null() || call.read(out).ok() != Some(spatial::PARAMETERS) {
@@ -1318,7 +1260,7 @@ fn listener_get_float(
     call: &mut Call<'_>,
     pick: fn(Listener) -> f32,
     (this, out): (Interface, GuestPtr64<f32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let listener = listener_state(&call.env(), this)?;
         if out.is_null() {
@@ -1333,7 +1275,7 @@ fn listener_get_vector(
     call: &mut Call<'_>,
     pick: fn(Listener) -> Vector,
     (this, out): (Interface, GuestPtr64<[f32; 3]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let listener = listener_state(&call.env(), this)?;
         if out.is_null() {
@@ -1347,7 +1289,7 @@ fn listener_get_vector(
 fn listener_get_orientation(
     call: &mut Call<'_>,
     (this, front, top): (Interface, GuestPtr64<[f32; 3]>, GuestPtr64<[f32; 3]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let listener = listener_state(&call.env(), this)?;
         if front.is_null() || top.is_null() {
@@ -1362,7 +1304,7 @@ fn listener_get_orientation(
 fn listener_set_all(
     call: &mut Call<'_>,
     (this, data, apply): (Interface, GuestPtr64<[u32; 16]>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         listener_state(&call.env(), this)?;
         if apply > spatial::DEFERRED || data.is_null() {
@@ -1380,7 +1322,10 @@ fn listener_set_all(
     })
 }
 
-fn source_get_all(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn source_get_all(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     answer(call, |call| {
         let (_, source) = source_state(&call.env(), this)?;
         if out.is_null() || call.read(out).ok() != Some(spatial::PARAMETERS) {
@@ -1395,7 +1340,7 @@ fn source_get_all(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)
 fn source_get_cone_angles(
     call: &mut Call<'_>,
     (this, inside, outside): (Interface, GuestPtr64<u32>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let (_, source) = source_state(&call.env(), this)?;
         if inside.is_null() || outside.is_null() {
@@ -1411,7 +1356,7 @@ fn source_get_vector(
     call: &mut Call<'_>,
     pick: fn(Source) -> Vector,
     (this, out): (Interface, GuestPtr64<[f32; 3]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let (_, source) = source_state(&call.env(), this)?;
         if out.is_null() {
@@ -1425,7 +1370,7 @@ fn source_get_vector(
 fn source_get_cone_outside_volume(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<i32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let (_, source) = source_state(&call.env(), this)?;
         if out.is_null() {
@@ -1440,7 +1385,7 @@ fn source_get_float(
     call: &mut Call<'_>,
     pick: fn(Source) -> f32,
     (this, out): (Interface, GuestPtr64<f32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let (_, source) = source_state(&call.env(), this)?;
         if out.is_null() {
@@ -1451,7 +1396,10 @@ fn source_get_float(
     })
 }
 
-fn source_get_mode(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn source_get_mode(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     answer(call, |call| {
         let (_, source) = source_state(&call.env(), this)?;
         if out.is_null() {
@@ -1465,7 +1413,7 @@ fn source_get_mode(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>
 fn source_set_all(
     call: &mut Call<'_>,
     (this, data, apply): (Interface, GuestPtr64<[u32; 16]>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         let (id, current) = source_state(&call.env(), this)?;
         if apply > spatial::DEFERRED || data.is_null() {
@@ -1488,7 +1436,7 @@ fn source_set_all(
 fn capture_create_buffer(
     call: &mut Call<'_>,
     (this, desc, out, outer): (Interface, GuestPtr64<u8>, Output, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Capture) {
             return Ok(INVALID);
@@ -1504,7 +1452,10 @@ fn capture_create_buffer(
     })
 }
 
-fn capture_get_caps(call: &mut Call<'_>, (this, _caps): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn capture_get_caps(
+    call: &mut Call<'_>,
+    (this, _caps): (Interface, GuestPtr64<u8>),
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Capture) {
             return Ok(INVALID);
@@ -1516,7 +1467,7 @@ fn capture_get_caps(call: &mut Call<'_>, (this, _caps): (Interface, GuestPtr64<u
 fn capture_initialize(
     call: &mut Call<'_>,
     (this, _guid): (Interface, GuestPtr64<[u8; 16]>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Capture) {
             return Ok(INVALID);
@@ -1539,7 +1490,7 @@ fn duplex_initialize(
         Output,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Duplex) {
             return Ok(INVALID);
@@ -1566,7 +1517,7 @@ fn property_get(
         u32,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Properties) {
             return Ok(INVALID);
@@ -1587,7 +1538,7 @@ fn property_set(
         GuestPtr64<u8>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Properties) {
             return Ok(INVALID);
@@ -1599,7 +1550,7 @@ fn property_set(
 fn property_query_support(
     call: &mut Call<'_>,
     (this, _set, _id, _support): (Interface, GuestPtr64<[u8; 16]>, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     answer(call, |call| {
         if !matches!(role(&call.env(), this.0)?, Kind::Properties) {
             return Ok(INVALID);

@@ -92,17 +92,17 @@ struct Binding {
 
 /// Only live, canonical pointers belonging to this device enter its table.
 pub(super) fn register_binding(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     owner: Id,
     id: Id,
     pointer: u32,
     kind: BindingKind,
 ) {
-    let Some(refs) = com(env).share_bindings(&mut env.sys.objects, id) else {
+    let Some(refs) = com(env).share_bindings(&mut env.services.objects, id) else {
         return;
     };
     let clean = kind != BindingKind::Texture || resources::is_texture_clean(env, pointer);
-    if let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, owner) {
+    if let Some(Payload::Device(device)) = com(env).get_identity(&env.services.objects, owner) {
         device.hot.borrow_mut().bindings.insert(
             id,
             Binding {
@@ -373,6 +373,10 @@ pub(super) fn body_services(
     ext: &adv_machine::Ext,
     services: &mut adv_cpu::body::Services,
 ) {
+    body_services_ext(ext, services);
+}
+
+pub(crate) fn body_services_ext(ext: &adv_machine::Ext, services: &mut adv_cpu::body::Services) {
     if let Some(state) = ext.try_get::<State>() {
         services.d3d9_state = Rc::as_ptr(&state.shared).cast();
     }

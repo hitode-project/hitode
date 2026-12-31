@@ -10,15 +10,13 @@ use super::{
     front::{State, enumeration, extras, modes, palette},
     surface_version,
 };
-use crate::win64::{
-    Call, Entry, Interface, Loan, SURFACES, entries, handle, holds_surfaces, in_storage,
-    keep_pixels, lend, mapped, reclaim, retain_surfaces, wide_handle, with_call, with_storage,
-};
+use crate::win64::{Call, Entry, Interface, entries, handle, wide_handle};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_abi::types::DDDEVICEIDENTIFIER2;
-use adv_abi::{Env, Outcome};
+use adv_cpu::GuestMemExt;
 use adv_cpu::amd64::Access;
 use adv_device::surface::{Rect, SurfaceStore};
+use adv_machine::{CallAbi, ServiceEnv, ServiceOutcome};
 use std::collections::BTreeMap;
 
 type Output = GuestPtr64<u64>;
@@ -197,12 +195,14 @@ mod palette_entries {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: receiver validation, pixel loans, and private-release draining
+// Helpers: receiver validation and private-release draining
 // ---------------------------------------------------------------------------
 
-fn object_info(env: &Env<'_>, this: Interface) -> Option<(Kind, u8, bool, u64)> {
+fn object_info(env: &ServiceEnv<'_>, this: Interface) -> Option<(Kind, u8, bool, u64)> {
     let draw = &env.ext.try_get::<State>()?.draw;
-    let obj = draw.com?.get::<ComState>(&env.sys.objects, this.0.into())?;
+    let obj = draw
+        .com?
+        .get::<ComState>(&env.services.objects, this.0.into())?;
     Some((
         obj.kind,
         obj.version(this.0),
@@ -211,7 +211,11 @@ fn object_info(env: &Env<'_>, this: Interface) -> Option<(Kind, u8, bool, u64)> 
     ))
 }
 
-fn require_device(env: &Env<'_>, this: Interface, need_init: bool) -> Result<(u8, u64), u32> {
+fn require_device(
+    env: &ServiceEnv<'_>,
+    this: Interface,
+    need_init: bool,
+) -> Result<(u8, u64), u32> {
     let Some((Kind::Device, version, initialized, device_id)) = object_info(env, this) else {
         return Err(INVALID_OBJECT);
     };
@@ -221,133 +225,94 @@ fn require_device(env: &Env<'_>, this: Interface, need_init: bool) -> Result<(u8
     Ok((version, device_id))
 }
 
-fn require_surface(env: &Env<'_>, this: Interface) -> Result<(u32, u8), u32> {
+fn require_surface(env: &ServiceEnv<'_>, this: Interface) -> Result<(u32, u8), u32> {
     let Some((Kind::Surface(sid), version, _, _)) = object_info(env, this) else {
         return Err(INVALID_OBJECT);
     };
     Ok((sid, version))
 }
 
-fn require_clipper(env: &Env<'_>, this: Interface) -> Result<(), u32> {
+fn require_clipper(env: &ServiceEnv<'_>, this: Interface) -> Result<(), u32> {
     match object_info(env, this) {
         Some((Kind::Clipper, _, _, _)) => Ok(()),
         _ => Err(INVALID_OBJECT),
     }
 }
 
-fn locked_loan(env: &Env<'_>, this: u32) -> Option<(u32, Loan)> {
-    let draw = &env.ext.get::<State>().draw;
-    let id = draw.surface_id(&env.sys.objects, this)?;
-    let surface = env.ext.get::<SurfaceStore>().get(id)?;
-    let (area, readonly) = surface.locked?;
-    let row = surface.format.row_bytes(area.w);
-    let loan = Loan {
-        owner: SURFACES,
-        at: surface.row(area.x, area.y) as u32,
-        length: area.h.checked_sub(1)? * surface.pitch + row,
-        read: true,
-        written: !readonly,
-    };
-    Some((id, loan))
+fn release_com_cleanup(env: &mut ServiceEnv<'_>, ptr: u32) {
+    {
+        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+        state
+            .draw
+            .release_com(&mut env.services.objects, store, ptr);
+    }
+    front::leave_win64(env);
 }
 
-fn forget_unused(env: &mut Env<'_>) {
-    if !holds_surfaces(env.ext) {
-        return;
-    }
-    let Some(state) = env.ext.try_get::<State>() else {
-        return;
-    };
-    let Some(store) = env.ext.try_get::<SurfaceStore>() else {
-        return;
-    };
-    let mut used = Vec::new();
-    let mut locked = Vec::new();
-    let ids = state.draw.surface_objects.keys();
-    for surface in ids.filter_map(|&id| store.get(id)) {
-        let start = surface.row(0, 0) as u32;
-        let area = start..=start.saturating_add(surface.pitch * surface.height);
-        if surface.locked.is_some() {
-            locked.push(area.clone());
-        }
-        used.push(area);
-    }
-    let within = |areas: &[std::ops::RangeInclusive<u32>], at: u32| {
-        areas.iter().any(|area| area.contains(&at))
-    };
-    retain_surfaces(
-        env.ext,
-        |pixels| within(&used, pixels),
-        |at| within(&locked, at),
-    );
-}
-
-fn finish_private_releases64(call: &mut Call<'_>, outcome: Outcome) -> Outcome {
+fn finish_private_releases64(env: &mut ServiceEnv<'_>, outcome: ServiceOutcome) -> ServiceOutcome {
     loop {
-        let dc = call
-            .env()
+        let dc = env
             .ext
             .try_get_mut::<State>()
             .and_then(|s| s.draw.discarded_dcs.pop());
         let Some(dc) = dc else {
             break;
         };
-        let env = &mut call.env();
         (env.ext.get::<State>().provider.dc.discard)(env, dc);
     }
     match outcome {
-        Outcome::Call {
+        ServiceOutcome::Call {
             target,
+            abi,
             args,
             then,
-            stack,
-            unwindable,
-        } => Outcome::Call {
+        } => ServiceOutcome::Call {
             target,
+            abi,
             args,
-            stack,
-            unwindable,
             then: Box::new(move |env, resume| {
                 let outcome = then(env, resume);
-                with_call(env, move |call| finish_private_releases64(call, outcome))
+                finish_private_releases64(env, outcome)
             }),
         },
-        Outcome::Block {
+        ServiceOutcome::Block {
             wait,
             then,
             allow_time_skip,
-        } => Outcome::Block {
+        } => ServiceOutcome::Block {
             wait,
             allow_time_skip,
             then: Box::new(move |env, resume| {
                 let outcome = then(env, resume);
-                with_call(env, move |call| finish_private_releases64(call, outcome))
+                finish_private_releases64(env, outcome)
             }),
         },
-        Outcome::Defer { then } => Outcome::defer(move |env| {
+        ServiceOutcome::Defer { then } => ServiceOutcome::defer(move |env| {
             let outcome = then(env);
-            with_call(env, move |call| finish_private_releases64(call, outcome))
+            finish_private_releases64(env, outcome)
         }),
         outcome => {
-            let pointer = call
-                .env()
+            let pointer = env
                 .ext
                 .try_get_mut::<State>()
                 .and_then(|s| s.draw.private_releases.pop());
             let Some(pointer) = pointer else {
-                forget_unused(&mut call.env());
                 return outcome;
             };
-            let code = call
-                .read(GuestPtr64::<u64>::new(pointer))
+            let code = env
+                .vm
+                .mem()
+                .read_u64(pointer)
                 .ok()
                 .filter(|&vt| vt != 0)
-                .and_then(|vt| call.read(GuestPtr64::<u64>::new(vt.wrapping_add(16))).ok());
+                .and_then(|vt| env.vm.mem().read_u64(vt.wrapping_add(16)).ok());
             match code {
-                Some(code) => call.enter_guest_at(code, None, &[pointer], move |call, _| {
-                    finish_private_releases64(call, outcome)
-                }),
-                None => finish_private_releases64(call, outcome),
+                Some(code) => {
+                    ServiceOutcome::call(code, CallAbi::Windows, [pointer], move |env, _| {
+                        finish_private_releases64(env, outcome)
+                    })
+                }
+                None => finish_private_releases64(env, outcome),
             }
         }
     }
@@ -402,86 +367,85 @@ fn dd_create_common(
     iid: Option<GuestPtr64<[u8; 16]>>,
     outer: u64,
     version: u8,
-) -> Outcome {
+) -> ServiceOutcome {
     if outer != 0 {
-        return Outcome::Return(NO_AGGREGATION);
+        return ServiceOutcome::Return(NO_AGGREGATION);
     }
     if out.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if let Some(iid) = iid
         && (iid.is_null() || call.read(iid).ok() != Some(IID_DDRAW7))
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if !matches!(guid, 0..=2) {
         let Ok(selector) = call.read(GuestPtr64::<[u8; 16]>::new(guid)) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         if selector != [0; 16] {
-            return Outcome::Return(INVALID_DIRECTDRAW_GUID);
+            return ServiceOutcome::Return(INVALID_DIRECTDRAW_GUID);
         }
     }
-    let created = with_storage(call, |env| {
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state.draw.create_device_op(objects, store, version, mem)
-        })
+    let created = front::run_decoded(&mut call.env(), None, |state, store, objects, mem| {
+        state.draw.create_device_op(objects, store, version, mem)
     });
     match created {
         Ok((Ok(ptr), completed)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            finish_private_releases64(call, completed.unwrap_or(Outcome::Return(0)))
+            finish_private_releases64(
+                &mut call.env(),
+                completed.unwrap_or(ServiceOutcome::Return(0)),
+            )
         }
-        Ok((Err(hr), _)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "DirectDrawCreate"),
     }
 }
 
-fn dd_create(call: &mut Call<'_>, (guid, out, outer): (u64, Output, u64)) -> Outcome {
+fn dd_create(call: &mut Call<'_>, (guid, out, outer): (u64, Output, u64)) -> ServiceOutcome {
     dd_create_common(call, guid, out, None, outer, 1)
 }
 
 fn dd_create_ex(
     call: &mut Call<'_>,
     (guid, out, iid, outer): (u64, Output, GuestPtr64<[u8; 16]>, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     dd_create_common(call, guid, out, Some(iid), outer, 7)
 }
 
-fn dd_create_clipper(call: &mut Call<'_>, (flags, out, outer): (u32, Output, u64)) -> Outcome {
+fn dd_create_clipper(
+    call: &mut Call<'_>,
+    (flags, out, outer): (u32, Output, u64),
+) -> ServiceOutcome {
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if flags != 0 || outer != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let created = with_storage(call, |env| {
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state.draw.create_clipper_op(objects, store, mem)
-        })
+    let created = front::run_decoded(&mut call.env(), None, |state, store, objects, mem| {
+        state.draw.create_clipper_op(objects, store, mem)
     });
     match created {
         Ok((Ok(ptr), completed)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            finish_private_releases64(call, completed.unwrap_or(Outcome::Return(0)))
+            finish_private_releases64(
+                &mut call.env(),
+                completed.unwrap_or(ServiceOutcome::Return(0)),
+            )
         }
-        Ok((Err(hr), _)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "DirectDrawCreateClipper"),
     }
 }
 
@@ -491,13 +455,13 @@ fn enumerate_devices(
     context: u64,
     wide: bool,
     extended: bool,
-) -> Outcome {
+) -> ServiceOutcome {
     if callback == 0
         || call
             .range(GuestPtr64::<u8>::new(callback), 1, Access::Execute)
             .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let encode = |text: &str| -> Vec<u8> {
         if wide {
@@ -513,7 +477,7 @@ fn enumerate_devices(
     let driver = encode(enumeration::DRIVER);
     let total = (description.len() + driver.len()) as u64;
     let Some(scratch) = call.rsp().checked_sub(total).map(|p| p & !15) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let desc_at = scratch;
     let drv_at = scratch + description.len() as u64;
@@ -522,16 +486,22 @@ fn enumerate_devices(
         .is_err()
         || call.write_bytes(GuestPtr64::new(drv_at), &driver).is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let mut args = vec![0u64, desc_at, drv_at, context];
     if extended {
         args.push(0);
     }
-    call.enter_guest_at(callback, Some(scratch), &args, |_, _| Outcome::Return(0))
+    call.enter_guest_at(callback, Some(scratch), &args, |_, _| {
+        ServiceOutcome::Return(0)
+    })
 }
 
-fn dd_enumerate(call: &mut Call<'_>, wide: bool, (callback, context): (u64, u64)) -> Outcome {
+fn dd_enumerate(
+    call: &mut Call<'_>,
+    wide: bool,
+    (callback, context): (u64, u64),
+) -> ServiceOutcome {
     enumerate_devices(call, callback, context, wide, false)
 }
 
@@ -539,9 +509,9 @@ fn dd_enumerate_ex(
     call: &mut Call<'_>,
     wide: bool,
     (callback, context, flags): (u64, u64, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if flags & !0x7 != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     enumerate_devices(call, callback, context, wide, true)
 }
@@ -549,31 +519,28 @@ fn dd_enumerate_ex(
 fn get_surface_from_dc_export(
     call: &mut Call<'_>,
     (hdc, out_surface, out_driver_dc): (Handle64, Output, GuestPtr64<Handle64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if check_out_writable(call, out_surface).is_err()
         || call.write(out_surface, 0).is_err()
         || out_driver_dc.is_null()
         || call.write(out_driver_dc, Handle64(0)).is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let dc = handle(hdc);
-    let found = with_storage(call, |env| extras::leased_surface_ptr(env, dc, 1));
+    let found = extras::leased_surface_ptr(&mut call.env(), dc, 1);
     match found {
         Ok(Ok(ptr)) => {
             if call.write(out_surface, u64::from(ptr)).is_err()
                 || call.write(out_driver_dc, wide_handle(dc)).is_err()
             {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Ok(Err(hr)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok(Err(hr)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "GetSurfaceFromDC"),
     }
 }
 
@@ -587,91 +554,95 @@ fn com_query(
     iid: GuestPtr64<[u8; 16]>,
     out: Output,
     check_kind: fn(Kind) -> bool,
-) -> Outcome {
+) -> ServiceOutcome {
     let valid = object_info(&call.env(), this).is_some_and(|(k, ..)| check_kind(k));
     if !valid {
-        return Outcome::Return(INVALID_OBJECT);
+        return ServiceOutcome::Return(INVALID_OBJECT);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if iid.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(iid) = call.read(iid) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let result = {
         let env = &mut call.env();
         let draw = &mut env.ext.get_mut::<State>().draw;
-        draw.query_op(&mut env.sys.objects, this.0, iid)
+        draw.query_op(&mut env.services.objects, this.0, iid)
     };
     match result {
         Ok(ptr) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Err(hr) => Outcome::Return(hr),
+        Err(hr) => ServiceOutcome::Return(hr),
     }
 }
 
-fn com_add_ref(call: &mut Call<'_>, this: Interface, check_kind: fn(Kind) -> bool) -> Outcome {
+fn com_add_ref(
+    call: &mut Call<'_>,
+    this: Interface,
+    check_kind: fn(Kind) -> bool,
+) -> ServiceOutcome {
     let env = &mut call.env();
     if !object_info(env, this).is_some_and(|(k, ..)| check_kind(k)) {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     let count = env
         .ext
         .get::<State>()
         .draw
         .com
-        .and_then(|com| com.add_ref::<ComState>(&mut env.sys.objects, this.0.into()))
+        .and_then(|com| com.add_ref::<ComState>(&mut env.services.objects, this.0.into()))
         .unwrap_or(0);
-    Outcome::Return(count)
+    ServiceOutcome::Return(count)
 }
 
-fn com_release(call: &mut Call<'_>, this: Interface, check_kind: fn(Kind) -> bool) -> Outcome {
+fn com_release(
+    call: &mut Call<'_>,
+    this: Interface,
+    check_kind: fn(Kind) -> bool,
+) -> ServiceOutcome {
     let is_device = check_kind(Kind::Device);
     let device_modern = {
         let env = &call.env();
         if !object_info(env, this).is_some_and(|(k, ..)| check_kind(k)) {
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         }
         if is_device {
             env.ext
                 .get::<State>()
                 .draw
                 .com
-                .and_then(|com| com.get::<ComState>(&env.sys.objects, this.0.into()))
+                .and_then(|com| com.get::<ComState>(&env.services.objects, this.0.into()))
                 .filter(|o| matches!(o.kind, Kind::Device))
                 .map(|o| o.modern)
         } else {
             None
         }
     };
-    let outcome = in_storage(call, |env| {
-        let res = front::run_decoded(env, None, |state, store, objects, _| {
-            Ok(state.draw.release_com(objects, store, this.0))
-        });
-        match res {
-            Ok((refs, _)) => {
-                if let Some(device) = device_modern
-                    && refs == 0
-                {
-                    State::clear_released_device(env, device);
-                }
-                Outcome::Return(refs)
-            }
-            Err(error) => error.outcome(env),
-        }
+    let env = &mut call.env();
+    let res = front::run_decoded(env, None, |state, store, objects, _| {
+        Ok(state.draw.release_com(objects, store, this.0))
     });
-    finish_private_releases64(call, outcome)
+    let outcome = match res {
+        Ok((refs, _)) => {
+            if let Some(device) = device_modern
+                && refs == 0
+            {
+                State::clear_released_device(env.ext, device);
+            }
+            ServiceOutcome::Return(refs)
+        }
+        Err(error) => error.service_outcome(env, "DirectDraw::Release"),
+    };
+    finish_private_releases64(env, outcome)
 }
 
 // ---------------------------------------------------------------------------
@@ -681,416 +652,403 @@ fn com_release(call: &mut Call<'_>, this: Interface, check_kind: fn(Kind) -> boo
 fn dd_query(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<[u8; 16]>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     com_query(call, this, iid, out, |k| matches!(k, Kind::Device))
 }
 
-fn dd_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn dd_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     com_add_ref(call, this, |k| matches!(k, Kind::Device))
 }
 
-fn dd_release(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn dd_release(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     com_release(call, this, |k| matches!(k, Kind::Device))
 }
 
-fn dd_simple(call: &mut Call<'_>, id: u32, (this,): (Interface,)) -> Outcome {
+fn dd_simple(call: &mut Call<'_>, id: u32, (this,): (Interface,)) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| front::call(env, id, &[this.0]));
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, id, &[this.0]);
+    finish_private_releases64(env, outcome)
 }
 
-fn dd_initialize(call: &mut Call<'_>, (this, guid): (Interface, u64)) -> Outcome {
+fn dd_initialize(call: &mut Call<'_>, (this, guid): (Interface, u64)) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, false) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if !matches!(guid, 0..=2)
         && call
             .range(GuestPtr64::<u8>::new(guid), 16, Access::Read)
             .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let word = if guid == 0 { 0 } else { 1 };
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::INITIALIZE, &[this.0, word])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::INITIALIZE, &[this.0, word]);
+    finish_private_releases64(env, outcome)
 }
 
 fn dd_set_cooperative_level(
     call: &mut Call<'_>,
     (this, hwnd, flags): (Interface, Handle64, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::COOPERATIVE, &[this.0, handle(hwnd), flags])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::COOPERATIVE, &[this.0, handle(hwnd), flags]);
+    finish_private_releases64(env, outcome)
 }
 
 fn dd_set_display_mode(
     call: &mut Call<'_>,
     (this, w, h, bpp, refresh, flags): (Interface, u32, u32, u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::DISPLAY_MODE, &[this.0, w, h, bpp, refresh, flags])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::DISPLAY_MODE, &[this.0, w, h, bpp, refresh, flags]);
+    finish_private_releases64(env, outcome)
 }
 
 fn dd_set_display_mode_old(
     call: &mut Call<'_>,
     (this, w, h, bpp): (Interface, u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::DISPLAY_MODE_OLD, &[this.0, w, h, bpp])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::DISPLAY_MODE_OLD, &[this.0, w, h, bpp]);
+    finish_private_releases64(env, outcome)
 }
 
 fn dd_create_clipper_method(
     call: &mut Call<'_>,
     (this, flags, out, outer): (Interface, u32, Output, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if flags != 0 || outer != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let created = with_storage(call, |env| {
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state.draw.create_clipper_op(objects, store, mem)
-        })
+    let created = front::run_decoded(&mut call.env(), None, |state, store, objects, mem| {
+        state.draw.create_clipper_op(objects, store, mem)
     });
     match created {
         Ok((Ok(ptr), completed)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            finish_private_releases64(call, completed.unwrap_or(Outcome::Return(0)))
+            finish_private_releases64(
+                &mut call.env(),
+                completed.unwrap_or(ServiceOutcome::Return(0)),
+            )
         }
-        Ok((Err(hr), _)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "DirectDrawCreateClipper"),
     }
 }
 
 fn dd_create_palette(
     call: &mut Call<'_>,
     (this, flags, entries_ptr, out, outer): (Interface, u32, GuestPtr64<u8>, Output, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let has_palette = call.env().ext.get::<State>().draw.palette_table != 0;
     if !has_palette {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             &mut call.env(),
             "IDirectDraw7::CreatePalette",
             "DirectDraw palette objects are unsupported",
         );
-        return Outcome::Return(UNSUPPORTED);
+        return ServiceOutcome::Return(UNSUPPORTED);
     }
     if outer != 0 {
-        return Outcome::Return(NO_AGGREGATION);
+        return ServiceOutcome::Return(NO_AGGREGATION);
     }
     if entries_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let mut raw = [0u8; 1024];
     if call.read_bytes(entries_ptr, &mut raw).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let entries: [[u8; 4]; 256] = bytemuck::pod_read_unaligned(&raw);
-    let created = with_storage(call, |env| {
-        palette::create_palette_op(env, this.0, flags, entries, false)
-    });
+    let created = palette::create_palette_op(&mut call.env(), this.0, flags, entries, false);
     match created {
         Ok(Ok(ptr)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
+                let env = &mut call.env();
+                {
                     let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    palette::release(&state.draw, &mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                    palette::release(&mut state.draw, &mut env.services.objects, store, ptr);
+                }
+                front::leave_win64(env);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Ok(Err(hr)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok(Err(hr)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::CreatePalette"),
     }
 }
 
 fn dd_create_surface(
     call: &mut Call<'_>,
     (this, desc_ptr, out, outer): (Interface, GuestPtr64<u8>, Output, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     let (version, _) = match require_device(&call.env(), this, true) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let expected = if version < 4 { 120 } else { 136 };
     let Ok(raw) = read_desc64(call, desc_ptr, expected) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let mut d = creation::Described::parse64(&raw);
+    let d = creation::Described::parse64(&raw);
     if d.flags & creation::DDSD_LPSURFACE != 0 && d.memory != 0 {
         let Some(bytes) = u64::from(d.pitch).checked_mul(u64::from(d.height)) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         if bytes != 0 {
             let Ok(len) = usize::try_from(bytes) else {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             };
             if call
                 .range(GuestPtr64::<u8>::new(d.memory), len, Access::Write)
                 .is_err()
             {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
-            let narrow = keep_pixels(call.env().ext, d.memory, bytes);
-            if narrow == u32::MAX {
-                return Outcome::Return(INVALID);
-            }
-            d.memory = u64::from(narrow);
         }
     }
-    let created = with_storage(call, |env| {
+    let created = {
+        let env = &mut call.env();
         if let Err(hr) = front::reserve_surface_desc(env, &d) {
-            return Ok((Err(hr), None));
+            Ok((Err(hr), None))
+        } else {
+            front::run_decoded(env, None, |state, store, objects, mem| {
+                state
+                    .draw
+                    .create_surface_op(objects, store, this.0, d, outer != 0, mem)
+            })
         }
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state
-                .draw
-                .create_surface_op(objects, store, this.0, d, outer != 0, mem)
-        })
-    });
+    };
     match created {
         Ok((Ok(ptr), completed)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            finish_private_releases64(call, completed.unwrap_or(Outcome::Return(0)))
+            finish_private_releases64(
+                &mut call.env(),
+                completed.unwrap_or(ServiceOutcome::Return(0)),
+            )
         }
-        Ok((Err(hr), _)) => {
-            forget_unused(&mut call.env());
-            Outcome::Return(hr)
-        }
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::CreateSurface"),
     }
 }
 
 fn dd_duplicate_surface(
     call: &mut Call<'_>,
     (this, source, out): (Interface, Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let dup = with_storage(call, |env| {
+    let dup = {
+        let env = &mut call.env();
         if let Err(hr) = front::reserve_arena(env, 4096) {
-            return Ok((Err(hr), None));
+            Ok((Err(hr), None))
+        } else {
+            front::run_decoded(env, None, |state, store, objects, mem| {
+                state
+                    .draw
+                    .duplicate_surface_op(objects, store, this.0, source.0, mem)
+            })
         }
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state
-                .draw
-                .duplicate_surface_op(objects, store, this.0, source.0, mem)
-        })
-    });
+    };
     match dup {
         Ok((Ok(ptr), completed)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            finish_private_releases64(call, completed.unwrap_or(Outcome::Return(0)))
+            finish_private_releases64(
+                &mut call.env(),
+                completed.unwrap_or(ServiceOutcome::Return(0)),
+            )
         }
-        Ok((Err(hr), _)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::DuplicateSurface"),
     }
 }
 
 fn dd_get_caps(
     call: &mut Call<'_>,
     (this, hal, hel): (Interface, GuestPtr64<u8>, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     for ptr in [hal, hel] {
         if ptr.is_null() {
             continue;
         }
         let Ok(len) = call.read(ptr.cast::<u32>()) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         if !(4..=380).contains(&len) {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let caps = super::DirectDraw::caps_bytes(len);
         if call.write_bytes(ptr, &caps).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn dd_get_display_mode(
     call: &mut Call<'_>,
     (this, desc_ptr): (Interface, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let Ok(len) = read_any_desc64_size(call, desc_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call.range(desc_ptr, len as usize, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let bytes = with_storage(call, |env| {
-        front::run_decoded(env, None, |state, store, _, mem| {
-            state.draw.get_display_mode_wide(store, len, mem)
-        })
+    let bytes = front::run_decoded(&mut call.env(), None, |state, store, _, mem| {
+        state.draw.get_display_mode_wide(store, len, mem)
     });
     match bytes {
         Ok((bytes, _)) => {
-            Outcome::Return(call.write_bytes(desc_ptr, &bytes).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(call.write_bytes(desc_ptr, &bytes).map_or(INVALID, |()| 0))
         }
-        Err(error) => error.outcome(&mut call.env()),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::GetDisplayMode"),
     }
 }
 
 fn dd_get_fourcc_codes(
     call: &mut Call<'_>,
     (this, count, _codes): (Interface, GuestPtr64<u32>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, false) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if count.is_null() || call.write(count, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn dd_get_gdi_surface(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn dd_get_gdi_surface(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let res = with_storage(call, |env| {
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state.draw.get_gdi_surface_op(objects, store, this.0, mem)
-        })
+    let res = front::run_decoded(&mut call.env(), None, |state, store, objects, mem| {
+        state.draw.get_gdi_surface_op(objects, store, this.0, mem)
     });
     match res {
         Ok((Ok(ptr), _)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Ok((Err(hr), _)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::GetGDISurface"),
     }
 }
 
 fn dd_get_monitor_frequency(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.write(out, 60).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn dd_get_scan_line(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn dd_get_scan_line(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.check(out, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (blank, line) = match front::scanline_state(&mut call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if blank {
-        return Outcome::Return(VERTICAL_BLANK_IN_PROGRESS);
+        return ServiceOutcome::Return(VERTICAL_BLANK_IN_PROGRESS);
     }
-    Outcome::Return(call.write(out, line).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, line).map_or(INVALID, |()| 0))
 }
 
 fn dd_get_vertical_blank_status(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.check(out, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (blank, _) = match front::scanline_state(&mut call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
-    Outcome::Return(call.write(out, u32::from(blank)).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, u32::from(blank)).map_or(INVALID, |()| 0))
 }
 
 fn dd_wait_for_vertical_blank(
     call: &mut Call<'_>,
     (this, flags, _event): (Interface, u32, Handle64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, false) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     const DDWAITVB_BLOCKBEGINEVENT: u32 = 0x2;
-    Outcome::Return(if flags & DDWAITVB_BLOCKBEGINEVENT != 0 {
+    ServiceOutcome::Return(if flags & DDWAITVB_BLOCKBEGINEVENT != 0 {
         UNSUPPORTED
     } else {
         0
@@ -1100,126 +1058,121 @@ fn dd_wait_for_vertical_blank(
 fn dd_get_available_vid_mem(
     call: &mut Call<'_>,
     (this, caps, total, free): (Interface, GuestPtr64<u32>, GuestPtr64<u32>, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     const DDSCAPS_SYSTEMMEMORY: u32 = 0x800;
     let (version, _) = match require_device(&call.env(), this, true) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if caps.is_null() || (total.is_null() && free.is_null()) {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let caps_bytes = if version < 4 { 4 } else { 16 };
     if call.range(caps, caps_bytes, Access::Read).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(dw_caps) = call.read(caps) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if dw_caps & DDSCAPS_SYSTEMMEMORY != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if (!total.is_null() && call.check(total, Access::Write).is_err())
         || (!free.is_null() && call.check(free, Access::Write).is_err())
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if !total.is_null() && call.write(total, 64 * 1024 * 1024).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if !free.is_null() && call.write(free, 32 * 1024 * 1024).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn dd_get_surface_from_dc(
     call: &mut Call<'_>,
     (this, hdc, out): (Interface, Handle64, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (version, _) = match require_device(&call.env(), this, true) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
-    let found = with_storage(call, |env| {
-        extras::leased_surface_ptr(env, handle(hdc), surface_version(version))
-    });
+    let found = extras::leased_surface_ptr(&mut call.env(), handle(hdc), surface_version(version));
     match found {
         Ok(Ok(ptr)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Ok(Err(hr)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok(Err(hr)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::GetSurfaceFromDC"),
     }
 }
 
 fn dd_get_device_identifier(
     call: &mut Call<'_>,
     (this, out, flags): (Interface, GuestPtr64<DDDEVICEIDENTIFIER2>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let value = match front::device_identifier_value(&call.env(), this.0, flags) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if out.is_null() || call.write(out, value).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn dd_start_mode_test(
     call: &mut Call<'_>,
     (this, _modes, _count, _flags): (Interface, u64, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(
+    adv_abi::warn_unavailable_service(
         &mut call.env(),
         "IDirectDraw7::StartModeTest",
         "DirectDraw refresh mode testing is unsupported",
     );
-    Outcome::Return(UNSUPPORTED)
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 fn dd_evaluate_mode(
     call: &mut Call<'_>,
     (this, _flags, timeout): (Interface, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     if !timeout.is_null() {
         let _ = call.write(timeout, 0);
     }
     if let Err(hr) = require_device(&call.env(), this, true) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(
+    adv_abi::warn_unavailable_service(
         &mut call.env(),
         "IDirectDraw7::EvaluateMode",
         "DirectDraw refresh mode testing is unsupported",
     );
-    Outcome::Return(UNSUPPORTED)
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 fn dd_enum_display_modes(
     call: &mut Call<'_>,
     (this, flags, filter_ptr, context, callback): (Interface, u32, GuestPtr64<u8>, u64, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     let (version, _) = match require_device(&call.env(), this, true) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let legacy = version < 4;
     let wide_len = if legacy { 120u32 } else { 136u32 };
@@ -1229,14 +1182,14 @@ fn dd_enum_display_modes(
             .range(GuestPtr64::<u8>::new(callback), 1, Access::Execute)
             .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let filter = if filter_ptr.is_null() {
         None
     } else {
         match read_desc64(call, filter_ptr, wide_len) {
             Ok(raw) => Some(raw),
-            Err(hr) => return Outcome::Return(hr),
+            Err(hr) => return ServiceOutcome::Return(hr),
         }
     };
     let modes = {
@@ -1257,10 +1210,10 @@ fn dd_enum_display_modes(
         )
     };
     if modes.is_empty() {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     let Some(scratch) = call.rsp().checked_sub(u64::from(wide_len)).map(|p| p & !15) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call
         .range(
@@ -1270,7 +1223,7 @@ fn dd_enum_display_modes(
         )
         .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     next_mode(call, modes.into_iter(), callback, context, scratch)
 }
@@ -1281,12 +1234,12 @@ fn next_mode(
     callback: u64,
     context: u64,
     scratch: u64,
-) -> Outcome {
+) -> ServiceOutcome {
     let Some(mode) = modes.next() else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     if call.write_bytes(GuestPtr64::new(scratch), &mode).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     call.enter_guest_at(
         callback,
@@ -1294,7 +1247,7 @@ fn next_mode(
         &[scratch, context],
         move |call, returned| {
             if returned == 0 {
-                Outcome::Return(0)
+                ServiceOutcome::Return(0)
             } else {
                 next_mode(call, modes, callback, context, scratch)
             }
@@ -1305,7 +1258,7 @@ fn next_mode(
 fn dd_enum_surfaces(
     call: &mut Call<'_>,
     (this, flags, desc_ptr, context, callback): (Interface, u32, GuestPtr64<u8>, u64, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     const ALL: u32 = 0x1;
     const MATCH: u32 = 0x2;
     const NOMATCH: u32 = 0x4;
@@ -1313,7 +1266,7 @@ fn dd_enum_surfaces(
     const DOESEXIST: u32 = 0x10;
     let (version, device_id) = match require_device(&call.env(), this, true) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let legacy = version < 4;
     let wide_len = if legacy { 120u32 } else { 136u32 };
@@ -1324,7 +1277,7 @@ fn dd_enum_surfaces(
             .range(GuestPtr64::<u8>::new(callback), 1, Access::Execute)
             .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let search = flags & (CANBECREATED | DOESEXIST);
     let mode = flags & (ALL | MATCH | NOMATCH);
@@ -1332,21 +1285,21 @@ fn dd_enum_surfaces(
         || (mode != ALL && mode != MATCH && mode != NOMATCH)
         || (search == CANBECREATED && mode != MATCH)
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let filter = if mode == ALL {
         if !desc_ptr.is_null() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         None
     } else {
         let Ok(raw) = read_desc64(call, desc_ptr, wide_len) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         Some(creation::Described::parse64(&raw))
     };
     let Some(scratch) = call.rsp().checked_sub(u64::from(wide_len)).map(|p| p & !15) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call
         .range(
@@ -1356,43 +1309,45 @@ fn dd_enum_surfaces(
         )
         .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if search == CANBECREATED {
         let d = filter.unwrap();
-        let created = with_storage(call, |env| {
+        let created = {
+            let env = &mut call.env();
             if let Err(hr) = front::reserve_surface_desc(env, &d) {
-                return Ok((Err(hr), None));
+                Ok((Err(hr), None))
+            } else {
+                front::run_decoded(env, None, |state, store, objects, mem| {
+                    state
+                        .draw
+                        .create_surface_op(objects, store, this.0, d, false, mem)
+                })
             }
-            front::run_decoded(env, None, |state, store, objects, mem| {
-                state
-                    .draw
-                    .create_surface_op(objects, store, this.0, d, false, mem)
-            })
-        });
+        };
         return match created {
             Ok((Ok(pointer), _)) => {
                 let raw = {
                     let env = call.env();
                     let state = env.ext.get::<State>();
                     let store = env.ext.get::<SurfaceStore>();
-                    let Some(sid) = state.draw.surface_id(&env.sys.objects, pointer) else {
-                        return Outcome::Return(INVALID);
+                    let Some(sid) = state.draw.surface_id(&env.services.objects, pointer) else {
+                        return ServiceOutcome::Return(INVALID);
                     };
                     state.draw.describe64(store, sid, wide_len, 0)
                 };
                 if call.write_bytes(GuestPtr64::new(scratch), &raw).is_err() {
-                    return Outcome::Return(INVALID);
+                    return ServiceOutcome::Return(INVALID);
                 }
                 call.enter_guest_at(
                     callback,
                     Some(scratch),
                     &[u64::from(pointer), scratch, context],
-                    |_, _| Outcome::Return(0),
+                    |_, _| ServiceOutcome::Return(0),
                 )
             }
-            Ok((Err(_), _)) => Outcome::Return(0),
-            Err(error) => error.outcome(&mut call.env()),
+            Ok((Err(_), _)) => ServiceOutcome::Return(0),
+            Err(error) => error.service_outcome(&mut call.env(), "IDirectDraw7::EnumSurfaces"),
         };
     }
     let matches = {
@@ -1438,33 +1393,33 @@ fn next_enumerated_surface(
     callback: u64,
     context: u64,
     scratch: u64,
-) -> Outcome {
+) -> ServiceOutcome {
     loop {
         let Some((sid, identity)) = surfaces.next() else {
-            return Outcome::Return(0);
+            return ServiceOutcome::Return(0);
         };
         let next = {
             let env = &mut call.env();
             let state = env.ext.get::<State>();
             let store = env.ext.get::<SurfaceStore>();
             let Some(com) = state.draw.com else {
-                return Outcome::Return(0);
+                return ServiceOutcome::Return(0);
             };
-            let Some(value) = com.get_identity(&env.sys.objects, identity) else {
+            let Some(value) = com.get_identity(&env.services.objects, identity) else {
                 continue;
             };
             let pointer = value.pointer(version);
             let desc = state.draw.describe64(store, sid, wide_len, 0);
             if com
-                .add_ref::<ComState>(&mut env.sys.objects, pointer.into())
+                .add_ref::<ComState>(&mut env.services.objects, pointer.into())
                 .is_none()
             {
-                return Outcome::Return(OUT_OF_MEMORY);
+                return ServiceOutcome::Return(OUT_OF_MEMORY);
             }
             (pointer, desc)
         };
         if call.write_bytes(GuestPtr64::new(scratch), &next.1).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         return call.enter_guest_at(
             callback,
@@ -1472,7 +1427,7 @@ fn next_enumerated_surface(
             &[u64::from(next.0), scratch, context],
             move |call, returned| {
                 if returned == 0 {
-                    Outcome::Return(0)
+                    ServiceOutcome::Return(0)
                 } else {
                     next_enumerated_surface(
                         call,
@@ -1495,75 +1450,80 @@ fn next_enumerated_surface(
 fn surf_query(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<[u8; 16]>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     com_query(call, this, iid, out, |k| matches!(k, Kind::Surface(_)))
 }
 
-fn surf_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn surf_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     com_add_ref(call, this, |k| matches!(k, Kind::Surface(_)))
 }
 
-fn surf_release(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn surf_release(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     com_release(call, this, |k| matches!(k, Kind::Surface(_)))
 }
 
-fn surf_simple(call: &mut Call<'_>, id: u32, (this,): (Interface,)) -> Outcome {
+fn surf_simple(call: &mut Call<'_>, id: u32, (this,): (Interface,)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| front::call(env, id, &[this.0]));
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, id, &[this.0]);
+    finish_private_releases64(env, outcome)
 }
 
-fn surf_word(call: &mut Call<'_>, id: u32, (this, arg): (Interface, u32)) -> Outcome {
+fn surf_word(call: &mut Call<'_>, id: u32, (this, arg): (Interface, u32)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| front::call(env, id, &[this.0, arg]));
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, id, &[this.0, arg]);
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_initialize(
     call: &mut Call<'_>,
     (this, _dd, _desc): (Interface, Interface, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    Outcome::Return(ALREADY_INITIALIZED)
+    ServiceOutcome::Return(ALREADY_INITIALIZED)
 }
 
-fn surf_add_attached(call: &mut Call<'_>, (this, attached): (Interface, Interface)) -> Outcome {
+fn surf_add_attached(
+    call: &mut Call<'_>,
+    (this, attached): (Interface, Interface),
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::ADD_ATTACHED, &[this.0, attached.0])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::ADD_ATTACHED, &[this.0, attached.0]);
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_delete_attached(
     call: &mut Call<'_>,
     (this, flags, attached): (Interface, u32, Interface),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::DELETE_ATTACHED, &[this.0, flags, attached.0])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::DELETE_ATTACHED, &[this.0, flags, attached.0]);
+    finish_private_releases64(env, outcome)
 }
 
-fn surf_flip(call: &mut Call<'_>, (this, target, flags): (Interface, Interface, u32)) -> Outcome {
+fn surf_flip(
+    call: &mut Call<'_>,
+    (this, target, flags): (Interface, Interface, u32),
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::FLIP, &[this.0, target.0, flags])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::FLIP, &[this.0, target.0, flags]);
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_blt(
@@ -1576,26 +1536,26 @@ fn surf_blt(
         u32,
         GuestPtr64<u8>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let Ok(dst_rect) = read_opt_rect(call, dst_rect_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let Ok(src_rect) = read_opt_rect(call, src_rect_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let fx = if fx_ptr.is_null() {
         None
     } else {
         let mut raw = [0u8; 128];
         if call.read_bytes(fx_ptr, &mut raw).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let size = u32::from_le_bytes(raw[0..4].try_into().unwrap());
         if size != 128 {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         Some(BltFx {
             ddfx: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
@@ -1603,19 +1563,17 @@ fn surf_blt(
             src_color_key_low: u32::from_le_bytes(raw[120..124].try_into().unwrap()),
         })
     };
-    let res: Result<(u32, Option<Outcome>), crate::argument::CallError> =
-        with_storage(call, |env| {
-            front::run_decoded(env, Some(this.0), |state, store, objects, mem| {
-                state.draw.blt_op(
-                    objects, store, this.0, dst_rect, src.0, src_rect, flags, fx, mem,
-                )
-            })
-        });
+    let env = &mut call.env();
+    let res = front::run_decoded(env, Some(this.0), |state, store, objects, mem| {
+        state.draw.blt_op(
+            objects, store, this.0, dst_rect, src.0, src_rect, flags, fx, mem,
+        )
+    });
     let outcome = match res {
-        Ok((hr, completed)) => completed.unwrap_or(Outcome::Return(hr)),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((hr, completed)) => completed.unwrap_or(ServiceOutcome::Return(hr)),
+        Err(error) => error.service_outcome(env, "IDirectDrawSurface7::Blt"),
     };
-    finish_private_releases64(call, outcome)
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_blt_fast(
@@ -1628,258 +1586,263 @@ fn surf_blt_fast(
         GuestPtr64<[i32; 4]>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let Ok(src_rect) = read_opt_rect(call, src_rect_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    let res: Result<(u32, Option<Outcome>), crate::argument::CallError> =
-        with_storage(call, |env| {
-            front::run_decoded(env, None, |state, store, objects, mem| {
-                state
-                    .draw
-                    .blt_fast_op(objects, store, this.0, x, y, src.0, src_rect, flags, mem)
-            })
-        });
+    let env = &mut call.env();
+    let res = front::run_decoded(env, None, |state, store, objects, mem| {
+        state
+            .draw
+            .blt_fast_op(objects, store, this.0, x, y, src.0, src_rect, flags, mem)
+    });
     let outcome = match res {
-        Ok((hr, completed)) => completed.unwrap_or(Outcome::Return(hr)),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((hr, completed)) => completed.unwrap_or(ServiceOutcome::Return(hr)),
+        Err(error) => error.service_outcome(env, "IDirectDrawSurface7::BltFast"),
     };
-    finish_private_releases64(call, outcome)
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_get_attached(
     call: &mut Call<'_>,
     (this, caps_ptr, out): (Interface, GuestPtr64<u32>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     let (_, version) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if caps_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let caps_bytes = if version < 4 { 4 } else { 16 };
     if call.range(caps_ptr, caps_bytes, Access::Read).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(want) = call.read(caps_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let want2 = if version == 7 {
         match call.read(GuestPtr64::<u32>::new(caps_ptr.addr() + 4)) {
             Ok(v) => v,
-            Err(_) => return Outcome::Return(INVALID),
+            Err(_) => return ServiceOutcome::Return(INVALID),
         }
     } else {
         0
     };
-    let res = with_storage(call, |env| {
-        front::run_decoded(env, None, |state, store, objects, mem| {
-            state
-                .draw
-                .get_attached_op(objects, store, this.0, want, want2, mem)
-        })
+    let res = front::run_decoded(&mut call.env(), None, |state, store, objects, mem| {
+        state
+            .draw
+            .get_attached_op(objects, store, this.0, want, want2, mem)
     });
     match res {
         Ok((Ok(ptr), _)) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Ok((Err(hr), _)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((Err(hr), _)) => ServiceOutcome::Return(hr),
+        Err(error) => {
+            error.service_outcome(&mut call.env(), "IDirectDrawSurface7::GetAttachedSurface")
+        }
     }
 }
 
-fn surf_get_caps(call: &mut Call<'_>, (this, caps_ptr): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn surf_get_caps(
+    call: &mut Call<'_>,
+    (this, caps_ptr): (Interface, GuestPtr64<u8>),
+) -> ServiceOutcome {
     let (sid, version) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if caps_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let count = if version < 4 { 1 } else { 4 };
     let caps = call.env().ext.get::<State>().draw.caps(sid);
     let bytes: &[u8] = bytemuck::cast_slice(&caps[..count]);
-    Outcome::Return(call.write_bytes(caps_ptr, bytes).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write_bytes(caps_ptr, bytes).map_or(INVALID, |()| 0))
 }
 
-fn surf_get_clipper(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn surf_get_clipper(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let res = {
         let env = &mut call.env();
         let draw = &env.ext.get::<State>().draw;
-        draw.get_clipper_op(&mut env.sys.objects, this.0)
+        draw.get_clipper_op(&mut env.services.objects, this.0)
     };
     match res {
-        Ok(ptr) => Outcome::Return(call.write(out, u64::from(ptr)).map_or(INVALID, |()| 0)),
-        Err(hr) => Outcome::Return(hr),
+        Ok(ptr) => ServiceOutcome::Return(call.write(out, u64::from(ptr)).map_or(INVALID, |()| 0)),
+        Err(hr) => ServiceOutcome::Return(hr),
     }
 }
 
-fn surf_set_clipper(call: &mut Call<'_>, (this, clipper): (Interface, Interface)) -> Outcome {
+fn surf_set_clipper(
+    call: &mut Call<'_>,
+    (this, clipper): (Interface, Interface),
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::SET_CLIPPER, &[this.0, clipper.0])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::SET_CLIPPER, &[this.0, clipper.0]);
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_get_color_key(
     call: &mut Call<'_>,
     (this, flags, out): (Interface, u32, GuestPtr64<[u32; 2]>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.check(out, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let res = {
         let env = call.env();
         env.ext
             .get::<State>()
             .draw
-            .get_color_key_op(&env.sys.objects, this.0, flags)
+            .get_color_key_op(&env.services.objects, this.0, flags)
     };
     match res {
-        Ok((low, high)) => Outcome::Return(call.write(out, [low, high]).map_or(INVALID, |()| 0)),
-        Err(hr) => Outcome::Return(hr),
+        Ok((low, high)) => {
+            ServiceOutcome::Return(call.write(out, [low, high]).map_or(INVALID, |()| 0))
+        }
+        Err(hr) => ServiceOutcome::Return(hr),
     }
 }
 
 fn surf_set_color_key(
     call: &mut Call<'_>,
     (this, flags, key_ptr): (Interface, u32, GuestPtr64<[u32; 2]>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let key_low = if key_ptr.is_null() {
         None
     } else {
         match call.read(key_ptr) {
             Ok([low, _]) => Some(low),
-            Err(_) => return Outcome::Return(INVALID),
+            Err(_) => return ServiceOutcome::Return(INVALID),
         }
     };
     let hr = {
         let env = &mut call.env();
-        env.ext
-            .get_mut::<State>()
-            .draw
-            .set_color_key_op(&env.sys.objects, this.0, flags, key_low)
+        env.ext.get_mut::<State>().draw.set_color_key_op(
+            &env.services.objects,
+            this.0,
+            flags,
+            key_low,
+        )
     };
-    Outcome::Return(hr)
+    ServiceOutcome::Return(hr)
 }
 
-fn surf_get_dc(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<Handle64>)) -> Outcome {
+fn surf_get_dc(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<Handle64>),
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.check(out, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    in_storage(call, |env| {
-        front::get_dc_with(env, this.0, move |env, sid, dc| {
-            let provider = env.ext.get::<State>().provider;
-            with_call(env, move |call| {
-                if call.write(out, wide_handle(dc)).is_err() {
-                    return in_storage(call, |env| {
-                        (provider.dc.release)(env, dc, Box::new(|_, _| Outcome::Return(INVALID)))
-                    });
-                }
-                call.env()
-                    .ext
-                    .get_mut::<State>()
-                    .draw
-                    .surface_dcs
-                    .insert(dc, sid);
-                Outcome::Return(0)
-            })
-        })
+    front::get_dc_with(&mut call.env(), this.0, move |env, sid, dc| {
+        let provider = env.ext.get::<State>().provider;
+        if env
+            .vm
+            .mem_mut()
+            .write(out.addr(), &wide_handle(dc).0.to_le_bytes())
+            .is_err()
+        {
+            return (provider.dc.release)(
+                env,
+                dc,
+                Box::new(|_, _| ServiceOutcome::Return(INVALID)),
+            );
+        }
+        env.ext.get_mut::<State>().draw.surface_dcs.insert(dc, sid);
+        ServiceOutcome::Return(0)
     })
 }
 
-fn surf_release_dc(call: &mut Call<'_>, (this, hdc): (Interface, Handle64)) -> Outcome {
+fn surf_release_dc(call: &mut Call<'_>, (this, hdc): (Interface, Handle64)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    in_storage(call, |env| front::release_dc(env, this.0, handle(hdc)))
+    front::release_dc(&mut call.env(), this.0, handle(hdc))
 }
 
-fn surf_get_palette(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn surf_get_palette(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let has_palette = call.env().ext.get::<State>().draw.palette_table != 0;
     if !has_palette {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             &mut call.env(),
             "IDirectDrawSurface7::GetPalette",
             "DirectDraw palette objects are unsupported",
         );
-        return Outcome::Return(UNSUPPORTED);
+        return ServiceOutcome::Return(UNSUPPORTED);
     }
     let res = palette::get_palette_op(&mut call.env(), this.0);
     match res {
-        Ok(ptr) => Outcome::Return(call.write(out, u64::from(ptr)).map_or(INVALID, |()| 0)),
-        Err(hr) => Outcome::Return(hr),
+        Ok(ptr) => ServiceOutcome::Return(call.write(out, u64::from(ptr)).map_or(INVALID, |()| 0)),
+        Err(hr) => ServiceOutcome::Return(hr),
     }
 }
 
-fn surf_set_palette(call: &mut Call<'_>, (this, pal): (Interface, Interface)) -> Outcome {
+fn surf_set_palette(call: &mut Call<'_>, (this, pal): (Interface, Interface)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let has_palette = call.env().ext.get::<State>().draw.palette_table != 0;
     if !has_palette {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             &mut call.env(),
             "IDirectDrawSurface7::SetPalette",
             "DirectDraw palette objects are unsupported",
         );
-        return Outcome::Return(UNSUPPORTED);
+        return ServiceOutcome::Return(UNSUPPORTED);
     }
-    let res = with_storage(call, |env| palette::set_palette_op(env, this.0, pal.0));
+    let res = palette::set_palette_op(&mut call.env(), this.0, pal.0);
     match res {
-        Ok(hr) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok(hr) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDrawSurface7::SetPalette"),
     }
 }
 
 fn surf_get_pixel_format(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<[u8; 32]>),
-) -> Outcome {
+) -> ServiceOutcome {
     let (sid, _) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if out.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let format = {
         let env = call.env();
@@ -1889,19 +1852,22 @@ fn surf_get_pixel_format(
         let format: [u8; 32] = desc[80..112].try_into().unwrap();
         format
     };
-    Outcome::Return(call.write(out, format).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, format).map_or(INVALID, |()| 0))
 }
 
-fn surf_get_desc(call: &mut Call<'_>, (this, desc_ptr): (Interface, GuestPtr64<u8>)) -> Outcome {
+fn surf_get_desc(
+    call: &mut Call<'_>,
+    (this, desc_ptr): (Interface, GuestPtr64<u8>),
+) -> ServiceOutcome {
     let (sid, _) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let Ok(len) = read_any_desc64_size(call, desc_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call.range(desc_ptr, len as usize, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let desc = {
         let env = call.env();
@@ -1909,26 +1875,26 @@ fn surf_get_desc(call: &mut Call<'_>, (this, desc_ptr): (Interface, GuestPtr64<u
         let store = env.ext.get::<SurfaceStore>();
         state.draw.describe64(store, sid, len, 0)
     };
-    Outcome::Return(call.write_bytes(desc_ptr, &desc).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write_bytes(desc_ptr, &desc).map_or(INVALID, |()| 0))
 }
 
 fn surf_set_desc(
     call: &mut Call<'_>,
     (this, desc_ptr, flags): (Interface, GuestPtr64<u8>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let (sid, version) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if desc_ptr.is_null() || flags != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let expected = if version < 4 { 120 } else { 136 };
     let mut raw = vec![0u8; expected as usize];
     if call.read_bytes(desc_ptr, &mut raw).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let mut d = creation::Described::parse64(&raw);
+    let d = creation::Described::parse64(&raw);
     if d.flags & creation::DDSD_LPSURFACE != 0 && d.memory != 0 {
         let (existing_height, existing_pitch) = {
             let env = call.env();
@@ -1946,38 +1912,31 @@ fn surf_set_desc(
             existing_pitch
         };
         let Some(bytes) = u64::from(pitch).checked_mul(u64::from(height)) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         if bytes != 0 {
             let Ok(len) = usize::try_from(bytes) else {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             };
             if call
                 .range(GuestPtr64::<u8>::new(d.memory), len, Access::Write)
                 .is_err()
             {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
-            let narrow = keep_pixels(call.env().ext, d.memory, bytes);
-            if narrow == u32::MAX {
-                return Outcome::Return(INVALID);
-            }
-            d.memory = u64::from(narrow);
         }
     }
-    let res: Result<(u32, Option<Outcome>), crate::argument::CallError> =
-        with_storage(call, |env| {
-            front::run_decoded(env, None, |state, store, objects, mem| {
-                state
-                    .draw
-                    .set_surface_desc_op(objects, store, this.0, d, flags, mem)
-            })
-        });
+    let env = &mut call.env();
+    let res = front::run_decoded(env, None, |state, store, objects, mem| {
+        state
+            .draw
+            .set_surface_desc_op(objects, store, this.0, d, flags, mem)
+    });
     let outcome = match res {
-        Ok((hr, completed)) => completed.unwrap_or(Outcome::Return(hr)),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((hr, completed)) => completed.unwrap_or(ServiceOutcome::Return(hr)),
+        Err(error) => error.service_outcome(env, "IDirectDrawSurface7::SetSurfaceDesc"),
     };
-    finish_private_releases64(call, outcome)
+    finish_private_releases64(env, outcome)
 }
 
 fn surf_lock(
@@ -1989,58 +1948,47 @@ fn surf_lock(
         u32,
         Handle64,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let Ok(len) = read_any_desc64_size(call, desc_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call.range(desc_ptr, len as usize, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(rect) = read_opt_rect(call, rect_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    let locked: Result<Result<Vec<u8>, u32>, crate::argument::CallError> =
-        with_storage(call, |env| {
-            let res = front::run_decoded(env, None, |state, store, objects, mem| {
-                state
-                    .draw
-                    .lock_op(objects, store, this.0, rect, flags, handle(event), mem)
-            })?;
-            match res.0 {
-                Ok((sid, _narrow_pixels)) => {
-                    let Some((_, loan)) = locked_loan(env, this.0) else {
-                        return Ok(Err(INVALID_OBJECT));
-                    };
-                    if lend(env, loan).is_err() {
-                        if let Some(surface) = env.ext.get_mut::<SurfaceStore>().get_mut(sid) {
-                            surface.locked = None;
-                        }
-                        return Ok(Err(OUT_OF_MEMORY));
-                    }
-                    let wide = mapped(env, loan.at);
-                    let state = env.ext.get::<State>();
-                    let store = env.ext.get::<SurfaceStore>();
-                    Ok(Ok(state.draw.describe64(store, sid, len, wide)))
-                }
-                Err(hr) => Ok(Err(hr)),
-            }
-        });
+    let locked = {
+        let env = &mut call.env();
+        front::run_decoded(env, None, |state, store, objects, mem| {
+            state
+                .draw
+                .lock_op(objects, store, this.0, rect, flags, handle(event), mem)
+        })
+        .map(|(res, _)| {
+            res.map(|(sid, pixels)| {
+                let state = env.ext.get::<State>();
+                let store = env.ext.get::<SurfaceStore>();
+                state.draw.describe64(store, sid, len, pixels)
+            })
+        })
+    };
     match locked {
         Ok(Ok(bytes)) => {
-            Outcome::Return(call.write_bytes(desc_ptr, &bytes).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(call.write_bytes(desc_ptr, &bytes).map_or(INVALID, |()| 0))
         }
-        Ok(Err(hr)) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok(Err(hr)) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDrawSurface7::Lock"),
     }
 }
 
-fn surf_unlock(call: &mut Call<'_>, (this, arg): (Interface, u64)) -> Outcome {
+fn surf_unlock(call: &mut Call<'_>, (this, arg): (Interface, u64)) -> ServiceOutcome {
     let (_, version) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let (rect, pixel_arg) = if version < 4 {
         (None, Some(arg))
@@ -2049,95 +1997,70 @@ fn surf_unlock(call: &mut Call<'_>, (this, arg): (Interface, u64)) -> Outcome {
     } else {
         match call.read(GuestPtr64::<[i32; 4]>::new(arg)) {
             Ok(r) => (Some(r), None),
-            Err(_) => return Outcome::Return(INVALID),
+            Err(_) => return ServiceOutcome::Return(INVALID),
         }
     };
-    let res: Result<(u32, Option<Outcome>), crate::argument::CallError> =
-        with_storage(call, |env| {
-            let loan = locked_loan(env, this.0);
-            if let Some(wide) = pixel_arg
-                && wide != 0
-                && loan.is_none_or(|(_, l)| mapped(env, l.at) != wide)
-            {
-                return Ok((
-                    if loan.is_some() {
-                        INVALID
-                    } else {
-                        super::NOT_LOCKED
-                    },
-                    None,
-                ));
-            }
-            if let Some((_, l)) = loan {
-                let _ = reclaim(env, l.at, l.length);
-            }
-            let outcome = front::run_decoded(env, None, |state, store, objects, mem| {
-                state
-                    .draw
-                    .unlock_op(objects, store, this.0, rect, None, mem)
-            })?;
-            if outcome.0 != 0
-                && let Some((_, l)) = locked_loan(env, this.0)
-            {
-                let _ = lend(env, l);
-            }
-            Ok(outcome)
-        });
+    let env = &mut call.env();
+    let res = front::run_decoded(env, None, |state, store, objects, mem| {
+        state
+            .draw
+            .unlock_op(objects, store, this.0, rect, pixel_arg, mem)
+    });
     let outcome = match res {
-        Ok((hr, completed)) => completed.unwrap_or(Outcome::Return(hr)),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok((hr, completed)) => completed.unwrap_or(ServiceOutcome::Return(hr)),
+        Err(error) => error.service_outcome(env, "IDirectDrawSurface7::Unlock"),
     };
-    finish_private_releases64(call, outcome)
+    finish_private_releases64(env, outcome)
 }
 
-fn surf_get_dd_interface(call: &mut Call<'_>, (this, out): (Interface, Output)) -> Outcome {
+fn surf_get_dd_interface(call: &mut Call<'_>, (this, out): (Interface, Output)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let res = {
         let env = &mut call.env();
         env.ext
             .get::<State>()
             .draw
-            .get_dd_interface_op(&mut env.sys.objects, this.0)
+            .get_dd_interface_op(&mut env.services.objects, this.0)
     };
     match res {
         Ok(ptr) => {
             if call.write(out, u64::from(ptr)).is_err() {
-                with_storage(call, |env| {
-                    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-                    state.draw.release_com(&mut env.sys.objects, store, ptr);
-                });
-                return Outcome::Return(INVALID);
+                release_com_cleanup(&mut call.env(), ptr);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Err(hr) => Outcome::Return(hr),
+        Err(hr) => ServiceOutcome::Return(hr),
     }
 }
 
-fn surf_get_uniqueness(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn surf_get_uniqueness(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     let (sid, _) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if out.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let version = call.env().ext.get::<SurfaceStore>()[sid].version as u32;
-    Outcome::Return(call.write(out, version).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, version).map_or(INVALID, |()| 0))
 }
 
-fn surf_set_priority(call: &mut Call<'_>, (this, priority): (Interface, u32)) -> Outcome {
+fn surf_set_priority(call: &mut Call<'_>, (this, priority): (Interface, u32)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let (sid, _) = match extras::managed_root(&call.env(), this.0) {
+    let (sid, _) = match extras::managed_root_service(&call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     call.env()
         .ext
@@ -2145,19 +2068,22 @@ fn surf_set_priority(call: &mut Call<'_>, (this, priority): (Interface, u32)) ->
         .draw
         .priorities
         .insert(sid, priority);
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn surf_get_priority(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn surf_get_priority(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.check(out, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let (sid, _) = match extras::managed_root(&call.env(), this.0) {
+    let (sid, _) = match extras::managed_root_service(&call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let value = call
         .env()
@@ -2168,16 +2094,16 @@ fn surf_get_priority(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u3
         .get(&sid)
         .copied()
         .unwrap_or(0);
-    Outcome::Return(call.write(out, value).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, value).map_or(INVALID, |()| 0))
 }
 
-fn surf_set_lod(call: &mut Call<'_>, (this, lod): (Interface, u32)) -> Outcome {
+fn surf_set_lod(call: &mut Call<'_>, (this, lod): (Interface, u32)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let (sid, levels) = match extras::managed_root(&call.env(), this.0) {
+    let (sid, levels) = match extras::managed_root_service(&call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let clamped = lod.min(levels - 1);
     call.env()
@@ -2186,19 +2112,19 @@ fn surf_set_lod(call: &mut Call<'_>, (this, lod): (Interface, u32)) -> Outcome {
         .draw
         .lods
         .insert(sid, clamped);
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn surf_get_lod(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn surf_get_lod(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.check(out, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    let (sid, _) = match extras::managed_root(&call.env(), this.0) {
+    let (sid, _) = match extras::managed_root_service(&call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let value = call
         .env()
@@ -2209,28 +2135,28 @@ fn surf_get_lod(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) 
         .get(&sid)
         .copied()
         .unwrap_or(0);
-    Outcome::Return(call.write(out, value).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, value).map_or(INVALID, |()| 0))
 }
 
 fn surf_enum_attached(
     call: &mut Call<'_>,
     (this, context, callback): (Interface, u64, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     let (sid, version) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if callback == 0
         || call
             .range(GuestPtr64::<u8>::new(callback), 1, Access::Execute)
             .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let wide_len = if version < 4 { 120u32 } else { 136u32 };
     let attached = call.env().ext.get::<State>().draw.attached(sid);
     let Some(scratch) = call.rsp().checked_sub(u64::from(wide_len)).map(|p| p & !15) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call
         .range(
@@ -2240,7 +2166,7 @@ fn surf_enum_attached(
         )
         .is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     next_attached(
         call,
@@ -2259,28 +2185,35 @@ fn next_attached(
     callback: u64,
     context: u64,
     scratch: u64,
-) -> Outcome {
+) -> ServiceOutcome {
     let Some(sid) = attached.next() else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
-    let next = with_storage(call, |env| {
-        let provider = env.ext.get::<State>().provider;
-        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-        let desc = state.draw.describe64(store, sid, wide_len, 0);
-        let mut mem = (provider.memory)(env.cpu);
-        let ptr =
+    let next = {
+        let env = &mut call.env();
+        front::enter_win64(env, 16);
+        let res = {
+            let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+            let desc = state.draw.describe64(store, sid, wide_len, 0);
+            let mut mem = crate::surface_memory(env.vm.mem_mut());
             state
                 .draw
-                .surface_interface(&mut env.sys.objects, store, sid, version, &mut mem)?;
-        Ok::<_, crate::argument::CallError>(ptr.map(|p| (p, desc)))
-    });
+                .surface_interface(&mut env.services.objects, store, sid, version, &mut mem)
+                .map(|ptr| ptr.map(|p| (p, desc)))
+        };
+        front::leave_win64(env);
+        res
+    };
     let (pointer, desc) = match next {
         Ok(Some(v)) => v,
-        Ok(None) => return Outcome::Return(OUT_OF_MEMORY),
-        Err(error) => return error.outcome(&mut call.env()),
+        Ok(None) => return ServiceOutcome::Return(OUT_OF_MEMORY),
+        Err(error) => {
+            return error
+                .service_outcome(&mut call.env(), "IDirectDrawSurface7::EnumAttachedSurfaces");
+        }
     };
     if call.write_bytes(GuestPtr64::new(scratch), &desc).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     call.enter_guest_at(
         callback,
@@ -2288,7 +2221,7 @@ fn next_attached(
         &[u64::from(pointer), scratch, context],
         move |call, returned| {
             if returned == 0 {
-                Outcome::Return(0)
+                ServiceOutcome::Return(0)
             } else {
                 next_attached(
                     call,
@@ -2309,21 +2242,21 @@ fn store_private64(
     guid: adv_abi::com::Iid,
     value: PrivateData,
     volatile: bool,
-) -> Outcome {
+) -> ServiceOutcome {
     let sid = {
         let env = call.env();
         env.ext
             .get::<State>()
             .draw
-            .surface_id(&env.sys.objects, this)
+            .surface_id(&env.services.objects, this)
     };
     let Some(sid) = sid else {
         if let PrivateData::Unknown(ptr) = value {
             return call
-                .call_interface(ptr, 2, |_, _| Outcome::Return(INVALID))
-                .unwrap_or(Outcome::Return(INVALID));
+                .call_interface(ptr, 2, |_, _| ServiceOutcome::Return(INVALID))
+                .unwrap_or(ServiceOutcome::Return(INVALID));
         }
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let volatile_version = volatile.then(|| call.env().ext.get::<SurfaceStore>()[sid].version);
     let entry = PrivateEntry {
@@ -2344,51 +2277,51 @@ fn store_private64(
         ..
     }) = old
     {
-        call.call_interface(old, 2, |_, _| Outcome::Return(0))
-            .unwrap_or(Outcome::Return(0))
+        call.call_interface(old, 2, |_, _| ServiceOutcome::Return(0))
+            .unwrap_or(ServiceOutcome::Return(0))
     } else {
-        Outcome::Return(0)
+        ServiceOutcome::Return(0)
     }
 }
 
 fn surf_set_private_data(
     call: &mut Call<'_>,
     (this, guid_ptr, data, size, flags): (Interface, GuestPtr64<[u8; 16]>, u64, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     const IUNKNOWN: u32 = 0x1;
     const VOLATILE: u32 = 0x2;
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if guid_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(guid) = call.read(guid_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if flags & !(IUNKNOWN | VOLATILE) != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let volatile = flags & VOLATILE != 0;
     if flags & IUNKNOWN != 0 {
         if size != 8 || data == 0 {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         call.call_interface(data, 1, move |call, _| {
             store_private64(call, this.0, guid, PrivateData::Unknown(data), volatile)
         })
-        .unwrap_or(Outcome::Return(INVALID))
+        .unwrap_or(ServiceOutcome::Return(INVALID))
     } else {
         if data == 0 {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let ptr = GuestPtr64::<u8>::new(data);
         if call.range(ptr, size as usize, Access::Read).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let mut bytes = vec![0u8; size as usize];
         if size != 0 && call.read_bytes(ptr, &mut bytes).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         store_private64(call, this.0, guid, PrivateData::Bytes(bytes), volatile)
     }
@@ -2402,19 +2335,19 @@ fn surf_get_private_data(
         GuestPtr64<u8>,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let (sid, _) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if guid_ptr.is_null() || size_ptr.is_null() || call.check(size_ptr, Access::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(guid) = call.read(guid_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let Ok(capacity) = call.read(size_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let entry = {
         let env = call.env();
@@ -2427,13 +2360,13 @@ fn surf_get_private_data(
             .and_then(|entries| entries.get(&guid))
             .cloned();
         let Some(entry) = entry else {
-            return Outcome::Return(NOT_FOUND);
+            return ServiceOutcome::Return(NOT_FOUND);
         };
         if entry
             .volatile_version
             .is_some_and(|v| v != env.ext.get::<SurfaceStore>()[sid].version)
         {
-            return Outcome::Return(EXPIRED);
+            return ServiceOutcome::Return(EXPIRED);
         }
         entry
     };
@@ -2442,10 +2375,12 @@ fn surf_get_private_data(
         PrivateData::Unknown(_) => 8,
     };
     if capacity < needed {
-        return Outcome::Return(call.write(size_ptr, needed).map_or(INVALID, |()| MORE_DATA));
+        return ServiceOutcome::Return(
+            call.write(size_ptr, needed).map_or(INVALID, |()| MORE_DATA),
+        );
     }
     if needed > 0 && data_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     match entry.value {
         PrivateData::Bytes(bytes) => {
@@ -2453,24 +2388,25 @@ fn surf_get_private_data(
                 .range(data_ptr, needed as usize, Access::Write)
                 .is_err()
             {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
             if !bytes.is_empty() && call.write_bytes(data_ptr, &bytes).is_err() {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
-            Outcome::Return(call.write(size_ptr, needed).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(call.write(size_ptr, needed).map_or(INVALID, |()| 0))
         }
         PrivateData::Unknown(pointer) => {
             let out = data_ptr.cast::<u64>();
             if call.check(out, Access::Write).is_err() {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
             // Validate interface vtable before writing outputs.
-            let Ok(outcome) = call.call_interface(pointer, 1, |_, _| Outcome::Return(0)) else {
-                return Outcome::Return(INVALID);
+            let Ok(outcome) = call.call_interface(pointer, 1, |_, _| ServiceOutcome::Return(0))
+            else {
+                return ServiceOutcome::Return(INVALID);
             };
             if call.write(out, pointer).is_err() || call.write(size_ptr, 8).is_err() {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
             outcome
         }
@@ -2480,16 +2416,16 @@ fn surf_get_private_data(
 fn surf_free_private_data(
     call: &mut Call<'_>,
     (this, guid_ptr): (Interface, GuestPtr64<[u8; 16]>),
-) -> Outcome {
+) -> ServiceOutcome {
     let (sid, _) = match require_surface(&call.env(), this) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if guid_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(guid) = call.read(guid_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let removed = {
         let env = &mut call.env();
@@ -2508,13 +2444,13 @@ fn surf_free_private_data(
             value: PrivateData::Unknown(pointer),
             ..
         }) => call
-            .call_interface(pointer, 2, |_, _| Outcome::Return(0))
-            .unwrap_or(Outcome::Return(0)),
+            .call_interface(pointer, 2, |_, _| ServiceOutcome::Return(0))
+            .unwrap_or(ServiceOutcome::Return(0)),
         Some(PrivateEntry {
             value: PrivateData::Bytes(_),
             ..
-        }) => Outcome::Return(0),
-        None => Outcome::Return(NOT_FOUND),
+        }) => ServiceOutcome::Return(0),
+        None => ServiceOutcome::Return(NOT_FOUND),
     }
 }
 
@@ -2523,12 +2459,12 @@ fn surf_unavailable(
     name: &'static str,
     reason: &'static str,
     (this, _): (Interface, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(&mut call.env(), name, reason);
-    Outcome::Return(UNSUPPORTED)
+    adv_abi::warn_unavailable_service(&mut call.env(), name, reason);
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 fn surf_unavailable_2(
@@ -2536,12 +2472,12 @@ fn surf_unavailable_2(
     name: &'static str,
     reason: &'static str,
     (this, _): (Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(&mut call.env(), name, reason);
-    Outcome::Return(UNSUPPORTED)
+    adv_abi::warn_unavailable_service(&mut call.env(), name, reason);
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 fn surf_unavailable_3(
@@ -2549,12 +2485,12 @@ fn surf_unavailable_3(
     name: &'static str,
     reason: &'static str,
     (this, _, _): (Interface, u64, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(&mut call.env(), name, reason);
-    Outcome::Return(UNSUPPORTED)
+    adv_abi::warn_unavailable_service(&mut call.env(), name, reason);
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 fn surf_unavailable_4(
@@ -2562,12 +2498,12 @@ fn surf_unavailable_4(
     name: &'static str,
     reason: &'static str,
     (this, _, _, _): (Interface, u64, u64, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(&mut call.env(), name, reason);
-    Outcome::Return(UNSUPPORTED)
+    adv_abi::warn_unavailable_service(&mut call.env(), name, reason);
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 fn surf_unavailable_6(
@@ -2575,12 +2511,12 @@ fn surf_unavailable_6(
     name: &'static str,
     reason: &'static str,
     (this, _, _, _, _, _): (Interface, u64, u64, u64, u32, u64),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_surface(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    adv_abi::warn_unavailable(&mut call.env(), name, reason);
-    Outcome::Return(UNSUPPORTED)
+    adv_abi::warn_unavailable_service(&mut call.env(), name, reason);
+    ServiceOutcome::Return(UNSUPPORTED)
 }
 
 // ---------------------------------------------------------------------------
@@ -2590,44 +2526,49 @@ fn surf_unavailable_6(
 fn clip_query(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<[u8; 16]>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     com_query(call, this, iid, out, |k| matches!(k, Kind::Clipper))
 }
 
-fn clip_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn clip_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     com_add_ref(call, this, |k| matches!(k, Kind::Clipper))
 }
 
-fn clip_release(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+fn clip_release(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
     com_release(call, this, |k| matches!(k, Kind::Clipper))
 }
 
 fn clip_initialize(
     call: &mut Call<'_>,
     (this, _dd, _flags): (Interface, Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_clipper(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn clip_set_hwnd(call: &mut Call<'_>, (this, flags, hwnd): (Interface, u32, Handle64)) -> Outcome {
+fn clip_set_hwnd(
+    call: &mut Call<'_>,
+    (this, flags, hwnd): (Interface, u32, Handle64),
+) -> ServiceOutcome {
     if let Err(hr) = require_clipper(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
-    let outcome = in_storage(call, |env| {
-        front::call(env, api::CLIPPER_SET_HWND, &[this.0, flags, handle(hwnd)])
-    });
-    finish_private_releases64(call, outcome)
+    let env = &mut call.env();
+    let outcome = front::call_service(env, api::CLIPPER_SET_HWND, &[this.0, flags, handle(hwnd)]);
+    finish_private_releases64(env, outcome)
 }
 
-fn clip_get_hwnd(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<Handle64>)) -> Outcome {
+fn clip_get_hwnd(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<Handle64>),
+) -> ServiceOutcome {
     if let Err(hr) = require_clipper(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let hwnd = *call
         .env()
@@ -2637,47 +2578,47 @@ fn clip_get_hwnd(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<Handle
         .clipper_windows
         .get(&this.0)
         .unwrap_or(&0);
-    Outcome::Return(call.write(out, wide_handle(hwnd)).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write(out, wide_handle(hwnd)).map_or(INVALID, |()| 0))
 }
 
 fn clip_is_clip_list_changed(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<i32>),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_clipper(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if out.is_null() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn clip_set_clip_list(
     call: &mut Call<'_>,
     (this, rgn_ptr, flags): (Interface, GuestPtr64<u8>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_clipper(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     let rects = if rgn_ptr.is_null() {
         None
     } else {
         let mut header = [0u8; 32];
         if call.read_bytes(rgn_ptr, &mut header).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let size = u32::from_le_bytes(header[0..4].try_into().unwrap());
         let kind = u32::from_le_bytes(header[4..8].try_into().unwrap());
         if size != 32 || kind != 1 {
-            return Outcome::Return(INVALID_CLIP_LIST);
+            return ServiceOutcome::Return(INVALID_CLIP_LIST);
         }
         let count = u32::from_le_bytes(header[8..12].try_into().unwrap());
         let Ok(raw_rects) = call.array(
             GuestPtr64::<[i32; 4]>::new(rgn_ptr.addr() + 32),
             count.into(),
         ) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         let rects = raw_rects
             .into_iter()
@@ -2696,12 +2637,14 @@ fn clip_set_clip_list(
     };
     let hr = {
         let env = &mut call.env();
-        env.ext
-            .get_mut::<State>()
-            .draw
-            .set_clip_list_op(&env.sys.objects, this.0, flags, rects)
+        env.ext.get_mut::<State>().draw.set_clip_list_op(
+            &env.services.objects,
+            this.0,
+            flags,
+            rects,
+        )
     };
-    Outcome::Return(hr)
+    ServiceOutcome::Return(hr)
 }
 
 fn clip_get_clip_list(
@@ -2712,33 +2655,33 @@ fn clip_get_clip_list(
         GuestPtr64<u8>,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if let Err(hr) = require_clipper(&call.env(), this) {
-        return Outcome::Return(hr);
+        return ServiceOutcome::Return(hr);
     }
     if size_ptr.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(rect_filter) = read_opt_rect(call, rect_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let rects = match extras::clipper_clip_list_rects(&call.env(), this.0, rect_filter) {
         Ok(r) => r,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     let rgn_size = (rects.len() as u32) * 16;
     let needed = 32 + rgn_size;
     if rgn_ptr.is_null() {
-        return Outcome::Return(call.write(size_ptr, needed).map_or(INVALID, |()| 0));
+        return ServiceOutcome::Return(call.write(size_ptr, needed).map_or(INVALID, |()| 0));
     }
     let Ok(capacity) = call.read(size_ptr) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call.write(size_ptr, needed).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if capacity < needed {
-        return Outcome::Return(REGION_TOO_SMALL);
+        return ServiceOutcome::Return(REGION_TOO_SMALL);
     }
     let bound = rects
         .iter()
@@ -2769,7 +2712,7 @@ fn clip_get_clip_list(
             buffer.extend_from_slice(&c.to_le_bytes());
         }
     }
-    Outcome::Return(call.write_bytes(rgn_ptr, &buffer).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write_bytes(rgn_ptr, &buffer).map_or(INVALID, |()| 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -2780,97 +2723,95 @@ fn clip_get_clip_list(
 fn pal_query(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<[u8; 16]>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.env().ext.try_get::<State>().is_none() {
-        return Outcome::Return(INVALID_OBJECT);
+        return ServiceOutcome::Return(INVALID_OBJECT);
     }
     if check_out_writable(call, out).is_err() || call.write(out, 0).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if iid.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(iid) = call.read(iid) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     match palette::query_op(&mut call.env(), this.0, iid) {
-        Ok(ptr) => Outcome::Return(call.write(out, u64::from(ptr)).map_or(INVALID, |()| 0)),
-        Err(hr) => Outcome::Return(hr),
+        Ok(ptr) => ServiceOutcome::Return(call.write(out, u64::from(ptr)).map_or(INVALID, |()| 0)),
+        Err(hr) => ServiceOutcome::Return(hr),
     }
 }
 
 #[cfg(feature = "gpu")]
-fn pal_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(palette::add_ref_op(&mut call.env(), this.0))
+fn pal_add_ref(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(palette::add_ref_op(&mut call.env(), this.0))
 }
 
 #[cfg(feature = "gpu")]
-fn pal_release(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(palette::release_op(&mut call.env(), this.0))
+fn pal_release(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(palette::release_op(&mut call.env(), this.0))
 }
 
 #[cfg(feature = "gpu")]
-fn pal_get_caps(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn pal_get_caps(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u32>)) -> ServiceOutcome {
     let flags = match palette::get_caps_op(&call.env(), this.0) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if out.is_null() || call.write(out, flags).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 #[cfg(feature = "gpu")]
 fn pal_initialize(
     call: &mut Call<'_>,
     (this, _dd, _flags, _entries): (Interface, Interface, u32, u64),
-) -> Outcome {
-    Outcome::Return(palette::initialize_op(&call.env(), this.0))
+) -> ServiceOutcome {
+    ServiceOutcome::Return(palette::initialize_op(&call.env(), this.0))
 }
 
 #[cfg(feature = "gpu")]
 fn pal_get_entries(
     call: &mut Call<'_>,
     (this, flags, start, count, out): (Interface, u32, u32, u32, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     let entries = match palette::get_entries_op(&call.env(), this.0, flags, start, count) {
         Ok(v) => v,
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
     if count != 0 && out.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let bytes: &[u8] = bytemuck::cast_slice(&entries);
-    Outcome::Return(call.write_bytes(out, bytes).map_or(INVALID, |()| 0))
+    ServiceOutcome::Return(call.write_bytes(out, bytes).map_or(INVALID, |()| 0))
 }
 
 #[cfg(feature = "gpu")]
 fn pal_set_entries(
     call: &mut Call<'_>,
     (this, flags, start, count, data_ptr): (Interface, u32, u32, u32, GuestPtr64<u8>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.env().ext.try_get::<State>().is_none() {
-        return Outcome::Return(INVALID_OBJECT);
+        return ServiceOutcome::Return(INVALID_OBJECT);
     }
     let entries = match palette::get_entries_op(&call.env(), this.0, flags, start, count) {
         Ok(_) => {
             if count != 0 && data_ptr.is_null() {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             }
             let Ok(data) = call.array(data_ptr.cast::<[u8; 4]>(), count.into()) else {
-                return Outcome::Return(INVALID);
+                return ServiceOutcome::Return(INVALID);
             };
             data
         }
-        Err(hr) => return Outcome::Return(hr),
+        Err(hr) => return ServiceOutcome::Return(hr),
     };
-    let res = with_storage(call, |env| {
-        palette::set_entries_op(env, this.0, flags, start, &entries)
-    });
+    let res = palette::set_entries_op(&mut call.env(), this.0, flags, start, &entries);
     match res {
-        Ok(hr) => Outcome::Return(hr),
-        Err(error) => error.outcome(&mut call.env()),
+        Ok(hr) => ServiceOutcome::Return(hr),
+        Err(error) => error.service_outcome(&mut call.env(), "IDirectDrawPalette::SetEntries"),
     }
 }
 

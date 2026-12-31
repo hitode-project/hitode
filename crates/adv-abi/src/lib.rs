@@ -69,7 +69,8 @@ pub use personality::ExportClass;
 pub use signature::{AbiKind, Parameter, Signature};
 pub use stub::{
     ApiDiagnostics, DynamicLookupFailure, DynamicLookupKind, FontDiagnostics, MessageBoxCall,
-    RejectedProbe, RunMode, StubCall, record_probe_rejection, warn_structural, warn_unavailable,
+    RejectedProbe, RunMode, StubCall, record_probe_rejection, record_probe_rejection_service,
+    warn_structural, warn_structural_service, warn_unavailable, warn_unavailable_service,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

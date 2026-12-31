@@ -7,9 +7,9 @@ use adv_abi::{Env, Outcome};
 #[cfg(feature = "gpu")]
 use adv_cpu::backend::Backend;
 use adv_device::surface::{Presenter, SurfaceStore, Surfaces};
-use adv_machine::Objects;
 #[cfg(feature = "gpu")]
 use adv_machine::{Machine, thunk::Conv};
+use adv_machine::{Objects, ServiceEnv};
 
 const OUT_OF_MEMORY: u32 = 0x8007000e;
 const IID: [u8; 16] = [
@@ -52,7 +52,7 @@ pub(in crate::ddraw) fn register(registry: &mut Registry) {
 #[cfg(feature = "gpu")]
 pub(in crate::ddraw) fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
     let (state, store) = machine.ext.get2_installed_mut::<State, SurfaceStore>();
-    let mut memory = (state.provider.memory)(&mut machine.cpu);
+    let mut memory = crate::win32_surface_memory(&mut machine.cpu);
     let table = store.alloc(METHODS.len() as u32 * 4, &mut memory)?;
     for (slot, (name, _)) in METHODS.into_iter().enumerate() {
         let thunk = machine
@@ -60,7 +60,7 @@ pub(in crate::ddraw) fn install<B: Backend>(machine: &mut Machine<B>) -> Result<
             .thunks
             .publish(&mut machine.cpu, "ddraw.dll", name)
             .map_err(|e| e.to_string())?;
-        let mut memory = (state.provider.memory)(&mut machine.cpu);
+        let mut memory = crate::win32_surface_memory(&mut machine.cpu);
         memory
             .arg_put_u32(table + slot as u32 * 4, thunk)
             .map_err(|_| "unable to write palette vtable")?;
@@ -70,106 +70,121 @@ pub(in crate::ddraw) fn install<B: Backend>(machine: &mut Machine<B>) -> Result<
 }
 
 pub(in crate::ddraw) fn create_palette_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     flags: u32,
     entries: [[u8; 4]; 256],
     outer: bool,
 ) -> Result<Result<u32, u32>, CallError> {
-    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    let mut memory = (state.provider.memory)(env.cpu);
-    let draw = &mut state.draw;
-    let Some(com) = draw.com else {
-        return Ok(Err(super::INVALID_OBJECT));
-    };
-    if !matches!(
-        com.get::<ComState>(&env.sys.objects, this.into()),
-        Some(owner) if matches!(owner.kind, Kind::Device) && owner.initialized
-    ) {
-        return Ok(Err(INVALID));
-    }
-    if outer {
-        return Ok(Err(0x8004_0110));
-    }
-    if flags & 4 == 0 || flags & !(4 | 0x10 | 0x40) != 0 {
-        return Ok(Err(INVALID));
-    }
-    let palette = Palette {
-        #[cfg(feature = "gpu")]
-        flags,
-        entries,
-    };
-    let pointer = draw.alloc_interface(store, draw.palette_table, &mut memory)?;
-    if com
-        .create(&mut env.sys.objects, pointer.into(), IID, palette)
-        .is_none()
-    {
-        draw.free_interface(store, pointer);
-        return Ok(Err(OUT_OF_MEMORY));
-    }
-    Ok(Ok(pointer))
+    super::enter_win64(env, 4);
+    let result = (|| {
+        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+        let mut memory = crate::surface_memory(env.vm.mem_mut());
+        let draw = &mut state.draw;
+        let Some(com) = draw.com else {
+            return Ok(Err(super::INVALID_OBJECT));
+        };
+        if !matches!(
+            com.get::<ComState>(&env.services.objects, this.into()),
+            Some(owner) if matches!(owner.kind, Kind::Device) && owner.initialized
+        ) {
+            return Ok(Err(INVALID));
+        }
+        if outer {
+            return Ok(Err(0x8004_0110));
+        }
+        if flags & 4 == 0 || flags & !(4 | 0x10 | 0x40) != 0 {
+            return Ok(Err(INVALID));
+        }
+        let palette = Palette {
+            #[cfg(feature = "gpu")]
+            flags,
+            entries,
+        };
+        let table = draw.palette_table;
+        let table64 = draw.win64.as_ref().map_or(0, |w| w.palette);
+        let pointer = draw.alloc_interface(store, table, table64, &mut memory)?;
+        if com
+            .create(&mut env.services.objects, pointer.into(), IID, palette)
+            .is_none()
+        {
+            draw.free_interface(store, pointer);
+            return Ok(Err(OUT_OF_MEMORY));
+        }
+        Ok(Ok(pointer))
+    })();
+    super::leave_win64(env);
+    result
 }
 
-pub(in crate::ddraw) fn get_palette_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+pub(in crate::ddraw) fn get_palette_op(env: &mut ServiceEnv<'_>, this: u32) -> Result<u32, u32> {
     let draw = &env.ext.get::<State>().draw;
     let Some(com) = draw.com else {
         return Err(super::INVALID_OBJECT);
     };
-    let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
+    let Some(sid) = draw.surface_id(&env.services.objects, this) else {
         return Err(super::INVALID_OBJECT);
     };
     let palette = draw.surface_palettes.get(&sid).copied().unwrap_or(0);
     if palette == 0 {
         return Err(0x8876_023c);
     }
-    com.add_ref::<Palette>(&mut env.sys.objects, palette.into());
+    com.add_ref::<Palette>(&mut env.services.objects, palette.into());
     Ok(palette)
 }
 
 pub(in crate::ddraw) fn set_palette_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     pointer: u32,
 ) -> Result<u32, CallError> {
-    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    let memory = (state.provider.memory)(env.cpu);
-    let draw = &mut state.draw;
-    let Some(com) = draw.com else {
-        return Ok(super::INVALID_OBJECT);
-    };
-    let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
-        return Ok(super::INVALID_OBJECT);
-    };
-    if !store[sid].format.indexed() {
-        return Ok(INVALID);
-    }
-    let colors = if pointer == 0 {
-        vec![[0, 0, 0, 255]; 256]
-    } else {
-        let Some(palette) = com.get::<Palette>(&env.sys.objects, pointer.into()) else {
-            return Ok(INVALID);
+    let result = (|| {
+        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+        let memory = crate::surface_memory(env.vm.mem_mut());
+        let draw = &mut state.draw;
+        let Some(com) = draw.com else {
+            return Ok(super::INVALID_OBJECT);
         };
-        convert(&palette.entries)
-    };
-    store.set_palette(sid, 0, &colors, &memory)?;
-    let previous = if pointer == 0 {
-        draw.surface_palettes.remove(&sid)
-    } else {
-        com.add_ref::<Palette>(&mut env.sys.objects, pointer.into());
-        draw.surface_palettes.insert(sid, pointer)
-    };
-    if let Some(previous) = previous {
-        release(draw, &mut env.sys.objects, store, previous);
-    }
-    Ok(0)
+        let Some(sid) = draw.surface_id(&env.services.objects, this) else {
+            return Ok(super::INVALID_OBJECT);
+        };
+        if !store[sid].format.indexed() {
+            return Ok(INVALID);
+        }
+        let colors = if pointer == 0 {
+            vec![[0, 0, 0, 255]; 256]
+        } else {
+            let Some(palette) = com.get::<Palette>(&env.services.objects, pointer.into()) else {
+                return Ok(INVALID);
+            };
+            convert(&palette.entries)
+        };
+        store.set_palette(sid, 0, &colors, &memory)?;
+        let previous = if pointer == 0 {
+            draw.surface_palettes.remove(&sid)
+        } else {
+            com.add_ref::<Palette>(&mut env.services.objects, pointer.into());
+            draw.surface_palettes.insert(sid, pointer)
+        };
+        if let Some(previous) = previous {
+            release(draw, &mut env.services.objects, store, previous);
+        }
+        Ok(0)
+    })();
+    super::leave_win64(env);
+    result
 }
 
 #[cfg(feature = "gpu")]
-pub(in crate::ddraw) fn query_op(env: &mut Env<'_>, this: u32, iid: [u8; 16]) -> Result<u32, u32> {
+pub(in crate::ddraw) fn query_op(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    iid: [u8; 16],
+) -> Result<u32, u32> {
     let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
         return Err(super::INVALID_OBJECT);
     };
-    match com.query::<Palette>(&mut env.sys.objects, this.into(), iid) {
+    match com.query::<Palette>(&mut env.services.objects, this.into(), iid) {
         Ok(pointer) => Ok(pointer as u32),
         Err(QueryError::NoInterface) => Err(0x8000_4002),
         Err(QueryError::ReferenceLimit) => Err(OUT_OF_MEMORY),
@@ -178,40 +193,47 @@ pub(in crate::ddraw) fn query_op(env: &mut Env<'_>, this: u32, iid: [u8; 16]) ->
 }
 
 #[cfg(feature = "gpu")]
-pub(in crate::ddraw) fn add_ref_op(env: &mut Env<'_>, this: u32) -> u32 {
+pub(in crate::ddraw) fn add_ref_op(env: &mut ServiceEnv<'_>, this: u32) -> u32 {
     env.ext
         .try_get::<State>()
         .and_then(|s| s.draw.com)
-        .and_then(|com| com.add_ref::<Palette>(&mut env.sys.objects, this.into()))
+        .and_then(|com| com.add_ref::<Palette>(&mut env.services.objects, this.into()))
         .unwrap_or(0)
 }
 
 #[cfg(feature = "gpu")]
-pub(in crate::ddraw) fn release_op(env: &mut Env<'_>, this: u32) -> u32 {
+pub(in crate::ddraw) fn release_op(env: &mut ServiceEnv<'_>, this: u32) -> u32 {
     if env.ext.try_get::<State>().is_none() {
         return 0;
     }
-    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    release(&state.draw, &mut env.sys.objects, store, this)
+    let refs = {
+        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+        release(&mut state.draw, &mut env.services.objects, store, this)
+    };
+    super::leave_win64(env);
+    refs
 }
 
 #[cfg(feature = "gpu")]
-pub(in crate::ddraw) fn get_caps_op(env: &Env<'_>, this: u32) -> Result<u32, u32> {
+pub(in crate::ddraw) fn get_caps_op(env: &ServiceEnv<'_>, this: u32) -> Result<u32, u32> {
     let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
         return Err(super::INVALID_OBJECT);
     };
-    let Some(palette) = com.get::<Palette>(&env.sys.objects, this.into()) else {
+    let Some(palette) = com.get::<Palette>(&env.services.objects, this.into()) else {
         return Err(super::INVALID_OBJECT);
     };
     Ok(palette.flags)
 }
 
 #[cfg(feature = "gpu")]
-pub(in crate::ddraw) fn initialize_op(env: &Env<'_>, this: u32) -> u32 {
+pub(in crate::ddraw) fn initialize_op(env: &ServiceEnv<'_>, this: u32) -> u32 {
     let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
         return super::INVALID_OBJECT;
     };
-    if com.get::<Palette>(&env.sys.objects, this.into()).is_none() {
+    if com
+        .get::<Palette>(&env.services.objects, this.into())
+        .is_none()
+    {
         return super::INVALID_OBJECT;
     }
     super::ALREADY_INITIALIZED
@@ -219,7 +241,7 @@ pub(in crate::ddraw) fn initialize_op(env: &Env<'_>, this: u32) -> u32 {
 
 #[cfg(feature = "gpu")]
 pub(in crate::ddraw) fn get_entries_op(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     flags: u32,
     start: u32,
@@ -228,7 +250,7 @@ pub(in crate::ddraw) fn get_entries_op(
     let Some(com) = env.ext.try_get::<State>().and_then(|s| s.draw.com) else {
         return Err(super::INVALID_OBJECT);
     };
-    let Some(palette) = com.get::<Palette>(&env.sys.objects, this.into()) else {
+    let Some(palette) = com.get::<Palette>(&env.services.objects, this.into()) else {
         return Err(super::INVALID_OBJECT);
     };
     let (start, count) = (start as usize, count as usize);
@@ -240,7 +262,7 @@ pub(in crate::ddraw) fn get_entries_op(
 
 #[cfg(feature = "gpu")]
 pub(in crate::ddraw) fn set_entries_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     flags: u32,
     start: u32,
@@ -250,12 +272,12 @@ pub(in crate::ddraw) fn set_entries_op(
         return Ok(super::INVALID_OBJECT);
     }
     let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    let memory = (state.provider.memory)(env.cpu);
+    let memory = crate::surface_memory(env.vm.mem_mut());
     let draw = &mut state.draw;
     let Some(com) = draw.com else {
         return Ok(super::INVALID_OBJECT);
     };
-    let Some(palette) = com.get_mut::<Palette>(&mut env.sys.objects, this.into()) else {
+    let Some(palette) = com.get_mut::<Palette>(&mut env.services.objects, this.into()) else {
         return Ok(super::INVALID_OBJECT);
     };
     let (start, count) = (start as usize, data.len());
@@ -294,7 +316,8 @@ pub(super) fn surface_api(env: &mut Env<'_>, method: &str, args: &[u32]) -> Outc
                     flags,
                     entries,
                 };
-                let pointer = draw.alloc_interface(store, draw.palette_table, memory)?;
+                let table = draw.palette_table;
+                let pointer = draw.alloc_interface(store, table, 0, memory)?;
                 if com.create(objects, pointer.into(), IID, palette).is_none() {
                     draw.free_interface(store, pointer);
                     return Ok(OUT_OF_MEMORY);
@@ -418,7 +441,7 @@ fn outcome(
     ) -> Result<u32, CallError>,
 ) -> Outcome {
     let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    let mut memory = (state.provider.memory)(env.cpu);
+    let mut memory = crate::win32_surface_memory(env.cpu);
     match call(state, store, &mut env.sys.objects, &mut memory) {
         Ok(hr) => Outcome::Return(hr),
         Err(error) => error.outcome(env),
@@ -426,7 +449,7 @@ fn outcome(
 }
 
 pub(in crate::ddraw) fn release(
-    draw: &crate::ddraw::DirectDraw,
+    draw: &mut crate::ddraw::DirectDraw,
     objects: &mut Objects,
     store: &mut Surfaces<impl Presenter>,
     pointer: u32,

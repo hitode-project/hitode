@@ -9,10 +9,7 @@ use super::shaders::{ConstantKind, stateblocks};
 use super::*;
 use crate::fixed::Setting;
 use crate::shader::Stage;
-use crate::win64::{
-    Call, Entry, Interface, beside_storage, entries, handle, in_storage, wide_handle,
-};
-use adv_abi::GuestReturn;
+use crate::win64::{Call, Entry, Interface, entries, handle, wide_handle};
 use adv_abi::com::Iid;
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_abi::types::{
@@ -20,6 +17,7 @@ use adv_abi::types::{
     D3DSURFACE_DESC, D3DVIEWPORT9,
 };
 use adv_cpu::amd64::Access as Reach;
+use adv_machine::{ServiceEnv, ServiceOutcome};
 
 mod device;
 mod objects;
@@ -115,78 +113,40 @@ impl CreationParameters64 {
     }
 }
 
+trait IntoServiceOutcome {
+    fn into_service_outcome(self) -> ServiceOutcome;
+}
+impl IntoServiceOutcome for u32 {
+    fn into_service_outcome(self) -> ServiceOutcome {
+        ServiceOutcome::Return(self)
+    }
+}
+impl IntoServiceOutcome for ServiceOutcome {
+    fn into_service_outcome(self) -> ServiceOutcome {
+        self
+    }
+}
+
 /// An entry that passes its values to a full handler.
 macro_rules! forward {
     ($($name:ident = $handler:path, ($($argument:ident: $type:ty),*);)+) => {$(
         fn $name(
             call: &mut Call<'_>,
             (this, $($argument,)*): (Interface, $($type,)*),
-        ) -> Outcome {
-            // Draws and flushes may read buffers and levels the caller has locked.
-            let outcome = beside_storage(call, |env| {
-                $handler(env, key(this), $($argument.value()),*).into_outcome()
-            });
-            finish_private_releases64(call, outcome)
+        ) -> ServiceOutcome {
+            let env = &mut call.env();
+            let outcome = $handler(env, this.0, $($argument.value()),*).into_service_outcome();
+            resources::finish_private_releases(env, outcome)
         }
     )+};
 }
 
-fn finish_private_releases64(call: &mut Call<'_>, outcome: Outcome) -> Outcome {
-    match outcome {
-        Outcome::Call {
-            target,
-            args,
-            then,
-            stack,
-            unwindable,
-        } => Outcome::Call {
-            target,
-            args,
-            stack,
-            unwindable,
-            then: Box::new(move |env, resume| {
-                let outcome = then(env, resume);
-                crate::win64::with_call(env, move |call| finish_private_releases64(call, outcome))
-            }),
-        },
-        Outcome::Block {
-            wait,
-            then,
-            allow_time_skip,
-        } => Outcome::Block {
-            wait,
-            allow_time_skip,
-            then: Box::new(move |env, resume| {
-                let outcome = then(env, resume);
-                crate::win64::with_call(env, move |call| finish_private_releases64(call, outcome))
-            }),
-        },
-        Outcome::Defer { then } => Outcome::defer(move |env| {
-            let outcome = then(env);
-            crate::win64::with_call(env, move |call| finish_private_releases64(call, outcome))
-        }),
-        outcome => {
-            while let Some(pointer) = call.env().ext.get_mut::<State>().private_releases64.pop() {
-                if let Ok(header) = call.read(GuestPtr64::<adv_abi::com::Header64>::new(pointer))
-                    && let Some(slot) = header.vtable.offset(2)
-                    && let Ok(code) = call.read(slot)
-                {
-                    return call.enter_guest_at(code, None, &[pointer], move |call, _| {
-                        finish_private_releases64(call, outcome)
-                    });
-                }
-            }
-            outcome
-        }
-    }
-}
-
-fn write_interface(call: &mut Call<'_>, out: GuestPtr64<u64>, pointer: u32) -> Outcome {
+fn write_interface(call: &mut Call<'_>, out: GuestPtr64<u64>, pointer: u32) -> ServiceOutcome {
     if call.write(out, u64::from(pointer)).is_err() {
         release(&mut call.env(), pointer);
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn write_display_mode_ex(
@@ -194,19 +154,19 @@ fn write_display_mode_ex(
     out: GuestPtr64<D3DDISPLAYMODEEX>,
     rotation: GuestPtr64<u32>,
     display: D3DDISPLAYMODE,
-) -> Outcome {
+) -> ServiceOutcome {
     if out.is_null() {
         return if rotation.is_null() {
-            Outcome::Return(INVALID)
+            ServiceOutcome::Return(INVALID)
         } else {
-            Outcome::Return(call.write(rotation, 1u32).map_or(INVALID, |()| 0))
+            ServiceOutcome::Return(call.write(rotation, 1u32).map_or(INVALID, |()| 0))
         };
     }
     let size = size_of::<D3DDISPLAYMODEEX>() as u32;
     if call.read(out.cast::<u32>()).ok() != Some(size)
         || (!rotation.is_null() && call.check(rotation, Reach::Write).is_err())
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let mode = D3DDISPLAYMODEEX {
         Size: size,
@@ -219,35 +179,36 @@ fn write_display_mode_ex(
     if call.write(out, mode).is_err()
         || (!rotation.is_null() && call.write(rotation, 1u32).is_err())
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn query_interface(
     call: &mut Call<'_>,
     (this, iid, out): (Interface, GuestPtr64<Iid>, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(iid) = call.read(iid) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let pointer = match query_iid(&mut call.env(), this.0, iid) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn add_ref_entry(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(add_ref(&mut call.env(), this.0).unwrap_or(0))
+fn add_ref_entry(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(add_ref(&mut call.env(), this.0).unwrap_or(0))
 }
 
-fn release_entry(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    let outcome = in_storage(call, |env| release_op(env, this.0));
-    finish_private_releases64(call, outcome)
+fn release_entry(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome = release_op(env, this.0);
+    resources::finish_private_releases(env, outcome)
 }
 
 pub(crate) fn lookup(name: &str) -> Option<Entry> {
@@ -273,9 +234,9 @@ trait Value {
     fn value(self) -> Self::Value;
 }
 impl Value for Interface {
-    type Value = GuestPtr<()>;
-    fn value(self) -> GuestPtr<()> {
-        key(self)
+    type Value = u32;
+    fn value(self) -> u32 {
+        self.0
     }
 }
 macro_rules! plain {
@@ -356,34 +317,54 @@ mod hot_table {
     });
 }
 
+fn set_vertex_shader(
+    call: &mut Call<'_>,
+    (this, shader): (Interface, Interface),
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome =
+        ServiceOutcome::Return(shaders::set_shader_op(env, this.0, shader.0, Stage::Vertex));
+    resources::finish_private_releases(env, outcome)
+}
+
+fn set_pixel_shader(call: &mut Call<'_>, (this, shader): (Interface, Interface)) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome =
+        ServiceOutcome::Return(shaders::set_shader_op(env, this.0, shader.0, Stage::Pixel));
+    resources::finish_private_releases(env, outcome)
+}
+
+fn set_indices(call: &mut Call<'_>, (this, buffer): (Interface, Interface)) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome = ServiceOutcome::Return(buffers::set_indices_from(env, this.0, buffer.0, 0));
+    resources::finish_private_releases(env, outcome)
+}
+
 forward! {
-    set_render = fixed::set_render, (state: i32, value: u32);
-    set_stage = fixed::set_stage, (stage: u32, kind: i32, value: u32);
-    set_sampler = fixed::set_sampler, (sampler: u32, kind: i32, value: u32);
-    set_fvf = fixed::set_fvf, (fvf: u32);
-    set_vertex_shader = shaders::set_vertex, (shader: Interface);
-    set_pixel_shader = shaders::set_pixel, (shader: Interface);
-    set_declaration = declaration::set, (declaration: Interface);
-    set_stream = buffers::set_stream,
+    set_render = fixed::set_render_op, (state: i32, value: u32);
+    set_stage = fixed::set_stage_op, (stage: u32, kind: i32, value: u32);
+    set_sampler = fixed::set_sampler_op, (sampler: u32, kind: i32, value: u32);
+    set_fvf = fixed::set_fvf_op, (fvf: u32);
+    set_declaration = declaration::set_op, (declaration: Interface);
+    set_stream = buffers::set_stream_op,
         (stream: u32, buffer: Interface, offset: u32, stride: u32);
-    set_stream_freq = buffers::set_stream_freq, (stream: u32, setting: u32);
-    set_indices = buffers::set_indices, (buffer: Interface);
-    set_texture = resources::set_texture, (stage: u32, texture: Interface);
-    set_npatch = creation::set_npatch, (segments: f32);
-    set_target = targets::set, (index: u32, surface: Interface);
-    set_depth = depth::set, (surface: Interface);
-    begin_scene = super::begin_scene, ();
-    end_scene = super::end_scene, ();
-    capture = stateblocks::capture, ();
-    apply = stateblocks::apply, ();
-    draw = buffers::draw, (kind: i32, start: u32, count: u32);
-    draw_indexed = buffers::draw_indexed,
+    set_stream_freq = buffers::set_stream_freq_op, (stream: u32, setting: u32);
+    set_texture = resources::set_texture_op, (stage: u32, texture: Interface);
+    set_npatch = creation::set_npatch_op, (segments: f32);
+    set_target = targets::set_op, (index: u32, surface: Interface);
+    set_depth = depth::set_op, (surface: Interface);
+    begin_scene = super::begin_scene_op, ();
+    end_scene = super::end_scene_op, ();
+    capture = stateblocks::capture_op, ();
+    apply = stateblocks::apply_op, ();
+    draw = buffers::draw_op, (kind: i32, start: u32, count: u32);
+    draw_indexed = buffers::draw_indexed_op,
         (kind: i32, base: i32, minimum: u32, vertices: u32, start: u32, count: u32);
 }
 
-fn status(result: Result<u32, u32>) -> Outcome {
+fn status(result: Result<u32, u32>) -> ServiceOutcome {
     let (Ok(code) | Err(code)) = result;
-    Outcome::Return(code)
+    ServiceOutcome::Return(code)
 }
 
 /// Settle that `this` is a device, before anything its caller points to is read.
@@ -399,8 +380,8 @@ fn read<T: bytemuck::Pod>(call: &mut Call<'_>, at: GuestPtr64<T>) -> Result<T, u
 fn get<T: bytemuck::Pod>(
     call: &mut Call<'_>,
     out: GuestPtr64<T>,
-    value: impl FnOnce(&Env<'_>) -> Option<T>,
-) -> Outcome {
+    value: impl FnOnce(&ServiceEnv<'_>) -> Option<T>,
+) -> ServiceOutcome {
     status((|| {
         let value = value(&call.env()).ok_or(INVALID)?;
         call.write(out, value).map_err(|_| INVALID)?;
@@ -410,7 +391,7 @@ fn get<T: bytemuck::Pod>(
 
 type Word = GuestPtr64<u32>;
 
-fn get_render(call: &mut Call<'_>, (this, state, out): (Interface, i32, Word)) -> Outcome {
+fn get_render(call: &mut Call<'_>, (this, state, out): (Interface, i32, Word)) -> ServiceOutcome {
     get(call, out, |env| {
         fixed::current(env, this.0)?.render.get(&state).copied()
     })
@@ -418,7 +399,7 @@ fn get_render(call: &mut Call<'_>, (this, state, out): (Interface, i32, Word)) -
 fn get_stage(
     call: &mut Call<'_>,
     (this, stage, kind, out): (Interface, u32, i32, Word),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         fixed::stage_value(&*fixed::current(env, this.0)?, Dialect::D3D9, stage, kind)
     })
@@ -426,22 +407,28 @@ fn get_stage(
 fn get_sampler(
     call: &mut Call<'_>,
     (this, sampler, kind, out): (Interface, u32, i32, Word),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         fixed::sampler_value(&*fixed::current(env, this.0)?, sampler, kind)
     })
 }
-fn get_fvf(call: &mut Call<'_>, (this, out): (Interface, Word)) -> Outcome {
+fn get_fvf(call: &mut Call<'_>, (this, out): (Interface, Word)) -> ServiceOutcome {
     get(call, out, |env| Some(fixed::current(env, this.0)?.fvf))
 }
-fn get_stream_freq(call: &mut Call<'_>, (this, stream, out): (Interface, u32, Word)) -> Outcome {
+fn get_stream_freq(
+    call: &mut Call<'_>,
+    (this, stream, out): (Interface, u32, Word),
+) -> ServiceOutcome {
     get(call, out, |env| {
         let hot = device(env, this.0)?.hot.borrow();
         hot.buffers.frequencies.get(stream as usize).copied()
     })
 }
 
-fn set_viewport(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<D3DVIEWPORT9>)) -> Outcome {
+fn set_viewport(
+    call: &mut Call<'_>,
+    (this, at): (Interface, GuestPtr64<D3DVIEWPORT9>),
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let viewport = read(call, at)?;
@@ -451,20 +438,20 @@ fn set_viewport(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<D3DVIEWP
 fn get_viewport(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<D3DVIEWPORT9>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         let viewport = fixed::current(env, this.0)?.viewport;
         Some(fixed::state_map::to_viewport(viewport))
     })
 }
-fn set_scissor(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<RECT>)) -> Outcome {
+fn set_scissor(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<RECT>)) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let scissor = read(call, at)?;
         Ok(fixed::change_scissor(&mut call.env(), this.0, scissor))
     })())
 }
-fn get_scissor(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<RECT>)) -> Outcome {
+fn get_scissor(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<RECT>)) -> ServiceOutcome {
     get(call, out, |env| {
         let scissor = fixed::current(env, this.0)?.scissor;
         Some(fixed::state_map::to_scissor(scissor))
@@ -473,7 +460,10 @@ fn get_scissor(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<RECT>)) 
 
 type Matrix = GuestPtr64<[f32; 16]>;
 
-fn set_transform(call: &mut Call<'_>, (this, kind, at): (Interface, i32, Matrix)) -> Outcome {
+fn set_transform(
+    call: &mut Call<'_>,
+    (this, kind, at): (Interface, i32, Matrix),
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let slot = fixed::transform_slot(kind).ok_or(UNAVAILABLE)?;
@@ -482,7 +472,10 @@ fn set_transform(call: &mut Call<'_>, (this, kind, at): (Interface, i32, Matrix)
         Ok(fixed::change_transform(env, this.0, set, slot, matrix))
     })())
 }
-fn multiply_transform(call: &mut Call<'_>, (this, kind, at): (Interface, i32, Matrix)) -> Outcome {
+fn multiply_transform(
+    call: &mut Call<'_>,
+    (this, kind, at): (Interface, i32, Matrix),
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let slot = fixed::multiplied_slot(&mut call.env(), kind)?;
@@ -491,7 +484,10 @@ fn multiply_transform(call: &mut Call<'_>, (this, kind, at): (Interface, i32, Ma
         Ok(fixed::change_transform(env, this.0, multiply, slot, matrix))
     })())
 }
-fn get_transform(call: &mut Call<'_>, (this, kind, out): (Interface, i32, Matrix)) -> Outcome {
+fn get_transform(
+    call: &mut Call<'_>,
+    (this, kind, out): (Interface, i32, Matrix),
+) -> ServiceOutcome {
     get(call, out, |env| {
         let slot = fixed::transform_slot(kind)?;
         Some(fixed::current(env, this.0)?.transforms[slot as usize])
@@ -500,7 +496,10 @@ fn get_transform(call: &mut Call<'_>, (this, kind, out): (Interface, i32, Matrix
 
 type Plane = GuestPtr64<[f32; 4]>;
 
-fn set_clip_plane(call: &mut Call<'_>, (this, index, at): (Interface, u32, Plane)) -> Outcome {
+fn set_clip_plane(
+    call: &mut Call<'_>,
+    (this, index, at): (Interface, u32, Plane),
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         if index >= 6 {
@@ -511,7 +510,10 @@ fn set_clip_plane(call: &mut Call<'_>, (this, index, at): (Interface, u32, Plane
         Ok(programmable::change_clip_plane(env, this.0, index, values))
     })())
 }
-fn get_clip_plane(call: &mut Call<'_>, (this, index, out): (Interface, u32, Plane)) -> Outcome {
+fn get_clip_plane(
+    call: &mut Call<'_>,
+    (this, index, out): (Interface, u32, Plane),
+) -> ServiceOutcome {
     get(call, out, |env| {
         let fixed = fixed::current(env, this.0)?;
         fixed.clip_planes.get(index as usize).copied()
@@ -537,7 +539,7 @@ fn set_constants(
     stage: Stage,
     kind: ConstantKind,
     (this, start, at, count): (Interface, u32, GuestPtr64<u8>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let (range, bytes) = constants((stage, kind), start, count)?;
@@ -546,7 +548,8 @@ fn set_constants(
         call.read_bytes(at, data).map_err(|_| INVALID)?;
         let env = &mut call.env();
         let com = com(env);
-        let Some(Payload::Device(d)) = com.get_mut::<Payload>(&mut env.sys.objects, this.0.into())
+        let Some(Payload::Device(d)) =
+            com.get_mut::<Payload>(&mut env.services.objects, this.0.into())
         else {
             return Err(INVALID);
         };
@@ -559,7 +562,7 @@ fn get_constants(
     stage: Stage,
     kind: ConstantKind,
     (this, start, out, count): (Interface, u32, GuestPtr64<u8>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let (range, bytes) = constants((stage, kind), start, count)?;
@@ -578,7 +581,7 @@ fn get_constants(
 fn get_level_desc(
     call: &mut Call<'_>,
     (this, level, out): (Interface, u32, GuestPtr64<D3DSURFACE_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         let texture = resources::resource(env, this.0)?;
         if texture.kind != resources::Kind::Texture {
@@ -623,19 +626,16 @@ fn present_device(
     window: Handle64,
     named: Named,
     flags: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     if device(&call.env(), this.0).is_none() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     match regions(call, named) {
         Ok(regions) => {
             let window = Handle(handle(window));
-            // Showing the window may take pixels GDI drew in the caller's memory.
-            in_storage(call, |env| {
-                present_with_flags(env, key(this), regions, window, flags)
-            })
+            present_with_flags(&mut call.env(), key(this), regions, window, flags)
         }
-        Err(code) => Outcome::Return(code),
+        Err(code) => ServiceOutcome::Return(code),
     }
 }
 
@@ -648,7 +648,7 @@ fn present(
         Handle64,
         GuestPtr64<()>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     present_device(call, this, window, (source, destination, dirty), 0)
 }
 
@@ -662,9 +662,9 @@ fn present_ex(
         GuestPtr64<()>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if ex::refuses_present(flags) {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     present_device(call, this, window, (source, destination, dirty), flags)
 }
@@ -679,18 +679,16 @@ fn present_chain(
         GuestPtr64<()>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if swapchain::resolve(&call.env(), this.0).is_none() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     match regions(call, (source, destination, dirty)) {
         Ok(regions) => {
             let window = Handle(handle(window));
-            in_storage(call, |env| {
-                swapchain::present_regions(env, key(this), regions, window, flags)
-            })
+            swapchain::present_regions(&mut call.env(), this.0, regions, window, flags)
         }
-        Err(code) => Outcome::Return(code),
+        Err(code) => ServiceOutcome::Return(code),
     }
 }
 

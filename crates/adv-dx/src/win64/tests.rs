@@ -1,13 +1,14 @@
-//! A 64-bit caller of the entries, with its stack and data above 4 GiB.
+//! Pure 64-bit test caller of DirectX entries — owns [`Vm64`], [`Services`],
+//! and [`Ext`] directly with zero 32-bit [`Machine`].
 use super::*;
 use adv_abi::Registry;
 use adv_abi::guest::ms_x64::Gpr;
-use adv_cpu::JitCpu;
 use adv_cpu::amd64::{Access, GuestAddressSpace, Permissions, ScalarState};
-use adv_cpu::backend::{GuestExt, Prot};
 #[cfg(feature = "gpu")]
 use adv_cpu::body::Stop;
-use adv_machine::Machine;
+use adv_cpu::{GuestVa, JitCpu};
+use adv_machine::amd64::{Placement, RW, RX};
+use adv_machine::{Clock, Machine};
 
 const PAGE: u64 = 0x1000;
 /// Four writable pages, then nothing.
@@ -68,9 +69,10 @@ macro_rules! args {
 pub(crate) use args;
 
 pub(crate) struct Guest {
-    pub m: Machine<JitCpu>,
     pub state: ScalarState,
-    pub space: GuestAddressSpace,
+    pub vm: Vm64,
+    pub services: Services,
+    pub ext: Ext,
     thunk: u32,
     /// RSP at a call's first instruction.
     rsp: u64,
@@ -83,19 +85,13 @@ pub(crate) struct Guest {
 }
 
 impl Host for Guest {
-    fn invocation(&mut self) -> Invocation<'_> {
-        self.lent += 1;
-        Invocation {
+    fn parts(&mut self) -> HostParts<'_> {
+        HostParts {
+            context: 0,
             state: &mut self.state,
-            space: &mut self.space,
-        }
-    }
-    fn env(&mut self) -> Env<'_> {
-        Env {
-            context: self.m.sys.current,
-            cpu: &mut self.m.cpu,
-            sys: &mut self.m.sys,
-            ext: &mut self.m.ext,
+            vm: &mut self.vm,
+            services: &mut self.services,
+            ext: &mut self.ext,
             thunk: self.thunk,
         }
     }
@@ -103,89 +99,77 @@ impl Host for Guest {
         let (direct, code) = self.direct?;
         (direct == name).then_some(code)
     }
+    fn note_access(&mut self) {
+        self.lent += 1;
+    }
 }
-
-/// The address space of a process whose machine runs without it.
-struct Suspended(Option<GuestAddressSpace>);
 
 /// What a method reached through a stub never runs.
 const WRONG: Entry = |_| panic!("the stub does not name its method");
 
 impl Guest {
-    /// A process on `m`, or the one it was [suspended](Self::suspend) from.
-    pub fn new(mut m: Machine<JitCpu>) -> Self {
-        let suspended = m.ext.try_get_mut::<Suspended>();
-        let space = suspended.and_then(|suspended| suspended.0.take());
+    /// Extract `Services` and `Ext` from a front-setup fixture and drop the
+    /// 32-bit `Machine` immediately so all Win64 execution runs pure 64-bit.
+    pub fn new(m: Machine<JitCpu>) -> Self {
         let mut guest = Self {
-            m,
             state: ScalarState::new(ENTRY),
-            space: space.unwrap_or_else(Self::space),
+            vm: Self::vm(),
+            services: m.sys.services,
+            ext: m.ext,
             thunk: 0,
             rsp: RSP,
             calling: None,
             lent: 0,
             direct: None,
         };
-        realm::enter(&mut guest).unwrap();
-        realm::publish(&mut guest).unwrap();
+        ComArena64::enter(&mut guest.vm, &mut guest.ext, ENTRY).unwrap();
         guest
     }
 
-    /// The machine by itself, for tests that look at its side.
-    #[cfg(feature = "gpu")]
-    pub fn suspend(mut self) -> Machine<JitCpu> {
-        self.m.ext.insert(Suspended(Some(self.space)));
-        self.m
-    }
-
-    fn space() -> GuestAddressSpace {
-        let mut space = GuestAddressSpace::new(8192);
+    fn vm() -> Vm64 {
+        let mut vm = Vm64::new(GuestAddressSpace::new(8192));
         for (at, pages) in [(DATA, 4), (STACK, 1)] {
-            space.map_zeroed(at, pages * PAGE, WRITABLE).unwrap();
+            vm.reserve(Placement::Fixed(GuestVa(at)), pages * PAGE)
+                .unwrap();
+            vm.commit(GuestVa(at), pages * PAGE, RW).unwrap();
         }
-        let code = Permissions {
-            read: true,
-            write: false,
-            execute: true,
-        };
-        space.map_zeroed(CALLBACK, PAGE, code).unwrap();
-        space
+        vm.reserve(Placement::Fixed(GuestVa(CALLBACK)), PAGE)
+            .unwrap();
+        vm.commit(GuestVa(CALLBACK), PAGE, RW).unwrap();
+        vm.protect(GuestVa(CALLBACK), PAGE, RX).unwrap();
+        vm
     }
 
     /// An interface whose methods are `names`, in vtable order.
     #[allow(dead_code)]
     pub fn object(&mut self, module: &str, names: &[&str]) -> u64 {
-        let env = &mut self.env();
-        let key = interfaces(env.ext).unwrap().alloc().unwrap();
-        let table = env.sys.vm.alloc(env.cpu, 0x1000, Prot::RW).unwrap();
-        for (slot, name) in names.iter().enumerate() {
-            let method = env.sys.thunks.publish(env.cpu, module, name).unwrap();
-            env.cpu.write_u32(table + 4 * slot as u32, method).unwrap();
-        }
-        env.cpu.write_u32(key, table).unwrap();
-        realm::publish(self).unwrap();
-        key.into()
+        let key = ComArena64::alloc_interface_dynamic(&mut self.vm, &mut self.ext, module, names)
+            .unwrap();
+        ComArena64::patch_direct(self).unwrap();
+        u64::from(key)
     }
 
     pub fn put<T: Pod>(&mut self, at: u64, value: T) {
-        GuestPtr64::new(at).write(&mut self.space, value).unwrap();
+        GuestPtr64::new(at)
+            .write(&mut self.vm.memory, value)
+            .unwrap();
     }
     pub fn get<T: Pod>(&self, at: u64) -> T {
-        GuestPtr64::new(at).read(&self.space).unwrap()
+        GuestPtr64::new(at).read(&self.vm.memory).unwrap()
     }
 
     /// The address of `value` on a page the caller can only read.
     pub fn read_only<T: Pod>(&mut self, value: T) -> u64 {
         const AT: u64 = 0x1_7000_0000;
-        if self.space.map_zeroed(AT, PAGE, WRITABLE).is_err() {
-            self.space.protect(AT, PAGE, WRITABLE).unwrap();
+        if self.vm.memory.map_zeroed(AT, PAGE, WRITABLE).is_err() {
+            self.vm.memory.protect(AT, PAGE, WRITABLE).unwrap();
         }
         self.put(AT, value);
         let readable = Permissions {
             write: false,
             ..WRITABLE
         };
-        self.space.protect(AT, PAGE, readable).unwrap();
+        self.vm.memory.protect(AT, PAGE, readable).unwrap();
         AT
     }
 
@@ -194,12 +178,12 @@ impl Guest {
         const AT: u64 = 0x3_0000_0000;
         let mut end = AT;
         for size in (0..14).rev().map(|shift| PAGE << shift) {
-            while self.space.map_zeroed(end, size, WRITABLE).is_ok() {
+            while self.vm.memory.map_zeroed(end, size, WRITABLE).is_ok() {
                 end += size;
             }
         }
         let result = calls(self);
-        self.space.unmap(AT, end - AT).unwrap();
+        self.vm.memory.unmap(AT, end - AT).unwrap();
         result
     }
 
@@ -207,6 +191,25 @@ impl Guest {
     #[cfg(feature = "gpu")]
     pub fn on_call<R>(&mut self, body: impl FnOnce(&mut Call<'_>) -> R) -> R {
         body(&mut Call { host: self })
+    }
+
+    /// A [`ServiceEnv`] backed by this guest's [`Vm64`].
+    #[allow(dead_code)]
+    pub fn env(&mut self) -> ServiceEnv<'_> {
+        ServiceEnv {
+            context: 0,
+            vm: &mut self.vm,
+            services: &mut self.services,
+            ext: &mut self.ext,
+            thunk: self.thunk,
+        }
+    }
+
+    /// Run `body` with a [`ServiceEnv`] backed by this guest's [`Vm64`].
+    #[allow(dead_code)]
+    pub fn with_env<R>(&mut self, body: impl FnOnce(&mut ServiceEnv<'_>) -> R) -> R {
+        let mut env = self.env();
+        body(&mut env)
     }
 
     /// Judge the header, table and `IUnknown` methods of an interface by what
@@ -220,7 +223,7 @@ impl Guest {
         assert!(table >> 32 != 0 && table.is_multiple_of(8), "{table:#x}");
         let methods = self.get::<[u64; 3]>(table);
         for (index, method) in methods.into_iter().enumerate() {
-            let is_code = self.space.check(method, 1, Access::Execute).is_ok();
+            let is_code = self.vm.memory.check(method, 1, Access::Execute).is_ok();
             assert!(is_code, "slot {index}: {method:#x}");
             assert!(!methods[..index].contains(&method), "slot {index}");
         }
@@ -235,7 +238,7 @@ impl Guest {
     pub fn words(&self, at: u64, count: u32) -> Vec<u32> {
         let mut words = vec![0; count as usize];
         let bytes = bytemuck::cast_slice_mut(&mut words);
-        self.space.read(at, bytes).unwrap();
+        self.vm.memory.read(at, bytes).unwrap();
         words
     }
 
@@ -275,22 +278,14 @@ impl Guest {
         self.state.regs[Gpr::Rax as usize]
     }
 
-    pub fn outcome(&mut self, module: &str, name: &str, arguments: &[Arg]) -> Option<Outcome> {
+    pub fn outcome(
+        &mut self,
+        module: &str,
+        name: &str,
+        arguments: &[Arg],
+    ) -> Option<ServiceOutcome> {
         let entry = lookup(module, name).unwrap_or_else(|| panic!("no entry for {name}"));
-        // Diagnostics name the method by its thunk, where the fixture has one.
-        let known = self.m.sys.thunks.resolver().host_fn(module, name).is_some();
-        self.thunk = if known {
-            self.m
-                .sys
-                .thunks
-                .publish(&mut self.m.cpu, module, name)
-                .unwrap();
-            self.m.sys.thunks.published_index(module, name).unwrap()
-        } else {
-            0
-        };
-        // Of the objects a test made without a call.
-        realm::publish(self).unwrap();
+        self.thunk = 0;
         self.enter(arguments);
         self.calling = Some((entry, arguments.to_vec()));
         dispatch(entry, self)
@@ -346,7 +341,7 @@ impl Guest {
 
     pub fn call64(&mut self, module: &str, name: &str, arguments: &[Arg]) -> u64 {
         let outcome = self.outcome(module, name, arguments);
-        if let Some(Outcome::Fail(error)) = &outcome {
+        if let Some(ServiceOutcome::Fail(error)) = &outcome {
             panic!("{name}: {error}");
         }
         assert!(outcome.is_none(), "{name} did not finish");
@@ -354,14 +349,12 @@ impl Guest {
         self.returned(&before)
     }
 
-    /// The answer of a call and how often it reached for guest memory, beyond
+    /// The answer of a call and how often it touched caller memory beyond
     /// decoding its arguments and returning.
     pub fn accesses(&mut self, module: &str, name: &str, arguments: &[Arg]) -> (u32, usize) {
-        // Which may take time for the interfaces of later calls.
-        realm::enter(self).unwrap();
         self.lent = 0;
         let answer = self.call(module, name, arguments);
-        (answer, self.lent - 3)
+        (answer, self.lent)
     }
 
     /// The answer of an entry no method has.
@@ -392,7 +385,7 @@ impl Guest {
     pub fn method(&mut self, this: u64, slot: u16, arguments: &[Arg]) -> u32 {
         let arguments = [&[Arg::Wide(this)], arguments].concat();
         let outcome = self.method_outcome(this, slot, &arguments);
-        if let Some(Outcome::Fail(error)) = &outcome {
+        if let Some(ServiceOutcome::Fail(error)) = &outcome {
             panic!("slot {slot}: {error}");
         }
         assert!(outcome.is_none(), "slot {slot} did not finish");
@@ -401,7 +394,12 @@ impl Guest {
     }
 
     /// What a method asks for that is called through its slot.
-    pub fn method_outcome(&mut self, this: u64, slot: u16, arguments: &[Arg]) -> Option<Outcome> {
+    pub fn method_outcome(
+        &mut self,
+        this: u64,
+        slot: u16,
+        arguments: &[Arg],
+    ) -> Option<ServiceOutcome> {
         self.arrive(this, slot, arguments);
         self.thunk = 0;
         self.calling = Some((WRONG, arguments.to_vec()));
@@ -411,14 +409,14 @@ impl Guest {
     /// Stand where the call of a method through its slot enters the machine.
     pub fn arrive(&mut self, this: u64, slot: u16, arguments: &[Arg]) {
         let header = GuestPtr64::<Header64>::new(this);
-        let code = header.method(&self.space, slot).unwrap();
+        let code = header.method(&self.vm.memory, slot).unwrap();
         self.enter(arguments);
         self.state.rip = code;
         for _ in 0..4 {
             if self.state.rip == ENTRY {
                 break;
             }
-            self.state.step(&mut self.space).unwrap();
+            self.state.step(&mut self.vm.memory).unwrap();
         }
         assert_eq!(self.state.rip, ENTRY, "slot {slot} leads nowhere");
     }
@@ -435,10 +433,14 @@ impl Guest {
         let body = super::body(module, name).unwrap_or_else(|| panic!("no body for {name}"));
         self.enter(arguments);
         let before = self.state.clone();
-        // SAFETY: the caller passes no services, or those of `self.m`, which
-        // outlives the call and is not touched during it.
+        // SAFETY: the caller passes no services, or those derived from
+        // `self.ext`, which outlives the call and is not touched during it.
         let host = unsafe { adv_abi::guest::ms_x64::direct::Host::lending(services) };
-        let result = body.run(self.invocation(), host);
+        let invocation = Invocation {
+            state: &mut self.state,
+            space: &mut self.vm.memory,
+        };
+        let result = body.run(invocation, host);
         if let Err(stop) = result {
             assert_eq!((self.state.rip, &self.state.regs), (ENTRY, &before.regs));
             return Err(stop);
@@ -483,9 +485,19 @@ pub(crate) fn check_registered(registry: &Registry, module: &str, methods: &[&st
 }
 
 pub(crate) fn guest() -> Guest {
-    let cpu = JitCpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
-    let clock = adv_machine::Clock::virtual_time();
-    Guest::new(Machine::new(cpu, Registry::default(), clock).unwrap())
+    let mut guest = Guest {
+        state: ScalarState::new(ENTRY),
+        vm: Guest::vm(),
+        services: Services::new(Clock::virtual_time()),
+        ext: Ext::default(),
+        thunk: 0,
+        rsp: RSP,
+        calling: None,
+        lent: 0,
+        direct: None,
+    };
+    ComArena64::enter(&mut guest.vm, &mut guest.ext, ENTRY).unwrap();
+    guest
 }
 
 #[test]
@@ -565,11 +577,11 @@ fn unfinished_and_unreadable_calls_stay_where_they_are() {
     let place = |guest: &Guest| (guest.state.rip, guest.state.regs);
     guest.enter(&[]);
     let before = place(&guest);
-    let waiting = dispatch(|_| Ok(Outcome::ExitThread(3)), &mut guest);
-    assert!(matches!(waiting, Some(Outcome::ExitThread(3))));
+    let waiting = dispatch(|_| Ok(ServiceOutcome::ExitThread(3)), &mut guest);
+    assert!(matches!(waiting, Some(ServiceOutcome::ExitThread(3))));
     assert_eq!(place(&guest), before);
     // What the machine's continuation answers returns to the caller.
-    assert!(settle(&mut guest, Outcome::Return64(1 << 40)).is_none());
+    assert!(settle(&mut guest, ServiceOutcome::Return64(1 << 40)).is_none());
     assert_eq!(guest.state.rip, CALLER);
     assert_eq!(guest.state.regs[Gpr::Rax as usize], 1 << 40);
 
@@ -581,7 +593,7 @@ fn unfinished_and_unreadable_calls_stay_where_they_are() {
         panic!("read {fifth} from an unmapped stack");
     };
     let fault = dispatch(entry, &mut guest);
-    assert!(matches!(fault, Some(Outcome::Fail(_))));
+    assert!(matches!(fault, Some(ServiceOutcome::Fail(_))));
     assert_eq!(place(&guest), before);
 }
 

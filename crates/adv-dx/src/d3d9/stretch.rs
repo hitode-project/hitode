@@ -86,51 +86,53 @@ pub(super) fn stretch(
         (Ok(from), Ok(to)) => (from, to),
         _ => return Outcome::Return(INVALID),
     };
-    copy(
-        env,
-        this,
-        (source, from),
-        (destination, to),
-        filter,
-        Scaler::Stretch,
-    )
+    crate::run_service_with(env, |env| {
+        copy(
+            env,
+            this.addr(),
+            (source.addr(), from),
+            (destination.addr(), to),
+            filter,
+            Scaler::Stretch,
+        )
+    })
 }
 
 /// Copies between default-pool surfaces, after their containers' dirty
 /// contents reach the GPU.
 pub(super) fn copy(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    source: (GuestPtr<()>, Option<RECT>),
-    destination: (GuestPtr<()>, Option<RECT>),
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    source: (u32, Option<RECT>),
+    destination: (u32, Option<RECT>),
     filter: i32,
     scaler: Scaler,
-) -> Outcome {
-    dirty::flush_if_container(env, source.0.addr(), move |env| {
-        dirty::flush_if_container(env, destination.0.addr(), move |env| {
+) -> ServiceOutcome {
+    dirty::flush_if_container(env, source.0, move |env| {
+        dirty::flush_if_container(env, destination.0, move |env| {
             copy_body(env, this, source, destination, filter, scaler)
         })
     })
 }
 fn copy_body(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    (source, source_rect): (GuestPtr<()>, Option<RECT>),
-    (destination, destination_rect): (GuestPtr<()>, Option<RECT>),
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    (source, source_rect): (u32, Option<RECT>),
+    (destination, destination_rect): (u32, Option<RECT>),
     filter: i32,
     scaler: Scaler,
-) -> Outcome {
+) -> ServiceOutcome {
     let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
-        .filter(|_| device(env, this.addr()).is_some())
+        .identity::<Payload>(&env.services.objects, this.into())
+        .filter(|_| device(env, this).is_some())
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    let Some(src) = resources::resource(env, source.addr()) else {
-        return Outcome::Return(INVALID);
+    let Some(src) = resources::resource(env, source) else {
+        return ServiceOutcome::Return(INVALID);
     };
-    let Some(dst) = resources::resource(env, destination.addr()) else {
-        return Outcome::Return(INVALID);
+    let Some(dst) = resources::resource(env, destination) else {
+        return ServiceOutcome::Return(INVALID);
     };
     if src.kind != resources::Kind::Surface
         || dst.kind != resources::Kind::Surface
@@ -141,16 +143,16 @@ fn copy_body(
         || resources::locked(env, src)
         || resources::locked(env, dst)
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let from = match bounded(source_rect, src.desc.Width, src.desc.Height) {
         Ok(rect) => rect,
-        Err(error) => return Outcome::Return(error),
+        Err(error) => return ServiceOutcome::Return(error),
     };
     let drawn = scaler.drawn(destination_rect);
     let to = match bounded(drawn, dst.desc.Width, dst.desc.Height) {
         Ok(rect) => rect,
-        Err(error) => return Outcome::Return(error),
+        Err(error) => return ServiceOutcome::Return(error),
     };
     let mut mapping = adv_device::gpu::BlitMapping::between(from, to);
     if let Some(whole) = destination_rect {
@@ -159,13 +161,13 @@ fn copy_body(
     let sampling = match filter {
         0 | 1 => adv_device::gpu::Filter::Nearest,
         2 => adv_device::gpu::Filter::Linear,
-        _ => return Outcome::Return(INVALID),
+        _ => return ServiceOutcome::Return(INVALID),
     };
     let source_description = src.desc;
     let destination_description = dst.desc;
-    let unavailable = |env: &mut Env<'_>, reason: &str| {
+    let unavailable = |env: &mut ServiceEnv<'_>, reason: &str| {
         // Actual requested rectangles belong in the bounded warning evidence.
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::StretchRect",
             &format!(
@@ -186,7 +188,7 @@ fn copy_body(
                 to.y + to.h,
             ),
         );
-        Outcome::Return(UNAVAILABLE)
+        ServiceOutcome::Return(UNAVAILABLE)
     };
     if src.depth.is_some()
         || dst.depth.is_some()
@@ -206,7 +208,7 @@ fn copy_body(
         );
     }
     if scaler == Scaler::Stretch && (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if dst.desc.Usage == 0 && src.desc.Usage != 0 {
         return unavailable(
@@ -215,10 +217,10 @@ fn copy_body(
         );
     }
     let source_id = com(env)
-        .identity::<Payload>(&env.sys.objects, source.addr().into())
+        .identity::<Payload>(&env.services.objects, source.into())
         .unwrap();
     let destination_id = com(env)
-        .identity::<Payload>(&env.sys.objects, destination.addr().into())
+        .identity::<Payload>(&env.services.objects, destination.into())
         .unwrap();
     if dst.container.is_some() && dst.desc.Usage & 1 == 0 {
         return unavailable(env, "texture destinations require render-target usage");
@@ -284,17 +286,26 @@ pub(super) fn update_surface(
             Err(_) => return Outcome::Return(INVALID),
         }
     };
-    update_surface_values(env, this, source, from, destination, point)
+    crate::run_service_with(env, |env| {
+        update_surface_values(
+            env,
+            this.addr(),
+            source.addr(),
+            from,
+            destination.addr(),
+            point,
+        )
+    })
 }
 pub(super) fn update_surface_values(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    source: GuestPtr<()>,
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    source: u32,
     source_rect: Option<RECT>,
-    destination: GuestPtr<()>,
+    destination: u32,
     destination_point: Option<POINT>,
-) -> Outcome {
-    dirty::flush_if_container(env, destination.addr(), move |env| {
+) -> ServiceOutcome {
+    dirty::flush_if_container(env, destination, move |env| {
         update_surface_body(
             env,
             this,
@@ -306,20 +317,20 @@ pub(super) fn update_surface_values(
     })
 }
 fn update_surface_body(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    source: GuestPtr<()>,
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    source: u32,
     source_rect: Option<RECT>,
-    destination: GuestPtr<()>,
+    destination: u32,
     destination_point: Option<POINT>,
-) -> Outcome {
+) -> ServiceOutcome {
     let prepared = (|| {
         let owner = com(env)
-            .identity::<Payload>(&env.sys.objects, this.addr().into())
-            .filter(|_| device(env, this.addr()).is_some())
+            .identity::<Payload>(&env.services.objects, this.into())
+            .filter(|_| device(env, this).is_some())
             .ok_or(INVALID)?;
-        let src = resources::resource(env, source.addr()).ok_or(INVALID)?;
-        let dst = resources::resource(env, destination.addr()).ok_or(INVALID)?;
+        let src = resources::resource(env, source).ok_or(INVALID)?;
+        let dst = resources::resource(env, destination).ok_or(INVALID)?;
         if src.kind != resources::Kind::Surface
             || dst.kind != resources::Kind::Surface
             || src.device != owner
@@ -365,9 +376,14 @@ fn update_surface_body(
         let span = format::span(src.desc.Format, pitch, from.w, from.h).ok_or(INVALID)?;
         let address = resources::storage(env, src)
             .ok_or(INVALID)?
-            .checked_add(format::offset(src.desc.Format, pitch, from.x, from.y).ok_or(UNAVAILABLE)?)
+            .checked_add(u64::from(
+                format::offset(src.desc.Format, pitch, from.x, from.y).ok_or(UNAVAILABLE)?,
+            ))
             .ok_or(INVALID)?;
-        adv_abi::guest::check_range(env.cpu, address, span, Prot::READ).map_err(|_| INVALID)?;
+        env.vm
+            .mem()
+            .check_read(address, u64::from(span))
+            .map_err(|_| INVALID)?;
         let provider = env.ext.get::<State>().provider;
         let target = dst
             .surface
@@ -377,7 +393,7 @@ fn update_surface_body(
             Some(container) => (container, Some(dst.level)),
             None => (
                 com(env)
-                    .identity::<Payload>(&env.sys.objects, destination.addr().into())
+                    .identity::<Payload>(&env.services.objects, destination.into())
                     .ok_or(INVALID)?,
                 None,
             ),
@@ -389,25 +405,30 @@ fn update_surface_body(
                 let pitch = format::pitch(dst.desc.Format, dst.desc.Width).ok_or(INVALID)?;
                 let offset = format::offset(dst.desc.Format, pitch, rectangle.x, rectangle.y)
                     .ok_or(INVALID)?;
-                Ok::<_, u32>((address.checked_add(offset).ok_or(INVALID)?, pitch))
+                Ok::<_, u32>((
+                    address.checked_add(u64::from(offset)).ok_or(INVALID)?,
+                    pitch,
+                ))
             })
             .transpose()?;
         if let Some((address, dst_pitch)) = shadow {
             let dst_span =
                 format::span(dst.desc.Format, dst_pitch, from.w, from.h).ok_or(INVALID)?;
-            adv_abi::guest::check_range(env.cpu, address, dst_span, Prot::WRITE)
+            env.vm
+                .mem()
+                .check_write(address, u64::from(dst_span))
                 .map_err(|_| INVALID)?;
         }
         let mut raw = Vec::new();
         if shadow.is_some() {
             raw.resize(span as usize, 0);
-            env.cpu.read(address, &mut raw).map_err(|_| INVALID)?;
+            env.vm.mem().read(address, &mut raw).map_err(|_| INVALID)?;
         }
         let state = env.ext.get_mut::<State>();
         let gpu = state.gpu.as_mut().ok_or(UNAVAILABLE)?;
         let guest = format::plane(source_format, address, pitch, (from.w, from.h));
         let (pixels, pitch) = format::snapshot(
-            env.cpu,
+            env.vm.mem(),
             gpu,
             &mut state.upload_admission,
             &mut state.upload_scratch,
@@ -448,50 +469,54 @@ fn update_surface_body(
         }
         Err(error) => {
             if error == UNAVAILABLE {
-                adv_abi::warn_unavailable(
+                adv_abi::warn_unavailable_service(
                     env,
                     "IDirect3DDevice9::UpdateSurface",
                     "unsupported surface upload format",
                 );
             }
-            Outcome::Return(error)
+            ServiceOutcome::Return(error)
         }
     }
 }
 
 /// The guest copy of an uploaded surface: source pitch, row bytes, height,
 /// destination address and pitch, and the uploaded bytes.
-type Shadow = (u32, u32, u32, Option<(u32, u32)>, Vec<u8>);
+type Shadow = (u32, u32, u32, Option<(u64, u32)>, Vec<u8>);
 
 fn surface_uploaded(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     resource: Id,
     level: Option<u32>,
     shadow: Shadow,
-    outcome: Outcome,
-) -> Outcome {
+    outcome: ServiceOutcome,
+) -> ServiceOutcome {
     match outcome {
-        Outcome::Return(0) => {
+        ServiceOutcome::Return(0) => {
             let (source_pitch, row, height, destination, raw) = shadow;
             if matches!(
-                com(env).get_identity(&env.sys.objects, resource),
+                com(env).get_identity(&env.services.objects, resource),
                 Some(Payload::Resource(_))
             ) {
                 if let Some((address, pitch)) = destination {
                     for y in 0..height {
                         let at = (y * source_pitch) as usize;
                         if env
-                            .cpu
-                            .write(address + y * pitch, &raw[at..at + row as usize])
+                            .vm
+                            .mem_mut()
+                            .write(
+                                address + u64::from(y) * u64::from(pitch),
+                                &raw[at..at + row as usize],
+                            )
                             .is_err()
                         {
-                            return Outcome::Return(INVALID);
+                            return ServiceOutcome::Return(INVALID);
                         }
                     }
                 }
                 if let Some(level) = level
                     && let Some(Payload::Resource(r)) =
-                        com(env).get_identity_mut(&mut env.sys.objects, resource)
+                        com(env).get_identity_mut(&mut env.services.objects, resource)
                 {
                     r.levels[level as usize].dirty = None;
                     r.levels[level as usize].upload_probe = None;
@@ -500,13 +525,13 @@ fn surface_uploaded(
                     }
                 }
             }
-            Outcome::Return(0)
+            ServiceOutcome::Return(0)
         }
-        Outcome::Block {
+        ServiceOutcome::Block {
             wait,
             then,
             allow_time_skip,
-        } => Outcome::Block {
+        } => ServiceOutcome::Block {
             wait,
             allow_time_skip,
             then: Box::new(move |env, resume| {
@@ -529,26 +554,28 @@ fn color_fill(
     color: u32,
 ) -> Outcome {
     match read_rect(env, rect) {
-        Ok(rect) => fill(env, this, surface, rect, color),
+        Ok(rect) => crate::run_service_with(env, |env| {
+            fill(env, this.addr(), surface.addr(), rect, color)
+        }),
         Err(error) => Outcome::Return(error),
     }
 }
 
 pub(super) fn fill(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    surface: GuestPtr<()>,
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    surface: u32,
     rect: Option<RECT>,
     color: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
-        .filter(|_| device(env, this.addr()).is_some())
+        .identity::<Payload>(&env.services.objects, this.into())
+        .filter(|_| device(env, this).is_some())
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    let Some(r) = resources::resource(env, surface.addr()) else {
-        return Outcome::Return(INVALID);
+    let Some(r) = resources::resource(env, surface) else {
+        return ServiceOutcome::Return(INVALID);
     };
     // Render targets, offscreen plain surfaces and render-target texture
     // levels in the default pool accept fills.
@@ -559,14 +586,14 @@ pub(super) fn fill(
         || (r.container.is_some() && r.desc.Usage & 1 == 0)
         || resources::locked(env, r)
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let to = match bounded(rect, r.desc.Width, r.desc.Height) {
         Ok(rect) => rect,
-        Err(error) => return Outcome::Return(error),
+        Err(error) => return ServiceOutcome::Return(error),
     };
     if r.desc.MultiSampleType != 0 {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             env,
             "IDirect3DDevice9::ColorFill",
             &format!(
@@ -574,24 +601,24 @@ pub(super) fn fill(
                 r.desc.MultiSampleType
             ),
         );
-        return Outcome::Return(UNAVAILABLE);
+        return ServiceOutcome::Return(UNAVAILABLE);
     }
     let format = r.desc.Format;
     let provider = env.ext.get::<State>().provider;
     let Some(target) = r.surface.and_then(|id| (provider.target)(env.ext, id)) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let (resource, level) = match r.container {
         Some(container) => (container, Some(r.level)),
         None => (
             com(env)
-                .identity::<Payload>(&env.sys.objects, surface.addr().into())
+                .identity::<Payload>(&env.services.objects, surface.into())
                 .unwrap(),
             None,
         ),
     };
     let Some((pixels, pitch)) = format::fill(&target.image, format, color, to) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if level.is_none() {
         readback::invalidate_offscreen_shadow(env, resource);

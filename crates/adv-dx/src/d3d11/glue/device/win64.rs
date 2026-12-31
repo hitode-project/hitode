@@ -159,7 +159,7 @@ fn create(
         GuestPtr64<u32>,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let request = (adapter, driver, module, flags, levels, count, sdk);
     status(create_device(
         call,
@@ -185,14 +185,14 @@ fn create_core(
         Output,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if !call.env().ext.get::<State>().force_d3d9
         && adapter.0 == 0
         && driver == 0
         && !levels.is_null()
         && count != 0
     {
-        return super::super::super::exports::access_violation(&call.env());
+        return ServiceOutcome::Fail("ABI guest memory fault: Unmapped(0)".into());
     }
     let request = (adapter, driver, module, flags, levels, count, sdk);
     status(create_device(
@@ -221,7 +221,7 @@ fn create_and_swap(
         GuestPtr64<u32>,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let request = (adapter, driver, module, flags, levels, count, sdk);
     let swap = (!chain.is_null()).then_some((desc, chain));
     status(create_device(
@@ -315,7 +315,7 @@ pub(in crate::d3d11::glue) fn resource<T: Pod>(
     call: &mut Call<'_>,
     (device, desc, initial, out): ResourceCall<T>,
     validate: impl FnOnce(T, bool, &Report, u64) -> Result<Resource, super::super::super::desc::Error>,
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         let desc = read(call, desc)?;
@@ -350,22 +350,31 @@ pub(in crate::d3d11::glue) fn resource<T: Pod>(
     })())
 }
 
-fn buffer(call: &mut Call<'_>, arguments: ResourceCall<D3D11_BUFFER_DESC>) -> Outcome {
+fn buffer(call: &mut Call<'_>, arguments: ResourceCall<D3D11_BUFFER_DESC>) -> ServiceOutcome {
     resource(call, arguments, |desc, initial, report, max_size| {
         Buffer::new(desc, initial, report, max_size).map(Resource::Buffer)
     })
 }
-fn texture_1d(call: &mut Call<'_>, arguments: ResourceCall<D3D11_TEXTURE1D_DESC>) -> Outcome {
+fn texture_1d(
+    call: &mut Call<'_>,
+    arguments: ResourceCall<D3D11_TEXTURE1D_DESC>,
+) -> ServiceOutcome {
     resource(call, arguments, |desc, initial, report, _| {
         Texture::new_1d(desc, initial, report).map(Resource::Texture)
     })
 }
-fn texture_2d(call: &mut Call<'_>, arguments: ResourceCall<D3D11_TEXTURE2D_DESC>) -> Outcome {
+fn texture_2d(
+    call: &mut Call<'_>,
+    arguments: ResourceCall<D3D11_TEXTURE2D_DESC>,
+) -> ServiceOutcome {
     resource(call, arguments, |desc, initial, report, _| {
         Texture::new_2d(desc, initial, report).map(Resource::Texture)
     })
 }
-fn texture_3d(call: &mut Call<'_>, arguments: ResourceCall<D3D11_TEXTURE3D_DESC>) -> Outcome {
+fn texture_3d(
+    call: &mut Call<'_>,
+    arguments: ResourceCall<D3D11_TEXTURE3D_DESC>,
+) -> ServiceOutcome {
     resource(call, arguments, |desc, initial, report, _| {
         Texture::new_3d(desc, initial, report).map(Resource::Texture)
     })
@@ -384,14 +393,17 @@ pub(in crate::d3d11::glue) fn semantic_name(
 pub(in crate::d3d11::glue) fn create_class_linkage(
     call: &mut Call<'_>,
     (device, out): (Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         output(call, out, |env| linkage::new_linkage(env, device.0))
     })())
 }
 
-fn create_deferred(call: &mut Call<'_>, (device, flags, out): (Interface, u32, Output)) -> Outcome {
+fn create_deferred(
+    call: &mut Call<'_>,
+    (device, flags, out): (Interface, u32, Output),
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         write(call, out, 0)?;
@@ -415,7 +427,7 @@ fn create_context_state(
         GuestPtr64<u32>,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         optional(call, out, 0u64)?;
@@ -448,7 +460,7 @@ fn create_context_state(
 pub(in crate::d3d11::glue) fn open_shared(
     call: &mut Call<'_>,
     (device, shared_handle, iid, out): (Interface, Handle64, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         write(call, out, 0)?;
@@ -470,7 +482,7 @@ pub(in crate::d3d11::glue) fn open_shared(
 fn open_shared_nt(
     call: &mut Call<'_>,
     (device, shared_handle, iid, out): (Interface, Handle64, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         write(call, out, 0)?;
@@ -496,7 +508,7 @@ fn open_shared_nt(
 fn open_shared_by_name(
     call: &mut Call<'_>,
     (device, name, access, iid, out): (Interface, GuestPtr64<u16>, u32, GuestPtr64<Iid>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         write(call, out, 0)?;
@@ -537,7 +549,7 @@ fn resource_tiling(
         u32,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         optional(call, tiles, 0u32)?;
@@ -557,7 +569,7 @@ pub(in crate::d3d11::glue) fn input_layout(
         Usize64,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         if count > 32 {
@@ -592,7 +604,7 @@ pub(in crate::d3d11::glue) fn view<T: Pod + Into<ViewDesc>>(
     call: &mut Call<'_>,
     kind: ViewKind,
     (device, resource, desc, out): ViewCall<T>,
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let (resource, description) = calls::viewed(&call.env(), device.0, resource.0)?;
         let desc = (!desc.is_null())
@@ -603,25 +615,31 @@ pub(in crate::d3d11::glue) fn view<T: Pod + Into<ViewDesc>>(
     })())
 }
 
-fn srv(call: &mut Call<'_>, arguments: ViewCall<D3D11_SHADER_RESOURCE_VIEW_DESC>) -> Outcome {
+fn srv(
+    call: &mut Call<'_>,
+    arguments: ViewCall<D3D11_SHADER_RESOURCE_VIEW_DESC>,
+) -> ServiceOutcome {
     view(call, ViewKind::ShaderResource, arguments)
 }
-fn uav(call: &mut Call<'_>, arguments: ViewCall<D3D11_UNORDERED_ACCESS_VIEW_DESC>) -> Outcome {
+fn uav(
+    call: &mut Call<'_>,
+    arguments: ViewCall<D3D11_UNORDERED_ACCESS_VIEW_DESC>,
+) -> ServiceOutcome {
     view(call, ViewKind::UnorderedAccess, arguments)
 }
-fn rtv(call: &mut Call<'_>, arguments: ViewCall<D3D11_RENDER_TARGET_VIEW_DESC>) -> Outcome {
+fn rtv(call: &mut Call<'_>, arguments: ViewCall<D3D11_RENDER_TARGET_VIEW_DESC>) -> ServiceOutcome {
     view(call, ViewKind::RenderTarget, arguments)
 }
-fn dsv(call: &mut Call<'_>, arguments: ViewCall<D3D11_DEPTH_STENCIL_VIEW_DESC>) -> Outcome {
+fn dsv(call: &mut Call<'_>, arguments: ViewCall<D3D11_DEPTH_STENCIL_VIEW_DESC>) -> ServiceOutcome {
     view(call, ViewKind::DepthStencil, arguments)
 }
 
 pub(in crate::d3d11::glue) fn shader(
     call: &mut Call<'_>,
     stage: Stage,
-    face: &str,
+    face: &'static str,
     (device, bytecode, size, linkage, out): (Interface, GuestPtr64<u8>, Usize64, Interface, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         calls::validate_linkage(&call.env(), device.0, linkage.0)?;
@@ -649,7 +667,7 @@ fn stream_output_shader(
         Interface,
         Output,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         if count > 512 || stride_count > 4 {
             return Err(Error::InvalidArgument);
@@ -693,7 +711,7 @@ pub(in crate::d3d11::glue) fn pipeline<T: Pod>(
     call: &mut Call<'_>,
     validate: impl FnOnce(T, FeatureLevel) -> Result<PipelineState, super::super::super::desc::Error>,
     (device, desc, out): (Interface, GuestPtr64<T>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         let desc = read(call, desc)?;
@@ -706,7 +724,7 @@ pub(in crate::d3d11::glue) fn new_query(
     call: &mut Call<'_>,
     predicate: bool,
     (device, desc, out): (Interface, GuestPtr64<D3D11_QUERY_DESC>, Output),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, device)?;
         let query = Query::new(read(call, desc)?, predicate)?;
@@ -722,7 +740,7 @@ pub(in crate::d3d11::glue) fn new_query(
 pub(in crate::d3d11::glue) fn format_support(
     call: &mut Call<'_>,
     (device, format, out): (Interface, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let support = report(&call.env(), device.0)?.check_format(format);
         write(call, out, support.unwrap_or(0))?;
@@ -733,7 +751,7 @@ pub(in crate::d3d11::glue) fn format_support(
 pub(in crate::d3d11::glue) fn multisample_quality(
     call: &mut Call<'_>,
     (device, format, count, out): (Interface, u32, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     multisample_quality1(call, (device, format, count, 0, out))
 }
 
@@ -741,7 +759,7 @@ pub(in crate::d3d11::glue) fn multisample_quality(
 fn multisample_quality1(
     call: &mut Call<'_>,
     (device, format, count, flags, out): (Interface, u32, u32, u32, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let quality = report(&call.env(), device.0)?.multisample_quality(format, count)?;
         write(call, out, if flags & 1 != 0 { 0 } else { quality })
@@ -751,7 +769,7 @@ fn multisample_quality1(
 pub(in crate::d3d11::glue) fn counter_info(
     call: &mut Call<'_>,
     (device, out): (Interface, GuestPtr64<D3D11_COUNTER_INFO>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         let info = report(&call.env(), device.0)?.counter_info();
         write(call, out, info)
@@ -762,7 +780,7 @@ pub(in crate::d3d11::glue) fn counter_info(
 pub(in crate::d3d11::glue) fn check_counter(
     call: &mut Call<'_>,
     (device, desc): (Interface, GuestPtr64<D3D11_COUNTER_DESC>),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         read(call, desc)?;
@@ -773,7 +791,7 @@ pub(in crate::d3d11::glue) fn check_counter(
 fn feature_support(
     call: &mut Call<'_>,
     (device, feature, data, size): (Interface, u32, GuestPtr64<u32>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call((|| {
         admit(call, device)?;
         let format = if matches!(feature, 2 | 3) {
@@ -791,44 +809,44 @@ fn feature_support(
 pub(in crate::d3d11::glue) fn feature_level(
     call: &mut Call<'_>,
     (device,): (Interface,),
-) -> Outcome {
+) -> ServiceOutcome {
     status(report(&call.env(), device.0).map(|report| report.level as u32))
 }
 pub(in crate::d3d11::glue) fn creation_flags(
     call: &mut Call<'_>,
     (device,): (Interface,),
-) -> Outcome {
+) -> ServiceOutcome {
     status(calls::state(&call.env(), device.0).map(|state| state.flags))
 }
 pub(in crate::d3d11::glue) fn removed_reason(
     call: &mut Call<'_>,
     (device,): (Interface,),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call(calls::removed_reason(&mut call.env(), device.0))
 }
 pub(in crate::d3d11::glue) fn set_exception_mode(
     call: &mut Call<'_>,
     (device, flags): (Interface, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     super::call(calls::set_exception_mode(&mut call.env(), device.0, flags))
 }
 pub(in crate::d3d11::glue) fn exception_mode(
     call: &mut Call<'_>,
     (device,): (Interface,),
-) -> Outcome {
+) -> ServiceOutcome {
     status(calls::state(&call.env(), device.0).map(|state| state.exception_mode))
 }
 
-fn enter(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+fn enter(call: &mut Call<'_>, (device,): (Interface,)) -> ServiceOutcome {
     calls::enter(&call.env(), device.0)
 }
-fn leave(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+fn leave(call: &mut Call<'_>, (device,): (Interface,)) -> ServiceOutcome {
     super::call(calls::leave(&mut call.env(), device.0))
 }
-fn set_protected(call: &mut Call<'_>, (device, value): (Interface, i32)) -> Outcome {
+fn set_protected(call: &mut Call<'_>, (device, value): (Interface, i32)) -> ServiceOutcome {
     let env = &mut call.env();
     status(calls::set_protected(env, device.0, value != 0).map(u32::from))
 }
-fn protected(call: &mut Call<'_>, (device,): (Interface,)) -> Outcome {
+fn protected(call: &mut Call<'_>, (device,): (Interface,)) -> ServiceOutcome {
     status(calls::state(&call.env(), device.0).map(|state| u32::from(state.multithreaded)))
 }

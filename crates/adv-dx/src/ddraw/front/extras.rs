@@ -86,27 +86,30 @@ fn get_surface_from_dc(
 
 /// Resolve the surface interface `version` whose `GetDC` leased `hdc`.
 pub(in crate::ddraw) fn leased_surface_ptr(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     hdc: u32,
     version: u8,
 ) -> Result<Result<u32, u32>, CallError> {
-    let provider = env.ext.get::<State>().provider;
-    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    let Some(&sid) = state.draw.surface_dcs.get(&hdc) else {
-        return Ok(Err(NOT_FOUND));
+    enter_win64(env, 16);
+    let result = {
+        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+        let Some(&sid) = state.draw.surface_dcs.get(&hdc) else {
+            return Ok(Err(NOT_FOUND));
+        };
+        let mut mem = crate::surface_memory(env.vm.mem_mut());
+        state
+            .draw
+            .surface_interface(&mut env.services.objects, store, sid, version, &mut mem)
     };
-    let mut mem = (provider.memory)(env.cpu);
-    match state
-        .draw
-        .surface_interface(&mut env.sys.objects, store, sid, version, &mut mem)?
-    {
+    leave_win64(env);
+    match result? {
         Some(pointer) => Ok(Ok(pointer)),
         None => Ok(Err(0x8007_000e)),
     }
 }
 
 pub(in crate::ddraw) fn clipper_clip_list_rects(
-    env: &Env<'_>,
+    env: &ServiceEnv<'_>,
     this: u32,
     rect_filter: Option<[i32; 4]>,
 ) -> Result<Vec<[i32; 4]>, u32> {
@@ -119,7 +122,7 @@ pub(in crate::ddraw) fn clipper_clip_list_rects(
     let Some(object) = state
         .draw
         .com
-        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.into()))
+        .and_then(|com| com.get::<ComState>(&env.services.objects, this.into()))
     else {
         return Err(INVALID_OBJECT);
     };
@@ -139,7 +142,7 @@ pub(in crate::ddraw) fn clipper_clip_list_rects(
             })
             .collect()
     } else if let Some(&hwnd) = state.draw.clipper_windows.get(&this).filter(|&&h| h != 0) {
-        if let Some(geom) = (state.provider.window)(env.ext, &env.sys.objects, hwnd)
+        if let Some(geom) = (state.provider.window)(env.ext, &env.services.objects, hwnd)
             && geom.width > 0
             && geom.height > 0
         {
@@ -169,12 +172,11 @@ pub(in crate::ddraw) fn clipper_clip_list_rects(
 
 /// Write interface `version` of the surface whose `GetDC` leased `hdc`.
 fn leased_surface(env: &mut Env<'_>, hdc: Handle, version: u8, output: GuestPtr<u32>) -> Outcome {
-    let provider = env.ext.get::<State>().provider;
     let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
     let Some(&sid) = state.draw.surface_dcs.get(&hdc.0) else {
         return Outcome::Return(NOT_FOUND);
     };
-    let mut mem = (provider.memory)(env.cpu);
+    let mut mem = crate::win32_surface_memory(env.cpu);
     let pointer =
         match state
             .draw
@@ -523,13 +525,12 @@ fn enum_surfaces(
         return Outcome::Return(INVALID);
     }
     if search == CANBECREATED {
-        if let Err(hr) = reserve_surface(env, desc.addr()) {
+        if let Err(hr) = env.with_service_env(|env| reserve_surface(env, desc.addr())) {
             return Outcome::Return(hr);
         }
-        let provider = env.ext.get::<State>().provider;
         let result = {
             let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-            let mut memory = (provider.memory)(env.cpu);
+            let mut memory = crate::win32_surface_memory(env.cpu);
             state.draw.call(
                 api::CREATE_SURFACE,
                 &[this.addr(), desc.addr(), scratch, 0],
@@ -538,7 +539,7 @@ fn enum_surfaces(
                 &mut memory,
             )
         };
-        publish_counters(env);
+        env.with_service_env(publish_counters);
         return match result {
             Ok(0) => {
                 let Ok(pointer) = env.cpu.read_u32(scratch) else {
@@ -783,10 +784,9 @@ fn next_attached(
     let Some(sid) = attached.next() else {
         return Outcome::Return(0);
     };
-    let provider = env.ext.get::<State>().provider;
     let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
     let desc = state.draw.describe(store, sid, length, 0);
-    let mut mem = (provider.memory)(env.cpu);
+    let mut mem = crate::win32_surface_memory(env.cpu);
     let pointer =
         match state
             .draw
@@ -1192,9 +1192,13 @@ fn free_private_data(
     }
 }
 
-pub(in crate::ddraw) fn managed_root(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
-    let draw = &env.ext.get::<State>().draw;
-    let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
+pub(in crate::ddraw) fn managed_root_objects(
+    ext: &Ext,
+    objects: &Objects,
+    this: u32,
+) -> Result<(u32, u32), u32> {
+    let draw = &ext.get::<State>().draw;
+    let Some(sid) = draw.surface_id(objects, this) else {
         return Err(INVALID);
     };
     let Some(desc) = draw.described.get(&sid) else {
@@ -1204,6 +1208,17 @@ pub(in crate::ddraw) fn managed_root(env: &Env<'_>, this: u32) -> Result<(u32, u
         return Err(INVALID_OBJECT);
     }
     Ok((sid, desc.mipmaps.max(1)))
+}
+
+pub(in crate::ddraw) fn managed_root(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
+    managed_root_objects(env.ext, &env.sys.objects, this)
+}
+
+pub(in crate::ddraw) fn managed_root_service(
+    env: &ServiceEnv<'_>,
+    this: u32,
+) -> Result<(u32, u32), u32> {
+    managed_root_objects(env.ext, &env.services.objects, this)
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::SetPriority", level = implement)]

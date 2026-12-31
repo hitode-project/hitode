@@ -41,6 +41,11 @@ pub trait GuestVm {
         &mut self,
         bytes: u32,
     ) -> Result<(u64, Rc<dyn CounterStorage>), MemFault64>;
+
+    /// Access the underlying Win32 VM and CPU when running on [`Vm32`].
+    fn as_win32_mut(&mut self) -> Option<(&mut Vm, &mut dyn Guest)> {
+        None
+    }
 }
 
 /// Zero-cost [`GuestVm`] adapter over Win32 [`Vm`] and [`Guest`].
@@ -139,6 +144,10 @@ impl GuestVm for Vm32<'_> {
                 Err(error.into())
             }
         }
+    }
+
+    fn as_win32_mut(&mut self) -> Option<(&mut Vm, &mut dyn Guest)> {
+        Some((self.vm, self.cpu.0))
     }
 }
 

@@ -4,11 +4,11 @@ use crate::interop::{DcSurface, MemoryDc};
 use adv_device::surface::{Access, PixelFormat};
 
 pub(in crate::d3d11::glue) fn get_op(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     this: u32,
     discard: bool,
-    finish: impl FnOnce(&mut Env<'_>, Result<u32, Error>) -> Outcome + 'static,
-) -> Outcome {
+    finish: impl FnOnce(&mut ServiceEnv<'_>, Result<u32, Error>) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let result = (|| {
         let provider = *env
             .ext
@@ -17,7 +17,7 @@ pub(in crate::d3d11::glue) fn get_op(
         let (pointer, resource) = surface(env, this)?;
         let table = table(env);
         if *table
-            .get_mut(&mut env.sys.objects, pointer)
+            .get_mut(&mut env.services.objects, pointer)
             .unwrap()
             .dc()
             .unwrap()
@@ -28,7 +28,7 @@ pub(in crate::d3d11::glue) fn get_op(
         let backing = gpu::backing(env, pointer, resource)?;
         let text = gpu::shadow_text(env, pointer, 0);
         let storage = table
-            .get_mut(&mut env.sys.objects, pointer)
+            .get_mut(&mut env.services.objects, pointer)
             .unwrap()
             .mapping()
             .unwrap();
@@ -38,7 +38,7 @@ pub(in crate::d3d11::glue) fn get_op(
             if !discard {
                 let _ = gpu::download(
                     env.ext,
-                    env.cpu,
+                    env.vm.mem_mut(),
                     &backing,
                     resource,
                     0,
@@ -53,10 +53,10 @@ pub(in crate::d3d11::glue) fn get_op(
             }
             Ok::<_, Error>(())
         })?;
-        let image = dc_surface(resource, base, mapped.RowPitch);
-        table.add_ref(&mut env.sys.objects, pointer)?;
+        let image = dc_surface(resource, base, mapped.row_pitch);
+        table.add_ref(&mut env.services.objects, pointer)?;
         *table
-            .get_mut(&mut env.sys.objects, pointer)
+            .get_mut(&mut env.services.objects, pointer)
             .unwrap()
             .dc()
             .unwrap() = u32::MAX;
@@ -69,7 +69,7 @@ pub(in crate::d3d11::glue) fn get_op(
             Box::new(move |env, result| {
                 let table = table(env);
                 let lease = table
-                    .get_mut(&mut env.sys.objects, pointer)
+                    .get_mut(&mut env.services.objects, pointer)
                     .unwrap()
                     .dc()
                     .unwrap();
@@ -80,31 +80,33 @@ pub(in crate::d3d11::glue) fn get_op(
                     }
                     Err(_) => {
                         *lease = 0;
-                        let mut released = table.release(&mut env.sys.objects, pointer);
+                        let mut released = table.release(&mut env.services.objects, pointer);
                         released.references = dxgi::Error::OutOfMemory.hresult();
                         retire(env, released)
                     }
                 }
             }),
         ),
-        Err(error) => Outcome::Return(Error::hresult(error)),
+        Err(error) => ServiceOutcome::Return(Error::hresult(error)),
     }
 }
 
 pub(super) fn get(env: &mut Env<'_>) -> Outcome {
     let (this, discard, out) = (env.arg(0), env.arg(1) != 0, env.arg(2));
-    if env.ext.try_get::<MemoryDc>().is_none() {
-        return Outcome::Return(dxgi::Error::Unavailable.hresult());
-    }
-    if let Err(error) = write(env, out, 0u32) {
-        return Outcome::Return(error.hresult());
-    }
-    get_op(env, this, discard, move |env, result| {
-        call(result.and_then(|dc| write(env, out, dc)))
+    crate::run_service_with(env, |env| {
+        if env.ext.try_get::<MemoryDc>().is_none() {
+            return ServiceOutcome::Return(dxgi::Error::Unavailable.hresult());
+        }
+        if let Err(error) = write(env, out, 0u32) {
+            return ServiceOutcome::Return(error.hresult());
+        }
+        get_op(env, this, discard, move |env, result| {
+            call(result.and_then(|dc| write(env, out, dc)))
+        })
     })
 }
 
-pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcome {
+pub(in crate::d3d11::glue) fn release_op(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
     let result = (|| {
         let provider = *env
             .ext
@@ -112,7 +114,7 @@ pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcom
             .ok_or(dxgi::Error::Unavailable)?;
         let (pointer, resource) = surface(env, this)?;
         let table = table(env);
-        let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+        let object = table.get_mut(&mut env.services.objects, pointer).unwrap();
         let dc = *object.dc().unwrap();
         if matches!(dc, 0 | u32::MAX) {
             return Err(dxgi::Error::InvalidCall.into());
@@ -123,7 +125,7 @@ pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcom
     })();
     let (provider, pointer, dc, resource, image) = match result {
         Ok(parts) => parts,
-        Err(error) => return Outcome::Return(Error::hresult(error)),
+        Err(error) => return ServiceOutcome::Return(Error::hresult(error)),
     };
     (provider.flush)(
         env,
@@ -132,11 +134,11 @@ pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcom
         Box::new(move |env, result| {
             // Another ReleaseDC may have completed while GdiFlush ran.
             let Some(lease) = table(env)
-                .get_mut(&mut env.sys.objects, pointer)
+                .get_mut(&mut env.services.objects, pointer)
                 .and_then(|object| object.dc())
                 .filter(|lease| **lease == dc && result.is_ok())
             else {
-                return Outcome::Return(dxgi::Error::InvalidCall.hresult());
+                return ServiceOutcome::Return(dxgi::Error::InvalidCall.hresult());
             };
             *lease = u32::MAX;
             (provider.release)(
@@ -145,7 +147,7 @@ pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcom
                 Box::new(move |env, result| {
                     let table = table(env);
                     *table
-                        .get_mut(&mut env.sys.objects, pointer)
+                        .get_mut(&mut env.services.objects, pointer)
                         .unwrap()
                         .dc()
                         .unwrap() = 0;
@@ -154,14 +156,14 @@ pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcom
                         .and_then(|()| {
                             let backing = gpu::backing(env, pointer, resource)?;
                             let storage = table
-                                .get_mut(&mut env.sys.objects, pointer)
+                                .get_mut(&mut env.services.objects, pointer)
                                 .unwrap()
                                 .mapping()
                                 .unwrap();
                             storage.cpu_access(0, Access::Write, |_, _, _| Ok::<_, Error>(()))?;
                             gpu::staging_access(env, pointer, resource, 0, &backing, Access::Read)
                         });
-                    let mut released = table.release(&mut env.sys.objects, pointer);
+                    let mut released = table.release(&mut env.services.objects, pointer);
                     released.references = result.map_or_else(Error::hresult, |()| 0);
                     retire(env, released)
                 }),
@@ -171,13 +173,14 @@ pub(in crate::d3d11::glue) fn release_op(env: &mut Env<'_>, this: u32) -> Outcom
 }
 
 pub(super) fn release(env: &mut Env<'_>) -> Outcome {
-    release_op(env, env.arg(0))
+    let this = env.arg(0);
+    crate::run_service_with(env, |env| release_op(env, this))
 }
 
-fn surface(env: &Env<'_>, this: u32) -> Result<(u32, Resource), Error> {
+fn surface(env: &ServiceEnv<'_>, this: u32) -> Result<(u32, Resource), Error> {
     let table = table(env);
     let pointer = table
-        .canonical(&env.sys.objects, this)
+        .canonical(&env.services.objects, this)
         .ok_or(Error::InvalidArgument)?;
     let resource = ops::object(env, table, pointer)?
         .resource()
@@ -188,7 +191,7 @@ fn surface(env: &Env<'_>, this: u32) -> Result<(u32, Resource), Error> {
     Ok((pointer, resource))
 }
 
-fn dc_surface(resource: Resource, pixels: u32, pitch: u32) -> DcSurface {
+fn dc_surface(resource: Resource, pixels: u64, pitch: u32) -> DcSurface {
     let Resource::Texture(texture) = resource else {
         unreachable!()
     };

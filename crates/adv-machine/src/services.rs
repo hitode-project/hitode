@@ -148,6 +148,8 @@ pub struct Services {
     pub schedule_trace: ScheduleTrace,
     /// Waits a signal released: host work that moves it woke a guest.
     pub(crate) released_waits: u64,
+    /// The PEB new Win32 threads point at.
+    pub peb: u32,
     /// Standalone Win64 flag: the next timed wait keeps its exact deadline.
     pub keep_exact_deadline: bool,
     /// Vsync a yield of the context that submitted a frame waits for, read by
@@ -160,6 +162,16 @@ pub struct Services {
     /// Count of frame completions recorded inside Win32 [`ServiceEnv`]; drained
     /// into [`Sys::complete_frame`] by [`crate::Env::with_service_env`].
     pub(crate) pending_frame_completions: u32,
+    /// Set by [`Self::submit_frame`] inside Win32 [`ServiceEnv`]; drained into
+    /// [`Sys::submitted_frame`] by [`crate::Env::with_service_env`].
+    pub(crate) pending_submitted_frame: bool,
+    /// Set by [`Self::arm_timer`] inside Win32 [`ServiceEnv`]; drained into
+    /// [`Sys::wake`] by [`crate::Env::with_service_env`].
+    pub(crate) pending_timer_wake: bool,
+    /// Latest audio service timestamp observed for the current Win32 context.
+    pub(crate) current_audio_service_us: Option<u64>,
+    /// Calling guest thread ID for text records when active on Win32 (`0` on Win64).
+    pub current_thread_id: u32,
 }
 
 impl Services {
@@ -187,12 +199,22 @@ impl Services {
             frame_observer: None,
             schedule_trace: ScheduleTrace::default(),
             released_waits: 0,
+            peb: crate::layout::PEB_ADDR,
             keep_exact_deadline: false,
             submitted_vsync: None,
             service_poll_work: false,
             pending_signal: None,
             pending_frame_completions: 0,
+            pending_submitted_frame: false,
+            pending_timer_wake: false,
+            current_audio_service_us: None,
+            current_thread_id: 0,
         }
+    }
+
+    /// Last audio service timestamp observed for the current context.
+    pub fn last_audio_service_us(&self) -> Option<u64> {
+        self.current_audio_service_us
     }
 
     /// Install or clear the host display frame clock on a standalone [`Services`].
@@ -266,6 +288,34 @@ impl Services {
     }
 
     /// Signal an event handle in `objects` and publish its change for waiters.
+    pub fn set_event(&mut self, h: Handle) -> bool {
+        self.set_event_object(h, WakePriority::Normal, None)
+    }
+
+    /// Release a mutex handle owned by the current context and wake waiters.
+    pub fn release_mutex(&mut self, h: Handle) {
+        let Some(Object::Mutex { owner, recursion }) = self.objects.get_mut_preserving_context(h)
+        else {
+            unreachable!()
+        };
+        *recursion -= 1;
+        if *recursion == 0 {
+            *owner = None;
+            self.objects.sync_handle_context_index(h);
+            self.objects.mark_changed(h, WakePriority::Normal);
+        }
+    }
+
+    /// Arm a waitable timer handle in `objects`.
+    pub fn arm_timer(&mut self, handle: Handle, deadline: u64, period_us: u64) -> bool {
+        if !self.objects.arm_timer(handle, deadline, period_us) {
+            return false;
+        }
+        self.pending_timer_wake = true;
+        true
+    }
+
+    /// Signal an event handle in `objects` and publish its change for waiters.
     pub fn set_event_object(
         &mut self,
         h: Handle,
@@ -316,6 +366,7 @@ impl Services {
 
     /// Record the vsync target of a frame `context` submitted.
     pub fn submit_frame(&mut self, context: CtxId) {
+        self.pending_submitted_frame = true;
         if self.paces_frames {
             self.submitted_vsync = self.next_vsync().map(|vsync| (context, vsync));
         }

@@ -3134,8 +3134,8 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0x102)), "{stop:?}");
     }
 
-    /// Where the fronts' interfaces live, in a 64-bit process's memory too.
-    const INTERFACES: std::ops::Range<u64> = 0xe000_0000..0xffff_0000;
+    /// Where the fronts' COM interface headers live below 4 GiB.
+    const INTERFACES: std::ops::Range<u64> = 0x1_0000..0x1_0000_0000;
 
     // spec: WINE-SES-1, A64-AMD64-1
     fn automatic_fronts(host: &mut Host, config: &Config<'_>) {
@@ -3849,33 +3849,13 @@ mod launch {
         }
     }
 
-    /// Nothing a guest allocates or asks for can take the pages the fronts map
-    /// when it first calls them.
+    /// Dynamic Win64 fronts reserve no fixed guest address ranges up front:
+    /// guest allocations can freely claim addresses across low and high user
+    /// space, and the fronts allocate around them when first called.
     fn front_addresses_are_kept(session: &mut Session64) {
         use memory::{MEM_COMMIT, MEM_RESERVE, MEM_TOP_DOWN, PAGE_READWRITE};
-        let ranges = [
-            INTERFACES,
-            0x5000_0000_0000..0x5000_0005_0000,
-            0x5000_0100_0000..0x5000_0108_0000,
-            0x5001_0000_0000..0x5001_b000_0000,
-        ];
         let (process, vm) = (&mut session.process, &mut session.machine.vm);
         let count = vm.reservation_count();
-        for range in &ranges {
-            for at in [range.start, range.end - 0x1_0000] {
-                for kind in [MEM_COMMIT, MEM_RESERVE, MEM_RESERVE | MEM_COMMIT] {
-                    let taken =
-                        process.nt_allocate_virtual_memory(vm, at, 1, 0, kind, PAGE_READWRITE);
-                    assert_eq!(
-                        taken,
-                        Err(status::CONFLICTING_ADDRESSES),
-                        "{at:#x} {kind:#x}"
-                    );
-                }
-                assert!(vm.memory.page_permissions(at).is_none());
-            }
-        }
-        // Below 4 GiB, below the stubs and wherever the VM would rather have them.
         let mut found = Vec::new();
         for (kind, bits) in [
             (MEM_TOP_DOWN, 0xffff_ffff),
@@ -3895,14 +3875,6 @@ mod launch {
         ] {
             let at = vm.allocate(placement, 0x20_0000).unwrap().0;
             found.push(at..at + 0x20_0000);
-        }
-        for range in &ranges {
-            for given in &found {
-                assert!(
-                    given.end <= range.start || range.end <= given.start,
-                    "{given:x?} is in {range:x?}"
-                );
-            }
         }
         assert_eq!(vm.reservation_count(), count + found.len());
     }
@@ -4287,7 +4259,7 @@ mod launch {
     /// before the thread that made the call goes on.
     fn native_wake_pauses(host: &mut Host, config: &Config<'_>) {
         use adv_device::surface::SurfaceStore;
-        use adv_machine::{Outcome, Wait};
+        use adv_machine::Wait;
         use iced_x86::code_asm::*;
         struct Woken(adv_sync::WakeEvent, u32);
         let (create, dd, iid, codes) = (DATA, DATA + 8, DATA + 16, DATA + 32);
@@ -4314,8 +4286,8 @@ mod launch {
             // with a frame, the second as the front end has an event.
             let ddraw = services.ext.get_mut::<adv_dx::ddraw::front::State>();
             ddraw.set_window_rect_provider(|env, _, _, _| {
-                let until = env.sys.clock.now_us() + 2000;
-                Outcome::block(Wait::Until(until), |env, _| {
+                let until = env.services.clock.now_us() + 2000;
+                adv_machine::ServiceOutcome::block(Wait::Until(until), |env, _| {
                     let woken = env.ext.get_mut::<Woken>();
                     woken.1 += 1;
                     if woken.1 == 1 {
@@ -4324,7 +4296,7 @@ mod launch {
                     } else {
                         woken.0.signal_frontend();
                     }
-                    Outcome::Return(0)
+                    adv_machine::ServiceOutcome::Return(0)
                 })
             });
             Ok(())
@@ -4694,8 +4666,10 @@ mod launch {
         let stop = session.run();
         assert!(matches!(stop, Stop::Exited(73)), "{stop:?}");
         assert!(session.observed_entries().contains(&(entry, 1)));
-        // The stack, TEB, PE vector and template, and ELF TLS were released.
-        assert_eq!(session.machine.vm.reservation_count() + 5, count);
+        // The stack, TEB, PE vector and template, and ELF TLS were released (-5),
+        // while DirectSoundCreate8 lazily initialized the Win64 COM arena (+3:
+        // RX stub region, vtable page, low COM header page).
+        assert_eq!(session.machine.vm.reservation_count() + 2, count);
         let m = &session.machine;
         assert_eq!(m.state.regs[RSP], rsp - 56 - 8);
         assert_ne!(word(m, DATA + 0x78), 0);

@@ -58,7 +58,7 @@ pub(super) fn register(registry: &mut Registry) {
 pub(super) fn install<B: Backend>(
     machine: &mut Machine<B>,
     drive: &Path,
-    allocator: adv_dx::interop::GuestAllocator,
+    allocator: adv_dx::interop::ServiceAllocator,
 ) -> Result<(), String> {
     if machine.ext.try_get::<adv_device::AudioControl>().is_none() {
         let real = !machine.sys.clock.is_virtual();
@@ -71,8 +71,8 @@ pub(super) fn install<B: Backend>(
             // Wine's dsound keeps any handle; a bad one fails when signalled.
             valid: |_, handle| handle != 0,
             // As Wine's dsound, a notification that cannot be set is skipped.
-            signal: |env, handle| match adv_nt::sync::set_audio_event(env, handle) {
-                Ok(()) | Err(adv_nt::status::Error::Status(_)) => Ok(()),
+            signal: |env, handle| match adv_nt::sync::set_event_service(env, handle) {
+                Ok(_) | Err(adv_nt::status::Error::Status(_)) => Ok(()),
                 Err(error) => Err(format!("{error:?}")),
             },
         }),

@@ -1,7 +1,7 @@
 //! Microsoft x64 entries for Direct3D 9 exports, factories and remaining device methods.
 #![allow(clippy::type_complexity)]
 use super::*;
-use crate::win64::{Call, Entry, Interface, entries, handle, in_storage, wide_handle};
+use crate::win64::{Call, Entry, Interface, entries, handle, wide_handle};
 use adv_abi::Handle;
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_abi::types::{
@@ -9,12 +9,13 @@ use adv_abi::types::{
     POINT, RECT,
 };
 use adv_cpu::amd64::Access as Reach;
+use adv_machine::{ServiceEnv, ServiceOutcome};
 
 pub(super) fn lookup(name: &str) -> Option<Entry> {
     match name {
         "Direct3DCreate9" => Some(|call| {
             let (version,) = call.arguments::<(u32,)>()?;
-            Ok(Outcome::Return64(u64::from(create_factory(
+            Ok(ServiceOutcome::Return64(u64::from(create_factory(
                 &mut call.env(),
                 version,
             ))))
@@ -23,13 +24,13 @@ pub(super) fn lookup(name: &str) -> Option<Entry> {
             let (version, out) = call.arguments::<(u32, GuestPtr64<u64>)>()?;
             Ok(create_ex(call, version, out))
         }),
-        "DebugSetMute" => Some(|_| Ok(Outcome::Return(0))),
+        "DebugSetMute" => Some(|_| Ok(ServiceOutcome::Return(0))),
         "IDirect3DDevice9Ex::SetConvolutionMonoKernel"
         | "IDirect3DDevice9Ex::ComposeRects"
         | "IDirect3DDevice9Ex::GetGPUThreadPriority"
         | "IDirect3DDevice9Ex::SetGPUThreadPriority"
         | "IDirect3DDevice9Ex::CheckResourceResidency" => {
-            Some(|_| Ok(Outcome::Return(UNAVAILABLE)))
+            Some(|_| Ok(ServiceOutcome::Return(UNAVAILABLE)))
         }
         _ => table::lookup(name),
     }
@@ -169,36 +170,41 @@ mod table {
     });
 }
 
-fn create_ex(call: &mut Call<'_>, version: u32, out: GuestPtr64<u64>) -> Outcome {
+fn create_ex(call: &mut Call<'_>, version: u32, out: GuestPtr64<u64>) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match create_factory_ex(&mut call.env(), version) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
 fn register_software_device(
     call: &mut Call<'_>,
-    (this, _init): (Interface, GuestPtr64<()>),
-) -> Outcome {
-    Outcome::Return(register_software(
+    (_this, _init): (Interface, GuestPtr64<()>),
+) -> ServiceOutcome {
+    adv_abi::warn_unavailable_service(
         &mut call.env(),
-        key(this),
-        GuestPtr::new(0),
-    ))
+        "IDirect3D9::RegisterSoftwareDevice",
+        "software rasterizer devices are unsupported",
+    );
+    ServiceOutcome::Return(UNAVAILABLE)
 }
 
-fn get_adapter_count(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(adapter_count(&mut call.env(), key(this)))
+fn get_adapter_count(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    let env = call.env();
+    ServiceOutcome::Return(u32::from(matches!(
+        com(&env).get::<Payload>(&env.services.objects, this.0.into()),
+        Some(Payload::Factory(_))
+    )))
 }
 
 fn get_adapter_identifier(
     call: &mut Call<'_>,
     (this, adapter, flags, out): (Interface, u32, u32, GuestPtr64<D3DADAPTER_IDENTIFIER9>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let value = capabilities::identifier_value(&call.env(), this.0, adapter, flags)?;
         call.write(out, value).map_err(|_| INVALID)?;
@@ -209,10 +215,10 @@ fn get_adapter_identifier(
 fn get_adapter_mode_count(
     call: &mut Call<'_>,
     (this, adapter, format): (Interface, u32, u32),
-) -> Outcome {
-    Outcome::Return(capabilities::mode_count(
-        &mut call.env(),
-        key(this),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(capabilities::mode_count_op(
+        &call.env(),
+        this.0,
         adapter,
         format,
     ))
@@ -221,7 +227,7 @@ fn get_adapter_mode_count(
 fn enum_adapter_modes(
     call: &mut Call<'_>,
     (this, adapter, format, index, out): (Interface, u32, u32, u32, GuestPtr64<D3DDISPLAYMODE>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let mode = {
             let env = call.env();
@@ -241,7 +247,7 @@ fn enum_adapter_modes(
 fn get_adapter_display_mode(
     call: &mut Call<'_>,
     (this, adapter, out): (Interface, u32, GuestPtr64<D3DDISPLAYMODE>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let mode = {
             let env = call.env();
@@ -258,10 +264,10 @@ fn get_adapter_display_mode(
 fn check_device_type(
     call: &mut Call<'_>,
     (this, adapter, kind, format, back, windowed): (Interface, u32, i32, u32, u32, i32),
-) -> Outcome {
-    Outcome::Return(capabilities::check_type(
-        &mut call.env(),
-        key(this),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(capabilities::check_type_op(
+        &call.env(),
+        this.0,
         adapter,
         kind,
         format,
@@ -281,10 +287,10 @@ fn check_device_format(
         i32,
         u32,
     ),
-) -> Outcome {
-    Outcome::Return(capabilities::check_format(
+) -> ServiceOutcome {
+    ServiceOutcome::Return(capabilities::check_format_op(
         &mut call.env(),
-        key(this),
+        this.0,
         adapter,
         kind,
         format,
@@ -305,7 +311,7 @@ fn check_device_multisample(
         i32,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let levels = capabilities::check_multisample_op(
             &mut call.env(),
@@ -325,10 +331,10 @@ fn check_device_multisample(
 fn check_depth_stencil_match(
     call: &mut Call<'_>,
     (this, adapter, kind, format, target, depth): (Interface, u32, i32, u32, u32, u32),
-) -> Outcome {
-    Outcome::Return(capabilities::check_depth(
-        &mut call.env(),
-        key(this),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(capabilities::check_depth_op(
+        &call.env(),
+        this.0,
         adapter,
         kind,
         format,
@@ -340,10 +346,10 @@ fn check_depth_stencil_match(
 fn check_device_format_conversion(
     call: &mut Call<'_>,
     (this, adapter, kind, source, target): (Interface, u32, i32, u32, u32),
-) -> Outcome {
-    Outcome::Return(capabilities::check_conversion(
-        &mut call.env(),
-        key(this),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(capabilities::check_conversion_op(
+        &call.env(),
+        this.0,
         adapter,
         kind,
         source,
@@ -354,7 +360,7 @@ fn check_device_format_conversion(
 fn factory_caps(
     call: &mut Call<'_>,
     (this, adapter, kind, out): (Interface, u32, i32, GuestPtr64<D3DCAPS9>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let c = {
             let env = call.env();
@@ -368,9 +374,9 @@ fn factory_caps(
     })())
 }
 
-fn get_adapter_monitor(call: &mut Call<'_>, (this, adapter): (Interface, u32)) -> Outcome {
-    let monitor = capabilities::adapter_monitor(&mut call.env(), key(this), adapter);
-    Outcome::Return64(wide_handle(monitor.0).0)
+fn get_adapter_monitor(call: &mut Call<'_>, (this, adapter): (Interface, u32)) -> ServiceOutcome {
+    let monitor = capabilities::adapter_monitor_op(&call.env(), this.0, adapter);
+    ServiceOutcome::Return64(wide_handle(monitor.0).0)
 }
 
 fn create_device_impl(
@@ -383,13 +389,13 @@ fn create_device_impl(
     parameters: GuestPtr64<PresentParameters64>,
     mode: Option<GuestPtr64<D3DDISPLAYMODEEX>>,
     out: GuestPtr64<u64>,
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let focus = handle(focus);
     let Ok(raw) = call.read(parameters) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let input = raw.into_nine();
     if let Some(mode_ptr) = mode {
@@ -398,31 +404,28 @@ fn create_device_impl(
         } else {
             match call.read(mode_ptr) {
                 Ok(display) => Some(display),
-                Err(_) => return Outcome::Return(INVALID),
+                Err(_) => return ServiceOutcome::Return(INVALID),
             }
         };
         if !ex::valid_mode_values(&call.env(), input, display) {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
     }
     if call.check(parameters, Reach::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    in_storage(call, |env| {
-        match create_device_core(env, this.0, adapter, kind, focus, flags, input) {
-            Ok((pointer, normalized)) => crate::win64::with_call(env, move |call| {
-                let wide = PresentParameters64::from_nine(normalized);
-                if call.write(parameters, wide).is_err()
-                    || call.write(out, u64::from(pointer)).is_err()
-                {
-                    release(&mut call.env(), pointer);
-                    return Outcome::Return(INVALID);
-                }
-                in_storage(call, |env| change_mode(env, pointer, normalized))
-            }),
-            Err(code) => Outcome::Return(code),
+    match create_device_core(&mut call.env(), this.0, adapter, kind, focus, flags, input) {
+        Ok((pointer, normalized)) => {
+            let wide = PresentParameters64::from_nine(normalized);
+            if call.write(parameters, wide).is_err() || call.write(out, u64::from(pointer)).is_err()
+            {
+                release(&mut call.env(), pointer);
+                return ServiceOutcome::Return(INVALID);
+            }
+            change_mode(&mut call.env(), pointer, normalized)
         }
-    })
+        Err(code) => ServiceOutcome::Return(code),
+    }
 }
 
 fn create_device(
@@ -436,7 +439,7 @@ fn create_device(
         GuestPtr64<PresentParameters64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     create_device_impl(
         call, this, adapter, kind, focus, flags, parameters, None, out,
     )
@@ -454,7 +457,7 @@ fn create_device_ex(
         GuestPtr64<D3DDISPLAYMODEEX>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     create_device_impl(
         call,
         this,
@@ -471,12 +474,12 @@ fn create_device_ex(
 fn get_adapter_mode_count_ex(
     call: &mut Call<'_>,
     (this, adapter, filter): (Interface, u32, GuestPtr64<D3DDISPLAYMODEFILTER>),
-) -> Outcome {
+) -> ServiceOutcome {
     let Ok(filter) = call.read(filter) else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     let count = ex::modes_for(&call.env(), this.0, adapter, filter).len() as u32;
-    Outcome::Return(count)
+    ServiceOutcome::Return(count)
 }
 
 fn enum_adapter_modes_ex(
@@ -488,15 +491,15 @@ fn enum_adapter_modes_ex(
         u32,
         GuestPtr64<D3DDISPLAYMODEEX>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let Ok(filter) = call.read(filter) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     let Some(mode) = ex::modes_for(&call.env(), this.0, adapter, filter)
         .get(index as usize)
         .copied()
     else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     write_display_mode_ex(call, out, GuestPtr64::default(), mode)
 }
@@ -509,11 +512,11 @@ fn get_adapter_display_mode_ex(
         GuestPtr64<D3DDISPLAYMODEEX>,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let mode = {
         let env = call.env();
         if !capabilities::factory(&env, this.0, adapter) {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         capabilities::mode_value(&env)
     };
@@ -523,7 +526,7 @@ fn get_adapter_display_mode_ex(
 fn get_adapter_luid(
     call: &mut Call<'_>,
     (this, adapter, out): (Interface, u32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         if !capabilities::factory(&call.env(), this.0, adapter) {
             return Err(INVALID);
@@ -533,32 +536,33 @@ fn get_adapter_luid(
     })())
 }
 
-fn test_cooperative_level(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(cooperative(&mut call.env(), key(this)))
+fn test_cooperative_level(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(cooperative_op(&call.env(), this.0))
 }
 
-fn get_available_texture_mem(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(memory::available(&mut call.env(), key(this)))
+fn get_available_texture_mem(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(memory::available_op(&mut call.env(), this.0))
 }
 
-fn evict_managed_resources(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    in_storage(call, |env| {
-        Outcome::Return(residency::evict(env, key(this)))
-    })
+fn evict_managed_resources(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(residency::evict_op(&mut call.env(), this.0))
 }
 
-fn get_direct3d(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> Outcome {
+fn get_direct3d(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match get_direct3d_op(&mut call.env(), this.0) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn device_caps(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<D3DCAPS9>)) -> Outcome {
+fn device_caps(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<D3DCAPS9>),
+) -> ServiceOutcome {
     status((|| {
         let c = capabilities::device_caps_value(&call.env(), this.0)?;
         call.write(out, c).map_err(|_| INVALID)?;
@@ -569,7 +573,7 @@ fn device_caps(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<D3DCAPS9
 fn device_display_mode(
     call: &mut Call<'_>,
     (this, swap, out): (Interface, u32, GuestPtr64<D3DDISPLAYMODE>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         let mode = capabilities::device_display_value(&call.env(), this.0, swap)?;
         call.write(out, mode).map_err(|_| INVALID)?;
@@ -580,7 +584,7 @@ fn device_display_mode(
 fn get_creation_parameters(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<CreationParameters64>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         let p = device(env, this.0)?.creation.parameters();
         Some(CreationParameters64::from_nine(p))
@@ -590,73 +594,142 @@ fn get_creation_parameters(
 fn set_cursor_properties(
     call: &mut Call<'_>,
     (this, x, y, bitmap): (Interface, u32, u32, Interface),
-) -> Outcome {
-    Outcome::Return(cursor::properties(
+) -> ServiceOutcome {
+    ServiceOutcome::Return(cursor::properties_op(
         &mut call.env(),
-        key(this),
+        this.0,
         x,
         y,
-        key(bitmap),
+        bitmap.0,
     ))
 }
 
 fn set_cursor_position(
     call: &mut Call<'_>,
     (this, x, y, flags): (Interface, i32, i32, u32),
-) -> Outcome {
-    cursor::position(&mut call.env(), key(this), x, y, flags);
-    Outcome::Return(0)
+) -> ServiceOutcome {
+    cursor::position_op(&mut call.env(), this.0, x, y, flags);
+    ServiceOutcome::Return(0)
 }
 
-fn show_cursor(call: &mut Call<'_>, (this, visible): (Interface, i32)) -> Outcome {
-    Outcome::Return(cursor::show(&mut call.env(), key(this), visible) as u32)
+fn show_cursor(call: &mut Call<'_>, (this, visible): (Interface, i32)) -> ServiceOutcome {
+    ServiceOutcome::Return(cursor::show_op(&mut call.env(), this.0, visible) as u32)
 }
 
 fn create_additional_swap_chain(
     call: &mut Call<'_>,
     (this, parameters, out): (Interface, GuestPtr64<PresentParameters64>, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if device(&call.env(), this.0).is_none() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let Ok(raw) = call.read(parameters) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     if call.check(parameters, Reach::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let input = raw.into_nine();
     let (pointer, normalized) = match swapchain::additional_core(&mut call.env(), this.0, input) {
         Ok(created) => created,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     let wide = PresentParameters64::from_nine(normalized);
     if call.write(parameters, wide).is_err() || call.write(out, u64::from(pointer)).is_err() {
         release(&mut call.env(), pointer);
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn get_swap_chain(
     call: &mut Call<'_>,
     (this, index, out): (Interface, u32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match swapchain::get_op(&mut call.env(), this.0, index) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn get_number_of_swap_chains(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(swapchain_count(&mut call.env(), key(this)))
+fn get_number_of_swap_chains(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(u32::from(device(&call.env(), this.0).is_some()))
+}
+
+fn reset_impl_env(
+    env: &mut ServiceEnv<'_>,
+    this: u32,
+    parameters: GuestPtr64<PresentParameters64>,
+    mode: Option<GuestPtr64<D3DDISPLAYMODEEX>>,
+) -> ServiceOutcome {
+    if let Some(id) = com(env).identity::<Payload>(&env.services.objects, this.into())
+        && recording::has_work(env, id)
+    {
+        return recording::barrier(env, id, recording::Reason::Reset, move |env| {
+            reset_impl_env(env, this, parameters, mode)
+        });
+    }
+    if let Some(mode_ptr) = mode {
+        let Some(Payload::Device(d)) = com(env).get_mut(&mut env.services.objects, this.into())
+        else {
+            return ServiceOutcome::Return(INVALID);
+        };
+        d.needs_reset = true;
+        let Ok(raw) = env
+            .vm
+            .mem()
+            .read_pod::<PresentParameters64>(parameters.addr())
+        else {
+            return ServiceOutcome::Return(INVALID);
+        };
+        let display = if mode_ptr.is_null() {
+            None
+        } else {
+            match env.vm.mem().read_pod::<D3DDISPLAYMODEEX>(mode_ptr.addr()) {
+                Ok(display) => Some(display),
+                Err(_) => return ServiceOutcome::Return(INVALID),
+            }
+        };
+        if !ex::valid_mode_values(env, raw.into_nine(), display) {
+            return ServiceOutcome::Return(INVALID);
+        }
+    }
+    if let Err(code) = reset_preflight(env, this) {
+        return ServiceOutcome::Return(code);
+    }
+    let Ok(raw) = env
+        .vm
+        .mem()
+        .read_pod::<PresentParameters64>(parameters.addr())
+    else {
+        return ServiceOutcome::Return(INVALID);
+    };
+    if env
+        .vm
+        .mem()
+        .check_write(parameters.addr(), size_of::<PresentParameters64>() as u64)
+        .is_err()
+    {
+        return ServiceOutcome::Return(INVALID);
+    }
+    let input = raw.into_nine();
+    match reset_apply(env, this, input) {
+        Ok(normalized) => {
+            let wide = PresentParameters64::from_nine(normalized);
+            if env.vm.mem_mut().write_pod(parameters.addr(), wide).is_err() {
+                return ServiceOutcome::Return(INVALID);
+            }
+            change_mode(env, this, normalized)
+        }
+        Err(code) => ServiceOutcome::Return(code),
+    }
 }
 
 fn reset_impl(
@@ -664,70 +737,16 @@ fn reset_impl(
     this: Interface,
     parameters: GuestPtr64<PresentParameters64>,
     mode: Option<GuestPtr64<D3DDISPLAYMODEEX>>,
-) -> Outcome {
-    let outcome = in_storage(call, |env| {
-        if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.0.into())
-            && recording::has_work(env, id)
-        {
-            return recording::barrier(env, id, recording::Reason::Reset, move |env| {
-                crate::win64::with_call(env, move |call| reset_impl(call, this, parameters, mode))
-            });
-        }
-        crate::win64::with_call(env, move |call| {
-            if let Some(mode_ptr) = mode {
-                {
-                    let env = &mut call.env();
-                    let Some(Payload::Device(d)) =
-                        com(env).get_mut(&mut env.sys.objects, this.0.into())
-                    else {
-                        return Outcome::Return(INVALID);
-                    };
-                    d.needs_reset = true;
-                }
-                let Ok(raw) = call.read(parameters) else {
-                    return Outcome::Return(INVALID);
-                };
-                let display = if mode_ptr.is_null() {
-                    None
-                } else {
-                    match call.read(mode_ptr) {
-                        Ok(display) => Some(display),
-                        Err(_) => return Outcome::Return(INVALID),
-                    }
-                };
-                if !ex::valid_mode_values(&call.env(), raw.into_nine(), display) {
-                    return Outcome::Return(INVALID);
-                }
-            }
-            if let Err(code) = reset_preflight(&mut call.env(), this.0) {
-                return Outcome::Return(code);
-            }
-            let Ok(raw) = call.read(parameters) else {
-                return Outcome::Return(INVALID);
-            };
-            if call.check(parameters, Reach::Write).is_err() {
-                return Outcome::Return(INVALID);
-            }
-            let input = raw.into_nine();
-            in_storage(call, |env| match reset_apply(env, this.0, input) {
-                Ok(normalized) => crate::win64::with_call(env, move |call| {
-                    let wide = PresentParameters64::from_nine(normalized);
-                    if call.write(parameters, wide).is_err() {
-                        return Outcome::Return(INVALID);
-                    }
-                    in_storage(call, |env| change_mode(env, this.0, normalized))
-                }),
-                Err(code) => Outcome::Return(code),
-            })
-        })
-    });
-    finish_private_releases64(call, outcome)
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome = reset_impl_env(env, this.0, parameters, mode);
+    resources::finish_private_releases(env, outcome)
 }
 
 fn reset(
     call: &mut Call<'_>,
     (this, parameters): (Interface, GuestPtr64<PresentParameters64>),
-) -> Outcome {
+) -> ServiceOutcome {
     reset_impl(call, this, parameters, None)
 }
 
@@ -738,29 +757,29 @@ fn reset_ex(
         GuestPtr64<PresentParameters64>,
         GuestPtr64<D3DDISPLAYMODEEX>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     reset_impl(call, this, parameters, Some(mode))
 }
 
 fn get_back_buffer(
     call: &mut Call<'_>,
     (this, swap, index, kind, out): (Interface, u32, u32, i32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = {
         let env = &mut call.env();
         if device(env, this.0).is_none() || swap != 0 {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let owner = com(env)
-            .identity::<Payload>(&env.sys.objects, this.0.into())
+            .identity::<Payload>(&env.services.objects, this.0.into())
             .unwrap();
         match resources::back_buffer_of_op(env, owner, swapchain::SwapTarget::Implicit, index, kind)
         {
             Ok(pointer) => pointer,
-            Err(code) => return Outcome::Return(code),
+            Err(code) => return ServiceOutcome::Return(code),
         }
     };
     write_interface(call, out, pointer)
@@ -769,64 +788,63 @@ fn get_back_buffer(
 fn get_raster_status(
     call: &mut Call<'_>,
     (this, swapchain, out): (Interface, u32, GuestPtr64<[u32; 2]>),
-) -> Outcome {
-    in_storage(call, |env| {
-        if device(env, this.0).is_none() {
-            return Outcome::Return(INVALID);
-        }
-        if swapchain != 0 {
-            adv_abi::warn_unavailable(
-                env,
-                "IDirect3DDevice9::GetRasterStatus",
-                "only the implicit swap chain is supported",
-            );
-            return Outcome::Return(UNAVAILABLE);
-        }
-        let owner = com(env).identity::<Payload>(&env.sys.objects, this.0.into());
-        pacing::raster_status_op(env, owner, pacing::RasterOutput::Win64(out))
-    })
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    if device(env, this.0).is_none() {
+        return ServiceOutcome::Return(INVALID);
+    }
+    if swapchain != 0 {
+        adv_abi::warn_unavailable_service(
+            env,
+            "IDirect3DDevice9::GetRasterStatus",
+            "only the implicit swap chain is supported",
+        );
+        return ServiceOutcome::Return(UNAVAILABLE);
+    }
+    let owner = com(env).identity::<Payload>(&env.services.objects, this.0.into());
+    pacing::raster_status_op(env, owner, pacing::RasterOutput::Win64(out))
 }
 
-fn set_dialog_box_mode(call: &mut Call<'_>, (this, enable): (Interface, i32)) -> Outcome {
-    Outcome::Return(creation::set_dialogs(&mut call.env(), key(this), enable))
+fn set_dialog_box_mode(call: &mut Call<'_>, (this, enable): (Interface, i32)) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::set_dialogs_op(&call.env(), this.0, enable))
 }
 
 fn set_gamma_ramp(
     call: &mut Call<'_>,
     (this, swapchain, flags, ramp): (Interface, u32, u32, GuestPtr64<[[u16; 256]; 3]>),
-) -> Outcome {
+) -> ServiceOutcome {
     if swapchain != 0 || flags & !1 != 0 {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             &mut call.env(),
             "IDirect3DDevice9::SetGammaRamp",
             "unsupported swap chain or gamma flags",
         );
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     if let Ok(ramp) = call.read(ramp)
         && let Some(d) = device_mut(&mut call.env(), this.0)
     {
         d.misc.gamma = ramp;
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn get_gamma_ramp(
     call: &mut Call<'_>,
     (this, swapchain, ramp): (Interface, u32, GuestPtr64<[[u16; 256]; 3]>),
-) -> Outcome {
+) -> ServiceOutcome {
     if swapchain != 0 {
-        adv_abi::warn_unavailable(
+        adv_abi::warn_unavailable_service(
             &mut call.env(),
             "IDirect3DDevice9::GetGammaRamp",
             "only the implicit swap chain is supported",
         );
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     if let Some(gamma) = device(&call.env(), this.0).map(|d| d.misc.gamma) {
         let _ = call.write(ramp, gamma);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn create_texture(
@@ -842,9 +860,9 @@ fn create_texture(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (pointer, owner, initial_targets) = match resources::create_texture_op(
         &mut call.env(),
@@ -858,11 +876,11 @@ fn create_texture(
         !shared.is_null(),
     ) {
         Ok(created) => created,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     if call.write(out, u64::from(pointer)).is_err() {
         release(&mut call.env(), pointer);
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     targets::clear_initial(&mut call.env(), owner, initial_targets)
 }
@@ -873,12 +891,12 @@ fn unavailable_create(
     out: GuestPtr64<u64>,
     name: &'static str,
     reason: &'static str,
-) -> Outcome {
+) -> ServiceOutcome {
     if out.is_null() || call.write(out, 0u64).is_err() || device(&call.env(), this.0).is_none() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    adv_abi::warn_unavailable(&mut call.env(), name, reason);
-    Outcome::Return(UNAVAILABLE)
+    adv_abi::warn_unavailable_service(&mut call.env(), name, reason);
+    ServiceOutcome::Return(UNAVAILABLE)
 }
 
 fn create_volume_texture(
@@ -895,7 +913,7 @@ fn create_volume_texture(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     unavailable_create(
         call,
         this,
@@ -917,7 +935,7 @@ fn create_cube_texture(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     unavailable_create(
         call,
         this,
@@ -938,9 +956,9 @@ fn create_vertex_buffer(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match buffers::create_op(
         &mut call.env(),
@@ -954,7 +972,7 @@ fn create_vertex_buffer(
         !shared.is_null(),
     ) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -970,9 +988,9 @@ fn create_index_buffer(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match buffers::create_op(
         &mut call.env(),
@@ -986,7 +1004,7 @@ fn create_index_buffer(
         !shared.is_null(),
     ) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1004,9 +1022,9 @@ fn create_render_target(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (pointer, owner, target) = match targets::create_op(
         &mut call.env(),
@@ -1020,11 +1038,11 @@ fn create_render_target(
         !shared.is_null(),
     ) {
         Ok(created) => created,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     if call.write(out, u64::from(pointer)).is_err() {
         release(&mut call.env(), pointer);
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     targets::clear_initial(&mut call.env(), owner, vec![target])
 }
@@ -1042,9 +1060,9 @@ fn create_depth_stencil_surface(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match depth::create_op(
         &mut call.env(),
@@ -1057,7 +1075,7 @@ fn create_depth_stencil_surface(
         !shared.is_null(),
     ) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1071,13 +1089,13 @@ fn update_surface(
         Interface,
         GuestPtr64<POINT>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let from = if source_rect.is_null() {
         None
     } else {
         match call.read(source_rect) {
             Ok(rect) => Some(rect),
-            Err(_) => return Outcome::Return(INVALID),
+            Err(_) => return ServiceOutcome::Return(INVALID),
         }
     };
     let point = if destination_point.is_null() {
@@ -1085,39 +1103,48 @@ fn update_surface(
     } else {
         match call.read(destination_point) {
             Ok(point) => Some(point),
-            Err(_) => return Outcome::Return(INVALID),
+            Err(_) => return ServiceOutcome::Return(INVALID),
         }
     };
-    in_storage(call, |env| {
-        stretch::update_surface_values(env, key(this), key(source), from, key(destination), point)
-    })
+    stretch::update_surface_values(
+        &mut call.env(),
+        this.0,
+        source.0,
+        from,
+        destination.0,
+        point,
+    )
 }
 
 fn update_texture(
     call: &mut Call<'_>,
     (this, source, destination): (Interface, Interface, Interface),
-) -> Outcome {
-    in_storage(call, |env| {
-        update_texture::update(env, key(this), key(source), key(destination))
-    })
+) -> ServiceOutcome {
+    update_texture::update_op(&mut call.env(), this.0, source.0, destination.0)
 }
 
 fn get_render_target_data(
     call: &mut Call<'_>,
     (this, source, destination): (Interface, Interface, Interface),
-) -> Outcome {
-    in_storage(call, |env| {
-        readback::transfer_detached(env, key(this), key(source), key(destination))
-    })
+) -> ServiceOutcome {
+    readback::read_target(&mut call.env(), this.0, source.0, destination.0)
 }
 
 fn get_front_buffer_data(
     call: &mut Call<'_>,
     (this, chain, destination): (Interface, u32, Interface),
-) -> Outcome {
-    in_storage(call, |env| {
-        readback::front(env, key(this), chain, key(destination))
-    })
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    if chain != 0 {
+        return ServiceOutcome::Return(INVALID);
+    }
+    let Some(owner) = com(env)
+        .identity::<Payload>(&env.services.objects, this.0.into())
+        .filter(|_| device(env, this.0).is_some())
+    else {
+        return ServiceOutcome::Return(INVALID);
+    };
+    readback::front_target(env, owner, swapchain::SwapTarget::Implicit, destination.0)
 }
 
 fn stretch_rect(
@@ -1130,7 +1157,7 @@ fn stretch_rect(
         GuestPtr64<RECT>,
         i32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let read_opt = |call: &mut Call<'_>, ptr: GuestPtr64<RECT>| {
         if ptr.is_null() {
             Ok(None)
@@ -1142,35 +1169,31 @@ fn stretch_rect(
         read_opt(call, source_rect),
         read_opt(call, destination_rect),
     ) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
-    in_storage(call, |env| {
-        stretch::copy(
-            env,
-            key(this),
-            (key(source), from),
-            (key(destination), to),
-            filter,
-            stretch::Scaler::Stretch,
-        )
-    })
+    stretch::copy(
+        &mut call.env(),
+        this.0,
+        (source.0, from),
+        (destination.0, to),
+        filter,
+        stretch::Scaler::Stretch,
+    )
 }
 
 fn color_fill(
     call: &mut Call<'_>,
     (this, surface, rect, color): (Interface, Interface, GuestPtr64<RECT>, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     let rect = if rect.is_null() {
         None
     } else {
         match call.read(rect) {
             Ok(rect) => Some(rect),
-            Err(_) => return Outcome::Return(INVALID),
+            Err(_) => return ServiceOutcome::Return(INVALID),
         }
     };
-    in_storage(call, |env| {
-        stretch::fill(env, key(this), key(surface), rect, color)
-    })
+    stretch::fill(&mut call.env(), this.0, surface.0, rect, color)
 }
 
 fn create_offscreen_plain_surface(
@@ -1184,9 +1207,9 @@ fn create_offscreen_plain_surface(
         GuestPtr64<u64>,
         GuestPtr64<u64>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (pointer, owner, initial_target) = match readback::create_offscreen_op(
         &mut call.env(),
@@ -1198,11 +1221,11 @@ fn create_offscreen_plain_surface(
         !shared.is_null(),
     ) {
         Ok(created) => created,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     if call.write(out, u64::from(pointer)).is_err() {
         release(&mut call.env(), pointer);
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     targets::clear_initial(&mut call.env(), owner, initial_target.into_iter().collect())
 }
@@ -1210,13 +1233,13 @@ fn create_offscreen_plain_surface(
 fn get_render_target(
     call: &mut Call<'_>,
     (this, index, out): (Interface, u32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match targets::get_op(&mut call.env(), this.0, index) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1224,13 +1247,13 @@ fn get_render_target(
 fn get_depth_stencil_surface(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match depth::get_op(&mut call.env(), this.0) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1246,9 +1269,9 @@ fn clear(
         f32,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if (count == 0) != rectangles.is_null() || flags == 0 || flags & !7 != 0 {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if count == 0 {
         return clear_rects(&mut call.env(), this.0, None, flags, color, z, stencil);
@@ -1257,7 +1280,7 @@ fn clear(
         return clear_rects(&mut call.env(), this.0, None, flags, color, z, stencil);
     }
     let Ok(rects) = call.array(rectangles, u64::from(count)) else {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     };
     clear_rects(
         &mut call.env(),
@@ -1270,7 +1293,10 @@ fn clear(
     )
 }
 
-fn set_material(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<[f32; 17]>)) -> Outcome {
+fn set_material(
+    call: &mut Call<'_>,
+    (this, at): (Interface, GuestPtr64<[f32; 17]>),
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let value = read(call, at)?;
@@ -1282,7 +1308,10 @@ fn set_material(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<[f32; 17
     })())
 }
 
-fn get_material(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<[f32; 17]>)) -> Outcome {
+fn get_material(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<[f32; 17]>),
+) -> ServiceOutcome {
     get(call, out, |env| {
         fixed::current(env, this.0).map(|f| fixed::state_map::material_words(f.material))
     })
@@ -1291,7 +1320,7 @@ fn get_material(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<[f32; 1
 fn set_light(
     call: &mut Call<'_>,
     (this, index, at): (Interface, u32, GuestPtr64<[u32; 26]>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let value = read(call, at)?;
@@ -1307,7 +1336,7 @@ fn set_light(
 fn get_light(
     call: &mut Call<'_>,
     (this, index, out): (Interface, u32, GuestPtr64<[u32; 26]>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         fixed::current(env, this.0)?
             .lights
@@ -1316,10 +1345,13 @@ fn get_light(
     })
 }
 
-fn light_enable(call: &mut Call<'_>, (this, index, enable): (Interface, u32, i32)) -> Outcome {
-    Outcome::Return(fixed::lighting::light_enable(
+fn light_enable(
+    call: &mut Call<'_>,
+    (this, index, enable): (Interface, u32, i32),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(fixed::lighting::light_enable_op(
         &mut call.env(),
-        key(this),
+        this.0,
         index,
         enable,
     ))
@@ -1328,7 +1360,7 @@ fn light_enable(call: &mut Call<'_>, (this, index, enable): (Interface, u32, i32
 fn get_light_enable(
     call: &mut Call<'_>,
     (this, index, out): (Interface, u32, GuestPtr64<i32>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| {
         let enabled = fixed::current(env, this.0)?.lights.get(&index)?.enabled;
         Some(if enabled { 128 } else { 0 })
@@ -1338,34 +1370,45 @@ fn get_light_enable(
 fn create_state_block(
     call: &mut Call<'_>,
     (this, kind, out): (Interface, i32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match stateblocks::create_op(&mut call.env(), this.0, kind) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn begin_state_block(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(stateblocks::begin(&mut call.env(), key(this)))
+fn begin_state_block(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(stateblocks::begin_op(&mut call.env(), this.0))
 }
 
-fn end_state_block(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> Outcome {
+fn end_state_block(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u64>),
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match stateblocks::end_op(&mut call.env(), this.0) {
         Ok(pointer) => pointer,
-        Err(code) => return finish_private_releases64(call, Outcome::Return(code)),
+        Err(code) => {
+            return resources::finish_private_releases(
+                &mut call.env(),
+                ServiceOutcome::Return(code),
+            );
+        }
     };
     let outcome = write_interface(call, out, pointer);
-    finish_private_releases64(call, outcome)
+    resources::finish_private_releases(&mut call.env(), outcome)
 }
 
-fn set_clip_status(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<[u32; 2]>)) -> Outcome {
+fn set_clip_status(
+    call: &mut Call<'_>,
+    (this, at): (Interface, GuestPtr64<[u32; 2]>),
+) -> ServiceOutcome {
     status((|| {
         admit(call, this)?;
         let value = read(call, at)?;
@@ -1378,26 +1421,32 @@ fn set_clip_status(call: &mut Call<'_>, (this, at): (Interface, GuestPtr64<[u32;
     })())
 }
 
-fn get_clip_status(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<[u32; 2]>)) -> Outcome {
+fn get_clip_status(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<[u32; 2]>),
+) -> ServiceOutcome {
     get(call, out, |env| Some(device(env, this.0)?.misc.clip_status))
 }
 
 fn get_texture(
     call: &mut Call<'_>,
     (this, stage, out): (Interface, u32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match resources::get_texture_op(&mut call.env(), this.0, stage) {
-        Ok(0) => return Outcome::Return(0),
+        Ok(0) => return ServiceOutcome::Return(0),
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn validate_device(call: &mut Call<'_>, (this, passes): (Interface, GuestPtr64<u32>)) -> Outcome {
+fn validate_device(
+    call: &mut Call<'_>,
+    (this, passes): (Interface, GuestPtr64<u32>),
+) -> ServiceOutcome {
     status((|| {
         let value = validate_device_op(&mut call.env(), this.0)?;
         call.write(passes, value).map_err(|_| INVALID)?;
@@ -1408,7 +1457,7 @@ fn validate_device(call: &mut Call<'_>, (this, passes): (Interface, GuestPtr64<u
 fn set_palette_entries(
     call: &mut Call<'_>,
     (this, number, at): (Interface, u32, GuestPtr64<[u32; 256]>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         if !palette_supported(
             &mut call.env(),
@@ -1430,7 +1479,7 @@ fn set_palette_entries(
 fn get_palette_entries(
     call: &mut Call<'_>,
     (this, number, out): (Interface, u32, GuestPtr64<[u32; 256]>),
-) -> Outcome {
+) -> ServiceOutcome {
     status((|| {
         if !palette_supported(
             &mut call.env(),
@@ -1451,55 +1500,47 @@ fn get_palette_entries(
     })())
 }
 
-fn set_current_texture_palette(call: &mut Call<'_>, (this, number): (Interface, u32)) -> Outcome {
-    Outcome::Return(set_current_palette(&mut call.env(), key(this), number))
+fn set_current_texture_palette(
+    call: &mut Call<'_>,
+    (this, number): (Interface, u32),
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    if !palette_supported(env, number, "IDirect3DDevice9::SetCurrentTexturePalette") {
+        return ServiceOutcome::Return(UNAVAILABLE);
+    }
+    let Some(d) = device_mut(env, this.0) else {
+        return ServiceOutcome::Return(INVALID);
+    };
+    d.misc.palette = number;
+    ServiceOutcome::Return(0)
 }
 
 fn get_current_texture_palette(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| Some(device(env, this.0)?.misc.palette))
 }
 
-fn set_software_vp(call: &mut Call<'_>, (this, software): (Interface, i32)) -> Outcome {
-    Outcome::Return(creation::set_software(&mut call.env(), key(this), software))
+fn set_software_vp(call: &mut Call<'_>, (this, software): (Interface, i32)) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::set_software_op(&mut call.env(), this.0, software))
 }
 
-fn get_software_vp(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
-    Outcome::Return(creation::get_software(&mut call.env(), key(this)) as u32)
+fn get_software_vp(call: &mut Call<'_>, (this,): (Interface,)) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::get_software_op(&call.env(), this.0) as u32)
 }
 
-fn get_npatch_mode(_call: &mut Call<'_>, (_this,): (Interface,)) -> Outcome {
-    Outcome::ReturnF32(0.0)
+fn get_npatch_mode(call: &mut Call<'_>, (_this,): (Interface,)) -> ServiceOutcome {
+    call.return_f32(0.0)
 }
 
 fn draw_primitive_up(
     call: &mut Call<'_>,
     (this, kind, count, data, stride): (Interface, i32, u32, GuestPtr64<u8>, u32),
-) -> Outcome {
-    if count == 0 {
-        if let Err(error) = fixed::empty_draw(&call.env(), this.0, kind) {
-            return Outcome::Return(error);
-        }
-        buffers::clear_up_bindings(&mut call.env(), this.0, false);
-        return finish_private_releases64(call, Outcome::Return(0));
-    }
-    let outcome = in_storage(call, |env| {
-        dirty::flush_bound(env, this.0, move |env| {
-            match programmable::prepare_up64(env, this.0, kind, count, data, stride, None) {
-                Ok(draw) => {
-                    let owner = com(env)
-                        .identity::<Payload>(&env.sys.objects, this.0.into())
-                        .unwrap();
-                    buffers::clear_up_bindings_of(env, owner, false);
-                    recording::record(env, owner, Operation::Draw(draw))
-                }
-                Err(code) => Outcome::Return(code),
-            }
-        })
-    });
-    finish_private_releases64(call, outcome)
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome = fixed::draw_up_op(env, this.0, kind, count, data.addr(), stride);
+    resources::finish_private_releases(env, outcome)
 }
 
 fn draw_indexed_primitive_up(
@@ -1515,64 +1556,26 @@ fn draw_indexed_primitive_up(
         GuestPtr64<u8>,
         u32,
     ),
-) -> Outcome {
-    if count == 0 {
-        if let Err(error) = fixed::empty_draw(&call.env(), this.0, kind) {
-            return Outcome::Return(error);
-        }
-        buffers::clear_up_bindings(&mut call.env(), this.0, true);
-        return finish_private_releases64(call, Outcome::Return(0));
-    }
-    let outcome = in_storage(call, |env| {
-        dirty::flush_bound(env, this.0, move |env| {
-            let prepared = (|| {
-                if kind == 1 || data.is_null() {
-                    return Err(INVALID);
-                }
-                let length = fixed::primitive_length(kind, count)?;
-                let width = match format {
-                    101 => 2u32,
-                    102 => 4,
-                    _ => return Err(INVALID),
-                };
-                let bytes = length.checked_mul(width).ok_or(INVALID)?;
-                if bytes != 0 && indices.is_null() {
-                    return Err(INVALID);
-                }
-                let space = crate::win64::caller_memory(env.ext).ok_or(INVALID)?;
-                let mut raw = vec![0u8; bytes as usize];
-                space
-                    .borrow()
-                    .read(indices.addr(), &mut raw)
-                    .map_err(|_| INVALID)?;
-                let decoded = buffers::decode_indices_slice(
-                    env.ext.get_mut::<State>(),
-                    &raw,
-                    width as usize,
-                    minimum,
-                    vertices,
-                    0,
-                )?;
-                programmable::prepare_up64(env, this.0, kind, count, data, stride, Some(&decoded))
-            })();
-            match prepared {
-                Ok(draw) => {
-                    let owner = com(env)
-                        .identity::<Payload>(&env.sys.objects, this.0.into())
-                        .unwrap();
-                    buffers::clear_up_bindings_of(env, owner, true);
-                    recording::record(env, owner, Operation::Draw(draw))
-                }
-                Err(code) => Outcome::Return(code),
-            }
-        })
-    });
-    finish_private_releases64(call, outcome)
+) -> ServiceOutcome {
+    let env = &mut call.env();
+    let outcome = buffers::draw_indexed_up_op(
+        env,
+        this.0,
+        kind,
+        minimum,
+        vertices,
+        count,
+        indices.addr(),
+        format,
+        data.addr(),
+        stride,
+    );
+    resources::finish_private_releases(env, outcome)
 }
 
 fn process_vertices(
     call: &mut Call<'_>,
-    (this, src_start, dest_index, count, dest_buffer, decl, flags): (
+    (this, _src_start, _dest_index, _count, dest_buffer, _decl, _flags): (
         Interface,
         u32,
         u32,
@@ -1581,51 +1584,46 @@ fn process_vertices(
         Interface,
         u32,
     ),
-) -> Outcome {
-    Outcome::Return(creation::process_vertices(
+) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::process_vertices_op(
         &mut call.env(),
-        key(this),
-        src_start,
-        dest_index,
-        count,
-        key(dest_buffer),
-        key(decl),
-        flags,
+        this.0,
+        u64::from(dest_buffer.0),
     ))
 }
 
 fn create_vertex_declaration(
     call: &mut Call<'_>,
     (this, input, out): (Interface, GuestPtr64<[u8; 8]>, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if device(&call.env(), this.0).is_none() || input.is_null() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let mut elements = Vec::new();
     loop {
         if elements.len() == declaration::MAX_ELEMENTS {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         let Some(at) = input.offset(elements.len() as u64) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         let Ok(element) = call.read(at) else {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         };
         elements.push(element);
         if declaration::end(&element) {
             break;
         }
         if !declaration::valid(&element) {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
     }
     let pointer = match declaration::create_elements(&mut call.env(), this.0, elements) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1633,14 +1631,14 @@ fn create_vertex_declaration(
 fn get_vertex_declaration(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match declaration::get_op(&mut call.env(), this.0) {
-        Ok(0) => return Outcome::Return(0),
+        Ok(0) => return ServiceOutcome::Return(0),
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1651,12 +1649,12 @@ fn create_shader(
     input: GuestPtr64<u32>,
     out: GuestPtr64<u64>,
     stage: Stage,
-) -> Outcome {
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     if device(&call.env(), this.0).is_none() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let tokens = crate::shader::read_bytecode(|offset| {
         let at = input.offset(offset as u64).ok_or("out of range")?;
@@ -1666,12 +1664,12 @@ fn create_shader(
         Ok(tokens) => tokens,
         Err(_) => {
             call.env().ext.get_mut::<State>().shader_stats.malformed += 1;
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
     };
     let pointer = match shaders::create_shader_tokens(&mut call.env(), this.0, &tokens, stage) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
@@ -1679,34 +1677,45 @@ fn create_shader(
 fn create_vertex_shader(
     call: &mut Call<'_>,
     (this, input, out): (Interface, GuestPtr64<u32>, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     create_shader(call, this, input, out, Stage::Vertex)
 }
 
 fn create_pixel_shader(
     call: &mut Call<'_>,
     (this, input, out): (Interface, GuestPtr64<u32>, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     create_shader(call, this, input, out, Stage::Pixel)
 }
 
-fn get_shader(call: &mut Call<'_>, this: Interface, out: GuestPtr64<u64>, stage: Stage) -> Outcome {
+fn get_shader(
+    call: &mut Call<'_>,
+    this: Interface,
+    out: GuestPtr64<u64>,
+    stage: Stage,
+) -> ServiceOutcome {
     if call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match shaders::get_shader_op(&mut call.env(), this.0, stage) {
-        Ok(0) => return Outcome::Return(0),
+        Ok(0) => return ServiceOutcome::Return(0),
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn get_vertex_shader(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> Outcome {
+fn get_vertex_shader(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u64>),
+) -> ServiceOutcome {
     get_shader(call, this, out, Stage::Vertex)
 }
 
-fn get_pixel_shader(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> Outcome {
+fn get_pixel_shader(
+    call: &mut Call<'_>,
+    (this, out): (Interface, GuestPtr64<u64>),
+) -> ServiceOutcome {
     get_shader(call, this, out, Stage::Pixel)
 }
 
@@ -1719,16 +1728,16 @@ fn get_stream_source(
         GuestPtr64<u32>,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if call.check(out, Reach::Write).is_err()
         || call.check(offset, Reach::Write).is_err()
         || call.check(stride, Reach::Write).is_err()
     {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let (pointer, off, strd) = match buffers::get_stream_op(&mut call.env(), this.0, stream) {
         Ok(values) => values,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     if call.write(out, u64::from(pointer)).is_err()
         || call.write(offset, off).is_err()
@@ -1737,92 +1746,83 @@ fn get_stream_source(
         if pointer != 0 {
             release(&mut call.env(), pointer);
         }
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
-fn get_indices(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> Outcome {
+fn get_indices(call: &mut Call<'_>, (this, out): (Interface, GuestPtr64<u64>)) -> ServiceOutcome {
     if call.check(out, Reach::Write).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match buffers::get_indices_op(&mut call.env(), this.0) {
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     if call.write(out, u64::from(pointer)).is_err() {
         if pointer != 0 {
             release(&mut call.env(), pointer);
         }
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 fn draw_rect_patch(
     call: &mut Call<'_>,
-    (this, handle, _segments, _info): (Interface, u32, GuestPtr64<()>, GuestPtr64<()>),
-) -> Outcome {
-    Outcome::Return(creation::draw_rect_patch(
-        &mut call.env(),
-        key(this),
-        handle,
-        GuestPtr::new(0),
-        GuestPtr::new(0),
-    ))
+    (this, _handle, _segments, _info): (Interface, u32, GuestPtr64<()>, GuestPtr64<()>),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::draw_rect_patch_op(&mut call.env(), this.0))
 }
 
 fn draw_tri_patch(
     call: &mut Call<'_>,
-    (this, handle, _segments, _info): (Interface, u32, GuestPtr64<()>, GuestPtr64<()>),
-) -> Outcome {
-    Outcome::Return(creation::draw_tri_patch(
-        &mut call.env(),
-        key(this),
-        handle,
-        GuestPtr::new(0),
-        GuestPtr::new(0),
-    ))
+    (this, _handle, _segments, _info): (Interface, u32, GuestPtr64<()>, GuestPtr64<()>),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::draw_tri_patch_op(&mut call.env(), this.0))
 }
 
-fn delete_patch(call: &mut Call<'_>, (this, handle): (Interface, u32)) -> Outcome {
-    Outcome::Return(creation::delete_patch(&mut call.env(), key(this), handle))
+fn delete_patch(call: &mut Call<'_>, (this, _handle): (Interface, u32)) -> ServiceOutcome {
+    ServiceOutcome::Return(creation::delete_patch_op(&call.env(), this.0))
 }
 
 fn create_query(
     call: &mut Call<'_>,
     (this, kind, out): (Interface, i32, GuestPtr64<u64>),
-) -> Outcome {
+) -> ServiceOutcome {
     if !out.is_null() && call.write(out, 0u64).is_err() {
-        return Outcome::Return(INVALID);
+        return ServiceOutcome::Return(INVALID);
     }
     let pointer = match queries::create_op(&mut call.env(), this.0, kind, !out.is_null()) {
-        Ok(0) => return Outcome::Return(0),
+        Ok(0) => return ServiceOutcome::Return(0),
         Ok(pointer) => pointer,
-        Err(code) => return Outcome::Return(code),
+        Err(code) => return ServiceOutcome::Return(code),
     };
     write_interface(call, out, pointer)
 }
 
-fn wait_for_vblank(call: &mut Call<'_>, (this, swap): (Interface, u32)) -> Outcome {
-    ex::wait_vblank(&mut call.env(), key(this), swap)
+fn wait_for_vblank(call: &mut Call<'_>, (this, swap): (Interface, u32)) -> ServiceOutcome {
+    ex::wait_vblank_op(&mut call.env(), this.0, swap)
 }
 
-fn set_max_frame_latency(call: &mut Call<'_>, (this, latency): (Interface, u32)) -> Outcome {
-    Outcome::Return(ex::set_latency(&mut call.env(), key(this), latency))
+fn set_max_frame_latency(call: &mut Call<'_>, (this, latency): (Interface, u32)) -> ServiceOutcome {
+    ServiceOutcome::Return(ex::set_latency_op(&mut call.env(), this.0, latency))
 }
 
 fn get_max_frame_latency(
     call: &mut Call<'_>,
     (this, out): (Interface, GuestPtr64<u32>),
-) -> Outcome {
+) -> ServiceOutcome {
     get(call, out, |env| Some(device(env, this.0)?.max_latency))
 }
 
-fn check_device_state(call: &mut Call<'_>, (this, window): (Interface, Handle64)) -> Outcome {
-    Outcome::Return(ex::check_state(
-        &mut call.env(),
-        key(this),
+fn check_device_state(
+    call: &mut Call<'_>,
+    (this, window): (Interface, Handle64),
+) -> ServiceOutcome {
+    ServiceOutcome::Return(ex::check_state_op(
+        &call.env(),
+        this.0,
         Handle(handle(window)),
     ))
 }
@@ -1841,12 +1841,12 @@ fn create_render_target_ex(
         GuestPtr64<u64>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if format == 0 || usage != 0 {
         if call.write(out, 0u64).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
-        return Outcome::Return(ex::surface_error_code(format, usage));
+        return ServiceOutcome::Return(ex::surface_error_code(format, usage));
     }
     create_render_target(
         call,
@@ -1868,12 +1868,12 @@ fn create_offscreen_plain_surface_ex(
         GuestPtr64<u64>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if format == 0 || usage != 0 {
         if call.write(out, 0u64).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
-        return Outcome::Return(ex::surface_error_code(format, usage));
+        return ServiceOutcome::Return(ex::surface_error_code(format, usage));
     }
     create_offscreen_plain_surface(call, (this, width, height, format, pool, out, shared))
 }
@@ -1892,12 +1892,12 @@ fn create_depth_stencil_surface_ex(
         GuestPtr64<u64>,
         u32,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     if format == 0 || usage != 0 {
         if call.write(out, 0u64).is_err() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
-        return Outcome::Return(ex::surface_error_code(format, usage));
+        return ServiceOutcome::Return(ex::surface_error_code(format, usage));
     }
     create_depth_stencil_surface(
         call,
@@ -1915,11 +1915,11 @@ fn device_display_mode_ex(
         GuestPtr64<D3DDISPLAYMODEEX>,
         GuestPtr64<u32>,
     ),
-) -> Outcome {
+) -> ServiceOutcome {
     let mode = {
         let env = call.env();
         if swap != 0 || device(&env, this.0).is_none() {
-            return Outcome::Return(INVALID);
+            return ServiceOutcome::Return(INVALID);
         }
         capabilities::mode_value(&env)
     };
