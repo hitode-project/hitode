@@ -308,9 +308,10 @@ persistent access choose the all-users installer and its default Program
 Files location. A standard account may need an administrator to approve the
 request. Declining it leaves directory observation and known backups usable.
 An attributed write and a file changed by an unknown writer are labeled
-separately. With a complete trace, Hitode automatically includes recognized
-save slots written by the main game. Mixed folders, ambiguous writes and
-new registry keys found by local observation can still need review.
+separately. With a complete trace, Hitode automatically tracks recognized save slots,
+dedicated save folders containing only save files, and game-specific
+`HKCU\Software` registry keys written by the main game. Mixed folders,
+ambiguous writes and partial traces still wait for review.
 Ignoring a tracked location prevents sync from restoring it
 until you clear the rule.
 

@@ -350,7 +350,13 @@ impl Permissions {
     pub(crate) fn set_registry(&mut self, key: &str, enabled: bool) -> Reply<()> {
         let key = logical_key(key)?;
         self.registry.retain(|k| !ci_eq(k, &key));
-        self.registry_hints.retain(|k| !ci_eq(k, &key));
+        self.registry_hints.retain(|k| {
+            if enabled {
+                !super::reg_keys_overlap(k, &key)
+            } else {
+                !ci_eq(k, &key)
+            }
+        });
         if enabled {
             self.registry.push(key);
         }

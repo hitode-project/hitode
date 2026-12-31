@@ -99,18 +99,28 @@ pub(super) fn user_key(key: &str, sid: &str) -> Option<String> {
 impl Evidence {
     pub(super) fn include(&mut self, changes: etw::Changes, folder: &Path) {
         // Observing a single write is no proof that earlier writes, mapped
-        // updates or final renames all reached the process trace.
-        self.coverage = if changes.incomplete || self.coverage == Coverage::Incomplete {
+        // updates or final renames all reached the process trace. Keep ETW
+        // completeness independent from noisy background directory watches.
+        self.etw_incomplete |= changes.incomplete;
+        self.coverage = if self.etw_incomplete {
             Coverage::Incomplete
         } else {
             Coverage::Process
         };
         let drives = drives();
         for name in changes.files {
-            let Some(path) = drives
-                .iter()
-                .find_map(|(nt, dos)| name.strip_prefix(nt).map(|rel| Path::new(dos).join(rel)))
-            else {
+            if !name
+                .get(..r"\Device\HarddiskVolume".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\HarddiskVolume"))
+            {
+                continue;
+            }
+            let Some(path) = drives.iter().find_map(|(nt, dos)| {
+                name.get(..nt.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(nt))
+                    .then(|| Path::new(dos).join(&name[nt.len()..]))
+            }) else {
+                self.etw_incomplete = true;
                 self.coverage = Coverage::Incomplete;
                 continue;
             };
@@ -154,6 +164,34 @@ mod tests {
         assert_eq!(log.files.len(), 1);
         assert_eq!(log.coverage, Coverage::Incomplete);
         assert!(log.keys.is_empty());
+    }
+
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn directory_overflow_and_non_volume_paths_do_not_poison_etw_coverage() {
+        let mut log = Evidence {
+            coverage: Coverage::Incomplete,
+            ..Default::default()
+        };
+        log.include(
+            etw::Changes {
+                files: BTreeSet::from([
+                    r"\Device\NamedPipe\hitode-pipe".into(),
+                    r"\Device\ConDrv\CurrentOut".into(),
+                ]),
+                ..Default::default()
+            },
+            Path::new(""),
+        );
+        assert_eq!(log.coverage, Coverage::Process);
+        log.include(
+            etw::Changes {
+                files: BTreeSet::from([r"\Device\HarddiskVolume999\Studio\slot.sav".into()]),
+                ..Default::default()
+            },
+            Path::new(""),
+        );
+        assert_eq!(log.coverage, Coverage::Incomplete);
     }
 
     // spec: HOST-SAVE-13, HOST-SAVE-15, HOST-SAVE-16

@@ -388,6 +388,9 @@ fn properties() -> Properties {
     base.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     base.Wnode.ClientContext = 1;
     base.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    base.BufferSize = 64;
+    base.MinimumBuffers = 16;
+    base.MaximumBuffers = 64;
     base.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
     base.FlushTimer = 1;
     Properties {

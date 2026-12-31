@@ -2091,7 +2091,10 @@ pub(crate) fn observe_windows(
     }
     evidence.merge(&roots, &profile, &mut local);
     local.write(&data_dir, game_id)?;
-    let mut after = if obs.entries.is_empty() && obs.candidates.is_empty() {
+    let mut after = if obs.entries.is_empty()
+        && obs.candidates.is_empty()
+        && obs.registry_keys.is_empty()
+    {
         profile
     } else {
         crate::save_sets::update_set_profile(

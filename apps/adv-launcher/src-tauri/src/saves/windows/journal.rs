@@ -7,7 +7,7 @@ mod etw;
 mod native;
 pub(crate) mod service;
 use super::*;
-use crate::saves::is_known_save_dir_name;
+use crate::saves::{is_known_save_dir_name, reg_keys_overlap};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -38,6 +38,7 @@ pub(crate) struct Evidence {
     files: BTreeSet<(Anchor, String)>,
     writes: BTreeSet<(Anchor, String)>,
     coverage: Coverage,
+    etw_incomplete: bool,
 }
 
 const LIMIT: usize = 512;
@@ -200,6 +201,9 @@ impl Evidence {
             &mut self.files
         };
         if files.len() >= LIMIT {
+            if attributed {
+                self.etw_incomplete = true;
+            }
             self.coverage = Coverage::Incomplete;
             return;
         }
@@ -216,9 +220,12 @@ impl Evidence {
         local.discovery = Some(self.coverage);
         for key in self.keys {
             if local.registry_hints.len() < 64
-                && !local.registry_hints.contains(&key)
-                && !local.registry.iter().any(|k| ci_eq(k, &key))
-                && !profile.registry_keys.iter().any(|k| ci_eq(&k.path, &key))
+                && !local.registry_hints.iter().any(|k| ci_eq(k, &key))
+                && !local.registry.iter().any(|k| reg_keys_overlap(k, &key))
+                && !profile
+                    .registry_keys
+                    .iter()
+                    .any(|k| reg_keys_overlap(&k.path, &key))
             {
                 local.registry_hints.push(key);
             }
@@ -383,7 +390,8 @@ impl Observer {
 
 pub(crate) struct WriteJournal {
     trace: Option<(Observer, PathBuf)>,
-    incomplete: bool,
+    dir_incomplete: bool,
+    trace_incomplete: bool,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<Evidence>>,
 }
@@ -417,7 +425,7 @@ impl WriteJournal {
 
     pub(crate) fn external(folder: &Path) -> Self {
         let mut result = Self::begin(folder, false);
-        result.incomplete = true;
+        result.trace_incomplete = true;
         result
     }
 
@@ -428,12 +436,13 @@ impl WriteJournal {
             .name("save-journal".into())
             .spawn(move || directories::observe(roots, ready, stopped))
             .ok();
-        let incomplete = started
+        let dir_incomplete = started
             .recv_timeout(std::time::Duration::from_secs(2))
             .is_err();
         Self {
             trace: None,
-            incomplete,
+            dir_incomplete,
+            trace_incomplete: false,
             stop: Some(stop),
             thread,
         }
@@ -444,7 +453,7 @@ impl WriteJournal {
             && observer.attach(pid, handle).is_none()
         {
             self.trace = None;
-            self.incomplete = true;
+            self.trace_incomplete = true;
         }
     }
 
@@ -461,10 +470,16 @@ impl WriteJournal {
         if let Some((trace, folder)) = self.trace.take() {
             match trace.finish() {
                 Some(changes) => evidence.include(changes, &folder),
-                None => evidence.coverage = Coverage::Incomplete,
+                None => {
+                    evidence.etw_incomplete = true;
+                    evidence.coverage = Coverage::Incomplete;
+                }
             }
+        } else if self.dir_incomplete {
+            evidence.coverage = Coverage::Incomplete;
         }
-        if self.incomplete {
+        if self.trace_incomplete {
+            evidence.etw_incomplete = true;
             evidence.coverage = Coverage::Incomplete;
         }
         evidence
