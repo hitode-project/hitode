@@ -57,6 +57,15 @@ static int unpainted(void)
 
 static unsigned received;
 
+static int CALLBACK count_font(const LOGFONTW *font, const TEXTMETRICW *metrics,
+                               DWORD type, LPARAM param)
+{
+    const ENUMLOGFONTEXW *entry = (const ENUMLOGFONTEXW *)font;
+    if (!font->lfFaceName[0] || !entry->elfScript[0] || metrics->tmHeight <= 0 ||
+        type != TRUETYPE_FONTTYPE || font->lfCharSet != SHIFTJIS_CHARSET) return 0;
+    return ++*(int *)param < 2;
+}
+
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     switch (msg) {
@@ -118,6 +127,14 @@ int main(int argc, char **argv)
     if (!IsWindowVisible(hwnd)) return 5;
     if (!LoadLibraryW(L"wineadvaudio.drv")) return 6;
     HDC dc = GetDC(hwnd);
+    LOGFONTW query = { .lfCharSet = SHIFTJIS_CHARSET };
+    int count = 0;
+    EnumFontFamiliesExW(dc, &query, count_font, (LPARAM)&count, 0);
+    if (!count) return 27;
+    wcscpy(query.lfFaceName, L"MS Gothic");
+    count = 0;
+    EnumFontFamiliesExW(dc, &query, count_font, (LPARAM)&count, 0);
+    if (!count) return 28;
     HFONT font = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                              DEFAULT_PITCH, L"MS Gothic");

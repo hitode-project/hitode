@@ -5,6 +5,7 @@ use adv_nt::process::amd64::Process64;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
+    Enumerate,
     Metrics,
     Extent,
     Glyphs,
@@ -12,7 +13,8 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) const EXPORTS: [(&'static [u8], Self); 4] = [
+    pub(crate) const EXPORTS: [(&'static [u8], Self); 5] = [
+        (b"NtGdiEnumFonts", Self::Enumerate),
         (b"NtGdiGetTextMetricsW", Self::Metrics),
         (b"NtGdiGetTextExtentExW", Self::Extent),
         (b"NtGdiGetGlyphIndicesW", Self::Glyphs),
@@ -52,6 +54,7 @@ impl Kind {
         resource::sync(env.ext.get_mut::<Fonts>());
         let request = request_for_logfont(env, raw);
         match self {
+            Self::Enumerate => enumerate(env, mem, process, a),
             Self::Metrics => {
                 let (metrics, characters) = env
                     .ext
@@ -165,4 +168,59 @@ impl Kind {
             }
         }
     }
+}
+
+// Wine's gdi32 owns the callbacks and retries with a larger buffer when
+// NtGdiEnumFonts reports more records than fit in its initial stack array.
+fn enumerate(
+    env: &Env<'_>,
+    mem: &mut adv_machine::amd64::SparseMemory,
+    process: &mut Process64,
+    a: &[u64; 8],
+) -> Option<u32> {
+    const RECORD: usize = 4 + 348 + 100; // type, ENUMLOGFONTEXW, NEWTEXTMETRICEXW
+    let mut name = [[0; 2]; 32];
+    let units = name.get_mut(..a[3] as u32 as usize)?;
+    if !units.is_empty() {
+        mem.read(a[4], units.as_flattened_mut()).ok()?;
+    }
+    let face = String::from_utf16(
+        &units
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .ok()?;
+    let mode = text::FontEnumeration::FamiliesEx(decode_encoding(a[5] as u8));
+    let fonts = env
+        .ext
+        .get::<Fonts>()
+        .text
+        .enumeration_snapshot((!face.is_empty()).then_some(face.as_str()), mode)
+        .ok()?;
+    let mut size = [0; 4];
+    mem.read(a[6], &mut size).ok()?;
+    let needed = u32::try_from(fonts.len() * RECORD).ok()?;
+    process.write_guest(mem, a[6], &needed.to_le_bytes()).ok()?;
+    if a[7] == 0 {
+        return Some(1);
+    }
+    if u32::from_le_bytes(size) < needed {
+        return Some(0);
+    }
+    let mut records = vec![[0; RECORD]; fonts.len()];
+    for (font, record) in fonts.iter().zip(&mut records) {
+        let packed = enumeration::pack(env, font, true, mode);
+        record[..4].copy_from_slice(&4u32.to_le_bytes()); // TRUETYPE_FONTTYPE
+        record[4..288].copy_from_slice(&packed[..284]);
+        // gdi32 localizes elfScript from its string table using this index.
+        let script = font.font.encoding.codepage_bit().unwrap_or(32) as u16;
+        record[288..290].copy_from_slice(&script.to_le_bytes());
+        record[352..].copy_from_slice(&packed[352..452]);
+    }
+    process
+        .write_guest(mem, a[7], records.as_flattened())
+        .ok()?;
+    Some(1)
 }
