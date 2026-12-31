@@ -87,29 +87,45 @@ pub fn emit_sse_move(
             if aligned {
                 emit_align_check(a, 16, misalign_fault);
             }
-            let width = match kind {
-                Amd64SseMoveKind::Movss => 4,
-                Amd64SseMoveKind::Movsd => 8,
-                _ => 16,
-            };
-            // Scalar loads from memory zero the upper lanes automatically with ldr S/D!
-            emit_tlb_read(a, width, None, Some(xmm_reg(d)), true, fault_exit);
+            match kind {
+                Amd64SseMoveKind::Movlps => {
+                    emit_tlb_read(a, 8, None, Some(VTMP0), true, fault_exit);
+                    a.emit(encode::vins(3, xmm_reg(d), 0, VTMP0, 0));
+                }
+                Amd64SseMoveKind::Movhps => {
+                    emit_tlb_read(a, 8, None, Some(VTMP0), true, fault_exit);
+                    a.emit(encode::vins(3, xmm_reg(d), 1, VTMP0, 0));
+                }
+                _ => {
+                    let width = match kind {
+                        Amd64SseMoveKind::Movss => 4,
+                        Amd64SseMoveKind::Movsd => 8,
+                        _ => 16,
+                    };
+                    // Scalar loads from memory zero the upper lanes automatically with ldr S/D!
+                    emit_tlb_read(a, width, None, Some(xmm_reg(d)), true, fault_exit);
+                }
+            }
         }
         (None, Some(s), Some(mem)) => {
             emit_addr(a, mem, false, Some(gs_fault));
             if aligned {
                 emit_align_check(a, 16, misalign_fault);
             }
-            let width = match kind {
-                Amd64SseMoveKind::Movss => 4,
-                Amd64SseMoveKind::Movsd => 8,
-                _ => 16,
+            let (width, src_v) = match kind {
+                Amd64SseMoveKind::Movss => (4, xmm_reg(s)),
+                Amd64SseMoveKind::Movsd | Amd64SseMoveKind::Movlps => (8, xmm_reg(s)),
+                Amd64SseMoveKind::Movhps => {
+                    a.emit(encode::vins(3, VTMP0, 0, xmm_reg(s), 1));
+                    (8, VTMP0)
+                }
+                _ => (16, xmm_reg(s)),
             };
             emit_tlb_write_smc(
                 a,
                 width,
                 None,
-                Some(xmm_reg(s)),
+                Some(src_v),
                 true,
                 fault_exit,
                 Some(smc_exit),
@@ -385,6 +401,19 @@ pub fn emit_sse_int_arith(
             a.emit(encode::vmull(true, Arr::H8, VTMP2, vd, vs));
             a.emit(encode::vsame(encode::Same::Addp, Arr::S4, vd, VTMP1, VTMP2));
         }
+        Amd64SseIntKind::MulAddBytes => {
+            crate::translate::lower::amd64::emit_mul_add_bytes(a, vd, vd, vs, VTMP1, VTMP2)
+        }
+        Amd64SseIntKind::MulHighRound => {
+            crate::translate::lower::amd64::emit_mul_high_round(a, vd, vd, vs, VTMP1, VTMP2)
+        }
+        Amd64SseIntKind::SadBytes => crate::translate::lower::amd64::emit_sad_bytes(a, vd, vd, vs),
+        Amd64SseIntKind::ShuffleBytes => {
+            crate::translate::lower::amd64::emit_shuffle_bytes(a, vd, vd, vs, VTMP1)
+        }
+        Amd64SseIntKind::Align(imm) => {
+            crate::translate::lower::amd64::emit_align(a, vd, vd, vs, imm, VTMP1)
+        }
         Amd64SseIntKind::Shufps(imm) => {
             crate::translate::lower::amd64::emit_shuffle32(a, vd, vd, vs, imm)
         }
@@ -419,6 +448,42 @@ pub fn emit_sse_int_arith(
                     a.emit(encode::vshift(op, arr, vd, vd, u32::from(count).min(bits)));
                 }
             }
+        }
+        Amd64SseIntKind::ShiftBy(op, size) => {
+            let arr = Arr::new(size.into(), true);
+            a.emit(encode::fmov_from_v(Size::X, Reg::new(0), vs));
+            a.emit(encode::movz(Size::X, Reg::new(1), arr.bits() as u16, 0));
+            a.emit(encode::cmp(
+                Size::X,
+                Reg::new(0),
+                Reg::new(1),
+                encode::Shift::Lsl,
+                0,
+            ));
+            a.emit(encode::csel(
+                Size::X,
+                Reg::new(0),
+                Reg::new(0),
+                Reg::new(1),
+                Cond::Lo,
+            ));
+            if op != encode::ShiftImm::Shl {
+                a.emit(encode::sub(
+                    Size::X,
+                    Reg::new(0),
+                    Reg::ZR,
+                    Reg::new(0),
+                    encode::Shift::Lsl,
+                    0,
+                ));
+            }
+            let same = if op == encode::ShiftImm::Sshr {
+                encode::Same::Sshl
+            } else {
+                encode::Same::Ushl
+            };
+            a.emit(encode::vdup(arr, VTMP1, Reg::new(0)));
+            a.emit(encode::vsame(same, arr, vd, vd, VTMP1));
         }
         Amd64SseIntKind::ShiftBytes(left, count) => {
             let count = u32::from(count);

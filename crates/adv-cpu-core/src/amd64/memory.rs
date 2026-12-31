@@ -14,6 +14,11 @@ const HIGH_START: u64 = !LOW_END;
 const FETCH_LEN: usize = 15;
 static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Borrowed read-only and mutually disjoint writable slices returned by
+/// [`GuestAddressSpace::window_multi_streams`].
+pub type WindowMultiStreams<'a, const R: usize, const W: usize> =
+    ([&'a [u8]; R], [&'a mut [u8]; W]);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
     pub read: bool,
@@ -845,6 +850,59 @@ impl GuestAddressSpace {
                 std::slice::from_raw_parts(from as *const u8, src_len),
                 std::slice::from_raw_parts_mut(to as *mut u8, dst_len),
             ))
+        }
+    }
+
+    /// Borrow multiple read-only spans and mutually disjoint writable (or
+    /// read-modify-write when `update` is true) spans in the linear window.
+    /// Every write span is checked to be disjoint from every read span and
+    /// every other write span, and every write page is verified unwatched.
+    pub fn window_multi_streams<const R: usize, const W: usize>(
+        &mut self,
+        reads: [(u64, usize); R],
+        writes: [(u64, usize); W],
+        update: bool,
+    ) -> Option<WindowMultiStreams<'_, R, W>> {
+        let disjoint = |(a, alen): (u64, usize), (b, blen): (u64, usize)| -> bool {
+            let lower_len = if a < b { alen } else { blen };
+            a.abs_diff(b) >= lower_len as u64
+        };
+        for (wi, &w) in writes.iter().enumerate() {
+            for &r in &reads {
+                if !disjoint(w, r) {
+                    return None;
+                }
+            }
+            for &w2 in &writes[wi + 1..] {
+                if !disjoint(w, w2) {
+                    return None;
+                }
+            }
+        }
+        let write_access = if update {
+            WindowAccess::Update
+        } else {
+            WindowAccess::Write
+        };
+        let mut r_ptrs = [0usize; R];
+        for (i, &(addr, len)) in reads.iter().enumerate() {
+            r_ptrs[i] = self.window_range(addr, len, WindowAccess::Read)?;
+        }
+        let mut w_ptrs = [0usize; W];
+        for (i, &(addr, len)) in writes.iter().enumerate() {
+            w_ptrs[i] = self.window_range(addr, len, write_access)?;
+        }
+        // SAFETY: the linear window preserves guest-address disjointness. Every
+        // span is committed with the required permissions, no write span overlaps
+        // any read span or other write span, and `&mut self` pins all mappings.
+        unsafe {
+            let r_slices = std::array::from_fn(|i| {
+                std::slice::from_raw_parts(r_ptrs[i] as *const u8, reads[i].1)
+            });
+            let w_slices = std::array::from_fn(|i| {
+                std::slice::from_raw_parts_mut(w_ptrs[i] as *mut u8, writes[i].1)
+            });
+            Some((r_slices, w_slices))
         }
     }
 

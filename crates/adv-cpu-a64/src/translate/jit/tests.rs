@@ -4773,7 +4773,22 @@ pub(in crate::translate) mod opt_back {
                 VecOp::MulHigh(true, full),
                 VecOp::MulHigh(false, full),
                 VecOp::MulAdd(full),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                [
+                    VecOp::MulAddBytes,
+                    VecOp::MulHighRound,
+                    VecOp::ShuffleBytes,
+                    VecOp::Align(0),
+                    VecOp::Align(5),
+                    VecOp::Align(16),
+                    VecOp::Align(20),
+                    VecOp::Align(32),
+                ]
+                .into_iter()
+                .filter(|_| full),
+            ) {
                 let (mut f, b, p, _) = start(&[Type::V128, Type::V128]);
                 let v = f.push(b, Op::Vec(op, p[0], p[1])).unwrap();
                 finish(&mut f, b, v);

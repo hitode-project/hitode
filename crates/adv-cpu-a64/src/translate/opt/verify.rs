@@ -279,6 +279,16 @@ fn typed(func: &Func, op: &Op) -> bool {
         Op::Amd64RefundIf { cond, count } => {
             func.guest_mode == adv_cpu_core::GuestMode::Amd64 && count != 0 && is(cond, Type::I32)
         }
+        Op::Amd64StackGuard {
+            prev_rsp,
+            new_rsp,
+            after,
+        } => {
+            func.guest_mode == adv_cpu_core::GuestMode::Amd64
+                && is(prev_rsp, Type::I64)
+                && is(new_rsp, Type::I64)
+                && (after.0 as usize) < func.amd64_records.len()
+        }
         Op::Select { cond, a, b } => is(cond, Type::I32) && func.ty(a) == func.ty(b),
         Op::Fused(fused) => match fused {
             Fused::Shifted { a, b, .. } => int(a) && func.ty(a) == func.ty(b),

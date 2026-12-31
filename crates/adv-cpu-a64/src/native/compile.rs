@@ -3,6 +3,8 @@
 #[cfg(native)]
 mod pool;
 #[cfg(native)]
+pub(crate) use pool::set_priority as set_compiler_priority;
+#[cfg(native)]
 pub(super) use pool::{Compiler, Job, JobForm, Request, ResidentForm, ResidentRecovery, Task};
 
 use crate::jit_map::Mark;

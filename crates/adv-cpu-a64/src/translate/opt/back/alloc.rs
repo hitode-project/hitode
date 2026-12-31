@@ -46,8 +46,8 @@ pub(super) fn allocate(
 }
 
 /// Register-allocate an AMD64 SSA `Func` over the 16 resident GPR slots
-/// (`x6..=x13`, `x19..=x26`) and vector registers `v0..=v15`, `v20..=v28`,
-/// reserving `x0..=x5`, `x14..=x18`, `x27..=x30`, `v16..=v19`, and `v29..=v31`.
+/// (`x6..=x13`, `x19..=x26`) and vector registers `v0..=v15`, `v20..=v31`,
+/// reserving `x0..=x5`, `x14..=x18`, `x27..=x30`, and `v16..=v19`.
 pub(crate) fn allocate_amd64(func: &Func) -> Allocation {
     let reserved = |r| matches!(r, 0..=5 | 14..=18 | 27..=30);
     let mut pre_hints: Vec<(usize, Host)> = Vec::new();
@@ -91,7 +91,7 @@ pub(crate) fn allocate_amd64(func: &Func) -> Allocation {
             }
         }
     }
-    allocate_with(func, &reserved, 29, false, false, &[], &pre_hints)
+    allocate_with(func, &reserved, 32, false, false, &[], &pre_hints)
 }
 
 fn allocate_with(
@@ -123,7 +123,7 @@ fn allocate_with(
                     Op::FpValidate { .. } | Op::X87Arith { .. } | Op::X87RoundC1 { .. } => {
                         vectors = vectors.min(E.number() as u8);
                     }
-                    Op::Vec(VecOp::LessF64, ..)
+                    Op::Vec(VecOp::LessF64 | VecOp::MulAddBytes | VecOp::MulHighRound, ..)
                     | Op::SsePackedToInt { .. }
                     | Op::VecDeintLoad { .. } => {
                         vectors = vectors.min(D.number() as u8);
@@ -305,13 +305,15 @@ fn allocate_with(
                     }
                 }
             }
-            if let Op::Store { after, .. } = op {
+            if let Op::Store { after, .. } | Op::Amd64StackGuard { after, .. } = op {
                 if is_amd64 {
                     for v in func.amd64_records[after.0 as usize].uses() {
                         read(v, position + 1, false, false);
                     }
                 }
-                region = *after;
+                if matches!(op, Op::Store { .. }) {
+                    region = *after;
+                }
             }
             // Definitions are added below, after collecting the block's uses.
             if let Some(v) = result {
@@ -467,9 +469,9 @@ fn allocate_with(
         if is_amd64 {
             let alias_src = match operations[i] {
                 Some(Op::IntUnary(IntUnary::Low32, src)) if func.types[i] == Type::I32 => Some(src),
-                Some(Op::IntUnary(IntUnary::ZeroExtend32 | IntUnary::Widen, src))
+                Some(Op::IntUnary(uop, src))
                     if func.types[src.0 as usize] == Type::I32
-                        && matches!(operations[src.0 as usize], Some(Op::Int(..))) =>
+                        && super::amd64::redundant_extension(uop, operations[src.0 as usize]) =>
                 {
                     Some(src)
                 }
@@ -518,7 +520,7 @@ fn allocate_with(
             );
         let try_reg = |reg: u8| -> Option<Host> {
             if vector {
-                if is_amd64 && matches!(reg, 16..=19 | 29..=31) {
+                if is_amd64 && matches!(reg, 16..=19) {
                     return None;
                 }
                 if reg >= vectors {
@@ -535,11 +537,11 @@ fn allocate_with(
             (!active.iter().any(|&(_, held, _)| held == loc)).then_some(loc)
         };
         let free = if vector && is_amd64 {
-            // Prefer hinted architectural regs first; otherwise use scratch v20..=v28
+            // Prefer hinted architectural regs first; otherwise use scratch v20..=v31
             // before touching non-kept or kept architectural XMMs (v0..=v15).
             preferences
                 .filter(|&r| Some(r) == preferred_entry || r >= 16 || func.kept_xmm & (1 << r) == 0)
-                .chain(20..29u8)
+                .chain(20..32u8)
                 .chain((0..16u8).filter(|&r| (func.kept_xmm >> r) & 1 == 0))
                 .chain((0..16u8).filter(|&r| (func.kept_xmm >> r) & 1 != 0))
                 .find_map(try_reg)

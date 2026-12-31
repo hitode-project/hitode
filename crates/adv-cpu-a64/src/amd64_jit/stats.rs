@@ -31,6 +31,7 @@ pub struct Amd64Stats {
     pub blend_iterations: u64,
     pub batched_rows: u64,
     pub parallel_blend_iterations: u64,
+    pub kernel_iterations: u64,
     pub code_invalidations: u64,
     pub memory_slow_paths: u64,
 }

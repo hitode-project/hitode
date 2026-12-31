@@ -10,7 +10,7 @@ pub mod mem;
 
 pub use abi::{
     Amd64Exit, Amd64FaultKind, Amd64Runtime, emit_entry_trampoline, emit_exit_trampoline,
-    emit_mem_read_trampoline, emit_mem_write_trampoline,
+    emit_kernel_trampoline, emit_mem_read_trampoline, emit_mem_write_trampoline,
 };
 
 /// Direct branch/jump/call site recorded in emitted block code for patching.
@@ -104,6 +104,69 @@ pub fn emit_pack(a: &mut Asm, op: encode::Narrowing, size: u8, dst: VReg, left: 
         if out != dst {
             a.emit(encode::vmov(true, dst, out));
         }
+    }
+}
+
+/// PMADDUBSW: unsigned bytes of `left` times signed bytes of `right`, with
+/// adjacent products summed under signed 16-bit saturation. Each product fits
+/// in 16 bits, so only the pairwise sum saturates. `dst` may alias either
+/// source; `lo` and `hi` must not.
+pub fn emit_mul_add_bytes(a: &mut Asm, dst: VReg, left: VReg, right: VReg, lo: VReg, hi: VReg) {
+    a.emit(encode::vxtl(false, Arr::B8, lo, left));
+    a.emit(encode::vxtl(true, Arr::B8, hi, right));
+    a.emit(encode::vsame(encode::Same::Mul, Arr::H8, lo, lo, hi));
+    a.emit(encode::vxtl(true, Arr::B16, hi, right));
+    a.emit(encode::vxtl(false, Arr::B16, dst, left));
+    a.emit(encode::vsame(encode::Same::Mul, Arr::H8, dst, dst, hi));
+    a.emit(encode::vpermute(Permute::Uzp1, Arr::H8, hi, lo, dst));
+    a.emit(encode::vpermute(Permute::Uzp2, Arr::H8, dst, lo, dst));
+    a.emit(encode::vsame(encode::Same::Sqadd, Arr::H8, dst, hi, dst));
+}
+
+/// PSADBW: each 64-bit half receives the sum of its eight absolute byte
+/// differences. `dst` may alias either source.
+pub fn emit_sad_bytes(a: &mut Asm, dst: VReg, left: VReg, right: VReg) {
+    a.emit(encode::vsame(
+        encode::Same::Uabd,
+        Arr::B16,
+        dst,
+        left,
+        right,
+    ));
+    a.emit(encode::vaddlp(Arr::B16, dst, dst));
+    a.emit(encode::vaddlp(Arr::H8, dst, dst));
+    a.emit(encode::vaddlp(Arr::S4, dst, dst));
+}
+
+/// PSHUFB: each byte of `index` selects a byte of `table`, or zero when its
+/// top bit is set. TBL zeroes indexes from 16, so bits 4 to 6 are cleared
+/// first. `dst` may alias either source; `tmp` must not.
+pub fn emit_shuffle_bytes(a: &mut Asm, dst: VReg, table: VReg, index: VReg, tmp: VReg) {
+    a.emit(encode::vmovi_bytes(tmp, 0x8f));
+    a.emit(encode::vlogic(encode::Logic::And, true, tmp, index, tmp));
+    a.emit(encode::vtbl(true, 1, dst, table, tmp));
+}
+
+/// PMULHRSW: signed word products, rounded and shifted right by 15, keeping
+/// the low 16 bits, so `-32768 * -32768` wraps to `0x8000` as on x86. `dst`
+/// may alias either source; `lo` and `hi` must not.
+pub fn emit_mul_high_round(a: &mut Asm, dst: VReg, left: VReg, right: VReg, lo: VReg, hi: VReg) {
+    a.emit(encode::vmull(true, Arr::H4, lo, left, right));
+    a.emit(encode::vmull(true, Arr::H8, hi, left, right));
+    a.emit(encode::vrshrn(Arr::H4, dst, lo, 15));
+    a.emit(encode::vrshrn(Arr::H8, dst, hi, 15));
+}
+
+/// PALIGNR: bytes from `imm` up of the 32-byte value `high:low`, zero past
+/// its end. `dst` may alias either source; `tmp` must not alias `high`.
+pub fn emit_align(a: &mut Asm, dst: VReg, high: VReg, low: VReg, imm: u8, tmp: VReg) {
+    match imm {
+        0..16 => a.emit(encode::vext(dst, low, high, u32::from(imm))),
+        16..32 => {
+            a.emit(encode::vzero(true, tmp));
+            a.emit(encode::vext(dst, high, tmp, u32::from(imm - 16)));
+        }
+        _ => a.emit(encode::vzero(true, dst)),
     }
 }
 

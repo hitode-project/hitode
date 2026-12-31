@@ -5,12 +5,15 @@
 use super::cache::{Amd64BlockCache, Amd64BlockKey};
 use super::disk::{Amd64DiskCache, collect_spans};
 use super::stats::Amd64Stats;
+use crate::asm::Asm;
+use crate::encode::{self, Reg, Size};
 use crate::translate::front::amd64::block::Amd64Op;
 use crate::translate::front::amd64::block::{
     Amd64Block, Amd64BlockBuilder, Amd64BlockConfig, Amd64Terminator, FallbackReason,
 };
 use crate::translate::jit::amd64::{
     Amd64Exit, Amd64FaultKind, Amd64Runtime, CompiledAmd64Block,
+    abi::{RT_OFF_KERNEL_TRAMPOLINE, RT_REG, VAL_REG, emit_ldr_x},
     alu::compile_block_with_options_profile,
 };
 #[cfg(test)]
@@ -66,6 +69,7 @@ impl Compiler {
         std::thread::Builder::new()
             .name("amd64-tier2".into())
             .spawn(move || {
+                crate::native::compile::set_compiler_priority();
                 for job in rx {
                     if tx.send(job.compile()).is_err() {
                         break;
@@ -128,6 +132,82 @@ enum BlockLookup {
     Fallback(FallbackReason),
 }
 
+#[derive(Clone, Copy)]
+struct KernelEntry {
+    plan: super::kernels::Kernel,
+    inst_count: u32,
+    detailed: bool,
+}
+
+extern "C" fn run_kernel_helper(rt: *mut Amd64Runtime, slot: u32, remaining: i64) -> i64 {
+    if remaining <= 0 {
+        return 0;
+    }
+    // SAFETY: `run_slice` sets `rt.state`, `rt.memory`, `rt.kernel_ctx`, and
+    // `rt.kernel_ctx_len` to live engine-owned storage for the duration of `entry_fn`.
+    let rt = unsafe { &mut *rt };
+    let idx = slot as usize;
+    if rt.kernel_ctx.is_null() || idx >= rt.kernel_ctx_len {
+        return 0;
+    }
+    let entry = unsafe { *(rt.kernel_ctx as *const KernelEntry).add(idx) };
+    if remaining < i64::from(entry.inst_count) {
+        return 0;
+    }
+    let state = unsafe { &mut *rt.state };
+    let memory = unsafe { &mut *rt.memory };
+    let n = entry
+        .plan
+        .run(state, memory, remaining as u64, entry.inst_count);
+    if n == 0 {
+        return 0;
+    }
+    let retired = n * u64::from(entry.inst_count);
+    rt.kernel_iterations += n;
+    if entry.detailed {
+        let c = entry.plan.counts();
+        rt.executed_blocks += n;
+        rt.self_loop_iterations += n;
+        rt.pure_native_insts += n * u64::from(c.native);
+        rt.checked_reads += n * u64::from(c.checked_read);
+        rt.checked_writes += n * u64::from(c.checked_write);
+    }
+    retired as i64
+}
+
+fn prepend_kernel_prologue(compiled: &mut CompiledAmd64Block, slot: u32) {
+    let mut prefix = Asm::new();
+    prefix.emit(encode::movz(
+        Size::X,
+        Reg::new(0),
+        (slot & 0xffff) as u16,
+        0,
+    ));
+    if slot > 0xffff {
+        prefix.emit(encode::movk(
+            Size::X,
+            Reg::new(0),
+            ((slot >> 16) & 0xffff) as u16,
+            16,
+        ));
+    }
+    emit_ldr_x(&mut prefix, VAL_REG, RT_REG, RT_OFF_KERNEL_TRAMPOLINE);
+    prefix.emit(encode::blr(VAL_REG));
+    let prefix_words = prefix.finish();
+    let shift_words = prefix_words.len() as u32;
+    let shift_bytes = prefix_words.len() * 4;
+    let mut words = Vec::with_capacity(prefix_words.len() + compiled.words.len());
+    words.extend_from_slice(&prefix_words);
+    words.extend_from_slice(&compiled.words);
+    compiled.words = words;
+    for site in &mut compiled.links {
+        site.offset += shift_bytes;
+    }
+    for idx in &mut compiled.id_sites {
+        *idx += shift_words;
+    }
+}
+
 pub struct Amd64BlockEngine {
     cache: Amd64BlockCache,
     runtime: Box<Amd64Runtime>,
@@ -147,6 +227,7 @@ pub struct Amd64BlockEngine {
     detailed_counters: bool,
     profile: Option<JitProfile>,
     profile_entries: Vec<u64>,
+    kernel_entries: Vec<KernelEntry>,
     disk: Amd64DiskCache,
 }
 
@@ -198,7 +279,10 @@ fn op_tag(op: &Amd64Op) -> &'static str {
         | Amd64Op::DecM { .. }
         | Amd64Op::NegM { .. }
         | Amd64Op::NotM { .. } => "AluM",
-        Amd64Op::ShiftImm { .. } | Amd64Op::ShiftCl { .. } => "Shift",
+        Amd64Op::ShiftImm { .. }
+        | Amd64Op::ShiftCl { .. }
+        | Amd64Op::ShiftMImm { .. }
+        | Amd64Op::ShiftMCl { .. } => "Shift",
         Amd64Op::Mul1 { .. }
         | Amd64Op::Imul1 { .. }
         | Amd64Op::Imul2 { .. }
@@ -215,9 +299,9 @@ fn op_tag(op: &Amd64Op) -> &'static str {
                 Same(..) => "Lane",
                 Unpack(..) => "Unpack",
                 Pack(..) => "Pack",
-                MulHigh(..) => "MulHi",
-                MulAdd => "Madd",
-                Shift(..) => "LaneShift",
+                MulHigh(..) | MulHighRound => "MulHi",
+                MulAdd | MulAddBytes => "Madd",
+                Shift(..) | ShiftBy(..) => "LaneShift",
                 ShiftBytes(..) => "ByteShift",
                 _ => "Shuffle",
             }
@@ -283,6 +367,8 @@ impl Amd64BlockEngine {
         runtime.exit_trampoline = cache.exit_addr();
         runtime.mem_read_trampoline = cache.mem_read_addr();
         runtime.mem_write_trampoline = cache.mem_write_addr();
+        runtime.kernel_trampoline = cache.kernel_trampoline_addr();
+        runtime.kernel_helper = run_kernel_helper;
         let entry_addr = cache.entry_addr();
         // SAFETY: `emit_entry_trampoline` implements this exact C ABI signature
         // and lives inside `cache` for the lifetime of `Amd64BlockEngine`.
@@ -307,6 +393,7 @@ impl Amd64BlockEngine {
             detailed_counters: true,
             profile: None,
             profile_entries: Vec::new(),
+            kernel_entries: Vec::new(),
             disk: Amd64DiskCache::disabled(),
         })
     }
@@ -401,13 +488,14 @@ impl Amd64BlockEngine {
             .map(|(k, v)| format!("{k}:{v}"))
             .collect();
         Some(format!(
-            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} blend_iters={} parallel_blend_iters={} batched_rows={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
+            "[win64-jit-profile] compile={:.1}ms blocks={} opt={} blend_iters={} parallel_blend_iters={} batched_rows={} kernel_iters={} inv={} dispatches={} link_miss={} | weighted_visits T1={:.1}% T2={:.1}% | joined_regions={joined_regions} joined_visits={joined_visits} | exits(budget={} link={} ind={} thunk={} fb={} other={}) | t2_rej=[{}] | top_hot={}",
             self.stats.jit_compile_time.as_secs_f64() * 1000.0,
             self.stats.compiled_blocks,
             self.stats.optimized_blocks,
             self.stats.blend_iterations,
             self.stats.parallel_blend_iterations,
             self.stats.batched_rows,
+            self.stats.kernel_iterations,
             self.stats.code_invalidations,
             self.stats.dispatches,
             self.stats.block_link_misses,
@@ -504,6 +592,7 @@ impl Amd64BlockEngine {
         self.decoded.clear();
         self.visits.clear();
         self.known_fallbacks.clear();
+        self.kernel_entries.clear();
         memory.clear_code_watches();
         self.stats.code_invalidations += 1;
     }
@@ -663,7 +752,11 @@ impl Amd64BlockEngine {
             // Enter native ARM64 code.
             if self.detailed_counters {
                 self.runtime.reset_counters();
+            } else {
+                self.runtime.kernel_iterations = 0;
             }
+            self.runtime.kernel_ctx = self.kernel_entries.as_ptr() as *const u8;
+            self.runtime.kernel_ctx_len = self.kernel_entries.len();
             self.runtime.state = state as *mut ScalarState;
             self.runtime.memory = memory as *mut GuestAddressSpace;
             self.runtime.fault_kind = Amd64FaultKind::None as u32;
@@ -682,6 +775,7 @@ impl Amd64BlockEngine {
             total_retired += retired;
 
             self.stats.guest_instructions += retired;
+            self.stats.kernel_iterations += self.runtime.kernel_iterations;
             if self.detailed_counters {
                 self.stats.native_instructions += self.runtime.pure_native_insts;
                 self.stats.checked_read_instructions += self.runtime.checked_reads;
@@ -1057,9 +1151,11 @@ impl Amd64BlockEngine {
             return Ok(BlockLookup::Fallback(reason));
         }
 
-        let key_spans = self
-            .disk
-            .active()
+        let pre_kernel = self
+            .tier2_enabled
+            .then(|| super::kernels::Kernel::detect(&block))
+            .flatten();
+        let key_spans = (self.disk.active() && pre_kernel.is_none())
             .then(|| collect_spans(memory, &block.spans))
             .flatten();
         if let Some(ref spans) = key_spans
@@ -1152,6 +1248,10 @@ impl Amd64BlockEngine {
             );
         }
 
+        let kernel = (self.tier2_enabled && blend.is_none())
+            .then(|| super::kernels::Kernel::detect(&block))
+            .flatten();
+
         // Watch every code span for SMC invalidation and collect page versions.
         let mut page_versions = Vec::new();
         for &(span_addr, span_len) in block.spans.iter().chain(&row_spans) {
@@ -1173,7 +1273,7 @@ impl Amd64BlockEngine {
             config_flags: self.config_flags,
         };
         let try_ssa = self.tier2_enabled && (block.is_self_loop || self.tier2_threshold == 0);
-        let compiled = if let Some(code) = joined_code {
+        let mut compiled = if let Some(code) = joined_code {
             code
         } else if try_ssa {
             if let Some(opt) = lower_amd64_block(&block).and_then(|unit| {
@@ -1224,7 +1324,8 @@ impl Amd64BlockEngine {
         });
         // Leave short-lived baseline code in memory. Promotion persists
         // hot blocks, and joined regions can already be optimized here.
-        if (is_optimized || !self.tier2_enabled)
+        if kernel.is_none()
+            && (is_optimized || !self.tier2_enabled)
             && let Some(ref spans) = key_spans
             && let Some(watched) = collect_spans(
                 memory,
@@ -1237,6 +1338,15 @@ impl Amd64BlockEngine {
             )
         {
             self.disk.store(rip, spans, &compiled, &watched);
+        }
+        if let Some(plan) = kernel {
+            let slot = self.kernel_entries.len() as u32;
+            self.kernel_entries.push(KernelEntry {
+                plan,
+                inst_count: block.insts.len() as u32,
+                detailed: self.detailed_counters,
+            });
+            prepend_kernel_prologue(&mut compiled, slot);
         }
         let (id, evicted) = self
             .cache

@@ -138,6 +138,7 @@ pub struct StringRegs {
 
 pub type StringHelperFn = extern "C" fn(*mut Amd64Runtime, u64, *mut StringRegs) -> u64;
 pub type MaskMovHelperFn = extern "C" fn(*mut Amd64Runtime, u64, *const u8, *const u8) -> u64;
+pub type KernelHelperFn = extern "C" fn(*mut Amd64Runtime, u32, i64) -> i64;
 
 #[repr(C, align(64))]
 pub struct Amd64Runtime {
@@ -165,10 +166,12 @@ pub struct Amd64Runtime {
     pub block_link_hits: u64,
     pub self_loop_iterations: u64,
     pub memory_slow_paths: u64,
+    pub kernel_iterations: u64,
 
     pub exit_trampoline: usize,
     pub mem_read_trampoline: usize,
     pub mem_write_trampoline: usize,
+    pub kernel_trampoline: usize,
     pub mem_read_slow: MemReadSlowFn,
     pub mem_write_slow: MemWriteSlowFn,
     pub rdtsc_helper: RdtscHelperFn,
@@ -176,6 +179,9 @@ pub struct Amd64Runtime {
     pub div_helper: DivHelperFn,
     pub string_helper: StringHelperFn,
     pub maskmov_helper: MaskMovHelperFn,
+    pub kernel_helper: KernelHelperFn,
+    pub kernel_ctx: *const u8,
+    pub kernel_ctx_len: usize,
 
     /// Last memory/code generations observed by the TLBs.
     pub observed_space_id: u64,
@@ -212,6 +218,7 @@ pub const RT_OFF_SELF_LOOP_ITERS: u32 = offset_of!(Amd64Runtime, self_loop_itera
 pub const RT_OFF_EXIT_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, exit_trampoline) as u32;
 pub const RT_OFF_MEM_READ_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, mem_read_trampoline) as u32;
 pub const RT_OFF_MEM_WRITE_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, mem_write_trampoline) as u32;
+pub const RT_OFF_KERNEL_TRAMPOLINE: u32 = offset_of!(Amd64Runtime, kernel_trampoline) as u32;
 pub const RT_OFF_MEM_READ_SLOW: u32 = offset_of!(Amd64Runtime, mem_read_slow) as u32;
 pub const RT_OFF_MEM_WRITE_SLOW: u32 = offset_of!(Amd64Runtime, mem_write_slow) as u32;
 pub const RT_OFF_RDTSC_HELPER: u32 = offset_of!(Amd64Runtime, rdtsc_helper) as u32;
@@ -219,6 +226,7 @@ pub const RT_OFF_CPUID_HELPER: u32 = offset_of!(Amd64Runtime, cpuid_helper) as u
 pub const RT_OFF_DIV_HELPER: u32 = offset_of!(Amd64Runtime, div_helper) as u32;
 pub const RT_OFF_STRING_HELPER: u32 = offset_of!(Amd64Runtime, string_helper) as u32;
 pub const RT_OFF_MASKMOV_HELPER: u32 = offset_of!(Amd64Runtime, maskmov_helper) as u32;
+pub const RT_OFF_KERNEL_HELPER: u32 = offset_of!(Amd64Runtime, kernel_helper) as u32;
 pub const RT_OFF_WINDOW_LIMIT: u32 = offset_of!(Amd64Runtime, window_limit) as u32;
 pub const RT_OFF_WINDOW_BASE: u32 = offset_of!(Amd64Runtime, window_base) as u32;
 const _: () = assert!(offset_of!(Amd64Runtime, window_flags) == RT_OFF_WINDOW_LIMIT as usize + 8);
@@ -301,9 +309,11 @@ impl Amd64Runtime {
             block_link_hits: 0,
             self_loop_iterations: 0,
             memory_slow_paths: 0,
+            kernel_iterations: 0,
             exit_trampoline: 0,
             mem_read_trampoline: 0,
             mem_write_trampoline: 0,
+            kernel_trampoline: 0,
             mem_read_slow: default_mem_read_slow,
             mem_write_slow: default_mem_write_slow,
             rdtsc_helper: default_rdtsc_helper,
@@ -311,6 +321,9 @@ impl Amd64Runtime {
             div_helper: default_div_helper,
             string_helper: default_string_helper,
             maskmov_helper: default_maskmov_helper,
+            kernel_helper: default_kernel_helper,
+            kernel_ctx: std::ptr::null(),
+            kernel_ctx_len: 0,
             observed_space_id: 0,
             observed_mapping_gen: 0,
             observed_code_gen: 0,
@@ -348,6 +361,7 @@ impl Amd64Runtime {
         self.block_link_hits = 0;
         self.self_loop_iterations = 0;
         self.memory_slow_paths = 0;
+        self.kernel_iterations = 0;
     }
 
     pub(crate) fn indirect_slot(&mut self, guest_rip: u64) -> Option<&mut IndirectEntry> {
@@ -1132,6 +1146,93 @@ pub fn emit_mem_write_trampoline() -> Vec<u32> {
     a.finish()
 }
 
+extern "C" fn default_kernel_helper(_rt: *mut Amd64Runtime, _slot: u32, _remaining: i64) -> i64 {
+    0
+}
+
+/// Emit shared native-kernel trampoline called at the entry of a directly linked
+/// accelerated self-loop. Flushes resident guest state into `ScalarState`, invokes
+/// `rt.kernel_helper(rt, slot, remaining) -> retired`, decrements `COUNTDOWN_REG`,
+/// reloads resident guest state, and returns to execute the trailing JIT iteration.
+pub fn emit_kernel_trampoline() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+    a.emit(encode::str(Size::X, Reg::LR, SP, 0));
+
+    for i in (0..16u8).step_by(2) {
+        a.emit(encode::stp(
+            Size::X,
+            Index::Offset,
+            gpr_reg(i),
+            gpr_reg(i + 1),
+            STATE_REG,
+            (STATE_OFF_REGS + u32::from(i) * 8) as i32,
+        ));
+    }
+    a.emit(encode::str(
+        Size::X,
+        RFLAGS_REG,
+        STATE_REG,
+        STATE_OFF_RFLAGS,
+    ));
+    for i in (0..16u8).step_by(2) {
+        a.emit(encode::stp_v(
+            VSize::Q,
+            Index::Offset,
+            xmm_reg(i),
+            xmm_reg(i + 1),
+            STATE_REG,
+            (STATE_OFF_XMM + u32::from(i) * 16) as i32,
+        ));
+    }
+
+    a.emit(encode::mov(Size::X, Reg::new(1), Reg::new(0)));
+    a.emit(encode::mov(Size::X, Reg::new(0), RT_REG));
+    a.emit(encode::mov(Size::X, Reg::new(2), COUNTDOWN_REG));
+    emit_ldr_x(&mut a, VAL_REG, RT_REG, RT_OFF_KERNEL_HELPER);
+    a.emit(encode::blr(VAL_REG));
+    a.emit(encode::sub(
+        Size::X,
+        COUNTDOWN_REG,
+        COUNTDOWN_REG,
+        Reg::new(0),
+        encode::Shift::Lsl,
+        0,
+    ));
+
+    for i in (0..16u8).step_by(2) {
+        a.emit(encode::ldp(
+            Size::X,
+            Index::Offset,
+            gpr_reg(i),
+            gpr_reg(i + 1),
+            STATE_REG,
+            (STATE_OFF_REGS + u32::from(i) * 8) as i32,
+        ));
+    }
+    a.emit(encode::ldr(
+        Size::X,
+        RFLAGS_REG,
+        STATE_REG,
+        STATE_OFF_RFLAGS,
+    ));
+    for i in (0..16u8).step_by(2) {
+        a.emit(encode::ldp_v(
+            VSize::Q,
+            Index::Offset,
+            xmm_reg(i),
+            xmm_reg(i + 1),
+            STATE_REG,
+            (STATE_OFF_XMM + u32::from(i) * 16) as i32,
+        ));
+    }
+
+    a.emit(encode::ldr(Size::X, Reg::LR, SP, 0));
+    a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+    a.emit(encode::ret(Reg::LR));
+    a.finish()
+}
+
 /// Emit a tail-jump to `rt.exit_trampoline` with exit metadata.
 pub fn emit_jump_exit(a: &mut Asm, reason: Amd64Exit, rip: u64, inst_idx: u32, block_id: u32) {
     emit_mov_imm64(a, Reg::new(0), reason as u64);
@@ -1164,10 +1265,10 @@ pub fn emit_jump_exit_dyn_rip(
 }
 
 /// Save caller-saved resident AMD64 state (`x4..=x5`, `R8..=R15`, `RFLAGS`, `LR`,
-/// `XMM0..=XMM15`, and Tier-2 extra vector pool `v20..=v29`) around a C helper call.
+/// `XMM0..=XMM15`, and Tier-2 extra vector pool `v20..=v31`) around a C helper call.
 /// Arguments must already be in `x0..=x5`, helper pointer in `VAL_REG`.
 pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: bool) {
-    let frame = if save_xmm { 528 } else { 112 };
+    let frame = if save_xmm { 560 } else { 112 };
     a.emit(encode::sub_imm(Size::X, SP, SP, frame, false));
     a.emit(encode::stp(
         Size::X,
@@ -1236,7 +1337,7 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
                 112 + (i as i32) * 16,
             ));
         }
-        for i in (0..10u8).step_by(2) {
+        for i in (0..12u8).step_by(2) {
             a.emit(encode::stp_v(
                 VSize::Q,
                 Index::Offset,
@@ -1250,7 +1351,7 @@ pub fn emit_save_and_call_helper(a: &mut Asm, helper_ptr_offset: u32, save_xmm: 
     emit_ldr_x(a, VAL_REG, RT_REG, helper_ptr_offset);
     a.emit(encode::blr(VAL_REG));
     if save_xmm {
-        for i in (0..10u8).step_by(2) {
+        for i in (0..12u8).step_by(2) {
             a.emit(encode::ldp_v(
                 VSize::Q,
                 Index::Offset,

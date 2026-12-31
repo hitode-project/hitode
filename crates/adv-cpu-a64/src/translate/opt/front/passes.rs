@@ -158,8 +158,9 @@ fn entry_register(func: &Func, register: u8) -> Option<Value> {
 }
 
 /// Run the shared SSA optimization pipeline on an AMD64 `Func`: constant
-/// folding/propagation, copy propagation, CSE, dead-code elimination,
-/// loop-invariant pure hoisting into Block 0 preheader, and reachable pruning.
+/// folding/propagation, copy propagation, CSE, same-block redundant load
+/// elimination, dead-code elimination, loop-invariant pure hoisting into
+/// Block 0 preheader, and reachable pruning.
 pub(crate) fn run_amd64(func: &mut Func) {
     let settle = |func: &mut Func| loop {
         let mut changed = propagate(func);
@@ -169,6 +170,9 @@ pub(crate) fn run_amd64(func: &mut Func) {
         }
     };
     settle(func);
+    if cse_amd64_loads(func) {
+        settle(func);
+    }
     if hoist_amd64_pure(func) {
         settle(func);
     }
@@ -177,11 +181,129 @@ pub(crate) fn run_amd64(func: &mut Func) {
     dead(func);
 }
 
+/// Eliminate duplicate `Op::Load` and `Op::Aligned` instructions for the same
+/// `(addr, width, ty)` within a single basic block when no store intervenes.
+fn cse_amd64_loads(func: &mut Func) -> bool {
+    let mut aliases: Vec<Value> = (0..func.types.len()).map(|i| Value(i as u32)).collect();
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let mut seen: Vec<((Value, u8, Type), Value)> = Vec::new();
+        let mut aligned: Vec<Value> = Vec::new();
+        let mut kept = Vec::with_capacity(block.insts.len());
+        for (result, mut op) in std::mem::take(&mut block.insts) {
+            map_op(&mut op, &aliases);
+            match op {
+                Op::Load {
+                    ty,
+                    width,
+                    addr,
+                    clock: false,
+                    ..
+                } => {
+                    if let Some(r) = result {
+                        if let Some(&(_, prev)) =
+                            seen.iter().find(|&&(k, _)| k == (addr, width, ty))
+                        {
+                            aliases[r.0 as usize] = prev;
+                            changed = true;
+                            continue;
+                        }
+                        seen.push(((addr, width, ty), r));
+                    }
+                }
+                Op::Aligned { addr, .. } => {
+                    if aligned.contains(&addr) {
+                        changed = true;
+                        continue;
+                    }
+                    aligned.push(addr);
+                }
+                Op::Store { .. } | Op::ScopeWritten(_) => {
+                    seen.clear();
+                }
+                _ => {}
+            }
+            kept.push((result, op));
+        }
+        block.insts = kept;
+        match &mut block.end {
+            End::Jump(target) => {
+                for a in &mut target.args {
+                    *a = resolve(*a, &aliases);
+                }
+            }
+            End::Branch {
+                cond, taken, fall, ..
+            } => {
+                *cond = resolve(*cond, &aliases);
+                for a in &mut taken.args {
+                    *a = resolve(*a, &aliases);
+                }
+                for a in &mut fall.args {
+                    *a = resolve(*a, &aliases);
+                }
+            }
+            End::Exit(_) | End::Unset => {}
+        }
+    }
+    if changed {
+        for rec in &mut func.amd64_records {
+            map_amd64_record(rec, &aliases);
+        }
+    }
+    changed
+}
+
 /// Hoist pure instructions in a self-loop (`Block(1)`) whose operands are all
 /// defined outside the loop (`Block(0)`) into the `Block(0)` preheader.
 fn hoist_amd64_pure(func: &mut Func) -> bool {
     if func.blocks.len() < 2 || func.blocks[1].head.is_none() {
         return false;
+    }
+    let mut const_vals = std::collections::BTreeMap::<Value, u64>::new();
+    for block in &func.blocks {
+        for &(r, op) in &block.insts {
+            if let (Some(v), Op::Constant(_, bits)) = (r, op) {
+                const_vals.insert(v, bits as u64);
+            }
+        }
+    }
+    // Keep cheap 12-bit base+imm addresses that are only consumed by Load/Store
+    // inside the loop block so they do not extend live ranges across CFG loops
+    // and burn spill slots while `plan_hoisted_spans` already bypasses them.
+    let mut non_mem_use = std::collections::BTreeSet::<Value>::new();
+    for block in &func.blocks {
+        for &(_, op) in &block.insts {
+            match op {
+                Op::Load { addr, .. } => {
+                    for u in op.uses() {
+                        if u != addr {
+                            non_mem_use.insert(u);
+                        }
+                    }
+                }
+                Op::Store { addr, value, .. } => {
+                    non_mem_use.insert(value);
+                    for u in op.uses() {
+                        if u != addr {
+                            non_mem_use.insert(u);
+                        }
+                    }
+                }
+                _ => {
+                    non_mem_use.extend(op.uses());
+                }
+            }
+        }
+        for target in block.end.targets() {
+            non_mem_use.extend(target.args.iter().copied());
+        }
+        if let End::Branch { cond, .. } = block.end {
+            non_mem_use.insert(cond);
+        }
+    }
+    for rec in &func.amd64_records {
+        non_mem_use.extend(rec.uses());
     }
     let mut in_preheader = std::collections::BTreeSet::new();
     for &p in &func.blocks[0].params {
@@ -195,7 +317,10 @@ fn hoist_amd64_pure(func: &mut Func) -> bool {
     let mut hoisted = Vec::new();
     let mut kept = Vec::with_capacity(func.blocks[1].insts.len());
     for (r, op) in std::mem::take(&mut func.blocks[1].insts) {
+        let is_mem_only_small_addr = r.is_some_and(|v| !non_mem_use.contains(&v))
+            && matches!(op, Op::Int(IntOp::Add | IntOp::Sub, _, b) if const_vals.get(&b).is_some_and(|&c| c <= 4095));
         let can_hoist = op.pure()
+            && !is_mem_only_small_addr
             && !matches!(op, Op::Flags { .. } | Op::Test { .. })
             && r.is_some()
             && op.uses().all(|u| in_preheader.contains(&u));
@@ -271,7 +396,12 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::Amd64ExitIf { flags: a, .. }
         | Op::Amd64RefundIf { cond: a, .. }
         | Op::Test { flags: a, .. } => f(a),
-        Op::Int(_, a, b)
+        Op::Amd64StackGuard {
+            prev_rsp: a,
+            new_rsp: b,
+            ..
+        }
+        | Op::Int(_, a, b)
         | Op::Fp(_, a, b, _)
         | Op::X87Single(_, a, b, _)
         | Op::X87Arith { a, b, .. }
@@ -1334,7 +1464,7 @@ fn dead(func: &mut Func) {
                     live[v.0 as usize] = true;
                 }
             }
-            if let Op::Store { after, .. } = op {
+            if let Op::Store { after, .. } | Op::Amd64StackGuard { after, .. } = op {
                 if is_amd64 {
                     for v in func.amd64_records[after.0 as usize].uses() {
                         live[v.0 as usize] = true;

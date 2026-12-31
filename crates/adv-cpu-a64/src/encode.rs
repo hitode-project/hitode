@@ -1381,6 +1381,18 @@ pub const fn vsxtl_2d(rd: VReg, rn: VReg) -> u32 {
     0x0F20_A400 | rn.number() << 5 | rd.number()
 }
 
+/// `sxtl`/`uxtl vd.<2×arr>, vn.<arr>` on the low half, or `sxtl2`/`uxtl2`
+/// on the high half when `arr` is 128 bits wide.
+pub const fn vxtl(signed: bool, arr: Arr, rd: VReg, rn: VReg) -> u32 {
+    assert!(arr.log2() < 3);
+    0x0F00_A400
+        | arr.q()
+        | (!signed as u32) << 29
+        | arr.bits() << 16
+        | rn.number() << 5
+        | rd.number()
+}
+
 /// `scvtf vd.2d, vn.2d`.
 pub const fn vfromint_2d(rd: VReg, rn: VReg) -> u32 {
     0x4E61_D800 | rn.number() << 5 | rd.number()
@@ -1514,6 +1526,12 @@ pub const fn vshrn(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
     0x0F00_8400 | arr.q() | (2 * bits - shift) << 16 | rn.number() << 5 | rd.number()
 }
 
+/// `rshrn vd.<arr>, vn.<2×arr>, #shift`, or `rshrn2` when `arr` is 128
+/// bits wide: `shrn` that adds half of the dropped unit first.
+pub const fn vrshrn(arr: Arr, rd: VReg, rn: VReg, shift: u32) -> u32 {
+    vshrn(arr, rd, rn, shift) | 1 << 11
+}
+
 /// `uaddlp vd.<2×arr>, vn.<arr>`: sums adjacent unsigned lanes.
 pub const fn vaddlp(arr: Arr, rd: VReg, rn: VReg) -> u32 {
     0x2E20_2800 | arr.q() | arr.log2() << 22 | rn.number() << 5 | rd.number()
@@ -1579,6 +1597,12 @@ pub const fn fmov_from_v(size: Size, rd: Reg, rn: VReg) -> u32 {
         Size::X => 0x9E66_0000,
     };
     base | rn.number() << 5 | rd.number()
+}
+
+/// `movi vd.16b, #imm`.
+pub const fn vmovi_bytes(rd: VReg, imm: u8) -> u32 {
+    let imm = imm as u32;
+    0x4F00_E400 | (imm >> 5) << 16 | (imm & 0x1f) << 5 | rd.number()
 }
 
 /// `movi vd.2d, #0`, or `movi dd, #0` unless `full`.
@@ -2609,6 +2633,13 @@ mod tests {
                 "st4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x16]",
             ),
             (vsxtl_2d(v(0), v(1)), "sxtl v0.2d, v1.2s"),
+            (vxtl(true, Arr::B8, v(0), v(1)), "sxtl v0.8h, v1.8b"),
+            (vxtl(true, Arr::B16, v(0), v(1)), "sxtl2 v0.8h, v1.16b"),
+            (vxtl(false, Arr::B8, v(0), v(1)), "uxtl v0.8h, v1.8b"),
+            (vxtl(false, Arr::B16, v(0), v(1)), "uxtl2 v0.8h, v1.16b"),
+            (vmovi_bytes(v(0), 0x8f), "movi v0.16b, #0x8f"),
+            (vrshrn(Arr::H4, v(0), v(1), 15), "rshrn v0.4h, v1.4s, #15"),
+            (vrshrn(Arr::H8, v(0), v(1), 15), "rshrn2 v0.8h, v1.4s, #15"),
             (vfromint_2d(v(0), v(1)), "scvtf v0.2d, v1.2d"),
         ]
     }

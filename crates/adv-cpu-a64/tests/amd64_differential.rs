@@ -16,7 +16,8 @@
 // spec: A64A-AMD64-1
 
 use adv_cpu_a64::amd64_jit::{
-    Amd64BlockEngine, Amd64SliceConfig, Amd64SliceOutcome, ReadFollow, RegisterJit, StepOutcome,
+    Amd64BlockEngine, Amd64SliceConfig, Amd64SliceOutcome, FallbackReason, ReadFollow, RegisterJit,
+    StepOutcome,
 };
 use adv_cpu_core::amd64::{
     GuestAddressSpace, PAGE_SIZE, Permissions, ScalarState, ScalarStep, ScalarStepError,
@@ -2167,6 +2168,139 @@ fn packed_word_products_and_byte_shifts_match_across_tiers() {
     assert!(engine.stats.optimized_blocks > 0);
 }
 
+// spec: EXEC-AMD64-79
+#[test]
+fn byte_multiply_add_saturates_pairs_natively_across_tiers() {
+    let code = assemble(CODE_BASE, |a| {
+        let mut exit = a.create_label();
+        a.movaps(xmm2, xmm0).unwrap();
+        a.movaps(xmm3, xmm1).unwrap();
+        a.pmaddubsw(xmm2, xmm1).unwrap();
+        a.pmaddubsw(xmm3, xmm3).unwrap();
+        a.pmaddubsw(xmm0, xmmword_ptr(rsi)).unwrap();
+        a.jmp(exit).unwrap();
+        a.set_label(&mut exit).unwrap();
+        a.ret().unwrap();
+    });
+    let data = (0..PAGE_SIZE).map(|i| (i * 37 + 11) as u8).collect();
+    let sc = Scenario::simple("byte_multiply_add", code, 100)
+        .with_data(DATA_BASE, RW, data)
+        .with_init(|s| {
+            s.xmm[0] = [
+                0xff, 0xff, 0xff, 0xff, 0x80, 0x01, 0x00, 0x00, 0x12, 0xfe, 0x7f, 0x80, 0x33, 0xc4,
+                0x01, 0xff,
+            ];
+            s.xmm[1] = [
+                0x7f, 0x7f, 0x80, 0x80, 0xff, 0x02, 0x7f, 0x80, 0x9c, 0x05, 0x81, 0x7e, 0xf0, 0x0d,
+                0x80, 0x7f,
+            ];
+            s.regs[6] = DATA_BASE;
+        });
+    assert_4way(&sc);
+    for tier2 in [false, true] {
+        let (mut mem, mut state, _) = build_env(&sc);
+        let mut engine = Amd64BlockEngine::new()
+            .unwrap()
+            .with_tier2(tier2)
+            .with_tier2_threshold(0);
+        engine
+            .run_slice(
+                &mut state,
+                &mut mem,
+                sc.budget,
+                ROOT_RSP,
+                STACK_BASE,
+                STACK_BASE + STACK_SIZE,
+                None,
+            )
+            .unwrap();
+        let words: Vec<u16> = state.xmm[2][..8]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&w| u16::from_le_bytes(w))
+            .collect();
+        assert_eq!(words, [0x7fff, 0x8000, 0xff82, 0x0000], "tier2={tier2}");
+        assert_eq!(
+            engine
+                .stats
+                .fallback_reasons
+                .get(&FallbackReason::UnsupportedInstruction),
+            None,
+            "tier2={tier2}"
+        );
+        assert_eq!(engine.stats.optimized_blocks > 0, tier2);
+    }
+}
+
+// spec: EXEC-AMD64-79 EXEC-AMD64-24
+#[test]
+fn byte_shuffles_rounded_products_and_byte_sums_run_natively_across_tiers() {
+    for shift in [0u32, 5, 16, 20, 32] {
+        let code = assemble(CODE_BASE, |a| {
+            let mut exit = a.create_label();
+            a.movaps(xmm2, xmm0).unwrap();
+            a.movaps(xmm3, xmm0).unwrap();
+            a.movaps(xmm4, xmm0).unwrap();
+            a.movaps(xmm5, xmm0).unwrap();
+            a.movaps(xmm6, xmm1).unwrap();
+            a.pshufb(xmm2, xmm1).unwrap();
+            a.pmulhrsw(xmm3, xmm1).unwrap();
+            a.psadbw(xmm4, xmm1).unwrap();
+            a.palignr(xmm5, xmm1, shift).unwrap();
+            a.pshufb(xmm6, xmm6).unwrap();
+            a.pmulhrsw(xmm7, xmm7).unwrap();
+            a.psadbw(xmm8, xmmword_ptr(rsi)).unwrap();
+            a.pshufb(xmm9, xmmword_ptr(rsi + 16)).unwrap();
+            a.pmulhrsw(xmm10, xmmword_ptr(rsi + 32)).unwrap();
+            a.palignr(xmm11, xmmword_ptr(rsi + 48), shift).unwrap();
+            a.jmp(exit).unwrap();
+            a.set_label(&mut exit).unwrap();
+            a.ret().unwrap();
+        });
+        let data = (0..PAGE_SIZE).map(|i| (i * 73 + 5) as u8).collect();
+        let sc = Scenario::simple("ssse3_bytes_and_rounding", code, 100)
+            .with_data(DATA_BASE, RW, data)
+            .with_init(|s| {
+                s.xmm[0] = 0x8000_7fff_8000_0001_c3a5_1234_ffff_4000u128.to_le_bytes();
+                s.xmm[1] = 0x0f8f_1080_7f03_0e40_8000_8000_ffff_7fffu128.to_le_bytes();
+                s.xmm[7] = 0x8000_8000_7fff_0001_ffff_c000_4000_2345u128.to_le_bytes();
+                for (i, v) in s.xmm[8..12].iter_mut().enumerate() {
+                    *v = std::array::from_fn(|j| (i * 41 + j * 29) as u8);
+                }
+                s.regs[6] = DATA_BASE;
+            });
+        assert_4way(&sc);
+        for tier2 in [false, true] {
+            let (mut mem, mut state, _) = build_env(&sc);
+            let mut engine = Amd64BlockEngine::new()
+                .unwrap()
+                .with_tier2(tier2)
+                .with_tier2_threshold(0);
+            engine
+                .run_slice(
+                    &mut state,
+                    &mut mem,
+                    sc.budget,
+                    ROOT_RSP,
+                    STACK_BASE,
+                    STACK_BASE + STACK_SIZE,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                engine
+                    .stats
+                    .fallback_reasons
+                    .get(&FallbackReason::UnsupportedInstruction),
+                None,
+                "tier2={tier2} shift={shift}"
+            );
+            assert_eq!(engine.stats.optimized_blocks > 0, tier2);
+        }
+    }
+}
+
 // spec: EXEC-AMD64-24
 #[test]
 fn byte_mask_gathers_every_sign_pattern_without_clobbering_source() {
@@ -3237,6 +3371,158 @@ fn ssse3_sse41_sse42_and_bitcount_forms() {
                 s.regs[7] = DATA_BASE;
                 s.rflags = 0x8d5;
                 s.mxcsr = 0x1f80;
+            }),
+    );
+}
+
+// spec: EXEC-AMD64-79
+#[test]
+fn memory_shifts_half_xmm_moves_and_variable_packed_shifts() {
+    // 1. Memory-operand shifts (imm1, immN, imm0, CL, across widths, plus RO write fault).
+    let mut mem_data = vec![0u8; PAGE_SIZE];
+    mem_data[0..4].copy_from_slice(&0x8000_0005u32.to_le_bytes());
+    mem_data[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    mem_data[8..16].copy_from_slice(&(-0x1234_5678_9abci64).to_le_bytes());
+    mem_data[16..20].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+    mem_data[24..32].copy_from_slice(&0x8123_4567_89ab_cdefu64.to_le_bytes());
+    mem_data[32..36].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    mem_data[36..40].copy_from_slice(&0xf0f0_0f0fu32.to_le_bytes());
+    mem_data[40..48].copy_from_slice(&(-1024i64).to_le_bytes());
+    for cl_val in [0u64, 1, 4, 31, 64] {
+        let wrapped = assemble(CODE_BASE, |a| {
+            a.mov(rcx, cl_val).unwrap();
+            a.shr(dword_ptr(rdi), 1u32).unwrap();
+            a.shl(dword_ptr(rdi + 4), 3u32).unwrap();
+            a.sar(qword_ptr(rdi + 8), 5u32).unwrap();
+            a.ror(dword_ptr(rdi + 16), 1u32).unwrap();
+            a.rol(qword_ptr(rdi + 24), 7u32).unwrap();
+            a.shr(dword_ptr(rdi + 32), 0u32).unwrap();
+            a.shr(dword_ptr(rdi + 36), cl).unwrap();
+            a.sar(qword_ptr(rdi + 40), cl).unwrap();
+            a.ret().unwrap();
+        });
+        let scene = Scenario::simple("mem_shifts", wrapped, 200)
+            .with_data(DATA_BASE, RW, mem_data.clone())
+            .with_init(|s| {
+                s.regs[7] = DATA_BASE;
+                s.rflags = 0x8d5;
+            });
+        assert_4way(&scene);
+    }
+    // Read-only memory fault must preserve prior RFLAGS precisely (including count==0).
+    let ro_shift = assemble(CODE_BASE, |a| {
+        a.shr(dword_ptr(rdi), 1u32).unwrap();
+        a.ret().unwrap();
+    });
+    assert_4way(
+        &Scenario::simple("mem_shift_ro_fault", ro_shift, 50)
+            .with_data(RO_BASE, RO, mem_data.clone())
+            .with_init(|s| {
+                s.regs[7] = RO_BASE;
+                s.rflags = 0x8d5;
+            }),
+    );
+
+    // 2. MOVLPS / MOVLPD / MOVHPS / MOVHPD load & store preserving the untouched half.
+    let half_code = assemble(CODE_BASE, |a| {
+        a.movlps(xmm0, qword_ptr(rsi)).unwrap();
+        a.movhps(xmm1, qword_ptr(rsi + 8)).unwrap();
+        a.movlpd(xmm2, qword_ptr(rsi + 16)).unwrap();
+        a.movhpd(xmm3, qword_ptr(rsi + 24)).unwrap();
+        a.movlps(qword_ptr(rdi), xmm0).unwrap();
+        a.movhps(qword_ptr(rdi + 8), xmm1).unwrap();
+        a.movlpd(qword_ptr(rdi + 16), xmm2).unwrap();
+        a.movhpd(qword_ptr(rdi + 24), xmm3).unwrap();
+        a.movhps(qword_ptr(rdi + 32), xmm0).unwrap();
+        a.movlps(qword_ptr(rdi + 40), xmm1).unwrap();
+        a.ret().unwrap();
+    });
+    let mut src_data = vec![0u8; PAGE_SIZE];
+    for (i, b) in src_data[..64].iter_mut().enumerate() {
+        *b = (0x30 + i) as u8;
+    }
+    assert_4way(
+        &Scenario::simple("half_xmm_moves", half_code, 200)
+            .with_data(DATA_BASE, RW, src_data)
+            .with_data(DATA_BASE_2, RW, vec![0xcc; PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[6] = DATA_BASE;
+                s.regs[7] = DATA_BASE_2;
+                s.xmm[0] = [0xa0; 16];
+                s.xmm[1] = [0xb1; 16];
+                s.xmm[2] = [0xc2; 16];
+                s.xmm[3] = [0xd3; 16];
+            }),
+    );
+
+    // 3. Variable-count packed shifts (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D) with xmm & m128 counts.
+    let vshift_code = assemble(CODE_BASE, |a| {
+        a.psllw(xmm0, xmm8).unwrap();
+        a.pslld(xmm1, xmm8).unwrap();
+        a.psllq(xmm2, xmm8).unwrap();
+        a.psrlw(xmm3, xmm9).unwrap();
+        a.psrld(xmm4, xmm9).unwrap();
+        a.psrlq(xmm5, xmm9).unwrap();
+        a.psraw(xmm6, xmm10).unwrap();
+        a.psrad(xmm7, xmm10).unwrap();
+        a.psrad(xmm11, xmmword_ptr(rsi)).unwrap();
+        a.psrlq(xmm12, xmm12).unwrap();
+        a.ret().unwrap();
+    });
+    let mut shift_mem = vec![0u8; PAGE_SIZE];
+    shift_mem[0..8].copy_from_slice(&35u64.to_le_bytes()); // >= 32 -> sign fill
+    assert_4way(
+        &Scenario::simple("var_packed_shifts", vshift_code, 200)
+            .with_data(DATA_BASE, RW, shift_mem)
+            .with_init(|s| {
+                s.regs[6] = DATA_BASE;
+                for xmm in s.xmm.iter_mut().take(8) {
+                    *xmm = [
+                        0x12, 0x80, 0x34, 0xf1, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x80,
+                        0xff, 0x7f, 0x00, 0x81,
+                    ];
+                }
+                s.xmm[8][..8].copy_from_slice(&5u64.to_le_bytes());
+                s.xmm[9][..8].copy_from_slice(&17u64.to_le_bytes()); // >=16 zeroes words, shifts d/q
+                s.xmm[10][..8].copy_from_slice(&13u64.to_le_bytes());
+                s.xmm[11] = [
+                    0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0x7f, 0x01, 0x00, 0x00, 0x80, 0x00,
+                    0x00, 0x00, 0x00,
+                ];
+                s.xmm[12][..8].copy_from_slice(&3u64.to_le_bytes());
+                s.xmm[12][8..16].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+            }),
+    );
+
+    // 4. Bidirectional span with sparse-TLB hit on page-straddling first access
+    //    must invalidate the span slot instead of leaving SPAN_PTR uninitialized.
+    let bidir_code = assemble(CODE_BASE, |a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.mov(eax, dword_ptr(rsi + 0x10)).unwrap();
+        a.add(eax, dword_ptr(rsi + 0x04)).unwrap();
+        a.mov(dword_ptr(rdi + 0x10), eax).unwrap();
+        a.mov(dword_ptr(rdi + 0x04), eax).unwrap();
+        a.add(rsi, 4).unwrap();
+        a.add(rdi, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(head).unwrap();
+        a.ret().unwrap();
+    });
+    const HIGH_SRC: u64 = 0x7000_0000_0000;
+    const HIGH_DST: u64 = 0x7000_0001_0000;
+    let mut hi_src = vec![0u8; 2 * PAGE_SIZE];
+    for (i, b) in hi_src.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37)) as u8;
+    }
+    assert_4way(
+        &Scenario::simple("bidir_span_sparse_tlb", bidir_code, 2000)
+            .with_data(HIGH_SRC, RW, hi_src)
+            .with_data(HIGH_DST, RW, vec![0x55; 2 * PAGE_SIZE])
+            .with_init(|s| {
+                s.regs[1] = 8;
+                s.regs[6] = HIGH_SRC + PAGE_SIZE as u64 - 0x0c;
+                s.regs[7] = HIGH_DST + PAGE_SIZE as u64 - 0x0c;
             }),
     );
 }

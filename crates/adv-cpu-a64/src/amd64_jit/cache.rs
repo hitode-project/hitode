@@ -9,7 +9,7 @@ use crate::cache::CodeCache;
 use crate::encode;
 use crate::translate::jit::amd64::{
     Amd64LinkSite, Amd64Runtime, CompiledAmd64Block, emit_entry_trampoline, emit_exit_trampoline,
-    emit_mem_read_trampoline, emit_mem_write_trampoline,
+    emit_kernel_trampoline, emit_mem_read_trampoline, emit_mem_write_trampoline,
 };
 use adv_cpu_core::GuestMode;
 use std::collections::{HashMap, HashSet};
@@ -61,6 +61,7 @@ pub struct Amd64BlockCache {
     exit_addr: usize,
     mem_read_addr: usize,
     mem_write_addr: usize,
+    kernel_trampoline_addr: usize,
     next_id: u32,
     blocks: HashMap<u32, CachedBlock>,
     by_rip: HashMap<(u64, u64, u32), Vec<u32>>,
@@ -97,6 +98,10 @@ impl Amd64BlockCache {
         let mem_write_addr = code
             .append(&mem_write_words)
             .ok_or_else(|| "AMD64 code cache too small for mem_write trampoline".to_string())?;
+        let kernel_words = emit_kernel_trampoline();
+        let kernel_trampoline_addr = code
+            .append(&kernel_words)
+            .ok_or_else(|| "AMD64 code cache too small for kernel trampoline".to_string())?;
         code.sync();
         let trampoline_end = code.used();
         Ok(Self {
@@ -106,6 +111,7 @@ impl Amd64BlockCache {
             exit_addr,
             mem_read_addr,
             mem_write_addr,
+            kernel_trampoline_addr,
             next_id: 1,
             blocks: HashMap::new(),
             by_rip: HashMap::new(),
@@ -128,6 +134,10 @@ impl Amd64BlockCache {
 
     pub fn mem_write_addr(&self) -> usize {
         self.mem_write_addr
+    }
+
+    pub fn kernel_trampoline_addr(&self) -> usize {
+        self.kernel_trampoline_addr
     }
 
     pub fn live_blocks(&self) -> usize {

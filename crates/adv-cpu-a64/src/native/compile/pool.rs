@@ -634,7 +634,7 @@ impl Compiler {
 const COMPILE_NICE: libc::c_int = 5;
 
 /// Below the interactive owner and computation workers, above background work.
-fn set_priority() {
+pub(crate) fn set_priority() {
     #[cfg(target_vendor = "apple")]
     // SAFETY: sets this thread's own QoS class so background JIT compilation
     // does not preempt interactive execution or audio/GPU threads on P-cores.

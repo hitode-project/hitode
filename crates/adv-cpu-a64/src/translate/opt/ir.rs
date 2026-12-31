@@ -131,6 +131,15 @@ pub(crate) enum VecOp {
     Pack(crate::encode::Narrowing, u8, bool),
     MulHigh(bool, bool),
     MulAdd(bool),
+    /// `pmaddubsw`: unsigned bytes of the first times signed bytes of the
+    /// second, adjacent products summed with signed 16-bit saturation.
+    MulAddBytes,
+    /// `pmulhrsw`: signed word products rounded and shifted right by 15.
+    MulHighRound,
+    /// `pshufb`: bytes of the first selected by the second, zero on a set top bit.
+    ShuffleBytes,
+    /// `palignr`: bytes from the immediate up of `first:second`.
+    Align(u8),
     Shift(crate::encode::ShiftImm, u8, bool),
     Shufps(u8),
     Shufpd(u8),
@@ -659,6 +668,13 @@ pub(crate) enum Op {
         cond: Value,
         count: u8,
     },
+    /// Exit with `Amd64Exit::StackGrowth` after an RSP-modifying instruction if
+    /// `new_rsp < rt.stack_committed_low`, saving `prev_rsp` into `rt.prev_rsp`.
+    Amd64StackGuard {
+        prev_rsp: Value,
+        new_rsp: Value,
+        after: RecordId,
+    },
     /// Effect boundary for floating-point checks.
     Validate,
 }
@@ -767,6 +783,11 @@ impl Op {
             | Op::SseFp64(_, a, b)
             | Op::SsePackedFp { a, b, .. }
             | Op::SseMinMax { a, b, .. }
+            | Op::Amd64StackGuard {
+                prev_rsp: a,
+                new_rsp: b,
+                ..
+            }
             | Op::Vec(_, a, b)
             | Op::VecFp { a, b, .. }
             | Op::VecFpMulElem { a, b, .. }
@@ -888,6 +909,7 @@ impl Op {
                 self,
                 Op::FrameStore { .. }
                     | Op::Amd64RefundIf { .. }
+                    | Op::Amd64StackGuard { .. }
                     | Op::Validate
                     | Op::FpValidate { .. }
                     | Op::PlainPage { .. }
@@ -1206,6 +1228,7 @@ impl Func {
             | Op::FpValidate { .. }
             | Op::Amd64ExitIf { .. }
             | Op::Amd64RefundIf { .. }
+            | Op::Amd64StackGuard { .. }
             | Op::Validate
             | Op::ScopeWritten(_)
             | Op::PlainPage { .. }

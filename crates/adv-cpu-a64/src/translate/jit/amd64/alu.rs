@@ -2478,6 +2478,155 @@ impl BlockCompiler<'_> {
                 self.write_reg(dst, Reg::new(2));
                 self.a.bind(skip);
             }
+            Amd64Op::ShiftMImm {
+                op,
+                addr,
+                width,
+                count,
+            } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                emit_addr(&mut self.a, addr, false, Some(gs));
+                let mask = if width == OperandWidth::Bits64 {
+                    63
+                } else {
+                    31
+                };
+                let masked = count & mask;
+                if masked == 0 {
+                    emit_tlb_read(
+                        &mut self.a,
+                        width.bytes() as usize,
+                        Some(Reg::new(5)),
+                        None,
+                        true,
+                        fault,
+                    );
+                    emit_tlb_write_smc(
+                        &mut self.a,
+                        width.bytes() as usize,
+                        Some(Reg::new(5)),
+                        None,
+                        true,
+                        fault,
+                        Some(smc),
+                    );
+                } else {
+                    emit_tlb_read(
+                        &mut self.a,
+                        width.bytes() as usize,
+                        Some(Reg::new(0)),
+                        None,
+                        true,
+                        fault,
+                    );
+                    self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                    self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
+                    emit_mov_imm64(&mut self.a, Reg::new(1), u64::from(masked));
+                    self.emit_shift(op, width, Reg::new(0), Reg::new(1), Reg::new(5), live_after);
+                    self.flush_pending_flags();
+                    let wfault = self.a.label();
+                    let wsmc = self.a.label();
+                    let wdone = self.a.label();
+                    emit_tlb_write_smc(
+                        &mut self.a,
+                        width.bytes() as usize,
+                        Some(Reg::new(5)),
+                        None,
+                        true,
+                        wfault,
+                        Some(wsmc),
+                    );
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(wdone);
+                    self.a.bind(wfault);
+                    self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(fault);
+                    self.a.bind(wsmc);
+                    self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                    self.a.b(smc);
+                    self.a.bind(wdone);
+                }
+            }
+            Amd64Op::ShiftMCl { op, addr, width } => {
+                self.flush_pending_flags();
+                let gs = self.new_cold(ColdKind::ZeroGs {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let fault = self.new_cold(ColdKind::Fault {
+                    inst_idx: idx,
+                    rip,
+                    refund: self.inst_count - idx,
+                });
+                let smc = self.new_cold(ColdKind::SelfModifyingCode {
+                    inst_idx: idx + 1,
+                    rip: next_rip,
+                    refund: self.inst_count - (idx + 1),
+                });
+                emit_addr(&mut self.a, addr, false, Some(gs));
+                emit_tlb_read(
+                    &mut self.a,
+                    width.bytes() as usize,
+                    Some(Reg::new(0)),
+                    None,
+                    true,
+                    fault,
+                );
+                self.a.emit(encode::sub_imm(Size::X, SP, SP, 16, false));
+                self.a.emit(encode::str(Size::X, RFLAGS_REG, SP, 0));
+                let mask = if width == OperandWidth::Bits64 {
+                    63
+                } else {
+                    31
+                };
+                self.a
+                    .emit(encode::and_imm(Size::W, Reg::new(1), gpr_reg(1), mask));
+                self.a.emit(encode::mov(Size::X, Reg::new(5), Reg::new(0)));
+                let skip = self.a.label();
+                self.a.cbz(Size::W, false, Reg::new(1), skip);
+                self.emit_shift(op, width, Reg::new(0), Reg::new(1), Reg::new(5), live_after);
+                self.flush_pending_flags();
+                self.a.bind(skip);
+                let wfault = self.a.label();
+                let wsmc = self.a.label();
+                let wdone = self.a.label();
+                emit_tlb_write_smc(
+                    &mut self.a,
+                    width.bytes() as usize,
+                    Some(Reg::new(5)),
+                    None,
+                    true,
+                    wfault,
+                    Some(wsmc),
+                );
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(wdone);
+                self.a.bind(wfault);
+                self.a.emit(encode::ldr(Size::X, RFLAGS_REG, SP, 0));
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(fault);
+                self.a.bind(wsmc);
+                self.a.emit(encode::add_imm(Size::X, SP, SP, 16, false));
+                self.a.b(smc);
+                self.a.bind(wdone);
+            }
             Amd64Op::BitTestR {
                 op,
                 dst,
@@ -4231,9 +4380,12 @@ impl BlockCompiler<'_> {
             self.pending_flags_mask = live_after & (FLAG_ZF | FLAG_SF);
             self.emit_pf_af(live_after, dst, None, None);
         }
-        // Compute OF for 1-bit shifts/rotates when live.
+        // Compute OF only for 1-bit shifts/rotates when live (matching x86 / core interpreter).
         if live_after & FLAG_OF != 0 {
             self.flush_pending_flags();
+            let skip_of = self.a.label();
+            self.a.emit(encode::cmp_imm(Size::W, cnt, 1, false));
+            self.a.b_cond(Cond::Ne, skip_of);
             match op {
                 Amd64Shift::Shl | Amd64Shift::Rol => {
                     self.a
@@ -4276,6 +4428,7 @@ impl BlockCompiler<'_> {
                         .emit(encode::bfi(Size::X, RFLAGS_REG, SCRATCH, 11, 1));
                 }
             }
+            self.a.bind(skip_of);
         }
     }
 }

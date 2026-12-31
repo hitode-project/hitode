@@ -193,6 +193,8 @@ pub(crate) enum Amd64SseMoveKind {
     Movss,
     Movsd,
     MovqZeroHi,
+    Movlps,
+    Movhps,
     Movaps,
     Movups,
     Movapd,
@@ -261,7 +263,13 @@ pub(crate) enum Amd64SseIntKind {
     Pack(Narrowing, u8),
     MulHigh(bool),
     MulAdd,
+    MulAddBytes,
+    MulHighRound,
+    SadBytes,
+    ShuffleBytes,
+    Align(u8),
     Shift(ShiftImm, u8, u8),
+    ShiftBy(ShiftImm, u8),
     ShiftBytes(bool, u8),
     Shufps(u8),
     Pshufd(u8),
@@ -496,6 +504,17 @@ pub(crate) enum Amd64Op {
     ShiftCl {
         op: Amd64Shift,
         dst: Amd64Reg,
+    },
+    ShiftMImm {
+        op: Amd64Shift,
+        addr: Amd64Addr,
+        width: OperandWidth,
+        count: u8,
+    },
+    ShiftMCl {
+        op: Amd64Shift,
+        addr: Amd64Addr,
+        width: OperandWidth,
     },
     BitTestR {
         op: Amd64BitTest,
@@ -1295,6 +1314,8 @@ fn op_uses_gs(op: &Amd64Op) -> bool {
         | Amd64Op::NotM { addr, .. }
         | Amd64Op::Imul2M { addr, .. }
         | Amd64Op::Imul3M { addr, .. }
+        | Amd64Op::ShiftMImm { addr, .. }
+        | Amd64Op::ShiftMCl { addr, .. }
         | Amd64Op::BitTestMImm { addr, .. }
         | Amd64Op::PushM { addr, .. }
         | Amd64Op::PopM { addr, .. }
@@ -1472,6 +1493,28 @@ fn classify_op(op: &Amd64Op) -> (InstAccounting, u8, u8, bool, bool) {
             (PureNative, 0, wf, rsp_eq(dst), false)
         }
         Amd64Op::ShiftCl { dst, .. } => (PureNative, ARITH_FLAGS, 0, rsp_eq(dst), false),
+        Amd64Op::ShiftMImm {
+            op, width, count, ..
+        } => {
+            let masked = if *width == OperandWidth::Bits64 {
+                count & 63
+            } else {
+                count & 31
+            };
+            let wf = if masked == 0 {
+                0
+            } else if matches!(op, Amd64Shift::Rol | Amd64Shift::Ror) {
+                if masked == 1 {
+                    FLAG_CF | FLAG_OF
+                } else {
+                    FLAG_CF
+                }
+            } else {
+                ARITH_FLAGS
+            };
+            (CheckedReadWrite, 0, wf, false, true)
+        }
+        Amd64Op::ShiftMCl { .. } => (CheckedReadWrite, ARITH_FLAGS, 0, false, true),
         Amd64Op::BitTestR { op, dst, .. } => (
             PureNative,
             0,
@@ -1810,6 +1853,11 @@ fn packed_int_kind(insn: &Instruction) -> Option<Amd64SseIntKind> {
         M::Pmulhw => K::MulHigh(true),
         M::Pmulhuw => K::MulHigh(false),
         M::Pmaddwd => K::MulAdd,
+        M::Pmaddubsw => K::MulAddBytes,
+        M::Pmulhrsw => K::MulHighRound,
+        M::Psadbw => K::SadBytes,
+        M::Pshufb => K::ShuffleBytes,
+        M::Palignr => K::Align(insn.immediate8()),
         M::Pminub => K::Same(Same::Umin, 0),
         M::Pmaxub => K::Same(Same::Umax, 0),
         M::Pminsw => K::Same(Same::Smin, 1),
@@ -1855,6 +1903,14 @@ fn packed_int_kind(insn: &Instruction) -> Option<Amd64SseIntKind> {
         M::Psrlq if insn.op1_kind() == OpKind::Immediate8 => {
             K::Shift(ShiftImm::Ushr, 3, insn.immediate8())
         }
+        M::Psllw => K::ShiftBy(ShiftImm::Shl, 1),
+        M::Pslld => K::ShiftBy(ShiftImm::Shl, 2),
+        M::Psllq => K::ShiftBy(ShiftImm::Shl, 3),
+        M::Psraw => K::ShiftBy(ShiftImm::Sshr, 1),
+        M::Psrad => K::ShiftBy(ShiftImm::Sshr, 2),
+        M::Psrlw => K::ShiftBy(ShiftImm::Ushr, 1),
+        M::Psrld => K::ShiftBy(ShiftImm::Ushr, 2),
+        M::Psrlq => K::ShiftBy(ShiftImm::Ushr, 3),
         M::Pslldq if insn.op1_kind() == OpKind::Immediate8 => {
             K::ShiftBytes(true, insn.immediate8())
         }
@@ -2334,10 +2390,6 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
             _ => None,
         },
         Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
-            if insn.op0_kind() != OpKind::Register {
-                return None;
-            }
-            let dst = gpr_info(insn.op0_register())?;
             let op = match insn.mnemonic() {
                 Mnemonic::Shl => Amd64Shift::Shl,
                 Mnemonic::Shr => Amd64Shift::Shr,
@@ -2346,15 +2398,36 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                 Mnemonic::Ror => Amd64Shift::Ror,
                 _ => unreachable!(),
             };
-            match insn.op1_kind() {
-                OpKind::Register if insn.op1_register() == Register::CL => {
-                    Some(Amd64Op::ShiftCl { op, dst })
+            match insn.op0_kind() {
+                OpKind::Register => {
+                    let dst = gpr_info(insn.op0_register())?;
+                    match insn.op1_kind() {
+                        OpKind::Register if insn.op1_register() == Register::CL => {
+                            Some(Amd64Op::ShiftCl { op, dst })
+                        }
+                        _ => Some(Amd64Op::ShiftImm {
+                            op,
+                            dst,
+                            count: imm_value(insn, 1)? as u8,
+                        }),
+                    }
                 }
-                _ => Some(Amd64Op::ShiftImm {
-                    op,
-                    dst,
-                    count: imm_value(insn, 1)? as u8,
-                }),
+                OpKind::Memory => {
+                    let addr = mem_addr(insn, false)?;
+                    let width = mem_width(insn)?;
+                    match insn.op1_kind() {
+                        OpKind::Register if insn.op1_register() == Register::CL => {
+                            Some(Amd64Op::ShiftMCl { op, addr, width })
+                        }
+                        _ => Some(Amd64Op::ShiftMImm {
+                            op,
+                            addr,
+                            width,
+                            count: imm_value(insn, 1)? as u8,
+                        }),
+                    }
+                }
+                _ => None,
             }
         }
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
@@ -2667,6 +2740,30 @@ fn decode_op(insn: &Instruction, raw: &[u8]) -> Option<Amd64Op> {
                         None
                     }
                 }
+                _ => None,
+            }
+        }
+        Mnemonic::Movlps | Mnemonic::Movlpd | Mnemonic::Movhps | Mnemonic::Movhpd => {
+            let kind = match insn.mnemonic() {
+                Mnemonic::Movlps | Mnemonic::Movlpd => Amd64SseMoveKind::Movlps,
+                Mnemonic::Movhps | Mnemonic::Movhpd => Amd64SseMoveKind::Movhps,
+                _ => unreachable!(),
+            };
+            match (insn.op0_kind(), insn.op1_kind()) {
+                (OpKind::Register, OpKind::Memory) => Some(Amd64Op::SseMove {
+                    kind,
+                    dst_xmm: Some(xmm_index(insn.op0_register())?),
+                    src_xmm: None,
+                    addr: Some(mem_addr(insn, false)?),
+                    aligned: false,
+                }),
+                (OpKind::Memory, OpKind::Register) => Some(Amd64Op::SseMove {
+                    kind,
+                    dst_xmm: None,
+                    src_xmm: Some(xmm_index(insn.op1_register())?),
+                    addr: Some(mem_addr(insn, false)?),
+                    aligned: false,
+                }),
                 _ => None,
             }
         }

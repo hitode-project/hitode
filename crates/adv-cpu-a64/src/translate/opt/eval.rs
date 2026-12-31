@@ -1282,7 +1282,9 @@ fn step(
             }
             0
         }
-        Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } => unreachable!("Win32 evaluator"),
+        Op::Amd64ExitIf { .. } | Op::Amd64RefundIf { .. } | Op::Amd64StackGuard { .. } => {
+            unreachable!("Win32 evaluator")
+        }
         Op::Validate | Op::ScopeWritten(_) => 0,
     })
 }
@@ -1960,6 +1962,47 @@ fn vector(op: VecOp, a: u128, b: u128) -> u128 {
             }
             out
         }
+        VecOp::MulAddBytes => {
+            let mut out = 0u128;
+            for i in 0..8 {
+                let product = |byte: usize| {
+                    let x = i32::from((a >> (byte * 8)) as u8);
+                    let y = i32::from((b >> (byte * 8)) as i8);
+                    x * y
+                };
+                let sum = (product(2 * i) + product(2 * i + 1)).clamp(-32768, 32767);
+                out |= u128::from(sum as u16) << (i * 16);
+            }
+            out
+        }
+        VecOp::MulHighRound => {
+            let mut out = 0u128;
+            for i in 0..8 {
+                let x = i32::from((a >> (i * 16)) as i16);
+                let y = i32::from((b >> (i * 16)) as i16);
+                let word = ((x * y + 0x4000) >> 15) as u16;
+                out |= u128::from(word) << (i * 16);
+            }
+            out
+        }
+        VecOp::ShuffleBytes => {
+            let mut out = 0u128;
+            for i in 0..16 {
+                let control = (b >> (i * 8)) as u8;
+                if control & 0x80 == 0 {
+                    let byte = (a >> (usize::from(control & 15) * 8)) as u8;
+                    out |= u128::from(byte) << (i * 8);
+                }
+            }
+            out
+        }
+        VecOp::Align(imm) => match imm {
+            0 => b,
+            1..16 => b >> (u32::from(imm) * 8) | a << (128 - u32::from(imm) * 8),
+            16 => a,
+            17..32 => a >> ((u32::from(imm) - 16) * 8),
+            _ => 0,
+        },
         VecOp::Shift(op, log2, full) => vec_shift(op, log2, full, a, b as u64),
         VecOp::Shufps(imm) => {
             let mut out = 0u128;

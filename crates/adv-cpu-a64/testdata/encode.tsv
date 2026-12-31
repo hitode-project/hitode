@@ -385,3 +385,10 @@ d500403f	xaflag
 4cdf2010	ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64
 4c9f2034	st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64
 0e616820	fcvtn v0.2s, v1.2d
+0f08a420	sxtl v0.8h, v1.8b
+4f08a420	sxtl2 v0.8h, v1.16b
+2f08a420	uxtl v0.8h, v1.8b
+6f08a420	uxtl2 v0.8h, v1.16b
+4f04e5e0	movi v0.16b, #0x8f
+0f118c20	rshrn v0.4h, v1.4s, #15
+4f118c20	rshrn2 v0.8h, v1.4s, #15

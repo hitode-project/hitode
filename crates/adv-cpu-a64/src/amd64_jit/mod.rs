@@ -12,6 +12,8 @@ mod disk;
 #[cfg(native)]
 mod engine;
 #[cfg(native)]
+mod kernels;
+#[cfg(native)]
 mod pixels;
 #[cfg(native)]
 mod register;

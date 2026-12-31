@@ -8,7 +8,7 @@ pub mod simd;
 #[allow(unused_imports)]
 pub use crate::translate::lower::amd64::{
     Amd64Exit, Amd64FaultKind, Amd64LinkKind, Amd64LinkSite, Amd64Runtime, CompiledAmd64Block, abi,
-    emit_entry_trampoline, emit_exit_trampoline, emit_mem_read_trampoline,
+    emit_entry_trampoline, emit_exit_trampoline, emit_kernel_trampoline, emit_mem_read_trampoline,
     emit_mem_write_trampoline, mem,
 };
 #[cfg(test)]

@@ -29,7 +29,7 @@ const MAGIC: &[u8; 8] = b"A64AMD64";
 /// On-disk artifact version; bump when the header or body layout changes.
 const FORMAT_VERSION: u32 = 3;
 /// Explicit epoch for AArch64 codegen/ABI; bump on incompatible emit changes.
-const CODEGEN_EPOCH: u32 = 1;
+const CODEGEN_EPOCH: u32 = 2;
 const MAX_ARTIFACT_BYTES: u64 = 8 << 20;
 const FINGERPRINT_LEN: usize = 32;
 const CHECKSUM_LEN: usize = 32;

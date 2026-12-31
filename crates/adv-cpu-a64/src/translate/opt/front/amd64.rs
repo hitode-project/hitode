@@ -37,6 +37,11 @@ pub(crate) enum Amd64SsaExit {
         record: RecordId,
         target_gpr: u8,
     },
+    IndirectJumpMem {
+        record: RecordId,
+        addr: Amd64Addr,
+        term_rip: u64,
+    },
     CallDirect {
         record: RecordId,
         target_rip: u64,
@@ -46,6 +51,12 @@ pub(crate) enum Amd64SsaExit {
     CallIndirectReg {
         record: RecordId,
         target_gpr: u8,
+        ret_rip: u64,
+        term_rip: u64,
+    },
+    CallIndirectMem {
+        record: RecordId,
+        addr: Amd64Addr,
         ret_rip: u64,
         term_rip: u64,
     },
@@ -168,20 +179,23 @@ pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
     let last_idx = block.insts.len() - 1;
     let admitted_call_ret_term = match block.terminator {
         Amd64Terminator::CallDirect { .. } | Amd64Terminator::Return { .. } => true,
-        Amd64Terminator::IndirectCall { .. } => {
-            if matches!(block.insts[last_idx].op, Amd64Op::CallIndR(_)) {
-                true
-            } else {
-                return Some("call_ind_mem");
-            }
-        }
+        Amd64Terminator::IndirectCall { .. } => match block.insts[last_idx].op {
+            Amd64Op::CallIndR(_) => true,
+            Amd64Op::CallIndM(a) if !a.gs_relative => true,
+            _ => return Some("call_ind_mem"),
+        },
+        Amd64Terminator::IndirectJump => match block.insts[last_idx].op {
+            Amd64Op::JmpIndR(_) => true,
+            Amd64Op::JmpIndM(a) if !a.gs_relative => true,
+            _ => return Some("jmp_ind_mem"),
+        },
         _ => false,
     };
     for (idx, inst) in block.insts.iter().enumerate() {
         if admitted_call_ret_term && idx == last_idx {
             continue;
         }
-        if inst.modifies_rsp {
+        if inst.modifies_rsp && block.is_self_loop {
             return Some("modifies_rsp");
         }
         match inst.op {
@@ -225,15 +239,15 @@ pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
                     | Amd64SseCvtKind::Cvtpd2dq,
                 ..
             } => return Some("sse_cvt"),
+            Amd64Op::PushR(r) | Amd64Op::PopR(r) if r.width != OperandWidth::Bits64 => {
+                return Some("push_pop_narrow");
+            }
             Amd64Op::JmpIndM(_) => return Some("jmp_ind_mem"),
             Amd64Op::CallRel { .. }
             | Amd64Op::CallIndR(_)
             | Amd64Op::CallIndM(_)
             | Amd64Op::Ret { .. }
-            | Amd64Op::PushR(_)
-            | Amd64Op::PushImm(_)
             | Amd64Op::PushM { .. }
-            | Amd64Op::PopR(_)
             | Amd64Op::PopM { .. } => return Some("call_ret_push_pop"),
             Amd64Op::FlagOp(Amd64FlagOp::Cmc | Amd64FlagOp::Cld | Amd64FlagOp::Std) => {
                 return Some("flag_op");
@@ -267,6 +281,32 @@ pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
                 }
                 let _ = op;
             }
+            Amd64Op::ShiftMImm {
+                op, width, count, ..
+            } => {
+                if matches!(op, Amd64Shift::Rol | Amd64Shift::Ror)
+                    && !matches!(width, OperandWidth::Bits32 | OperandWidth::Bits64)
+                {
+                    return Some("shift_rot_narrow");
+                }
+                let bits = width_bytes(width) * 8;
+                let mask = if width == OperandWidth::Bits64 {
+                    63
+                } else {
+                    31
+                };
+                if matches!(width, OperandWidth::Bits8 | OperandWidth::Bits16)
+                    && (count & mask) >= bits
+                {
+                    return Some("shift_imm_narrow");
+                }
+            }
+            Amd64Op::ShiftMCl { op, width, .. } => {
+                if !matches!(width, OperandWidth::Bits32 | OperandWidth::Bits64) {
+                    return Some("shift_cl_narrow");
+                }
+                let _ = op;
+            }
             Amd64Op::AluRR { op, dst, .. }
             | Amd64Op::AluRImm { op, dst, .. }
             | Amd64Op::AluRM { op, dst, .. } => {
@@ -282,7 +322,7 @@ pub(crate) fn tier2_decline_reason(block: &Amd64Block) -> Option<&'static str> {
         if block
             .insts
             .iter()
-            .any(|i| matches!(i.op, Amd64Op::ShiftCl { .. }))
+            .any(|i| matches!(i.op, Amd64Op::ShiftCl { .. } | Amd64Op::ShiftMCl { .. }))
             && total_writes != 0
         {
             return Some("self_loop_shift_cl");
@@ -487,6 +527,11 @@ fn scan_usage(block: &Amd64Block) -> RegUsage {
                 u.rw_gpr(dst.index);
                 u.r_gpr(1); // CL
             }
+            Amd64Op::ShiftMImm { addr, .. } => u.addr(addr),
+            Amd64Op::ShiftMCl { addr, .. } => {
+                u.addr(addr);
+                u.r_gpr(1); // CL
+            }
             Amd64Op::JmpIndR(r) | Amd64Op::CallIndR(r) => u.r_gpr(r),
             Amd64Op::SseMove {
                 kind,
@@ -496,8 +541,9 @@ fn scan_usage(block: &Amd64Block) -> RegUsage {
                 ..
             } => {
                 if let Some(d) = dst_xmm {
-                    if matches!(kind, Amd64SseMoveKind::Movss | Amd64SseMoveKind::Movsd)
-                        && addr.is_none()
+                    if (matches!(kind, Amd64SseMoveKind::Movss | Amd64SseMoveKind::Movsd)
+                        && addr.is_none())
+                        || matches!(kind, Amd64SseMoveKind::Movlps | Amd64SseMoveKind::Movhps)
                     {
                         u.rw_xmm(d);
                     } else {
@@ -550,6 +596,17 @@ fn scan_usage(block: &Amd64Block) -> RegUsage {
                     }
                 }
                 u.sse_op(src);
+            }
+            Amd64Op::PushR(reg) => {
+                u.rw_gpr(4);
+                u.r_gpr(reg.index);
+            }
+            Amd64Op::PushImm(_) => {
+                u.rw_gpr(4);
+            }
+            Amd64Op::PopR(reg) => {
+                u.rw_gpr(4);
+                u.reg_write(reg);
             }
             Amd64Op::Jcc { .. } | Amd64Op::JmpRel { .. } | Amd64Op::Nop | Amd64Op::Fence => {}
             Amd64Op::FlagOp(_) => {}
@@ -1029,10 +1086,17 @@ impl<'a> Lowerer<'a> {
 
     fn lower_inst(&mut self, idx: usize) {
         let inst_idx = idx as u32;
-        let (rip, next_rip, can_fault, op) = {
+        let (rip, next_rip, can_fault, modifies_rsp, op) = {
             let inst = &self.block.insts[idx];
-            (inst.rip, inst.next_rip, inst_can_fault_t2(inst), inst.op)
+            (
+                inst.rip,
+                inst.next_rip,
+                inst_can_fault_t2(inst),
+                inst.modifies_rsp,
+                inst.op,
+            )
         };
+        let prev_rsp = modifies_rsp.then(|| self.regs[4].expect("RSP live when modified"));
         if can_fault {
             let f_rec = self.snapshot_record(rip, inst_idx, self.refund_base - inst_idx);
             if self.record_counts_enabled {
@@ -1044,6 +1108,32 @@ impl<'a> Lowerer<'a> {
                 .insert(self.fault_key_base + inst_idx, f_rec);
         }
         match op {
+            Amd64Op::PushR(reg) => {
+                // Read operand before decrementing RSP so `PUSH RSP` stores original RSP (EXEC-AMD64-8).
+                let val = self.read_reg(reg);
+                let rsp = prev_rsp.expect("PushR modifies RSP");
+                let eight = self.const_i64(8);
+                let new_rsp = self.push(Op::Int(IntOp::Sub, rsp, eight));
+                self.regs[4] = Some(new_rsp);
+                self.store_value(new_rsp, val, 8, inst_idx, next_rip);
+            }
+            Amd64Op::PushImm(imm) => {
+                let val = self.const_i64(imm as u64);
+                let rsp = prev_rsp.expect("PushImm modifies RSP");
+                let eight = self.const_i64(8);
+                let new_rsp = self.push(Op::Int(IntOp::Sub, rsp, eight));
+                self.regs[4] = Some(new_rsp);
+                self.store_value(new_rsp, val, 8, inst_idx, next_rip);
+            }
+            Amd64Op::PopR(reg) => {
+                let rsp = prev_rsp.expect("PopR modifies RSP");
+                let val = self.load_int(rsp, OperandWidth::Bits64, inst_idx);
+                let eight = self.const_i64(8);
+                let new_rsp = self.push(Op::Int(IntOp::Add, rsp, eight));
+                self.regs[4] = Some(new_rsp);
+                // `POP RSP` retains the popped value (EXEC-AMD64-8).
+                self.write_reg(reg, val);
+            }
             Amd64Op::MovRR { dst, src } => {
                 let v = self.read_reg(src);
                 self.write_reg(dst, v);
@@ -1446,6 +1536,35 @@ impl<'a> Lowerer<'a> {
                 let res = self.lower_shift(op, l, cl, dst.width, false);
                 self.write_reg(dst, res);
             }
+            Amd64Op::ShiftMImm {
+                op,
+                addr,
+                width,
+                count,
+            } => {
+                let mask = if width == OperandWidth::Bits64 {
+                    63
+                } else {
+                    31
+                };
+                let masked = count & mask;
+                let a = self.lower_addr(addr, false);
+                let l = self.load_int(a, width, inst_idx);
+                let c = self.const_int(width, u64::from(masked));
+                let res = self.lower_shift(op, l, c, width, masked == 0);
+                self.store_value(a, res, width_bytes(width), inst_idx, next_rip);
+            }
+            Amd64Op::ShiftMCl { op, addr, width } => {
+                let a = self.lower_addr(addr, false);
+                let l = self.load_int(a, width, inst_idx);
+                let cl = self.read_reg(Amd64Reg {
+                    index: 1,
+                    width: OperandWidth::Bits8,
+                    high_byte: false,
+                });
+                let res = self.lower_shift(op, l, cl, width, false);
+                self.store_value(a, res, width_bytes(width), inst_idx, next_rip);
+            }
             Amd64Op::FlagOp(Amd64FlagOp::Clc) => {
                 let z = self.const_i32(0);
                 self.set_flags(FlagKind::CarryBit, 4, z, z);
@@ -1463,7 +1582,10 @@ impl<'a> Lowerer<'a> {
             } => {
                 let width = match kind {
                     Amd64SseMoveKind::Movss => 4,
-                    Amd64SseMoveKind::Movsd | Amd64SseMoveKind::MovqZeroHi => 8,
+                    Amd64SseMoveKind::Movsd
+                    | Amd64SseMoveKind::MovqZeroHi
+                    | Amd64SseMoveKind::Movlps
+                    | Amd64SseMoveKind::Movhps => 8,
                     _ => 16,
                 };
                 match (dst_xmm, src_xmm, addr) {
@@ -1503,7 +1625,20 @@ impl<'a> Lowerer<'a> {
                             scope: None,
                             clock: false,
                         });
-                        self.xmm[d as usize] = Some(loaded);
+                        let res = match kind {
+                            Amd64SseMoveKind::Movlps => self.push(Op::Vec(
+                                VecOp::Insert64(false, false),
+                                self.xmm[d as usize].expect("XMM dst"),
+                                loaded,
+                            )),
+                            Amd64SseMoveKind::Movhps => self.push(Op::Vec(
+                                VecOp::Insert64(true, false),
+                                self.xmm[d as usize].expect("XMM dst"),
+                                loaded,
+                            )),
+                            _ => loaded,
+                        };
+                        self.xmm[d as usize] = Some(res);
                     }
                     (None, Some(s), Some(mem)) => {
                         let a = self.lower_addr(mem, false);
@@ -1514,7 +1649,12 @@ impl<'a> Lowerer<'a> {
                             });
                         }
                         let vs = self.xmm[s as usize].expect("XMM src");
-                        self.store_value(a, vs, width, inst_idx, next_rip);
+                        let stored = if kind == Amd64SseMoveKind::Movhps {
+                            self.push(Op::Vec(VecOp::Insert64(false, true), vs, vs))
+                        } else {
+                            vs
+                        };
+                        self.store_value(a, stored, width, inst_idx, next_rip);
                     }
                     _ => unreachable!("invalid SseMove shape"),
                 }
@@ -1637,6 +1777,11 @@ impl<'a> Lowerer<'a> {
                         let vd = self.xmm[dst as usize].expect("XMM dst");
                         self.push(Op::VecUnary(VecUnary::ShiftImm(op, size, count, true), vd))
                     }
+                    Amd64SseIntKind::ShiftBy(op, size) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::Shift(op, size, true), vd, vs))
+                    }
                     Amd64SseIntKind::ShiftBytes(left, count) => {
                         let vd = self.xmm[dst as usize].expect("XMM dst");
                         self.push(Op::VecUnary(VecUnary::ShiftBytes(left, count), vd))
@@ -1691,6 +1836,26 @@ impl<'a> Lowerer<'a> {
                         let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
                         let vd = self.xmm[dst as usize].expect("XMM dst");
                         self.push(Op::Vec(VecOp::MulAdd(true), vd, vs))
+                    }
+                    Amd64SseIntKind::MulAddBytes => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        self.push(Op::Vec(VecOp::MulAddBytes, vd, vs))
+                    }
+                    Amd64SseIntKind::MulHighRound
+                    | Amd64SseIntKind::SadBytes
+                    | Amd64SseIntKind::ShuffleBytes
+                    | Amd64SseIntKind::Align(_) => {
+                        let vs = self.lower_sse_src(src, 16, aligned, inst_idx);
+                        let vd = self.xmm[dst as usize].expect("XMM dst");
+                        let op = match kind {
+                            Amd64SseIntKind::MulHighRound => VecOp::MulHighRound,
+                            Amd64SseIntKind::SadBytes => VecOp::SadBytes(true),
+                            Amd64SseIntKind::ShuffleBytes => VecOp::ShuffleBytes,
+                            Amd64SseIntKind::Align(imm) => VecOp::Align(imm),
+                            _ => unreachable!(),
+                        };
+                        self.push(Op::Vec(op, vd, vs))
                     }
                 };
                 self.xmm[dst as usize] = Some(res);
@@ -1800,6 +1965,20 @@ impl<'a> Lowerer<'a> {
             Amd64Op::Nop | Amd64Op::Fence => {}
             Amd64Op::Jcc { .. } | Amd64Op::JmpRel { .. } | Amd64Op::JmpIndR(_) => {}
             other => unreachable!("unadmitted AMD64 op in SSA lowerer: {other:?}"),
+        }
+        if let Some(prev_rsp) = prev_rsp {
+            let new_rsp = self.regs[4].expect("RSP live after modification");
+            let after =
+                self.snapshot_record(next_rip, inst_idx + 1, self.refund_base - (inst_idx + 1));
+            if self.record_counts_enabled {
+                self.record_prefix_counts
+                    .insert(after, self.block.prefix_counts[idx + 1]);
+            }
+            self.emit_effect(Op::Amd64StackGuard {
+                prev_rsp,
+                new_rsp,
+                after,
+            });
         }
     }
 }
@@ -2272,18 +2451,34 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
                 exits.insert(rec, Amd64SsaExit::Fallback { record: rec, rip });
             }
             Amd64Terminator::IndirectJump => {
-                let Amd64Op::JmpIndR(target_gpr) = block.insts.last().unwrap().op else {
-                    return None;
-                };
-                let rec = low.snapshot_record(block.end_rip, n, 0);
-                low.func.end(b0, End::Exit(rec));
-                exits.insert(
-                    rec,
-                    Amd64SsaExit::IndirectJump {
-                        record: rec,
-                        target_gpr,
-                    },
-                );
+                let last = block.insts.last().unwrap();
+                match last.op {
+                    Amd64Op::JmpIndR(target_gpr) => {
+                        let rec = low.snapshot_record(block.end_rip, n, 0);
+                        low.func.end(b0, End::Exit(rec));
+                        exits.insert(
+                            rec,
+                            Amd64SsaExit::IndirectJump {
+                                record: rec,
+                                target_gpr,
+                            },
+                        );
+                    }
+                    Amd64Op::JmpIndM(addr) => {
+                        let term_rip = last.rip;
+                        let rec = low.snapshot_record(term_rip, n - 1, 1);
+                        low.func.end(b0, End::Exit(rec));
+                        exits.insert(
+                            rec,
+                            Amd64SsaExit::IndirectJumpMem {
+                                record: rec,
+                                addr,
+                                term_rip,
+                            },
+                        );
+                    }
+                    _ => return None,
+                }
             }
             Amd64Terminator::CallDirect { target, return_rip } => {
                 let term_rip = block.insts.last().unwrap().rip;
@@ -2301,21 +2496,35 @@ pub(crate) fn lower_amd64_block(block: &Amd64Block) -> Option<Amd64SsaUnit> {
             }
             Amd64Terminator::IndirectCall { return_rip } => {
                 let last = block.insts.last().unwrap();
-                let Amd64Op::CallIndR(target_gpr) = last.op else {
-                    return None;
-                };
                 let term_rip = last.rip;
                 let rec = low.snapshot_record(term_rip, n - 1, 1);
-                low.func.end(b0, End::Exit(rec));
-                exits.insert(
-                    rec,
-                    Amd64SsaExit::CallIndirectReg {
-                        record: rec,
-                        target_gpr,
-                        ret_rip: return_rip,
-                        term_rip,
-                    },
-                );
+                match last.op {
+                    Amd64Op::CallIndR(target_gpr) => {
+                        low.func.end(b0, End::Exit(rec));
+                        exits.insert(
+                            rec,
+                            Amd64SsaExit::CallIndirectReg {
+                                record: rec,
+                                target_gpr,
+                                ret_rip: return_rip,
+                                term_rip,
+                            },
+                        );
+                    }
+                    Amd64Op::CallIndM(addr) => {
+                        low.func.end(b0, End::Exit(rec));
+                        exits.insert(
+                            rec,
+                            Amd64SsaExit::CallIndirectMem {
+                                record: rec,
+                                addr,
+                                ret_rip: return_rip,
+                                term_rip,
+                            },
+                        );
+                    }
+                    _ => return None,
+                }
             }
             Amd64Terminator::Return { pop_imm } => {
                 let term_rip = block.insts.last().unwrap().rip;
@@ -2426,7 +2635,7 @@ pub(crate) fn lower_amd64_cfg_loop(cfg: &Amd64CfgLoop) -> Option<Amd64SsaUnit> {
     let mut needs_default_mxcsr = false;
 
     for (i, blk) in cfg.blocks.iter().enumerate() {
-        if !can_lower(blk) {
+        if !can_lower(blk) || blk.insts.iter().any(|i| i.modifies_rsp) {
             return None;
         }
         let body_len = match blk.terminator {
@@ -3326,10 +3535,15 @@ mod tests {
     }
 
     #[test]
-    fn declines_push_ret_div_but_carries_early_flag_inputs() {
-        // push rax; ret
+    fn admits_non_loop_push_ret_declines_stack_loop_and_div_and_carries_early_flag_inputs() {
+        // Non-loop push rax; ret lowers with a stack-growth guard.
         let push_ret = build_from_bytes(&[0x50, 0xc3], 0x1_4000_7000);
-        assert!(lower_amd64_block(&push_ret).is_none());
+        assert!(lower_amd64_block(&push_ret).is_some());
+
+        // Self-loop push rax; dec ecx; jnz loop still declines stack mutation.
+        let push_loop = build_from_bytes(&[0x50, 0xff, 0xc9, 0x75, 0xfb], 0x1_4000_c000);
+        assert!(push_loop.is_self_loop);
+        assert!(lower_amd64_block(&push_loop).is_none());
 
         // div ecx
         let div = build_from_bytes(&[0xf7, 0xf1], 0x1_4000_8000);
