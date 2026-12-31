@@ -357,7 +357,7 @@ pub struct Options {
     row_workers: Option<usize>,
     row_batching: bool,
     /// The game; none when only a program such as a disc's setup runs.
-    exe: Option<PathBuf>,
+    pub exe: Option<PathBuf>,
     /// The command line after the game executable when it starts normally.
     pub main_arguments: String,
     /// Started instead of the game.

@@ -444,6 +444,7 @@ pub(crate) fn persist_history() {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_in(data: &Path) -> Result<PathBuf, String> {
     prepare_for(data, None, None)
 }

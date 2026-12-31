@@ -5140,7 +5140,7 @@ pub fn capture_head_after_run(app: &tauri::AppHandle, game_id: &str) {
     let Ok(game) = crate::save_sets::lookup_game(app, game_id) else {
         return;
     };
-    let drive_c = crate::save_sets::drive_c_for(app);
+    let drive_c = crate::save_sets::drive_c_for(app, &game);
     crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
         save_sync::capture_active_head_after_run(&data_dir, &drive_c, &game, reg_io);
     });
@@ -5177,7 +5177,7 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
     if !cfg.enabled || cfg.peers.is_empty() {
         return;
     }
-    let drive_c = crate::save_sets::drive_c_for(app);
+    let drive_c = crate::save_sets::drive_c_for(app, &game);
     let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
     let activity = app.state::<crate::game_storage::Activity>();
     let is_running = || activity.is_busy();
@@ -5466,7 +5466,6 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
     let mut pushed_games = 0usize;
 
     if !is_running() && !to_reconcile.is_empty() {
-        let drive_c = crate::save_sets::drive_c_for(app);
         let sync_state = save_sync::load_sync_state(&data_dir)?;
         let own_device = save_sync::load_or_create_device_identity(&data_dir)
             .map(|d| d.device_id)
@@ -5550,6 +5549,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                     );
                     continue;
                 };
+                let drive_c = crate::save_sets::drive_c_for(app, &game);
                 let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
                 let res = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
                     save_sync::sync_game_core_with_activity(
@@ -5809,8 +5809,8 @@ pub async fn save_sync_game_lan(
 ) -> Result<LanSyncSummary, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let drive_c = crate::save_sets::drive_c_for(&app, &game);
     let app_clone = app.clone();
     let is_quick = quick.unwrap_or(false);
     let (connect_timeout, discover_timeout) = if is_quick {
@@ -5849,8 +5849,8 @@ pub async fn save_sync_resolve_conflict(
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let drive_c = crate::save_sets::drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
@@ -5872,8 +5872,8 @@ pub async fn save_sync_resolve_compat(
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let drive_c = crate::save_sets::drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);

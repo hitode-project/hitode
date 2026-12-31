@@ -1,37 +1,80 @@
-//! On-demand installation of Windows redistributable DLLs that Wine does not
-//! ship (such as Microsoft's MFC runtime).
+//! On-demand installation of what the launcher does not bundle: Windows
+//! redistributable DLLs that Wine does not ship (such as Microsoft's MFC
+//! runtime), Wine Mono for .NET programs and the Win64 half of Wine.
 //!
-//! Installers are fetched directly from Microsoft over HTTPS (or chosen from a
-//! local file) and only the missing non-Wine DLLs are extracted into the shared
-//! prefix's `system32` on the host. Leaving Wine's own CRT symlinks untouched
-//! keeps native-body identity bindings intact and avoids running heavy Windows
-//! bootstrapper installers across macOS, iOS and Android.
+//! Each is fetched over HTTPS from its own publisher's hosts or chosen from a
+//! local file. Of a redistributable installer, only the missing non-Wine DLLs
+//! are extracted into the prefix's system directory on the host. Leaving Wine's
+//! own CRT symlinks untouched keeps native-body identity bindings intact and
+//! avoids running heavy Windows bootstrapper installers across macOS, iOS and
+//! Android. The others are archives that [`components`] unpacks beside Wine.
+mod archive;
+pub(crate) mod components;
+pub(crate) mod win64;
+
+use components::Package;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{
     DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 };
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
 const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DLL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CAB_DEPTH: usize = 3;
 const CAB_SIGNATURE: &[u8; 8] = b"MSCF\0\0\0\0";
 
-const ALLOWED_HOSTS: &[&str] = &[
+const MICROSOFT_HOSTS: &[&str] = &[
     "aka.ms",
     "download.visualstudio.microsoft.com",
     "download.microsoft.com",
     "visualstudio.microsoft.com",
 ];
+const WINEHQ_HOSTS: &[&str] = &["dl.winehq.org"];
+/// GitHub Releases, which redirect to a storage host.
+const GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
-/// A redistributable runtime component that supplies DLLs missing from Wine.
+/// The published archive of `tools/wine/win64_dist.py pack-x64` and its
+/// SHA-256. A build may name another one (docs/configuration.md).
+const WINE_X64_URL: &str = match option_env!("HITODE_WINE_X64_URL") {
+    Some(url) => url,
+    None => {
+        "https://github.com/hitode-project/hitode-wine/releases/download/wine-x64-11.0-1/hitode-wine-x64-11.0.tar.xz"
+    }
+};
+const WINE_X64_SHA256: &str = match option_env!("HITODE_WINE_X64_SHA256") {
+    Some(digest) => digest,
+    None => "8acf66143bd0aadfcb89f57958921891e5e1d1d2e4211858ca763d03a834cbb9",
+};
+
+/// A runtime component the launcher can install.
 #[derive(Clone, Copy, Debug)]
 pub struct Component {
     pub id: &'static str,
     pub url: &'static str,
+    /// The only hosts the download may come from, redirects included.
+    hosts: &'static [&'static str],
+    payload: Payload,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Payload {
+    Dlls(Dlls),
+    /// An archive that must have this SHA-256 when downloaded.
+    Archive(Package, &'static str),
+}
+
+/// The DLLs of a redistributable installer that are missing from Wine.
+#[derive(Clone, Copy, Debug)]
+pub struct Dlls {
     /// Lowercase DLL that must be present in an extracted bundle.
     pub required: &'static str,
     /// Lowercase filename prefixes extracted from installer cabinets.
@@ -39,66 +82,158 @@ pub struct Component {
     pub extract_prefixes: &'static [&'static str],
 }
 
-const COMPONENTS: &[Component] = &[Component {
-    id: "vc140-mfc",
-    url: "https://aka.ms/vs/17/release/vc_redist.x86.exe",
-    required: "mfc140u.dll",
-    extract_prefixes: &["mfc140", "mfcm140"],
-}];
+const COMPONENTS: &[Component] = &[
+    Component {
+        id: "vc140-mfc",
+        url: "https://aka.ms/vs/17/release/vc_redist.x86.exe",
+        hosts: MICROSOFT_HOSTS,
+        payload: Payload::Dlls(Dlls {
+            required: "mfc140u.dll",
+            extract_prefixes: &["mfc140", "mfcm140"],
+        }),
+    },
+    Component {
+        id: "wine-mono",
+        url: "https://dl.winehq.org/wine/wine-mono/10.4.1/wine-mono-10.4.1-x86.tar.xz",
+        hosts: WINEHQ_HOSTS,
+        payload: Payload::Archive(
+            Package::Mono,
+            "a16606ef0724202e6a6848ece6e0cbba64d11e2f11aefe744af1d93c6d9f99bb",
+        ),
+    },
+    Component {
+        id: "wine-x64",
+        url: WINE_X64_URL,
+        hosts: GITHUB_HOSTS,
+        payload: Payload::Archive(Package::WineX64, WINE_X64_SHA256),
+    },
+];
 
 pub fn component(id: &str) -> Option<&'static Component> {
     COMPONENTS.iter().find(|entry| entry.id == id)
 }
 
-fn allowed_url(url: &reqwest::Url) -> bool {
-    url.scheme() == "https"
-        && url
-            .host_str()
-            .is_some_and(|host| ALLOWED_HOSTS.contains(&host))
+impl Component {
+    fn allows(&self, url: &reqwest::Url) -> bool {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| self.hosts.contains(&host))
+    }
+
+    fn client(&self) -> Result<reqwest::blocking::Client, String> {
+        let component = *self;
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !component.allows(attempt.url()) {
+                return attempt.error("redirected outside the component's download hosts");
+            }
+            attempt.follow()
+        });
+        let builder = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
+            .redirect(policy);
+        #[cfg(target_os = "android")]
+        let builder = builder.tls_certs_only(crate::metadata::system_certificates()?);
+        builder.build().map_err(|e| e.to_string())
+    }
+
+    fn request(&self) -> Result<reqwest::blocking::Response, String> {
+        let url = reqwest::Url::parse(self.url).map_err(|e| e.to_string())?;
+        if !self.allows(&url) {
+            return Err("unsupported download host".into());
+        }
+        let response = self
+            .client()?
+            .get(url)
+            .send()
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        if !self.allows(response.url()) {
+            return Err("download ended outside the component's hosts".into());
+        }
+        Ok(response)
+    }
+
+    /// Downloads the component and installs it.
+    fn install(&self, data: &Path, system: &Path) -> Result<Vec<String>, String> {
+        match &self.payload {
+            Payload::Dlls(dlls) => {
+                let mut bundle = Vec::new();
+                fetch(self.request()?, MAX_BUNDLE_BYTES as u64, &mut bundle)?;
+                install_from_bundle(dlls, &bundle, system)
+            }
+            Payload::Archive(package, digest) => {
+                refuse_in_use(*package)?;
+                std::fs::create_dir_all(data.join(components::DIR)).map_err(|e| e.to_string())?;
+                let path = components::download(data, self.id);
+                let result = std::fs::File::create(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|file| fetch(self.request()?, MAX_ARCHIVE_BYTES, file))
+                    .and_then(|actual| {
+                        if actual != *digest {
+                            return Err(format!(
+                                "the downloaded archive has an unexpected SHA-256: {actual}"
+                            ));
+                        }
+                        package.install(data, &path)
+                    });
+                let _ = std::fs::remove_file(&path);
+                result
+            }
+        }
+    }
+
+    /// Installs the component from a file the player has.
+    fn import(&self, source: &Path, data: &Path, system: &Path) -> Result<Vec<String>, String> {
+        match &self.payload {
+            Payload::Dlls(dlls) => import_from_path(dlls, source, system),
+            Payload::Archive(package, _) => {
+                refuse_in_use(*package)?;
+                let bytes = std::fs::metadata(source).map_err(|e| e.to_string())?.len();
+                if bytes > MAX_ARCHIVE_BYTES {
+                    return Err("selected file is too large".into());
+                }
+                package.install(data, source)
+            }
+        }
+    }
 }
 
-fn download_client() -> Result<reqwest::blocking::Client, String> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        if !allowed_url(attempt.url()) {
-            return attempt.error("redirected outside Microsoft download hosts");
-        }
-        attempt.follow()
-    });
-    let builder = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
-        .redirect(policy);
-    #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_only(crate::metadata::system_certificates()?);
-    builder.build().map_err(|e| e.to_string())
+/// The Wine server holds the Win64 layer's files until the app ends.
+fn refuse_in_use(package: Package) -> Result<(), String> {
+    if package == Package::WineX64 && win64::in_use() {
+        return Err("restart_required:wine-x64: a 64-bit program ran on this component".into());
+    }
+    Ok(())
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    if !allowed_url(&parsed) {
-        return Err("unsupported download host".into());
+/// Writes at most `limit` bytes of `input` to `output`; returns their SHA-256.
+fn fetch(input: impl Read, limit: u64, mut output: impl Write) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut input = input.take(limit + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        total += n as u64;
+        if total > limit {
+            return Err("the download is unexpectedly large".into());
+        }
+        hash.update(&buffer[..n]);
+        output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
     }
-    let response = download_client()?
-        .get(parsed)
-        .send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
-    if !allowed_url(response.url()) {
-        return Err("download ended outside Microsoft hosts".into());
-    }
-    let mut bytes = Vec::new();
-    response
-        .take((MAX_BUNDLE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BUNDLE_BYTES {
-        return Err("downloaded installer is unexpectedly large".into());
-    }
-    Ok(bytes)
+    Ok(components::hex(&hash.finalize()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +267,7 @@ fn pe_arch(bytes: &[u8]) -> PeArch {
 
 /// Normalizes an archive or file name into a safe lowercase `system32` DLL
 /// name when it belongs to `component`. Rejects x64/arm64 variants and paths.
-fn matching_dll_name(raw: &str, component: &Component) -> Option<String> {
+fn matching_dll_name(raw: &str, component: &Dlls) -> Option<String> {
     let base = raw.rsplit(['/', '\\']).next()?;
     let lower = base.to_ascii_lowercase();
     if lower.ends_with("_x64") || lower.ends_with("_arm64") {
@@ -337,10 +472,7 @@ impl<'a> Cabinet<'a> {
     }
 }
 
-fn extract_from_bundle(
-    data: &[u8],
-    component: &Component,
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
+fn extract_from_bundle(data: &[u8], component: &Dlls) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut extracted = BTreeMap::new();
     let mut offset = 0usize;
     while offset + 36 <= data.len() {
@@ -371,7 +503,7 @@ fn extract_from_bundle(
 
 fn extract_from_cabinet(
     slice: &[u8],
-    component: &Component,
+    component: &Dlls,
     depth: usize,
     out: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<bool, String> {
@@ -484,7 +616,7 @@ fn install_files(
 }
 
 pub fn install_from_bundle(
-    component: &Component,
+    component: &Dlls,
     bundle: &[u8],
     system32: &Path,
 ) -> Result<Vec<String>, String> {
@@ -499,7 +631,7 @@ pub fn install_from_bundle(
 }
 
 pub fn import_from_path(
-    component: &Component,
+    component: &Dlls,
     source: &Path,
     system32: &Path,
 ) -> Result<Vec<String>, String> {
@@ -541,67 +673,104 @@ pub fn import_from_path(
     install_from_bundle(component, &bytes, system32)
 }
 
+/// Where 32-bit DLLs go: the system directory of the prefix the game runs on,
+/// or of the one that 32-bit games share.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-fn system32_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    Ok(crate::drive::drive(app)
+fn system_dir(app: &tauri::AppHandle, game: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let game = game
+        .map(|id| crate::save_sets::lookup_game(app, id))
+        .transpose()?;
+    let win64 = game.is_some_and(|game| crate::drive::on_win64(app, &game));
+    Ok(crate::drive::drive_of(app, win64)
         .map_err(|e| e.to_string())?
-        .join("windows/system32"))
+        .join(if win64 {
+            "windows/syswow64"
+        } else {
+            "windows/system32"
+        }))
 }
 
-/// Downloads Microsoft's official redistributable for `id` and installs only
-/// its missing non-Wine DLLs into the shared prefix's `system32`.
+/// Downloads component `id` from its publisher and installs it: DLLs into the
+/// system directory of `game_id`'s prefix, others beside the bundled Wine.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 #[tauri::command]
 pub async fn install_runtime_component(
     app: tauri::AppHandle,
     id: String,
+    game_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
-    let system32 = system32_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let bundle = download(component.url)?;
-        install_from_bundle(component, &bundle, &system32)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let system = system_dir(&app, game_id.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || component.install(&data, &system))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
-/// Installs a missing runtime component from a local `vc_redist.x86.exe`
-/// installer or 32-bit `.dll` file into the shared prefix's `system32`.
+/// Installs a runtime component from a local file: its archive, its installer
+/// or, for a redistributable, one 32-bit `.dll`.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 #[tauri::command]
 pub async fn import_runtime_component(
     app: tauri::AppHandle,
     id: String,
     path: String,
+    game_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
-    let system32 = system32_dir(&app)?;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let system = system_dir(&app, game_id.as_deref())?;
     let source = std::path::PathBuf::from(path);
-    #[cfg(mobile)]
-    let files_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("files");
     tauri::async_runtime::spawn_blocking(move || {
-        let imported = import_from_path(component, &source, &system32);
+        let imported = component.import(&source, &data, &system);
         #[cfg(mobile)]
-        crate::settings::cleanup_rejected_pick(&files_dir, &source, cfg!(target_os = "ios"));
+        crate::settings::cleanup_rejected_pick(
+            &data.join("files"),
+            &source,
+            cfg!(target_os = "ios"),
+        );
         imported
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
+/// Removes an installed component. Prefixes keep their files, saves included.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn remove_runtime_component(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    use tauri::Manager;
+    let Some(Component {
+        payload: Payload::Archive(package, _),
+        ..
+    }) = component(&id)
+    else {
+        return Err(format!("not a removable runtime component: {id}"));
+    };
+    let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
+    refuse_in_use(*package)?;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || package.uninstall(&data))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use miniz_oxide::deflate::compress_to_vec;
+
+    fn dlls(id: &str) -> &'static Dlls {
+        match &component(id).unwrap().payload {
+            Payload::Dlls(dlls) => dlls,
+            Payload::Archive(..) => panic!("{id} is an archive"),
+        }
+    }
 
     fn fake_pe(machine: u16) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x80];
@@ -694,7 +863,7 @@ mod tests {
     // spec: HOST-LIB-9
     #[test]
     fn extracts_only_x86_mfc_dlls_from_nested_bundle_without_touching_crt() {
-        let vc140 = component("vc140-mfc").unwrap();
+        let vc140 = dlls("vc140-mfc");
         let mfc_u = fake_pe(0x014c);
         let mfc_chs = fake_pe(0x014c);
         let mfc_x64 = fake_pe(0x8664);
@@ -733,7 +902,7 @@ mod tests {
     // spec: HOST-LIB-9
     #[test]
     fn local_dll_import_validates_name_and_architecture() {
-        let vc140 = component("vc140-mfc").unwrap();
+        let vc140 = dlls("vc140-mfc");
         let root = temp_dir("local-dll");
         let system32 = root.join("system32");
 
@@ -759,28 +928,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // spec: HOST-LIB-15
     #[test]
-    fn download_host_allowlist_requires_https_microsoft_hosts() {
-        assert!(allowed_url(
-            &reqwest::Url::parse("https://aka.ms/vs/17/release/vc_redist.x86.exe").unwrap()
-        ));
-        assert!(allowed_url(
-            &reqwest::Url::parse(
-                "https://download.visualstudio.microsoft.com/download/pr/test/VC_redist.x86.exe"
-            )
-            .unwrap()
-        ));
-        assert!(!allowed_url(
-            &reqwest::Url::parse("http://aka.ms/vs/17/release/vc_redist.x86.exe").unwrap()
-        ));
-        assert!(!allowed_url(
-            &reqwest::Url::parse("https://evil.example/vc_redist.x86.exe").unwrap()
-        ));
+    fn each_component_downloads_over_https_from_its_own_publisher() {
+        let mfc = "https://aka.ms/vs/17/release/vc_redist.x86.exe";
+        let mono = "https://dl.winehq.org/wine/wine-mono/10.4.1/wine-mono-10.4.1-x86.tar.xz";
+        let urls = [
+            ("vc140-mfc", mfc),
+            (
+                "vc140-mfc",
+                "https://download.visualstudio.microsoft.com/download/pr/test/VC_redist.x86.exe",
+            ),
+            ("wine-mono", mono),
+            (
+                "wine-x64",
+                "https://github.com/a/b/releases/download/c/d.tar.xz",
+            ),
+            ("wine-x64", "https://objects.githubusercontent.com/d"),
+            ("wine-x64", "https://release-assets.githubusercontent.com/d"),
+            ("", "https://evil.example/vc_redist.x86.exe"),
+            ("", "https://dl.winehq.org.evil.example/wine-mono.tar.xz"),
+            ("", "https://github.com.evil.example/d"),
+        ];
+        for component in COMPONENTS {
+            let url = reqwest::Url::parse(component.url).unwrap();
+            assert!(component.allows(&url), "{url}");
+            for (owner, url) in urls {
+                let parsed = reqwest::Url::parse(url).unwrap();
+                assert_eq!(component.allows(&parsed), owner == component.id, "{url}");
+                let plain = reqwest::Url::parse(&url.replace("https:", "http:")).unwrap();
+                assert!(!component.allows(&plain), "{plain}");
+            }
+            if let Payload::Archive(package, digest) = component.payload {
+                assert_eq!(package.id(), component.id);
+                assert_eq!(digest.len(), 64);
+                assert!(
+                    digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                );
+            }
+        }
+    }
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn a_download_is_bounded_and_hashed() {
+        let mut out = Vec::new();
+        assert_eq!(
+            fetch(&b"abc"[..], 3, &mut out).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(out, b"abc");
+        assert!(fetch(&b"abcd"[..], 3, &mut Vec::new()).is_err());
+    }
+
+    /// Set to a folder with the published archives to check them as well.
+    #[test]
+    #[ignore = "needs HITODE_COMPONENT_ARCHIVES, a folder with the real archives"]
+    fn published_archives_install() {
+        let folder = std::path::PathBuf::from(std::env::var("HITODE_COMPONENT_ARCHIVES").unwrap());
+        let data = temp_dir("published");
+        for component in COMPONENTS {
+            let Payload::Archive(package, digest) = component.payload else {
+                continue;
+            };
+            let source = folder.join(component.url.rsplit('/').next().unwrap());
+            let file = std::fs::File::open(&source).unwrap();
+            let actual = fetch(file, MAX_ARCHIVE_BYTES, std::io::sink()).unwrap();
+            assert_eq!(actual, digest, "{}", component.id);
+            let start = std::time::Instant::now();
+            component.import(&source, &data, &data).unwrap();
+            eprintln!("{}: {:?}", component.id, start.elapsed());
+            assert!(package.version(&data).is_some());
+        }
+        eprintln!("{:?}", components::installed(&data).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
     fn decompresses_multi_block_mszip_folder_over_32kib() {
-        let vc140 = component("vc140-mfc").unwrap();
+        let vc140 = dlls("vc140-mfc");
         let mut big_pe = fake_pe(0x014c);
         // Span two 32 KiB MSZIP blocks to exercise sliding-window carry-over.
         for i in 0..40_000u32 {

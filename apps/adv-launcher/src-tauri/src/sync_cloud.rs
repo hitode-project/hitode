@@ -3243,7 +3243,7 @@ pub fn push_after_game_exit(
             return;
         }
     };
-    let drive_c = crate::save_sets::drive_c_for(app);
+    let drive_c = crate::save_sets::drive_c_for(app, &game);
     let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
     let activity = app.state::<crate::game_storage::Activity>();
     let is_running = || activity.is_busy();
@@ -3429,7 +3429,6 @@ pub fn retry_pending_cloud_uploads(
         error: None,
     };
 
-    let drive_c = crate::save_sets::drive_c_for(app);
     let activity = app.state::<crate::game_storage::Activity>();
     let is_running = || activity.is_busy();
     let mut attempted = 0usize;
@@ -3448,6 +3447,7 @@ pub fn retry_pending_cloud_uploads(
             continue;
         };
         attempted += 1;
+        let drive_c = crate::save_sets::drive_c_for(app, &game);
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
         let res = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
             sync_game_over_cloud_with_transport(
@@ -3647,8 +3647,8 @@ pub async fn save_sync_game_cloud(
 ) -> Result<GameSyncReport, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let drive_c = crate::save_sets::drive_c_for(&app, &game);
     let app_clone = app.clone();
     let is_quick = quick.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
@@ -3681,8 +3681,8 @@ pub async fn save_sync_resolve_conflict_cloud(
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let drive_c = crate::save_sets::drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (dest, expected_gen) = {
@@ -3728,8 +3728,8 @@ pub async fn save_sync_resolve_compat_cloud(
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = crate::save_sets::drive_c_for(&app);
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let drive_c = crate::save_sets::drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (dest, expected_gen) = {

@@ -444,9 +444,9 @@ impl<'a> LiveRegistryIo<'a> {
         let mut options = adv_shell::Options::new(exe, self.game_data_dir.clone());
         options.codepage = Some(self.game.codepage);
         options.install_dir = self.game.program_files.clone();
-        crate::drive::apply(self.app, &mut options)?;
+        crate::drive::apply(self.app, &self.game_data_dir, &mut options)?;
         let app_data = self.app.path().app_data_dir().map_err(|e| e.to_string())?;
-        crate::distribution::prepare_in(&app_data)?;
+        crate::drive::prepare_wine(&app_data, options.wine.is_some(), None, None)?;
         Ok(options)
     }
 }
@@ -4143,11 +4143,13 @@ pub(crate) fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame,
         .ok_or_else(|| format!("game not found: {game_id}"))
 }
 
-pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
+/// Drive C: of the prefix `game` runs on.
+pub(crate) fn drive_c_for(app: &AppHandle, game: &LibraryGame) -> PathBuf {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-    if let Ok(drive) = crate::drive::drive(app) {
+    if let Ok(drive) = crate::drive::drive_of(app, crate::drive::on_win64(app, game)) {
         return drive;
     }
+    let _ = game;
     app.path()
         .app_data_dir()
         .map(|d| d.join("wine/drive_c"))
@@ -4456,8 +4458,8 @@ pub async fn save_set_switch(
 ) -> Reply<bool> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
@@ -4510,8 +4512,8 @@ pub async fn save_set_bind_launch_key(
 #[tauri::command]
 pub async fn game_launch_save_check(app: AppHandle, game_id: String) -> Reply<LaunchSaveCheck> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
         let exe_path = game.folder.join(&game.exe);
@@ -4531,8 +4533,8 @@ pub async fn save_backup_create(
 ) -> Reply<SaveRevisionSummary> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
@@ -4625,8 +4627,8 @@ pub async fn save_backup_restore(
 ) -> Reply<SaveRevisionSummary> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
@@ -5097,8 +5099,8 @@ pub async fn save_export_interactive(
 ) -> Reply<Option<ExportOutcome>> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let set_name = {
         let data_dir = data_dir.clone();
         let set_id = set_id.clone();
@@ -5218,7 +5220,6 @@ struct BatchExport {
 fn export_games_into(
     app: &AppHandle,
     data_dir: &Path,
-    drive_c: &Path,
     games: &[LibraryGame],
     dest_dir: &Path,
     raw_zip: bool,
@@ -5239,7 +5240,8 @@ fn export_games_into(
             suffix += 1;
         }
         let dest = dest_dir.join(&name);
-        let roots = build_roots(data_dir, drive_c, game);
+        let drive_c = drive_c_for(app, game);
+        let roots = build_roots(data_dir, &drive_c, game);
         match with_registry_io(app, data_dir, game, |reg_io| {
             export_save_set_core(game, None, &dest, raw_zip, &roots, reg_io)
         }) {
@@ -5264,7 +5266,6 @@ pub async fn save_export_batch(
     }
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let games: Vec<LibraryGame> = {
         let state = app.state::<Mutex<Library>>();
         let lib = state.lock().unwrap();
@@ -5291,7 +5292,7 @@ pub async fn save_export_batch(
         let dest_for_reveal = dest_dir.clone();
         let app_clone = app.clone();
         let batch = tauri::async_runtime::spawn_blocking(move || {
-            export_games_into(&app_clone, &data_dir, &drive_c, &games, &dest_dir, raw_zip)
+            export_games_into(&app_clone, &data_dir, &games, &dest_dir, raw_zip)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -5327,14 +5328,7 @@ pub async fn save_export_batch(
         let stage_for_work = stage_dir.clone();
         let app_clone = app.clone();
         let batch = tauri::async_runtime::spawn_blocking(move || {
-            export_games_into(
-                &app_clone,
-                &data_dir,
-                &drive_c,
-                &games,
-                &stage_for_work,
-                raw_zip,
-            )
+            export_games_into(&app_clone, &data_dir, &games, &stage_for_work, raw_zip)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -5407,8 +5401,8 @@ pub async fn save_pick_location(
     app: AppHandle,
     game_id: String,
 ) -> Reply<Option<ResolvedPickedLocation>> {
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
 
     #[cfg(desktop)]
     {
@@ -5452,8 +5446,8 @@ pub async fn save_export_package(
 ) -> Reply<u64> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
@@ -5486,8 +5480,8 @@ pub async fn save_import_preview(
     override_strip_prefix: Option<String>,
 ) -> Reply<ImportPlan> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
         let work_key = crate::metadata::Key::of(&game).map(crate::metadata::Key::into_string);
@@ -5535,8 +5529,8 @@ pub async fn save_import_execute(
 ) -> Reply<ImportResult> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
@@ -5570,8 +5564,8 @@ pub async fn save_tx_status(
 pub async fn save_tx_recover(app: AppHandle, game_id: String, action: RecoveryAction) -> Reply<()> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = lookup_game(&app, &game_id)?;
+    let drive_c = drive_c_for(&app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
@@ -5598,8 +5592,8 @@ pub(crate) async fn prepare_for_launch(
     exe_path: PathBuf,
 ) -> Result<(Option<String>, Option<String>), String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(app);
     let game = lookup_game(app, game_id)?;
+    let drive_c = drive_c_for(app, &game);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = saves::lock_profiles();
@@ -5636,10 +5630,10 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
     };
-    let drive_c = drive_c_for(app);
     let Ok(game) = lookup_game(app, game_id) else {
         return;
     };
+    let drive_c = drive_c_for(app, &game);
     let _guard = saves::lock_profiles();
     let outgoing_set_id = read_existing_game_sets(&data_dir, game_id).map(|i| i.active_set_id);
     let roots = build_roots(&data_dir, &drive_c, &game);
