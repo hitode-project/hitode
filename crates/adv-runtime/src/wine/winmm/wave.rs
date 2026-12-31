@@ -1,8 +1,39 @@
 use super::*;
+use adv_cpu::GuestMemExt;
 use adv_device::queue::{QueueBuffer, QueueHandle, Samples};
 use std::collections::BTreeMap;
 
 const DRVM_MAPPER_PREFERRED_GET: u32 = 0x2015;
+
+/// Fields of a WAVEHDR. Its data pointer comes first.
+struct Header {
+    size: u32,
+    length: u64,
+    flags: u64,
+    loops: u64,
+    next: u64,
+}
+impl Header {
+    fn of(env: &ServiceEnv<'_>) -> Self {
+        if env.is_64() {
+            Self {
+                size: 48,
+                length: 8,
+                flags: 24,
+                loops: 28,
+                next: 32,
+            }
+        } else {
+            Self {
+                size: 32,
+                length: 4,
+                flags: 16,
+                loops: 20,
+                next: 24,
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Format {
@@ -67,19 +98,41 @@ impl Format {
         }
     }
 }
+pub(super) fn read(env: &ServiceEnv<'_>, at: u64) -> Result<u32, String> {
+    env.mem().read_u32(at).map_err(|e| e.to_string())
+}
+pub(super) fn write(env: &mut ServiceEnv<'_>, at: u64, value: u32) -> Result<(), String> {
+    env.mem_mut()
+        .write_u32(at, value)
+        .map_err(|e| e.to_string())
+}
+fn read_pointer(env: &ServiceEnv<'_>, at: u64) -> Result<u64, String> {
+    env.mem().read_ptr(at).map_err(|e| e.to_string())
+}
+fn write_pointer(env: &mut ServiceEnv<'_>, at: u64, value: u64) -> Result<(), String> {
+    env.mem_mut()
+        .write_ptr(at, value)
+        .map_err(|e| e.to_string())
+}
+
+fn forward(env: &mut ServiceEnv<'_>, name: &str, args: Vec<u64>) -> ServiceOutcome {
+    original(env, name, args, |_, result| {
+        ServiceOutcome::Return(result.value())
+    })
+}
 struct Wave {
     format: Format,
     device: u32,
     callback: Callback,
     /// Headers written and not yet done, in play order.
-    headers: VecDeque<u32>,
+    headers: VecDeque<u64>,
     read_scratch: Vec<u8>,
     queue: QueueHandle,
     /// Headers the queue had no room for yet, in order.
     waiting: VecDeque<QueueBuffer>,
     /// Completions the mixer settled, as (position at the header's end,
     /// header), in order.
-    done: VecDeque<(u64, u32)>,
+    done: VecDeque<(u64, u64)>,
     /// The position when paused.
     paused: Option<u64>,
     volume: u32,
@@ -91,8 +144,8 @@ struct Wave {
 struct Mirrored {
     /// Its hand-over index in the queue.
     index: u64,
-    header: u32,
-    data: u32,
+    header: u64,
+    data: u64,
     frames: usize,
     samples: Samples,
     begin_loop: bool,
@@ -115,55 +168,69 @@ pub(super) struct Waves {
     devices: BTreeMap<u32, Wave>,
 }
 
-pub(super) fn call(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
+pub(super) fn call(env: &mut ServiceEnv<'_>, name: &str, args: Vec<u64>) -> ServiceOutcome {
     if name == "waveOutOpen" {
         let callback = args[3];
-        let flags = args[5];
+        let flags = args[5] as u32;
         return check_callback(env, callback, flags, Box::new(move |env| open(env, args)));
     }
     if name == "waveOutGetNumDevs" {
-        return Outcome::Return(1);
+        return ServiceOutcome::Return(1);
     }
     // The mapper's preferred device is the one device counted above.
-    if name == "waveOutMessage" && args[0] == u32::MAX && args[1] == DRVM_MAPPER_PREFERRED_GET {
+    if name == "waveOutMessage"
+        && args[0] as u32 == u32::MAX
+        && args[1] as u32 == DRVM_MAPPER_PREFERRED_GET
+    {
         if args[2] == 0 || args[3] == 0 {
-            return Outcome::Return(11); // MMSYSERR_INVALPARAM
+            return ServiceOutcome::Return(11); // MMSYSERR_INVALPARAM
         }
         return match write(env, args[2], 0).and_then(|()| write(env, args[3], 0)) {
-            Ok(()) => Outcome::Return(0),
-            Err(error) => Outcome::Fail(error),
+            Ok(()) => ServiceOutcome::Return(0),
+            Err(error) => ServiceOutcome::Fail(error),
         };
     }
     if name.contains("Pitch") || name.contains("PlaybackRate") {
-        return Outcome::Return(8);
+        return ServiceOutcome::Return(8);
     }
     if name.contains("DevCaps") || name == "waveOutMessage" {
         let mut args = args;
-        if let Some(wave) = env.ext.get::<Waves>().devices.get(&args[0]) {
+        if let Some(wave) = env.ext.get::<Waves>().devices.get(&(args[0] as u32)) {
             args[0] = if name == "waveOutMessage" {
                 0
             } else {
-                wave.device
+                wave.device.into()
             };
         }
         return forward(env, name, args);
     }
-    if !env.ext.get::<Waves>().devices.contains_key(&args[0]) {
+    if !env
+        .ext
+        .get::<Waves>()
+        .devices
+        .contains_key(&(args[0] as u32))
+    {
         return forward(env, name, args);
     }
     match result(env, name, &args) {
         Ok((value, Some(notice))) => deliver(env, notice, value),
-        Ok((value, None)) => Outcome::Return(value),
-        Err(error) => Outcome::Fail(error),
+        Ok((value, None)) => ServiceOutcome::Return(value),
+        Err(error) => ServiceOutcome::Fail(error),
     }
 }
-fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notice>), String> {
+fn result(
+    env: &mut ServiceEnv<'_>,
+    name: &str,
+    a: &[u64],
+) -> Result<(u32, Option<Notice>), String> {
     pump(env)?;
+    let layout = Header::of(env);
+    let handle = a[0] as u32;
     let audio = env.ext.get::<AudioControl>().clone();
     let time = now(env);
-    let id = source(env, a[0]);
+    let id = source(env, handle);
     let mut waves = std::mem::take(env.ext.get_mut::<Waves>());
-    let wave = waves.devices.get_mut(&a[0]).unwrap();
+    let wave = waves.devices.get_mut(&handle).unwrap();
     let result = match name {
         "waveOutClose" => {
             if !wave.headers.is_empty() {
@@ -171,7 +238,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             } else {
                 audio.remove_pcm(id);
                 let callback = wave.callback;
-                waves.devices.remove(&a[0]);
+                waves.devices.remove(&handle);
                 *env.ext.get_mut::<Waves>() = waves;
                 return Ok((
                     0,
@@ -184,10 +251,10 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             }
         }
         "waveOutPrepareHeader" | "waveOutUnprepareHeader" => {
-            if a[1] == 0 || a[2] < 32 {
+            if a[1] == 0 || (a[2] as u32) < layout.size {
                 11
             } else {
-                let flags = read(env, a[1] + 16)?;
+                let flags = read(env, a[1] + layout.flags)?;
                 if name == "waveOutUnprepareHeader" && flags & 16 != 0 {
                     33
                 } else {
@@ -200,30 +267,31 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                     } else {
                         flags & !2
                     };
-                    write(env, a[1] + 16, flags)?;
+                    write(env, a[1] + layout.flags, flags)?;
                     0
                 }
             }
         }
         "waveOutWrite" => {
-            let flags = read(env, a[1] + 16)?;
-            if read(env, a[1])? == 0 || flags & 2 == 0 {
+            let flags = read(env, a[1] + layout.flags)?;
+            if read_pointer(env, a[1])? == 0 || flags & 2 == 0 {
                 34
             } else if flags & 16 != 0 {
                 33
             } else {
-                let length = read(env, a[1] + 4)? / u32::from(wave.format.align)
+                let length = read(env, a[1] + layout.length)? / u32::from(wave.format.align)
                     * u32::from(wave.format.align);
                 let byte_len = length as usize;
                 wave.read_scratch.resize(byte_len, 0);
-                env.cpu
-                    .read(read(env, a[1])?, &mut wave.read_scratch[..byte_len])
+                let data = read_pointer(env, a[1])?;
+                env.mem()
+                    .read(data, &mut wave.read_scratch[..byte_len])
                     .map_err(|e| e.to_string())?;
                 if let Some(&last) = wave.headers.back() {
-                    write(env, last + 24, a[1])?;
+                    write_pointer(env, last + layout.next, a[1])?;
                 }
-                write(env, a[1] + 24, 0)?;
-                write(env, a[1] + 16, (flags | 16) & !1)?;
+                write_pointer(env, a[1] + layout.next, 0)?;
+                write(env, a[1] + layout.flags, (flags | 16) & !1)?;
                 // The whole header converts now, as it always has; the
                 // mixer plays it, and repeats loop groups, from here.
                 let mut samples = Vec::new();
@@ -234,7 +302,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                     a[1],
                     flags & 4 != 0,
                     flags & 8 != 0,
-                    read(env, a[1] + 20)?,
+                    read(env, a[1] + layout.loops)?,
                     time,
                 );
                 // The guest may rewrite the header in place as it plays,
@@ -242,7 +310,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                 wave.mirrored.push_back(Mirrored {
                     index: wave.queue.pushed() + wave.waiting.len() as u64,
                     header: a[1],
-                    data: read(env, a[1])?,
+                    data,
                     frames: byte_len / usize::from(wave.format.align),
                     samples: buffer.samples.clone(),
                     begin_loop: buffer.begin_loop,
@@ -286,9 +354,9 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             0
         }
         "waveOutGetPosition" => {
-            if a[1] == 0 || a[2] == 0 {
+            if a[1] == 0 || a[2] as u32 == 0 {
                 11
-            } else if a[2] < 12 {
+            } else if (a[2] as u32) < 12 {
                 1
             } else {
                 let frames = wave.paused.unwrap_or_else(|| wave.queue.frames(time));
@@ -325,16 +393,19 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             }
         }
         "waveOutSetVolume" => {
-            wave.volume = a[1];
-            audio.set_stereo_gain(id, gain(a[1]));
+            wave.volume = a[1] as u32;
+            audio.set_stereo_gain(id, gain(wave.volume));
             0
         }
         _ => 8,
     };
     *env.ext.get_mut::<Waves>() = waves;
     if name == "waveOutWrite" && result == 0 {
-        audio.sync_clock(env.sys.clock.now_us());
+        audio.sync_clock(env.services.clock.now_us());
         pump(env)?;
+    }
+    if matches!(name, "waveOutWrite" | "waveOutRestart") && result == 0 {
+        wake_worker(env);
     }
     Ok((result, None))
 }
@@ -344,16 +415,14 @@ fn gain(volume: u32) -> [f32; 2] {
         (volume >> 16) as f32 / 65535.0,
     ]
 }
-fn complete(env: &mut Env<'_>, callback: Callback, at: u32) -> Result<(), String> {
+fn complete(env: &mut ServiceEnv<'_>, callback: Callback, at: u64) -> Result<(), String> {
     if at == 0 {
         return Ok(());
     }
-    let flags = read(env, at + 16)?;
-    write(env, at + 16, (flags | 1) & !16)?;
+    let at_flags = at + Header::of(env).flags;
+    let flags = read(env, at_flags)?;
+    write(env, at_flags, (flags | 1) & !16)?;
     env.ext.get_mut::<Stats>().wave_completed += 1;
-    if env.sys.contexts.iter().all(|c| !c.is_ready()) {
-        env.ext.get_mut::<Stats>().wave_completed_while_blocked += 1;
-    }
     notify(
         env,
         Notice {
@@ -364,12 +433,14 @@ fn complete(env: &mut Env<'_>, callback: Callback, at: u32) -> Result<(), String
     )
 }
 
-pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
+/// Settle what the mixer played. The result is when to do so again, on the
+/// guest's clock.
+pub(super) fn pump(env: &mut ServiceEnv<'_>) -> Result<Option<u64>, String> {
     let audio = env.ext.get::<AudioControl>().clone();
     let now = now(env);
-    let guest = env.sys.clock.now_us();
+    let guest = env.services.clock.now_us();
     let mut waves = std::mem::take(env.ext.get_mut::<Waves>());
-    for event in audio.take_queue_events(env.sys.pid) {
+    for event in audio.take_queue_events(env.services.pid) {
         if let adv_device::AudioEvent::Done {
             source,
             epoch,
@@ -412,7 +483,7 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
 /// Once the mixer asks, read the next 30 ms it will play from the headers'
 /// memory again, following loop groups back to their start, so an in-place
 /// rewrite sounds within about that lead.
-fn refresh(env: &mut Env<'_>, wave: &mut Wave) -> Result<(), String> {
+fn refresh(env: &mut ServiceEnv<'_>, wave: &mut Wave) -> Result<(), String> {
     let Some(mirror) = wave.queue.state.mirrored() else {
         return Ok(());
     };
@@ -437,9 +508,9 @@ fn refresh(env: &mut Env<'_>, wave: &mut Wave) -> Result<(), String> {
         let frames = mirrored.frames.saturating_sub(offset).min(left);
         if frames != 0 {
             wave.read_scratch.resize(frames * align, 0);
-            env.cpu
+            env.mem()
                 .read(
-                    mirrored.data + (offset * align) as u32,
+                    mirrored.data + (offset * align) as u64,
                     &mut wave.read_scratch,
                 )
                 .map_err(|e| e.to_string())?;
@@ -469,12 +540,16 @@ fn refresh(env: &mut Env<'_>, wave: &mut Wave) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], looping: bool) -> u32 {
+pub(super) fn play_sound(
+    env: &mut ServiceEnv<'_>,
+    format: Format,
+    bytes: &[u8],
+    looping: bool,
+) -> u32 {
     let waves = env.ext.get_mut::<Waves>();
     waves.next += 1;
     let handle = 0x6000_0000 | waves.next;
     let callback = Callback {
-        image: image(env),
         handle,
         target: 0,
         instance: 0,
@@ -517,51 +592,50 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
     env.ext.get_mut::<Stats>().wave_headers += 1;
     handle
 }
-pub(super) fn sound_finished(env: &Env<'_>, handle: u32) -> bool {
-    env.ext
-        .get::<Waves>()
+pub(super) fn sound_finished(ext: &Ext, handle: u32) -> bool {
+    ext.get::<Waves>()
         .devices
         .get(&handle)
         .is_none_or(|w| w.headers.is_empty())
 }
-pub(super) fn discard_sound(env: &mut Env<'_>, handle: u32) {
+pub(super) fn discard_sound(env: &mut ServiceEnv<'_>, handle: u32) {
     env.ext.get_mut::<Waves>().devices.remove(&handle);
     env.ext
         .get::<AudioControl>()
         .remove_pcm(source(env, handle));
 }
 
-fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
+fn open(env: &mut ServiceEnv<'_>, args: Vec<u64>) -> ServiceOutcome {
     let mut bytes = [0; 40];
-    if env.cpu.read(args[2], &mut bytes[..16]).is_err() {
-        return Outcome::Return(11);
+    if env.mem().read(args[2], &mut bytes[..16]).is_err() {
+        return ServiceOutcome::Return(11);
     }
     if u16::from_le_bytes([bytes[0], bytes[1]]) == 0xfffe
-        && env.cpu.read(args[2], &mut bytes).is_err()
+        && env.mem().read(args[2], &mut bytes).is_err()
     {
-        return Outcome::Return(11);
+        return ServiceOutcome::Return(11);
     }
     let Some(format) = Format::parse(&bytes) else {
         return forward(env, "waveOutOpen", args);
     };
-    if !matches!(args[1], 0 | 0xffff | u32::MAX) {
-        return Outcome::Return(2);
+    let device = args[1] as u32;
+    if !matches!(device, 0 | 0xffff | u32::MAX) {
+        return ServiceOutcome::Return(2);
     }
     if args[5] & 1 != 0 {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     if args[0] == 0 {
-        return Outcome::Return(11);
+        return ServiceOutcome::Return(11);
     }
     let waves = env.ext.get_mut::<Waves>();
     waves.next += 1;
     let handle = 0x6000_0000 | waves.next;
     let callback = Callback {
-        image: image(env),
         handle,
         target: args[3],
         instance: args[4],
-        flags: args[5] & 0x70000,
+        flags: args[5] as u32 & 0x70000,
     };
     let source = source(env, handle);
     let queue = match env.ext.get::<AudioControl>().add_queue(
@@ -571,7 +645,7 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
         [1.0; 2],
     ) {
         Ok(queue) => queue,
-        Err(_) => return Outcome::Return(7), // MMSYSERR_NOMEM
+        Err(_) => return ServiceOutcome::Return(7), // MMSYSERR_NOMEM
     };
     // The pump runs at least every 10 ms while headers are out, within
     // half the 30 ms refresh lead, so a refresh needs no wake of its own.
@@ -580,7 +654,7 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
         handle,
         Wave {
             format,
-            device: if args[1] == 0 { 0 } else { u32::MAX },
+            device: if device == 0 { 0 } else { u32::MAX },
             callback,
             headers: VecDeque::new(),
             read_scratch: Vec::new(),
@@ -592,8 +666,8 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
             mirrored: VecDeque::new(),
         },
     );
-    if let Err(error) = write(env, args[0], handle) {
-        return Outcome::Fail(error);
+    if let Err(error) = write_pointer(env, args[0], handle.into()) {
+        return ServiceOutcome::Fail(error);
     }
     start_worker(
         env,
@@ -605,6 +679,6 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
     )
 }
 
-pub(super) fn is_native(env: &Env<'_>, handle: u32) -> bool {
-    env.ext.get::<Waves>().devices.contains_key(&handle)
+pub(super) fn is_native(ext: &Ext, handle: u32) -> bool {
+    ext.get::<Waves>().devices.contains_key(&handle)
 }

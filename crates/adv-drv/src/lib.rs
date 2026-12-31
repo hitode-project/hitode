@@ -232,7 +232,8 @@ pub(crate) fn adapt_service_outcome(env: &Env<'_>, outcome: ServiceOutcome) -> O
                         .contexts
                         .get(env.context as usize)
                         .map_or(0, |c| u64::from(c.teb)),
-                    result: u64::from(resume.value()),
+                    // A wake returns no value.
+                    result: 0,
                 };
                 run_service_frame(env, frame, move |senv| then(senv, resume))
             }),

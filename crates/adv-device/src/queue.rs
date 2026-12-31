@@ -35,7 +35,7 @@ pub type Samples = Arc<[AtomicU32]>;
 pub struct QueueBuffer {
     pub samples: Samples,
     /// Returned in the buffer's completion.
-    pub tag: u32,
+    pub tag: u64,
     /// Starts a loop group that plays `loops` passes.
     pub begin_loop: bool,
     /// Ends the current loop group.
@@ -51,7 +51,7 @@ pub struct QueueBuffer {
 impl QueueBuffer {
     pub fn new(
         samples: Vec<f32>,
-        tag: u32,
+        tag: u64,
         begin_loop: bool,
         end_loop: bool,
         loops: u32,
@@ -174,7 +174,7 @@ pub struct QueueHandle {
     capacity: (usize, usize),
 }
 /// A queue's buffers, and the completions settled and not yet sent.
-type Storage = (VecDeque<QueueBuffer>, VecDeque<(u64, u32)>);
+type Storage = (VecDeque<QueueBuffer>, VecDeque<(u64, u64)>);
 impl QueueHandle {
     /// Hand `buffer` to the mixer; a full SPSC returns it to retry later.
     pub fn push(&mut self, mut buffer: QueueBuffer) -> Result<(), QueueBuffer> {
@@ -246,7 +246,7 @@ struct Reader {
     announced: usize,
     known: u64,
     /// Completions as (position at the buffer's end, tag), in play order.
-    done: VecDeque<(u64, u32)>,
+    done: VecDeque<(u64, u64)>,
 }
 impl Reader {
     /// Move to the larger storage the execution thread prepared, if any.
@@ -857,7 +857,7 @@ impl QueueVoice {
     }
     /// Send the completions settled so far, each with the position at the
     /// end of its buffer. A full event queue keeps the rest for later.
-    pub(crate) fn completions(&mut self, mut send: impl FnMut(u64, u32, u64) -> bool) {
+    pub(crate) fn completions(&mut self, mut send: impl FnMut(u64, u64, u64) -> bool) {
         while let Some(&(end, tag)) = self.reader.done.front() {
             if !send(self.reader.epoch, tag, end) {
                 return;
@@ -876,7 +876,7 @@ mod tests {
         let samples = (first..first + frames)
             .flat_map(|frame| [frame as f32, frame as f32])
             .collect();
-        QueueBuffer::new(samples, first, false, false, 0, 0)
+        QueueBuffer::new(samples, first.into(), false, false, 0, 0)
     }
     fn render(voice: &mut QueueVoice, retired: &mut Producer<Retired>, frames: usize) -> Vec<f32> {
         let mut out = vec![0.0; frames * 2];
@@ -1030,7 +1030,7 @@ mod tests {
 
     /// Renders and publishes one 10 ms chunk at 48 kHz presented at `pts`,
     /// returning the completions it sent as (tag, end position).
-    fn chunk(voice: &mut QueueVoice, retired: &mut Producer<Retired>, pts: f64) -> Vec<(u32, u64)> {
+    fn chunk(voice: &mut QueueVoice, retired: &mut Producer<Retired>, pts: f64) -> Vec<(u64, u64)> {
         let step = 1_000_000.0 / 48_000.0;
         let (was, start) = (voice.advancing(), voice.phase_q32());
         let mut out = vec![0.0; 480 * 2];

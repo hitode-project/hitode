@@ -14,6 +14,7 @@ mod ogg;
 mod readahead;
 mod rows;
 mod run_ahead;
+pub mod service;
 mod theora;
 pub mod theora64;
 pub mod vorbisfile;

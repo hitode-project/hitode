@@ -136,7 +136,7 @@ pub enum AudioEvent {
     Done {
         source: u64,
         epoch: u64,
-        tag: u32,
+        tag: u64,
         /// Source frames of the epoch at the buffer's end.
         frames: u64,
     },
@@ -3275,7 +3275,7 @@ mod tests {
                                 event,
                                 due_us,
                                 ..
-                            } => (source, generation, event, due_us),
+                            } => (source, generation, event.into(), due_us),
                             AudioEvent::Released { source } => (source, 0, 0, 0),
                             AudioEvent::Done {
                                 source,

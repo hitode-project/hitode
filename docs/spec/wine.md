@@ -825,6 +825,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 After the queue ran dry, the position MUST count from when the next header was written, as Windows counts frames its engine took. A header MUST complete once the position passes its end, and a pause MUST hold the position it reported.
 An in-place rewrite of a queued header MUST sound from 30 ms past where the mixer reads, as winmm reads headers while playing.
 MCI waveaudio MUST report the position its wave output has played, and a stopped play MUST resume there.
+AMD64 processes MUST use the same queues with the 64-bit `WAVEHDR`. There a guest worker, started with the first device, completes and refreshes headers.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 
@@ -844,6 +845,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 
 **Rule**: The WinMM images MUST retain Wine 11 export names and ordinals. The time, mme and misc API-set contracts MUST resolve to `winmmbase.dll` for application-local WinMM imports. A contract's last version number MUST NOT affect that resolution.
 Native forwarding MUST bind imports through the entering image, and callbacks MUST retain that image across guest-thread dispatch. `winmmbase.dll!OpenDriver` MUST delegate to the original Wine module.
+The AMD64 `winmm.dll` MUST answer wave output, `timeGetTime`, `OpenDriver` and mixer calls about native wave handles. Its other exports MUST be forwarders to the original module.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.
 

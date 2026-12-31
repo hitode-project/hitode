@@ -505,7 +505,14 @@ impl Host {
         )?;
         process.name_unix_table(drivers.audio.name(), drivers.audio_table);
         process.name_unix_table(super::super::bcrypt::MODULE, fronts64::BCRYPT_UNIXLIB);
-        let images = [drivers.user, drivers.audio].into_iter();
+        let system = drive.join("windows/system32");
+        let winmm = super::super::winmm::win64::install(
+            &mut machine.vm,
+            &mut services.ext,
+            &fronts.modules,
+            &system,
+        )?;
+        let images = [drivers.user, drivers.audio, winmm].into_iter();
         #[cfg(feature = "gpu")]
         let images = images.chain(if graphics || frames.is_some() {
             services.ext.insert(adv_dx::vulkan::Windows {
@@ -521,7 +528,7 @@ impl Host {
         });
         for image in images {
             // The i386 builtin installer targets syswow64 on this drive.
-            let path = drive.join("windows/system32").join(image.name());
+            let path = system.join(image.name());
             let mut bytes = image.bytes().to_vec();
             let signature = b"Wine builtin DLL\0";
             bytes[0x40..0x40 + signature.len()].copy_from_slice(signature);

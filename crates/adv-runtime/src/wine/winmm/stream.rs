@@ -132,67 +132,11 @@ pub(super) fn call(env: &mut Env<'_>, name: &str, a: Vec<u32>) -> Outcome {
             Ok(id) => id,
             Err(e) => return Outcome::Fail(e),
         };
-        let open = match imported(env, ORIGINAL, "midiOutOpen") {
-            Ok(i) => i,
-            Err(e) => return Outcome::Fail(e),
-        };
-        return check_callback(
-            env,
-            a[3],
-            a[5],
-            Box::new(move |env| {
-                open.call(env, [a[0], device, 0, 0, 0], move |env, result| {
-                    if result.value() != 0 {
-                        return Outcome::Return(result.value());
-                    }
-                    let handle = match read(env, a[0]) {
-                        Ok(h) => h,
-                        Err(e) => return Outcome::Fail(e),
-                    };
-                    let callback = Callback {
-                        image: image(env),
-                        target: a[3],
-                        instance: a[4],
-                        flags: a[5] & 0x70000,
-                        handle,
-                    };
-                    let now = env.sys.clock.now_us();
-                    let id = (1..u32::MAX)
-                        .find(|id| {
-                            env.ext
-                                .get::<Streams>()
-                                .devices
-                                .values()
-                                .all(|s| s.id != *id)
-                        })
-                        .unwrap();
-                    env.ext.get_mut::<Streams>().devices.insert(
-                        handle,
-                        Stream {
-                            callback,
-                            id,
-                            division: 24,
-                            paused: Some(now),
-                            origin: now,
-                            pulses: 0,
-                            position_us: 0,
-                            headers: VecDeque::new(),
-                            guest: Walk::new(now, 500000),
-                            ahead: None,
-                            visible: VecDeque::new(),
-                        },
-                    );
-                    start_worker(
-                        env,
-                        Notice {
-                            callback,
-                            message: 0x3c7,
-                            param: 0,
-                        },
-                    )
-                })
-            }),
-        );
+        let (callback, flags) = (a[3].into(), a[5]);
+        return shared(env, |env| {
+            let then = Box::new(move |env: &mut ServiceEnv<'_>| open(env, a, device));
+            check_callback(env, callback, flags, then)
+        });
     }
     if !env.ext.get::<Streams>().devices.contains_key(&a[0]) {
         return Outcome::Return(5);
@@ -203,15 +147,12 @@ pub(super) fn call(env: &mut Env<'_>, name: &str, a: Vec<u32>) -> Outcome {
                 let stream = env.ext.get_mut::<Streams>().devices.remove(&a[0]).unwrap();
                 match imported(env, ORIGINAL, "midiOutClose") {
                     Ok(close) => close.call(env, [a[0]], move |env, result| {
-                        deliver(
-                            env,
-                            Notice {
-                                callback: stream.callback,
-                                message: 0x3c8,
-                                param: 0,
-                            },
-                            result.value(),
-                        )
+                        let notice = Notice {
+                            callback: stream.callback,
+                            message: 0x3c8,
+                            param: 0,
+                        };
+                        shared(env, |env| deliver(env, notice, result.value()))
                     }),
                     Err(e) => Outcome::Fail(e),
                 }
@@ -222,17 +163,68 @@ pub(super) fn call(env: &mut Env<'_>, name: &str, a: Vec<u32>) -> Outcome {
         Err(e) => Outcome::Fail(e),
     }
 }
+fn open(env: &mut ServiceEnv<'_>, a: Vec<u32>, device: u32) -> ServiceOutcome {
+    let args = [a[0], device, 0, 0, 0].map(u64::from).to_vec();
+    original(env, "midiOutOpen", args, move |env, result| {
+        if result.value() != 0 {
+            return ServiceOutcome::Return(result.value());
+        }
+        let handle = match wave::read(env, a[0].into()) {
+            Ok(handle) => handle,
+            Err(error) => return ServiceOutcome::Fail(error),
+        };
+        let callback = Callback {
+            target: a[3].into(),
+            instance: a[4].into(),
+            flags: a[5] & 0x70000,
+            handle,
+        };
+        let now = env.services.clock.now_us();
+        let streams = &mut env.ext.get_mut::<Streams>().devices;
+        let id = (1..u32::MAX)
+            .find(|id| streams.values().all(|s| s.id != *id))
+            .unwrap();
+        streams.insert(
+            handle,
+            Stream {
+                callback,
+                id,
+                division: 24,
+                paused: Some(now),
+                origin: now,
+                pulses: 0,
+                position_us: 0,
+                headers: VecDeque::new(),
+                guest: Walk::new(now, 500000),
+                ahead: None,
+                visible: VecDeque::new(),
+            },
+        );
+        start_worker(
+            env,
+            Notice {
+                callback,
+                message: 0x3c7,
+                param: 0,
+            },
+        )
+    })
+}
+
+/// Queue a callback of a stream, which only i386 processes have here.
+fn notify(env: &mut Env<'_>, callback: Callback, message: u32, header: u32) -> Result<(), String> {
+    let notice = Notice {
+        callback,
+        message,
+        param: header.into(),
+    };
+    env.with_service_env(|env| super::notify(env, notice))?;
+    signal_events(env)
+}
 fn finish(env: &mut Env<'_>, callback: Callback, header: u32) -> Result<(), String> {
     write(env, header + 16, (read(env, header + 16)? | 1) & !4)?;
     env.ext.get_mut::<Stats>().stream_headers += 1;
-    notify(
-        env,
-        Notice {
-            callback,
-            message: 0x3c9,
-            param: header,
-        },
-    )
+    notify(env, callback, 0x3c9, header)
 }
 fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<u32, String> {
     pump(env)?;
@@ -443,14 +435,7 @@ fn run(env: &mut Env<'_>, stream: &mut Stream, time: u64) -> Result<Option<u64>,
                 if event & 0x4000_0000 != 0 {
                     let header = stream.headers[0].at;
                     write(env, header + 28, stream.guest.offset)?;
-                    notify(
-                        env,
-                        Notice {
-                            callback: stream.callback,
-                            message: 0x3ca,
-                            param: header,
-                        },
-                    )?;
+                    notify(env, stream.callback, 0x3ca, header)?;
                 }
                 stream.guest.advance(event);
                 if !queued && stream.ahead.is_some() {

@@ -62,7 +62,8 @@ impl Stubs {
 }
 
 impl ModuleImage64 {
-    /// Write entries for `exports` and, as DllMain, for `entry`. The input
+    /// Write entries for `exports` and, as DllMain, for `entry`. A forwarder
+    /// without a name has only its ordinal. The input
     /// import modules declare names and ordinals; their `iat_rva` fields are
     /// ignored.
     pub fn build(
@@ -96,7 +97,7 @@ impl ModuleImage64 {
             })
             .collect();
         pe_exports.extend(forwarders.iter().map(|forwarder| adv_pe::Export {
-            name: Some(forwarder.name.into()),
+            name: (!forwarder.name.is_empty()).then(|| forwarder.name.into()),
             ordinal: forwarder.ordinal,
             target: ExportTarget::Forwarder(forwarder.target.into()),
         }));
