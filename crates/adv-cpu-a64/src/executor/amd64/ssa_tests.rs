@@ -28,7 +28,7 @@ const CODE: u64 = 0x1_4000_0000;
 /// Side exits land here, one instruction slot apart.
 const OUT: u64 = CODE + 0x2000;
 /// Guest data in the native memory's aperture, which starts here too.
-const DATA: Range<u64> = 0x2_4000_0000..0x2_4001_0000;
+pub(super) const DATA: Range<u64> = 0x2_4000_0000..0x2_4001_0000;
 const STATUS: u32 = 0x8d5;
 const LEASED: Amd64Config = Amd64Config { recoverable: false };
 const RECOVERABLE: Amd64Config = Amd64Config { recoverable: true };
@@ -58,22 +58,22 @@ fn holds(cc: usize, flags: u64) -> bool {
     positive == (cc & 1 == 0)
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() >> 16) as usize % n
     }
 
     /// Mostly values at the edges of the operand sizes.
-    fn value(&mut self) -> u64 {
+    pub(super) fn value(&mut self) -> u64 {
         const EDGES: [u64; 8] = [
             0,
             1,
@@ -232,19 +232,19 @@ impl Build {
     }
 }
 
-struct Native {
+pub(super) struct Native {
     cache: CodeCache,
 }
 
 impl Native {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         execution_thread();
         Self {
-            cache: CodeCache::new(4 << 20).unwrap(),
+            cache: CodeCache::new(32 << 20).unwrap(),
         }
     }
 
-    fn place(&mut self, f: &Func) -> usize {
+    pub(super) fn place(&mut self, f: &Func) -> usize {
         let words = ssa::compile(f, HostFeatures::get()).expect("an admitted form");
         self.append(&words)
     }
@@ -264,7 +264,7 @@ impl Native {
 }
 
 /// Native memory whose data the direct view reaches at a nonzero base.
-fn data(r: &mut Random) -> SparseMemory {
+pub(super) fn data(r: &mut Random) -> SparseMemory {
     let len = DATA.end - DATA.start;
     let mut memory = SparseMemory::with_aperture(64, GuestVa(DATA.start), 1 << 20).unwrap();
     memory.map_zeroed(DATA.start, len, Prot::RW.into()).unwrap();
@@ -273,14 +273,14 @@ fn data(r: &mut Random) -> SparseMemory {
     memory
 }
 
-fn bytes(memory: &SparseMemory) -> Vec<u8> {
+pub(super) fn bytes(memory: &SparseMemory) -> Vec<u8> {
     let mut bytes = vec![0; (DATA.end - DATA.start) as usize];
     memory.read(DATA.start, &mut bytes).unwrap();
     bytes
 }
 
 /// Runs a form under a lease of all the data.
-fn run_leased(
+pub(super) fn run_leased(
     root: usize,
     memory: &mut SparseMemory,
     state: &mut Amd64State,

@@ -193,6 +193,11 @@ fn supported(i: &Instruction) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn decode(bytes: &[u8], ip: u64) -> Instruction {
+    Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode()
+}
+
 pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
     let mut rip = start;
     let mut insns = Vec::new();

@@ -41,6 +41,8 @@ mod shadow;
 #[cfg_attr(not(test), allow(dead_code))]
 mod ssa;
 #[cfg(all(native, test))]
+mod ssa_front_tests;
+#[cfg(all(native, test))]
 mod ssa_tests;
 #[cfg(native)]
 mod store;
