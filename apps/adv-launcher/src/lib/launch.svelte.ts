@@ -33,7 +33,7 @@ import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
 import { isCancelled, network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
-import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist";
+import { missingRuntimeComponent, needsRestart } from "./redist";
 import { checkLaunchSaves } from "./saves.svelte";
 import {
   cloudSync,
@@ -248,8 +248,8 @@ class Runs {
           reason: exitReason(event, issue.situation),
           ...(archive ? { archive } : {}),
         };
-        const component = "error" in event ? missingRuntimeComponent(event.error) : null;
-        if (component) problem.recovery = component;
+        const recovery = "error" in event ? componentRecovery(event.error) : null;
+        if (recovery) problem.recovery = recovery;
         else if (!archive && issue.situation === "no_start") problem.recovery = "registry";
         nav.replace(problemRoute(id, problem));
         return;
@@ -282,13 +282,13 @@ function exitReason(event: GameFinished, situation: LaunchProblem["situation"]):
 
 /** Words a host launch error that names its cause for the player. */
 function launchError(message: string): string {
+  const component = missingRuntimeComponent(message);
+  if (component?.id === "wine-mono") return t("这个程序需要 .NET 运行时（Wine Mono）");
+  if (component?.id === "wine-x64") return t("这个程序需要 64 位运行环境");
+  if (component) return t("需要 {0} 运行库（缺少 {1}）", component.name, component.dll ?? "");
   const missing = /^missing_dll:(.+)$/.exec(message);
-  if (missing?.[1]) {
-    const component = componentForDll(missing[1]);
-    if (component) return t("需要 {0} 运行库（缺少 {1}）", component.name, component.dll);
-    if (isDotnetRuntimeDll(missing[1])) return t(MISSING_DOTNET);
-    return t(MISSING_DLL, missing[1]);
-  }
+  if (missing?.[1]) return t(MISSING_DLL, missing[1]);
+  if (needsRestart(message)) return t("需要重新打开 Hitode 才能切换运行环境");
   if (message.includes("no 4 GiB-aligned guest window")) {
     return explainJit(jit.status?.increasedMemoryLimit ? "noGuestWindowExtended" : "noGuestWindow");
   }
@@ -296,7 +296,11 @@ function launchError(message: string): string {
 }
 
 const MISSING_DLL = "缺少 {0}：这是 Hitode 不提供的 Windows 组件。如果这个程序是启动器或正版验证程序，请改为启动游戏本体。";
-const MISSING_DOTNET = "需要 .NET 运行时（Wine Mono）：Hitode 不内置 .NET 组件。如果这个程序是启动器，请改为直接启动游戏本体。";
+
+/** What the player can do about an error of the runtime components. */
+function componentRecovery(message: string): LaunchRecovery | null {
+  return missingRuntimeComponent(message) ?? (needsRestart(message) ? "restart" : null);
+}
 
 /**
  * Returns true for cloud sync errors caused by broken credentials, wrong
@@ -507,7 +511,7 @@ export class LaunchFlow {
             const missing = message === "launch_missing_file";
             this.#blocked(t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"), missing ? "missing" : "access");
           }
-        } else this.#blocked(launchError(message), missingRuntimeComponent(message) ?? "registry");
+        } else this.#blocked(launchError(message), componentRecovery(message) ?? "registry");
       },
     );
   }

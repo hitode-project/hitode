@@ -12,8 +12,9 @@ mod frontend;
 #[cfg(target_os = "android")]
 pub use adv_device::android_asset;
 pub use arch::{
-    GuestArch, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute, WIN64_DIST_MANIFEST_PATH,
-    check_win64_wine_dist, inspect_pe_bytes, inspect_pe_file, route_target,
+    GuestArch, MISSING_WINE_X64, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute,
+    WIN64_DIST_MANIFEST_PATH, check_win64_wine_dist, inspect_pe_bytes, inspect_pe_file,
+    route_target,
 };
 pub use code_cache::{
     CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,
@@ -356,7 +357,7 @@ pub struct Options {
     row_workers: Option<usize>,
     row_batching: bool,
     /// The game; none when only a program such as a disc's setup runs.
-    exe: Option<PathBuf>,
+    pub exe: Option<PathBuf>,
     /// The command line after the game executable when it starts normally.
     pub main_arguments: String,
     /// Started instead of the game.
@@ -381,6 +382,8 @@ pub struct Options {
     pub wine_prefix: Option<PathBuf>,
     /// Where the prefix keeps drive C:, when not inside it.
     pub wine_drive: Option<PathBuf>,
+    /// A Wine Mono package, or a folder of them, that .NET programs run on.
+    pub mono_dir: Option<PathBuf>,
     compile_strategy: CompileStrategy,
     region_linking: bool,
     async_compilation: bool,
@@ -667,6 +670,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --headless-gpu         opt in to a GPU frontend without a window\n\
   --wine DIST             the Wine userland in DIST (required; unified Win64+WoW64 for AMD64)\n\
   --wine-prefix PATH      the Wine prefix games share (default: beside the data dir)\n\
+  --mono-dir PATH         a Wine Mono package, or a folder of wine-mono-* packages\n\
   --d3d9-sm3             opt in to the SM3 capability milestone (default: off)\n\
   --d3d9-shader-cache PATH opt in to a bounded local WGSL disk cache\n\
   --width N --height N    initial guest canvas (default: 640 x 480)\n\
@@ -735,6 +739,7 @@ impl Options {
             wine: None,
             wine_prefix: None,
             wine_drive: None,
+            mono_dir: None,
             compile_strategy: CompileStrategy::Fast,
             region_linking: true,
             async_compilation: true,
@@ -851,6 +856,10 @@ impl Options {
                     options.wine = Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
                 }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
+                "--mono-dir" => {
+                    options.mono_dir =
+                        Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
+                }
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
                 "--no-time-skip" => options.time_skip = false,
                 "--backend" => {
@@ -1856,6 +1865,9 @@ fn report_failures_are_classified_without_host_text() {
             Some("0x8664".into()),
         )
     );
+    let wide_child =
+        report_failure(Some(&arch::wide_child_error()), None, None, None, minute).unwrap();
+    assert_eq!(wide_child.op.as_deref(), Some("wine_dist_missing_win64"));
     let amd64_unix = report_failure(
         Some("AMD64 (PE32+) executable (arch=amd64, format=PE32+, machine=0x8664, magic=0x020b) requires lib/wine/x86_64-unix modules in this unified Win64+WoW64 Wine distribution (missing win32u.so required by share/hitode/win64-dist.json)"),
         None,

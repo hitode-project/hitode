@@ -1062,16 +1062,29 @@ impl JsonParser<'_> {
     }
 }
 
+/// What an error starts with when only the optional Win64 layer is missing, so
+/// a launcher can offer to install it. A description follows.
+pub const MISSING_WINE_X64: &str = "missing_component:wine-x64: ";
+
+/// A program whose width only the server learned is a 64-bit one, on an
+/// i386-only distribution: a guest path, or what a 32-bit program started.
+#[cfg(any(host_view, test))]
+pub(crate) fn wide_child_error() -> String {
+    format!(
+        "{MISSING_WINE_X64}the session started an AMD64 (PE32+) executable, which requires a unified Win64+WoW64 Wine distribution (this Wine distribution is i386-only)"
+    )
+}
+
 /// Path-free diagnostic error explaining that PE32+ launch requires a unified
 /// Win64+WoW64 Wine distribution.
 pub(crate) fn win64_dist_error(meta: &PeMetadata, i386_only: bool) -> String {
-    let suffix = if i386_only {
-        " (this Wine distribution is i386-only)"
+    let (prefix, suffix) = if i386_only {
+        (MISSING_WINE_X64, " (this Wine distribution is i386-only)")
     } else {
-        ""
+        ("", "")
     };
     format!(
-        "AMD64 (PE32+) executable ({}) requires a unified Win64+WoW64 Wine distribution with both lib/wine/x86_64-windows and lib/wine/i386-windows modules{suffix}",
+        "{prefix}AMD64 (PE32+) executable ({}) requires a unified Win64+WoW64 Wine distribution with both lib/wine/x86_64-windows and lib/wine/i386-windows modules{suffix}",
         meta.diagnostic_summary()
     )
 }
@@ -1252,6 +1265,7 @@ mod tests {
                 assert!(msg.contains("0x020b"), "{msg}");
                 assert!(msg.contains("unified Win64+WoW64"), "{msg}");
                 assert!(!msg.contains("i386-only"), "{msg}");
+                assert!(!msg.contains(MISSING_WINE_X64), "{msg}");
                 assert!(!msg.contains(&amd64_path.display().to_string()), "{msg}");
                 assert!(!msg.contains(&empty_dist.display().to_string()), "{msg}");
 
@@ -1261,6 +1275,8 @@ mod tests {
                 let i386_msg = check_win64_wine_dist(&i386_dist, &meta).unwrap_err();
                 assert!(i386_msg.contains("unified Win64+WoW64"), "{i386_msg}");
                 assert!(i386_msg.contains("i386-only"), "{i386_msg}");
+                assert!(i386_msg.starts_with(MISSING_WINE_X64), "{i386_msg}");
+                assert!(wide_child_error().starts_with(MISSING_WINE_X64));
                 assert!(
                     !i386_msg.contains(&i386_dist.display().to_string()),
                     "{i386_msg}"

@@ -678,7 +678,7 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 ### WINE-SES-9 Mounted file ownership
 
 **Rule**: Wine sessions MUST apply disc image mounts and installation-directory mappings before process startup. Files, directories, sections, children, and volume queries MUST retain the same mounted backing. Reused prefixes MUST NOT retain removed host mappings.
-Both loaders MUST see the same read-only Wine Mono runtime at `C:\windows\mono\mono-2.0` when installed there or supplied under `share/wine/mono` in the distribution. The session MUST NOT copy the runtime into the prefix or require it for native programs.
+Both loaders MUST see the same read-only Wine Mono runtime at `C:\windows\mono\mono-2.0`. It is the one the host chose, else the one installed there, else the newest under `share/wine/mono` in the distribution. The session MUST NOT copy the runtime into the prefix or require it for native programs.
 **Verification**: Test
 
 ### WINE-SES-11 Registry restoration

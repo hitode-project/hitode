@@ -7,37 +7,99 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use crate::redist::{components, win64};
 use tauri::{AppHandle, Manager};
 
-fn prefix(app: &AppHandle) -> tauri::Result<PathBuf> {
-    Ok(app.path().app_data_dir()?.join("wine"))
+/// The prefix that 32-bit games share or, beside it, the Win64 one. A prefix
+/// keeps the architecture it was made with, so neither takes the other's games.
+fn prefix_of(app: &AppHandle, win64: bool) -> tauri::Result<PathBuf> {
+    Ok(app
+        .path()
+        .app_data_dir()?
+        .join(if win64 { win64::PREFIX } else { "wine" }))
 }
 
 /// Drive C: outside the prefix, where the system shows it: on iOS the
 /// app's Documents, which the Files app lists.
-fn outside(app: &AppHandle) -> tauri::Result<Option<PathBuf>> {
+fn outside(app: &AppHandle, win64: bool) -> tauri::Result<Option<PathBuf>> {
     #[cfg(target_os = "ios")]
-    return Ok(Some(app.path().document_dir()?.join("C")));
+    return Ok(Some(app.path().document_dir()?.join(if win64 {
+        "C64"
+    } else {
+        "C"
+    })));
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = app;
+        let _ = (app, win64);
         Ok(None)
     }
 }
 
-/// Drive C: on the host.
-pub(crate) fn drive(app: &AppHandle) -> tauri::Result<PathBuf> {
-    Ok(match outside(app)? {
+/// Drive C: of either prefix on the host.
+pub(crate) fn drive_of(app: &AppHandle, win64: bool) -> tauri::Result<PathBuf> {
+    Ok(match outside(app, win64)? {
         Some(drive) => drive,
-        None => prefix(app)?.join("drive_c"),
+        None => prefix_of(app, win64)?.join("drive_c"),
     })
 }
 
-/// Runs the game on the player's prefix.
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-pub(crate) fn apply(app: &AppHandle, options: &mut adv_shell::Options) -> Result<(), String> {
-    options.wine_prefix = Some(prefix(app).map_err(|e| e.to_string())?);
-    options.wine_drive = outside(app).map_err(|e| e.to_string())?;
+/// The shared drive C: on the host.
+pub(crate) fn drive(app: &AppHandle) -> tauri::Result<PathBuf> {
+    drive_of(app, false)
+}
+
+/// Whether `game` runs on the Win64 prefix.
+pub(crate) fn on_win64(app: &AppHandle, game: &crate::library::LibraryGame) -> bool {
+    app.path().app_data_dir().is_ok_and(|data| {
+        win64::needed(
+            &data.join("games").join(&game.id),
+            [game.folder.join(&game.exe).as_path()],
+        )
+    })
+}
+
+/// Runs the game on the player's prefix for its programs, with the installed
+/// components. `game_data` is the game's own data folder.
+pub(crate) fn apply(
+    app: &AppHandle,
+    game_data: &Path,
+    options: &mut adv_shell::Options,
+) -> Result<(), String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let program = options
+        .program
+        .as_ref()
+        .and_then(|program| match &program.image {
+            adv_shell::ProgramImage::Host(path) => Some(path.as_path()),
+            adv_shell::ProgramImage::Guest(_) => None,
+        });
+    let win64 = win64::needed(game_data, options.exe.as_deref().into_iter().chain(program));
+    if win64 {
+        options.wine = Some(win64::distribution(&data)?);
+        // The player adds fonts for every game to the shared drive C:.
+        let drive = drive(app).map_err(|e| e.to_string())?;
+        options.font_files.extend(adv_shell::prefix_fonts(&drive));
+    }
+    options.mono_dir = Some(components::mono_dir(&data));
+    options.wine_prefix = Some(prefix_of(app, win64).map_err(|e| e.to_string())?);
+    options.wine_drive = outside(app, win64).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Unpacks what the run needs of the bundled Wine and, for a run that
+/// [`apply`] put on the Win64 prefix, combines it with the Win64 layer.
+pub(crate) fn prepare_wine(
+    data: &Path,
+    on_win64: bool,
+    game: Option<&str>,
+    exe: Option<&Path>,
+) -> Result<(), String> {
+    crate::distribution::prepare_for(data, game, exe)?;
+    if on_win64 {
+        let id = crate::distribution::current_id().ok_or("no bundled Wine")?;
+        win64::assemble(data, id)?;
+    }
     Ok(())
 }
 
@@ -143,7 +205,7 @@ pub async fn import_registry(
     } else {
         candidate.to_path_buf()
     };
-    let mut options = adv_shell::Options::new(exe, data_dir);
+    let mut options = adv_shell::Options::new(exe, data_dir.clone());
     options.codepage = Some(codepage);
     // An installed game keeps the `C:\Program Files` its setup wrote into scripts.
     options.install_dir = program_files;
@@ -153,9 +215,10 @@ pub async fn import_registry(
         .enumerate()
         .map(|(i, p)| ((b'D' + i as u8) as char, p))
         .collect();
-    apply(&app, &mut options)?;
+    apply(&app, &data_dir, &mut options)?;
+    let on_win64 = options.wine.is_some();
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || crate::distribution::prepare_in(&app_data))
+    tauri::async_runtime::spawn_blocking(move || prepare_wine(&app_data, on_win64, None, None))
         .await
         .map_err(|e| e.to_string())??;
     let app_for_run = app.clone();
@@ -197,12 +260,13 @@ pub async fn library_installed(app: AppHandle, id: String) -> Result<Vec<Install
             .collect();
         (exe, data_dir, codepage, program_files, folders)
     };
-    let mut options = adv_shell::Options::new(exe, data_dir);
+    let mut options = adv_shell::Options::new(exe, data_dir.clone());
     options.codepage = Some(codepage);
     options.install_dir = program_files;
-    apply(&app, &mut options)?;
+    apply(&app, &data_dir, &mut options)?;
+    let on_win64 = options.wine.is_some();
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || crate::distribution::prepare_in(&app_data))
+    tauri::async_runtime::spawn_blocking(move || prepare_wine(&app_data, on_win64, None, None))
         .await
         .map_err(|e| e.to_string())??;
     let app_for_run = app.clone();
@@ -607,34 +671,80 @@ fn clean_wine_in(
     })
 }
 
+/// Both prefixes with their drives, which the player maintains as one
+/// environment. Either may not exist yet.
+fn homes(app: &AppHandle) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    [false, true]
+        .into_iter()
+        .map(|win64| Ok((prefix_of(app, win64)?, drive_of(app, win64)?)))
+        .collect::<tauri::Result<_>>()
+        .map_err(|e| e.to_string())
+}
+
+fn measure_homes(
+    data_dir: &Path,
+    homes: &[(PathBuf, PathBuf)],
+    server_started: bool,
+) -> io::Result<WineEnvironmentStatus> {
+    let mut sum = WineEnvironmentStatus {
+        server_started,
+        pending_reset: read_pending_reset(data_dir),
+        ..Default::default()
+    };
+    for (prefix, drive) in homes {
+        let one = measure_wine_environment(data_dir, prefix, drive, server_started)?;
+        sum.total_bytes += one.total_bytes;
+        sum.temp_bytes += one.temp_bytes;
+        sum.registry_bytes += one.registry_bytes;
+        sum.windows_bytes += one.windows_bytes;
+        sum.programs_bytes += one.programs_bytes;
+        sum.users_bytes += one.users_bytes;
+    }
+    Ok(sum)
+}
+
+fn clean_homes(
+    data_dir: &Path,
+    homes: &[(PathBuf, PathBuf)],
+    targets: &[WineCleanupTarget],
+    server_started: bool,
+) -> io::Result<WineCleanupResult> {
+    let mut sum = WineCleanupResult::default();
+    for (prefix, drive) in homes {
+        let one = clean_wine_in(data_dir, prefix, drive, targets.to_vec(), server_started)?;
+        sum.executed = one.executed;
+        sum.scheduled = one.scheduled;
+        sum.freed_bytes += one.freed_bytes;
+    }
+    sum.status = measure_homes(data_dir, homes, server_started)?;
+    Ok(sum)
+}
+
 /// Runs any scheduled Wine environment reset before the execution owner starts.
 pub(crate) fn apply_pending_reset(app: &AppHandle) {
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
     };
-    let Ok(prefix) = prefix(app) else {
-        return;
-    };
-    let Ok(drive) = drive(app) else {
+    let Ok(homes) = homes(app) else {
         return;
     };
     let pending = read_pending_reset(&data_dir);
     if pending.is_empty() {
         return;
     }
-    let _ = execute_wine_targets(&prefix, &drive, &pending);
+    for (prefix, drive) in &homes {
+        let _ = execute_wine_targets(prefix, drive, &pending);
+    }
     let _ = write_pending_reset(&data_dir, &[]);
 }
 
 #[tauri::command]
 pub async fn wine_environment_status(app: AppHandle) -> Result<WineEnvironmentStatus, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let prefix = prefix(&app).map_err(|e| e.to_string())?;
-    let drive = drive(&app).map_err(|e| e.to_string())?;
+    let homes = homes(&app)?;
     let server_started = adv_shell::wine_server_started();
     tauri::async_runtime::spawn_blocking(move || {
-        measure_wine_environment(&data_dir, &prefix, &drive, server_started)
-            .map_err(|e| e.to_string())
+        measure_homes(&data_dir, &homes, server_started).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -647,13 +757,12 @@ pub async fn clean_wine_environment(
 ) -> Result<WineCleanupResult, String> {
     let files = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let prefix = prefix(&app).map_err(|e| e.to_string())?;
-    let drive = drive(&app).map_err(|e| e.to_string())?;
+    let homes = homes(&app)?;
     let server_started = adv_shell::wine_server_started();
     tauri::async_runtime::spawn_blocking(move || {
         let _files = files;
-        let result = clean_wine_in(&data_dir, &prefix, &drive, targets, server_started)
-            .map_err(|e| e.to_string())?;
+        let result =
+            clean_homes(&data_dir, &homes, &targets, server_started).map_err(|e| e.to_string())?;
         if server_started && !result.executed.is_empty() {
             adv_shell::wine_names_changed();
         }
@@ -666,13 +775,11 @@ pub async fn clean_wine_environment(
 #[tauri::command]
 pub async fn cancel_wine_reset(app: AppHandle) -> Result<WineEnvironmentStatus, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let prefix = prefix(&app).map_err(|e| e.to_string())?;
-    let drive = drive(&app).map_err(|e| e.to_string())?;
+    let homes = homes(&app)?;
     let server_started = adv_shell::wine_server_started();
     tauri::async_runtime::spawn_blocking(move || {
         write_pending_reset(&data_dir, &[]).map_err(|e| e.to_string())?;
-        measure_wine_environment(&data_dir, &prefix, &drive, server_started)
-            .map_err(|e| e.to_string())
+        measure_homes(&data_dir, &homes, server_started).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -849,5 +956,42 @@ mod tests {
         assert_eq!(after.users_bytes, 80);
         assert!(after.pending_reset.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-LIB-12, HOST-LIB-16
+    #[test]
+    fn both_prefixes_are_measured_and_cleaned_as_one_environment() {
+        let root = unique_temp("two-prefixes");
+        let data = root.join("data");
+        let homes = ["wine", win64::PREFIX].map(|name| {
+            let prefix = data.join(name);
+            let drive = prefix.join("drive_c");
+            (prefix, drive)
+        });
+        let (prefix, drive) = &homes[0];
+        seed_prefix(prefix, drive);
+        let alone = measure_homes(&data, &homes, false).unwrap();
+        assert_eq!((alone.registry_bytes, alone.users_bytes), (175, 80));
+        let (prefix, drive) = &homes[1];
+        seed_prefix(prefix, drive);
+        let both = measure_homes(&data, &homes, false).unwrap();
+        assert_eq!(both.total_bytes, 2 * alone.total_bytes);
+        assert_eq!((both.registry_bytes, both.users_bytes), (350, 160));
+
+        let targets = [WineCleanupTarget::Temp, WineCleanupTarget::Registry];
+        let cleaned = clean_homes(&data, &homes, &targets, false).unwrap();
+        assert_eq!(cleaned.executed, targets);
+        assert_eq!(cleaned.status.registry_bytes, 0);
+        assert_eq!(cleaned.status.temp_bytes, 0);
+        assert_eq!(cleaned.status.users_bytes, 160);
+        assert_eq!(
+            cleaned.freed_bytes,
+            both.total_bytes - cleaned.status.total_bytes
+        );
+
+        let deferred = clean_homes(&data, &homes, &targets[1..], true).unwrap();
+        assert_eq!(deferred.scheduled, targets[1..]);
+        assert_eq!(deferred.status.pending_reset, targets[1..]);
+        fs::remove_dir_all(root).unwrap();
     }
 }

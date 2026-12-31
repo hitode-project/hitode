@@ -213,6 +213,15 @@ Held input disables pacing. Time skipping retains the full repeated-interval req
 **Rule**: When a resumed thread's `Esp` leaves its startup frame unwritable, its whole process MUST end with `STATUS_ACCESS_VIOLATION`, as on Windows. This holds for the main thread and for any other thread. The rest of the session MUST keep running.
 **Verification**: Test
 
+### PROC-CREATE-6 64-bit programs without the Win64 layer
+
+**Rule**: On a distribution without `x86_64-windows` modules, starting a PE32+ executable MUST fail with an error that starts with `missing_component:wine-x64`. A 32-bit program that starts one there MUST see `CreateProcess` fail and MUST keep running. Its session MUST end with that same error when it stops within 300 presented frames.
+**Verification**: Test
+
+The first sentence includes a guest path, such as a disc's setup.
+
+> Note: A launcher shows an error box or ends at once when its game cannot start. A game that starts an optional 64-bit helper, such as a crash handler, plays on.
+
 ## Memory and handles
 
 ### PROC-MEM-1 Remote memory

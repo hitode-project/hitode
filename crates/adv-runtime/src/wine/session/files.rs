@@ -208,18 +208,17 @@ pub(super) fn drive_c(config: &Config<'_>, prefix: &Path) -> PathBuf {
     drive.canonicalize().unwrap_or(drive)
 }
 
-fn mono_runtime(dist: &Path, drive: &Path) -> Option<PathBuf> {
-    let runtime = |root: &Path| {
-        root.join("lib/mono/4.5").is_dir()
-            && root.join("bin/libmono-2.0-x86.dll").is_file()
-            && root.join("bin/libmono-2.0-x86_64.dll").is_file()
-    };
-    let installed = drive.join("windows/mono/mono-2.0");
-    if runtime(&installed) {
-        return installed.canonicalize().ok();
-    }
-    let packages = std::fs::read_dir(dist.join("share/wine/mono")).ok()?;
-    packages
+/// Whether `root` holds a Wine Mono that both process widths can load.
+pub fn is_mono_runtime(root: &Path) -> bool {
+    root.join("lib/mono/4.5").is_dir()
+        && root.join("bin/libmono-2.0-x86.dll").is_file()
+        && root.join("bin/libmono-2.0-x86_64.dll").is_file()
+}
+
+/// The newest `wine-mono-*` package in `packages`.
+fn mono_package(packages: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(packages)
+        .ok()?
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
@@ -231,10 +230,20 @@ fn mono_runtime(dist: &Path, drive: &Path) -> Option<PathBuf> {
                 .collect::<Result<Vec<_>, _>>()
                 .ok()?;
             let root = entry.path();
-            runtime(&root).then_some((version, root))
+            is_mono_runtime(&root).then_some((version, root))
         })
-        .max()?
-        .1
+        .max()
+        .map(|(_, root)| root)
+}
+
+/// The Wine Mono the session's programs run on: `chosen`, which is a package
+/// or a folder of them, then the prefix's own, then the distribution's.
+fn mono_runtime(chosen: Option<&Path>, dist: &Path, drive: &Path) -> Option<PathBuf> {
+    let usable = |root: PathBuf| is_mono_runtime(&root).then_some(root);
+    chosen
+        .and_then(|dir| usable(dir.to_owned()).or_else(|| mono_package(dir)))
+        .or_else(|| usable(drive.join("windows/mono/mono-2.0")))
+        .or_else(|| mono_package(&dist.join("share/wine/mono")))?
         .canonicalize()
         .ok()
 }
@@ -383,7 +392,7 @@ pub(super) fn prepare(
         Some(root.canonicalize().map_err(|e| e.to_string())?)
     };
     let mut mounts = Mounts::new(chosen, root.clone());
-    if let Some(mono) = mono_runtime(config.dist, &drive_c) {
+    if let Some(mono) = mono_runtime(options.mono_dir.as_deref(), config.dist, &drive_c) {
         mounts.attach_mono(mono);
     }
     if let Some(network) = &options.network {
@@ -523,6 +532,36 @@ mod tests {
             installed.canonicalize().unwrap()
         );
         assert!(mounted.read_only(mounted.mono_runtime().unwrap()));
+
+        // A chosen runtime goes first, whether it is a package or a folder of
+        // them; a broken choice changes nothing.
+        let components = root.join("components");
+        let package = |version: &str| {
+            let package = components.join(format!("wine-mono-{version}"));
+            std::fs::create_dir_all(package.join("lib/mono/4.5")).unwrap();
+            std::fs::create_dir_all(package.join("bin")).unwrap();
+            for arch in ["x86", "x86_64"] {
+                std::fs::write(package.join(format!("bin/libmono-2.0-{arch}.dll")), []).unwrap();
+            }
+            package.canonicalize().unwrap()
+        };
+        let (older, newer) = (package("9.4.0"), package("10.4.1"));
+        std::fs::create_dir_all(components.join("wine-mono-11.0.0/bin")).unwrap();
+        let chosen = |dir: &Path| {
+            let options = SessionOptions {
+                mono_dir: Some(dir.to_owned()),
+                ..Default::default()
+            };
+            let mounts = prepare(&config, &options, &prefix).unwrap().mounts;
+            let mono = mounts.mono_runtime().unwrap().to_owned();
+            assert!(mounts.read_only(&mono));
+            mono
+        };
+        assert_eq!(chosen(&components), newer);
+        assert_eq!(chosen(&older), older);
+        let installed = installed.canonicalize().unwrap();
+        assert_eq!(chosen(&root.join("absent")), installed);
+
         std::fs::remove_dir_all(&installed).unwrap();
         assert!(lookup(&start(), "x86").is_none());
         std::fs::remove_dir_all(root).unwrap();

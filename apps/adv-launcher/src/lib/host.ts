@@ -173,15 +173,19 @@ export function revealDrive(): Promise<void> {
 export function importRegistry(id: string, path: string, discs: string[]): Promise<RegistryImportResult | null> {
   return call("import_registry", { id, path, discs }, null);
 }
-/** Downloads and installs missing non-Wine DLLs for a known redistributable component. */
-export function installRuntimeComponent(id: string): Promise<string[]> {
-  return call("install_runtime_component", { id }, []);
+/** Downloads and installs a runtime component. DLLs go into the drive C: that `gameId` uses. */
+export function installRuntimeComponent(id: string, gameId: string): Promise<string[]> {
+  return call("install_runtime_component", { id, gameId }, []);
 }
-/** Installs a missing runtime component from a local installer or 32-bit DLL. */
-export function importRuntimeComponent(id: string, path: string): Promise<string[]> {
-  return call("import_runtime_component", { id, path }, []);
+/** Installs a runtime component from a local installer, archive or 32-bit DLL. */
+export function importRuntimeComponent(id: string, path: string, gameId: string): Promise<string[]> {
+  return call("import_runtime_component", { id, path, gameId }, []);
 }
-/** Picks a local redistributable installer or 32-bit DLL file. */
+/** Removes a downloaded component. Games that need it offer to install it again. */
+export function removeRuntimeComponent(id: string): Promise<void> {
+  return call("remove_runtime_component", { id }, undefined);
+}
+/** Picks a local redistributable installer, component archive or 32-bit DLL file. */
 export function pickComponentFile(): Promise<string | null> {
   return call("pick_game_file", { kind: "component" }, null);
 }

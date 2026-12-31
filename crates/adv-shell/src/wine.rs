@@ -447,6 +447,7 @@ fn session_options(options: &Options) -> SessionOptions {
         replacements: Vec::new(),
         profile: options.system.profile(),
         sound_bank: options.system.sound_bank.clone(),
+        mono_dir: options.mono_dir.clone(),
     }
 }
 
@@ -482,7 +483,7 @@ fn start(
     let fonts = session_options(options);
     let startup_code_index = prepare_session_code_index(options);
     let warm_observer = options.warm_code_index_observer.clone();
-    let mut session = environment.start(&config, wake.clone(), &fonts, move |machine| {
+    let started = environment.start(&config, wake.clone(), &fonts, move |machine| {
         if let Some(waker) = host.capture {
             machine.ext.insert(waker);
         }
@@ -505,6 +506,13 @@ fn start(
         }
 
         Ok(())
+    });
+    let mut session = started.map_err(|error| {
+        if adv_runtime::wine::session::is_wide_image_error(&error) {
+            crate::arch::wide_child_error()
+        } else {
+            error
+        }
     })?;
     session.set_time_skip_source(skip, Some(held_input(keys)));
     attach_target_code_index_hooks(&mut session);
@@ -2029,6 +2037,7 @@ fn run_amd64_session(
         }
     }
 
+    let mut missing_runtime = false;
     if !user_closed
         && !user_force_closed
         && frames.presented == 0
@@ -2036,7 +2045,8 @@ fn run_amd64_session(
         && outcome.exit_code.is_some_and(|code| code != 0)
         && session.missing_dotnet_runtime(outcome.exit_code)
     {
-        outcome.failure = Some("missing_dll:mscoree.dll".into());
+        outcome.failure = Some(format!("{MISSING_DLL}mscoree.dll"));
+        missing_runtime = true;
     }
 
     let code_index_telemetry = {
@@ -2093,6 +2103,11 @@ fn run_amd64_session(
     );
     if let Some(error) = outcome.screenshot_error {
         // All of them, even those a snapshot has shown the player's front end.
+        let saves = session.take_save_journal();
+        let saves = saves.map(|pending| pending.settle_offline());
+        return Err(RunError::new(error, summary).with_saves(saves.filter(|s| !s.is_empty())));
+    }
+    if missing_runtime && let Some(error) = outcome.failure {
         let saves = session.take_save_journal();
         let saves = saves.map(|pending| pending.settle_offline());
         return Err(RunError::new(error, summary).with_saves(saves.filter(|s| !s.is_empty())));
@@ -2926,6 +2941,9 @@ const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
 /// The launch error naming a module the program needs that the Wine
 /// installation does not provide; the launcher words it for the player.
 const MISSING_DLL: &str = "missing_dll:";
+/// How many frames a launcher may still present after it could not start its
+/// 64-bit game (PROC-CREATE-6): an error box, but no play.
+const LAUNCHER_FRAMES: u64 = 300;
 
 fn drive(
     options: &Options,
@@ -3503,6 +3521,16 @@ fn drive(
             session.window_planes(),
         );
     }
+    // A game may start an optional 64-bit helper, such as a crash handler, and
+    // play on; a launcher stops soon after its game could not start.
+    let missing_layer = outcome.failure.is_none()
+        && !user_force_closed
+        && session
+            .frames_since_refused_child()
+            .is_some_and(|frames| frames < LAUNCHER_FRAMES);
+    if missing_layer {
+        outcome.failure = Some(crate::arch::wide_child_error());
+    }
     session.machine.sys.trace.flush();
     session
         .machine
@@ -3579,6 +3607,10 @@ fn drive(
     if let Some(module) = missing_dll {
         let saves = session.save_snapshot();
         return Err(RunError::new(format!("{MISSING_DLL}{module}"), summary).with_saves(saves));
+    }
+    if missing_layer && let Some(error) = outcome.failure {
+        let saves = session.save_snapshot();
+        return Err(RunError::new(error, summary).with_saves(saves));
     }
     Ok((code, session, summary))
 }

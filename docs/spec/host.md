@@ -364,7 +364,7 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
-A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll` and tell the player to launch the game itself.
+A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll`, for which the launcher offers Wine Mono (HOST-LIB-15).
 
 ### HOST-LIB-4 Stop game
 
@@ -374,7 +374,7 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-LIB-5 Drive C:
 
-**Rule**: Games MUST write their own folders in place, and every game MUST share one Wine prefix in the app data directory. The launcher MUST open its drive C:, which holds what games write elsewhere, in the system file manager. iOS MUST keep drive C: in the app's Documents, and Android MUST serve it through a documents provider.
+**Rule**: Games MUST write their own folders in place, and every 32-bit game MUST share one Wine prefix in the app data directory. The launcher MUST open the shared drive C:, which holds what games write elsewhere, in the system file manager. iOS MUST keep drive C: in the app's Documents, and Android MUST serve it through a documents provider.
 **Applies to**: Launcher
 **Verification**: Review — the file managers run on a device.
 
@@ -394,7 +394,7 @@ Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update
 
 ### HOST-LIB-8 Cache clearing
 
-**Rule**: Clearing the launcher cache MUST remove rebuildable graphics caches, obsolete runtimes and crash staging directories without following symbolic links. It MUST NOT modify game files, saves, covers or library records.
+**Rule**: Clearing the launcher cache MUST remove rebuildable graphics caches, obsolete runtimes and crash staging directories without following symbolic links. It MUST NOT modify game files, saves, covers, library records or installed components.
 **Applies to**: Launcher
 **Verification**: Test
 
@@ -417,6 +417,32 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 **Rule**: Wine environment cleanup MUST measure and remove selected prefix areas without following symbolic links or double-counting temporary directories. Non-temporary resets while the Wine server has started MUST be deferred to the next launch before server startup.
 **Applies to**: Launcher
 **Verification**: Test
+
+The Win64 prefix is measured and cleaned together with the shared one.
+
+### HOST-LIB-15 Downloadable components
+
+**Rule**: The launcher MUST NOT bundle Wine Mono or the Win64 half of Wine, but install them on request by download or from a picked file. A download MUST use HTTPS and only that component's hosts, and archives MUST match their pinned SHA-256. Unpacking MUST bound sizes and counts, reject links and outside paths, and replace the component only once complete.
+**Applies to**: Launcher, macOS, iOS and Android
+**Verification**: Test
+
+| Component | Publisher | Folder in the app data directory |
+| --- | --- | --- |
+| `vc140-mfc` | Microsoft | None: its DLLs go into `system32` (HOST-LIB-9) |
+| `wine-mono` | WineHQ | `components/mono` |
+| `wine-x64` | Hitode's GitHub Releases | `components/wine-x64` |
+
+A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version and file digests that it lists. Runtime cleanup MUST NOT remove installed components. The player can uninstall either, except the Win64 half after a 64-bit program ran in this process, which needs a restart first.
+
+### HOST-LIB-16 Win64 prefix
+
+**Rule**: 64-bit programs MUST run on a Win64 prefix of their own, and the prefix that 32-bit games share MUST NOT change its architecture. Without the Win64 half their launch MUST fail with `missing_component:wine-x64`, for which the launcher offers installation and a retry. A game whose 32-bit launcher starts a 64-bit program MUST use the Win64 prefix from its next launch on.
+**Applies to**: Launcher, macOS, iOS and Android
+**Verification**: Test
+
+The Win64 prefix is `wine64-prefix` beside the shared one, and starts empty: what a 32-bit launcher saved on the shared drive C: stays there. On iOS its drive C: is `C64` in the app's Documents. Its Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of the bundled one.
+
+One process serves one prefix (WINE-SES-9). A launch that needs the other one MUST fail with `restart_required:wine-prefix`, for which the launcher asks the player to reopen it.
 
 ### HOST-RUN-1 Presentation controls
 

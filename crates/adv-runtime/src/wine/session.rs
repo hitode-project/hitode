@@ -28,6 +28,7 @@ pub mod saves;
 mod threads64;
 mod thunks;
 mod unix64;
+mod wide;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
@@ -39,6 +40,7 @@ pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
     guest_stack_addresses,
 };
+pub use files::is_mono_runtime;
 pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;
@@ -53,6 +55,7 @@ pub use saves::{
     is_rollup_save_dir_name, is_safe_save_directory, normalize_nfc,
 };
 use threads64::ThreadSlot64;
+pub use wide::is_wide_image_error;
 
 /// Whether the in-process Wine server has been started in this process.
 pub fn server_started() -> bool {
@@ -133,6 +136,9 @@ pub struct SessionOptions {
     pub profile: adv_nt::profile::Profile,
     /// The SoundFont that plays MIDI; none plays the bundled bank.
     pub sound_bank: Option<PathBuf>,
+    /// A Wine Mono package, or a folder of `wine-mono-*` packages, that .NET
+    /// programs run on instead of the prefix's and the distribution's.
+    pub mono_dir: Option<PathBuf>,
 }
 
 /// A program a session starts in place of its game: a tool in the program
@@ -476,6 +482,9 @@ pub struct Session {
     pub stub_gaps: Rc<RefCell<adv_nt::exception::StubGaps>>,
     pub wine_logs: Rc<RefCell<adv_nt::unix::WineLogCounts>>,
     links: Rc<RefCell<adv_nt::unix::Links>>,
+    wide_child: wide::Refused,
+    /// The frames presented when a 64-bit child was first refused.
+    wide_child_at: Option<u64>,
     write_journal: Option<adv_nt::journal::SharedJournal>,
     save_context: Option<saves::SaveTrackingContext>,
     last_snapshot_revision: Cell<u64>,
@@ -547,8 +556,8 @@ struct Resolver(Registry);
 
 impl adv_machine::Resolver for Resolver {
     fn host_fn(&self, module: &str, name: &str) -> Option<HostFn> {
-        adv_unix::Platform
-            .host_fn(module, name)
+        wide::host_fn(module, name)
+            .or_else(|| adv_unix::Platform.host_fn(module, name))
             .or_else(|| adv_drv::codec::host_fn(module, name))
             .or_else(|| self.0.get(module, name))
     }
@@ -1411,6 +1420,8 @@ impl Session {
         machine.ext.insert(wine_logs.clone());
         let links = Rc::new(RefCell::new(adv_nt::unix::Links::default()));
         machine.ext.insert(links.clone());
+        let wide_child = wide::Refused::default();
+        machine.ext.insert(wide_child.clone());
         let milestones = std::sync::Arc::new(adv_device::Milestones::default());
         audio.set_milestones(milestones.clone());
         machine.ext.insert(milestones.clone());
@@ -1507,6 +1518,8 @@ impl Session {
             stub_gaps,
             wine_logs,
             links,
+            wide_child,
+            wide_child_at: None,
             write_journal,
             save_context,
             last_snapshot_revision: Cell::new(0),
@@ -1601,6 +1614,9 @@ impl Session {
                 .any(|child| child.machine != adv_nt::server::MACHINE_I386)
         {
             result = self.run_mixed(until, stop_frame);
+        }
+        if self.wide_child_at.is_none() && self.wide_child.get() {
+            self.wide_child_at = Some(self.presented_frames());
         }
         if matches!(result, Stop::Failed(_)) {
             self.failed_process = Some(
@@ -2106,6 +2122,14 @@ impl Session {
                 .exe
                 .as_deref()
                 .is_some_and(imports_dotnet_entry)
+    }
+
+    /// The frames presented since a program of this session tried to start a
+    /// 64-bit one, which its Win32 prefix cannot run (PROC-CREATE-6); None when
+    /// none did.
+    pub fn frames_since_refused_child(&self) -> Option<u64> {
+        self.wide_child_at
+            .map(|at| self.presented_frames().saturating_sub(at))
     }
 
     /// Web and mail addresses the guest asked to open since the last call.

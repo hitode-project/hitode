@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Create or verify the manifest of a Hitode Wine64 or unified Win64+WoW64 build."""
+"""Create or verify the manifest of a Hitode Wine64 or unified Win64+WoW64 build,
+or pack its Win64 layer for the launcher to download."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import lzma
 import re
 import stat
 import struct
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -26,6 +30,10 @@ PREFIX_TEMPLATE = "share/hitode/prefix"
 IDENTITY = "share/hitode/identity"
 MANIFEST_DIR = "share/hitode"
 MANIFEST = "win64-dist.json"
+# What the optional Win64 layer adds to an i386-only distribution. Everything
+# else of a unified distribution is already bundled with the player.
+X64_LAYER = (WINDOWS64, UNIX64, f"{IDENTITY}/x86_64-windows", PREFIX_TEMPLATE)
+X64_MANIFEST = f"{MANIFEST_DIR}/wine-x64.json"
 PE_EXTENSIONS = {
     ".acm",
     ".ax",
@@ -410,25 +418,112 @@ def load_json_no_duplicate_keys(text: str, label: str):
     return json.loads(text, object_pairs_hook=hook)
 
 
-def verify(root: Path, record: dict):
+def saved_manifest(root: Path) -> dict:
     path = directory(root, MANIFEST_DIR) / MANIFEST
     metadata = path_lstat(path)
     if metadata is None:
         raise ValueError(f"missing manifest file: {MANIFEST_DIR}/{MANIFEST}")
     if not stat.S_ISREG(metadata.st_mode):
         raise ValueError(f"{MANIFEST_DIR}/{MANIFEST}: expected a regular manifest file")
-    saved = load_json_no_duplicate_keys(
+    return load_json_no_duplicate_keys(
         path.read_text(encoding="utf-8"),
         f"{MANIFEST_DIR}/{MANIFEST}",
     )
+
+
+def same_record(saved: dict, record: dict):
     if json.dumps(saved, sort_keys=True) != json.dumps(record, sort_keys=True):
         raise ValueError("manifest does not match the project pin or the distribution inventory")
 
 
+def verify(root: Path, record: dict):
+    same_record(saved_manifest(root), record)
+
+
+def folders(root: Path, folder: Path):
+    yield folder
+    for path in sorted(folder.iterdir()):
+        if stat.S_ISDIR(path.lstat().st_mode):
+            yield from folders(root, path)
+
+
+def pack_x64(root: Path, record: dict, output: Path) -> Path:
+    """Pack the Win64 layer of a unified distribution whose manifest lists that
+    layer as it is; files elsewhere, such as an added Wine Mono, do not matter.
+    The same files give the same archive, whatever their times, owners and modes."""
+    output = output.resolve(strict=True)
+    if output == root or root in output.parents:
+        raise ValueError("write the archive outside the distribution")
+    if record["layout"] != "unified-win64-wow64" or not record["prefix_template"]:
+        raise ValueError("pack-x64 needs a unified distribution with a prefix template")
+    layer = [directory(root, name) for name in X64_LAYER]
+    prefixes = tuple(f"{name}/" for name in X64_LAYER)
+    def layered(record: dict) -> dict:
+        files = [row for row in record["files"] if row["path"].startswith(prefixes)]
+        return {**record, "files": files}
+
+    record = layered(record)
+    same_record(layered(saved_manifest(root)), record)
+    files = record["files"]
+    manifest = {
+        "schema": 1,
+        "component": "wine-x64",
+        "wine": record["wine"],
+        "source_archive_sha256": record["source_archive_sha256"],
+        "files": files,
+    }
+    names = {path.relative_to(root).as_posix() for top in layer for path in folders(root, top)}
+    for name in X64_LAYER:
+        names.update(parent.as_posix() for parent in Path(name).parents if parent.name)
+
+    archive = output / f"hitode-wine-x64-{record['wine']}.tar.xz"
+
+    def member(name: str, kind: bytes, size: int = 0) -> tarfile.TarInfo:
+        info = tarfile.TarInfo(name)
+        info.type = kind
+        info.size = size
+        info.mode = 0o755 if kind == tarfile.DIRTYPE else 0o644
+        return info
+
+    # The branch filter makes x86 calls to one target look alike.
+    filters = [
+        {"id": lzma.FILTER_X86},
+        {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME},
+    ]
+    with tempfile.NamedTemporaryFile(dir=output, prefix=".wine-x64-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            with (
+                lzma.open(stream, "wb", check=lzma.CHECK_CRC64, filters=filters) as packed,
+                tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as tar,
+            ):
+                for name in sorted(names):
+                    tar.addfile(member(name, tarfile.DIRTYPE))
+                text = (json.dumps(manifest, indent=2) + "\n").encode()
+                tar.addfile(member(X64_MANIFEST, tarfile.REGTYPE, len(text)), io.BytesIO(text))
+                for row in files:
+                    data = (root / row["path"]).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                        raise ValueError(f"{row['path']}: changed while packing")
+                    tar.addfile(member(row["path"], tarfile.REGTYPE, len(data)), io.BytesIO(data))
+            stream.close()
+            temporary.chmod(0o644)
+            temporary.replace(archive)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return archive
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("create", "verify"))
+    parser.add_argument("action", choices=("create", "verify", "pack-x64"))
     parser.add_argument("dist", type=Path)
+    parser.add_argument(
+        "output",
+        type=Path,
+        nargs="?",
+        help="pack-x64: the existing folder that receives hitode-wine-x64-VERSION.tar.xz",
+    )
     parser.add_argument(
         "--layout",
         choices=("auto", "unified", "win64-only"),
@@ -441,20 +536,30 @@ def main() -> int:
         help="require share/hitode/prefix to be present and valid",
     )
     args = parser.parse_args()
+    packing = args.action == "pack-x64"
+    if packing != (args.output is not None):
+        parser.error("pack-x64 needs an output folder; the other actions take none")
+    archive = None
     try:
         root = args.dist.resolve(strict=True)
         record = inventory(
             root,
-            layout=args.layout,
-            require_prefix_template=args.require_prefix_template,
+            layout="unified" if packing else args.layout,
+            require_prefix_template=packing or args.require_prefix_template,
         )
-        (create if args.action == "create" else verify)(root, record)
+        if not packing:
+            (create if args.action == "create" else verify)(root, record)
+        else:
+            archive = pack_x64(root, record, args.output)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     except (OSError, ValueError) as error:
         print(f"Wine64 distribution: {error}", file=sys.stderr)
         return 1
     print(
         f"Wine64 distribution: {args.action} OK ({record['layout']}, {len(record['files'])} files)"
     )
+    if archive is not None:
+        print(f"{archive.name}: {archive.stat().st_size} bytes, sha256 {digest}")
     return 0
 
 

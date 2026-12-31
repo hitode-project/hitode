@@ -2,6 +2,7 @@
 //! cross-game shared-prefix arbitration (HOST-SAVE-6).
 
 use crate::library::{self, Library, LibraryGame};
+use crate::save_sets::drive_c_for;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -1717,7 +1718,7 @@ pub(crate) fn record_observation(
     let work_key = game
         .and_then(crate::metadata::Key::of)
         .map(crate::metadata::Key::into_string);
-    let drive_c = drive_c_for(app);
+    let drive_c = game.map(|g| drive_c_for(app, g)).unwrap_or_default();
     let roots = game.map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g));
     let is_active_target = set_id.is_none()
         || crate::save_sets::active_set_id(&data_dir, game_id).as_deref() == set_id;
@@ -1902,7 +1903,8 @@ pub struct SaveProfileView {
     pub updated_at: u64,
 }
 
-pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
+/// The drive C: that 32-bit games share, the one Android's file manager shows.
+pub(crate) fn shared_drive_c(app: &AppHandle) -> PathBuf {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     if let Ok(drive) = crate::drive::drive(app) {
         return drive;
@@ -1916,13 +1918,14 @@ pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
 #[tauri::command]
 pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SaveProfileView> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let (game, games) = {
         let state = app.state::<Mutex<Library>>();
         let lib = state.lock().unwrap();
         let target = lib.metadata_target(&game_id).map_err(|e| e.to_string())?;
         (target, lib.games.clone())
     };
+    let drive_c = drive_c_for(&app, &game);
+    let shared_drive_c = shared_drive_c(&app);
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
@@ -1991,7 +1994,7 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                     .unwrap_or((false, 0, 0));
                 let can_reveal = host
                     .as_deref()
-                    .is_some_and(|p| can_reveal_resolved_path(p, &drive_c, &imports_root));
+                    .is_some_and(|p| can_reveal_resolved_path(p, &shared_drive_c, &imports_root));
                 ResolvedLocationView {
                     location: loc.clone(),
                     exists,
@@ -2120,7 +2123,6 @@ async fn add_manual_location_impl(
     kind: LocationKind,
 ) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = app
         .state::<Mutex<Library>>()
         .lock()
@@ -2129,6 +2131,10 @@ async fn add_manual_location_impl(
         .iter()
         .find(|g| g.id == game_id)
         .cloned();
+    let drive_c = game
+        .as_ref()
+        .map(|g| drive_c_for(&app, g))
+        .unwrap_or_default();
     let clean = sanitize_rel_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
@@ -2276,12 +2282,12 @@ pub async fn reveal_save_location(
     path: String,
 ) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let drive_c = drive_c_for(&app);
     let game = {
         let state = app.state::<Mutex<Library>>();
         let lib = state.lock().unwrap();
         lib.metadata_target(&game_id).map_err(|e| e.to_string())?
     };
+    let drive_c = drive_c_for(&app, &game);
     let host = resolve_host_path(
         anchor,
         &path,
@@ -2301,7 +2307,8 @@ pub async fn reveal_save_location(
     }
     #[cfg(target_os = "android")]
     {
-        reveal_android_path(&app, &host, &drive_c, &data_dir.join("imports")).await
+        let shared = shared_drive_c(&app);
+        reveal_android_path(&app, &host, &shared, &data_dir.join("imports")).await
     }
     #[cfg(not(any(desktop, target_os = "android")))]
     {

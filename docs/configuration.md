@@ -302,6 +302,9 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Base ID `org.hitode.launcher`. Set by `package_launcher.py --side-by-side`. Debug builds append `.dev` |
+| `HITODE_COMPONENT_ARCHIVES` | Fixture | Unset. A folder with the published Wine Mono and Win64 layer archives for the ignored `published_archives_install` test |
+| `HITODE_WINE_X64_SHA256` | Build | SHA-256 of the archive at `HITODE_WINE_X64_URL`; both are pinned in [`redist.rs`](../apps/adv-launcher/src-tauri/src/redist.rs) |
+| `HITODE_WINE_X64_URL` | Build | The GitHub Releases URL the launcher downloads the [Win64 layer](building.md) from. Set it together with its SHA-256 |
 | `VK_DRIVER_FILES` | Fixture | Unset: Vulkan loader discovers drivers. The lavapipe CI job selects its software ICD explicitly |
 
 ## adv-run options
@@ -314,6 +317,7 @@ Launcher defaults are [separate](#runtime).
 | `--exe` | Feature | Required unless `--program` is given. Also accepted positionally. |
 | `--wine` | Feature | Required: the Wine userland installation the game runs on |
 | `--wine-prefix` | Host path override | One prefix shared by every game, beside the data folder |
+| `--mono-dir` | Host path override | The Wine Mono in the prefix, then in the distribution. Takes a Wine Mono package or a folder of `wine-mono-*` packages |
 | `--backend` | Diagnostic | `jit` (Tier 0 with the a64 translator); `interpreter` optional |
 | `--row-workers` | Feature | Automatic (up to 3). Accepts 0 (inline) to 64. |
 | `--no-row-batching` | Diagnostic | Absent. Row batching enabled. |

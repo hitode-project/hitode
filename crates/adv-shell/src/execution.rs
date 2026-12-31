@@ -71,7 +71,12 @@ impl Execution {
         file: PathBuf,
     ) -> Result<adv_runtime::wine::session::RegistryReport, String> {
         self.on_owner("registry import", move |host, distribution| {
-            crate::wine::import_registry(host, &options, distribution, &file)
+            crate::wine::import_registry(
+                host,
+                &options,
+                options.wine.as_deref().unwrap_or(distribution),
+                &file,
+            )
         })
     }
 
@@ -83,7 +88,12 @@ impl Execution {
     ) -> Result<std::collections::BTreeMap<String, adv_runtime::wine::session::RegistryTree>, String>
     {
         self.on_owner("registry export", move |host, distribution| {
-            crate::wine::export_registry_trees(host, &options, distribution, &logical_keys)
+            crate::wine::export_registry_trees(
+                host,
+                &options,
+                options.wine.as_deref().unwrap_or(distribution),
+                &logical_keys,
+            )
         })
     }
 
@@ -98,7 +108,7 @@ impl Execution {
             crate::wine::restore_registry_trees(
                 host,
                 &options,
-                distribution,
+                options.wine.as_deref().unwrap_or(distribution),
                 &managed_roots,
                 &trees,
             )
@@ -110,10 +120,15 @@ impl Execution {
         options: crate::Options,
     ) -> Result<Vec<adv_runtime::wine::session::Installed>, String> {
         self.on_owner("listing installed programs", move |host, distribution| {
-            crate::wine::installed(host, &options, distribution)
+            crate::wine::installed(
+                host,
+                &options,
+                options.wine.as_deref().unwrap_or(distribution),
+            )
         })
     }
-    /// Runs `work` on the execution owner while no game runs, and waits.
+    /// Runs `work` on the execution owner while no game runs, and waits. It
+    /// gets the owner's distribution, which the options may replace.
     fn on_owner<R: Send + 'static>(
         &self,
         what: &'static str,

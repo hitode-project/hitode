@@ -286,6 +286,25 @@ python3 tools/wine/win64_dist.py verify DIST
 python3 tools/wine/win64_dist.py verify --layout unified --require-prefix-template DIST
 ```
 
+The player bundles only the i386 distribution and offers the Win64 layer as a
+download. Pack that layer from a unified distribution:
+
+```sh
+python3 tools/wine/win64_dist.py pack-x64 DIST OUT
+```
+
+`OUT/hitode-wine-x64-<version>.tar.xz` holds what the i386 distribution lacks:
+`lib/wine/x86_64-windows`, `lib/wine/x86_64-unix`,
+`share/hitode/identity/x86_64-windows` and the `#arch=win64` prefix template in
+`share/hitode/prefix`. `share/hitode/wine-x64.json` lists every file with its
+size and SHA-256. The same files give the same archive. The command prints the
+archive's size and SHA-256.
+
+To publish it, upload the archive to a release and set the launcher's
+[pinned URL and SHA-256](configuration.md#environment-variables). The template
+links modules of both widths, so pack a build whose i386 half has the modules of
+the [pinned distribution](../tools/release/wine.json).
+
 ## Text reader DLL
 
 Pinned Wine includes `LunaHook32.dll`. Rebuild it only when updating
