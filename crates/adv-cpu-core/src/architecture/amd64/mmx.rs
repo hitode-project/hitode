@@ -1,7 +1,7 @@
 //! MMX forms of the AMD64 execution slice. The registers are the
 //! significands of the physical x87 slots, independent of TOP.
 use super::{
-    PackedIntOp, apply_packed_int, low_lane, madd_words, read, read_insert_word,
+    PackedIntOp, apply_packed_int, convert_lanes, low_lane, madd_words, read, read_insert_word,
     simd_isa::{horizontal, madd_bytes, mul_round_words, sign_lanes},
     sum_abs_diff, write,
 };
@@ -29,6 +29,12 @@ pub(in crate::amd64) enum MmxOp {
     MoveMask,
     /// MASKMOVQ writes selected bytes at the implicit address in RDI.
     MaskMove,
+    /// Two lanes between i32 and a float format, as `convert_lanes` has them.
+    Convert {
+        from: u8,
+        to: u8,
+        trunc: bool,
+    },
     Lanes(Kernel),
 }
 
@@ -36,6 +42,7 @@ impl MmxOp {
     pub(super) fn decode(code: Code) -> Option<Self> {
         use Code::*;
         let unpack = |high, width| Self::Unpack { high, width };
+        let convert = |from, to, trunc| Self::Convert { from, to, trunc };
         Some(match code {
             Emms => Self::Emms,
             Movd_mm_rm32 | Movd_rm32_mm => Self::Move { width: 4 },
@@ -53,6 +60,12 @@ impl MmxOp {
             Pextrw_r32_mm_imm8 | Pextrw_r64_mm_imm8 => Self::ExtractWord,
             Pmovmskb_r32_mm | Pmovmskb_r64_mm => Self::MoveMask,
             Maskmovq_rDI_mm_mm => Self::MaskMove,
+            Cvtpi2ps_xmm_mmm64 => convert(2, 0, false),
+            Cvtpi2pd_xmm_mmm64 => convert(2, 1, false),
+            Cvtps2pi_mm_xmmm64 => convert(0, 2, false),
+            Cvttps2pi_mm_xmmm64 => convert(0, 2, true),
+            Cvtpd2pi_mm_xmmm128 => convert(1, 2, false),
+            Cvttpd2pi_mm_xmmm128 => convert(1, 2, true),
             Packsswb_mm_mmm64 => Self::Lanes(|a, b| pack(a, b, 2, -128, 127)),
             Packssdw_mm_mmm64 => Self::Lanes(|a, b| pack(a, b, 4, -32768, 32767)),
             Packuswb_mm_mmm64 => Self::Lanes(|a, b| pack(a, b, 2, 0, 255)),
@@ -100,6 +113,11 @@ impl MmxOp {
         insn: &Instruction,
         space: Option<&mut GuestAddressSpace>,
     ) -> Result<(), ScalarStepError> {
+        // CVTPI2PS and CVTPI2PD from memory name no MMX register, so they
+        // leave the x87 state alone.
+        if matches!(self, Self::Convert { from: 2, .. }) && insn.op1_kind() == OpKind::Memory {
+            return self.transfer(state, insn, space);
+        }
         if state.x87_status & 0x80 != 0 {
             return Err(ScalarStepError::X87Exception);
         }
@@ -137,18 +155,26 @@ impl MmxOp {
         let width = match self {
             Self::Move { width } => width,
             Self::Unpack { high: false, .. } => 4,
+            Self::Convert { from: 1, .. } => 16,
             _ => 8,
         };
         let (dest, source) = (insn.op0_register(), insn.op1_register());
-        let rhs = if source.is_mm() {
+        let mut rhs = if source.is_mm() {
             significand(state, source.number())
         } else if insn.op1_kind() == OpKind::Immediate8 {
             u128::from(insn.immediate8()).to_le_bytes()
         } else if matches!(self, Self::InsertWord) {
             u128::from(read_insert_word(state, insn, space.as_deref())?).to_le_bytes()
         } else {
-            read(state, insn, width, false, space.as_deref())?
+            read(state, insn, width, width == 16, space.as_deref())?
         };
+        if let Self::Convert { from, to, trunc } = self {
+            rhs = convert_lanes(state, &rhs, from, to, 2, trunc)?;
+            // CVTPI2PS keeps the high half of its destination.
+            if to != 2 {
+                return write(state, insn, 8 << to, false, to == 1, &rhs, space);
+            }
+        }
         if !dest.is_mm() {
             return write(state, insn, width, false, true, &rhs, space);
         }
@@ -563,5 +589,106 @@ mod tests {
         assert_eq!(bytes, [0, 0x22, 0, 0x44]);
         assert_eq!(s.x87_regs, registers);
         assert_eq!((s.x87_status, s.x87_tag), (0, 0));
+    }
+
+    // spec: EXEC-AMD64-62
+    #[test]
+    fn mmx_float_conversions_round_and_report_through_mxcsr() {
+        let singles = |a: f32, b: f32| u64::from(b.to_bits()) << 32 | u64::from(a.to_bits());
+        let lanes = |a: i32, b: i32| u64::from(b as u32) << 32 | u64::from(a as u32);
+        let indefinite = i32::MIN;
+        // cvtps2pi mm1,xmm0 or cvttps2pi mm1,xmm0; RC, source, lanes, flags
+        for (opcode, rc, source, expected, flags) in [
+            (0x2d, 0, singles(2.5, -2.5), lanes(2, -2), 0x20),
+            (0x2d, 1, singles(2.5, -2.5), lanes(2, -3), 0x20),
+            (0x2d, 2, singles(2.5, -2.5), lanes(3, -2), 0x20),
+            (0x2d, 3, singles(2.5, -2.5), lanes(2, -2), 0x20),
+            (0x2c, 2, singles(2.5, -2.5), lanes(2, -2), 0x20),
+            (
+                0x2d,
+                0,
+                singles(7.0, i32::MIN as f32),
+                lanes(7, i32::MIN),
+                0,
+            ),
+            (
+                0x2d,
+                0,
+                singles(f32::NAN, 2147483648.0),
+                lanes(indefinite, indefinite),
+                1,
+            ),
+            (
+                0x2c,
+                0,
+                singles(f32::NEG_INFINITY, 1.5),
+                lanes(indefinite, 1),
+                0x21,
+            ),
+        ] {
+            let mut s = ScalarState::new(0x1000);
+            s.mxcsr = 0x1f80 | rc << 13;
+            s.x87_status = 0x3800;
+            // The high half is no operand, so its signaling NaNs stay silent.
+            s.xmm[0] = [0xa5; 16];
+            s.xmm[0][8..].copy_from_slice(&0x7f80_0001_7f80_0001u64.to_le_bytes());
+            s.xmm[0][..8].copy_from_slice(&source.to_le_bytes());
+            let xmm = s.xmm;
+            step(&mut s, &[0x0f, opcode, 0xc8]);
+            assert_eq!(s.x87_regs[1], X87Register::from_parts(expected, 0xffff));
+            assert_eq!((s.x87_status, s.x87_tag), (0, 0));
+            assert_eq!(s.mxcsr & 0x3f, flags);
+            assert_eq!(s.xmm, xmm);
+        }
+        // cvtpd2pi mm1,xmm0 and cvttpd2pi mm1,xmm0
+        for (opcode, expected) in [(0x2d, lanes(i32::MAX, -2)), (0x2c, lanes(i32::MAX, -1))] {
+            let mut s = ScalarState::new(0x1000);
+            s.xmm[0][..8].copy_from_slice(&2147483647.0f64.to_le_bytes());
+            s.xmm[0][8..].copy_from_slice(&(-1.75f64).to_le_bytes());
+            step(&mut s, &[0x66, 0x0f, opcode, 0xc8]);
+            assert_eq!(s.x87_regs[1], X87Register::from_parts(expected, 0xffff));
+            assert_eq!(s.mxcsr & 0x3f, 0x20);
+        }
+        let mut s = ScalarState::new(0x1000);
+        s.x87_status = 0x3800;
+        s.x87_regs[1] = X87Register::from_parts(lanes(-3, 16_777_217), 0x3fff);
+        s.xmm[0] = [0xa5; 16];
+        step(&mut s, &[0x0f, 0x2a, 0xc1]); // cvtpi2ps xmm0,mm1
+        assert_eq!(s.xmm[0][..8], singles(-3.0, 16_777_216.0).to_le_bytes());
+        assert_eq!(s.xmm[0][8..], [0xa5; 8]);
+        assert_eq!((s.x87_status, s.x87_tag, s.mxcsr & 0x3f), (0, 0, 0x20));
+        s.mxcsr = 0x1f80;
+        step(&mut s, &[0x66, 0x0f, 0x2a, 0xc1]); // cvtpi2pd xmm0,mm1
+        assert_eq!(s.xmm[0][..8], (-3.0f64).to_le_bytes());
+        assert_eq!(s.xmm[0][8..], 16_777_217.0f64.to_le_bytes());
+        assert_eq!(s.mxcsr & 0x3f, 0);
+        assert_eq!(s.x87_regs[1].sign_exponent(), 0x3fff);
+    }
+
+    // spec: EXEC-AMD64-62
+    #[test]
+    fn mmx_float_conversions_commit_nothing_on_an_unmasked_exception() {
+        let mut s = ScalarState::new(0x1000);
+        s.x87_status = 0x3800;
+        s.mxcsr = 0x1f00; // invalid operation unmasked
+        s.xmm[0][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut expected = s.clone();
+        expected.mxcsr |= 1;
+        let i = crate::amd64::decode(s.rip, &[0x0f, 0x2d, 0xc8]).unwrap(); // cvtps2pi mm1,xmm0
+        assert_eq!(s.execute(&i, None), Err(ScalarStepError::SimdException));
+        assert_eq!(s, expected);
+        // A memory source names no MMX register: no x87 check and no entry.
+        let (mut mem, end) = data_page();
+        mem.write(end - 8, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+        s.regs[0] = end - 8;
+        s.x87_status = 0x3881;
+        let before = s.clone();
+        for code in [&[0x0f, 0x2a, 0x00][..], &[0x66, 0x0f, 0x2a, 0x00]] {
+            let i = crate::amd64::decode(s.rip, code).unwrap();
+            s.execute(&i, Some(&mut mem)).unwrap();
+            assert_eq!(s.x87_regs, before.x87_regs);
+            assert_eq!((s.x87_status, s.x87_tag), (0x3881, before.x87_tag));
+        }
+        assert_eq!(s.xmm[0][8..], 2.0f64.to_le_bytes());
     }
 }

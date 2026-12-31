@@ -137,6 +137,12 @@ pub(super) fn needs_control(i: &Instruction) -> bool {
             | M::Cvtpd2dq
             | M::Cvttpd2dq
             | M::Cvtdq2pd
+            | M::Cvtpi2ps
+            | M::Cvtpi2pd
+            | M::Cvtps2pi
+            | M::Cvttps2pi
+            | M::Cvtpd2pi
+            | M::Cvttpd2pi
             | M::Paddsb
             | M::Paddsw
             | M::Paddusb
@@ -441,10 +447,7 @@ impl Lower<'_> {
             self.a.b(exact);
             return;
         }
-        if !self.fp_armed {
-            self.a.emit(a::ldr(W, r(4), RUN, ALLOWED));
-            self.a.cbz(W, false, r(4), exact);
-        }
+        self.require_masked(exact);
         if self.convert(i, dst, exact) {
             return;
         }
@@ -695,6 +698,57 @@ impl Lower<'_> {
         commit(a, dst, out, double, packed);
     }
 
+    /// Unmasked exceptions need the exact owner.
+    pub fn require_masked(&mut self, exact: Label) {
+        if !self.fp_armed {
+            self.a.emit(a::ldr(W, r(4), RUN, ALLOWED));
+            self.a.cbz(W, false, r(4), exact);
+        }
+    }
+
+    /// Round lanes to integral values that fit the target integer. Other
+    /// inputs take the exact exit.
+    pub fn round_to_int(
+        &mut self,
+        src: VReg,
+        double: bool,
+        trunc: bool,
+        packed: bool,
+        wide: bool,
+        exact: Label,
+    ) -> VReg {
+        let a = &mut self.a;
+        normal(a, src, double, packed, false, exact);
+        if self.features.contains(H::FRINTTS) {
+            a.emit(if packed {
+                a::vfrint32(true, double, trunc, V2, src)
+            } else {
+                a::sfrint_ts(wide, double, trunc, V2, src)
+            });
+            return V2;
+        }
+        // ARM's saturating FCVT returns a different indefinite
+        // integer. Keep any borderline exponent on the exact path.
+        let (log, bits, shift, bias) = if double {
+            (3, 11, 52, 1023)
+        } else {
+            (2, 8, 23, 127)
+        };
+        for n in 0..if packed { 16 >> log } else { 1 } {
+            a.emit_all(&[
+                a::vumov(log, r(3), src, n),
+                a::ubfx(X, r(3), r(3), shift, bits),
+                a::cmp_imm(W, r(3), bias + if wide { 62 } else { 30 }, false),
+            ]);
+            a.b_cond(Cond::Hs, exact);
+        }
+        if trunc {
+            return src;
+        }
+        a.emit(round(packed, double, false, V2, src));
+        V2
+    }
+
     fn convert(&mut self, i: &Instruction, dst: VReg, exact: Label) -> bool {
         let op = i.mnemonic();
         match op {
@@ -783,44 +837,10 @@ impl Lower<'_> {
                     },
                     packed,
                 );
+                let rounded = self.round_to_int(src, double, trunc, packed, wide, exact);
                 let a = &mut self.a;
-                normal(a, src, double, packed, false, exact);
-                let rounded = if self.features.contains(H::FRINTTS) {
-                    a.emit(if packed {
-                        a::vfrint32(true, double, trunc, V2, src)
-                    } else {
-                        a::sfrint_ts(wide, double, trunc, V2, src)
-                    });
-                    V2
-                } else {
-                    // ARM's saturating FCVT returns a different indefinite
-                    // integer. Keep any borderline exponent on the exact path.
-                    let (log, bits, shift, bias) = if double {
-                        (3, 11, 52, 1023)
-                    } else {
-                        (2, 8, 23, 127)
-                    };
-                    for n in 0..if packed { 16 >> log } else { 1 } {
-                        a.emit_all(&[
-                            a::vumov(log, r(3), src, n),
-                            a::ubfx(X, r(3), r(3), shift, bits),
-                            a::cmp_imm(W, r(3), bias + if wide { 62 } else { 30 }, false),
-                        ]);
-                        a.b_cond(Cond::Hs, exact);
-                    }
-                    if trunc {
-                        src
-                    } else {
-                        a.emit(round(packed, double, false, V2, src));
-                        V2
-                    }
-                };
                 if packed {
-                    if double {
-                        a.emit_all(&[a::vfcvtzs_2d(V2, rounded), a::vxtn_2s(dst, V2)]);
-                    } else {
-                        a.emit(a::vtoint(true, true, dst, rounded));
-                    }
+                    to_int(a, dst, rounded, double);
                 } else {
                     let cvt = if double {
                         a::fcvt_int_mode
@@ -834,6 +854,15 @@ impl Lower<'_> {
             _ => return false,
         }
         true
+    }
+}
+
+/// Convert every lane to i32. Two binary64 lanes fill the low half.
+pub(super) fn to_int(a: &mut Asm, dst: VReg, rounded: VReg, double: bool) {
+    if double {
+        a.emit_all(&[a::vfcvtzs_2d(V2, rounded), a::vxtn_2s(dst, V2)]);
+    } else {
+        a.emit(a::vtoint(true, true, dst, rounded));
     }
 }
 

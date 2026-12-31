@@ -16,6 +16,7 @@ use crate::{
     },
     executor::amd64::{
         abi::{pinned, r, xmm},
+        fp::to_int,
         lower::Lower,
     },
     translate::front::amd64::{Instruction, K, M, gpr},
@@ -36,12 +37,36 @@ const SLOTS: u32 = offset_of!(Amd64State, x87_regs) as u32;
 const STATUS_WORD: u32 = offset_of!(Amd64State, x87_status) as u32;
 const TAG_WORD: u32 = offset_of!(Amd64State, x87_tag) as u32;
 
+/// Address the x87 image. The entry frame keeps the state pointer at the
+/// stack top.
+const IMAGE: [u32; 3] = [
+    a::ldr(X, STATE, Reg::ZR, 0),
+    a::ldrh(STATUS, STATE, STATUS_WORD),
+    a::add_imm(X, REGS, STATE, SLOTS, false),
+];
+/// Clear TOP and mark every tag valid.
+const ENTER: [u32; 3] = [
+    a::bfi(W, STATUS, Reg::ZR, 11, 3),
+    a::strh(STATUS, STATE, STATUS_WORD),
+    a::strh(Reg::ZR, STATE, TAG_WORD),
+];
+
 const fn slot(n: usize) -> i32 {
     (n * size_of::<adv_cpu_core::X87Register>()) as i32
 }
 
+fn converts(op: M) -> bool {
+    matches!(
+        op,
+        M::Cvtpi2ps | M::Cvtpi2pd | M::Cvtps2pi | M::Cvttps2pi | M::Cvtpd2pi | M::Cvttpd2pi
+    )
+}
+
 fn selected(i: &Instruction) -> bool {
-    i.mnemonic() == M::Emms || i.op0_register().is_mm() || i.op1_register().is_mm()
+    i.mnemonic() == M::Emms
+        || converts(i.mnemonic())
+        || i.op0_register().is_mm()
+        || i.op1_register().is_mm()
 }
 
 impl Lower<'_> {
@@ -58,33 +83,21 @@ impl Lower<'_> {
             self.a.b(exact);
             return true;
         }
-        // The entry frame keeps the state pointer at the stack top.
-        self.a.emit_all(&[
-            a::ldr(X, STATE, Reg::ZR, 0),
-            a::ldrh(STATUS, STATE, STATUS_WORD),
-            a::and_imm(W, r(5), STATUS, 0x80),
-        ]);
-        self.a.cbz(W, true, r(5), exact);
+        if converts(op) {
+            self.mmx_convert(i, exact);
+            return true;
+        }
+        self.a.emit_all(&IMAGE);
+        self.pending(exact);
         if op == M::Emms {
             self.a
                 .emit_all(&[a::movz(W, r(0), 0xffff, 0), a::strh(r(0), STATE, TAG_WORD)]);
             return true;
         }
-        let enter = [
-            a::bfi(W, STATUS, Reg::ZR, 11, 3),
-            a::strh(STATUS, STATE, STATUS_WORD),
-            a::strh(Reg::ZR, STATE, TAG_WORD),
-        ];
-        self.a.emit(a::add_imm(X, REGS, STATE, SLOTS, false));
         let (dest, source) = (i.op0_register(), i.op1_register());
         if dest.is_mm() {
             self.mmx_result(i, exact);
-            let at = slot(dest.number());
-            self.a.emit_all(&[
-                a::vstur(VMem::D, D, REGS, at),
-                a::movz(W, r(0), 0xffff, 0),
-                a::sturh(r(0), REGS, at + 8),
-            ]);
+            self.write_slot(dest.number());
         } else {
             let from = slot(source.number());
             let size = if op == M::Movd { W } else { X };
@@ -95,7 +108,7 @@ impl Lower<'_> {
                 self.memory(r(1), bytes, true, self.proven(i, bytes));
                 let access = self.accesses.last_mut().unwrap();
                 access.next = Some(i.next_ip());
-                access.commit = Some(enter);
+                access.commit = Some(ENTER);
             } else if matches!(op, M::Pextrw | M::Pmovmskb) {
                 let dst = pinned(gpr(dest).index);
                 self.a.emit(a::vldur(VMem::D, D, REGS, from));
@@ -113,8 +126,70 @@ impl Lower<'_> {
                     .emit(a::ldur(size, pinned(gpr(dest).index), REGS, from));
             }
         }
-        self.a.emit_all(&enter);
+        self.a.emit_all(&ENTER);
         true
+    }
+
+    fn pending(&mut self, exact: Label) {
+        self.a.emit(a::and_imm(W, r(5), STATUS, 0x80));
+        self.a.cbz(W, true, r(5), exact);
+    }
+
+    fn write_slot(&mut self, n: usize) {
+        self.a.emit_all(&[
+            a::vstur(VMem::D, D, REGS, slot(n)),
+            a::movz(W, r(0), 0xffff, 0),
+            a::sturh(r(0), REGS, slot(n) + 8),
+        ]);
+    }
+
+    /// The range checks use x3-x5, so the x87 image is addressed again once
+    /// the result is ready. Nothing can leave the unit after that.
+    fn mmx_convert(&mut self, i: &Instruction, exact: Label) {
+        let op = i.mnemonic();
+        let (dest, source) = (i.op0_register(), i.op1_register());
+        // CVTPI2PS and CVTPI2PD from memory name no MMX register, so they
+        // leave the x87 state alone.
+        let enters = dest.is_mm() || source.is_mm();
+        self.require_masked(exact);
+        if enters {
+            self.a.emit_all(&IMAGE);
+            self.pending(exact);
+        }
+        if dest.is_mm() {
+            let double = matches!(op, M::Cvtpd2pi | M::Cvttpd2pi);
+            let trunc = matches!(op, M::Cvttps2pi | M::Cvttpd2pi);
+            let mut s = self.vector_source(i, if double { 16 } else { 8 }, double);
+            if !double && source.is_xmm() {
+                // The high lanes are not operands and must not raise anything.
+                self.a.emit(a::vmov(false, S, s));
+                s = S;
+            }
+            let rounded = self.round_to_int(s, double, trunc, true, false, exact);
+            to_int(&mut self.a, D, rounded, double);
+        } else {
+            let s = if source.is_mm() {
+                self.a
+                    .emit(a::vldur(VMem::D, S, REGS, slot(source.number())));
+                S
+            } else {
+                self.vector_source(i, 8, false)
+            };
+            let dst = xmm(dest.number());
+            // The high half of the source is zero, which converts exactly.
+            self.a.emit_all(&if op == M::Cvtpi2ps {
+                [a::vfromint(A, s), a::vins(3, dst, 0, A, 0)]
+            } else {
+                [a::vsxtl_2d(A, s), a::vfromint_2d(dst, A)]
+            });
+        }
+        if enters {
+            self.a.emit_all(&IMAGE);
+            if dest.is_mm() {
+                self.write_slot(dest.number());
+            }
+            self.a.emit_all(&ENTER);
+        }
     }
 
     /// Leave the new significand in the low half of `D`.

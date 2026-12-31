@@ -83,7 +83,7 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: AMD64 MMX registers MUST alias the physical x87 significands independent of TOP, and a register write MUST set the high 16 bits. A successful MMX instruction MUST clear TOP and mark all tags valid. `EMMS` MUST mark all tags empty.
 **Verification**: Test
 
-This covers the 64-bit integer forms of MMX, SSE, SSE2 and SSSE3. CPUID leaf 1 reports MMX, and the extended leaf reports no standard feature bits. A pending unmasked x87 exception stops the instruction before its operand access. A faulting operand leaves the registers, TOP and tags unchanged. The interpreter and the native engine execute the same forms. MASKMOVQ addresses memory through RDI and accesses only the selected bytes. It checks them all before the first write, so the native engine runs it as an exact value operation.
+This covers the 64-bit integer forms of MMX, SSE, SSE2 and SSSE3 and the conversions between MMX integers and XMM floats. CVTPI2PS and CVTPI2PD with a memory source name no MMX register, so they neither check for a pending x87 exception nor change x87 state. An unmasked SIMD exception leaves the registers, TOP and tags unchanged. CPUID leaf 1 reports MMX, and the extended leaf reports no standard feature bits. A pending unmasked x87 exception stops the instruction before its operand access. A faulting operand leaves the registers, TOP and tags unchanged. The interpreter and the native engine execute the same forms. MASKMOVQ addresses memory through RDI and accesses only the selected bytes. It checks them all before the first write, so the native engine runs it as an exact value operation.
 
 ## Host calls
 

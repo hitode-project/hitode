@@ -1573,10 +1573,24 @@ fn execute_packed_convert(
 ) -> Result<(), ScalarStepError> {
     let unsupported = ScalarStepError::Unsupported(insn.code());
     let index = xmm(insn.op0_register()).ok_or(unsupported)?;
+    let width = count * if from == 1 { 8 } else { 4 };
+    let source = read(state, insn, width, width == 16, space)?;
+    state.xmm[index] = convert_lanes(state, &source, from, to, count, trunc)?;
+    Ok(())
+}
+
+/// Convert `count` lanes between binary32 (0), binary64 (1) and i32 (2).
+/// MXCSR takes the exceptions even when an unmasked one drops the result.
+fn convert_lanes(
+    state: &mut ScalarState,
+    source: &[u8; 16],
+    from: u8,
+    to: u8,
+    count: usize,
+    trunc: bool,
+) -> Result<[u8; 16], ScalarStepError> {
     let source_width = if from == 1 { 8 } else { 4 };
     let target_width = if to == 1 { 8 } else { 4 };
-    let aligned = insn.op1_kind() == OpKind::Memory && count * source_width == 16;
-    let source = read(state, insn, count * source_width, aligned, space)?;
     let mxcsr = state.mxcsr;
     let rc = if trunc {
         1
@@ -1587,7 +1601,7 @@ fn execute_packed_convert(
     let mut pre = 0u16;
     let mut post = 0u16;
     for lane in 0..count {
-        let raw = lane_at(&source, lane * source_width, source_width);
+        let raw = lane_at(source, lane * source_width, source_width);
         let mut a = raw;
         if from != 2 {
             if to == 2 {
@@ -1614,8 +1628,7 @@ fn execute_packed_convert(
             .copy_from_slice(&result.to_le_bytes()[..target_width]);
     }
     commit_mxcsr(state, pre, post)?;
-    state.xmm[index] = out;
-    Ok(())
+    Ok(out)
 }
 
 fn execute_convert(

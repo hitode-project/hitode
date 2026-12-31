@@ -2789,6 +2789,22 @@ fn mmx_forms() -> Vec<Mmx> {
     forms
 }
 
+/// Conversions from XMM or memory to MMX: truncating, then rounding.
+fn mmx_from_float() -> [Mmx; 4] {
+    [
+        (&[0x0f, 0x2c][..], 8),
+        (&[0x0f, 0x2d], 8),
+        (&[0x66, 0x0f, 0x2c], 16),
+        (&[0x66, 0x0f, 0x2d], 16),
+    ]
+    .map(|(opcode, width)| Mmx {
+        opcode: opcode.to_vec(),
+        immediate: None,
+        width,
+        store: false,
+    })
+}
+
 /// Lane extremes, shift counts around every lane width, and mixed bytes.
 const MMX_VALUES: [u64; 14] = [
     0,
@@ -2952,7 +2968,7 @@ fn mmx_moves_and_emms_match_the_interpreter_without_fallback() {
 #[test]
 fn mmx_operand_faults_leave_x87_state_untouched() {
     for profile in profiles() {
-        for form in mmx_forms() {
+        for form in mmx_forms().into_iter().chain(mmx_from_float()) {
             // Behind a committed prefix: inc rax; OP mm0,[rdi]
             let code = [vec![0x48, 0xff, 0xc0], form.code(0x07)].concat();
             let width = form.width;
@@ -3013,6 +3029,11 @@ fn mmx_operand_faults_leave_x87_state_untouched() {
 fn pending_x87_exception_stops_native_mmx_before_its_operand() {
     for profile in profiles() {
         let mut cases: Vec<_> = mmx_forms().iter().map(|form| form.code(0x07)).collect();
+        for form in mmx_from_float() {
+            cases.extend([form.code(0x07), form.code(0xc1)]);
+        }
+        cases.push(vec![0x0f, 0x2a, 0xc1]); // cvtpi2ps xmm0,mm1
+        cases.push(vec![0x66, 0x0f, 0x2a, 0xc1]); // cvtpi2pd xmm0,mm1
         cases.push(vec![0x0f, 0xfc, 0xc1]); // paddb mm0,mm1
         cases.push(vec![0x0f, 0x71, 0xd0, 1]); // psrlw mm0,1
         cases.push(vec![0x0f, 0x7e, 0xc0]); // movd eax,mm0
@@ -3210,4 +3231,208 @@ fn maskmovq_matches_the_interpreter_and_checks_every_selected_byte_first() {
         assert_eq!(e.state.regs[0], 2);
         assert_eq!(e.interpreter_fallbacks(), 0);
     }
+}
+
+/// Run one conversion on both engines under every rounding mode, with and
+/// without DAZ/FZ, and with invalid or precision exceptions unmasked.
+fn check_conversion(e: &mut Amd64Executor, code: &[u8], source: [u8; 16], inline: bool) {
+    let register = code[code.len() - 1] >= 0xc0;
+    let mut oracle = executor(code);
+    e.memory.write(G, code).unwrap();
+    e.memory.write(G + code.len() as u64, &[0xcc]).unwrap();
+    for control in [0x1f80, 0x9fc0, 0x1f00, 0x0f80] {
+        for rc in 0..4 {
+            for cpu in [&mut *e, &mut oracle] {
+                let bits = u64::from_le_bytes(source[..8].try_into().unwrap());
+                seed_mmx(&mut cpu.state, !bits, bits);
+                cpu.state.mxcsr = control | rc << 13;
+                cpu.state.xmm[0] = [0xa5; 16];
+                cpu.state.xmm[1] = source;
+                cpu.state.xmm[9] = source;
+                cpu.state.regs[7] = DATA;
+                cpu.memory.write(DATA, &source).unwrap();
+            }
+            let before = oracle.state.clone();
+            let exact = e.code.native.exact_values;
+            let what = format!("{code:x?} {source:x?} {control:x} {rc}");
+            let expected =
+                adv_cpu_core::amd64::Tier0::default().step(&mut oracle.state, &mut oracle.memory);
+            assert_eq!(e.step(), expected, "{what}");
+            assert_eq!(e.state, oracle.state, "{what}");
+            assert_eq!(e.interpreter_fallbacks(), 0, "{what}");
+            let from_int = code.contains(&0x2a);
+            if expected.is_some() || from_int && !register {
+                assert_eq!(e.state.x87_status, before.x87_status, "{what}");
+                assert_eq!(e.state.x87_tag, before.x87_tag, "{what}");
+                assert_eq!(e.state.x87_regs, before.x87_regs, "{what}");
+            } else {
+                assert_eq!((e.state.x87_status, e.state.x87_tag), (0x4521, 0), "{what}");
+            }
+            if inline && control & 0x1f80 == 0x1f80 {
+                assert_eq!(e.code.native.exact_values, exact, "{what}");
+            }
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-1
+#[test]
+fn mmx_float_conversions_match_the_interpreter_without_fallback() {
+    // The first ten values convert inline on every profile.
+    let floats = [
+        0.0,
+        -0.0,
+        0.5,
+        1.5,
+        -2.5,
+        -0.75,
+        16_777_216.0,
+        1_073_741_823.5,
+        -1_073_741_823.5,
+        1e-30,
+        2_147_483_647.0,
+        2_147_483_647.5,
+        2_147_483_648.0,
+        -2_147_483_648.0,
+        -2_147_483_648.5,
+        -2_147_483_649.0,
+        1e30,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let pack = |low: u64, high: u64| (u128::from(high) << 64 | u128::from(low)).to_le_bytes();
+    let mut singles: Vec<_> = floats.iter().map(|&x| (x as f32).to_bits()).collect();
+    // 1073741823.5 rounds up to a borderline binary32 exponent.
+    singles[7] = 1_073_741_760f32.to_bits();
+    singles[8] = (-1_073_741_760f32).to_bits();
+    singles.extend([1, 0x807f_ffff, 0x7f80_0001]); // subnormals, signaling NaN
+    let mut doubles: Vec<_> = floats.iter().map(|x| x.to_bits()).collect();
+    doubles.extend([1, 0x800f_ffff_ffff_ffff, 0x7ff0_0000_0000_0001]);
+    let integers = [
+        0,
+        1,
+        -1,
+        i32::MIN,
+        i32::MAX,
+        16_777_217,
+        -16_777_219,
+        0x7fff_ffbf,
+    ];
+    for profile in profiles() {
+        let mut e = executor(&[]);
+        e.code.native.features = Some(profile);
+        for (n, form) in mmx_from_float().iter().enumerate() {
+            let values = if n < 2 { singles.len() } else { doubles.len() };
+            // mm2,xmm1; mm7,xmm9; mm2,[rdi]
+            let mut high = form.code(0xf9);
+            high.insert(usize::from(n >= 2), 0x41);
+            for code in [form.code(0xd1), high, form.code(0x17)] {
+                for a in 0..values {
+                    for b in 0..values {
+                        let source = if n < 2 {
+                            let low = u64::from(singles[b]) << 32 | u64::from(singles[a]);
+                            // The high half must raise nothing.
+                            pack(low, 0x7f80_0001_4f00_0000)
+                        } else {
+                            pack(doubles[a], doubles[b])
+                        };
+                        check_conversion(&mut e, &code, source, a < 10 && b < 10);
+                    }
+                }
+            }
+        }
+        for prefix in [&[][..], &[0x66]] {
+            // xmm0,mm1; xmm9,mm3; xmm0,[rdi]
+            for (rex, modrm) in [(&[][..], 0xc1), (&[0x44], 0xcb), (&[], 0x07)] {
+                let code = [prefix, rex, &[0x0f, 0x2a, modrm]].concat();
+                for a in integers {
+                    for b in integers {
+                        let low = u64::from(b as u32) << 32 | u64::from(a as u32);
+                        check_conversion(&mut e, &code, pack(low, !0), true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-MEM-5
+#[test]
+fn mmx_conversions_from_integer_memory_ignore_x87_state() {
+    for profile in profiles() {
+        for code in [&[0x0f, 0x2a, 0x07][..], &[0x66, 0x0f, 0x2a, 0x07]] {
+            for at in [SP - 8, SP - 7, SP] {
+                let mut e = executor(code);
+                let mut oracle = executor(code);
+                e.code.native.features = Some(profile);
+                for cpu in [&mut e, &mut oracle] {
+                    seed_mmx(&mut cpu.state, 1, 2);
+                    cpu.state.x87_status |= 0x80;
+                    cpu.state.regs[7] = at;
+                    cpu.memory.write(SP - 8, &[0x81; 8]).unwrap();
+                }
+                let before = e.state.clone();
+                let what = format!("{profile} {code:x?} {at:x}");
+                let mut tier0 = adv_cpu_core::amd64::Tier0::default();
+                let expected = tier0.step(&mut oracle.state, &mut oracle.memory);
+                assert_eq!(expected.is_some(), at != SP - 8, "{what}");
+                assert_eq!(e.step(), expected, "{what}");
+                assert_eq!(e.state, oracle.state, "{what}");
+                assert_eq!(e.state.x87_regs, before.x87_regs, "{what}");
+                assert_eq!(e.state.x87_status, before.x87_status, "{what}");
+                assert_eq!(e.state.x87_tag, before.x87_tag, "{what}");
+                assert_eq!(e.interpreter_fallbacks(), 0, "{what}");
+                if expected.is_some() {
+                    assert_eq!(e.state, before, "{what}");
+                }
+            }
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-3
+#[test]
+fn promoted_mmx_conversion_loop_matches_the_interpreter() {
+    let mut code = vec![
+        0x0f, 0x6f, 0x06, // head: movq mm0,[rsi]
+        0x0f, 0x2a, 0xc0, // cvtpi2ps xmm0,mm0
+        0x0f, 0x59, 0xc1, // mulps xmm0,xmm1
+        0x0f, 0x2d, 0xc8, // cvtps2pi mm1,xmm0
+        0x0f, 0x2c, 0xd0, // cvttps2pi mm2,xmm0
+        0x66, 0x0f, 0x2a, 0x16, // cvtpi2pd xmm2,[rsi]
+        0x66, 0x0f, 0x59, 0xd3, // mulpd xmm2,xmm3
+        0x66, 0x0f, 0x2d, 0xda, // cvtpd2pi mm3,xmm2
+        0x66, 0x0f, 0x2c, 0xe2, // cvttpd2pi mm4,xmm2
+        0x0f, 0xfe, 0xca, // paddd mm1,mm2
+        0x0f, 0xfe, 0xdc, // paddd mm3,mm4
+        0x0f, 0xef, 0xcb, // pxor mm1,mm3
+        0x0f, 0x7f, 0x0f, // movq [rdi],mm1
+        0x48, 0x83, 0xc6, 0x08, // add rsi,8
+        0x48, 0x83, 0xc7, 0x08, // add rdi,8
+        0x48, 0xff, 0xc9, // dec rcx
+    ];
+    let back = code.len() as u8 + 2;
+    code.extend([0x75, back.wrapping_neg()]); // jnz head
+    code.extend([0x0f, 0x77, 0xd9, 0xe8, 0xcc]); // emms; fld1; int3
+    workload(
+        &code,
+        |e| {
+            e.state.regs[6] = DATA;
+            e.state.regs[7] = DATA + 0x4000;
+            e.state.regs[1] = 400;
+            seed_mmx(&mut e.state, 1, 2);
+            for lane in e.state.xmm[1].as_chunks_mut::<4>().0 {
+                *lane = 0.375f32.to_le_bytes();
+            }
+            for lane in e.state.xmm[3].as_chunks_mut::<8>().0 {
+                *lane = (-1.625f64).to_le_bytes();
+            }
+            let input: Vec<u8> = (0..800i32)
+                .flat_map(|n| ((n - 400) * 37_123).to_le_bytes())
+                .collect();
+            e.memory.write(DATA, &input).unwrap();
+        },
+        &[],
+    );
 }
