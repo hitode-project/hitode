@@ -1,13 +1,16 @@
-//! Committed file extents, keyed by (device, inode, file offset). SparseMemory
-//! does not expose host mappings. Only stores to live shared aliases trap.
+//! Data sections map their file's pages into SparseMemory, which keeps shared
+//! stores coherent and detaches copy-on-write pages. Files without mappable
+//! pages and reserved sections are copied instead, as committed extents keyed
+//! by (device, inode, file offset). Only stores to those shared copies trap.
 use super::*;
 use crate::memory::{self, amd64::permissions};
 use adv_machine::amd64::{Fault, MemoryError, PAGE, RW, Stop64, Vm64};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::{AsFd, AsRawFd, RawFd},
         unix::fs::FileExt,
     },
     sync::Arc,
@@ -26,6 +29,51 @@ pub(crate) struct View {
     pub files: Vec<Backing>,
     pub pages: BTreeMap<u64, u32>,
     pub private: BTreeSet<u64>,
+    /// The guest pages are the file's own pages. They need no `files`: every
+    /// other view, process and descriptor sees a store as it happens.
+    pub live: Option<Live>,
+}
+
+thread_local! {
+    // Files a process of this execution owner maps for direct stores.
+    static WRITERS: RefCell<Vec<Identity>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A view that maps the file's pages. While it can store to them, no buffered
+/// read may keep bytes from before a store.
+pub(crate) struct Live {
+    writer: Option<Identity>,
+}
+
+impl Live {
+    pub fn new(identity: Option<Identity>, writable: bool) -> Self {
+        let writer = identity.filter(|_| writable);
+        if let Some(id) = writer {
+            WRITERS.with_borrow_mut(|files| files.push(id));
+        }
+        Self { writer }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(id) = self.writer {
+            // The owner thread may already be past its thread locals.
+            let _ = WRITERS.try_with(|files| {
+                let mut files = files.borrow_mut();
+                if let Some(at) = files.iter().position(|&file| file == id) {
+                    files.swap_remove(at);
+                }
+            });
+        }
+    }
+}
+
+/// Whether a mapped view can change the file of `fd` without a request.
+pub(super) fn written_directly(fd: RawFd) -> bool {
+    WRITERS.with_borrow(|files| {
+        !files.is_empty() && crate::journal::fd_file_id(fd).is_none_or(|id| files.contains(&id))
+    })
 }
 
 impl View {
@@ -40,6 +88,7 @@ impl View {
             files: Vec::new(),
             pages: BTreeMap::new(),
             private: BTreeSet::new(),
+            live: None,
         }
     }
     pub fn validate(&self, prot: u32) -> Result<(), Status> {
@@ -375,6 +424,7 @@ impl Process64 {
         bytes: &[u8],
         ack: bool,
     ) -> Result<(), Status> {
+        mem.file_changed(id, offset, bytes.len() as u64);
         for v in self.views.values_mut() {
             for b in v.files.iter_mut().filter(|b| b.identity == Some(id)) {
                 let mut first = b.offset.max(offset);

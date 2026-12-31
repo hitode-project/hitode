@@ -195,7 +195,8 @@ pub(super) fn prepare(
         let ahead = (4096..=16384).contains(&len)
             && a[1] == 0
             && fd.access & 6 == 0
-            && fd.options & 0x808 == 0; // buffered, without FILE_RANDOM_ACCESS
+            && fd.options & 0x808 == 0 // buffered, without FILE_RANDOM_ACCESS
+            && !views::written_directly(fd.fd);
         let at = offset.unwrap_or_else(|| state.position.get());
         if ahead
             && let Some(bytes) = env

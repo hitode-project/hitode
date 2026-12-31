@@ -386,6 +386,16 @@ impl Process64 {
         {
             return Err(status::ACCESS_VIOLATION);
         }
+        if self
+            .views
+            .get(&allocation)
+            .is_some_and(|view| view.live.is_some())
+        {
+            let copy = protection & (super::PAGE_WRITECOPY | super::PAGE_EXECUTE_WRITECOPY) != 0;
+            vm.memory
+                .set_copy_on_write(range.start, range.end - range.start, copy)
+                .map_err(|_| status::NOT_COMMITTED)?;
+        }
         vm.protect_guarded(start, range.end - range.start, perm, guard)
             .map_err(|_| status::NOT_COMMITTED)?;
         if let Some(view) = self.views.get_mut(&allocation) {

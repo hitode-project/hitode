@@ -7,7 +7,8 @@ use crate::{
     protocol::*,
     section::{self, PE_IMAGE_INFO_SIZE, view_access},
 };
-use adv_machine::amd64::{GRANULE, MemoryError, PAGE, Placement, RW, USER_END, Vm64};
+use adv_cpu::shared_memory::SharedAllocation;
+use adv_machine::amd64::{GRANULE, MemoryError, PAGE, Permissions, Placement, RW, USER_END, Vm64};
 use std::{
     fs::File,
     ops::Range,
@@ -19,7 +20,45 @@ const SEC_IMAGE: u32 = 0x100_0000;
 const IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
 
 pub(crate) use super::views::View;
-use super::views::{Backing, RESERVE};
+use super::views::{Backing, Live, RESERVE};
+
+/// Map the file's own pages. The caller copies the bytes instead when the
+/// descriptor cannot be mapped or the view reaches past the file's last page,
+/// where a host access would fault.
+fn map_live(
+    vm: &mut Vm64,
+    base: GuestVa,
+    len: u64,
+    perms: Permissions,
+    fd: std::os::fd::RawFd,
+    offset: u64,
+    copy: bool,
+) -> Result<bool, Status> {
+    // SAFETY: the caller's cached server handle owns fd through this call.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let Ok(file) = fd.try_clone_to_owned().map(File::from) else {
+        return Ok(false);
+    };
+    if !file.metadata().is_ok_and(|stat| {
+        stat.is_file() && stat.len().next_multiple_of(PAGE) >= offset.saturating_add(len)
+    }) {
+        return Ok(false);
+    }
+    let Ok(storage) = SharedAllocation::map_file(fd, offset, len as usize, perms.write && !copy)
+    else {
+        return Ok(false);
+    };
+    vm.map_pages_with(base, len, perms, |memory| {
+        if copy {
+            memory.map_copy_on_write(base.0, len, perms, storage)
+        } else {
+            memory.map_existing_shared(base.0, len, perms, storage)
+        }
+    })
+    .map_err(|_| status::NO_MEMORY)?;
+    Ok(true)
+}
+
 fn file(env: &mut Env<'_>, handle: u32) -> Result<File, Error> {
     let fd = server::handle_fd(env, handle)?;
     // SAFETY: fd owns the descriptor through the duplication.
@@ -133,11 +172,20 @@ fn map_data(
         })?;
     let result = (|| {
         let mut view = View::new(m.protection, flags, m.offset, rounded);
-        if !reserved {
+        let copy = m.protection & (memory::PAGE_WRITECOPY | memory::PAGE_EXECUTE_WRITECOPY) != 0;
+        let live = !reserved
+            && source.is_none()
+            && map_live(vm, base, rounded, perms, fd.fd, m.offset, copy)?;
+        if !reserved && !live {
             vm.commit(base, rounded, RW)
                 .map_err(|_| status::NO_MEMORY)?;
         }
-        if reserved {
+        if live {
+            view.live = Some(Live::new(
+                crate::journal::fd_file_id(fd.fd),
+                perms.write && !copy,
+            ));
+        } else if reserved {
             view.source = Some(Arc::new(file(env, m.handle)?));
         } else if let Some(source) = source {
             let mut buf = [0; 4096];
@@ -157,8 +205,6 @@ fn map_data(
             let bytes = section::read_fd_range(fd.fd, m.offset, rounded as usize)
                 .map_err(|_| status::INVALID_VIEW_SIZE)?;
             write(&mut vm.memory, base.0, &bytes)?;
-            let copy =
-                m.protection & (memory::PAGE_WRITECOPY | memory::PAGE_EXECUTE_WRITECOPY) != 0;
             view.files.push(Backing::new(
                 base.0,
                 Arc::new(file(env, m.handle)?),
@@ -168,7 +214,7 @@ fn map_data(
                 perms.write && !copy,
             ));
         }
-        if !reserved {
+        if !reserved && !live {
             vm.protect(base, rounded, perms)
                 .map_err(|_| status::INVALID_PAGE_PROTECTION)?;
         }
@@ -188,10 +234,7 @@ fn map_data(
             });
             return Err(error);
         }
-        if perms.write
-            && m.protection & (memory::PAGE_WRITECOPY | memory::PAGE_EXECUTE_WRITECOPY) == 0
-            && !view.files.is_empty()
-        {
+        if perms.write && !copy && (live || !view.files.is_empty()) {
             crate::journal::on_map_writable_section(env, None, crate::journal::fd_file_id(fd.fd));
         }
         process.views.insert(base, view);
@@ -714,4 +757,55 @@ pub(super) fn commit_if_reserved(
     p.write_guest(&mut vm.memory, a[1], &start.to_le_bytes())?;
     p.write_guest(&mut vm.memory, size, &(end - start).to_le_bytes())?;
     Ok(true)
+}
+
+// spec: WINE-SYS-3, NT-FILE-1
+#[cfg(test)]
+#[test]
+fn live_views_share_file_pages_and_suspend_read_ahead() {
+    use super::views::written_directly;
+    use std::os::unix::fs::FileExt;
+    let path = std::env::temp_dir().join(format!("adv-live-view-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all_at(&[1; 5000], 0).unwrap();
+    let fd = file.as_raw_fd();
+    let mut machine = adv_machine::amd64::Machine64::new(16);
+    let vm = &mut machine.vm;
+    let mut place = |copy, len| {
+        let base = vm.reserve(Placement::BottomUp, len).unwrap();
+        let live = map_live(vm, base, len, RW, fd, 0, copy).unwrap();
+        live.then_some(base.0)
+    };
+    // The last partial page is mapped. A page past it would fault the host.
+    assert_eq!(place(false, 3 * PAGE), None);
+    let shared = place(false, 2 * PAGE).unwrap();
+    let copy = place(true, 2 * PAGE).unwrap();
+    let mem = &mut machine.vm.memory;
+    mem.write(shared, b"live").unwrap();
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"live");
+    // The copy follows other owners until its own first store.
+    assert_eq!(&read::<4>(mem, copy).unwrap(), b"live");
+    mem.write(copy, b"mine").unwrap();
+    file.write_all_at(b"next", 0).unwrap();
+    assert_eq!(&read::<4>(mem, copy).unwrap(), b"mine");
+    assert_eq!(&read::<4>(mem, shared).unwrap(), b"next");
+    // Read-ahead has no revision for a store through the view.
+    let id = crate::journal::fd_file_id(fd);
+    let reader = Live::new(id, false);
+    assert!(!written_directly(fd));
+    let writers = [Live::new(id, true), Live::new(id, true)];
+    assert!(written_directly(fd));
+    let [first, second] = writers;
+    drop((reader, first));
+    assert!(written_directly(fd));
+    drop(second);
+    assert!(!written_directly(fd));
 }

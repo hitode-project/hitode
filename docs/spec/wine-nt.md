@@ -42,7 +42,7 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 **Rule**: File flushing, deletion, mailslot creation and queries, and scatter/gather I/O MUST follow Wine 11's checks, statuses, server requests, and side effects.
 **Verification**: Test
 
-For sequential buffered reads on a synchronous read-only handle, the AMD64 file worker can read ahead by up to 128 KiB. The extra bytes do not advance the file position. A later read can consume them only at the expected offset on the same open file with unchanged size, timestamps and file revision.
+For sequential buffered reads on a synchronous read-only handle, the AMD64 file worker can read ahead by up to 128 KiB. The extra bytes do not advance the file position. A later read can consume them only at the expected offset on the same open file with unchanged size, timestamps and file revision. A live writable view of the file suspends read-ahead, because its stores do not change the revision.
 
 ### NT-FILE-2 File waits and cancellation
 
