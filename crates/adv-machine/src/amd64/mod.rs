@@ -6,7 +6,7 @@ pub use adv_cpu::amd64::{
     Permissions, ScalarStepError as Fault, SparseMemory, StateError64,
 };
 use adv_cpu::{GuestVa, amd64::Access};
-use std::collections::BTreeMap;
+use rustc_hash::FxHashMap;
 use std::time::Duration;
 pub use vm::{END as USER_END, GRANULE, PAGE, Placement, RW, RX, SharedRegion64, Vm64};
 
@@ -89,7 +89,7 @@ struct Thunk64 {
 /// INT3 followed by RET. Unbound calls leave the return to the guest.
 /// Unregistered INT3 instructions remain guest breakpoints.
 #[derive(Default)]
-pub struct ThunkTable64(BTreeMap<u64, Thunk64>);
+pub struct ThunkTable64(FxHashMap<u64, Thunk64>);
 
 impl Vm64 {
     pub fn install_thunks(&mut self, ids: &[u32]) -> Result<GuestVa, MemoryError> {
