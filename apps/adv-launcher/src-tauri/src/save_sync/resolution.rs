@@ -525,3 +525,189 @@ fn add_branch(
         );
     Ok(())
 }
+
+/// Captures the live active save set and, if any connected remote transport holds
+/// a different head for the same `(work_key, sync_set_id)`, records a local
+/// superseding merge revision whose `extra_parents` cover those remote heads.
+/// A subsequent sync pass then fast-forwards every repository to the local
+/// snapshot while keeping prior remote revisions in history.
+pub fn overwrite_remote_with_local_core(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    transports: &[&dyn SyncTransport],
+    is_game_running: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let _op_guard = lock_sync_op();
+    let data_dir = roots.data_dir;
+
+    let (identity, work_key, sync_set_id, set_id, local_rev, graph) = {
+        let _guard = saves::lock_profiles();
+        if is_game_running() {
+            return Err("cannot overwrite cloud saves while a game is running".into());
+        }
+        if load_pending_tx(data_dir, &game.id).is_some() {
+            return Err(
+                "a previous save operation for this game did not finish; recover it before syncing"
+                    .into(),
+            );
+        }
+        let identity = load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+        let state = load_sync_state(data_dir)?;
+        let work_key = resolve_work_key(game, &state, &identity.device_id, Some(roots.game_folder))
+            .ok_or_else(|| "link a work or set a work key before syncing".to_owned())?;
+        let index = ensure_game_sets(data_dir, &game.id, Some(work_key.clone()))
+            .map_err(|e| e.to_string())?;
+        if index.temporary_revert_to.is_some() {
+            return Err("cannot overwrite cloud saves from a temporary save set".into());
+        }
+        let pre_meta = load_set_meta(data_dir, &index.active_set_id)
+            .ok_or_else(|| format!("save set not found: {}", index.active_set_id))?;
+        let has_tracked = pre_meta.profile.locations.iter().any(|l| l.enabled)
+            || pre_meta
+                .profile
+                .registry_keys
+                .iter()
+                .any(|r| r.enabled && !r.shared_conflict);
+        if !has_tracked {
+            return Err("no_local_saves".into());
+        }
+        refresh_active_local_head(game, &index, roots, reg_io, &identity)?;
+        let mut meta = load_set_meta(data_dir, &index.active_set_id)
+            .ok_or_else(|| format!("save set not found: {}", index.active_set_id))?;
+        let head_id = meta
+            .head_rev
+            .clone()
+            .ok_or_else(|| "no_local_saves".to_owned())?;
+        if meta.suppressed_push_rev.as_deref() == Some(head_id.as_str()) {
+            return Err("cannot overwrite cloud saves from a reverted temporary snapshot".into());
+        }
+        let local_rev = load_revision(data_dir, &meta.set_id, &head_id)
+            .ok_or_else(|| format!("missing local revision: {head_id}"))?;
+        let sync_set_id = ensure_sync_set_id(data_dir, &index, &mut meta)?;
+        let set_id = meta.set_id.clone();
+
+        let mut graph = LineageGraph::default();
+        for rev in list_set_revisions(data_dir, &set_id) {
+            graph.add_local_rev(&rev);
+        }
+        if let Some(known) = state.set_ancestors.get(&scope_key(&work_key, &sync_set_id)) {
+            graph.add_chain_ancestors(&local_rev.rev_id, known);
+        }
+
+        (identity, work_key, sync_set_id, set_id, local_rev, graph)
+    };
+
+    let mut remote_heads: Vec<AncestorRef> = Vec::new();
+    let mut remote_ancestors: Vec<AncestorRef> = Vec::new();
+    let mut seen_revs: HashSet<String> = HashSet::from([local_rev.rev_id.clone()]);
+    for transport in transports {
+        let devices = match transport.list_devices() {
+            Ok(d) => d,
+            Err(err) if transport.is_local_only() => {
+                let _ = err;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        for dev_id in devices {
+            let doc = match transport.get_device_heads(&dev_id, None) {
+                Ok(HeadFetchResult::Fetched { doc, .. }) => doc,
+                Ok(HeadFetchResult::NotFound | HeadFetchResult::NotModified) => continue,
+                Err(_) if transport.is_local_only() => continue,
+                Err(err) => return Err(err),
+            };
+            let Some(head) = doc
+                .works
+                .get(&work_key)
+                .and_then(|sets| sets.get(&sync_set_id))
+            else {
+                continue;
+            };
+            if head.deleted_at.is_some() {
+                continue;
+            }
+            if !valid_id(&head.head_rev) || !valid_sha256(&head.content_digest) {
+                continue;
+            }
+            if graph.is_ancestor(&head.head_rev, &local_rev.rev_id) {
+                continue;
+            }
+            if seen_revs.insert(head.head_rev.clone()) {
+                remote_heads.push(AncestorRef {
+                    rev_id: head.head_rev.clone(),
+                    content_digest: head.content_digest.clone(),
+                });
+                if let Ok(Some(rrev)) = fetch_remote_revision_cached(
+                    data_dir,
+                    *transport,
+                    &head.head_rev,
+                    &work_key,
+                    &sync_set_id,
+                    Some(&head.content_digest),
+                ) {
+                    remote_ancestors.extend(rrev.recent_ancestors);
+                }
+            }
+        }
+    }
+
+    if remote_heads.is_empty() {
+        return Ok(local_rev.rev_id);
+    }
+
+    let now = library::now();
+    let merged_id = {
+        let _guard = saves::lock_profiles();
+        if is_game_running() {
+            return Err("cannot overwrite cloud saves while a game is running".into());
+        }
+        #[cfg(windows)]
+        if crate::saves::windows::native(roots.drive_c)
+            && crate::game_windows::game_running(game).map_err(|e| e.to_string())?
+        {
+            return Err("A game or file operation is already running.".into());
+        }
+        if crate::save_sets::has_temporary_revert(data_dir, &game.id) {
+            return Err("cannot overwrite cloud saves from a temporary save set".into());
+        }
+        let mut meta = load_set_meta(data_dir, &set_id)
+            .ok_or_else(|| format!("save set not found: {set_id}"))?;
+        if meta.head_rev.as_deref() != Some(local_rev.rev_id.as_str()) {
+            return Err("local save changed during overwrite; try again".into());
+        }
+        let mut merged = local_rev.clone();
+        let prev = std::mem::replace(&mut merged.rev_id, new_random_id("rev"));
+        merged.parent_rev = Some(prev);
+        merged.extra_parents = remote_heads.iter().map(|r| r.rev_id.clone()).collect();
+        merged.kind = RevisionKind::ActiveHead;
+        merged.pinned = false;
+        merged.label = None;
+        merged.created_at = now;
+        merged.origin_device_id = Some(identity.device_id.clone());
+        merged.origin_device_name = Some(identity.device_name.clone());
+        save_revision(data_dir, &merged).map_err(|e| e.to_string())?;
+        meta.head_rev = Some(merged.rev_id.clone());
+        meta.updated_at = now;
+        save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
+
+        let mut frontier = Vec::with_capacity(remote_heads.len() + 1);
+        frontier.push(reference(&local_rev));
+        frontier.extend(remote_heads);
+        let merged_ref = reference(&merged);
+        with_sync_state_mut(data_dir, |state| {
+            record_lineage_in_state(
+                state,
+                &work_key,
+                &sync_set_id,
+                merged_ref,
+                &frontier,
+                &remote_ancestors,
+            );
+            state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+        })?;
+        merged.rev_id
+    };
+
+    Ok(merged_id)
+}

@@ -246,6 +246,42 @@
     }
   }
 
+  async function syncAllCloudSaves() {
+    if (busy || cloudSync.syncingAll || cloudSync.probing) return;
+    error = "";
+    notice = "";
+    try {
+      const report = await cloudSync.syncAll();
+      if (!report) return;
+      await refresh();
+      const healthProblem =
+        report.health.status === "auth_error" || report.health.status === "offline"
+          ? (report.health.error ?? t("云端连接不可用"))
+          : "";
+      if (report.attempted === 0) {
+        if (healthProblem) error = healthProblem;
+        else notice = t("没有可同步的已追踪存档");
+        return;
+      }
+      const parts: string[] = [];
+      if (report.uploaded) parts.push(t("上传 {0} 款", report.uploaded));
+      if (report.pulled) parts.push(t("拉取 {0} 款", report.pulled));
+      if (report.upToDate) parts.push(t("已最新 {0} 款", report.upToDate));
+      if (report.conflicts) parts.push(t("冲突 {0} 款", report.conflicts));
+      if (report.failed) parts.push(t("失败 {0} 款", report.failed));
+      if (healthProblem) parts.push(healthProblem);
+      const summary = parts.join(" · ");
+      if (report.conflicts || report.failed || healthProblem) {
+        error = summary;
+        if (report.conflicts) expanded = true;
+      } else {
+        notice = summary || t("云端存档已是最新");
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   async function refreshCloudHealth() {
     if (!cloudView?.enabled || cloudSync.probing || busy) return;
     error = "";
@@ -565,14 +601,24 @@
             {#if rows.length > 1 && cloudView?.enabled}{@render health(cloudSync.health, cloudSync.lastError)}{/if}
           </div>
           {#if cloudView?.enabled}
-            <button
-              class="quiet"
-              type="button"
-              disabled={paused || cloudSync.probing || busy}
-              onclick={() => void refreshCloudHealth()}
-            >
-              {cloudSync.probing ? t("检测中…") : t("刷新")}
-            </button>
+            <div class="row-acts">
+              <button
+                class="quiet accent-text"
+                type="button"
+                disabled={paused || cloudSync.syncingAll || cloudSync.probing || cloudSync.retrying || busy}
+                onclick={() => void syncAllCloudSaves()}
+              >
+                {cloudSync.syncingAll ? t("正在同步…") : t("同步全部存档")}
+              </button>
+              <button
+                class="quiet"
+                type="button"
+                disabled={paused || cloudSync.probing || cloudSync.syncingAll || busy}
+                onclick={() => void refreshCloudHealth()}
+              >
+                {cloudSync.probing ? t("检测中…") : t("刷新")}
+              </button>
+            </div>
           {/if}
         </div>
         {#each rows as row (row.id)}
@@ -604,7 +650,7 @@
                 onclick={() => togglePaused(row)}>
                 {status.paused ? t("同步|恢复") : t("暂停")}
               </button>
-              <button class="quiet" disabled={busy || status.paused || cloudSync.probing || cloudSync.retrying}
+              <button class="quiet" disabled={busy || status.paused || cloudSync.probing || cloudSync.retrying || cloudSync.syncingAll}
                 onclick={() => testSaved(row)}>{testing === id ? t("正在测试…") : t("测试连接")}</button>
               {#if status.encrypt && status.hasPassphrase}
                 <button class="quiet" disabled={busy} aria-expanded={!!passphrase}

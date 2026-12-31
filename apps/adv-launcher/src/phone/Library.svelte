@@ -29,14 +29,14 @@
   import { device } from "../lib/device.svelte";
   import { gridZoom } from "../lib/grid-zoom";
   import { watchOverlap } from "../lib/reflow";
-  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs, savePrefs } from "../lib/prefs.svelte";
   import { bylineLabel } from "../lib/format";
   import { showLastGame } from "../lib/last-game.svelte";
   import { library, type LibraryView } from "../lib/library.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
-  import type { Game, LibraryFilter } from "../lib/types";
+  import type { Game, LibraryFilter, PlayabilityFilter } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
   import { textLang } from "../lib/text-lang";
 
@@ -69,7 +69,21 @@
   let preview = $state<string[] | null>(null);
   const search = $derived(searching ? query : "");
   const items = $derived(library.visible(filter, search, preview));
+  const playCounts = $derived(library.playabilityCounts(filter, search));
+  const playLabel = $derived(
+    prefs.libraryPlayability === "playable"
+      ? t("可玩")
+      : prefs.libraryPlayability === "unplayable"
+        ? t("不可玩")
+        : t("状态"),
+  );
+  const unlinkedCount = $derived(library.games.reduce((count, g) => count + (g.offline === "unlinked" ? 1 : 0), 0));
   let arranging = $state(false);
+
+  function setPlayability(mode: PlayabilityFilter) {
+    prefs.libraryPlayability = mode;
+    savePrefs();
+  }
 
   const size = new CardSize("cardPhone", 56, 200);
   $effect(() => {
@@ -201,6 +215,29 @@
   <div class="chips" role="group" aria-label={t("分类")}>
     <LibraryFilters variant="chips" {filter} count={items.length} />
     {#if library.games.length > 0}
+      <label class="chip play-chip" class:on={prefs.libraryPlayability !== "all"}>
+        <span>{playLabel}</span>
+        <Icon name="chevron-down" size={13} stroke={1.6} />
+        <select
+          value={prefs.libraryPlayability}
+          onchange={(e) => setPlayability(e.currentTarget.value as PlayabilityFilter)}
+          aria-label={t("可玩状态")}
+        >
+          <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
+          <option value="playable">{t("仅可玩（{0}）", playCounts.playable)}</option>
+          <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
+        </select>
+      </label>
+      <button
+        type="button"
+        class="chip chip-icon"
+        class:spinning={library.refreshing}
+        disabled={library.refreshing}
+        aria-label={t("刷新可玩状态")}
+        onclick={() => void library.refreshAvailability()}
+      >
+        <Icon name="refresh" size={14} stroke={1.6} />
+      </button>
       <button class="chip arrange" aria-haspopup="dialog" onclick={() => (arranging = true)}>
         <span>{t("排列")}</span>
         <Icon name="chevron-down" size={14} stroke={1.6} />
@@ -240,10 +277,41 @@
     {#if floating && searching}
       {@render searchField()}
     {:else if floating}
-      <button class="search-pill nav-capsule" aria-label={t("搜索")} onclick={toggleSearch}>
-        <Icon name="search" size={18} stroke={1.6} />
-        <span>{t("搜索")}</span>
-      </button>
+      <div class="left-tools">
+        <button class="search-icon nav-capsule" aria-label={t("搜索")} onclick={toggleSearch}>
+          <Icon name="search" size={18} stroke={1.6} />
+        </button>
+        <div class="play-capsule nav-capsule">
+          <label class="play-pick" class:active={prefs.libraryPlayability !== "all"}>
+            <span class="play-icon">
+              <Icon name="filter" size={15} stroke={1.6} />
+              {#if prefs.libraryPlayability !== "all"}<span class="filter-dot" aria-hidden="true"></span>{/if}
+            </span>
+            <span class="play-text">{playLabel}</span>
+            <span class="play-chev"><Icon name="chevron-down" size={13} stroke={1.6} /></span>
+            <select
+              value={prefs.libraryPlayability}
+              onchange={(e) => setPlayability(e.currentTarget.value as PlayabilityFilter)}
+              aria-label={t("可玩状态")}
+            >
+              <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
+              <option value="playable">{t("仅可玩（{0}）", playCounts.playable)}</option>
+              <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
+            </select>
+          </label>
+          <span class="cap-sep" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="play-refresh"
+            class:spinning={library.refreshing}
+            disabled={library.refreshing}
+            aria-label={t("刷新可玩状态")}
+            onclick={() => void library.refreshAvailability()}
+          >
+            <Icon name="refresh" size={15} stroke={1.6} />
+          </button>
+        </div>
+      </div>
     {/if}
     <div class="tools" class:nav-capsule={floating} inert={floating && searching}>
       {#if floating}
@@ -295,9 +363,9 @@
     class:occluded={!!current && !floating} inert={!!current} bind:this={grid}
     onscroll={(event) => scrollTop = Math.max(0, event.currentTarget.scrollTop)}
     use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
-    {#if library.games.some(g => g.offline === "unlinked")}
-      <button class="quiet match" onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}>
-        <Icon name="folder" size={16} /> {t("扫描文件夹并关联游戏…")}
+    {#if unlinkedCount > 0}
+      <button type="button" class="match" onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}>
+        {t("关联 {0} 款", unlinkedCount)}
       </button>
     {/if}
     <LibraryGrid phone {size} {items} {filter} query={search} bind:preview
@@ -377,11 +445,162 @@
     position: relative;
     z-index: 3;
     display: grid;
-    /* Four 44px targets plus the capsule inset on both sides. */
-    --tools-width: calc(4 * 44px + 10px);
+    /* Four 40px targets plus the capsule inset on both sides. */
+    --tools-width: calc(4 * 40px + 10px);
     grid-template-columns: minmax(0, 1fr) minmax(min-content, var(--tools-width));
-    gap: 12px;
-    padding: calc(var(--safe-top) + 12px) calc(var(--safe-right) + 16px) 0 calc(var(--safe-left) + 16px);
+    gap: 8px;
+    padding: calc(var(--safe-top) + 12px) calc(var(--safe-right) + 14px) 0 calc(var(--safe-left) + 14px);
+  }
+  .top.floating .left-tools {
+    grid-area: 1 / 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .top.floating .search-icon {
+    flex: none;
+    width: 48px;
+    height: 48px;
+    padding: 0;
+    justify-content: center;
+    align-items: center;
+    color: var(--fg2);
+    cursor: pointer;
+  }
+  .top.floating .play-capsule {
+    container-type: inline-size;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 48px;
+    padding: 0 4px 0 6px;
+    align-items: center;
+    gap: 2px;
+    color: var(--fg);
+  }
+  .top.floating .play-pick {
+    position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    padding-inline: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-size: var(--text-body);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+  .top.floating .play-pick.active {
+    color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+    font-weight: 600;
+  }
+  .top.floating .play-icon {
+    position: relative;
+    display: none;
+    place-items: center;
+  }
+  .top.floating .filter-dot {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .top.floating .play-chev {
+    display: inline-flex;
+    align-items: center;
+  }
+  .top.floating .play-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @container (max-width: 112px) {
+    .top.floating .play-text,
+    .top.floating .play-chev {
+      display: none;
+    }
+    .top.floating .play-icon {
+      display: grid;
+    }
+  }
+  @container (max-width: 132px) {
+    .top.floating .play-text:not(:lang(zh)),
+    .top.floating .play-pick:not(:lang(zh)) .play-chev {
+      display: none;
+    }
+    .top.floating .play-pick:not(:lang(zh)) .play-icon {
+      display: grid;
+    }
+  }
+  @media (max-width: 348px) {
+    .top.floating {
+      --tools-width: calc(4 * 36px + 10px);
+      gap: 6px;
+      padding-inline: calc(var(--safe-left) + 10px) calc(var(--safe-right) + 10px);
+    }
+    .top.floating .left-tools { gap: 6px; }
+    .top.floating .search-icon { width: 44px; height: 44px; }
+    .top.floating .play-capsule,
+    .top.floating .tools,
+    .top.floating .search-pill { height: 44px; }
+    .top.floating .icon-btn,
+    .floating .tools :global(.add-game > button) { width: 36px; height: 36px; }
+    .top.floating .play-refresh { width: 30px; height: 30px; }
+  }
+  .top.floating .play-pick select,
+  .play-chip select {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .top.floating .play-pick:has(select:focus-visible),
+  .play-chip:has(select:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: var(--radius-pill);
+  }
+  .top.floating .cap-sep {
+    flex: none;
+    width: 1px;
+    height: 16px;
+    background: var(--line);
+  }
+  .top.floating .play-refresh {
+    all: unset;
+    box-sizing: border-box;
+    flex: none;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    color: var(--fg2);
+    cursor: pointer;
+  }
+  .top.floating .play-refresh:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .top.floating .play-refresh:disabled,
+  .chip-icon:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .play-refresh.spinning :global(svg),
+  .chip-icon.spinning :global(svg) {
+    animation: phone-spin 0.75s linear infinite;
+  }
+  @keyframes phone-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .play-refresh.spinning :global(svg),
+    .chip-icon.spinning :global(svg) { animation: none; }
   }
   .top.floating .search-pill {
     grid-area: 1 / 1;
@@ -389,7 +608,7 @@
     z-index: 1;
     --nav-inset: 5px;
     min-width: 0;
-    height: 54px;
+    height: 48px;
     padding-inline: clamp(12px, 4vw, 16px);
     align-items: center;
     gap: 9px;
@@ -427,12 +646,6 @@
     color: var(--fg);
   }
   .search-pill input { font-size: 16px; }
-  @media (max-width: 350px) {
-    .top.floating button.search-pill { padding-inline: 6px; justify-content: center; gap: 6px; }
-  }
-  @media (max-width: 319px) {
-    button.search-pill span { display: none; }
-  }
   .search-pill:focus-within { outline: 2px solid var(--accent); }
   .top.floating .quiet {
     grid-area: 1 / 2;
@@ -470,11 +683,15 @@
       transition: opacity var(--motion-press) ease-in, transform var(--motion-fast) ease-in, visibility 0s var(--motion-fast);
     }
   }
+  .top.floating .icon-btn,
   .floating .tools :global(.add-game > button) {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
     border-radius: 50%;
     color: var(--fg);
+  }
+  .top.floating .tools {
+    height: 48px;
   }
   .dock {
     --nav-height: 52px;
@@ -486,6 +703,25 @@
     .dock { --nav-height: 46px; }
   }
   .grid-wrap.floating { overflow-anchor: none; padding: 10px 16px calc(var(--safe-bottom) + 24px); }
+  .grid-wrap .match {
+    all: unset;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    margin: 0 0 12px;
+    padding: 0 var(--action-padding);
+    height: var(--action-height-sm);
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+    font-size: var(--text-caption);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .grid-wrap .match:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .grid-wrap.floating.reserve { padding-bottom: calc(var(--safe-bottom) + 106px); }
   /* Let covers fade under the toolbar, but never under an intervening notice. */
   .top.floating + .grid-wrap {
@@ -553,6 +789,18 @@
     color: var(--bg);
     font-weight: 500;
   }
+  .play-chip {
+    flex: none;
+    position: relative;
+    gap: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .chip-icon {
+    flex: none;
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
   .chip.arrange {
     gap: 4px;
     margin-left: auto;
@@ -585,7 +833,6 @@
     overflow: hidden auto;
     padding: 0 20px calc(var(--safe-bottom) + 24px);
   }
-  .grid-wrap .match { display: flex; gap: 8px; align-items: center; min-height: 44px; color: var(--accent); }
   .grid-wrap.occluded {
     visibility: hidden;
   }

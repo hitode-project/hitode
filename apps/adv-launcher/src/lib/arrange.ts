@@ -1,4 +1,4 @@
-import type { Game } from "./types";
+import type { Game, PlayabilityFilter } from "./types";
 
 // Library order and grid density as pure functions; the library screens own
 // the pointer handling (card-drag.ts) and the animation (reflow.ts).
@@ -58,6 +58,29 @@ export function sortGames(games: readonly Game[], sort: LibrarySort): Game[] {
   }
   if (sort === "year") list.sort((a, b) => b.year - a.year);
   return list;
+}
+
+/** Filter items by playability using the caller's playability predicate. */
+export function filterByPlayability<T>(
+  games: readonly T[],
+  mode: PlayabilityFilter,
+  isPlayable: (game: T) => boolean,
+): T[] {
+  if (mode === "all") return [...games];
+  const want = mode === "playable";
+  return games.filter((game) => isPlayable(game) === want);
+}
+
+/** Count total, playable and unplayable items in a pre-filtered list. */
+export function countPlayability<T>(
+  games: readonly T[],
+  isPlayable: (game: T) => boolean,
+): { all: number; playable: number; unplayable: number } {
+  let playable = 0;
+  for (const game of games) {
+    if (isPlayable(game)) playable++;
+  }
+  return { all: games.length, playable, unplayable: games.length - playable };
 }
 
 /** `ids` with `id` moved to `index`. */

@@ -722,7 +722,21 @@
       </div>
     {/if}
     <div class="stickers-flow" use:fadeOnFilter={{ filter, axis: "x" }}>
-      {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
+      {#if !items.length}
+        <div class="empty-collage">
+          <p>{prefs.libraryPlayability === "playable" ? t("没有可玩的游戏") : prefs.libraryPlayability === "unplayable" ? t("所有游戏都可玩") : t("没有匹配的游戏")}</p>
+          {#if prefs.libraryPlayability !== "all"}
+            <div class="empty-acts">
+              <button type="button" class="empty-btn" onclick={() => { prefs.libraryPlayability = "all"; savePrefs(); }}>
+                {t("显示全部")}
+              </button>
+              <button type="button" class="empty-btn" disabled={library.refreshing} onclick={() => void library.refreshAvailability()}>
+                {t("刷新状态")}
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
       <!-- Keep the painted board at its packed size. Only the scroll extent
            and compositor transform follow intermediate window widths. -->
       <div bind:clientWidth={available} style:height={fitting ? pivot + (layout.height - pivot) * fit + "px" : undefined}>
@@ -899,6 +913,36 @@
     z-index: -1;
     background: linear-gradient(180deg, var(--sky-top), var(--sky-bottom, var(--sky-top)));
   }
+  .empty-collage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 40px 16px;
+    text-align: center;
+    color: var(--fg2);
+  }
+  .empty-collage p { margin: 0; }
+  .empty-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--inline-gap);
+  }
+  .empty-btn {
+    all: unset;
+    box-sizing: border-box;
+    min-height: var(--action-height);
+    padding: 0 var(--action-padding);
+    border-radius: var(--radius-pill);
+    background: var(--surface, var(--field));
+    color: var(--surface-fg, var(--fg));
+    box-shadow: var(--float-shadow);
+    font-size: var(--text-body);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .empty-btn:disabled { opacity: 0.6; cursor: default; }
+  .empty-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .viewport-overlay {
     position: sticky;
     top: 0;

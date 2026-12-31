@@ -264,6 +264,74 @@ impl Group {
         Collection::new(sources)
     }
 
+    /// Returns all work keys observed across connected repositories and the LAN
+    /// inbox, or `None` if any connected repository could not be inspected so
+    /// callers can conservatively fall back to syncing every candidate game.
+    pub(super) fn remote_work_keys(&self) -> Option<std::collections::HashSet<String>> {
+        let ready = self.ready(false).ok()?;
+        let mut keys = std::collections::HashSet::new();
+        for (_, transport) in &ready.members {
+            let devices = transport.list_devices().ok()?;
+            for dev_id in devices {
+                match transport.get_device_heads(&dev_id, None) {
+                    Ok(save_sync::HeadFetchResult::Fetched { doc, .. }) => {
+                        for (wk, sets) in doc.works {
+                            if sets.values().any(|h| h.deleted_at.is_none()) {
+                                keys.insert(wk);
+                            }
+                        }
+                    }
+                    Ok(
+                        save_sync::HeadFetchResult::NotFound
+                        | save_sync::HeadFetchResult::NotModified,
+                    ) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+        if let Some(inbox) = &self.inbox
+            && let Ok(devices) = inbox.list_devices()
+        {
+            for dev_id in devices {
+                if let Ok(save_sync::HeadFetchResult::Fetched { doc, .. }) =
+                    inbox.get_device_heads(&dev_id, None)
+                {
+                    for (wk, sets) in doc.works {
+                        if sets.values().any(|h| h.deleted_at.is_none()) {
+                            keys.insert(wk);
+                        }
+                    }
+                }
+            }
+        }
+        Some(keys)
+    }
+
+    pub(super) fn overwrite_local(
+        &self,
+        game: &LibraryGame,
+        roots: &HostRoots<'_>,
+        reg_io: &dyn RegistryIo,
+        is_game_running: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        let ready = self.ready(true)?;
+        let mut transports: Vec<&dyn SyncTransport> = ready
+            .members
+            .iter()
+            .map(|(_, t)| *t as &dyn SyncTransport)
+            .collect();
+        if let Some(inbox) = &self.inbox {
+            transports.push(inbox);
+        }
+        save_sync::overwrite_remote_with_local_core(
+            game,
+            roots,
+            reg_io,
+            &transports,
+            is_game_running,
+        )
+    }
+
     /// A single-store operation keeps its original immediate publication.
     /// A multi-store resolution first records the merge locally. The following
     /// pass publishes that same revision to all available destinations.

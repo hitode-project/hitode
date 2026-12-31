@@ -54,6 +54,7 @@ The runtime also loads game fonts and shared fonts in the prefix's `windows\Font
 | Appearance | Float, blended background, system theme, blue accent | Classic, Immersive (Sunbeams) or Collage. Theme and accent are independent. |
 | Covers | Pinch to resize on | Grid and Collage retain separate sizes (65–155%). |
 | Cards | Centered text, unavailable games dimmed | Left-align or hide text. Dimming does not affect launch restrictions. |
+| Playability (`libraryPlayability`) | `all` | Filter the library by `all`, `playable` or `unplayable`, and refresh local folder, disk, permission and shared-game availability from the library toolbar (or the phone Arrange sheet in Collage). On Windows, disconnected drive letters and unreachable UNC shares appear as **Disconnected** instead of **Not found**. |
 | Recently played | Less than seven days ago | The sort keeps the current category. |
 | Updates | `autoCheckUpdates` on | Check GitHub in the foreground library at most once per 24 hours. Manual checks remain available. |
 | Diagnostics | Off | GPU redraw highlighting and the local debugger take effect next launch and reset on launcher exit. The debugger allows inspection and control on macOS and Android. |
@@ -140,7 +141,9 @@ Paired devices on the same LAN sync directly. For backups or sync across
 networks, choose **Saves & sync → Cloud sync & backup → Add cloud sync**.
 WebDAV is selected by default. Each location shows its service, address or
 path, connection status and last sync. Pause, resume, test, edit or remove
-a location on its row. **Refresh** checks all active locations.
+a location on its row. **Refresh** checks all active locations. **Sync all saves** runs a two-way cloud
+sync across installed games with a resolved work key (leaving conflicts pending
+for review).
 **Sync before launch** and **Sync after exit** apply to all active locations.
 Expand pending uploads to review failures, retry a game or open its Saves page.
 After 15 seconds idle in the foreground, Hitode checks up to five recent
@@ -170,7 +173,10 @@ send its hosted repository, and only over a paired connection.
 On Windows, SMB uses the signed-in account.
 
 On a game's Saves page, **Sync now** checks paired LAN devices and then all
-active repositories, even when automatic launch checks are off. Review
+active repositories, even when automatic launch checks are off. When cloud sync
+is active, **Overwrite cloud with local** confirms before creating a new local
+head that supersedes current remote heads and publishes it to active
+repositories while keeping prior cloud revisions in history. Review
 any conflicts or edition differences before continuing. Conflict choices show
 the file count and size from each available manifest beside its timestamp.
 For a different executable, keep a separate set or explicitly sync the

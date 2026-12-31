@@ -4,6 +4,7 @@ import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
 import type { Source } from "./metadata";
 import { snapCollageScale } from "./collage";
+import type { PlayabilityFilter } from "./types";
 
 export type Theme = "system" | "light" | "dark";
 export type Accent = "blue" | "sky" | "teal" | "green" | "amber" | "pink" | "violet" | "graphite";
@@ -133,6 +134,7 @@ export interface Prefs extends DisplayEffects {
   /** iOS: the one-time missing memory extension dialog has been shown. */
   memoryNoticeSeen: boolean;
   librarySort: LibrarySort;
+  libraryPlayability: PlayabilityFilter;
   /** Pinching the library grid changes the covers per row. */
   pinchZoom: boolean;
   /** Smallest cover width in px of the library grid, in the sidebar and phone layouts. */
@@ -193,6 +195,7 @@ const defaults: Prefs = {
   hideMemoryWarning: false,
   memoryNoticeSeen: false,
   librarySort: "recent",
+  libraryPlayability: "all",
   pinchZoom: true,
   cardWide: 144,
   cardPhone: 96,
@@ -217,6 +220,9 @@ function load(): Prefs {
       }
       if (!["720p", "1080p", "1440p", "all"].includes(values.coverUpscaleThreshold)) {
         values.coverUpscaleThreshold = defaults.coverUpscaleThreshold;
+      }
+      if (!["all", "playable", "unplayable"].includes(values.libraryPlayability)) {
+        values.libraryPlayability = defaults.libraryPlayability;
       }
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;

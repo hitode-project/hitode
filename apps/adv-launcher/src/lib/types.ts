@@ -46,3 +46,4 @@ export interface Game {
 }
 
 export type LibraryFilter = "all" | "recent" | "favorite" | "unstarted";
+export type PlayabilityFilter = "all" | "playable" | "unplayable";

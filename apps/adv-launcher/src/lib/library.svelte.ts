@@ -1,5 +1,8 @@
 import { call, inTauri, onHostEvent } from "./bridge";
+import { androidStorage, permissionBlocked } from "./android-access.svelte";
+import { device } from "./device.svelte";
 import { forgetReplacedCover } from "./cover-upscale.svelte";
+import { network } from "./network.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
 import {
@@ -18,13 +21,17 @@ import {
   type LibraryGame,
   type PlayRecord,
 } from "./host";
-import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
+import { countPlayability, filterByPlayability, placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
 import { lastGame } from "./last-game.svelte";
 import { workFacts } from "./metadata";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
-import type { Game, LibraryFilter } from "./types";
+import type { Game, LibraryFilter, PlayabilityFilter } from "./types";
+
+export function isGamePlayable(game: Game): boolean {
+  return game.offline === null && !permissionBlocked(game);
+}
 
 export const LIBRARY_FILTERS = [
   { filter: "all", label: "全部游戏", short: "全部", icon: "grid" },
@@ -177,6 +184,7 @@ class Library {
   /** Removed entries as the host returned them, for undo. */
   #removed: { entry: LibraryGame | null; game: Game; index: number } | null = null;
   loading = $state(inTauri);
+  refreshing = $state(false);
   #loaded = !inTauri;
   #seq = 0;
 
@@ -227,6 +235,20 @@ class Library {
     }
   }
 
+  async refreshAvailability(): Promise<void> {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    try {
+      await Promise.all([
+        this.refresh(),
+        inTauri && device.platform === "android" ? androidStorage.refresh().catch(() => {}) : Promise.resolve(),
+        inTauri && !device.windowsNative ? network.loadGames().catch(() => {}) : Promise.resolve(),
+      ]);
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
   /** The game to select when the library screen opens; reading it clears it. */
   takeFocus(): { id: string; afterPlay: boolean } | null {
     const next = this.focus;
@@ -251,7 +273,12 @@ class Library {
   }
 
   /** Drag previews already carry the visible order, including the current filter. */
-  visible(filter: LibraryFilter, query: string, preview: string[] | null): Game[] {
+  visible(
+    filter: LibraryFilter,
+    query: string,
+    preview: string[] | null,
+    playability: PlayabilityFilter = prefs.libraryPlayability,
+  ): Game[] {
     if (preview) {
       const result: Game[] = [];
       const games = this.#byId;
@@ -263,15 +290,20 @@ class Library {
     }
     const q = query.trim().toLowerCase();
     // Stable sorts retain library order for ties, even when filtered later.
-    if (!q && filter === "all") return this.#ordered;
+    if (!q && filter === "all" && playability === "all") return this.#ordered;
     const terms = q ? this.#terms : null;
     const recent = filter === "recent" ? this.#recentSet : null;
-    return this.#ordered.filter((g) => {
+    const base = this.#ordered.filter((g) => {
       if (recent && !recent.has(g)) return false;
       if (filter === "favorite" && !g.favorite) return false;
       if (filter === "unstarted" && g.lastPlayed !== null) return false;
       return !terms || terms.get(g)!.some((term) => term.includes(q));
     });
+    return filterByPlayability(base, playability, isGamePlayable);
+  }
+
+  playabilityCounts(filter: LibraryFilter, query = ""): { all: number; playable: number; unplayable: number } {
+    return countPlayability(this.visible(filter, query, null, "all"), isGamePlayable);
   }
 
   /**

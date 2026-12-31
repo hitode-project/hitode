@@ -13,10 +13,12 @@
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { call, inTauri, onHostEvent } from "../lib/bridge";
+  import { isCloudReportConfirmed } from "../lib/save-sync-health";
   import { pendingLocations } from "../lib/save-review";
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
+    overwriteGameCloud,
     saveSetupProblem,
     getGameSyncInfo,
     resolveSyncCompat,
@@ -263,6 +265,63 @@
       await refresh();
     }
     error = setup ?? String(e);
+  }
+
+  function confirmOverwriteCloud() {
+    if (!syncInfo || busy || syncing || cloudSync.health === "paused") return;
+    pendingConfirm = {
+      text: t("将本机当前存档作为最新版本覆盖云端，云端旧版本仍保留在历史记录中。"),
+      label: t("以本机覆盖云端"),
+      act: async () => {
+        const id = gameId;
+        syncing = true;
+        error = "";
+        status = "";
+        activeConflict = null;
+        activeCompat = null;
+        try {
+          const report = await overwriteGameCloud(id);
+          if (gameId !== id) return;
+          const conflictOutcome = report.outcomes.find((o) => o.action === "conflict");
+          if (conflictOutcome && conflictOutcome.action === "conflict") {
+            conflictSource = "cloud";
+            activeConflict = conflictOutcome;
+            await cloudSync.refreshPending();
+            return;
+          }
+          const compatOutcome = report.outcomes.find((o) => o.action === "compatForkRequired");
+          if (compatOutcome && compatOutcome.action === "compatForkRequired") {
+            conflictSource = "cloud";
+            activeCompat = compatOutcome;
+            await cloudSync.refreshPending();
+            return;
+          }
+          const failure = report.outcomes.find((o) => o.action === "skipped");
+          await refresh();
+          if (gameId !== id) return;
+          if (failure) {
+            await cloudSync.refreshPending();
+            error = t("云同步未完成：{0}", failure.reason);
+          } else if (isCloudReportConfirmed(report)) {
+            cloudSync.markSynced(id);
+            status = t("已用本机存档覆盖云端");
+          } else {
+            await cloudSync.refreshPending();
+            status = t("已用本机存档覆盖云端");
+          }
+        } catch (e) {
+          if (gameId !== id) return;
+          const msg = String(e);
+          if (msg === "no_local_saves") {
+            error = t("没有可上传的本机存档");
+          } else {
+            await showSyncError(e);
+          }
+        } finally {
+          syncing = false;
+        }
+      },
+    };
   }
 
   async function syncNow() {
@@ -527,7 +586,7 @@
         {#if error}<p class="alert" role="alert">{error}</p>{/if}
         {#if status}<p class="status" role="status">{status}</p>{/if}
         {#if pendingConfirm}
-          <ActionConfirmation request={pendingConfirm} {busy} onclose={() => (pendingConfirm = null)} />
+          <ActionConfirmation request={pendingConfirm} busy={busy || syncing} onclose={() => (pendingConfirm = null)} />
         {/if}
 
         {#if loading && !setsView}
@@ -835,6 +894,14 @@
                       </button>
                     {/if}
                     {#if hasCloud}
+                      <button
+                        class="quiet sm"
+                        disabled={busy || syncing || !syncInfo.workKey || cloudSync.health === "paused"}
+                        title={syncHint}
+                        onclick={confirmOverwriteCloud}
+                      >
+                        {t("以本机覆盖云端")}
+                      </button>
                       <button class="quiet sm" disabled={busy || syncing}
                         onclick={() => nav.go({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档…")}</button>
                     {/if}

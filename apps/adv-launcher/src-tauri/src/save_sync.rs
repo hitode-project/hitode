@@ -57,7 +57,7 @@ pub(crate) use collection::Collection;
 use commit::StagedSetCommit;
 pub use compat::resolve_compat_mismatch_core;
 use lineage::{LineageGraph, SetDecision, decide_set_sync};
-pub use resolution::resolve_conflict_core;
+pub use resolution::{overwrite_remote_with_local_core, resolve_conflict_core};
 
 /// An old completion can arrive after its entry was acknowledged and the
 /// same game queued again. Do not reuse receipt numbers within a process.
@@ -5497,5 +5497,188 @@ mod tests {
             2,
             "KeepBoth in a 3-way conflict MUST preserve BOTH remote branches as forks"
         );
+    }
+
+    #[test]
+    fn overwrite_remote_with_local_supersedes_divergent_remote_and_fast_forwards() {
+        let remote = MemorySyncTransport::new();
+        let d1 = TestDevice::new("ow1", "g1", Some("v901"), b"EXE_A", 932);
+        let d2 = TestDevice::new("ow2", "g1", Some("v901"), b"EXE_A", 932);
+
+        d1.write_save("slot1.sav", b"BASE");
+        d1.sync(&remote).unwrap();
+        d2.sync(&remote).unwrap();
+
+        // Both devices diverge independently.
+        d1.write_save("slot1.sav", b"LOCAL_WINNER");
+        d2.write_save("slot1.sav", b"REMOTE_OLD");
+        d2.sync(&remote).unwrap();
+
+        // D1 explicitly overwrites cloud with local; D2's head is folded into extra_parents.
+        let merged_id = overwrite_remote_with_local_core(
+            &d1.game,
+            &d1.roots(),
+            &d1.reg,
+            &[&remote as &dyn SyncTransport],
+            &|| false,
+        )
+        .unwrap();
+        let report = d1.sync(&remote).unwrap();
+        assert!(report.head_published);
+        assert!(
+            !report
+                .outcomes
+                .iter()
+                .any(|o| matches!(o, SetSyncOutcome::Conflict(_))),
+            "overwrite followed by sync must publish without conflict"
+        );
+        let d1_index = ensure_game_sets(&d1.data_dir, &d1.game.id, None).unwrap();
+        let d1_rev = load_revision(&d1.data_dir, &d1_index.active_set_id, &merged_id).unwrap();
+        assert!(
+            !d1_rev.extra_parents.is_empty(),
+            "superseding overwrite revision must record remote head in extra_parents"
+        );
+
+        // D2 fast-forwards cleanly to D1's local content without raising a conflict.
+        let d2_report = d2.sync(&remote).unwrap();
+        assert!(
+            d2_report
+                .outcomes
+                .iter()
+                .any(|o| matches!(o, SetSyncOutcome::Pulled { .. })),
+            "peer must fast-forward to overwritten cloud head"
+        );
+        assert_eq!(
+            fs::read(d2.game_dir.join("savedata/slot1.sav")).unwrap(),
+            b"LOCAL_WINNER"
+        );
+    }
+
+    #[test]
+    fn overwrite_remote_with_local_skips_tombstones_malformed_heads_and_ancestors() {
+        let remote = MemorySyncTransport::new();
+        let d1 = TestDevice::new("ow_tomb", "g1", Some("v902"), b"EXE_A", 932);
+
+        d1.write_save("slot1.sav", b"V1");
+        d1.sync(&remote).unwrap();
+
+        // Write a malformed tombstone head on a fake peer doc.
+        let mut fake_doc = DeviceHeadsDoc {
+            version: 1,
+            device_id: "peer_bad".into(),
+            device_name: "Bad Peer".into(),
+            platform: "macos".into(),
+            seq: 1,
+            updated_at: 1,
+            works: BTreeMap::new(),
+            portable_library: BTreeMap::new(),
+            portable_settings: Default::default(),
+            subtitles: Default::default(),
+            play_history: BTreeMap::new(),
+        };
+        fake_doc
+            .works
+            .entry("vndb:v902".into())
+            .or_default()
+            .insert(
+                DEFAULT_SET_NAME.into(),
+                RemoteSetHead {
+                    sync_set_id: DEFAULT_SET_NAME.into(),
+                    head_rev: String::new(),
+                    content_digest: String::new(),
+                    set_name: "Main".into(),
+                    name_updated_at: 0,
+                    compat: None,
+                    updated_at: 1,
+                    deleted_at: Some(1),
+                    pinned_revs: Vec::new(),
+                },
+            );
+        remote.put_device_heads(&fake_doc, Seen::Untagged).unwrap();
+
+        // Advance D1 locally; remote only has D1's own ancestor + tombstone.
+        d1.write_save("slot1.sav", b"V2");
+        let before = {
+            let idx = ensure_game_sets(&d1.data_dir, &d1.game.id, None).unwrap();
+            let ident = load_or_create_device_identity(&d1.data_dir).unwrap();
+            refresh_active_local_head(&d1.game, &idx, &d1.roots(), &d1.reg, &ident).unwrap();
+            load_set_meta(&d1.data_dir, &idx.active_set_id)
+                .unwrap()
+                .head_rev
+                .unwrap()
+        };
+        let after = overwrite_remote_with_local_core(
+            &d1.game,
+            &d1.roots(),
+            &d1.reg,
+            &[&remote as &dyn SyncTransport],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            after, before,
+            "ancestor remote heads and tombstones must not create redundant merge revisions or poison lineage"
+        );
+        let rep = d1.sync(&remote).unwrap();
+        assert!(rep.head_published);
+    }
+
+    #[test]
+    fn overwrite_remote_with_local_rejects_untracked_temp_and_suppressed() {
+        let remote = MemorySyncTransport::new();
+        let d1 = TestDevice::new("ow_guard", "g1", Some("v903"), b"EXE_A", 932);
+        d1.write_save("slot1.sav", b"V1");
+        d1.sync(&remote).unwrap();
+
+        let idx = ensure_game_sets(&d1.data_dir, &d1.game.id, None).unwrap();
+        let set_id = idx.active_set_id.clone();
+
+        // 1. Suppressed push rev must be rejected.
+        let mut meta = load_set_meta(&d1.data_dir, &set_id).unwrap();
+        meta.suppressed_push_rev = meta.head_rev.clone();
+        save_set_meta(&d1.data_dir, &meta).unwrap();
+        let err = overwrite_remote_with_local_core(
+            &d1.game,
+            &d1.roots(),
+            &d1.reg,
+            &[&remote as &dyn SyncTransport],
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(err.contains("reverted temporary"));
+        meta.suppressed_push_rev = None;
+
+        // 2. Disabling all tracked locations must return no_local_saves.
+        for loc in &mut meta.profile.locations {
+            loc.enabled = false;
+        }
+        save_set_meta(&d1.data_dir, &meta).unwrap();
+        let err = overwrite_remote_with_local_core(
+            &d1.game,
+            &d1.roots(),
+            &d1.reg,
+            &[&remote as &dyn SyncTransport],
+            &|| false,
+        )
+        .unwrap_err();
+        assert_eq!(err, "no_local_saves");
+
+        // 3. Re-enable tracking, then mark temporary_revert_to.
+        for loc in &mut meta.profile.locations {
+            loc.enabled = true;
+        }
+        save_set_meta(&d1.data_dir, &meta).unwrap();
+        let mut temp_idx = idx.clone();
+        temp_idx.temporary_revert_to = Some(set_id);
+        save_game_sets(&d1.data_dir, &d1.game.id, &temp_idx).unwrap();
+        let err = overwrite_remote_with_local_core(
+            &d1.game,
+            &d1.roots(),
+            &d1.reg,
+            &[&remote as &dyn SyncTransport],
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(err.contains("temporary save set"));
     }
 }

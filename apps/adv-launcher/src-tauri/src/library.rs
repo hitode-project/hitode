@@ -1242,11 +1242,43 @@ fn offline(folder: &Path) -> Option<Offline> {
         .ancestors()
         .find(|p| p.parent() == Some(Path::new("/Volumes")))
         .or_else(|| android_external_volume(folder).and_then(|(root, rem)| rem.then_some(root)));
-    Some(if disk.is_some_and(|p| !p.exists()) {
-        "disk"
-    } else {
-        "missing"
-    })
+    #[cfg(windows)]
+    let (win_unc_offline, win_drive) = {
+        let mut comps = folder.components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Prefix(prefix)), _)
+                if matches!(
+                    prefix.kind(),
+                    std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+                ) =>
+            {
+                (true, None)
+            }
+            (Some(std::path::Component::Prefix(prefix)), Some(std::path::Component::RootDir))
+                if matches!(
+                    prefix.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                ) =>
+            {
+                let mut root = PathBuf::from(prefix.as_os_str());
+                root.push(std::path::MAIN_SEPARATOR_STR);
+                (false, Some(root))
+            }
+            _ => (false, None),
+        }
+    };
+    #[cfg(not(windows))]
+    let (win_unc_offline, win_drive): (bool, Option<PathBuf>) = (false, None);
+    Some(
+        if win_unc_offline
+            || disk.is_some_and(|p| !p.exists())
+            || win_drive.is_some_and(|p| !p.exists())
+        {
+            "disk"
+        } else {
+            "missing"
+        },
+    )
 }
 fn prefixed(path: &str, prefixes: &[&str]) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -2635,6 +2667,43 @@ mod tests {
         let loaded = Library::load(app_dir).unwrap();
         assert_eq!(loaded.records.len(), 1);
         assert_eq!(loaded.records[0].id, with_saves.id);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_offline_distinguishes_missing_folder_disconnected_drive_and_unc() {
+        let dir = std::env::temp_dir().join(format!("hitode-win-offline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(offline(Path::new("")), Some("unlinked"));
+        assert_eq!(offline(&dir), None);
+        assert_eq!(
+            offline(&dir.join("definitely-missing-subdir")),
+            Some("missing")
+        );
+        assert_eq!(
+            offline(Path::new(r"\\192.0.2.1\unreachable-share\Game")),
+            Some("disk")
+        );
+        assert_eq!(
+            offline(Path::new(r"\\?\UNC\192.0.2.1\unreachable-share\Game")),
+            Some("disk")
+        );
+
+        // Find an unused Windows drive letter to verify disconnected drive detection.
+        if let Some(letter) = ('Z'..='D').find(|ch| !Path::new(&format!("{ch}:\\")).exists()) {
+            assert_eq!(
+                offline(Path::new(&format!(r"{letter}:\Games\Title"))),
+                Some("disk")
+            );
+            assert_eq!(
+                offline(Path::new(&format!(r"\\?\{letter}:\Games\Title"))),
+                Some("disk")
+            );
+        }
 
         fs::remove_dir_all(dir).unwrap();
     }

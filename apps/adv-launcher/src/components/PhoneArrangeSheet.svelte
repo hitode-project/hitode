@@ -7,8 +7,10 @@
   import SettingsSeg from "./SettingsSeg.svelte";
   import { COLLAGE_GEARS, COLLAGE_GEAR_LABELS, snapCollageScale } from "../lib/collage";
   import type { LibrarySort } from "../lib/arrange";
+  import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
+  import type { PlayabilityFilter } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
 
   // The phone "排列" sheet: library order and covers per row. The grid stays
@@ -75,6 +77,10 @@
     prefs.librarySort = sort;
     savePrefs();
   }
+  function pickPlayability(mode: PlayabilityFilter) {
+    prefs.libraryPlayability = mode;
+    savePrefs();
+  }
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "Escape" && !sheet?.inert && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
@@ -120,6 +126,33 @@
       {/each}
     </div>
     <div class="hint">{t("按住封面拖动即可自定义顺序")}</div>
+    <div class="row play-section">
+      <div class="play-head">
+        <span>{t("可玩状态")}</span>
+        <button
+          type="button"
+          class="refresh-sheet"
+          class:spinning={library.refreshing}
+          disabled={library.refreshing}
+          aria-label={t("刷新可玩状态")}
+          onclick={() => void library.refreshAvailability()}
+        >
+          <Icon name="refresh" size={14} stroke={1.6} />
+          <span>{t("刷新状态")}</span>
+        </button>
+      </div>
+      <SettingsSeg
+        label={t("可玩状态")}
+        variant="phone-sheet"
+        options={[
+          { value: "all", label: t("全部") },
+          { value: "playable", label: t("可玩") },
+          { value: "unplayable", label: t("不可玩") },
+        ]}
+        value={prefs.libraryPlayability}
+        onpick={(v) => pickPlayability(v as PlayabilityFilter)}
+      />
+    </div>
     {#if onsize}
       <div class="row">
         <span>{t("封面大小")}</span>
@@ -251,6 +284,52 @@
     flex-wrap: wrap;
   }
   .row :global(.seg button) { flex: 1; }
+  .play-section {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding-block: 10px;
+  }
+  .play-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--inline-gap);
+  }
+  .play-section :global(.seg) {
+    width: 100%;
+    display: flex;
+  }
+  .play-section :global(.seg button) {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline: 10px;
+    font-size: var(--text-body);
+  }
+  .refresh-sheet {
+    all: unset;
+    box-sizing: border-box;
+    flex: none;
+    height: var(--action-height-sm);
+    padding: 0 var(--control-padding);
+    border-radius: var(--radius-pill);
+    background: var(--field);
+    color: var(--fg2);
+    font-size: var(--text-caption);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .refresh-sheet:disabled { opacity: 0.6; cursor: default; }
+  .refresh-sheet:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .refresh-sheet.spinning :global(svg) { animation: sheet-spin 0.75s linear infinite; }
+  @keyframes sheet-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .refresh-sheet.spinning :global(svg) { animation: none; }
+  }
   .cancel {
     all: unset;
     box-sizing: border-box;

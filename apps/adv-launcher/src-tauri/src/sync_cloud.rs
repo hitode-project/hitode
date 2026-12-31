@@ -3441,6 +3441,251 @@ pub fn retry_pending_cloud_uploads(
     })
 }
 
+/// Result of a full-library cloud sync pass across all eligible tracked games.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudBatchSyncReport {
+    pub attempted: usize,
+    pub uploaded: usize,
+    pub pulled: usize,
+    pub up_to_date: usize,
+    pub conflicts: usize,
+    pub failed: usize,
+    pub remaining: Vec<PendingCloudEntry>,
+    pub health: CloudProbeView,
+}
+
+/// Syncs all locally available library games that have tracked save locations
+/// or registry keys and a resolvable work key. Divergent conflicts are left
+/// untouched in the pending queue for explicit user review.
+pub fn sync_all_games_over_cloud(app: &tauri::AppHandle) -> Result<CloudBatchSyncReport, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dest = {
+        let _guard = lock_cloud_state();
+        active_destination_id_unlocked(&data_dir)
+    };
+    let Some(dest) = dest else {
+        return Ok(CloudBatchSyncReport {
+            attempted: 0,
+            uploaded: 0,
+            pulled: 0,
+            up_to_date: 0,
+            conflicts: 0,
+            failed: 0,
+            remaining: Vec::new(),
+            health: CloudProbeView {
+                repositories: vec![],
+                status: "disabled".into(),
+                checked_at: library::now(),
+                error: None,
+            },
+        });
+    };
+
+    let active = match build_active_cloud_transport(
+        &data_dir,
+        Duration::from_millis(3000),
+        Duration::from_secs(60),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            let kind = classify_cloud_error(&err);
+            return Ok(CloudBatchSyncReport {
+                attempted: 0,
+                uploaded: 0,
+                pulled: 0,
+                up_to_date: 0,
+                conflicts: 0,
+                failed: 0,
+                remaining: list_pending_cloud(&data_dir),
+                health: CloudProbeView {
+                    repositories: vec![],
+                    status: kind.into(),
+                    checked_at: library::now(),
+                    error: Some(err),
+                },
+            });
+        }
+    };
+    let mut health = active.probe();
+    if !health.repositories.iter().any(|r| r.status == "connected") {
+        return Ok(CloudBatchSyncReport {
+            attempted: 0,
+            uploaded: 0,
+            pulled: 0,
+            up_to_date: 0,
+            conflicts: 0,
+            failed: 0,
+            remaining: list_pending_cloud(&data_dir),
+            health,
+        });
+    }
+
+    let activity = app.state::<crate::game_storage::Activity>();
+    let is_running = || activity.is_busy();
+    if is_running() {
+        return Err("cannot sync saves while a game is running".into());
+    }
+
+    let games = app
+        .state::<std::sync::Mutex<crate::library::Library>>()
+        .lock()
+        .unwrap()
+        .games
+        .clone();
+    let sync_state = save_sync::load_sync_state(&data_dir).unwrap_or_default();
+    let identity =
+        save_sync::load_or_create_device_identity(&data_dir).map_err(|e| e.to_string())?;
+    let drive_c = crate::save_sets::drive_c_for(app);
+    let multiple = profiles::directories(&data_dir).is_ok_and(|dirs| !dirs.is_empty());
+    let remote_works = active.remote_work_keys();
+
+    let mut attempted = 0usize;
+    let mut uploaded = 0usize;
+    let mut pulled = 0usize;
+    let mut up_to_date = 0usize;
+    let mut conflicts = 0usize;
+    let mut failed = 0usize;
+
+    for game in games {
+        if is_running() {
+            break;
+        }
+        if game.setup.is_some() || game.folder.as_os_str().is_empty() || !game.folder.exists() {
+            continue;
+        }
+        let Some(work_key) = save_sync::resolve_work_key(
+            &game,
+            &sync_state,
+            &identity.device_id,
+            Some(&game.folder),
+        ) else {
+            continue;
+        };
+        let has_tracked = crate::save_sets::load_existing_active_set_meta(&data_dir, &game.id)
+            .is_some_and(|meta| {
+                meta.profile.locations.iter().any(|l| l.enabled)
+                    || meta
+                        .profile
+                        .registry_keys
+                        .iter()
+                        .any(|k| k.enabled && !k.shared_conflict)
+            });
+        let has_remote = remote_works
+            .as_ref()
+            .is_none_or(|works| works.contains(&work_key));
+        if !has_tracked && !has_remote {
+            continue;
+        }
+        let expected_gen = {
+            let _guard = lock_cloud_state();
+            current_pending_gen_unlocked(&data_dir, &game.id, &dest).or(Some(0))
+        };
+        attempted += 1;
+        let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        let res = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+            sync_game_over_cloud_with_transport(
+                Some(app),
+                &active,
+                &dest,
+                expected_gen,
+                &game,
+                &roots,
+                reg_io,
+                &is_running,
+                Some(&activity),
+            )
+        });
+        match res {
+            Ok((report, save_sync::ReportDisposition::Confirmed)) => {
+                let did_pull = report.outcomes.iter().any(|o| {
+                    matches!(
+                        o,
+                        SetSyncOutcome::Pulled { .. } | SetSyncOutcome::CreatedLocalSet { .. }
+                    )
+                });
+                let did_push = report.head_published
+                    || report
+                        .outcomes
+                        .iter()
+                        .any(|o| matches!(o, SetSyncOutcome::Pushed { .. }));
+                if did_pull {
+                    pulled += 1;
+                } else if did_push {
+                    uploaded += 1;
+                } else {
+                    up_to_date += 1;
+                }
+            }
+            Ok((_, save_sync::ReportDisposition::NeedsResolution)) => {
+                conflicts += 1;
+            }
+            Ok((report, save_sync::ReportDisposition::IncompleteRetryable)) => {
+                failed += 1;
+                if let Some(err) = report.first_retryable_skip() {
+                    let kind = classify_cloud_error(err);
+                    if kind == "auth_error" {
+                        health.status = kind.into();
+                        health.error = Some(err.to_owned());
+                        if !multiple {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                let kind = classify_cloud_error(&err);
+                if is_local_game_sync_error(&err) {
+                    update_pending_cloud_for_gen(
+                        &data_dir,
+                        &game.id,
+                        &dest,
+                        expected_gen,
+                        "offline",
+                        Some(err),
+                    );
+                    continue;
+                }
+                if health.status == "connected" || kind == "auth_error" {
+                    health.status = kind.into();
+                    health.error = Some(err);
+                }
+                if !multiple || kind != "auth_error" {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !is_running() {
+        let _ = save_sync::portable::apply_pending(app);
+    }
+
+    Ok(CloudBatchSyncReport {
+        attempted,
+        uploaded,
+        pulled,
+        up_to_date,
+        conflicts,
+        failed,
+        remaining: list_pending_cloud(&data_dir),
+        health,
+    })
+}
+
+fn is_local_game_sync_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already running")
+        || lower.contains("while a game is running")
+        || lower.contains("did not finish; recover it")
+        || lower.contains("game folder is currently unavailable")
+        || lower.contains("link a work or set a work key")
+        || lower.contains("save set not found")
+        || lower.contains("missing local revision")
+}
+
 // ---------------------------------------------------------------------------
 // Tauri Commands
 // ---------------------------------------------------------------------------
@@ -3526,6 +3771,83 @@ pub async fn save_sync_cloud_retry_pending(
     #[cfg(windows)]
     crate::game_windows::tray::checked(&app, &result.health.status, false);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_sync_all(
+    app: tauri::AppHandle,
+) -> Result<CloudBatchSyncReport, String> {
+    let app_clone = app.clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || sync_all_games_over_cloud(&app_clone))
+            .await
+            .map_err(|e| e.to_string())??;
+    #[cfg(windows)]
+    crate::game_windows::tray::checked(&app, &result.health.status, false);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_overwrite(
+    app: tauri::AppHandle,
+    game_id: String,
+) -> Result<GameSyncReport, String> {
+    use tauri::Manager;
+    let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let drive_c = crate::save_sets::drive_c_for(&app);
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dest, expected_gen) = {
+            let _guard = lock_cloud_state();
+            let dest = active_destination_id_unlocked(&data_dir)
+                .ok_or_else(|| "cloud sync is not configured or enabled".to_owned())?;
+            let generation = current_pending_gen_unlocked(&data_dir, &game.id, &dest).or(Some(0));
+            (dest, generation)
+        };
+        let active = build_active_cloud_transport(
+            &data_dir,
+            Duration::from_secs(5),
+            Duration::from_secs(180),
+        )?;
+        let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        active.check_routes(&data_dir, &dest)?;
+        let report = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            active.overwrite_local(&game, &roots, reg_io, &|| false)?;
+            crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
+            update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
+            let res = sync_game_over_cloud_with_transport(
+                Some(&app_clone),
+                &active,
+                &dest,
+                expected_gen,
+                &game,
+                &roots,
+                reg_io,
+                &|| false,
+                None,
+            );
+            match res {
+                Ok((report, _)) => Ok::<_, String>(report),
+                Err(err) => {
+                    update_pending_cloud_for_gen(
+                        &data_dir,
+                        &game.id,
+                        &dest,
+                        expected_gen,
+                        classify_cloud_error(&err),
+                        Some(err.clone()),
+                    );
+                    Err(err)
+                }
+            }
+        })?;
+        save_sync::portable::apply_pending(&app_clone)?;
+        Ok(report)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

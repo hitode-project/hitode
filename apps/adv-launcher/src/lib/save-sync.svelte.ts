@@ -157,6 +157,17 @@ export type CloudTestResult = {
   deviceCount: number;
 };
 
+export type CloudBatchSyncReport = {
+  attempted: number;
+  uploaded: number;
+  pulled: number;
+  upToDate: number;
+  conflicts: number;
+  failed: number;
+  remaining: PendingCloudEntry[];
+  health: CloudProbeView;
+};
+
 export type SyncSource = "lan" | "cloud";
 
 export type ConflictKind = "localVsRemote" | "remoteDivergence";
@@ -1044,6 +1055,65 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
   return report;
 }
 
+export async function syncAllCloud(): Promise<CloudBatchSyncReport> {
+  if (!inTauri) {
+    for (const status of [mockCloudStatus, ...mockRepositories.map(entry => entry.status)]) {
+      if (status.enabled && !status.paused) status.lastSyncedAt = Date.now();
+    }
+    mockPendingCloud = [];
+    return {
+      attempted: 3,
+      uploaded: 2,
+      pulled: 0,
+      upToDate: 1,
+      conflicts: 0,
+      failed: 0,
+      remaining: [],
+      health: {
+        status: "connected",
+        checkedAt: Date.now(),
+        error: null,
+        repositories: mockRepositories.map((r) => ({ id: r.id, status: "connected", checkedAt: Date.now(), error: null })),
+      },
+    };
+  }
+  await prepareSubtitleSync();
+  const report = await call<CloudBatchSyncReport>("save_sync_cloud_sync_all", {}, {
+    attempted: 0,
+    uploaded: 0,
+    pulled: 0,
+    upToDate: 0,
+    conflicts: 0,
+    failed: 0,
+    remaining: [],
+    health: { status: "disabled", checkedAt: Date.now(), error: null, repositories: [] },
+  });
+  void library.refresh();
+  return report;
+}
+
+export async function overwriteGameCloud(gameId: string): Promise<GameSyncReport> {
+  if (!inTauri) {
+    mockPendingCloud = mockPendingCloud.filter((entry) => entry.gameId !== gameId);
+    return {
+      gameId,
+      workKey: previewWorkKey(gameId),
+      headPublished: true,
+      outcomes: [{ action: "pushed", syncSetId: "default", revId: "rev_cloud_overwrite", blobsUploaded: 1 }],
+    };
+  }
+  await prepareSubtitleSync();
+  const report = await call<GameSyncReport>("save_sync_cloud_overwrite", { gameId }, {
+    gameId,
+    workKey: null,
+    outcomes: [],
+    headPublished: false,
+  });
+  mergeSubtitleSync(gameId, report.subtitles);
+  void library.refresh();
+  return report;
+}
+
 export async function prefetchCloud(): Promise<void> {
   return call<void>("save_sync_cloud_prefetch", {}, undefined);
 }
@@ -1330,6 +1400,7 @@ class CloudSyncStore {
   pending = $state<PendingCloudEntry[]>([]);
   probing = $state(false);
   retrying = $state(false);
+  syncingAll = $state(false);
   toast = $state<CloudSyncToast | null>(null);
 
   #configEpoch = 0;
@@ -1473,6 +1544,24 @@ class CloudSyncStore {
       });
     this.#probeInFlight = task;
     return task;
+  }
+
+  async syncAll(): Promise<CloudBatchSyncReport | null> {
+    if (!this.enabled || this.health === "paused" || this.syncingAll) return null;
+    const epoch = this.#configEpoch;
+    this.syncingAll = true;
+    try {
+      const report = await syncAllCloud();
+      if (epoch !== this.#configEpoch) return null;
+      this.pending = report.remaining;
+      this.probes = report.health.repositories ?? [];
+      this.health = report.health.status;
+      this.checkedAt = report.health.checkedAt;
+      this.lastError = report.health.error;
+      return report;
+    } finally {
+      this.syncingAll = false;
+    }
   }
 
   async retryPending(

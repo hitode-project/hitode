@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Game } from "./types";
-import { arrowIndex, cardFor, columnChoices, columnsFor, coverSlots, lastPlayedGame, moveTo, placeAmong, recentGames, searchTerms, sortGames } from "./arrange.ts";
+import { arrowIndex, cardFor, columnChoices, columnsFor, countPlayability, coverSlots, filterByPlayability, lastPlayedGame, moveTo, placeAmong, recentGames, searchTerms, sortGames } from "./arrange.ts";
 
 test("the compact player ignores unplayed games and keeps the first tie", () => {
   const unplayed = { lastPlayed: null };
@@ -94,4 +94,18 @@ test("filtering a sorted library preserves the original tie order in every mode"
     assert.deepEqual(sortGames(items, sort).filter(match), sortGames(items.filter(match), sort));
     assert.deepEqual(sortGames(items, sort).filter(g => g.title === "B").map(g => g.id), ["0", "3"]);
   }
+});
+
+test("playability filter and counts separate playable from offline and blocked games", () => {
+  const games = [
+    { id: "ok", offline: null, blocked: false },
+    { id: "disk", offline: "disk", blocked: false },
+    { id: "unlinked", offline: "unlinked", blocked: false },
+    { id: "perm", offline: null, blocked: true },
+  ];
+  const playable = (g: (typeof games)[number]) => g.offline === null && !g.blocked;
+  assert.deepEqual(countPlayability(games, playable), { all: 4, playable: 1, unplayable: 3 });
+  assert.deepEqual(filterByPlayability(games, "all", playable).map((g) => g.id), ["ok", "disk", "unlinked", "perm"]);
+  assert.deepEqual(filterByPlayability(games, "playable", playable).map((g) => g.id), ["ok"]);
+  assert.deepEqual(filterByPlayability(games, "unplayable", playable).map((g) => g.id), ["disk", "unlinked", "perm"]);
 });
