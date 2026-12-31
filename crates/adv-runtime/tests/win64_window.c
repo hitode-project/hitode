@@ -147,6 +147,15 @@ int main(int argc, char **argv)
     if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &size) || size.cx <= 0 || size.cy <= 0) return 9;
     if (!GetTextFaceW(dc, LF_FACESIZE, face) || !face[0]) return 10;
     if (GetGlyphIndicesW(dc, L"\x6f22\x5b57", 2, glyphs, 0) != 2) return 15;
+    MAT2 identity = { .eM11.value = 1, .eM22.value = 1 };
+    GLYPHMETRICS gm;
+    BYTE pixels[4096] = {0};
+    DWORD bytes = GetGlyphOutlineW(dc, L'A', GGO_BITMAP, &gm, 0, NULL, &identity);
+    if (!bytes || bytes > sizeof(pixels) || !gm.gmBlackBoxX || !gm.gmBlackBoxY) return 29;
+    if (GetGlyphOutlineW(dc, L'A', GGO_BITMAP, &gm, bytes, pixels, &identity) != bytes) return 30;
+    DWORD i = 0;
+    while (i < bytes && !pixels[i]) i++;
+    if (i == bytes) return 31;
     SetTextCharacterExtra(dc, 3);
     SIZE spaced;
     if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &spaced) || spaced.cx != size.cx + 6) return 16;

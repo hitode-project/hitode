@@ -9,15 +9,17 @@ pub(crate) enum Kind {
     Metrics,
     Extent,
     Glyphs,
+    Outline,
     Face,
 }
 
 impl Kind {
-    pub(crate) const EXPORTS: [(&'static [u8], Self); 5] = [
+    pub(crate) const EXPORTS: [(&'static [u8], Self); 6] = [
         (b"NtGdiEnumFonts", Self::Enumerate),
         (b"NtGdiGetTextMetricsW", Self::Metrics),
         (b"NtGdiGetTextExtentExW", Self::Extent),
         (b"NtGdiGetGlyphIndicesW", Self::Glyphs),
+        (b"NtGdiGetGlyphOutline", Self::Outline),
         (b"NtGdiGetTextFaceW", Self::Face),
     ];
 
@@ -29,12 +31,13 @@ impl Kind {
         a: &[u64; 8],
         logfont: u64,
     ) -> u32 {
-        self.query(env, m, process, a, logfont)
-            .unwrap_or(if matches!(self, Self::Glyphs) {
+        self.query(env, m, process, a, logfont).unwrap_or(
+            if matches!(self, Self::Glyphs | Self::Outline) {
                 GDI_ERROR
             } else {
                 0
-            })
+            },
+        )
     }
 
     fn query(
@@ -55,6 +58,40 @@ impl Kind {
         let request = request_for_logfont(env, raw);
         match self {
             Self::Enumerate => enumerate(env, mem, process, a),
+            Self::Outline => {
+                let mut matrix = [0; 16];
+                mem.read(a[6], &mut matrix).ok()?;
+                let format = a[2] as u32;
+                let query = glyph_request(Character::Unicode(a[1] as u32), format, matrix)?;
+                let glyph = env
+                    .ext
+                    .get_mut::<Fonts>()
+                    .text
+                    .glyph(&request, query)
+                    .ok()?;
+                let capacity = a[4] as u32;
+                let fetch = a[5] != 0 && capacity != 0 && format & 0x7f != 0;
+                if fetch {
+                    if glyph.required_bytes == 0 || capacity < glyph.required_bytes {
+                        return None;
+                    }
+                    mem.check(
+                        a[5],
+                        glyph.required_bytes as usize,
+                        adv_cpu::amd64::Access::Write,
+                    )
+                    .ok()?;
+                }
+                process
+                    .write_guest(mem, a[3], &pack_glyph_metrics(glyph.metrics))
+                    .ok()?;
+                if fetch {
+                    process
+                        .write_guest(mem, a[5], &pack_glyph_data(&glyph.data))
+                        .ok()?;
+                }
+                Some(glyph.required_bytes)
+            }
             Self::Metrics => {
                 let (metrics, characters) = env
                     .ext

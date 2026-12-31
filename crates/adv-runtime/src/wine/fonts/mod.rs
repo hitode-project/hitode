@@ -775,38 +775,17 @@ fn glyph(
         set_last_error(env, 87);
         Outcome::Return(GDI_ERROR)
     };
-    if format & !0x1ff != 0 || !matches!(format & 0x7f, 0..=6) {
-        return fail(env);
-    }
     let Ok(matrix) = matrix.read(env.cpu) else {
         return fail(env);
     };
-    let fixed = |at| i32::from_le_bytes(matrix[at..at + 4].try_into().unwrap());
     let font = font_request(env, dc);
-    let request = GlyphRequest {
-        character: if format & 0x80 != 0 {
-            Character::GlyphIndex(character)
-        } else if ansi {
-            ansi_character(env, &font, character)
-        } else {
-            Character::Unicode(character)
-        },
-        format: match format & 0x7f {
-            0 => GlyphFormat::Metrics,
-            1 => GlyphFormat::Monochrome,
-            2 => GlyphFormat::QuadraticOutline,
-            3 => GlyphFormat::CubicOutline,
-            4 => GlyphFormat::Gray2,
-            5 => GlyphFormat::Gray4,
-            _ => GlyphFormat::Gray8,
-        },
-        hinted: format & 0x100 == 0,
-        transform: Transform {
-            xx: fixed(0),
-            xy: fixed(4),
-            yx: fixed(8),
-            yy: fixed(12),
-        },
+    let character = if ansi && format & 0x80 == 0 {
+        ansi_character(env, &font, character)
+    } else {
+        Character::Unicode(character)
+    };
+    let Some(request) = glyph_request(character, format, matrix) else {
+        return fail(env);
     };
     let character = request.character;
     match env.ext.get_mut::<Fonts>().text.glyph(&font, request) {
@@ -840,15 +819,8 @@ fn glyph(
             } else {
                 Cow::Borrowed(&[][..])
             };
-            let mut glyph_metrics = glyph.metrics;
-            if glyph_metrics.width == 0 && glyph_metrics.height == 0 {
-                // GetGlyphOutline reports a 1×1 black box for an empty glyph
-                // even when the outline or bitmap needs zero bytes.
-                glyph_metrics.width = 1;
-                glyph_metrics.height = 1;
-            }
             if metrics
-                .write(env.cpu, pack_glyph_metrics(glyph_metrics))
+                .write(env.cpu, pack_glyph_metrics(glyph.metrics))
                 .is_err()
                 || (fetch && !bytes.is_empty() && env.cpu.write(buffer.addr(), &bytes).is_err())
             {
@@ -862,6 +834,35 @@ fn glyph(
         Err(TextError::Unavailable) => unavailable_font(env, GDI_ERROR),
         Err(_) => fail(env),
     }
+}
+
+fn glyph_request(character: Character, format: u32, matrix: [u8; 16]) -> Option<GlyphRequest> {
+    if format & !0x1ff != 0 || !matches!(format & 0x7f, 0..=6) {
+        return None;
+    }
+    let fixed = |at| i32::from_le_bytes(matrix[at..at + 4].try_into().unwrap());
+    Some(GlyphRequest {
+        character: match character {
+            Character::Unicode(c) if format & 0x80 != 0 => Character::GlyphIndex(c),
+            other => other,
+        },
+        format: match format & 0x7f {
+            0 => GlyphFormat::Metrics,
+            1 => GlyphFormat::Monochrome,
+            2 => GlyphFormat::QuadraticOutline,
+            3 => GlyphFormat::CubicOutline,
+            4 => GlyphFormat::Gray2,
+            5 => GlyphFormat::Gray4,
+            _ => GlyphFormat::Gray8,
+        },
+        hinted: format & 0x100 == 0,
+        transform: Transform {
+            xx: fixed(0),
+            xy: fixed(4),
+            yx: fixed(8),
+            yy: fixed(12),
+        },
+    })
 }
 
 fn code(character: Character) -> super::text_records::Code {
@@ -1065,7 +1066,12 @@ fn pack_metrics(metrics: &text::TextMetrics) -> [u8; 56] {
     ]);
     bytes
 }
-fn pack_glyph_metrics(metrics: text::GlyphMetrics) -> [u8; 20] {
+fn pack_glyph_metrics(mut metrics: text::GlyphMetrics) -> [u8; 20] {
+    // GetGlyphOutline reports a 1×1 black box even for an empty glyph.
+    if metrics.width == 0 && metrics.height == 0 {
+        metrics.width = 1;
+        metrics.height = 1;
+    }
     let mut bytes = [0; 20];
     for (i, value) in [
         metrics.width,
