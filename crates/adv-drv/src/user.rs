@@ -23,7 +23,8 @@ pub mod project;
 pub(crate) mod surface;
 pub use display::DESKTOP;
 pub use surface::{
-    WindowPlane, flush_on_wait, is_base_window, prepare_base, present_plane, window_planes,
+    WindowPlane, WindowPlane64, flush_on_wait, is_base_window, prepare_base, present_plane,
+    window_planes, window_planes64,
 };
 
 /// The driver's file name, the display device's `GraphicsDriver`.

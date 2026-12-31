@@ -6,8 +6,10 @@
 //!
 //! The session owns the threads and the loader. It calls [`install`] once,
 //! [`bind_win32u`] when win32u.so is loaded, [`handle`] for every host call,
-//! and [`resume`] when a wait that [`Flow::Block`] reported ends.
+//! and [`resume`] when a wait that [`Flow::Block`] reported ends. It calls
+//! [`preempted`] when it takes the CPU from a thread that did not wait.
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -26,6 +28,7 @@ use adv_machine::{CtxId, Ext};
 
 use crate::Provider;
 use crate::guest::Target;
+pub use crate::user::{WindowPlane64, window_planes64};
 
 /// The identifier of every trap [`install`] makes. [`handle`] tells them
 /// apart by address.
@@ -334,6 +337,14 @@ pub fn call_returned(ext: &mut Ext, rax: u64) {
     ext.get_mut::<Wide>().result = rax;
 }
 
+/// Note which windows the thread `env` names has drawn into, as the session
+/// takes the CPU from it although it does not wait. Those frames are then
+/// published when that thread waits, and not half drawn when another does
+/// (WINE-GFX-7).
+pub fn preempted(vm: &mut Vm64, env: &mut Env<'_>) -> Result<(), String> {
+    lend(vm, env, crate::user::surface::preempted)
+}
+
 /// What the session does once a driver call has run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -401,10 +412,8 @@ pub fn handle<C>(machine: &mut Machine64<C>, env: &mut Env<'_>) -> Result<Option
         };
     }
     wide.args = args;
-    let mut peb = [0; 8];
-    let at = caller.gs_base.wrapping_add(0x60);
-    if machine.vm.memory.read(at, &mut peb).is_ok() {
-        wide.peb = u64::from_le_bytes(peb);
+    if let Some(peb) = pointer(&machine.vm.memory, caller.gs_base.wrapping_add(0x60)) {
+        wide.peb = peb;
     }
     let frame = Frame {
         caller,
@@ -512,7 +521,9 @@ fn enter<C>(
         .ok_or("driver call: the guest stack is exhausted")?;
     words.insert(0, to.0);
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let rsp = returned.wrapping_sub(8);
+    let rsp = returned
+        .checked_sub(8)
+        .ok_or("driver call: the guest stack is exhausted")?;
     machine
         .vm
         .memory
@@ -569,37 +580,44 @@ fn pointer(memory: &SparseMemory, at: u64) -> Option<u64> {
 /// The text of a UNICODE_STRING.
 fn unicode_string(memory: &SparseMemory, at: u64) -> Option<String> {
     let mut bytes = vec![0; usize::from(u16::from_le_bytes(word(memory, at)?))];
-    memory.read(pointer(memory, at + 8)?, &mut bytes).ok()?;
+    let text = pointer(memory, at.checked_add(8)?)?;
+    memory.read(text, &mut bytes).ok()?;
     let units = bytes.as_chunks::<2>().0.iter();
     let units: Vec<_> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
     Some(String::from_utf16_lossy(&units))
 }
 
-/// The base of the loaded module `name`, from the load-order list of the PEB
-/// at `peb`. As in [`adv_nt::process::module_base`], a module of the system
+/// The LDR_DATA_TABLE_ENTRYs of the PEB at `peb`, in load order. The list is
+/// bounded by the address space, so one that misses its head ends as well.
+pub(crate) fn modules(memory: &SparseMemory, peb: u64) -> impl Iterator<Item = u64> {
+    let head = peb
+        .checked_add(0x18)
+        .and_then(|ldr| pointer(memory, ldr)?.checked_add(0x10));
+    let next = move |at: u64| pointer(memory, at).filter(|&entry| Some(entry) != head);
+    std::iter::successors(head.and_then(next), move |&entry| next(entry)).take(65536)
+}
+
+/// The base of the loaded module `name`, from the module list of the PEB at
+/// `peb`. As in [`adv_nt::process::module_base`], a module of the system
 /// directory goes before a namesake beside the program.
 pub(crate) fn module_base(memory: &SparseMemory, peb: u64, name: &str) -> Option<u64> {
-    let head = pointer(memory, peb.checked_add(0x18)?)?.checked_add(0x10)?;
-    let mut entry = pointer(memory, head)?;
     let system = format!("\\windows\\system32\\{}", name.to_ascii_lowercase());
     let mut fallback = None;
-    for _ in 0..65536 {
-        if entry == head {
-            break;
-        }
+    for entry in modules(memory, peb) {
         // LDR_DATA_TABLE_ENTRY: DllBase, FullDllName and BaseDllName.
-        if unicode_string(memory, entry + 0x58)?.eq_ignore_ascii_case(name) {
-            let base = pointer(memory, entry + 0x30)?;
-            if unicode_string(memory, entry + 0x48).is_some_and(|full| {
-                full.replace('/', "\\")
-                    .to_ascii_lowercase()
-                    .ends_with(&system)
-            }) {
-                return Some(base);
-            }
-            fallback.get_or_insert(base);
+        let text = |at: u64| unicode_string(memory, entry.checked_add(at)?);
+        if !text(0x58).is_some_and(|base_name| base_name.eq_ignore_ascii_case(name)) {
+            continue;
         }
-        entry = pointer(memory, entry)?;
+        let base = pointer(memory, entry.checked_add(0x30)?)?;
+        if text(0x48).is_some_and(|full| {
+            full.replace('/', "\\")
+                .to_ascii_lowercase()
+                .ends_with(&system)
+        }) {
+            return Some(base);
+        }
+        fallback.get_or_insert(base);
     }
     fallback
 }
@@ -609,35 +627,52 @@ pub(crate) fn module_base(memory: &SparseMemory, peb: u64, name: &str) -> Option
 pub(crate) fn module_export(memory: &SparseMemory, base: u64, name: &str) -> Option<u64> {
     let rva = |at: u64| word(memory, base.checked_add(at)?).map(u32::from_le_bytes);
     let nt = u64::from(rva(0x3c)?);
-    // The export directory, first in the optional header's table.
+    // The export directory, first in the optional header's table, and the
+    // size of IMAGE_EXPORT_DIRECTORY. An image without exports has neither.
     let (directory, size) = (rva(nt + 0x88)?, rva(nt + 0x8c)?);
+    if directory == 0 || size < 40 {
+        return None;
+    }
     let at = u64::from(directory);
-    let count = rva(at + 0x18)?;
+    let (function_count, count) = (rva(at + 0x14)?, rva(at + 0x18)?);
     let functions = u64::from(rva(at + 0x1c)?);
     let names = u64::from(rva(at + 0x20)?);
     let ordinals = u64::from(rva(at + 0x24)?);
     // The name table is sorted as C strings.
-    let mut wanted = name.as_bytes().to_vec();
-    wanted.push(0);
-    let mut text = vec![0; wanted.len()];
     let (mut low, mut high) = (0, count);
     while low < high {
         let index = low + (high - low) / 2;
         let string = u64::from(rva(names + 4 * u64::from(index))?);
-        memory.read(base + string, &mut text).ok()?;
-        match text.as_slice().cmp(&wanted) {
-            std::cmp::Ordering::Less => low = index + 1,
-            std::cmp::Ordering::Greater => high = index,
-            std::cmp::Ordering::Equal => {
-                let ordinal = word(memory, base + ordinals + 2 * u64::from(index))?;
-                let ordinal = u64::from(u16::from_le_bytes(ordinal));
-                let target = rva(functions + 4 * ordinal)?;
+        match compare_name(memory, base.checked_add(string)?, name)? {
+            Ordering::Less => low = index + 1,
+            Ordering::Greater => high = index,
+            Ordering::Equal => {
+                let at = base.checked_add(ordinals + 2 * u64::from(index))?;
+                let ordinal = u32::from(word(memory, at).map(u16::from_le_bytes)?);
+                if ordinal >= function_count {
+                    return None;
+                }
+                let target = rva(functions + 4 * u64::from(ordinal))?;
                 let forwarded = (directory..directory.checked_add(size)?).contains(&target);
-                return (!forwarded).then_some(base + u64::from(target));
+                return (target != 0 && !forwarded)
+                    .then(|| base.checked_add(target.into()))
+                    .flatten();
             }
         }
     }
     None
+}
+
+/// How the C string at `at` compares with `name`. Reads nothing past the
+/// string's end or the first difference: what follows may not be mapped.
+fn compare_name(memory: &SparseMemory, at: u64, name: &str) -> Option<Ordering> {
+    for (at, wanted) in (at..).zip(name.bytes().chain([0])) {
+        let [byte] = word(memory, at)?;
+        if byte != wanted {
+            return Some(byte.cmp(&wanted));
+        }
+    }
+    Some(Ordering::Equal)
 }
 
 #[cfg(test)]

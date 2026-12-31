@@ -14,6 +14,11 @@ use adv_pe::Pe64Image;
 
 use crate::user::{input, surface::FUNCS as SURFACE_FUNCS};
 
+mod drawing;
+mod modules;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+mod server;
+
 const HWND: u64 = 0x1_0020;
 const RETURNED: u32 = 1;
 const STYLE: u32 = 0x14cf_0000;
@@ -116,14 +121,20 @@ fn env(services: &mut Machine<Cpu>) -> Env<'_> {
 }
 
 impl World {
+    /// A process whose first thread has a queue the drivers know.
     fn new() -> Self {
+        let mut world = Self::without_queue();
+        input::open_queue(&mut world.services.ext, 0);
+        world
+    }
+
+    fn without_queue() -> Self {
         let cpu = Cpu::new(PARK_ADDR, false).unwrap();
         let mut services = Machine::new(cpu, Registry::default(), Clock::virtual_time()).unwrap();
         services.cpu.map(PIXELS, 0x1_0000, Prot::RW).unwrap();
         let store = SurfaceStore::new(4, 2, PIXELS, 0x1_0000, Snapshot::default()).unwrap();
         services.ext.insert(store);
         services.ext.insert(AudioControl::new(false));
-        input::open_queue(&mut services.ext, 0);
         let mut guest = Machine64::new(0x1000);
         let provider = Provider {
             memory,
@@ -809,7 +820,7 @@ fn an_amd64_stream_plays_from_buffers_above_four_gib() {
     let needed = world.u32(args + 16);
     world.audio(3, args);
     let answer: Vec<_> = (5..8).map(|i| world.u32(args + 4 * i)).collect();
-    assert_eq!((needed, answer), (42, vec![0, 1, 0]));
+    assert_eq!((needed, answer), (43, vec![0, 1, 0]));
     // struct endpoint { name, device }, offsets of a string of each.
     let (name, device) = (world.u32(out), world.u32(out + 4));
     let mut text = [0; 9];
@@ -818,6 +829,17 @@ fn an_amd64_stream_plays_from_buffers_above_four_gib() {
     assert_eq!(&text, b"advaudio\0");
     memory.read(out + u64::from(name), &mut text).unwrap();
     assert_eq!(&text, b"H\0i\0t\0o\0d");
+
+    // A buffer of that size takes the answer, although nothing follows it.
+    let page = reserve(&mut world.guest.vm, PAGE as u32, HIGH).unwrap();
+    let exact = page + PAGE - u64::from(needed);
+    assert!(world.guest.vm.memory.read(page + PAGE, &mut [0]).is_err());
+    world.write_fields(args, &[(8, exact), (16, needed.into())]);
+    world.audio(3, args);
+    assert_eq!(world.u32(args + 20), 0);
+    let last = page + PAGE - 9;
+    world.guest.vm.memory.read(last, &mut text).unwrap();
+    assert_eq!(&text, b"advaudio\0");
 
     // create_stream of stereo floats and of the mixer's own PCM16.
     for (tag, bits, sample) in [
@@ -944,11 +966,13 @@ fn amd64_winmm_messages_reach_the_synthesizer() {
     let (args, notify) = (world.data, world.data + 0x100);
     let (desc, header) = (world.data + 0x200, world.data + 0x300);
     let (callback, instance) = (0x7ff6_0000_1234, 0x1_2345_6789);
-    world.write_fields(desc, &[(0, 0x24), (8, callback), (16, instance)]);
+    // winmm.dll's handles are pointers.
+    let midi = 0x7ff5_0000_0024;
+    world.write_fields(desc, &[(0, midi), (8, callback), (16, instance)]);
     let flags = 0x3_0000;
     assert_eq!(world.call(Abi::Windows, out, &[0, 3, 0, desc, flags]), 0);
     let calls = world.calls();
-    let told = ("DriverCallback", [callback, 3, 0x24, 0x3c7, instance, 0, 0]);
+    let told = ("DriverCallback", [callback, 3, midi, 0x3c7, instance, 0, 0]);
     assert_eq!(calls, [told]);
 
     // midi_out_message { dev_id, msg, user, param_1, param_2, err, notify }
@@ -976,9 +1000,9 @@ fn amd64_winmm_messages_reach_the_synthesizer() {
     // MOM_DONE for the header.
     assert_eq!(message(5, header, 43).0, 11);
     assert_eq!(message(5, header, 112), (0, vec![0; 7], 2));
-    let done = vec![1 | 0x3c9_0000 << 32, header, 0, callback, 3, 0x24, instance];
+    let done = vec![1 | 0x3c9_0000 << 32, header, 0, callback, 3, midi, instance];
     assert_eq!(message(8, header, 112), (0, done, 3));
-    let closed = vec![1 | 0x3c8_0000 << 32, 0, 0, callback, 3, 0x24, instance];
+    let closed = vec![1 | 0x3c8_0000 << 32, 0, 0, callback, 3, midi, instance];
     assert_eq!(message(4, 0, 0), (0, closed, 3));
 }
 
@@ -1001,7 +1025,8 @@ fn a_guest_can_leave_a_drivers_call_without_returning() {
     assert_eq!(world.guest.run(10), Stop64::HostCall(TRAP));
     let flow = handle(&mut world.guest, &mut env(&mut world.services));
     assert_eq!(flow, Ok(Some(Flow::Run)));
-    assert_eq!(world.guest.run(10), Stop64::HostCall(FAKE + 8));
+    let add_gpu = FAKE + WIN32U.len() as u32;
+    assert_eq!(world.guest.run(10), Stop64::HostCall(add_gpu));
     // The thread's next driver call is not mistaken for the abandoned one.
     let args = [manager, 0];
     assert_eq!(world.driver(table, "UpdateDisplayDevices", &args), 0);

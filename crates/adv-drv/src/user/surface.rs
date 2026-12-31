@@ -399,13 +399,8 @@ pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
             clean(env.ext, address);
             continue;
         };
-        // Only bypass win32u's window_surface_flush when it would perform no
-        // color-key, alpha-mask or shape-bitmap conversion of its own.
-        let plain = guest::read_u32(env, at(layout.color_key)).ok() == Some(CLR_INVALID)
-            && guest::read_u32(env, at(layout.alpha_mask)).ok() == Some(0)
-            && guest::read_pointer(env, at(layout.shape_region)).ok() == Some(0)
-            && guest::read_pointer(env, at(layout.shape_bitmap)).ok() == Some(0);
-        if !plain {
+        // Only bypass win32u's flush when it converts nothing.
+        if !plain(env, &layout, address) {
             continue;
         }
         if let Err(error) = guest::write_words(env, at(layout.bounds), &EMPTY_BOUNDS) {
@@ -430,9 +425,107 @@ pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
     None
 }
 
-/// When a wait first found each AMD64 surface that is due later dirty.
+/// What is known about the dirt of an AMD64 surface.
+struct Dirt {
+    /// When a look first found it.
+    since: Instant,
+    /// The threads that lost the CPU after drawing some of it.
+    drawn_by: Vec<CtxId>,
+}
+
+/// The dirt of the AMD64 surfaces, by address.
 #[derive(Default)]
-struct Waiting(HashMap<u64, Instant>);
+struct Dirts(HashMap<u64, Dirt>);
+
+/// `window_surface.draw_start_ticks` of AMD64. win32u sets it to the tick
+/// count when a thread starts to draw into a clean surface or finds it zero,
+/// and a drawing thread flushes the surface itself once 50 ms have passed.
+/// [`preempted`] leaves one of these in it, so any other value means that a
+/// thread has drawn since. The second makes the next drawing flush at once.
+const DRAW_START_TICKS: u32 = 120;
+const NOT_DRAWN_SINCE: u32 = 0;
+const NOT_DRAWN_SINCE_AND_OVERDUE: u32 = 1;
+
+/// A dirty AMD64 surface.
+struct Dirty {
+    address: u64,
+    hwnd: u32,
+    locked: bool,
+    /// Whether a thread has drawn into it since [`preempted`] last looked.
+    /// That is then the thread on the CPU.
+    fresh: bool,
+}
+
+/// The dirty AMD64 surfaces, by address.
+fn dirty_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<Dirty> {
+    let mut known = std::mem::take(&mut env.ext.get_or_default::<Dirts>().0);
+    let now = Instant::now();
+    env.ext.get_or_default::<Surfaces>();
+    let surfaces = &env.ext.get::<Surfaces>().0;
+    let mut dirty: Vec<_> = surfaces
+        .iter()
+        .filter_map(|(&address, surface)| {
+            let at = |offset: u32| address + u64::from(offset);
+            let sides = rect(env, at(layout.rect)).ok()?;
+            native::window_surface_dirty(sides, rect(env, at(layout.bounds)).ok()?)?;
+            let ticks = guest::read_u32(env, at(DRAW_START_TICKS)).ok()?;
+            Some(Dirty {
+                address,
+                hwnd: surface.hwnd,
+                // glibc's pthread_mutex_t starts with its lock word.
+                locked: guest::read_u32(env, at(layout.mutex)) != Ok(0),
+                fresh: ![NOT_DRAWN_SINCE, NOT_DRAWN_SINCE_AND_OVERDUE].contains(&ticks),
+            })
+        })
+        .collect();
+    dirty.sort_unstable_by_key(|surface| surface.address);
+    let dirts = dirty.iter().map(|surface| {
+        let dirt = known.remove(&surface.address).unwrap_or(Dirt {
+            since: now,
+            drawn_by: Vec::new(),
+        });
+        (surface.address, dirt)
+    });
+    env.ext.get_mut::<Dirts>().0 = dirts.collect();
+    dirty
+}
+
+/// Record the AMD64 surfaces the context has drawn into, before another runs.
+pub(crate) fn preempted(env: &mut Env<'_>) -> Result<(), String> {
+    let context = env.context;
+    for surface in dirty_wide(env, &AMD64) {
+        if !surface.fresh {
+            continue;
+        }
+        let dirt = env.ext.get_mut::<Dirts>().0.get_mut(&surface.address);
+        let dirt = dirt.expect("a dirty surface is known");
+        if !dirt.drawn_by.contains(&context) {
+            dirt.drawn_by.push(context);
+        }
+        let seen = if dirt.since.elapsed() >= OVERDUE {
+            NOT_DRAWN_SINCE_AND_OVERDUE
+        } else {
+            NOT_DRAWN_SINCE
+        };
+        // A thread in the middle of a drawing call still needs the field, and
+        // surfaces that win32u converts are only its own to flush.
+        if !surface.locked && plain(env, &AMD64, surface.address) {
+            let at = surface.address + u64::from(DRAW_START_TICKS);
+            guest::write_u32(env, at, seen)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether win32u's window_surface_flush would perform no color-key,
+/// alpha-mask or shape-bitmap conversion of its own.
+fn plain(env: &Env<'_>, layout: &Layout, address: u64) -> bool {
+    let at = |offset: u32| address + u64::from(offset);
+    guest::read_u32(env, at(layout.color_key)).ok() == Some(CLR_INVALID)
+        && guest::read_u32(env, at(layout.alpha_mask)).ok() == Some(0)
+        && guest::read_pointer(env, at(layout.shape_region)).ok() == Some(0)
+        && guest::read_pointer(env, at(layout.shape_bitmap)).ok() == Some(0)
+}
 
 /// Unlocked surfaces the waiting context may have to flush, or None when no
 /// surface has any dirt.
@@ -449,38 +542,23 @@ fn due(env: &mut Env<'_>, layout: &Layout) -> Option<Vec<u64>> {
     Some(due.into_iter().map(u64::from).collect())
 }
 
-/// Nothing records which AMD64 thread drew into a surface: its window's thread
-/// flushes it, and any other once it has been dirty for [`OVERDUE`].
+/// The AMD64 surfaces the waiting context drew into, those that nobody drew
+/// but its own windows' (a layered window's new attributes are such dirt), and
+/// any that has been dirty for [`OVERDUE`].
 fn due_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<u64> {
-    let mut waiting = std::mem::take(&mut env.ext.get_or_default::<Waiting>().0);
-    let now = Instant::now();
-    let mut due = Vec::new();
-    for (&address, surface) in &env.ext.get_or_default::<Surfaces>().0 {
-        due.push((address, surface.hwnd));
-    }
-    due.sort_unstable();
-    due.retain(|&(address, hwnd)| {
-        let at = |offset: u32| address + u64::from(offset);
-        let own = window(env.ext, hwnd).is_some_and(|w| w.context == env.context);
-        let dirty = || {
-            let sides = rect(env, at(layout.rect)).ok()?;
-            native::window_surface_dirty(sides, rect(env, at(layout.bounds)).ok()?)
-        };
-        if dirty().is_none() {
-            waiting.remove(&address);
-            return false;
-        }
-        let since = *waiting.entry(address).or_insert(now);
-        // glibc's pthread_mutex_t starts with its lock word.
-        let unlocked = guest::read_u32(env, at(layout.mutex)) == Ok(0);
-        let due = unlocked && (own || now.duration_since(since) >= OVERDUE);
-        if due {
-            waiting.remove(&address);
-        }
-        due
+    let context = env.context;
+    let mut due = dirty_wide(env, layout);
+    let dirts = &env.ext.get::<Dirts>().0;
+    due.retain(|surface| {
+        let dirt = &dirts[&surface.address];
+        let own = || window(env.ext, surface.hwnd).is_some_and(|w| w.context == context);
+        !surface.locked
+            && (surface.fresh
+                || dirt.drawn_by.contains(&context)
+                || dirt.drawn_by.is_empty() && own()
+                || dirt.since.elapsed() >= OVERDUE)
     });
-    env.ext.get_mut::<Waiting>().0 = waiting;
-    due.into_iter().map(|(address, _)| address).collect()
+    due.into_iter().map(|surface| surface.address).collect()
 }
 
 fn area(rect: [i32; 4]) -> i64 {
@@ -804,26 +882,53 @@ pub struct WindowPlane {
 }
 
 /// The window surfaces an i386 address can name, by their pixels' address.
+/// [`window_planes64`] gives those of an AMD64 process.
 pub fn window_planes(ext: &Ext) -> Vec<WindowPlane> {
+    let narrow = |plane: WindowPlane64| {
+        Some(WindowPlane {
+            hwnd: plane.hwnd,
+            bits: plane.pixels.try_into().ok()?,
+            stride: plane.stride,
+            size: plane.size,
+            client: plane.client,
+        })
+    };
+    window_planes64(ext)
+        .into_iter()
+        .filter_map(narrow)
+        .collect()
+}
+
+/// A [`WindowPlane`] whose pixels lie anywhere in an AMD64 process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlane64 {
+    pub hwnd: u32,
+    pub pixels: u64,
+    pub stride: u32,
+    pub size: [u32; 2],
+    /// The client area's part of the plane, as x, y, width and height.
+    pub client: Option<[u32; 4]>,
+}
+
+/// Every window surface, by its pixels' address.
+pub fn window_planes64(ext: &Ext) -> Vec<WindowPlane64> {
     let Some(surfaces) = ext.try_get::<Surfaces>() else {
         return Vec::new();
     };
     let mut planes: Vec<_> = surfaces
         .0
         .values()
-        .filter_map(|surface| {
-            Some(WindowPlane {
-                hwnd: surface.hwnd,
-                bits: surface.pixels.try_into().ok()?,
-                stride: surface.width * 4,
-                size: [surface.width, surface.height],
-                client: window(ext, surface.hwnd)
-                    .and_then(|w| client_part(surface, &w))
-                    .map(|(x, y, width, height)| [x, y, width, height]),
-            })
+        .map(|surface| WindowPlane64 {
+            hwnd: surface.hwnd,
+            pixels: surface.pixels,
+            stride: surface.width * 4,
+            size: [surface.width, surface.height],
+            client: window(ext, surface.hwnd)
+                .and_then(|w| client_part(surface, &w))
+                .map(|(x, y, width, height)| [x, y, width, height]),
         })
         .collect();
-    planes.sort_unstable_by_key(|plane| plane.bits);
+    planes.sort_unstable_by_key(|plane| plane.pixels);
     planes
 }
 
@@ -1069,7 +1174,7 @@ fn destroy(env: &mut Env<'_>) -> Outcome {
     let address = guest::arg(env, 0);
     if let Some(surface) = env.ext.get_or_default::<Surfaces>().0.remove(&address) {
         track(env.ext, address, false);
-        env.ext.get_or_default::<Waiting>().0.remove(&address);
+        env.ext.get_or_default::<Dirts>().0.remove(&address);
         if let Some((sid, _, _, _)) = surface.view {
             env.ext.get_mut::<SurfaceStore>().delete(sid);
         }

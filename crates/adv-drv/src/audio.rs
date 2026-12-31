@@ -298,6 +298,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
             };
         }
         3 => {
+            const DEVICE: &[u8] = b"advaudio\0";
             let render = read(env, args)? == 0;
             write(env, at(16, 24), u32::from(render))?;
             write(env, at(20, 28), 0)?;
@@ -305,7 +306,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            let needed = 8 + name.len() as u32 + 8;
+            let needed = 8 + name.len() as u32 + DEVICE.len() as u32;
             let size = read(env, at(8, 16))?;
             let hr = if render && size < needed {
                 write(env, at(8, 16), needed)?;
@@ -316,7 +317,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
                     write(env, out, 8)?;
                     write(env, out + 4, 8 + name.len() as u32)?;
                     guest::write(env, out + 8, &name)?;
-                    guest::write(env, out + 8 + name.len() as u64, b"advaudio\0")?;
+                    guest::write(env, out + 8 + name.len() as u64, DEVICE)?;
                 }
                 0
             };

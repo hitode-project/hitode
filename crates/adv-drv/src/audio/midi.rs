@@ -12,7 +12,8 @@ const INQUEUE: u32 = 4;
 
 #[derive(Clone, Copy)]
 struct Open {
-    device: u32,
+    /// The HMIDI, a pointer in winmm.dll's own width.
+    device: u64,
     callback: u64,
     instance: u64,
     flags: u32,
@@ -125,7 +126,7 @@ fn message(
             return Ok((4, None));
         }
         let open = Open {
-            device: read(env, p1)?,
+            device: pointer(env, p1)?,
             callback: pointer(env, p1 + guest::pick(env.ext, 4, 8))?,
             instance: pointer(env, p1 + guest::pick(env.ext, 8, 16))?,
             flags: flags >> 16,
@@ -275,7 +276,7 @@ pub(super) fn output(env: &mut Env<'_>) -> Outcome {
                 [
                     notify.open.callback,
                     notify.open.flags.into(),
-                    notify.open.device.into(),
+                    notify.open.device,
                     notify.message.into(),
                     notify.open.instance,
                     notify.param,
@@ -325,7 +326,7 @@ pub(super) fn unix_output(env: &mut Env<'_>, args: u64) -> Result<(), String> {
             (first, Field::Pointer(param)),
             (callback, Field::Pointer(open.callback)),
             (flags, Field::Word(open.flags)),
-            (device, Field::Pointer(open.device.into())),
+            (device, Field::Pointer(open.device)),
             (instance, Field::Pointer(open.instance)),
         ],
     )
