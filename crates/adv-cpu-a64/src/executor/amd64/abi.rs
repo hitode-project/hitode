@@ -147,9 +147,9 @@ fn restore_host(a: &mut Asm) {
 }
 
 /// Start `f(state, runtime, base, fuel) -> leave` around a body that owns the
-/// registers itself (`translate::opt::back::amd64`). `base` plus a guest
-/// address is its host address.
-pub(super) fn enter_private(a: &mut Asm) {
+/// registers itself (`translate::opt::back::amd64`). `base` is the host
+/// address of the guest address `guest`.
+pub(super) fn enter_private(a: &mut Asm, guest: u64) {
     save_host(a);
     a.emit_all(&[
         a::mov(X, r(28), r(0)),
@@ -157,6 +157,10 @@ pub(super) fn enter_private(a: &mut Asm) {
         a::mov(X, BASE, r(2)),
         a::mov(X, FUEL, r(3)),
     ]);
+    if guest != 0 {
+        imm(a, r(4), guest);
+        a.emit(a::sub(X, BASE, BASE, r(4), Lsl, 0));
+    }
 }
 
 /// Return the body's x0, with its fuel in the runtime.

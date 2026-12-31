@@ -1,15 +1,27 @@
 //! Private entry to the bodies of AMD64 optimizer forms. The owner calls one
-//! outside its linked code, for registers alone or under a lease of the
-//! direct view that covers every access. No linked code, branch table or
-//! shadow slot ever names such a body.
-use super::{abi, fp, shadow::Runtime};
+//! outside its linked code. No linked code, branch table or shadow slot ever
+//! names such a body.
+//!
+//! A lease of the direct view covers every access of a leased body, which
+//! has no checks. A guarded body checks its accesses against the aperture,
+//! and the others that its owner must see fault there: a page of shared,
+//! copied, sparse or device storage and watched code have no access in the
+//! direct view. Both failures continue at the record of their region. The
+//! ordinary code runs from there, without the form for the rest of the slice.
+use super::{
+    abi,
+    fault::{self, Site},
+    fp,
+    lower::Window,
+    shadow::Runtime,
+};
 use crate::{
     asm::Asm,
     translate::{
         front::amd64::Instruction,
         lower::fp_state,
         opt::{
-            back::amd64::{Amd64Config, Leave, lower_amd64},
+            back::amd64::{Amd64Config, Guards64, Leave, lower_amd64},
             front::amd64::{
                 self as front,
                 admission::{Admission64, Entry64},
@@ -36,17 +48,57 @@ const PROBES: [u64; 3] = [u64::MAX, 1024, 256];
 /// A form that the compiler worker built from immutable inputs.
 pub(super) struct Compiled {
     pub words: Vec<u32>,
+    /// By byte offsets in the words. A leased body has none.
+    pub sites: Vec<Site>,
     entry: Entry,
+}
+
+/// The function of a form at any address.
+pub(super) struct Function {
+    pub words: Vec<u32>,
+    pub sites: Vec<Site>,
+    /// Whether it may only run with every exception masked.
+    pub masked: bool,
 }
 
 /// What the owner checks before a slice. It never changes.
 struct Entry {
-    admission: Admission64,
+    access: Access64,
     count: u64,
     /// The host features that the words were chosen for.
     features: HostFeatures,
     /// Whether the body needs every exception masked.
     masked: bool,
+}
+
+/// How the owner makes the accesses of a body safe.
+enum Access64 {
+    /// A lease of all of them.
+    Leased(Admission64),
+    /// A lease of the promoted cells, from RSP. The body checks the others.
+    /// RBP less RSP must be as the form took it.
+    Guarded {
+        cells: Vec<(Range<i32>, bool)>,
+        pointer: Option<u64>,
+    },
+}
+
+/// The owner's fault sites, which cover the body.
+#[derive(Clone, Copy)]
+pub(super) struct Recovery<'a> {
+    /// What the sites' offsets count from.
+    pub base: usize,
+    pub sites: &'a [Site],
+}
+
+/// One slice of a form.
+pub(super) struct Slice {
+    /// The iterations that it began.
+    pub iterations: u64,
+    /// The fuel for the ordinary code where an access of the form failed.
+    pub rest: Option<u64>,
+    #[cfg(test)]
+    pub faults: usize,
 }
 
 /// A form in the code cache, tried when the owner meets its region.
@@ -62,8 +114,8 @@ pub(super) struct Installed {
 }
 
 pub(super) enum Attempt {
-    /// The state has moved. The slice began this many iterations.
-    Ran(u64),
+    /// The state has moved.
+    Ran(Slice),
     /// Nothing has changed, and the ordinary body runs.
     Refused,
     /// The same, for every later arrival too.
@@ -71,16 +123,40 @@ pub(super) enum Attempt {
 }
 
 impl Compiled {
-    pub fn new(insns: &[Instruction], pointer: u64, features: HostFeatures) -> Option<Self> {
-        let form = front::leased(insns, pointer)?;
-        let (words, masked) = compile(&form.func, features)?;
+    pub fn new(
+        insns: &[Instruction],
+        pointer: u64,
+        features: HostFeatures,
+        window: Option<Window>,
+    ) -> Option<Self> {
+        let window = window?;
+        let (function, access) = if let Some(form) = front::leased(insns, pointer) {
+            let access = Access64::Leased(form.admission);
+            (compile(&form.func, features, None)?, access)
+        } else {
+            let form = front::guarded(insns, pointer)?;
+            let guards = Guards64 {
+                base: window.base,
+                bits: window.width.trailing_zeros(),
+                frame: Some(form.isolation),
+            };
+            let access = Access64::Guarded {
+                cells: form.cells,
+                pointer: form.pointer,
+            };
+            (compile(&form.func, features, Some(&guards))?, access)
+        };
         let entry = Entry {
-            admission: form.admission,
+            access,
             count: insns.len() as u64,
             features,
-            masked,
+            masked: function.masked,
         };
-        Some(Self { words, entry })
+        Some(Self {
+            words: function.words,
+            sites: function.sites,
+            entry,
+        })
     }
 
     pub fn install(self, offset: usize) -> Installed {
@@ -111,7 +187,11 @@ impl Installed {
         state: &mut Amd64State,
         fuel: u64,
         whole: bool,
+        recovery: Recovery<'_>,
     ) -> Attempt {
+        if self.refusals == REFUSALS {
+            return Attempt::Retired;
+        }
         if self.skip != 0 {
             self.skip -= 1;
             return Attempt::Refused;
@@ -119,19 +199,29 @@ impl Installed {
         if fuel < LEAST {
             return Attempt::Refused;
         }
-        if let Some(charged) = self.slice(root + self.offset, memory, state, fuel) {
-            self.refusals = 0;
-            return Attempt::Ran(charged.div_ceil(self.entry.count));
+        if let Some(slice) = self.slice(root + self.offset, memory, state, fuel, recovery) {
+            // A slice that failed early is worth no more than a refusal.
+            let short = (slice.rest).is_some_and(|rest| fuel - rest < LEAST);
+            if short {
+                self.refuse();
+            } else {
+                self.refusals = 0;
+            }
+            return Attempt::Ran(slice);
         }
         if !whole {
             return Attempt::Refused;
         }
-        self.refusals += 1;
+        self.refuse();
         if self.refusals == REFUSALS {
             return Attempt::Retired;
         }
-        self.skip = 1 << self.refusals;
         Attempt::Refused
+    }
+
+    fn refuse(&mut self) {
+        self.refusals += 1;
+        self.skip = 1 << self.refusals;
     }
 
     fn slice(
@@ -140,16 +230,59 @@ impl Installed {
         memory: &mut SparseMemory,
         state: &mut Amd64State,
         fuel: u64,
-    ) -> Option<u64> {
-        let Entry {
-            admission,
-            features,
-            masked,
-            ..
-        } = &self.entry;
-        if *masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
+        recovery: Recovery<'_>,
+    ) -> Option<Slice> {
+        let entry = &self.entry;
+        if entry.masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
             return None;
         }
+        match &entry.access {
+            Access64::Leased(admission) => {
+                let charged = self.leased(admission, root, memory, state, fuel)?;
+                Some(Slice {
+                    iterations: charged.div_ceil(entry.count),
+                    rest: None,
+                    #[cfg(test)]
+                    faults: 0,
+                })
+            }
+            Access64::Guarded { cells, pointer } => {
+                let [rsp, rbp] = [state.regs[4], state.regs[5]];
+                if pointer.is_some_and(|delta| delta != rbp.wrapping_sub(rsp)) {
+                    return None;
+                }
+                let grants = cells.iter().map(|(span, write)| {
+                    let start = rsp.checked_add_signed(span.start.into())?;
+                    let end = start.checked_add(u64::from(span.end.abs_diff(span.start)))?;
+                    let access = if *write { Access::Write } else { Access::Read };
+                    Some((start..end, access))
+                });
+                let grants: Vec<_> = grants.collect::<Option<_>>()?;
+                // Nothing in the slice can change what the lease found.
+                // SAFETY: nothing runs under this lease itself.
+                unsafe { memory.with_direct_lease(&grants, |_| ()) }?;
+                // SAFETY: the words come from `wrap` with guards for this
+                // aperture, their sites are in `recovery`, and the cells
+                // are open.
+                Some(unsafe {
+                    let Entry {
+                        count, features, ..
+                    } = *entry;
+                    recover(root, memory, state, fuel, count, features, recovery)
+                })
+            }
+        }
+    }
+
+    fn leased(
+        &self,
+        admission: &Admission64,
+        root: usize,
+        memory: &mut SparseMemory,
+        state: &mut Amd64State,
+        fuel: u64,
+    ) -> Option<u64> {
+        let features = self.entry.features;
         let window = memory.aperture()?;
         let start = window.guest_base().0;
         let window = start..start.checked_add(window.width() as u64)?;
@@ -176,7 +309,7 @@ impl Installed {
                 .collect();
             // SAFETY: the words come from `wrap`, and admission computed
             // from this state what the slice's fuel lets the body access.
-            let left = unsafe { run(root, memory, state, &grants, slice.fuel, *features) };
+            let left = unsafe { run(root, memory, state, &grants, slice.fuel, features) };
             if let Some((leave, left)) = left {
                 debug_assert_ne!(leave, Leave::Deopt);
                 return Some(slice.fuel - left);
@@ -186,29 +319,52 @@ impl Installed {
     }
 }
 
-/// A function `(state, runtime, base, fuel) -> leave` at any address, and
-/// whether it may only run with every exception masked.
-pub(super) fn compile(func: &Func, features: HostFeatures) -> Option<(Vec<u32>, bool)> {
-    let config = Amd64Config { recoverable: false };
-    let body = lower_amd64(func, features, config)?;
-    Some((wrap(&body.words, body.status), body.status))
+/// A function `(state, runtime, base, fuel) -> leave`. For [`enter`] its
+/// `base` plus a guest address is the host address, and with guards `base`
+/// is where the aperture starts.
+pub(super) fn compile(
+    func: &Func,
+    features: HostFeatures,
+    guards: Option<&Guards64>,
+) -> Option<Function> {
+    let body = lower_amd64(func, features, Amd64Config { guards })?;
+    let guest = guards.map_or(0, |guards| guards.base);
+    let (words, start) = wrap(&body.words, body.status, guest);
+    let sites = body.sites.iter().map(|site| Site {
+        offset: start + site.offset,
+        width: site.width.into(),
+        resume: start + site.resume,
+        checked: None,
+        // Its owner has no lookup to join.
+        tlb_rip: None,
+        address: fault::Address::Indexed(site.index),
+    });
+    Some(Function {
+        sites: sites.collect(),
+        words,
+        masked: body.status,
+    })
 }
 
-/// With `status` the body runs under the guest's FPCR, and what it adds to
-/// FPSR is the guest's.
-pub(super) fn wrap(body: &[u32], status: bool) -> Vec<u32> {
+/// The function of a body, and the byte offset of the body in it. With
+/// `status` the body runs under the guest's FPCR, and what it adds to FPSR is
+/// the guest's.
+pub(super) fn wrap(body: &[u32], status: bool, guest: u64) -> (Vec<u32>, usize) {
     let mut a = Asm::new();
-    abi::enter_private(&mut a);
+    abi::enter_private(&mut a, guest);
     if status {
         fp::preheader(&mut a, None);
     }
+    let start = a.offset();
     a.emit_all(body);
     if status {
         fp::restore(&mut a);
     }
     abi::leave_private(&mut a);
-    a.finish()
+    (a.finish(), start)
 }
+
+const LEAVES: [Leave; 3] = [Leave::Exit, Leave::Fuel, Leave::Deopt];
 
 /// Runs the function at `root`, and returns how it left and the fuel it did
 /// not spend.
@@ -233,8 +389,57 @@ pub(super) unsafe fn enter(
         entry(state, &mut runtime, base, fuel)
     };
     runtime.fp.fold(state);
-    let leave = [Leave::Exit, Leave::Fuel, Leave::Deopt][leave as usize];
-    (leave, runtime.remaining)
+    (LEAVES[leave as usize], runtime.remaining)
+}
+
+/// Runs a guarded function, whose accesses may fault in the direct view.
+///
+/// # Safety
+/// `root` must hold the function of [`compile`] with guards for the aperture
+/// of `memory`, at offsets that `recovery` lists. Its cells must be open.
+/// `count` is what an iteration charges.
+pub(super) unsafe fn recover(
+    root: usize,
+    memory: &mut SparseMemory,
+    state: &mut Amd64State,
+    fuel: u64,
+    count: u64,
+    features: HostFeatures,
+    recovery: Recovery<'_>,
+) -> Slice {
+    let mut runtime = Runtime::slice(state, std::ptr::null(), features);
+    let pointer = std::ptr::from_mut(&mut runtime).cast();
+    let active = fault::Active {
+        base: recovery.base,
+        sites: recovery.sites,
+        runtime: pointer as usize,
+        soft: Default::default(),
+        #[cfg(test)]
+        faults: Default::default(),
+    };
+    // SAFETY: a function of the native ABI, which ignores the last argument.
+    let leave = active.run(|| unsafe {
+        let function = std::mem::transmute::<
+            usize,
+            unsafe extern "C" fn(
+                *mut Amd64State,
+                *mut std::ffi::c_void,
+                usize,
+                u64,
+                *mut SparseMemory,
+            ) -> u64,
+        >(root);
+        memory.enter_native(function, state, pointer, fuel)
+    });
+    runtime.fp.fold(state);
+    let left = runtime.remaining;
+    let deopt = LEAVES[leave as usize] == Leave::Deopt;
+    Slice {
+        iterations: (fuel - left).div_ceil(count),
+        rest: deopt.then_some(left),
+        #[cfg(test)]
+        faults: active.faults.get(),
+    }
 }
 
 /// Runs a form whose accesses all lie within `grants`, or nothing if one of

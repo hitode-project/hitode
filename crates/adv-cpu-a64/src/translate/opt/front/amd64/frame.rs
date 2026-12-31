@@ -121,6 +121,12 @@ impl Layout64 {
         }
     }
 
+    /// How many loads and stores of an iteration go to cells.
+    pub fn traffic(&self) -> [usize; 2] {
+        let stores = self.accesses.keys().filter(|(_, store)| *store).count();
+        [self.accesses.len() - stores, stores]
+    }
+
     /// The cells of an access, by index, with their distance from its start.
     pub fn find(&self, pc: u64, store: bool, width: u8) -> Option<Vec<(usize, u8)>> {
         let start = *self.accesses.get(&(pc, store))?;

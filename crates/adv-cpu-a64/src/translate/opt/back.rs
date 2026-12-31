@@ -1485,8 +1485,8 @@ struct Emitter<'a> {
     defs: Vec<Option<Op>>,
     flags: Vec<FlagRecipe>,
     sites: Vec<(usize, Site)>,
-    /// The accesses of an AMD64 form and the regions that contain them.
-    wide_sites: Vec<(usize, RecordId)>,
+    #[cfg(native)]
+    wide: amd64::Wide<'a>,
     marks: Vec<Mark>,
     region: RecordId,
     checkpoints: Vec<(Label, RecordId, Label)>,
@@ -1594,7 +1594,8 @@ impl<'a> Emitter<'a> {
                 &allocation.locations,
             ),
             sites: Vec::new(),
-            wide_sites: Vec::new(),
+            #[cfg(native)]
+            wide: amd64::Wide::default(),
             marks: Vec::new(),
             region: RecordId(0),
             checkpoints: Vec::new(),
@@ -2624,8 +2625,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn site_with_pair(&mut self, checked: bool, pair_second: Option<(u64, i32)>) {
+        #[cfg(native)]
         if self.func.arch == Arch::Amd64 {
-            self.wide_sites.push((self.asm.offset(), self.region));
+            self.wide_site();
             return;
         }
         let record = &self.func.records[self.region.0 as usize];
@@ -4031,6 +4033,8 @@ impl<'a> Emitter<'a> {
     ) {
         self.guest_eip = pc;
         let addr_r = self.gp(addr, U);
+        #[cfg(native)]
+        self.guard(addr, addr_r, 16 * channels, None);
         let base = self.data_view();
         self.host_address(T, base, addr_r);
         let arr = if double { Arr::D2 } else { Arr::S4 };

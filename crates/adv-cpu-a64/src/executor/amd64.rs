@@ -42,6 +42,8 @@ mod ssa;
 #[cfg(all(native, test))]
 mod ssa_front_tests;
 #[cfg(all(native, test))]
+mod ssa_guard_tests;
+#[cfg(all(native, test))]
 mod ssa_run_tests;
 #[cfg(all(native, test))]
 mod ssa_tests;
@@ -263,6 +265,18 @@ impl Amd64Executor {
         #[cfg(native)]
         {
             self.code.native.ssa_iterations
+        }
+        #[cfg(not(native))]
+        {
+            0
+        }
+    }
+
+    /// Slices that an access ended early in the optimizer's form.
+    pub fn optimized_recoveries(&self) -> u64 {
+        #[cfg(native)]
+        {
+            self.code.native.ssa_recoveries
         }
         #[cfg(not(native))]
         {

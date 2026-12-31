@@ -173,6 +173,7 @@ pub(super) struct Store {
     pub kernel_iterations: u64,
     pub ssa_runs: u64,
     pub ssa_iterations: u64,
+    pub ssa_recoveries: u64,
     pub features: Option<HostFeatures>,
     values: FxHashMap<u64, SimdValue>,
     legacy: FxHashMap<u64, LegacyValue>,
@@ -330,7 +331,13 @@ impl Store {
                 continue;
             };
             let ssa = result.ssa.and_then(|ssa| {
+                let offset = cache.used();
                 let start = cache.append(&ssa.words)?;
+                self.sites.extend(ssa.sites.iter().map(|site| Site {
+                    offset: site.offset + offset,
+                    resume: site.resume + offset,
+                    ..*site
+                }));
                 let count = entry.count as u32;
                 crate::jit_map::record64(start, &ssa.words, result.rip, count, "a64-ssa");
                 Some(ssa.install(start - root))
@@ -690,13 +697,27 @@ impl Store {
             && let Some(ssa) = &mut region.ssa
             && !refused
         {
-            match ssa.run(region.root, memory, state, fuel, limit.is_none()) {
-                ssa::Attempt::Ran(iterations) => {
+            let recovery = ssa::Recovery {
+                base: self.cache.as_ref().unwrap().base(),
+                sites: &self.sites,
+            };
+            match ssa.run(region.root, memory, state, fuel, limit.is_none(), recovery) {
+                ssa::Attempt::Ran(slice) => {
                     self.ssa_runs += 1;
-                    self.ssa_iterations += iterations;
+                    self.ssa_iterations += slice.iterations;
                     self.counters[counter] =
-                        self.counters[counter].saturating_add(iterations as u32);
-                    return Run::Complete;
+                        self.counters[counter].saturating_add(slice.iterations as u32);
+                    #[cfg(test)]
+                    {
+                        self.faults += slice.faults;
+                    }
+                    let Some(rest) = slice.rest else {
+                        return Run::Complete;
+                    };
+                    // The ordinary code repeats the failed region, whose
+                    // instructions the rest covers.
+                    self.ssa_recoveries += 1;
+                    return self.serial(memory, state, rest);
                 }
                 ssa::Attempt::Refused => {}
                 ssa::Attempt::Retired => {

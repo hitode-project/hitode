@@ -2,7 +2,7 @@
 //! on random encodings. The interpreter retires as many instructions as the
 //! form did, and the states and the memories must be equal.
 use super::ssa_tests::{DATA, Native, Random, bytes, data, run_leased};
-use super::{Amd64Executor, ssa};
+use super::{Amd64Executor, lower::Window, ssa};
 use crate::translate::front::amd64::{
     ConditionCode, Instruction, K as OpKind, M as Mnemonic, R as Register, decode,
 };
@@ -165,7 +165,7 @@ fn accessible(i: &Instruction, state: &Amd64State) -> bool {
 
 /// A vector of random bits or of floating-point numbers near the limits of
 /// their formats.
-fn lanes(r: &mut Random) -> [u8; 16] {
+pub(super) fn lanes(r: &mut Random) -> [u8; 16] {
     const SINGLE: [u32; 12] = [
         0,
         0x8000_0000,
@@ -752,10 +752,14 @@ fn long_shifts_define_the_carry_of_a_loop() {
 }
 
 pub(super) fn decoded(bytes: &[u8]) -> Vec<Instruction> {
+    decoded_at(CODE, bytes)
+}
+
+pub(super) fn decoded_at(start: u64, bytes: &[u8]) -> Vec<Instruction> {
     let mut insns: Vec<Instruction> = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        insns.push(decode(&bytes[at..], CODE + at as u64));
+        insns.push(decode(&bytes[at..], start + at as u64));
         at += insns.last().unwrap().len();
     }
     insns
@@ -1003,7 +1007,12 @@ fn arithmetic_needs_a_host_that_reports_as_the_guest() {
     let float = decoded(&[0x0f, 0x58, 0x06, 0xff, 0xc9, 0x75, 0xf9]);
     // paddd xmm0, [rsi]; dec ecx; jne
     let integer = decoded(&[0x66, 0x0f, 0xfe, 0x06, 0xff, 0xc9, 0x75, 0xf8]);
-    let compiled = |insns, features| ssa::Compiled::new(insns, 64, features).is_some();
+    let window = Some(Window {
+        base: 0,
+        width: 1 << 32,
+        guard_end: 1 << 33,
+    });
+    let compiled = |insns, features| ssa::Compiled::new(insns, 64, features, window).is_some();
     assert!(!compiled(&float, HostFeatures::EMPTY));
     assert!(compiled(&float, HostFeatures::AFP));
     assert!(compiled(&integer, HostFeatures::EMPTY));

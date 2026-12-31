@@ -36,6 +36,8 @@ impl Emitter<'_> {
             } => {
                 self.guest_eip = pc;
                 let addr_r = self.gp(addr, U);
+                #[cfg(native)]
+                self.guard(addr, addr_r, 16 * channels, None);
                 let base = self.data_view();
                 self.host_address(T, base, addr_r);
                 let arr = if double { Arr::D2 } else { Arr::S4 };
@@ -50,6 +52,8 @@ impl Emitter<'_> {
             Op::VecLoadBcast { addr, double, pc } => {
                 self.guest_eip = pc;
                 let addr_r = self.gp(addr, U);
+                #[cfg(native)]
+                self.guard(addr, addr_r, if double { 8 } else { 4 }, None);
                 let base = self.data_view();
                 self.host_address(T, base, addr_r);
                 let arr = if double { Arr::D2 } else { Arr::S4 };
@@ -89,7 +93,10 @@ impl Emitter<'_> {
                     self.site(false);
                     self.asm.emit(word);
                 } else {
-                    let addr = self.gp(addr, U);
+                    let place = addr;
+                    let addr = self.gp(place, U);
+                    #[cfg(native)]
+                    self.guard(place, addr, width, Some((pc, false)));
                     let (word, reg) = if matches!(ty, Type::I32 | Type::I64) {
                         (
                             match width {
@@ -218,7 +225,10 @@ impl Emitter<'_> {
                     }
                 }
                 if !emitted_folded {
-                    let addr = self.gp(addr, U);
+                    let place = addr;
+                    let addr = self.gp(place, U);
+                    #[cfg(native)]
+                    self.guard(place, addr, width, Some((pc, true)));
                     let (word, reg) = if width == 4
                         && self.store_only_extract32[value.0 as usize]
                         && let Some(Op::VecToInt(VecToInt::Extract32(lane), vec)) =

@@ -5,6 +5,7 @@
 //! so [`release`] drops it from the records and marks it kept. Only the
 //! components a form uses then stay live.
 use crate::translate::front::amd64::{Gpr, Instruction, K, M, R, addr32, gpr, registers};
+use crate::translate::opt::back::amd64::Isolation64;
 use crate::translate::opt::ir::*;
 use crate::translate::opt::recovery::{IrRecord, Location, Recipe, UpperBank};
 
@@ -15,8 +16,9 @@ mod simd;
 #[cfg(test)]
 mod tests;
 
-use admission::Admission64;
+use admission::{Admission64, Frame64, FrameAccess, frame_accesses};
 use frame::Layout64;
+use std::ops::Range;
 
 /// The guest state between two instructions.
 #[derive(Clone, Debug)]
@@ -190,16 +192,9 @@ pub(crate) fn leased(insns: &[Instruction], pointer: u64) -> Option<Leased64> {
     if target(insns.last()?) != Some(start) {
         return None;
     }
-    let pointer = Some(pointer).filter(|&delta| delta < FRAME && delta % 8 == 0);
-    let mut plain = build(insns)?;
-    super::passes::split_amd64(&mut plain);
-    let used = registers(insns).count_ones() as usize;
-    let layout = Layout64::new(&plain, pointer, used);
-    let mut func = if layout.cells.is_empty() {
-        build(insns)?
-    } else {
-        promoted(insns, &layout)?
-    };
+    let pointer = near(pointer);
+    let layout = layout(insns, pointer)?;
+    let mut func = promoted(insns, &layout)?;
     if !super::passes::run_amd64(&mut func, true) {
         return None;
     }
@@ -209,6 +204,93 @@ pub(crate) fn leased(insns: &[Instruction], pointer: u64) -> Option<Leased64> {
     let pointer = pointer.filter(|_| layout.pointer);
     let admission = Admission64::new(&func, insns.len(), written.collect(), pointer)?;
     super::passes::drop_loads(&mut func).then_some(Leased64 { func, admission })
+}
+
+/// A form that checks its accesses itself.
+pub(crate) struct Guarded64 {
+    pub func: Func,
+    /// Each byte range that the form holds in registers, from RSP at entry,
+    /// and whether the form writes it when it leaves.
+    pub cells: Vec<(Range<i32>, bool)>,
+    /// What keeps the other accesses away from the cells.
+    pub isolation: Isolation64,
+    /// RBP less RSP, where the form takes both to address one frame.
+    pub pointer: Option<u64>,
+}
+
+/// The widest access.
+const WIDEST: i32 = 16;
+/// What an iteration must do with the cells, loads and all accesses, before
+/// they save more than the checks of a few other accesses cost.
+const WORTH: [usize; 2] = [3, 6];
+
+/// The form of a loop with an address that only the loop itself computes, or
+/// nothing. `pointer` is as for [`leased`]. The ordinary code checks its
+/// accesses as well and holds registers in place, so a form is worth its
+/// moves and checks only where it keeps much of the frame in registers.
+pub(crate) fn guarded(insns: &[Instruction], pointer: u64) -> Option<Guarded64> {
+    let start = insns.first()?.ip();
+    if target(insns.last()?) != Some(start) {
+        return None;
+    }
+    let pointer = near(pointer);
+    let layout = layout(insns, pointer)?;
+    let [loads, stores] = layout.traffic();
+    let traffic = loads + stores;
+    if loads < WORTH[0] || traffic < WORTH[1] {
+        return None;
+    }
+    let span = |c: &Frame64| c.offset..c.offset + i32::from(c.width);
+    let (first, last) = (layout.cells.first()?, layout.cells.last()?);
+    let end = span(last).end;
+    let reach = (end - first.offset + WIDEST - 1).unsigned_abs();
+    let bits = reach.next_power_of_two().ilog2();
+    if 1 << bits > FRAME {
+        return None;
+    }
+    let mut func = promoted(insns, &layout)?;
+    if !super::passes::run_amd64(&mut func, false) {
+        return None;
+    }
+    let others = func.blocks[1..].iter().flat_map(|b| &b.insts);
+    let others = others.filter(|(_, op)| matches!(op, Op::Load { .. } | Op::Store { .. }));
+    if others.count() > traffic {
+        return None;
+    }
+    let pointer = pointer.filter(|_| layout.pointer);
+    // The entry block loads the cells, so none of its accesses is apart.
+    let apart = |a: &FrameAccess| {
+        let behind = a.offset.saturating_add(a.width.into());
+        let mut cells = layout.cells.iter().map(span);
+        cells.all(|c| behind <= c.start || c.end <= a.offset)
+    };
+    let accesses = frame_accesses(&func, pointer);
+    let apart = accesses.iter().filter(|a| apart(a));
+    let isolation = Isolation64 {
+        end,
+        bits,
+        apart: apart.map(|a| (a.pc, a.store)).collect(),
+    };
+    let cells = layout.cells.iter().map(span).zip(layout.written).collect();
+    Some(Guarded64 {
+        func,
+        cells,
+        isolation,
+        pointer,
+    })
+}
+
+/// `pointer` if RBP can address the frame of RSP.
+fn near(pointer: u64) -> Option<u64> {
+    Some(pointer).filter(|&delta| delta < FRAME && delta % 8 == 0)
+}
+
+/// The cells of the frame that a form of the trace can hold in registers.
+fn layout(insns: &[Instruction], pointer: Option<u64>) -> Option<Layout64> {
+    let mut plain = build(insns)?;
+    super::passes::split_amd64(&mut plain);
+    let used = registers(insns).count_ones() as usize;
+    Some(Layout64::new(&plain, pointer, used))
 }
 
 impl<'a> Front64<'a> {

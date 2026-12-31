@@ -86,7 +86,12 @@ impl Compiler64 {
                             ticket,
                             unit,
                             plan: OffloadPlan::classify(&job.insns),
-                            ssa: ssa::Compiled::new(&job.insns, job.pointer, job.features),
+                            ssa: ssa::Compiled::new(
+                                &job.insns,
+                                job.pointer,
+                                job.features,
+                                job.window,
+                            ),
                         };
                         if send.send(result).is_err() {
                             break;

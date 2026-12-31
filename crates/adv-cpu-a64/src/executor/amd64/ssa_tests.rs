@@ -9,7 +9,7 @@ use crate::{
     translate::{
         front::tags::ConditionCode as Cc,
         opt::{
-            back::amd64::{Amd64Config, Leave, lower_amd64},
+            back::amd64::{Amd64Config, Guards64, Leave, lower_amd64},
             ir::{
                 Arch, Block, End, FlagKind, Func, Head, IntOp, IntUnary, Op, Source, Target, Type,
                 Value, VecOp,
@@ -30,8 +30,16 @@ const OUT: u64 = CODE + 0x2000;
 /// Guest data in the native memory's aperture, which starts here too.
 pub(super) const DATA: Range<u64> = 0x2_4000_0000..0x2_4001_0000;
 const STATUS: u32 = 0x8d5;
-const LEASED: Amd64Config = Amd64Config { recoverable: false };
-const RECOVERABLE: Amd64Config = Amd64Config { recoverable: true };
+const LEASED: Amd64Config<'_> = Amd64Config { guards: None };
+/// The aperture of [`data`].
+const GUARDS: Guards64 = Guards64 {
+    base: DATA.start,
+    bits: 20,
+    frame: None,
+};
+const RECOVERABLE: Amd64Config<'_> = Amd64Config {
+    guards: Some(&GUARDS),
+};
 const CONDITIONS: [Cc; 16] = [
     Cc::o,
     Cc::no,
@@ -245,8 +253,8 @@ impl Native {
     }
 
     pub(super) fn place(&mut self, f: &Func) -> usize {
-        let (words, _) = ssa::compile(f, HostFeatures::get()).expect("an admitted form");
-        self.append(&words)
+        let function = ssa::compile(f, HostFeatures::get(), None).expect("an admitted form");
+        self.append(&function.words)
     }
 
     fn append(&mut self, words: &[u32]) -> usize {
@@ -988,7 +996,7 @@ fn faulting(f: &Func, r: &mut Random) -> Option<Vec<u32>> {
     }
     let site = body.sites[r.below(body.sites.len())];
     body.words[site.offset / 4] = encode::b(site.resume as i32 - site.offset as i32);
-    Some(ssa::wrap(&body.words, body.status))
+    Some(ssa::wrap(&body.words, body.status, 0).0)
 }
 
 // spec: A64-OPT-5, A64-OPT-6, A64-OPT-7

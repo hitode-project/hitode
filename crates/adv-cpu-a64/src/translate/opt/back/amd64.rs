@@ -12,10 +12,10 @@
 use super::inline::numeric;
 use super::{
     A, Arch, Asm, B, Emitter, End, FlagKind, Func, Host, Index, Label, Lsl, Narrow, Op, Record,
-    Reg, Source, T, Target, Type, U, VMem, VSize, Value, VecOp, VecUnary, W, X, alloc, bic,
-    branch_only, dfloat, flags, fp_float, ldr, mem_size, mem_type, movz, offset_of, orr,
-    scalar_size, select, sfloat, stp, stp_v, str, str_narrow, str_reg, vfloat, vfloat_2d, vldr,
-    vstr, vstr_reg, with_x_index,
+    Reg, SP, Source, T, Target, Type, U, VMem, VSize, Value, VecOp, VecUnary, W, X, add, add_imm,
+    alloc, and_imm, bic, branch_only, dfloat, flags, fp_float, ldr, lsr_imm, mem_size, mem_type,
+    movz, mrs_fpsr, msr_fpsr, offset_of, orr, scalar_size, select, sfloat, stp, stp_v, str,
+    str_narrow, str_reg, sub, vfloat, vfloat_2d, vldr, vstr, vstr_reg, with_x_index,
 };
 use crate::translate::opt::recovery::{self, FlagExpr, FlagSelect, IrRecord, Location, Recipe};
 use crate::translate::opt::verify::verify;
@@ -35,11 +35,37 @@ pub(crate) enum Leave {
 
 /// What the owner promises about the accesses of a form.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Amd64Config {
-    /// The owner redirects a host fault of a listed site. Otherwise a lease
-    /// must cover every access before the body starts. Frame cells are never
-    /// listed, so a lease must cover them in both cases.
-    pub recoverable: bool,
+pub(crate) struct Amd64Config<'a> {
+    /// With guards the owner redirects a host fault of a listed site, and the
+    /// body checks what a fault cannot tell. Otherwise a lease must cover
+    /// every access before the body starts. Frame cells are never listed, so
+    /// a lease must cover them in both cases.
+    pub guards: Option<&'a Guards64>,
+}
+
+/// What a body checks before each access. A failed check leaves with the
+/// state at the start of the access's region.
+#[derive(Clone, Debug)]
+pub(crate) struct Guards64 {
+    /// The guest addresses that the direct view reaches: from `base`,
+    /// `1 << bits` bytes. An access that starts there and ends behind them
+    /// faults.
+    pub base: u64,
+    pub bits: u32,
+    pub frame: Option<Isolation64>,
+}
+
+/// Bytes that the form holds in registers, so that no access may reach them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Isolation64 {
+    /// Where the last of them ends, from RSP at entry.
+    pub end: i32,
+    /// An access that starts less than `1 << bits` bytes before `end` may
+    /// reach one.
+    pub bits: u32,
+    /// The instructions, by whether they store, whose accesses in the loop
+    /// are known to reach none.
+    pub apart: Vec<(u64, bool)>,
 }
 
 /// An access that may fault. Continuing at `resume` leaves with the state at
@@ -48,6 +74,27 @@ pub(crate) struct Amd64Config {
 pub(crate) struct Site64 {
     pub offset: usize,
     pub resume: usize,
+    /// The access is these bytes from x27 plus the register.
+    pub index: Reg,
+    pub width: u8,
+}
+
+/// The accesses of a body while it is emitted.
+#[derive(Default)]
+pub(super) struct Wide<'a> {
+    guards: Option<&'a Guards64>,
+    /// The offset, the region, the index register and the width of each.
+    sites: Vec<(usize, super::RecordId, Reg, u8)>,
+    /// The address register and the width of the next one.
+    operand: Option<(Reg, u8)>,
+    /// What this block has checked: an address, a width, and whether the
+    /// bytes are in one page.
+    checked: Vec<(Value, u8, bool)>,
+    /// In the entry block only cells are loaded.
+    entry: bool,
+    /// The regions that restore FPSR when they fail, and where it is kept.
+    status: Vec<bool>,
+    kept: u32,
 }
 
 pub(crate) struct Lowered64 {
@@ -62,11 +109,14 @@ pub(crate) struct Lowered64 {
 }
 
 const STATE: Reg = Reg::new(28);
-/// The host address of the frame at entry, while the frame is copied.
+/// The host address of the frame at entry, while the frame is copied. During
+/// the loop it is the first guest address that is too close to a cell.
 const FRAME: Reg = Reg::new(4);
 const RSP: u32 = 4;
 /// The status flags of the record being written.
 const STATUS: Reg = Reg::new(5);
+/// During the loop, where the aperture starts if that is not at zero.
+const APERTURE: Reg = Reg::new(5);
 const REGS: u32 = offset_of!(Amd64State, regs) as u32;
 const XMM: u32 = offset_of!(Amd64State, xmm) as u32;
 const RIP: u32 = offset_of!(Amd64State, rip) as u32;
@@ -79,27 +129,41 @@ const STATUS_BITS: u32 =
 pub(crate) fn lower_amd64(
     func: &Func,
     features: HostFeatures,
-    config: Amd64Config,
+    config: Amd64Config<'_>,
 ) -> Option<Lowered64> {
     if func.arch != Arch::Amd64 || verify(func).is_err() || !admitted(func, features) {
         return None;
     }
     let selected = select::select(func, &[]);
     debug_assert_eq!(verify(&selected), Ok(()));
-    let allocation = alloc::allocate(&selected, alloc::Profile::amd64(config.recoverable), &[]);
+    let allocation = alloc::allocate(
+        &selected,
+        alloc::Profile::amd64(config.guards.is_some()),
+        &[],
+    );
+    let status = speculative(&selected, &allocation.regions, config);
+    let kept = allocation.spill_cells;
+    let spill_cells = kept + usize::from(status.contains(&true));
     let mut asm = Asm::new();
     let (words, sites) = loop {
         let mut e = Emitter::new(&selected, &allocation, asm, features);
-        e.wide_form(&allocation, config);
+        e.wide = Wide {
+            guards: config.guards,
+            status: status.clone(),
+            kept: kept as u32 * 16,
+            ..Wide::default()
+        };
+        e.wide_form(&allocation, spill_cells);
         if !e.asm.widen_bit_tests() {
             let resume = |record: super::RecordId| e.asm.position(e.cold[record.0 as usize]);
-            let mut sites = Vec::new();
-            if config.recoverable {
-                sites.extend(e.wide_sites.iter().map(|&(offset, record)| Site64 {
-                    offset,
-                    resume: resume(record),
-                }));
-            }
+            let sites = e.wide.sites.iter();
+            let sites = sites.map(|&(offset, record, index, width)| Site64 {
+                offset,
+                resume: resume(record),
+                index,
+                width,
+            });
+            let sites = sites.collect();
             break (e.asm.finish(), sites);
         }
         asm = e.asm;
@@ -110,8 +174,25 @@ pub(crate) fn lower_amd64(
         status: ops.into_iter().any(|(_, op)| reports(op)),
         words,
         sites,
-        spill_cells: allocation.spill_cells,
+        spill_cells,
     })
+}
+
+/// The regions in which an operation may set a bit of FPSR and an access may
+/// fail. The ordinary code repeats such a region and reports for itself.
+fn speculative(func: &Func, regions: &[super::RecordId], config: Amd64Config<'_>) -> Vec<bool> {
+    let mut seen = vec![[config.guards.is_some(), false, false]; func.records.len()];
+    for (block, &region) in func.blocks.iter().zip(regions) {
+        let mut region = region.0 as usize;
+        for (_, op) in &block.insts {
+            seen[region][1] |= op.floating();
+            seen[region][2] |= !op.floating() && op.can_fail();
+            if let Op::Store { after, .. } = op {
+                region = after.0 as usize;
+            }
+        }
+    }
+    seen.into_iter().map(|all| all == [true; 3]).collect()
 }
 
 /// Whether every part of the form has an AMD64 lowering.
@@ -229,23 +310,35 @@ fn recoverable(record: &IrRecord) -> bool {
 }
 
 impl Emitter<'_> {
-    fn wide_form(&mut self, allocation: &alloc::Allocation, config: Amd64Config) {
+    fn wide_form(&mut self, allocation: &alloc::Allocation, spill_cells: usize) {
         let func = self.func;
         let branch_only = branch_only(func);
         let first = func.blocks[0].head.expect("verified").record;
-        let bytes = allocation.spill_cells as u64 * 16;
+        let bytes = spill_cells as u64 * 16;
         self.stack_frame(bytes, true);
         self.wide_entry();
         let fuel: Vec<Label> = func.records.iter().map(|_| self.asm.label()).collect();
         let exits: Vec<Label> = func.records.iter().map(|_| self.asm.label()).collect();
         let refund = func.records[first.0 as usize].refund;
         self.charge(refund.into(), first, false);
+        self.guarded();
         for (b, data) in func.blocks.iter().enumerate() {
             if self.through(super::Block(b as u32)).is_some() {
                 continue;
             }
             self.asm.bind(self.blocks[b]);
             self.region = allocation.regions[b];
+            self.wide.checked.clear();
+            self.wide.entry = b == 0;
+            // An empty block that starts the region has no code of its own.
+            let starts = |(p, from): (usize, &super::BlockData)| {
+                from.end.targets().any(|t| t.block.0 as usize == b)
+                    && allocation.regions[p] == self.region
+                    && self.through(super::Block(p as u32)).is_some()
+            };
+            if data.head.is_some() || func.blocks.iter().enumerate().any(starts) {
+                self.keep_status();
+            }
             let mut i = 0;
             while let Some(&(result, op)) = data.insts.get(i) {
                 let group = self.deint_group(&data.insts[i..]);
@@ -259,6 +352,9 @@ impl Emitter<'_> {
                 let shared = result.is_some_and(|v| allocation.shared[v.0 as usize]);
                 if !folded && !shared && !self.masked(result, op) {
                     self.op(result, op);
+                }
+                if matches!(op, Op::Store { .. }) {
+                    self.keep_status();
                 }
             }
             match &data.end {
@@ -303,8 +399,8 @@ impl Emitter<'_> {
         // spec: A64-OPT-6
         let done = self.asm.label();
         let mut faults = vec![false; func.records.len()];
-        for (_, record) in &self.wide_sites {
-            faults[record.0 as usize] |= config.recoverable;
+        for (_, record, ..) in &self.wide.sites {
+            faults[record.0 as usize] = true;
         }
         for (i, ir) in func.records.iter().enumerate() {
             let entries = [
@@ -321,6 +417,10 @@ impl Emitter<'_> {
             let write = self.asm.label();
             for (k, &(leave, label)) in entries.iter().enumerate() {
                 self.asm.bind(label);
+                if leave == Leave::Deopt && self.wide.status[i] {
+                    self.asm
+                        .emit_all(&[ldr(X, T, SP, self.wide.kept), msr_fpsr(T)]);
+                }
                 self.asm.emit(movz(W, Reg::new(0), leave as u16, 0));
                 if k + 1 < entries.len() {
                     self.asm.b(write);
@@ -334,6 +434,98 @@ impl Emitter<'_> {
         }
         self.asm.bind(done);
         self.stack_frame(bytes, false);
+    }
+
+    /// Lists the access that the next word makes, if it may fault.
+    pub(super) fn wide_site(&mut self) {
+        let (index, width) = self.wide.operand.take().expect("an access is guarded");
+        if self.wide.guards.is_some() {
+            let site = (self.asm.offset(), self.region, index, width);
+            self.wide.sites.push(site);
+        }
+    }
+
+    /// Checks an access of `width` bytes at `addr`, which `at` holds, by an
+    /// instruction and whether it stores. This keeps U, and NZCV, which may
+    /// hold a flags value.
+    pub(super) fn guard(&mut self, addr: Value, at: Reg, width: u8, by: Option<(u64, bool)>) {
+        if self.func.arch != Arch::Amd64 {
+            return;
+        }
+        self.wide.operand = Some((at, width));
+        let Some(guards) = self.wide.guards else {
+            return;
+        };
+        let store = by.is_some_and(|(_, store)| store);
+        // A store may start only if it can end, so it stays in one page.
+        let crossing = store && width > 1;
+        let known = |crossing: bool| {
+            let mut checked = self.wide.checked.iter();
+            checked.any(|&(v, bytes, whole)| v == addr && bytes >= width && (whole || !crossing))
+        };
+        let (reached, crossing) = (known(false), crossing && !known(true));
+        let fail = self.fail();
+        if !reached {
+            self.reach(guards, at, by, fail);
+        }
+        if crossing {
+            self.asm.emit_all(&[
+                and_imm(X, T, at, 4095),
+                add_imm(X, T, T, u32::from(width) - 1, false),
+            ]);
+            self.asm.tbz(true, T, 12, fail);
+        }
+        if !reached || crossing {
+            self.wide
+                .checked
+                .push((addr, width, crossing || width == 1));
+        }
+    }
+
+    /// Checks that an access starts in the aperture and away from the cells.
+    fn reach(&mut self, guards: &Guards64, at: Reg, by: Option<(u64, bool)>, fail: Label) {
+        let mut offset = at;
+        if guards.base != 0 {
+            self.asm.emit(sub(X, T, at, APERTURE, Lsl, 0));
+            offset = T;
+        }
+        self.asm.emit(lsr_imm(X, T, offset, guards.bits));
+        self.asm.cbz(X, true, T, fail);
+        if let Some(frame) = &guards.frame
+            && !self.wide.entry
+            && !by.is_some_and(|by| frame.apart.contains(&by))
+        {
+            self.asm
+                .emit_all(&[sub(X, T, at, FRAME, Lsl, 0), lsr_imm(X, T, T, frame.bits)]);
+            self.asm.cbz(X, false, T, fail);
+        }
+    }
+
+    /// Loads what the checks of the accesses compare with.
+    fn guarded(&mut self) {
+        let Some(guards) = self.wide.guards else {
+            return;
+        };
+        if guards.base != 0 {
+            self.imm(APERTURE, guards.base);
+        }
+        let Some(frame) = &guards.frame else {
+            return;
+        };
+        let first = i64::from(frame.end) - (1i64 << frame.bits);
+        self.imm(U, first as u64);
+        self.asm.emit_all(&[
+            ldr(X, FRAME, STATE, REGS + 8 * RSP),
+            add(X, FRAME, FRAME, U, Lsl, 0),
+        ]);
+    }
+
+    /// Keeps FPSR where a region starts that may restore it.
+    fn keep_status(&mut self) {
+        if self.wide.status[self.region.0 as usize] {
+            self.asm
+                .emit_all(&[mrs_fpsr(T), str(X, T, SP, self.wide.kept)]);
+        }
     }
 
     /// Emits an SSE operation under the control that the owner has set, or

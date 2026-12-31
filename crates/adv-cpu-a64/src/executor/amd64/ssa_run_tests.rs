@@ -9,13 +9,18 @@ use adv_cpu_core::{
 };
 use std::collections::BTreeMap;
 
-const G: u64 = 0x1_4000_0000;
-const DATA: u64 = G + 0x10000;
-const SIZE: u64 = 0x10000;
-const SP: u64 = DATA + 0x8000;
+pub(super) const G: u64 = 0x1_4000_0000;
+pub(super) const DATA: u64 = G + 0x10000;
+pub(super) const SIZE: u64 = 0x10000;
+pub(super) const SP: u64 = DATA + 0x8000;
 
-fn executor(code: &[u8]) -> Amd64Executor {
-    let mut memory = SparseMemory::with_aperture(64, GuestVa(G), 1 << 20).unwrap();
+pub(super) fn executor(code: &[u8]) -> Amd64Executor {
+    executor_in(GuestVa(G), 1 << 20, code)
+}
+
+/// The same with an aperture of `width` bytes from `base`.
+pub(super) fn executor_in(base: GuestVa, width: usize, code: &[u8]) -> Amd64Executor {
+    let mut memory = SparseMemory::with_aperture(128, base, width).unwrap();
     memory.map_zeroed(G, 0x4000, Prot::RWX.into()).unwrap();
     memory.map_zeroed(DATA, SIZE, Prot::RW.into()).unwrap();
     memory.write(G, code).unwrap();
@@ -26,9 +31,9 @@ fn executor(code: &[u8]) -> Amd64Executor {
 }
 
 /// A loop at `G` whose region the worker has installed, and the reference.
-struct Pair {
-    native: Amd64Executor,
-    oracle: Amd64Executor,
+pub(super) struct Pair {
+    pub native: Amd64Executor,
+    pub oracle: Amd64Executor,
     code: std::ops::Range<u64>,
     /// What the interpreter did while the loop became hot.
     warm: u64,
@@ -36,8 +41,16 @@ struct Pair {
 
 impl Pair {
     /// Warms the loop from the registers that `prepare` sets.
-    fn new(code: &[u8], prepare: impl Fn(&mut Amd64Executor)) -> Self {
-        let mut native = executor(code);
+    pub fn new(code: &[u8], prepare: impl Fn(&mut Amd64Executor)) -> Self {
+        Self::of(executor, code, prepare)
+    }
+
+    pub fn of(
+        make: impl Fn(&[u8]) -> Amd64Executor,
+        code: &[u8],
+        prepare: impl Fn(&mut Amd64Executor),
+    ) -> Self {
+        let mut native = make(code);
         prepare(&mut native);
         let start = native.state.clone();
         for _ in 0..HOT {
@@ -46,7 +59,8 @@ impl Pair {
         }
         native.code.native.finish_compilation();
         assert!(native.code.native.optimized(G), "{code:02x?}");
-        let mut oracle = executor(code);
+        native.code.native.faults = 0;
+        let mut oracle = make(code);
         prepare(&mut oracle);
         native.memory.write(DATA, &[0; SIZE as usize]).unwrap();
         prepare(&mut native);
@@ -63,7 +77,7 @@ impl Pair {
     }
 
     /// Until both leave the loop or fault.
-    fn finish(&mut self, fuel: Option<u64>, what: &str) -> Option<Exit64> {
+    pub fn finish(&mut self, fuel: Option<u64>, what: &str) -> Option<Exit64> {
         let mut exit = None;
         while exit.is_none() && self.code.contains(&self.native.state.rip) {
             exit = self.native.dispatch(fuel);
@@ -77,7 +91,7 @@ impl Pair {
         exit
     }
 
-    fn fallbacks(&self) -> u64 {
+    pub fn fallbacks(&self) -> u64 {
         self.native.interpreter_fallbacks() - self.warm
     }
 
@@ -87,22 +101,23 @@ impl Pair {
     }
 
     /// The reference retires `count` instructions.
-    fn retire(&mut self, count: u64, what: &str) {
+    pub fn retire(&mut self, count: u64, what: &str) {
         for _ in 0..count {
             assert_eq!(self.reference(), None, "{what}");
         }
         self.compare(what);
     }
 
-    fn compare(&mut self, what: &str) {
+    pub fn compare(&mut self, what: &str) {
         let state = settled(&self.native.state, &self.oracle.state);
         assert_eq!(state, self.oracle.state, "{what}");
-        let read = |e: &Amd64Executor| {
-            let mut bytes = vec![0; SIZE as usize];
-            e.memory.read(DATA, &mut bytes).unwrap();
-            bytes
-        };
-        assert!(read(&self.native) == read(&self.oracle), "{what}: memory");
+        for page in (DATA..DATA + SIZE).step_by(4096) {
+            let read = |e: &Amd64Executor| {
+                let mut bytes = [0; 4096];
+                e.memory.read(page, &mut bytes).map(|()| bytes).ok()
+            };
+            assert!(read(&self.native) == read(&self.oracle), "{what}: {page:x}");
+        }
     }
 }
 
@@ -296,7 +311,7 @@ fn scale(mxcsr: u32, offset: u64) -> impl Fn(&mut Amd64Executor) {
 }
 
 /// The host's FPCR and FPSR.
-fn control() -> [u64; 2] {
+pub(super) fn control() -> [u64; 2] {
     let (fpcr, fpsr);
     // SAFETY: this reads two registers.
     unsafe {
@@ -426,8 +441,14 @@ fn a_rewritten_loop_drops_its_form() {
     assert_eq!(pair.fallbacks(), 0);
 }
 
+pub(super) fn compiled(code: &[u8], features: HostFeatures) -> Option<ssa::Compiled> {
+    let e = executor(code);
+    let window = e.memory.aperture().map(Into::into);
+    ssa::Compiled::new(&decoded(code), 64, features, window)
+}
+
 /// The words from the target of the only backward branch to that branch.
-fn iteration(words: &[u32]) -> &[u32] {
+pub(super) fn iteration(words: &[u32]) -> &[u32] {
     let back: Vec<_> = (words.iter().enumerate())
         .filter_map(|(at, &w)| {
             let field = |low: u32, bits: u32| ((w << (32 - low - bits)) as i32) >> (32 - bits);
@@ -450,7 +471,7 @@ fn iteration(words: &[u32]) -> &[u32] {
 // spec: A64-OPT-3, A64-OPT-6
 #[test]
 fn an_iteration_of_the_form_is_only_its_work() {
-    let form = ssa::Compiled::new(&decoded(SUM), 64, HostFeatures::get()).unwrap();
+    let form = compiled(SUM, HostFeatures::get()).unwrap();
     let words = iteration(&form.words);
     let mut accesses = Vec::new();
     for &w in words {
