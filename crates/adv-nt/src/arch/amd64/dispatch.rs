@@ -330,7 +330,7 @@ pub fn syscall(
             | "NtQueryObject"
             | "NtSetInformationThread"
             | "NtSetInformationProcess" => {
-                info::service(process, env, &mut machine.vm.memory, number, &a[..count])?;
+                info::service(process, env, &mut machine.vm, number, &a[..count])?;
             }
             _ => {
                 let outcome =

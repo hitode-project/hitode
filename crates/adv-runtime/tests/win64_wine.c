@@ -79,6 +79,28 @@ static int topology(void)
     return cores == 0xff && package == cores ? 0 : 14;
 }
 
+static int memory_status(void)
+{
+    MEMORYSTATUSEX memory = { .dwLength = sizeof(memory) };
+    if (!GlobalMemoryStatusEx(&memory) || !memory.ullTotalPhys || !memory.ullAvailVirtual ||
+        memory.ullAvailVirtual >= memory.ullTotalVirtual) return 15;
+
+    LONG (WINAPI *query)(HANDLE, ULONG, void *, ULONG, ULONG *) = (void *)GetProcAddress(
+        GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    SIZE_T before[11], after[12];
+    ULONG length;
+    if (!query || query(GetCurrentProcess(), 3, before, sizeof(before), &length) ||
+        length != sizeof(before)) return 16;
+    void *region = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_READWRITE);
+    if (!region || !VirtualAlloc(region, 4096, MEM_COMMIT, PAGE_READWRITE)) return 17;
+    if (query(GetCurrentProcess(), 3, after, sizeof(after), &length) ||
+        length != sizeof(after)) return 18;
+    VirtualFree(region, 0, MEM_RELEASE);
+    if (after[1] != before[1] + 65536 || after[4] != before[4] + 4096 ||
+        after[11] != after[4]) return 19;
+    return 0;
+}
+
 int main(void)
 {
     HANDLE file = CreateFileA("wine64-probe.txt", GENERIC_WRITE, 0, NULL,
@@ -96,6 +118,7 @@ int main(void)
     IDirectSound_Release(sound);
     FreeLibrary(module);
     int result = topology();
+    if (!result) result = memory_status();
     if (!result) result = suspended_start();
     return result ? result : alert_pair();
 }

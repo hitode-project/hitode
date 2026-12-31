@@ -199,6 +199,19 @@ impl Vm64 {
         self.reservations.len()
     }
 
+    /// Reserved and committed guest bytes, including mapped views.
+    pub fn usage(&self) -> (u64, u64) {
+        let mut reserved = 0;
+        let mut committed = 0;
+        for (&base, region) in &self.reservations {
+            reserved += region.end - base;
+            for run in &region.runs {
+                committed += run.end - run.start;
+            }
+        }
+        (reserved, committed)
+    }
+
     /// Share the CPU's backing pages with an independently owned device reader.
     #[cfg(unix)]
     pub fn map_shared(

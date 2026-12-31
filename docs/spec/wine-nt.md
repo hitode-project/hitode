@@ -106,6 +106,7 @@ The token integrity query returns Wine's fixed high mandatory label.
 **Verification**: Test
 
 `ThreadZeroTlsCell` (class 10) on the current thread clears the selected TLS slot in every live thread of the process.
+For the current process, `ProcessVmCounters` MUST report reserved and committed guest bytes in the caller's native `VM_COUNTERS` or `VM_COUNTERS_EX` layout. Wine's `GlobalMemoryStatusEx` uses these counters to compute available virtual memory.
 When importing extended x86 context registers, reserved x87 control-word bits are ignored. The supported fields restore without changing the current reserved bits.
 
 ### NT-PROC-5 Static TLS replacement

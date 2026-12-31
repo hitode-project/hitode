@@ -78,11 +78,37 @@ pub(super) fn clock(
 pub(super) fn service(
     process: &mut Process64,
     env: &mut Env<'_>,
-    mem: &mut SparseMemory,
+    vm: &mut adv_machine::amd64::Vm64,
     number: usize,
     a: &[u64],
 ) -> Result<(), Error> {
     let name = SYSCALLS[number].0;
+    if name == "NtQueryInformationProcess" && a[1] as u32 == 3 {
+        resolve_process(env, process.pid, a[0] as u32)?;
+        // VM_COUNTERS_EX adds PrivateUsage to VM_COUNTERS. As on Win32,
+        // use guest commitments for working set and pagefile usage.
+        let (reserved, committed) = vm.usage();
+        let counters = [
+            reserved, reserved, 0, committed, committed, 0, 0, 0, 0, committed, committed,
+            committed,
+        ]
+        .map(u64::to_le_bytes);
+        let len = a[3] as u32;
+        let size = if len == 88 { 88 } else { 96 };
+        result(
+            process,
+            &mut vm.memory,
+            a[2],
+            len,
+            a[4],
+            &counters.as_flattened()[..size],
+        )?;
+        if len as usize != size {
+            return Err(status::INFO_LENGTH_MISMATCH.into());
+        }
+        return Ok(());
+    }
+    let mem = &mut vm.memory;
     let shared =
         |process: &mut Process64, env: &mut Env<'_>, mem: &mut SparseMemory| match bridge::call(
             process, env, mem, number, a,
