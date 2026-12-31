@@ -859,8 +859,16 @@ fn ensure_user_temp(drive: &Path) -> Result<(), String> {
 static PREFIX_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct PrefixLock {
-    _directory: std::fs::File,
+    directory: std::fs::File,
     _process: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for PrefixLock {
+    fn drop(&mut self) {
+        // A child another thread is spawning holds a copy of the descriptor
+        // until it execs, which would keep the lock past the close.
+        let _ = self.directory.unlock();
+    }
 }
 
 fn prefix(
@@ -904,7 +912,7 @@ fn prefix(
         )
     };
     let lock = PrefixLock {
-        _directory: directory,
+        directory,
         _process: process,
     };
     if prefix.join("system.reg").exists() {
