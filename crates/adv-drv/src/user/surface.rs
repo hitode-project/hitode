@@ -7,19 +7,19 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use adv_abi::{Conv, Env, Handler, Outcome, Registry};
+use adv_abi::{Conv, Env, Outcome, Registry};
 use adv_device::surface::{PixelFormat, Plane, PlaneSource, Rect, SurfaceMemory, SurfaceStore};
 use adv_machine::outcome::Resume;
-use adv_machine::{CtxId, Ext};
+use adv_machine::{CtxId, Ext, ServiceEnv, ServiceOutcome};
 use adv_nt::native;
 
 use super::{MODULE, is_desktop, surface_funcs, user32, window};
-use crate::Provider;
 use crate::guest::{self, Field, free_slot, slot};
+use crate::{Provider, ServiceHandler};
 
 /// The host functions of `struct window_surface_funcs`, in its order.
-pub(crate) const FUNCS: [(&str, Handler); 3] = [
-    ("SurfaceSetClip", |_| Outcome::Return(0)),
+pub(crate) const FUNCS: [(&str, ServiceHandler); 3] = [
+    ("SurfaceSetClip", |_| ServiceOutcome::Return(0)),
     ("SurfaceFlush", flush),
     ("SurfaceDestroy", destroy),
 ];
@@ -85,11 +85,17 @@ pub(super) fn register(registry: &mut Registry) {
         MODULE,
         "CreateWindowSurface",
         Conv::Cdecl { argc: 4 },
-        create,
+        |env| crate::run_service(env, 4, create),
     );
-    for ((name, handler), argc) in FUNCS.into_iter().zip([3, 8, 1]) {
-        registry.add(MODULE, name, Conv::Cdecl { argc }, handler);
-    }
+    registry.add(MODULE, "SurfaceSetClip", Conv::Cdecl { argc: 3 }, |env| {
+        crate::run_service(env, 3, FUNCS[0].1)
+    });
+    registry.add(MODULE, "SurfaceFlush", Conv::Cdecl { argc: 8 }, |env| {
+        crate::run_service(env, 8, flush)
+    });
+    registry.add(MODULE, "SurfaceDestroy", Conv::Cdecl { argc: 1 }, |env| {
+        crate::run_service(env, 1, destroy)
+    });
 }
 
 /// Unwrap, or end the call with the error.
@@ -97,12 +103,12 @@ macro_rules! check {
     ($result:expr) => {
         match $result {
             Ok(value) => value,
-            Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+            Err(error) => return ServiceOutcome::Fail(format!("{MODULE}: {error}")),
         }
     };
 }
 
-fn rect(env: &Env<'_>, at: u64) -> Result<[i32; 4], String> {
+fn rect(env: &ServiceEnv<'_>, at: u64) -> Result<[i32; 4], String> {
     let mut sides = [0; 4];
     for (index, side) in sides.iter_mut().enumerate() {
         *side = guest::read_u32(env, at + 4 * index as u64)? as i32;
@@ -112,17 +118,17 @@ fn rect(env: &Env<'_>, at: u64) -> Result<[i32; 4], String> {
 
 /// A guest call to win32u.so's export `name`.
 fn call<A: Into<u64>>(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     name: &str,
     args: impl IntoIterator<Item = A>,
-    then: impl FnOnce(&mut Env<'_>, Resume) -> Outcome + 'static,
-) -> Outcome {
+    then: impl FnOnce(&mut ServiceEnv<'_>, Resume) -> ServiceOutcome + 'static,
+) -> ServiceOutcome {
     let target = check!(guest::win32u(env, name));
     guest::call(env, target, args, then)
 }
 
 /// CreateWindowSurface(hwnd, layered, surface_rect, surface).
-pub(super) fn create(env: &mut Env<'_>) -> Outcome {
+pub(super) fn create(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let [hwnd, layered] = [0, 1].map(|i| guest::arg(env, i) as u32);
     let layered = layered != 0;
     let [bounds, output] = [2, 3].map(|i| guest::arg(env, i));
@@ -131,7 +137,7 @@ pub(super) fn create(env: &mut Env<'_>) -> Outcome {
         if let Some(surface) = env.ext.get_or_default::<Surfaces>().0.get_mut(&previous) {
             surface.layered = layered;
         }
-        return Outcome::Return(1);
+        return ServiceOutcome::Return(1);
     }
     // The desktop presents nothing, but its DCs span the virtual screen:
     // exactly, where win32u's own surface would round it up to whole tiles
@@ -145,7 +151,7 @@ pub(super) fn create(env: &mut Env<'_>) -> Outcome {
     let (width, height) = (right - left, bottom - top);
     if width <= 0 || height <= 0 {
         // Keep win32u's default surface.
-        return Outcome::Return(1);
+        return ServiceOutcome::Return(1);
     }
     let (width, height) = (width as u32, height as u32);
     if previous == 0 {
@@ -165,14 +171,14 @@ fn storage(pitch: u32, height: u32) -> u32 {
 
 /// Wrap new store pixels in a bitmap and make the window surface over it.
 fn wrap(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     hwnd: u32,
     layered: bool,
     bounds: u64,
     output: u64,
     width: u32,
     height: u32,
-) -> Outcome {
+) -> ServiceOutcome {
     let pitch = width * 4;
     let pixels = check!(guest::alloc(env, storage(pitch, height)));
     // The window is still being created. A window DC here would cache
@@ -215,7 +221,7 @@ fn wrap(
                     if status.value() != 0 {
                         let _ = guest::free(env, pixels);
                         return call(env, "NtGdiDeleteObjectApp", [device], |_, _| {
-                            Outcome::Return(1)
+                            ServiceOutcome::Return(1)
                         });
                     }
                     call(env, "NtGdiDeleteObjectApp", [created], move |env, _| {
@@ -238,14 +244,14 @@ fn wrap(
 }
 
 fn surface(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     hwnd: u32,
     layered: bool,
     bounds: u64,
     output: u64,
     (pixels, bitmap): (u64, u32),
     (width, height, pitch): (u32, u32, u32),
-) -> Outcome {
+) -> ServiceOutcome {
     // A top-down 32-bit BITMAPINFOHEADER: planes 1 and 32 bits share a word.
     let info = check!(slot(env));
     let header = [
@@ -276,7 +282,7 @@ fn surface(
         let created = guest::returned(env, created);
         if created == 0 {
             let _ = guest::free(env, pixels);
-            return Outcome::Return(1);
+            return ServiceOutcome::Return(1);
         }
         // win32u fills new bitmaps with white. A partial repaint after a
         // mode switch would expose that fill in the replacement surface.
@@ -301,7 +307,7 @@ fn surface(
             .insert(created, surface);
         track(env.ext, created, true);
         check!(guest::write_pointer(env, output, created));
-        Outcome::Return(1)
+        ServiceOutcome::Return(1)
     })
 }
 
@@ -340,29 +346,29 @@ const EMPTY_BOUNDS: [u32; 4] = [
 const OVERDUE: Duration = Duration::from_millis(50);
 
 /// flush(surface, rect, dirty, color_info, color_bits, shape_changed, shape_info, shape_bits).
-fn flush(env: &mut Env<'_>) -> Outcome {
+fn flush(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let [address, dirty] = [0, 2].map(|i| guest::arg(env, i));
     let Some(surface) = env.ext.get_or_default::<Surfaces>().0.get_mut(&address) else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     surface.drawn = true;
     let hwnd = surface.hwnd;
     clean(env.ext, address);
     if !super::client_geometry(env.ext, hwnd).is_some_and(|(_, visible)| visible) {
-        return Outcome::Return(1);
+        return ServiceOutcome::Return(1);
     }
     let dirty = check!(rect(env, dirty));
     if let Some(outcome) = check!(present_visible(env, address, dirty)) {
         return outcome;
     }
-    Outcome::Return(1)
+    ServiceOutcome::Return(1)
 }
 
 fn present_visible(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     address: u64,
     dirty: [i32; 4],
-) -> Result<Option<Outcome>, String> {
+) -> Result<Option<ServiceOutcome>, String> {
     let before = env.ext.get::<SurfaceStore>().stats.presentations;
     compose(env, Some((address, dirty)))?;
     let presented = env.ext.get::<SurfaceStore>().stats.presentations;
@@ -376,11 +382,17 @@ fn present_visible(
     Ok(None)
 }
 
+/// Win32 [`Env`] wrapper for [`flush_on_wait_service`].
+pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
+    let outcome = env.with_service_env(flush_on_wait_service)?;
+    Some(crate::adapt_service_outcome(env, outcome))
+}
+
 /// Flush dirty Wine window surfaces written by the waiting context (or overdue
 /// past 50 ms) before parking, so GDI drawing from threads that wait without
 /// pumping messages reaches the presenter without waiting for win32u's 50 ms
 /// redraw gate (WINE-GFX-7, DEV-FRAME-8).
-pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
+pub fn flush_on_wait_service(env: &mut ServiceEnv<'_>) -> Option<ServiceOutcome> {
     let layout = guest::pick(env.ext, I386, AMD64);
     for address in due(env, &layout)? {
         let at = |offset: u32| address + u64::from(offset);
@@ -409,12 +421,12 @@ pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
             continue;
         }
         if let Err(error) = guest::write_words(env, at(layout.bounds), &EMPTY_BOUNDS) {
-            return Some(Outcome::Fail(format!("{MODULE}: {error}")));
+            return Some(ServiceOutcome::Fail(format!("{MODULE}: {error}")));
         }
         if guest::wide(env.ext)
             && let Err(error) = guest::write_u32(env, at(DRAW_START_TICKS), NOT_DRAWN_SINCE)
         {
-            return Some(Outcome::Fail(format!("{MODULE}: {error}")));
+            return Some(ServiceOutcome::Fail(format!("{MODULE}: {error}")));
         }
         clean(env.ext, address);
         env.ext
@@ -429,7 +441,7 @@ pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
         match present_visible(env, address, dirty) {
             Ok(Some(outcome)) => return Some(outcome),
             Ok(None) => {}
-            Err(error) => return Some(Outcome::Fail(format!("{MODULE}: {error}"))),
+            Err(error) => return Some(ServiceOutcome::Fail(format!("{MODULE}: {error}"))),
         }
     }
     None
@@ -469,7 +481,7 @@ struct Dirty {
 }
 
 /// The dirty AMD64 surfaces, by address.
-fn dirty_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<Dirty> {
+fn dirty_wide(env: &mut ServiceEnv<'_>, layout: &Layout) -> Vec<Dirty> {
     let mut known = std::mem::take(&mut env.ext.get_or_default::<Dirts>().0);
     let now = Instant::now();
     env.ext.get_or_default::<Surfaces>();
@@ -507,7 +519,7 @@ fn dirty_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<Dirty> {
 }
 
 /// Record the AMD64 surfaces the context has drawn into, before another runs.
-pub(crate) fn preempted(env: &mut Env<'_>) -> Result<(), String> {
+pub(crate) fn preempted(env: &mut ServiceEnv<'_>) -> Result<(), String> {
     let context = env.context;
     for surface in dirty_wide(env, &AMD64) {
         let dirt = env.ext.get_mut::<Dirts>().0.get_mut(&surface.address);
@@ -542,7 +554,7 @@ pub(crate) fn preempted(env: &mut Env<'_>) -> Result<(), String> {
 
 /// Whether win32u's window_surface_flush would perform no color-key,
 /// alpha-mask or shape-bitmap conversion of its own.
-fn plain(env: &Env<'_>, layout: &Layout, address: u64) -> bool {
+fn plain(env: &ServiceEnv<'_>, layout: &Layout, address: u64) -> bool {
     let at = |offset: u32| address + u64::from(offset);
     guest::read_u32(env, at(layout.color_key)).ok() == Some(CLR_INVALID)
         && guest::read_u32(env, at(layout.alpha_mask)).ok() == Some(0)
@@ -552,7 +564,7 @@ fn plain(env: &Env<'_>, layout: &Layout, address: u64) -> bool {
 
 /// Unlocked surfaces the waiting context may have to flush, or None when no
 /// surface has any dirt.
-fn due(env: &mut Env<'_>, layout: &Layout) -> Option<Vec<u64>> {
+fn due(env: &mut ServiceEnv<'_>, layout: &Layout) -> Option<Vec<u64>> {
     if guest::wide(env.ext) {
         return Some(due_wide(env, layout));
     }
@@ -568,7 +580,7 @@ fn due(env: &mut Env<'_>, layout: &Layout) -> Option<Vec<u64>> {
 /// The AMD64 surfaces the waiting context drew into, those that nobody drew
 /// but its own windows' (a layered window's new attributes are such dirt), and
 /// any that has been dirty for [`OVERDUE`].
-fn due_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<u64> {
+fn due_wide(env: &mut ServiceEnv<'_>, layout: &Layout) -> Vec<u64> {
     let context = env.context;
     let mut due = dirty_wide(env, layout);
     let dirts = &env.ext.get::<Dirts>().0;
@@ -764,15 +776,27 @@ pub fn is_base_window(ext: &Ext, hwnd: u32, source: u32) -> bool {
 
 /// Lay out the previous base and its peers before the first frame of a new base.
 pub fn prepare_base(env: &mut Env<'_>, hwnd: u32) -> Result<(), String> {
-    let base = super::input::top_level(env.ext, hwnd);
-    if super::input::frame_window(env.ext)
-        .is_none_or(|(old, _)| super::input::top_level(env.ext, old) != base)
-        && let Some(window) = window(env.ext, base)
+    env.with_service_env(|senv| prepare_base_service(senv, hwnd))
+}
+
+/// Architecture-neutral [`prepare_base`] running over [`ServiceEnv`].
+pub fn prepare_base_service(env: &mut ServiceEnv<'_>, hwnd: u32) -> Result<(), String> {
+    guest::with_pixels(env, |ext, _, memory| prepare_base_with(ext, memory, hwnd))
+}
+
+/// [`prepare_base`] using an explicit [`SurfaceMemory`].
+pub fn prepare_base_with(
+    ext: &mut Ext,
+    memory: &mut dyn SurfaceMemory,
+    hwnd: u32,
+) -> Result<(), String> {
+    let base = super::input::top_level(ext, hwnd);
+    if super::input::frame_window(ext)
+        .is_none_or(|(old, _)| super::input::top_level(ext, old) != base)
+        && let Some(window) = window(ext, base)
     {
-        env.ext.get_or_default::<Surfaces>();
-        guest::with_pixels(env, |ext, _, memory| {
-            place_planes(ext, memory, base, window.front_rect(), None)
-        })?;
+        ext.get_or_default::<Surfaces>();
+        place_planes(ext, memory, base, window.front_rect(), None)?;
     }
     Ok(())
 }
@@ -786,25 +810,65 @@ pub fn present_plane(
     scale_size: Option<(u32, u32)>,
     shared_with_gdi: bool,
 ) -> Result<u64, String> {
+    env.with_service_env(|senv| {
+        present_plane_service(senv, hwnd, source, scale_size, shared_with_gdi)
+    })
+}
+
+/// Architecture-neutral [`present_plane`] running over [`ServiceEnv`].
+pub fn present_plane_service(
+    env: &mut ServiceEnv<'_>,
+    hwnd: u32,
+    source: u32,
+    scale_size: Option<(u32, u32)>,
+    shared_with_gdi: bool,
+) -> Result<u64, String> {
     super::input::record_plane_front(env.ext, hwnd, source, scale_size, shared_with_gdi);
     compose(env, None)?;
     Ok(env.ext.get::<SurfaceStore>().stats.presentations)
 }
 
+/// [`present_plane`] using an explicit [`SurfaceMemory`].
+pub fn present_plane_with(
+    ext: &mut Ext,
+    context: CtxId,
+    memory: &mut dyn SurfaceMemory,
+    hwnd: u32,
+    source: u32,
+    scale_size: Option<(u32, u32)>,
+    shared_with_gdi: bool,
+) -> Result<u64, String> {
+    super::input::record_plane_front(ext, hwnd, source, scale_size, shared_with_gdi);
+    compose_with(ext, context, memory, None)?;
+    Ok(ext.get::<SurfaceStore>().stats.presentations)
+}
+
 /// Place every drawn window in front of the chosen base as a plane (WINE-GFX-10).
 /// `drawn` is the surface a flush changed and its changed part.
-pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u64, [i32; 4])>) -> Result<(), String> {
+pub(super) fn compose(
+    env: &mut ServiceEnv<'_>,
+    drawn: Option<(u64, [i32; 4])>,
+) -> Result<(), String> {
+    guest::with_pixels(env, |ext, context, memory| {
+        compose_with(ext, context, memory, drawn)
+    })
+}
+
+fn compose_with(
+    ext: &mut Ext,
+    context: CtxId,
+    memory: &mut dyn SurfaceMemory,
+    drawn: Option<(u64, [i32; 4])>,
+) -> Result<(), String> {
     // A presenter may draw into a child window: its top-level window holds the base.
     let current =
-        super::input::frame_window(env.ext).map(|(hwnd, _)| super::input::top_level(env.ext, hwnd));
-    env.ext.get_or_default::<Surfaces>();
-    let Some(base) = choose_base(env.ext, None) else {
-        env.ext.get_or_default::<Shown>().0.clear();
+        super::input::frame_window(ext).map(|(hwnd, _)| super::input::top_level(ext, hwnd));
+    ext.get_or_default::<Surfaces>();
+    let Some(base) = choose_base(ext, None) else {
+        ext.get_or_default::<Shown>().0.clear();
         return Ok(());
     };
-    guest::with_pixels(env, |ext, context, memory| {
-        show_base(ext, context, memory, (base, current), drawn)
-    })
+    show_base(ext, context, memory, (base, current), drawn)
 }
 
 /// Present window `base`, which may not be the `current` base, and the planes
@@ -1181,7 +1245,7 @@ fn place_planes(
             hwnd,
             Box::new(move |env, done| {
                 let Some(target) = user32(env, "SetWindowPos") else {
-                    return Outcome::Fail("user32: missing SetWindowPos".into());
+                    return ServiceOutcome::Fail("user32: missing SetWindowPos".into());
                 };
                 let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
                 let args = [hwnd, 0, x as u32, y as u32, 0, 0, flags];
@@ -1192,7 +1256,7 @@ fn place_planes(
     Ok(())
 }
 
-fn destroy(env: &mut Env<'_>) -> Outcome {
+fn destroy(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let address = guest::arg(env, 0);
     if let Some(surface) = env.ext.get_or_default::<Surfaces>().0.remove(&address) {
         track(env.ext, address, false);
@@ -1202,7 +1266,7 @@ fn destroy(env: &mut Env<'_>) -> Outcome {
         }
         let _ = guest::free(env, surface.pixels);
     }
-    Outcome::Return(0)
+    ServiceOutcome::Return(0)
 }
 
 #[cfg(test)]
@@ -1262,8 +1326,6 @@ mod tests {
             m.cpu.write_u32(bounds + i as u32 * 4, side).unwrap();
         }
         m.ext.insert(crate::Provider {
-            memory,
-            caller: |_| None,
             completed: |_, _| None,
         });
         m.ext
@@ -1301,7 +1363,8 @@ mod tests {
             .unwrap();
         let flush_surface = |m: &mut Machine<JitCpu>, context| {
             assert!(matches!(
-                m.visit_context(Some(context), flush).unwrap(),
+                m.visit_context(Some(context), |env| crate::run_service(env, 8, flush))
+                    .unwrap(),
                 Outcome::Return(1)
             ));
         };
@@ -1316,7 +1379,7 @@ mod tests {
         window.surface = new.into();
         window.client = [0, 0, 4, 2];
         window.extent = window.client;
-        m.visit_context(None, |env| compose(env, None))
+        m.visit_context(None, |env| env.with_service_env(|senv| compose(senv, None)))
             .unwrap()
             .unwrap();
         frames.update(m.ext.get_mut::<SurfaceStore>());
@@ -1349,8 +1412,6 @@ mod tests {
         m.cpu.map(0x410000, 4096, Prot::RW).unwrap();
         m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
         m.ext.insert(crate::Provider {
-            memory,
-            caller: |_| None,
             completed: |_, _| None,
         });
         let mut frames = adv_device::surface::PresentedFrames::new();
@@ -1397,17 +1458,15 @@ mod tests {
         let gdi_pixels = [40, 50, 60, 255].repeat(12);
         m.cpu.write(0x410000, &gdi_pixels).unwrap();
         let mut compose = |m: &mut Machine<JitCpu>, drawn| {
-            super::compose(
-                &mut Env {
-                    context: m.sys.current,
-                    cpu: &mut m.cpu,
-                    sys: &mut m.sys,
-                    ext: &mut m.ext,
-                    thunk: 0,
-                },
-                drawn,
-            )
-            .unwrap();
+            let mut env = Env {
+                context: m.sys.current,
+                cpu: &mut m.cpu,
+                sys: &mut m.sys,
+                ext: &mut m.ext,
+                thunk: 0,
+            };
+            env.with_service_env(|senv| super::compose(senv, drawn))
+                .unwrap();
             frames.update(m.ext.get_mut::<SurfaceStore>());
         };
         // Geometry-only recomposition and nonclient dirt keep the current video.
@@ -1479,8 +1538,6 @@ mod tests {
         m.cpu.map(0x410000, 4096, Prot::RW).unwrap();
         m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
         m.ext.insert(crate::Provider {
-            memory,
-            caller: |_| None,
             completed: |_, _| None,
         });
         let mut store = SurfaceStore::new(4, 2, 0x500000, 65536, Snapshot::default()).unwrap();
@@ -1512,17 +1569,15 @@ mod tests {
         );
         m.ext.get_or_default::<super::super::input::Presentation>();
         let compose = |m: &mut Machine<JitCpu>, drawn| {
-            super::compose(
-                &mut Env {
-                    context: m.sys.current,
-                    cpu: &mut m.cpu,
-                    sys: &mut m.sys,
-                    ext: &mut m.ext,
-                    thunk: 0,
-                },
-                drawn,
-            )
-            .unwrap();
+            let mut env = Env {
+                context: m.sys.current,
+                cpu: &mut m.cpu,
+                sys: &mut m.sys,
+                ext: &mut m.ext,
+                thunk: 0,
+            };
+            env.with_service_env(|senv| super::compose(senv, drawn))
+                .unwrap();
         };
         // A GDI flush before primary creation keeps the exclusive display mode size.
         compose(&mut m, Some((address, [0, 0, 16, 8])));
@@ -1640,8 +1695,6 @@ mod tests {
         m.cpu.map(0x410000, 4096, Prot::RW).unwrap();
         m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
         m.ext.insert(crate::Provider {
-            memory,
-            caller: |_| None,
             completed: |_, _| None,
         });
         m.ext.insert(input::Presentation::default());
@@ -1682,9 +1735,11 @@ mod tests {
                 layered: false,
             },
         );
-        m.visit_context(None, |env| super::compose(env, Some((2, [0, 0, 4, 2]))))
-            .unwrap()
-            .unwrap();
+        m.visit_context(None, |env| {
+            env.with_service_env(|senv| super::compose(senv, Some((2, [0, 0, 4, 2]))))
+        })
+        .unwrap()
+        .unwrap();
         frames.update(m.ext.get_mut::<SurfaceStore>());
         assert_eq!(m.ext.get::<SurfaceStore>().presenter.bgra, overlay);
         let store = m.ext.get_mut::<SurfaceStore>();
@@ -1812,29 +1867,8 @@ mod tests {
             JitCpu,
             backend::{Guest, GuestExt, Prot},
         };
-        use adv_device::surface::{MemoryOperations, MemoryView, Snapshot, SurfaceStore};
+        use adv_device::surface::{Snapshot, SurfaceStore};
         use adv_machine::{Clock, Machine, layout::PARK_ADDR};
-        use std::borrow::Cow;
-        fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
-            MemoryView::new(
-                cpu,
-                MemoryOperations {
-                    read: |cpu, at, len| {
-                        let mut bytes = vec![0; len];
-                        cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
-                        Ok(Cow::Owned(bytes))
-                    },
-                    write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
-                    writable: |cpu, at, len| {
-                        adv_abi::guest::check_range(cpu, at, len as u32, Prot::WRITE)
-                            .map_err(|e| e.to_string())
-                    },
-                    copy: |cpu, src, dst, len| {
-                        cpu.copy_memory(src, dst, len).map_err(|e| e.to_string())
-                    },
-                },
-            )
-        }
         let mut m = Machine::new(
             JitCpu::new(PARK_ADDR, false).unwrap(),
             Registry::default(),
@@ -1880,8 +1914,6 @@ mod tests {
                     .unwrap();
             };
         m.ext.insert(crate::Provider {
-            memory,
-            caller: |_| None,
             completed: |_, _| None,
         });
         let store = SurfaceStore::new(64, 4, 0x500000, 65536, Snapshot::default()).unwrap();
@@ -2003,8 +2035,6 @@ mod tests {
             .unwrap();
         m.ext.insert(store);
         m.ext.insert(crate::Provider {
-            memory: |cpu| memory(cpu),
-            caller: |_| None,
             completed: |_, _| None,
         });
         m.ext.insert(Presentation::default());
@@ -2084,7 +2114,8 @@ mod tests {
             };
             super::present_plane(&mut env, child, modal_front, Some((4, 2)), false).unwrap();
             // A projection refresh must keep the submitted base over stale GDI pixels.
-            super::compose(&mut env, None).unwrap();
+            env.with_service_env(|senv| super::compose(senv, None))
+                .unwrap();
             if native.is_some() {
                 assert_eq!(super::plane(env.ext, child), Some([3, 2, 5, 4]));
                 assert_eq!(super::plane_at(env.ext, 3, 2), Some(child));
@@ -2095,7 +2126,8 @@ mod tests {
                     .get_mut(&child)
                     .unwrap()
                     .visible = false;
-                super::compose(&mut env, None).unwrap();
+                env.with_service_env(|senv| super::compose(senv, None))
+                    .unwrap();
                 assert_eq!(super::plane(env.ext, child), None);
                 assert!(super::needs_compose(env.ext, child));
                 env.ext

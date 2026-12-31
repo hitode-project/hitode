@@ -2,6 +2,7 @@
 //! rendering on host time; Wine retains handle mapping and callback delivery.
 use super::*;
 use crate::guest::Field;
+use adv_abi::Env;
 use adv_device::clock::Anchor;
 use adv_device::midi::MidiEvent;
 use adv_device::synth::{self, Core, Engine, Producer};
@@ -52,12 +53,12 @@ struct Notify {
     param: u64,
 }
 
-fn source(env: &Env<'_>) -> u64 {
-    source_id(env.sys.pid, SOURCE)
+fn source(env: &ServiceEnv<'_>) -> u64 {
+    source_id(env.services.pid, SOURCE)
 }
 
 fn message(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     id: u32,
     msg: u32,
     p1: u64,
@@ -73,7 +74,7 @@ fn message(
         return Ok((2, None));
     }
     let audio = env.ext.get::<AudioControl>().clone();
-    audio.sync_clock(env.sys.clock.now_us());
+    audio.sync_clock(env.services.clock.now_us());
     if msg == 2 {
         if p1 == 0 {
             return Ok((11, None));
@@ -266,7 +267,7 @@ fn message(
 }
 
 /// Direct driver exports, used when WinMM loads wineadvaudio.drv itself.
-pub(super) fn output(env: &mut Env<'_>) -> Outcome {
+pub(super) fn output(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let [id, msg, p1, p2] = [0, 1, 3, 4].map(|i| guest::arg(env, i));
     match message(env, id as u32, msg as u32, p1, p2) {
         Ok((result, Some(notify))) => match guest::export(env, "winmm.dll", "DriverCallback") {
@@ -282,18 +283,18 @@ pub(super) fn output(env: &mut Env<'_>) -> Outcome {
                     notify.param,
                     0,
                 ],
-                move |_, _| Outcome::Return(result),
+                move |_, _| ServiceOutcome::Return(result),
             ),
-            None => Outcome::Fail("WinMM DriverCallback export missing".into()),
+            None => ServiceOutcome::Fail("WinMM DriverCallback export missing".into()),
         },
-        Ok((result, None)) => Outcome::Return(result),
-        Err(error) => Outcome::Fail(error),
+        Ok((result, None)) => ServiceOutcome::Return(result),
+        Err(error) => ServiceOutcome::Fail(error),
     }
 }
 
 /// mmdevapi's Unix table uses the same implementation and lets its PE side
 /// invoke DriverCallback after the Unix call returns.
-pub(super) fn unix_output(env: &mut Env<'_>, args: u64) -> Result<(), String> {
+pub(super) fn unix_output(env: &mut ServiceEnv<'_>, args: u64) -> Result<(), String> {
     let at = fields(env, args);
     let (result, notify) = message(
         env,
@@ -352,12 +353,20 @@ impl Engine for Native {
 }
 
 /// Queue an event at device time `at` on the open synthesizer.
-fn queue(env: &mut Env<'_>, at: u64, event: MidiEvent) {
-    core(env).lock().unwrap().producer.event(at, 0, event);
+fn queue(env: &mut ServiceEnv<'_>, at: u64, event: MidiEvent) {
+    core_ext(env.ext)
+        .lock()
+        .unwrap()
+        .producer
+        .event(at, 0, event);
+}
+
+fn core_ext(ext: &mut adv_machine::Ext) -> synth::Shared<Native> {
+    ext.get_mut::<Midi>().core.clone().unwrap()
 }
 
 fn core(env: &mut Env<'_>) -> synth::Shared<Native> {
-    env.ext.get_mut::<Midi>().core.clone().unwrap()
+    core_ext(env.ext)
 }
 
 /// Whether the execution thread still renders the synthesizer.

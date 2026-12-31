@@ -709,7 +709,11 @@ pub(crate) fn cancel_wait(env: &mut Env<'_>, context: adv_machine::CtxId) {
 }
 
 pub(crate) fn forget_timer(env: &mut Env<'_>, handle: u32) {
-    if let Some(timers) = env.ext.try_get_mut::<Timers>() {
+    forget_timer_ext(env.ext, handle);
+}
+
+pub(crate) fn forget_timer_ext(ext: &mut adv_machine::Ext, handle: u32) {
+    if let Some(timers) = ext.try_get_mut::<Timers>() {
         timers.armed.remove(&handle);
     }
 }
@@ -2284,6 +2288,70 @@ fn deliver_inproc_as(env: &mut Env<'_>, priority: adv_machine::WakePriority) -> 
                 *notified = env.sys.set_event_from(*wake, priority, completed.signaler);
             }
             // A family delivery pass still needs to see this ready process.
+            delivered |= *notified;
+        }
+        true
+    });
+    delivered
+}
+
+/// Set an event from an architecture-neutral [`adv_machine::ServiceEnv`].
+pub fn set_event_service(
+    env: &mut adv_machine::ServiceEnv<'_>,
+    handle: u32,
+) -> Result<u32, status::Error> {
+    let signaler = env.services.schedule_trace.enabled().then_some(env.context);
+    if server::inproc_device_ext(env.ext).is_some() {
+        let sync = server::inproc_fd_service(env, Some(handle))?;
+        if sync.kind != 2 {
+            return Err(status::OBJECT_TYPE_MISMATCH.into());
+        }
+        if sync.access & 2 != 2 {
+            return Err(0xc000_0022.into());
+        }
+        let mut value = [0u32; 2];
+        // SAFETY: value holds the two fields used by every object ioctl.
+        match unsafe {
+            ntsync::ioctl_from(
+                sync.fd.as_raw_fd(),
+                ntsync::EVENT_SET,
+                value.as_mut_ptr(),
+                signaler,
+            )
+        } {
+            Ok(_) => {}
+            Err(error) => return Err(inproc_status(error, ntsync::EVENT_SET).into()),
+        }
+        deliver_inproc_service(env);
+        return Ok(value[0]);
+    }
+    let mut request = EventOpRequest {
+        handle,
+        op: SET_EVENT,
+        ..Default::default()
+    };
+    let (reply, _) = server::request_service(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
+    Ok(reply.state as u32)
+}
+
+pub(crate) fn deliver_inproc_service(env: &mut adv_machine::ServiceEnv<'_>) -> bool {
+    let Some(waits) = env.ext.try_get_mut::<InprocWaits>() else {
+        return false;
+    };
+    let mut delivered = false;
+    waits.0.retain_mut(|(wake, result, notified)| {
+        let Some(result) = result.upgrade() else {
+            return false;
+        };
+        if let Some(completed) = result.get() {
+            if !*notified {
+                *notified = env.services.set_event_object(
+                    *wake,
+                    adv_machine::WakePriority::Normal,
+                    completed.signaler,
+                );
+            }
             delivered |= *notified;
         }
         true

@@ -7,12 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use adv_abi::dll::{Export, ModuleImage};
-use adv_abi::{Conv, Env, Handler, Outcome, Registry};
+use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_device::{AudioControl, RingState, ring::RingConfig};
-use adv_machine::Machine;
+use adv_machine::{Machine, ServiceEnv, ServiceOutcome};
 
-use crate::guest;
+use crate::{ServiceHandler, guest};
 
 pub mod midi;
 mod stream;
@@ -69,15 +69,15 @@ const NAMES: [&str; 37] = [
 ];
 
 macro_rules! entries {
-    ($($index:literal),*) => { [$(|env| dispatch(env, $index)),*] };
+    ($($index:literal),*) => { [$(|env: &mut ServiceEnv<'_>| dispatch(env, $index)),*] };
 }
 /// The Unix entries, in the order of [`NAMES`].
-pub(crate) const ENTRIES: [Handler; 37] = entries!(
+pub(crate) const ENTRIES: [ServiceHandler; 37] = entries!(
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
 );
 /// The driver's exports, by ordinal from 1. Each takes five arguments.
-pub(crate) const EXPORTS: [(&str, Handler); 4] = [
+pub(crate) const EXPORTS: [(&str, ServiceHandler); 4] = [
     ("DriverProc", driver_proc),
     ("auxMessage", |env| no_devices(env, 3)),
     ("midMessage", |env| no_devices(env, 53)),
@@ -109,8 +109,8 @@ struct Stream {
     format: Format,
     /// The buffer the guest renders into.
     ring: u64,
-    /// The PCM the mixer reads, in the machine that holds the services.
-    mix: u32,
+    /// The shared PCM buffer the mixer reads from.
+    mix: u64,
     /// Whether `ring` is `mix` itself.
     direct: bool,
     temporary: u64,
@@ -143,26 +143,46 @@ struct Streams {
     streams: HashMap<u32, Stream>,
 }
 
-pub(super) fn register(registry: &mut Registry) {
-    // One thunk per Unix entry; the ordinary Unix dispatcher calls these.
-    for (name, handler) in NAMES.into_iter().zip(ENTRIES) {
-        registry.add(MODULE, name, Conv::Cdecl { argc: 1 }, handler);
-    }
-    for (name, handler) in EXPORTS {
-        registry.add(MODULE, name, Conv::Stdcall { argc: 5 }, handler);
-    }
+macro_rules! register_entries {
+    ($registry:ident, $($index:literal),*) => {
+        $(
+            $registry.add(MODULE, NAMES[$index], Conv::Cdecl { argc: 1 }, |env| {
+                crate::run_service(env, 1, ENTRIES[$index])
+            });
+        )*
+    };
 }
 
-fn driver_proc(env: &mut Env<'_>) -> Outcome {
-    Outcome::Return(match guest::arg(env, 2) as u32 {
+pub(super) fn register(registry: &mut Registry) {
+    // One thunk per Unix entry; the ordinary Unix dispatcher calls these.
+    register_entries!(
+        registry, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+        23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
+    );
+    registry.add(MODULE, "DriverProc", Conv::Stdcall { argc: 5 }, |env| {
+        crate::run_service(env, 5, driver_proc)
+    });
+    registry.add(MODULE, "auxMessage", Conv::Stdcall { argc: 5 }, |env| {
+        crate::run_service(env, 5, |env| no_devices(env, 3))
+    });
+    registry.add(MODULE, "midMessage", Conv::Stdcall { argc: 5 }, |env| {
+        crate::run_service(env, 5, |env| no_devices(env, 53))
+    });
+    registry.add(MODULE, "modMessage", Conv::Stdcall { argc: 5 }, |env| {
+        crate::run_service(env, 5, midi::output)
+    });
+}
+
+fn driver_proc(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
+    ServiceOutcome::Return(match guest::arg(env, 2) as u32 {
         1 | 3 | 4 | 6 | 7 | 8 => 1,
         _ => 0,
     })
 }
 
 /// A message to a class without devices, of which `get_num` counts them.
-fn no_devices(env: &mut Env<'_>, get_num: u32) -> Outcome {
-    Outcome::Return(no_device_result(guest::arg(env, 1) as u32, get_num))
+fn no_devices(env: &mut ServiceEnv<'_>, get_num: u32) -> ServiceOutcome {
+    ServiceOutcome::Return(no_device_result(guest::arg(env, 1) as u32, get_num))
 }
 
 fn no_device_result(msg: u32, get_num: u32) -> u32 {
@@ -206,29 +226,29 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         .map_err(|e| e.to_string())
 }
 
-fn read(env: &Env<'_>, at: u64) -> Result<u32, String> {
+fn read(env: &ServiceEnv<'_>, at: u64) -> Result<u32, String> {
     guest::read_u32(env, at)
 }
-fn read_u64(env: &Env<'_>, at: u64) -> Result<u64, String> {
+fn read_u64(env: &ServiceEnv<'_>, at: u64) -> Result<u64, String> {
     Ok(u64::from(read(env, at)?) | u64::from(read(env, at + 4)?) << 32)
 }
-fn write(env: &mut Env<'_>, at: u64, value: u32) -> Result<(), String> {
+fn write(env: &mut ServiceEnv<'_>, at: u64, value: u32) -> Result<(), String> {
     guest::write_u32(env, at, value)
 }
-fn write_u64(env: &mut Env<'_>, at: u64, value: u64) -> Result<(), String> {
+fn write_u64(env: &mut ServiceEnv<'_>, at: u64, value: u64) -> Result<(), String> {
     guest::write(env, at, &value.to_le_bytes())
 }
 /// The pointer a parameter structure holds at `at`.
-fn pointer(env: &Env<'_>, at: u64) -> Result<u64, String> {
+fn pointer(env: &ServiceEnv<'_>, at: u64) -> Result<u64, String> {
     guest::read_pointer(env, at)
 }
 /// Addresses of the fields of the structure at `args`, by their i386 and AMD64
 /// offsets.
-fn fields(env: &Env<'_>, args: u64) -> impl Fn(u32, u32) -> u64 + Copy + use<> {
-    let wide = guest::wide(env.ext);
+fn fields(env: &ServiceEnv<'_>, args: u64) -> impl Fn(u32, u32) -> u64 + Copy + use<> {
+    let wide = env.is_64();
     move |i386, amd64| args + u64::from(if wide { amd64 } else { i386 })
 }
-fn format(env: &Env<'_>, at: u64) -> Result<Option<Format>, String> {
+fn format(env: &ServiceEnv<'_>, at: u64) -> Result<Option<Format>, String> {
     let head = read(env, at)?;
     let mut tag = head as u16;
     if tag == 0xfffe {
@@ -254,48 +274,46 @@ fn format(env: &Env<'_>, at: u64) -> Result<Option<Format>, String> {
     .then_some(format))
 }
 
-fn allocate(env: &mut Env<'_>, bytes: u32) -> Result<u64, String> {
+fn allocate(env: &mut ServiceEnv<'_>, bytes: u32) -> Result<u64, String> {
     guest::alloc(env, bytes.div_ceil(4096) * 4096)
 }
-fn silence(env: &mut Env<'_>, at: u64, bytes: u32, value: u8) -> Result<(), String> {
-    guest::write(env, at, &vec![value; bytes as usize])
+fn silence(env: &mut ServiceEnv<'_>, at: u64, bytes: u32, value: u8) -> Result<(), String> {
+    guest::fill(env, at, value, bytes as usize)
 }
-fn silence_mix(env: &mut Env<'_>, at: u32, bytes: u32, value: u8) -> Result<(), String> {
-    env.cpu
-        .write(at, &vec![value; bytes as usize])
-        .map_err(|e| e.to_string())
+fn silence_mix(env: &mut ServiceEnv<'_>, at: u64, bytes: u32, value: u8) -> Result<(), String> {
+    guest::fill(env, at, value, bytes as usize)
 }
 
-fn dispatch(env: &mut Env<'_>, code: u32) -> Outcome {
+fn dispatch(env: &mut ServiceEnv<'_>, code: u32) -> ServiceOutcome {
     let args = guest::arg(env, 0);
     if code == 9 {
         return match read(env, args) {
             Ok(id) => stream::timer(env, id, None),
-            Err(error) => Outcome::Fail(error),
+            Err(error) => ServiceOutcome::Fail(error),
         };
     }
     if code == 5 {
         return stream::release(env, args);
     }
     match execute(env, code, args) {
-        Ok(()) => Outcome::Return(0),
-        Err(error) => Outcome::Fail(format!("{MODULE}: {}: {error}", NAMES[code as usize])),
+        Ok(()) => ServiceOutcome::Return(0),
+        Err(error) => ServiceOutcome::Fail(format!("{MODULE}: {}: {error}", NAMES[code as usize])),
     }
 }
 
-fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
+fn execute(env: &mut ServiceEnv<'_>, code: u32, args: u64) -> Result<(), String> {
     let at = fields(env, args);
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
-        audio.sync_clock(env.sys.clock.now_us());
+        audio.sync_clock(env.services.clock.now_us());
     }
     match code {
         // coreaudio leaves the caller's initialized result for optional entries.
         0 | 1 | 15 | 26 | 30 | 32 => {}
         2 => {
-            return match adv_nt::sync::set_event(env, &[read(env, args)?, 0]) {
-                Outcome::Return(0) => Ok(()),
-                _ => Err("main loop event failed".into()),
-            };
+            let handle = read(env, args)?;
+            adv_nt::sync::set_event_service(env, handle)
+                .map_err(|_| "main loop event failed".to_string())?;
+            return Ok(());
         }
         3 => {
             const DEVICE: &[u8] = b"advaudio\0";
@@ -340,18 +358,13 @@ fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
             let frames = frames.max(1);
             let native = fmt.tag == 1 && matches!(fmt.bits, 8 | 16);
             let mix_bytes = (frames * fmt.mixer_align()).div_ceil(4096) * 4096;
-            let mix = env
-                .sys
+            let (mix, region) = env
                 .vm
-                .reserve(mix_bytes)
-                .ok_or("audio ring allocation failed")?;
-            let region = env
-                .cpu
-                .map_shared_audio(mix, mix_bytes)
-                .map_err(|e| e.to_string())?;
-            let direct = native && !guest::wide(env.ext);
+                .map_shared_audio_region(mix_bytes)
+                .map_err(|e| format!("audio ring allocation failed: {e}"))?;
+            let direct = native;
             let ring = if direct {
-                mix.into()
+                mix
             } else {
                 allocate(env, frames * fmt.align)?
             };
@@ -381,7 +394,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
             };
             let audio = env.ext.get::<AudioControl>();
             let voice = audio.add_unbuffered_ring(
-                source_id(env.sys.pid, id),
+                source_id(env.services.pid, id),
                 RingConfig {
                     view: region.read_alias,
                     bytes: frames * fmt.mixer_align(),

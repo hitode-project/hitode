@@ -428,14 +428,15 @@ impl Task<'_> {
                         .transfer_frame_mailbox_to(target, &memory)?;
                 }
                 Self::Native(session) => {
-                    adv_drv::win64::with_pixels(
-                        &mut session.machine.vm,
-                        &mut service_env(
-                            &mut session.services.borrow_mut(),
-                            session.current as u32,
-                        ),
-                        |ext, _, memory| {
-                            ext.get_mut::<SurfaceStore>()
+                    let mut services = session.services.borrow_mut();
+                    let services = &mut *services;
+                    super::super::with_win64_pixels(
+                        &mut session.machine.vm.memory,
+                        &mut services.cpu,
+                        |memory| {
+                            services
+                                .ext
+                                .get_mut::<SurfaceStore>()
                                 .transfer_frame_mailbox_to(target, memory)
                         },
                     )?;

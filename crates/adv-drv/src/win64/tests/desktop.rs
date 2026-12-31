@@ -115,7 +115,7 @@ impl World {
         let asker = std::mem::replace(&mut self.guest.state, state);
         self.context = 1;
         self.finish();
-        abandon(&mut self.services.ext, 1);
+        abandon(&mut self.ext, 1);
         self.context = 0;
         self.guest.state = asker;
     }
@@ -159,8 +159,8 @@ impl World {
         let state = &mut self.guest.state;
         (state.regs[RSP], state.regs[12]) = (rsp, 0x1212);
         state.abi = GuestAbi::MsX64;
-        let then: Started = Box::new(|_| Outcome::Return(77));
-        let flow = start_desktop(&mut self.guest, &mut env(&mut self.services), then);
+        let then: ServiceDeferred = Box::new(|_| ServiceOutcome::Return(77));
+        let flow = start_desktop(&mut self.guest, &mut self.services, &mut self.ext, 0, then);
         assert_eq!(flow, Ok(Flow::Run));
         self.finish();
         let state = &self.guest.state;

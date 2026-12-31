@@ -8,7 +8,7 @@ thread_local! {
 }
 
 /// Refresh from the mixer's consumed source frontier before exposing ring space.
-fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
+fn advance(env: &mut ServiceEnv<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
     if !stream.running {
         return Ok(());
     }
@@ -28,7 +28,7 @@ fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String
         };
         silence_mix(
             env,
-            stream.mix + stream.cursor * align,
+            stream.mix + u64::from(stream.cursor * align),
             first * align,
             silent,
         )?;
@@ -41,7 +41,7 @@ fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String
     }
     if stream.held == 0 {
         let audio = env.ext.get::<AudioControl>().clone();
-        audio.drain_ring(source_id(env.sys.pid, id));
+        audio.drain_ring(source_id(env.services.pid, id));
         stream.cursor = stream.write;
         stream.running = false;
         stream.draining = true;
@@ -49,7 +49,7 @@ fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String
     Ok(())
 }
 
-fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
+fn play(env: &mut ServiceEnv<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
     if stream.playing && !stream.running && stream.held != 0 && stream.draining {
         // Written while the mixer plays out its resampled tail: carry on from
         // the frontier, which the write position matches around the ring, so
@@ -59,7 +59,7 @@ fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
             .voice
             .set_frontier(stream.generation, stream.frontier);
         env.ext.get::<AudioControl>().play_ring_at(
-            source_id(env.sys.pid, id),
+            source_id(env.services.pid, id),
             true,
             stream.generation,
             None,
@@ -74,7 +74,7 @@ fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
         stream.frontier = u64::from(stream.cursor) + u64::from(stream.held);
         stream.voice.set_frontier(generation, stream.frontier);
         env.ext.get::<AudioControl>().play_ring_at(
-            source_id(env.sys.pid, id),
+            source_id(env.services.pid, id),
             true,
             generation,
             Some(position),
@@ -87,7 +87,7 @@ fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
 }
 
 pub(super) fn call(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     code: u32,
     args: u64,
     id: u32,
@@ -115,7 +115,7 @@ pub(super) fn call(
             } else {
                 s.playing = false;
                 if s.running || s.draining {
-                    audio.stop_ring(source_id(env.sys.pid, id));
+                    audio.stop_ring(source_id(env.services.pid, id));
                     s.running = false;
                     s.draining = false;
                 }
@@ -139,7 +139,7 @@ pub(super) fn call(
                     s.frames * s.format.mixer_align(),
                     if s.format.mixer_bits() == 8 { 128 } else { 0 },
                 )?;
-                audio.set_position(source_id(env.sys.pid, id), 0);
+                audio.set_position(source_id(env.services.pid, id), 0);
             }
         }
         10 => {
@@ -239,18 +239,22 @@ pub(super) fn call(
                             }
                             output.as_slice()
                         };
-                        env.cpu
-                            .write(s.mix + s.write * align, &src[..(first * align) as usize])
-                            .map_err(|e| e.to_string())?;
+                        guest::write(
+                            env,
+                            s.mix + u64::from(s.write * align),
+                            &src[..(first * align) as usize],
+                        )?;
                         if first != frames {
-                            env.cpu
-                                .write(s.mix, &src[(first * align) as usize..])
-                                .map_err(|e| e.to_string())?;
+                            guest::write(env, s.mix, &src[(first * align) as usize..])?;
                         }
                         Ok(())
                     })?;
                 }
-                audio.written(source_id(env.sys.pid, id), s.write * align, frames * align);
+                audio.written(
+                    source_id(env.services.pid, id),
+                    s.write * align,
+                    frames * align,
+                );
                 s.write = (s.write + frames) % s.frames;
                 s.held += frames;
                 s.written += u64::from(frames);
@@ -286,7 +290,9 @@ pub(super) fn call(
                 // The clock counts the frames heard: the mixer's play position
                 // when output reaches the speaker, never past those written.
                 let align = u64::from(s.format.mixer_align());
-                let presented = audio.playback_clock().presented_us(env.sys.clock.now_us());
+                let presented = audio
+                    .playback_clock()
+                    .presented_us(env.services.clock.now_us());
                 let frontier = s.consumed + u64::from(s.held);
                 let heard = s
                     .voice
@@ -304,7 +310,7 @@ pub(super) fn call(
                 )?;
                 let stamp = pointer(env, at(20, 24))?;
                 if stamp != 0 {
-                    write_u64(env, stamp, env.sys.clock.now_us() * 10)?;
+                    write_u64(env, stamp, env.services.clock.now_us() * 10)?;
                 }
             }
         }
@@ -319,7 +325,7 @@ pub(super) fn call(
                     * f32::from_bits(read(env, volumes + offset)?)
                     * f32::from_bits(read(env, session + offset)?);
             }
-            audio.set_stereo_gain(source_id(env.sys.pid, id), gain);
+            audio.set_stereo_gain(source_id(env.services.pid, id), gain);
             return Ok(());
         }
         25 => {
@@ -338,7 +344,7 @@ pub(super) fn call(
     write(env, result, hr)
 }
 
-pub(super) fn timer(env: &mut Env<'_>, id: u32, next: Option<u64>) -> Outcome {
+pub(super) fn timer(env: &mut ServiceEnv<'_>, id: u32, next: Option<u64>) -> ServiceOutcome {
     let result = (|| {
         let mut stream = env
             .ext
@@ -355,12 +361,10 @@ pub(super) fn timer(env: &mut Env<'_>, id: u32, next: Option<u64>) -> Outcome {
         let event = stream.event;
         env.ext.get_mut::<Streams>().streams.insert(id, stream);
         if event != 0 {
-            match adv_nt::sync::set_event(env, &[event, 0]) {
-                Outcome::Return(0) => {}
-                _ => return Err("timer event failed".to_string()),
-            }
+            adv_nt::sync::set_event_service(env, event)
+                .map_err(|_| "timer event failed".to_string())?;
         }
-        let now = env.sys.clock.now_us();
+        let now = env.services.clock.now_us();
         let target = next.unwrap_or(now).max(now.saturating_sub(period / 2));
         let adjust = (i128::from(target) - i128::from(now))
             .clamp(-i128::from(period / 2), i128::from(period / 2));
@@ -370,15 +374,17 @@ pub(super) fn timer(env: &mut Env<'_>, id: u32, next: Option<u64>) -> Outcome {
         )))
     })();
     match result {
-        Ok(Some((deadline, next))) => Outcome::block(Wait::Until(deadline), move |env, _| {
-            timer(env, id, Some(next))
-        }),
-        Ok(None) => Outcome::Return(0),
-        Err(error) => Outcome::Fail(error),
+        Ok(Some((deadline, next))) => {
+            ServiceOutcome::block(Wait::Until(deadline), move |env, _| {
+                timer(env, id, Some(next))
+            })
+        }
+        Ok(None) => ServiceOutcome::Return(0),
+        Err(error) => ServiceOutcome::Fail(error),
     }
 }
 
-pub(super) fn release(env: &mut Env<'_>, args: u64) -> Outcome {
+pub(super) fn release(env: &mut ServiceEnv<'_>, args: u64) -> ServiceOutcome {
     let result = (|| {
         let id = read(env, args)?;
         let thread = read(env, args + 8)?;
@@ -390,10 +396,10 @@ pub(super) fn release(env: &mut Env<'_>, args: u64) -> Outcome {
             .quit = true;
         Ok((id, thread))
     })();
-    let finish = move |env: &mut Env<'_>, id: u32, thread: u32| -> Outcome {
+    let finish = move |env: &mut ServiceEnv<'_>, id: u32, thread: u32| -> ServiceOutcome {
         let result = (|| {
             if thread != 0 {
-                adv_nt::server::close(env, thread).map_err(|e| format!("{e:?}"))?;
+                adv_nt::server::close_service(env, thread).map_err(|e| format!("{e:?}"))?;
             }
             let stream = env
                 .ext
@@ -403,20 +409,17 @@ pub(super) fn release(env: &mut Env<'_>, args: u64) -> Outcome {
                 .ok_or("unknown released stream")?;
             env.ext
                 .get::<AudioControl>()
-                .remove_pcm(source_id(env.sys.pid, id));
+                .remove_pcm(source_id(env.services.pid, id));
             guest::free(env, stream.ring)?;
             guest::free(env, stream.temporary)?;
             if !stream.direct {
-                env.sys
-                    .vm
-                    .free(env.cpu, stream.mix)
-                    .map_err(|e| e.to_string())?;
+                guest::free(env, stream.mix)?;
             }
             write(env, fields(env, args)(12, 16), 0)
         })();
         match result {
-            Ok(()) => Outcome::Return(0),
-            Err(error) => Outcome::Fail(error),
+            Ok(()) => ServiceOutcome::Return(0),
+            Err(error) => ServiceOutcome::Fail(error),
         }
     };
     match result {
@@ -425,8 +428,8 @@ pub(super) fn release(env: &mut Env<'_>, args: u64) -> Outcome {
             Some(wait) => guest::call(env, wait, [thread, 0, 0], move |env, _| {
                 finish(env, id, thread)
             }),
-            None => Outcome::Fail("ntdll wait export missing".into()),
+            None => ServiceOutcome::Fail("ntdll wait export missing".into()),
         },
-        Err(error) => Outcome::Fail(error),
+        Err(error) => ServiceOutcome::Fail(error),
     }
 }

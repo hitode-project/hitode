@@ -7,8 +7,8 @@ use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 
-use adv_abi::{Conv, Env, Outcome, Registry};
-use adv_machine::{CtxId, Ext};
+use adv_abi::{Conv, Registry};
+use adv_machine::{CtxId, Ext, ServiceEnv, ServiceOutcome};
 use adv_nt::{protocol::SetQueueFdRequest, server};
 
 use super::{MODULE, window};
@@ -265,8 +265,8 @@ struct Input {
 }
 
 /// Driver work on a guest thread, which ends by running `done`.
-pub(super) type Job = Box<dyn FnOnce(&mut Env<'_>, Done) -> Outcome>;
-pub(super) type Done = Box<dyn FnOnce(&mut Env<'_>) -> Outcome>;
+pub(super) type Job = Box<dyn FnOnce(&mut ServiceEnv<'_>, Done) -> ServiceOutcome>;
+pub(super) type Done = Box<dyn FnOnce(&mut ServiceEnv<'_>) -> ServiceOutcome>;
 
 enum Event {
     Input(Input),
@@ -328,10 +328,12 @@ pub fn held(ext: &Ext) -> bool {
 struct Queues(HashMap<CtxId, Queue>);
 
 pub(super) fn register(registry: &mut Registry) {
-    registry.add(MODULE, "ProcessEvents", Conv::Cdecl { argc: 1 }, process);
+    registry.add(MODULE, "ProcessEvents", Conv::Cdecl { argc: 1 }, |env| {
+        crate::run_service(env, 1, process)
+    });
 }
 
-pub(super) fn init(env: &mut Env<'_>) -> Result<(), String> {
+pub(super) fn init(env: &mut ServiceEnv<'_>) -> Result<(), String> {
     if env
         .ext
         .get_or_default::<Queues>()
@@ -343,14 +345,14 @@ pub(super) fn init(env: &mut Env<'_>) -> Result<(), String> {
     let (read, write) = std::io::pipe().map_err(|e| e.to_string())?;
     // set_queue_display_fd: make a server handle, store it in the thread's
     // queue, and close the temporary handle. The server keeps its own fd.
-    let set = |env: &mut Env<'_>| {
-        let handle = server::fd_to_handle(env, read.as_raw_fd(), 0x8010_0000)?;
+    let set = |env: &mut ServiceEnv<'_>| {
+        let handle = server::fd_to_handle_service(env, read.as_raw_fd(), 0x8010_0000)?;
         let mut request = SetQueueFdRequest {
             handle,
             ..Default::default()
         };
-        let answer = server::request(env, &mut request, &[], &mut []);
-        server::close(env, handle)?;
+        let answer = server::request_service(env, &mut request, &[], &mut []);
+        server::close_service(env, handle)?;
         adv_nt::status::check(answer?.0.header.error)
     };
     set(env).map_err(|e| format!("{MODULE}: {e:?}"))?;
@@ -505,7 +507,7 @@ pub fn text(ext: &mut Ext, text: &str) -> usize {
 }
 
 /// Queue a screen-coordinate click on this thread for Wine's modal menu loop.
-pub(super) fn click(env: &mut Env<'_>, hwnd: u32, x: i32, y: i32) -> Result<(), String> {
+pub(super) fn click(env: &mut ServiceEnv<'_>, hwnd: u32, x: i32, y: i32) -> Result<(), String> {
     for (mask, flag) in [(QS_MOUSEMOVE, 0), (QS_MOUSEBUTTON, 2), (QS_MOUSEBUTTON, 4)] {
         push(
             env.ext,
@@ -650,14 +652,14 @@ pub fn post_queued(
     Ok(true)
 }
 
-pub(super) fn process(env: &mut Env<'_>) -> Outcome {
+pub(super) fn process(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let mask = guest::arg(env, 0) as u32;
     let queue = env.ext.get_or_default::<Queues>().0.get_mut(&env.context);
     let Some(queue) = queue else {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     };
     if queue.processing {
-        return Outcome::Return(0);
+        return ServiceOutcome::Return(0);
     }
     queue.processing = true;
     next(env, mask)
@@ -666,7 +668,7 @@ pub(super) fn process(env: &mut Env<'_>) -> Outcome {
 /// The i386 INPUT `words` at `at` in the process's own layout, then what
 /// NtUserSendHardwareInput's inline wrapper passes with it:
 /// send_hardware_input_params { flags, input, lparam }.
-fn write_input(env: &mut Env<'_>, at: u64, words: &[u32; 7]) -> Result<(), String> {
+fn write_input(env: &mut ServiceEnv<'_>, at: u64, words: &[u32; 7]) -> Result<(), String> {
     if guest::wide(env.ext) {
         // The union is 8-byte aligned. No event carries dwExtraInfo, which
         // also ends a mouse event later.
@@ -688,18 +690,18 @@ fn write_input(env: &mut Env<'_>, at: u64, words: &[u32; 7]) -> Result<(), Strin
     )
 }
 
-fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
+fn next(env: &mut ServiceEnv<'_>, mask: u32) -> ServiceOutcome {
     let queue = env.ext.get_mut::<Queues>().0.get_mut(&env.context).unwrap();
     let Some(index) = queue.events.iter().position(|event| event.wanted(mask)) else {
         queue.processing = false;
-        return Outcome::Return(u32::from(mask == QS_ALLINPUT && queue.events.is_empty()));
+        return ServiceOutcome::Return(u32::from(mask == QS_ALLINPUT && queue.events.is_empty()));
     };
     let event = queue.events.remove(index).unwrap();
     queue.changed(&event, false);
     if queue.events.is_empty()
         && let Err(error) = queue.read.read_exact(&mut [0])
     {
-        return Outcome::Fail(error.to_string());
+        return ServiceOutcome::Fail(error.to_string());
     }
     guest::poll_work(env);
     let input = match event {
@@ -708,14 +710,14 @@ fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
     };
     let send = match win32u(env, "NtUserCallHwndParam") {
         Ok(send) => send,
-        Err(error) => return Outcome::Fail(error),
+        Err(error) => return ServiceOutcome::Fail(error),
     };
     let scratch = match slot(env) {
         Ok(scratch) => scratch,
-        Err(error) => return Outcome::Fail(error),
+        Err(error) => return ServiceOutcome::Fail(error),
     };
     if let Err(error) = write_input(env, scratch.into(), &input.words) {
-        return Outcome::Fail(error);
+        return ServiceOutcome::Fail(error);
     }
     let params = scratch + guest::pick(env.ext, INPUT.0, INPUT.1);
     guest::call(

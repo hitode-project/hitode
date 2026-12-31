@@ -196,15 +196,18 @@ impl Session64 {
             return front.capture(take);
         }
         let services = &mut *self.services.borrow_mut();
-        let mut env = service_env(services, self.current as u32);
-        adv_drv::win64::with_pixels(&mut self.machine.vm, &mut env, |ext, _, memory| {
-            let surfaces = ext.get_mut::<SurfaceStore>();
-            #[cfg(feature = "gpu")]
-            let result = surfaces.flush(memory, adv_device::surface::FlushReason::Immediate);
-            #[cfg(not(feature = "gpu"))]
-            let result = surfaces.capture_latest(memory);
-            result.map(|_| ())
-        })?;
+        super::super::with_win64_pixels(
+            &mut self.machine.vm.memory,
+            &mut services.cpu,
+            |memory| {
+                let surfaces = services.ext.get_mut::<SurfaceStore>();
+                #[cfg(feature = "gpu")]
+                let result = surfaces.flush(memory, adv_device::surface::FlushReason::Immediate);
+                #[cfg(not(feature = "gpu"))]
+                let result = surfaces.capture_latest(memory);
+                result.map(|_| ())
+            },
+        )?;
         #[cfg(feature = "gpu")]
         capture(services)?;
         Ok(take(&services.ext.get::<SurfaceStore>().presenter))

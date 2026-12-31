@@ -296,11 +296,17 @@ impl Session64 {
         match action {
             Action::Resume => return Ok(false),
             Action::Desktop => {
-                let flow = driver::start_desktop(
-                    &mut self.machine,
-                    &mut service_env(&mut self.services.borrow_mut(), current as u32),
-                    Box::new(|_| Outcome::Return(status::NOT_SUPPORTED)),
-                )?;
+                let flow = {
+                    let mut services = self.services.borrow_mut();
+                    let services = &mut *services;
+                    driver::start_desktop(
+                        &mut self.machine,
+                        &mut services.sys.services,
+                        &mut services.ext,
+                        current as u32,
+                        Box::new(|_| adv_machine::ServiceOutcome::Return(status::NOT_SUPPORTED)),
+                    )?
+                };
                 return self.driver_flow(flow);
             }
             Action::Image { base, path, bytes } => {
@@ -638,7 +644,7 @@ impl Session64 {
             }
             let mut next = None;
             let mut services = self.services.borrow_mut();
-            driver::lend_machine(&mut self.machine.vm, &mut services, serve)?;
+            serve(&mut services)?;
             server::run(&mut service_env(&mut services, self.current as u32));
             drop(services);
             self.signals()?;
@@ -709,11 +715,17 @@ impl Session64 {
                         slot.state = State64::Ready;
                         drop(services);
                         self.switch_to(id)?;
-                        let flow = driver::resume(
-                            &mut self.machine,
-                            &mut service_env(&mut self.services.borrow_mut(), id as u32),
-                            reason,
-                        )?;
+                        let flow = {
+                            let mut services = self.services.borrow_mut();
+                            let services = &mut *services;
+                            driver::resume(
+                                &mut self.machine,
+                                &mut services.sys.services,
+                                &mut services.ext,
+                                id as u32,
+                                reason,
+                            )?
+                        };
                         if self.driver_flow(flow)? && self.finished.is_none() {
                             continue 'select;
                         }
@@ -1024,10 +1036,16 @@ impl Session64 {
             }
             let running = self.current;
             if matches!(stop, Stop64::HostCall(_)) {
-                let flow = driver::handle(
-                    &mut self.machine,
-                    &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
-                )?;
+                let flow = {
+                    let mut services = self.services.borrow_mut();
+                    let services = &mut *services;
+                    driver::handle(
+                        &mut self.machine,
+                        &mut services.sys.services,
+                        &mut services.ext,
+                        self.current as u32,
+                    )?
+                };
                 if let Some(flow) = flow {
                     schedule = self.driver_flow(flow)?;
                     self.frame_boundary(running, schedule)?;
@@ -1127,37 +1145,56 @@ impl Session64 {
         if running != self.current || self.finished.is_some() {
             return Ok(());
         }
-        let mut services = self.services.borrow_mut();
-        let mut env = service_env(&mut services, running as u32);
+        let mut services_guard = self.services.borrow_mut();
+        let services = &mut *services_guard;
         match self.threads[running].state {
-            State64::Ready if schedule => driver::preempted(&mut self.machine.vm, &mut env)?,
+            State64::Ready if schedule => driver::preempted(
+                &mut self.machine.vm,
+                &mut services.sys.services,
+                &mut services.ext,
+                running as u32,
+            )?,
             State64::Driver(..) | State64::Waiting(..) | State64::File => {
-                let outcome =
-                    driver::lend(&mut self.machine.vm, &mut env, adv_drv::user::flush_on_wait);
+                let outcome = driver::flush_on_wait(
+                    &mut self.machine.vm,
+                    &mut services.sys.services,
+                    &mut services.ext,
+                    running as u32,
+                );
                 let outcome = match outcome {
                     None => {
-                        let frame = driver::with_pixels(
-                            &mut self.machine.vm,
-                            &mut env,
-                            |ext, context, memory| {
-                                let store = ext.get_mut::<SurfaceStore>();
+                        let frame = super::super::with_win64_pixels(
+                            &mut self.machine.vm.memory,
+                            &mut services.cpu,
+                            |memory| {
+                                let store = services.ext.get_mut::<SurfaceStore>();
                                 let flushed = store.flush_context(
-                                    context,
+                                    running as u32,
                                     memory,
                                     adv_device::surface::FlushReason::Wait,
                                 )?;
-                                Ok(flushed.then_some(store.stats.presentations))
+                                Ok::<_, String>(flushed.then_some(store.stats.presentations))
                             },
                         )?;
-                        frame.and_then(|serial| super::super::frame_completed(&mut env, serial))
+                        frame.and_then(|serial| {
+                            let mut env = adv_machine::ServiceEnv {
+                                context: running as u32,
+                                vm: &mut self.machine.vm,
+                                services: &mut services.sys.services,
+                                ext: &mut services.ext,
+                                thunk: 0,
+                            };
+                            adv_drv::user::input::presented(env.ext);
+                            crate::graphics::frame_completed_service(&mut env, serial)
+                        })
                     }
                     other => other,
                 };
                 match outcome {
                     None => (),
-                    Some(Outcome::Fail(error)) => return Err(error),
-                    Some(Outcome::ExitProcess(code)) => {
-                        drop(services);
+                    Some(adv_machine::ServiceOutcome::Fail(error)) => return Err(error),
+                    Some(adv_machine::ServiceOutcome::ExitProcess(code)) => {
+                        drop(services_guard);
                         self.terminate(code)?;
                     }
                     Some(_) => return Err("unexpected frame completion".into()),

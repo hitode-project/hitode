@@ -17,8 +17,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use adv_cpu::backend::Guest;
-use adv_machine::sched::{Handle, Object};
-use adv_machine::{CtxId, Env, Sys};
+use adv_machine::sched::{Handle, Object, Objects};
+use adv_machine::{CtxId, Env, Ext, ServiceEnv, Services, Sys, WakePriority};
 
 use crate::counters::Tally;
 
@@ -235,6 +235,18 @@ impl Link {
         tid: u32,
         sys: &mut Sys,
     ) -> Link {
+        Self::new_in(connection, progress, time, main, tid, &mut sys.services)
+    }
+
+    /// Standalone [`Self::new`] for processes that own [`Services`] directly.
+    pub fn new_in(
+        connection: Connection,
+        progress: Box<dyn Progress>,
+        time: Time,
+        main: CtxId,
+        tid: u32,
+        services: &mut Services,
+    ) -> Link {
         let mut link = Link {
             socket: connection.socket,
             progress,
@@ -248,12 +260,16 @@ impl Link {
             requests: HashMap::new(),
             diagnostics: false,
         };
-        link.add_thread(main, tid, connection.channel, sys);
+        link.add_thread_in(main, tid, connection.channel, &mut services.objects);
         link
     }
 
     fn add_thread(&mut self, context: CtxId, tid: u32, channel: Channel, sys: &mut Sys) {
-        let wake = sys.objects.insert(Object::Event {
+        self.add_thread_in(context, tid, channel, &mut sys.services.objects);
+    }
+
+    fn add_thread_in(&mut self, context: CtxId, tid: u32, channel: Channel, objects: &mut Objects) {
+        let wake = objects.insert(Object::Event {
             manual_reset: false,
             signaled: false,
         });
@@ -418,12 +434,121 @@ impl Link {
         }
         answer
     }
+
+    /// Sends a request without borrowing a 32-bit [`Guest`] backend.
+    pub fn call_service<R: Request>(
+        &mut self,
+        context: CtxId,
+        request: &mut R,
+        data: &[&[u8]],
+        reply_data: &mut [u8],
+    ) -> Result<(R::Reply, usize), Error> {
+        if R::NUMBER == crate::protocol::GetApcResultRequest::NUMBER {
+            // SAFETY: NUMBER selects the generated repr(C) request layout.
+            let result =
+                unsafe { &*(request as *const R).cast::<crate::protocol::GetApcResultRequest>() };
+            self.inproc.remove(&result.handle);
+        }
+        if R::NUMBER == crate::protocol::GetThreadContextRequest::NUMBER {
+            // SAFETY: NUMBER selects the generated repr(C) request layout.
+            let get = unsafe {
+                &*(request as *const R).cast::<crate::protocol::GetThreadContextRequest>()
+            };
+            if get.context != 0 {
+                self.inproc.remove(&get.context);
+            }
+        }
+        let closing = if R::NUMBER == crate::protocol::DupHandleRequest::NUMBER {
+            // SAFETY: NUMBER selects the generated repr(C) request layout.
+            let duplicate =
+                unsafe { &*(request as *const R).cast::<crate::protocol::DupHandleRequest>() };
+            (duplicate.options & 1 != 0 && duplicate.src_process == u32::MAX)
+                .then_some(duplicate.src_handle)
+        } else {
+            None
+        };
+        let (time, since) = (self.time, self.diagnostics.then(Instant::now));
+        let thread = self
+            .threads
+            .get_mut(&context)
+            .ok_or(Error::NoThread(context))?;
+        let answer = thread
+            .channel
+            .call(&mut *self.progress, time, request, data, reply_data);
+        if let Some(handle) = closing
+            && let Ok((reply, _)) = &answer
+        {
+            // SAFETY: closing is set only for DupHandleReply, whose handle follows its header.
+            let duplicate =
+                unsafe { &*(reply as *const R::Reply).cast::<crate::protocol::DupHandleReply>() };
+            if duplicate.handle != handle {
+                self.files.remove(handle);
+                self.fds.remove(&handle);
+                self.inproc.remove(&handle);
+            }
+        }
+        if let Some(since) = since {
+            self.requests.entry(R::NUMBER).or_default().add(since);
+        }
+        answer
+    }
+
+    /// Passes on a raw request without borrowing a 32-bit [`Guest`] backend.
+    pub fn call_raw_service(
+        &mut self,
+        context: CtxId,
+        fixed: &mut [u8; FIXED_SIZE],
+        data: &[&[u8]],
+        reply_data: &mut [u8],
+    ) -> Result<usize, Error> {
+        let word = |offset| u32::from_ne_bytes(fixed[offset..offset + 4].try_into().unwrap());
+        if word(0) as i32 == crate::protocol::GetApcResultRequest::NUMBER {
+            self.inproc.remove(&word(12));
+        }
+        if word(0) as i32 == crate::protocol::GetThreadContextRequest::NUMBER && word(16) != 0 {
+            self.inproc.remove(&word(16));
+        }
+        let closing = (word(0) as i32 == crate::protocol::DupHandleRequest::NUMBER
+            && word(32) & 1 != 0
+            && word(12) == u32::MAX)
+            .then(|| word(16));
+        let close =
+            (word(0) as i32 == crate::protocol::CloseHandleRequest::NUMBER).then(|| word(12));
+        let (time, since) = (self.time, self.diagnostics.then(Instant::now));
+        let number = i32::from_ne_bytes(fixed[..4].try_into().unwrap());
+        let thread = self
+            .threads
+            .get_mut(&context)
+            .ok_or(Error::NoThread(context))?;
+        let answer = thread
+            .channel
+            .call_raw(&mut *self.progress, time, fixed, data, reply_data);
+        if answer.is_ok() {
+            let status = u32::from_ne_bytes(fixed[..4].try_into().unwrap());
+            let duplicate = u32::from_ne_bytes(fixed[8..12].try_into().unwrap());
+            if let Some(handle) = closing
+                .filter(|&handle| handle != duplicate)
+                .or(close.filter(|_| status == 0))
+            {
+                self.files.remove(handle);
+                self.fds.remove(&handle);
+                self.inproc.remove(&handle);
+            }
+        }
+        if let Some(since) = since {
+            self.requests.entry(number).or_default().add(since);
+        }
+        answer
+    }
+}
+
+fn link_ext(ext: &mut Ext) -> Result<&mut Link, crate::status::Error> {
+    ext.try_get_mut::<Link>()
+        .ok_or_else(|| crate::status::Error::Unsupported("no server connection".into()))
 }
 
 fn link<'a>(env: &'a mut Env<'_>) -> Result<&'a mut Link, crate::status::Error> {
-    env.ext
-        .try_get_mut::<Link>()
-        .ok_or_else(|| crate::status::Error::Unsupported("no server connection".into()))
+    link_ext(env.ext)
 }
 
 /// Shows the server the guest's clocks as they read now.
@@ -457,6 +582,32 @@ pub fn deliver(env: &mut Env<'_>) -> bool {
             && signal_wake
         {
             env.sys.set_event(thread.wake);
+            delivered = true;
+        }
+    }
+    delivered
+}
+
+/// Architecture-neutral [`deliver`] for [`ServiceEnv`] callers.
+pub fn deliver_service(env: &mut ServiceEnv<'_>) -> bool {
+    let mut delivered = crate::sync::deliver_inproc_service(env);
+    let Some(link) = env.ext.try_get_mut::<Link>() else {
+        return delivered;
+    };
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    link.ready.get_mut().extend(link.threads.keys().copied());
+    for context in std::mem::take(link.ready.get_mut()) {
+        let Some(thread) = link.threads.get_mut(&context) else {
+            continue;
+        };
+        if !thread.waiting && !thread.suspend_waiting {
+            continue;
+        }
+        if let Ok(signal_wake) = thread.drain()
+            && signal_wake
+        {
+            env.services
+                .set_event_object(thread.wake, WakePriority::Normal, None);
             delivered = true;
         }
     }
@@ -572,6 +723,12 @@ pub fn context_of(env: &mut Env<'_>, tid: u32) -> Option<CtxId> {
 pub fn current_tid(env: &mut Env<'_>) -> Result<u32, crate::status::Error> {
     let context = env.context;
     Ok(link(env)?.thread(context).map_err(broken)?.tid)
+}
+
+/// Architecture-neutral [`current_tid`] for [`ServiceEnv`] callers.
+pub fn current_tid_service(env: &mut ServiceEnv<'_>) -> Result<u32, crate::status::Error> {
+    let context = env.context;
+    Ok(link_ext(env.ext)?.thread(context).map_err(broken)?.tid)
 }
 
 /// A thread's pipes, made before the server knows the thread.
@@ -733,6 +890,25 @@ pub fn fd_to_handle(
     Ok(reply.handle)
 }
 
+/// Architecture-neutral [`fd_to_handle`] for [`ServiceEnv`] callers.
+pub fn fd_to_handle_service(
+    env: &mut ServiceEnv<'_>,
+    fd: RawFd,
+    access: u32,
+) -> Result<u32, crate::status::Error> {
+    let tid = current_tid_service(env)?;
+    send_fd(&link_ext(env.ext)?.socket, tid, fd).map_err(|error| broken(error.into()))?;
+    let mut request = AllocFileHandleRequest {
+        access,
+        attributes: 2, // OBJ_INHERIT
+        fd,
+        ..Default::default()
+    };
+    let (reply, _) = request_service(env, &mut request, &[], &mut [])?;
+    crate::status::check(reply.header.error)?;
+    Ok(reply.handle)
+}
+
 /// The host descriptor of `handle`, from the cache or the server.
 pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::status::Error> {
     let context = env.context;
@@ -874,6 +1050,33 @@ pub fn close(env: &mut Env<'_>, handle: u32) -> Result<(), crate::status::Error>
     Ok(())
 }
 
+/// Architecture-neutral [`close`] for [`ServiceEnv`] callers.
+pub fn close_service(env: &mut ServiceEnv<'_>, handle: u32) -> Result<(), crate::status::Error> {
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    {
+        crate::registry::invalidate_request(crate::protocol::CloseHandleRequest::NUMBER);
+        crate::status::check(adv_wineserver::close_handle(
+            current_tid_service(env)?,
+            handle,
+        ))?;
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    {
+        let mut request = crate::protocol::CloseHandleRequest {
+            handle,
+            ..Default::default()
+        };
+        let (reply, _) = request_service(env, &mut request, &[], &mut [])?;
+        crate::status::check(reply.header.error)?;
+    }
+    let link = link_ext(env.ext)?;
+    link.files.remove(handle);
+    link.fds.remove(&handle);
+    link.inproc.remove(&handle);
+    crate::sync::forget_timer_ext(env.ext, handle);
+    Ok(())
+}
+
 /// Sends a request on behalf of a system call. A status the server
 /// returns is in the reply header; a broken connection stops the machine.
 pub fn request<R: Request>(
@@ -889,6 +1092,21 @@ pub fn request<R: Request>(
         .call(context, env.cpu, request, data, reply_data)
         .map_err(broken)?;
     deliver(env);
+    Ok(answer)
+}
+
+/// Architecture-neutral [`request`] for [`ServiceEnv`] callers.
+pub fn request_service<R: Request>(
+    env: &mut ServiceEnv<'_>,
+    request: &mut R,
+    data: &[&[u8]],
+    reply_data: &mut [u8],
+) -> Result<(R::Reply, usize), crate::status::Error> {
+    let context = env.context;
+    let answer = link_ext(env.ext)?
+        .call_service(context, request, data, reply_data)
+        .map_err(broken)?;
+    deliver_service(env);
     Ok(answer)
 }
 
@@ -1431,12 +1649,76 @@ pub(crate) struct InprocFd {
     pub access: u32,
 }
 
-pub(crate) fn inproc_device(env: &mut Env<'_>) -> Option<RawFd> {
-    env.ext
-        .try_get::<Link>()?
+pub(crate) fn inproc_device_ext(ext: &Ext) -> Option<RawFd> {
+    ext.try_get::<Link>()?
         .inproc_device
         .as_ref()
         .map(AsRawFd::as_raw_fd)
+}
+
+pub(crate) fn inproc_device(env: &mut Env<'_>) -> Option<RawFd> {
+    inproc_device_ext(env.ext)
+}
+
+/// Architecture-neutral [`inproc_fd`] for [`ServiceEnv`] callers.
+pub(crate) fn inproc_fd_service(
+    env: &mut ServiceEnv<'_>,
+    handle: Option<u32>,
+) -> Result<InprocFd, crate::status::Error> {
+    let context = env.context;
+    let link = link_ext(env.ext)?;
+    if let Some(handle) = handle {
+        if let Some(cached) = link.inproc.get(&handle) {
+            return Ok(cached.clone());
+        }
+    } else if let Some(alert) = &link.thread(context).map_err(broken)?.alert {
+        return Ok(InprocFd {
+            fd: alert.clone(),
+            kind: 1,
+            access: 0,
+        });
+    }
+    let name = if handle.is_some() {
+        "get_inproc_sync_fd"
+    } else {
+        "get_inproc_alert_fd"
+    };
+    let number = crate::protocol::REQUEST_NAMES
+        .iter()
+        .position(|&s| s == name)
+        .unwrap() as i32;
+    let mut fixed = [0u8; FIXED_SIZE];
+    fixed[..4].copy_from_slice(&number.to_ne_bytes());
+    fixed[12..16].copy_from_slice(&handle.unwrap_or(0).to_ne_bytes());
+    let link = link_ext(env.ext)?;
+    link.call_raw_service(context, &mut fixed, &[], &mut [])
+        .map_err(broken)?;
+    let word = |offset| u32::from_ne_bytes(fixed[offset..offset + 4].try_into().unwrap());
+    crate::status::check(word(0))?;
+    let (_, fd) = receive_fd(&link.socket, &mut *link.progress, link.time).map_err(broken)?;
+    let fd = crate::ntsync::Fd::from(fd);
+    let cached = if let Some(handle) = handle {
+        let cached = InprocFd {
+            fd: Rc::new(fd),
+            kind: word(8),
+            access: word(12),
+        };
+        if handle < 0xffff_fffa {
+            link.inproc.insert(handle, cached.clone());
+        }
+        cached
+    } else {
+        let fd = Rc::new(fd);
+        let cached = InprocFd {
+            fd: fd.clone(),
+            kind: 1,
+            access: 0,
+        };
+        link.thread(context).map_err(broken)?.alert = Some(fd);
+        cached
+    };
+    deliver_service(env);
+    Ok(cached)
 }
 
 /// Wine's get_inproc_sync_fd and per-thread get_inproc_alert_fd requests.

@@ -418,7 +418,7 @@ fn query(
                 QueryError::ReferenceLimit => OUT_OF_MEMORY,
                 QueryError::InvalidObject => INVALID,
             })?;
-        call.write(out, pointer.into())?;
+        call.write(out, pointer)?;
         Ok(0)
     })
 }

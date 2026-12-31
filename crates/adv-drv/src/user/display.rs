@@ -1,9 +1,10 @@
 //! The display the driver reports: one adapter and monitor, at a fixed
 //! 2560x1440 desktop, with the bounded mode list the old stack's DirectDraw
 //! offers. Fronts change what is presented; the desktop never changes.
-use adv_abi::{Conv, Env, Outcome, Registry};
+use adv_abi::{Conv, Registry};
 use adv_cpu::backend::Prot;
 use adv_machine::layout::PAGE;
+use adv_machine::{ServiceEnv, ServiceOutcome};
 
 use super::MODULE;
 use crate::guest::{self, Target};
@@ -57,7 +58,7 @@ pub(super) fn register(registry: &mut Registry) {
         MODULE,
         "UpdateDisplayDevices",
         Conv::Cdecl { argc: 2 },
-        update,
+        |env| crate::run_service(env, 2, update),
     );
 }
 
@@ -100,7 +101,7 @@ pub(super) fn install(
 }
 
 /// [`install`] for the process [`crate::win64`] serves.
-pub(crate) fn install_wide(env: &mut Env<'_>) -> Result<(), String> {
+pub(crate) fn install_wide(env: &mut ServiceEnv<'_>) -> Result<(), String> {
     let page = guest::alloc(env, PAGE)?;
     guest::write(env, page, &contents())?;
     env.ext.insert(Display(page));
@@ -132,14 +133,14 @@ fn contents() -> Vec<u8> {
 }
 
 /// The virtual screen's rectangle, in guest memory.
-pub(super) fn screen(env: &Env<'_>) -> u64 {
+pub(super) fn screen(env: &ServiceEnv<'_>) -> u64 {
     // The monitor's rectangle comes first in `struct gdi_monitor`.
     env.ext.get::<Display>().0 + u64::from(MONITOR)
 }
 
 /// UpdateDisplayDevices(*manager, param): the adapter, its source, the
 /// monitor and the modes, through the manager's callbacks.
-pub(super) fn update(env: &mut Env<'_>) -> Outcome {
+pub(super) fn update(env: &mut ServiceEnv<'_>) -> ServiceOutcome {
     let (manager, param) = (guest::arg(env, 0), guest::arg(env, 1));
     let page = env.ext.get::<Display>().0;
     let part = move |offset: u32| page + u64::from(offset);
@@ -154,7 +155,7 @@ pub(super) fn update(env: &mut Env<'_>) -> Outcome {
         })
         .collect();
     let Ok::<Vec<_>, String>(callbacks) = callbacks else {
-        return Outcome::Fail(format!("{MODULE}: unreadable device manager"));
+        return ServiceOutcome::Fail(format!("{MODULE}: unreadable device manager"));
     };
     let &[add_gpu, add_source, add_monitor, add_modes] = callbacks.as_slice() else {
         unreachable!()
@@ -165,7 +166,7 @@ pub(super) fn update(env: &mut Env<'_>) -> Outcome {
         guest::call(env, add_source, source, move |env, _| {
             guest::call(env, add_monitor, [part(MONITOR), param], move |env, _| {
                 let modes = [part(CURRENT), count, part(MODES), param];
-                guest::call(env, add_modes, modes, |_, _| Outcome::Return(0))
+                guest::call(env, add_modes, modes, |_, _| ServiceOutcome::Return(0))
             })
         })
     })

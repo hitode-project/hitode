@@ -156,6 +156,9 @@ pub struct Services {
     pub(crate) service_poll_work: bool,
     /// Recorded when `set_event_object` signals an event; drained by Win32 `Sys`.
     pub(crate) pending_signal: Option<(Handle, CtxId)>,
+    /// Count of frame completions recorded inside Win32 [`ServiceEnv`]; drained
+    /// into [`Sys::complete_frame`] by [`crate::Env::with_service_env`].
+    pub(crate) pending_frame_completions: u32,
 }
 
 impl Services {
@@ -187,6 +190,7 @@ impl Services {
             submitted_vsync: None,
             service_poll_work: false,
             pending_signal: None,
+            pending_frame_completions: 0,
         }
     }
 
@@ -283,6 +287,11 @@ impl Services {
     /// Note productive polling work inside a [`ServiceEnv`] call.
     pub fn note_poll_work(&mut self) {
         self.service_poll_work = true;
+    }
+
+    /// Defer [`Sys::complete_frame`] to the enclosing Win32 [`crate::Env::with_service_env`].
+    pub fn note_frame_completed(&mut self) {
+        self.pending_frame_completions = self.pending_frame_completions.saturating_add(1);
     }
 
     /// Advance completed-frame counters for a standalone (non-`Sys`) runner.

@@ -1,6 +1,6 @@
 //! Threads that draw into the windows of an AMD64 process.
 use super::*;
-use crate::user::{flush_on_wait, window_planes, window_planes64};
+use crate::user::{window_planes, window_planes64};
 
 const WHOLE: [u32; 4] = [0, 0, 4, 2];
 /// The window's own thread, and one that draws into it.
@@ -57,16 +57,23 @@ impl Drawn {
     }
 
     fn lose_cpu(&mut self, context: CtxId) {
-        let mut env = env(&mut self.world.services);
-        env.context = context;
-        preempted(&mut self.world.guest.vm, &mut env).unwrap();
+        preempted(
+            &mut self.world.guest.vm,
+            &mut self.world.services,
+            &mut self.world.ext,
+            context,
+        )
+        .unwrap();
     }
 
     /// Whether the wait of `context` publishes a frame, which must be `color`.
     fn wait(&mut self, context: CtxId, color: u8) -> bool {
-        let mut env = env(&mut self.world.services);
-        env.context = context;
-        let outcome = lend(&mut self.world.guest.vm, &mut env, flush_on_wait);
+        let outcome = flush_on_wait(
+            &mut self.world.guest.vm,
+            &mut self.world.services,
+            &mut self.world.ext,
+            context,
+        );
         assert!(outcome.is_none());
         if self.dirty() {
             return false;
@@ -190,7 +197,7 @@ fn unrelated_preemption_while_surface_is_locked_does_not_claim_frame() {
 fn window_planes_name_pixels_above_four_gib() {
     let drawn = Drawn::new();
     assert!(drawn.pixels >> 32 != 0);
-    let ext = &drawn.world.services.ext;
+    let ext = &drawn.world.ext;
     let plane = WindowPlane64 {
         hwnd: HWND as u32,
         pixels: drawn.pixels,

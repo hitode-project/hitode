@@ -57,11 +57,18 @@ fn connect(world: &mut World, root: &Path) -> u32 {
     let socket = server.socket_dir().unwrap();
     let mut progress = Stepper(Rc::new(RefCell::new(server)), clock);
     let (connection, first) = Connection::connect(&socket, &mut progress, Time::default()).unwrap();
-    let sys = &mut world.services.sys;
-    sys.pid = first.pid;
+    let services = &mut world.services;
+    services.pid = first.pid;
     let progress = Box::new(progress);
-    let link = Link::new(connection, progress, Time::default(), 0, first.tid, sys);
-    world.services.ext.insert(link);
+    let link = Link::new_in(
+        connection,
+        progress,
+        Time::default(),
+        0,
+        first.tid,
+        services,
+    );
+    world.ext.insert(link);
     first.tid
 }
 
@@ -74,9 +81,8 @@ fn request(world: &mut World, name: &str, words: &[u32], data: &str) -> u32 {
         fixed[12 + 4 * index..16 + 4 * index].copy_from_slice(&word.to_ne_bytes());
     }
     let data: Vec<u8> = data.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let services = &mut world.services;
-    let link = services.ext.get_mut::<Link>();
-    link.call_raw(0, &mut services.cpu, &mut fixed, &[&data], &mut [])
+    let link = world.ext.get_mut::<Link>();
+    link.call_raw_service(0, &mut fixed, &[&data], &mut [])
         .unwrap();
     let word = |at: usize| u32::from_ne_bytes(fixed[at..at + 4].try_into().unwrap());
     assert_eq!(word(0), 0, "{name}");
@@ -106,20 +112,26 @@ fn a_threads_first_window_registers_its_queue(world: &mut World, tid: u32) {
 
     assert_eq!(world.driver(table, "CreateWindow", &[HWND]), 1);
     assert!(adv_wineserver::has_queue(tid));
-    let window = crate::user::window(&world.services.ext, HWND as u32);
+    let window = crate::user::window(&world.ext, HWND as u32);
     assert!(window.is_some());
     // The server watches the driver's end: a queue takes one descriptor.
     let (read, _write) = std::io::pipe().unwrap();
-    let mut env = env(&mut world.services);
-    let handle = server::fd_to_handle(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap();
+    let mut env = ServiceEnv {
+        context: 0,
+        vm: &mut world.guest.vm,
+        services: &mut world.services,
+        ext: &mut world.ext,
+        thunk: 0,
+    };
+    let handle = server::fd_to_handle_service(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap();
     let mut again = SetQueueFdRequest {
         handle,
         ..Default::default()
     };
-    let (reply, _) = server::request(&mut env, &mut again, &[], &mut []).unwrap();
+    let (reply, _) = server::request_service(&mut env, &mut again, &[], &mut []).unwrap();
     const ACCESS_DENIED: u32 = 0xc000_0022;
     assert_eq!(reply.header.error, ACCESS_DENIED);
-    server::close(&mut env, handle).unwrap();
+    server::close_service(&mut env, handle).unwrap();
     // The thread's next window needs no other.
     assert_eq!(world.driver(table, "CreateWindow", &[HWND + 2]), 1);
 }
@@ -158,17 +170,25 @@ fn a_released_stream_waits_for_its_timer_thread(world: &mut World) {
     state.gs_base = world.guest.state.gs_base;
     let releasing = std::mem::replace(&mut world.guest.state, state);
     assert_eq!(world.guest.run(10), Stop64::HostCall(TRAP));
-    let mut at_timer = env(&mut world.services);
-    at_timer.context = TIMER;
-    let flow = handle(&mut world.guest, &mut at_timer).unwrap().unwrap();
+    let flow = handle(&mut world.guest, &mut world.services, &mut world.ext, TIMER)
+        .unwrap()
+        .unwrap();
     assert!(matches!(flow, Flow::Block { .. }), "{flow:?}");
     let timer = std::mem::replace(&mut world.guest.state, releasing);
 
     // release_stream { stream, timer_thread, result }. The server only needs
     // to know the handle, so a pipe's stands for the thread's.
     let (read, _write) = std::io::pipe().unwrap();
-    let mut env_ = env(&mut world.services);
-    let thread = server::fd_to_handle(&mut env_, read.as_raw_fd(), 0x8010_0000).unwrap();
+    let thread = {
+        let mut env = ServiceEnv {
+            context: 0,
+            vm: &mut world.guest.vm,
+            services: &mut world.services,
+            ext: &mut world.ext,
+            thunk: 0,
+        };
+        server::fd_to_handle_service(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap()
+    };
     world.write_fields(args, &[(0, stream), (8, thread.into()), (16, 5)]);
     let rsp = world.stack.top.0 - 0x208;
     world.write_u64(rsp, world.returned.0);
@@ -177,7 +197,7 @@ fn a_released_stream_waits_for_its_timer_thread(world: &mut World) {
     state.abi = GuestAbi::SysV64;
     state.rip = pointer(&world.guest.vm.memory, entries + 8 * 5).unwrap();
     assert_eq!(world.guest.run(10), Stop64::HostCall(TRAP));
-    let flow = handle(&mut world.guest, &mut env(&mut world.services));
+    let flow = handle(&mut world.guest, &mut world.services, &mut world.ext, 0);
     assert_eq!(flow, Ok(Some(Flow::Run)));
     let wait = fakes().position(|name| name == "NtWaitForSingleObject");
     let wait = Stop64::HostCall(FAKE + wait.unwrap() as u32);
@@ -185,9 +205,13 @@ fn a_released_stream_waits_for_its_timer_thread(world: &mut World) {
     // While it waits, the stream outlives the timer's last turn.
     assert!(readable(world));
     let releasing = std::mem::replace(&mut world.guest.state, timer);
-    let mut at_timer = env(&mut world.services);
-    at_timer.context = TIMER;
-    let flow = resume(&mut world.guest, &mut at_timer, WakeReason::Timeout);
+    let flow = resume(
+        &mut world.guest,
+        &mut world.services,
+        &mut world.ext,
+        TIMER,
+        WakeReason::Timeout,
+    );
     assert_eq!(flow, Ok(Flow::Run));
     assert_eq!(world.guest.state.regs[0], 0);
     assert_eq!(world.guest.run(10), Stop64::HostCall(RETURNED));
@@ -202,5 +226,12 @@ fn a_released_stream_waits_for_its_timer_thread(world: &mut World) {
     assert_eq!(world.u32(args + 16), 0);
     assert!(!readable(world));
     // The thread's handle went with the stream.
-    assert!(server::close(&mut env(&mut world.services), thread).is_err());
+    let mut env = ServiceEnv {
+        context: 0,
+        vm: &mut world.guest.vm,
+        services: &mut world.services,
+        ext: &mut world.ext,
+        thunk: 0,
+    };
+    assert!(server::close_service(&mut env, thread).is_err());
 }

@@ -194,9 +194,7 @@ pub fn install<B: Backend>(
         install_modern_graphics(machine, drive)?;
     }
     let provider = adv_drv::Provider {
-        memory: guest_memory,
-        caller: adv_dx::win64::caller_memory,
-        completed: crate::graphics::frame_completed,
+        completed: crate::graphics::frame_completed_service,
     };
     adv_drv::media::install(machine)?;
     adv_drv::install(machine, drive, provider)?;
@@ -683,8 +681,18 @@ fn native_present(
         let surface = &surfaces[id];
         (surface.width, surface.height)
     };
+    let caller = adv_dx::win64::caller_memory(env.ext);
     if adv_drv::user::is_base_window(env.ext, hwnd, id) {
-        adv_drv::user::prepare_base(env, hwnd).map_err(adv_device::gpu::Error::Invalid)?;
+        if let Some(caller) = caller {
+            let mut hybrid = CallerHybridMemory {
+                low: guest_memory(env.cpu),
+                high: caller,
+            };
+            adv_drv::user::prepare_base_with(env.ext, &mut hybrid, hwnd)
+                .map_err(adv_device::gpu::Error::Invalid)?;
+        } else {
+            adv_drv::user::prepare_base(env, hwnd).map_err(adv_device::gpu::Error::Invalid)?;
+        }
         let surfaces = env.ext.get_mut::<Surfaces<Snapshot>>();
         surfaces
             .present_native(id, damage, gpu)
@@ -697,8 +705,146 @@ fn native_present(
             .get_mut::<Surfaces<Snapshot>>()
             .snapshot_plane(id)
             .map_err(adv_device::gpu::Error::Invalid)?;
-        adv_drv::user::present_plane(env, hwnd, id, Some(size), false)
+        if let Some(caller) = caller {
+            let mut hybrid = CallerHybridMemory {
+                low: guest_memory(env.cpu),
+                high: caller,
+            };
+            adv_drv::user::present_plane_with(
+                env.ext,
+                env.context,
+                &mut hybrid,
+                hwnd,
+                id,
+                Some(size),
+                false,
+            )
             .map_err(adv_device::gpu::Error::Invalid)
+        } else {
+            adv_drv::user::present_plane(env, hwnd, id, Some(size), false)
+                .map_err(adv_device::gpu::Error::Invalid)
+        }
+    }
+}
+
+/// Temporary hybrid [`SurfaceMemory`] while unmigrated `adv-dx` fronts still
+/// keep software surfaces in `Session64::services.cpu` (< 4 GiB) alongside
+/// Win64 GDI window surfaces in `SparseMemory` (>= 4 GiB).
+pub(crate) fn with_win64_pixels<R>(
+    vm: &mut adv_machine::amd64::SparseMemory,
+    cpu: &mut (dyn adv_cpu::backend::Guest + '_),
+    run: impl FnOnce(&mut dyn adv_device::surface::SurfaceMemory) -> R,
+) -> R {
+    struct Win64Hybrid<'a> {
+        low: adv_device::surface::MemoryView<'a, dyn adv_cpu::backend::Guest + 'a>,
+        high: adv_device::surface::WideMemoryView<'a, adv_machine::amd64::SparseMemory>,
+    }
+    impl adv_device::surface::SurfaceMemory for Win64Hybrid<'_> {
+        fn read(&self, addr: u32, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+            self.low.read(addr, len)
+        }
+        fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+            self.low.write(addr, data)
+        }
+        fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+            self.low.writable(addr, len)
+        }
+        fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+            self.low.copy(src, dst, len)
+        }
+        fn read_wide(&self, addr: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+            if let Ok(addr32) = u32::try_from(addr) {
+                return self.low.read(addr32, len);
+            }
+            self.high.read_wide(addr, len)
+        }
+        fn write_wide(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+            if let Ok(addr32) = u32::try_from(addr) {
+                return self.low.write(addr32, data);
+            }
+            self.high.write_wide(addr, data)
+        }
+        fn writable_wide(&self, addr: u64, len: usize) -> Result<(), String> {
+            if let Ok(addr32) = u32::try_from(addr) {
+                return self.low.writable(addr32, len);
+            }
+            self.high.writable_wide(addr, len)
+        }
+        fn copy_wide(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
+            if let (Ok(s), Ok(d)) = (u32::try_from(src), u32::try_from(dst)) {
+                return self.low.copy(s, d, len);
+            }
+            let bytes = self.read_wide(src, len)?.into_owned();
+            self.write_wide(dst, &bytes)
+        }
+    }
+    let mut hybrid = Win64Hybrid {
+        low: guest_memory(cpu),
+        high: adv_drv::sparse_surface_memory(vm),
+    };
+    run(&mut hybrid)
+}
+
+#[cfg(feature = "gpu")]
+struct CallerHybridMemory<'a> {
+    low: adv_device::surface::MemoryView<'a, dyn adv_cpu::backend::Guest + 'a>,
+    high: adv_dx::win64::CallerMemory,
+}
+
+#[cfg(feature = "gpu")]
+impl adv_device::surface::SurfaceMemory for CallerHybridMemory<'_> {
+    fn read(&self, addr: u32, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        self.low.read(addr, len)
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+        self.low.write(addr, data)
+    }
+    fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
+        self.low.writable(addr, len)
+    }
+    fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
+        self.low.copy(src, dst, len)
+    }
+    fn read_wide(&self, addr: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        if let Ok(addr32) = u32::try_from(addr) {
+            return self.low.read(addr32, len);
+        }
+        let mut bytes = vec![0; len];
+        self.high
+            .borrow()
+            .read(addr, &mut bytes)
+            .map_err(|e| format!("window pixels: {e:?}"))?;
+        Ok(bytes.into())
+    }
+    fn write_wide(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        if let Ok(addr32) = u32::try_from(addr) {
+            return self.low.write(addr32, data);
+        }
+        self.high
+            .borrow_mut()
+            .write(addr, data)
+            .map_err(|e| format!("window pixels: {e:?}"))
+    }
+    fn writable_wide(&self, addr: u64, len: usize) -> Result<(), String> {
+        if let Ok(addr32) = u32::try_from(addr) {
+            return self.low.writable(addr32, len);
+        }
+        if self
+            .high
+            .borrow()
+            .accessible(addr, len, adv_cpu::backend::Prot::WRITE)
+        {
+            Ok(())
+        } else {
+            Err(format!("window pixels not writable at {addr:#x} (+{len})"))
+        }
+    }
+    fn copy_wide(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
+        if let (Ok(s), Ok(d)) = (u32::try_from(src), u32::try_from(dst)) {
+            return self.low.copy(s, d, len);
+        }
+        let bytes = self.read_wide(src, len)?.into_owned();
+        self.write_wide(dst, &bytes)
     }
 }
 

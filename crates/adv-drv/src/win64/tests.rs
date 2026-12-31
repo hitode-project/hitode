@@ -3,15 +3,11 @@
 //! user32.dll functions they call.
 use super::*;
 use adv_abi::dll64::Export64;
-use adv_abi::{Registry, guest::check_range};
-use adv_cpu::Cpu;
-use adv_cpu::backend::Prot;
 use adv_device::AudioControl;
-use adv_device::surface::{MemoryOperations, PresentedFrames, Snapshot, SurfaceStore};
-use adv_machine::amd64::{PAGE, RX, Stack64, Stop64};
-use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+use adv_device::surface::{PresentedFrames, Snapshot, SurfaceStore};
+use adv_machine::amd64::{GRANULE, PAGE, Placement, RW, RX, Stack64, Stop64, USER_END};
+use adv_machine::{Clock, GuestVm};
 use adv_pe::Pe64Image;
-use std::rc::Rc;
 
 use crate::user::{input, surface::FUNCS as SURFACE_FUNCS};
 
@@ -20,6 +16,20 @@ mod drawing;
 mod modules;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod server;
+
+const HIGH: std::ops::Range<u64> = (1 << 32)..USER_END;
+
+fn reserve(vm: &mut Vm64, bytes: u32, range: std::ops::Range<u64>) -> Result<u64, String> {
+    let size = u64::from(bytes.max(1));
+    let at = vm
+        .reserve_in(Placement::ApertureTopDown, size, range, GRANULE)
+        .map_err(|e| format!("test memory: {e:?}"))?;
+    if let Err(error) = vm.commit(at, size, RW) {
+        vm.unmap(at).map_err(|e| format!("{e:?}"))?;
+        return Err(format!("test memory: {error:?}"));
+    }
+    Ok(at.0)
+}
 
 const HWND: u64 = 0x1_0020;
 const RETURNED: u32 = 1;
@@ -84,7 +94,6 @@ fn fakes() -> impl Iterator<Item = &'static str> {
         .chain(DLLS.into_iter().flat_map(|(_, names)| names).copied())
 }
 const USER_DRIVER_FUNCS: u64 = 1208;
-const PIXELS: u32 = 0x50_0000;
 
 /// A window as user32 knows it.
 #[derive(Clone, Copy)]
@@ -99,7 +108,8 @@ struct Peer {
 
 struct World {
     guest: Machine64,
-    services: Machine<Cpu>,
+    services: Services,
+    ext: Ext,
     drivers: Drivers,
     stack: Stack64,
     returned: GuestVa,
@@ -117,56 +127,26 @@ struct World {
     desktop: desktop::Desktop,
 }
 
-fn memory<'a>(cpu: &'a mut (dyn Guest + 'a)) -> MemoryView<'a, dyn Guest + 'a> {
-    MemoryView::new(
-        cpu,
-        MemoryOperations {
-            read: |cpu, at, len| {
-                let mut bytes = vec![0; len];
-                cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
-                Ok(Cow::Owned(bytes))
-            },
-            write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
-            writable: |cpu, at, len| {
-                check_range(cpu, at, len as u32, Prot::WRITE).map_err(|e| e.to_string())
-            },
-            copy: |cpu, src, dst, len| cpu.copy_memory(src, dst, len).map_err(|e| e.to_string()),
-        },
-    )
-}
-
-fn env(services: &mut Machine<Cpu>) -> Env<'_> {
-    Env {
-        context: 0,
-        cpu: &mut services.cpu,
-        sys: &mut services.sys,
-        ext: &mut services.ext,
-        thunk: 0,
-    }
-}
-
 impl World {
     /// A process whose first thread has a queue the drivers know.
     fn new() -> Self {
         let mut world = Self::without_queue();
-        input::open_queue(&mut world.services.ext, 0);
+        input::open_queue(&mut world.ext, 0);
         world
     }
 
     fn without_queue() -> Self {
-        let cpu = Cpu::new(PARK_ADDR, false).unwrap();
-        let mut services = Machine::new(cpu, Registry::default(), Clock::virtual_time()).unwrap();
-        services.cpu.map(PIXELS, 0x1_0000, Prot::RW).unwrap();
-        let store = SurfaceStore::new(4, 2, PIXELS, 0x1_0000, Snapshot::default()).unwrap();
-        services.ext.insert(store);
-        services.ext.insert(AudioControl::new(false));
+        let mut services = Services::new(Clock::virtual_time());
+        let mut ext = Ext::default();
         let mut guest = Machine64::new(0x1000);
+        let arena = guest.vm.alloc_storage(0x1_0000, PAGE as u32).unwrap();
+        let store = SurfaceStore::new_wide(4, 2, arena, 0x1_0000, Snapshot::default()).unwrap();
+        ext.insert(store);
+        ext.insert(AudioControl::new(false));
         let provider = Provider {
-            memory,
-            caller: |_| None,
             completed: |_, _| None,
         };
-        let drivers = install(&mut guest, &mut env(&mut services), provider).unwrap();
+        let drivers = install(&mut guest, &mut services, &mut ext, provider).unwrap();
         let returned = guest.vm.install_thunks(&[RETURNED]).unwrap();
         let ids: Vec<_> = (FAKE..).zip(fakes()).map(|(id, _)| id).collect();
         let fakes_at = guest.vm.install_thunks(&ids).unwrap();
@@ -175,6 +155,7 @@ impl World {
         let mut world = Self {
             guest,
             services,
+            ext,
             drivers,
             stack,
             returned,
@@ -196,7 +177,7 @@ impl World {
             let index = fakes().position(|fake| fake.as_bytes() == name)?;
             Some(GuestVa(fakes_at.0 + 2 * index as u64))
         };
-        bind_win32u(&mut world.services.ext, win32u).unwrap();
+        bind_win32u(&mut world.ext, win32u).unwrap();
         world.load_windows_modules();
         world
     }
@@ -221,7 +202,7 @@ impl World {
         pointer(&self.guest.vm.memory, at).unwrap()
     }
     fn u32(&self, at: u64) -> u32 {
-        word(&self.guest.vm.memory, at)
+        word_mem(&self.guest.vm.memory, at)
             .map(u32::from_le_bytes)
             .unwrap()
     }
@@ -293,7 +274,7 @@ impl World {
     /// Call the guest function at `target`, as a caller whose own registers
     /// must survive.
     fn call(&mut self, abi: Abi, target: u64, args: &[u64]) -> u64 {
-        let (registers, first) = abi.places();
+        let (registers, first) = abi_places(abi);
         let state = &mut self.guest.state;
         for (index, register) in state.regs.iter_mut().enumerate() {
             *register = 0x5555_0000_0000 + index as u64;
@@ -307,7 +288,7 @@ impl World {
             state.regs[register] = arg;
         }
         state.rip = target;
-        state.abi = abi.mode();
+        state.abi = abi_mode(abi);
         let before = state.clone();
         self.write_u64(rsp, self.returned.0);
         for (index, &arg) in args.iter().skip(registers.len()).enumerate() {
@@ -336,13 +317,18 @@ impl World {
             match self.guest.run(1000) {
                 Stop64::HostCall(RETURNED) => return,
                 Stop64::HostCall(TRAP) => {
-                    let mut env = env(&mut self.services);
-                    env.context = self.context;
-                    let flow = handle(&mut self.guest, &mut env).unwrap();
+                    let flow = handle(
+                        &mut self.guest,
+                        &mut self.services,
+                        &mut self.ext,
+                        self.context,
+                    )
+                    .unwrap();
                     assert_eq!(flow, Some(Flow::Run));
                 }
                 Stop64::HostCall(id) => {
-                    let other = handle(&mut self.guest, &mut env(&mut self.services)).unwrap();
+                    let other =
+                        handle(&mut self.guest, &mut self.services, &mut self.ext, 0).unwrap();
                     assert_eq!(other, None);
                     let name = fakes().nth((id - FAKE) as usize).unwrap();
                     self.stand_in(name);
@@ -362,11 +348,11 @@ impl World {
         } else {
             Abi::Unix
         };
-        let (registers, first) = abi.places();
+        let (registers, first) = abi_places(abi);
         let state = &self.guest.state;
         let rsp = state.regs[RSP];
         assert_eq!(rsp % 16, 8, "{name}: misaligned stack");
-        assert_eq!(state.abi, abi.mode(), "{name}");
+        assert_eq!(state.abi, abi_mode(abi), "{name}");
         let args: [u64; 7] = std::array::from_fn(|index| match registers.get(index) {
             Some(&register) => state.regs[register],
             None => self.u64(rsp + 8 + first + 8 * (index - registers.len()) as u64),
@@ -488,7 +474,7 @@ impl World {
     }
 
     fn frame(&mut self, frames: &mut PresentedFrames) -> ((u32, u32), Vec<u8>) {
-        let store = self.services.ext.get_mut::<SurfaceStore>();
+        let store = self.ext.get_mut::<SurfaceStore>();
         frames.update(store);
         let frame = &store.presenter;
         ((frame.width, frame.height), frame.bgra.clone())
@@ -660,7 +646,7 @@ fn an_amd64_window_lives_from_creation_to_destruction() {
     assert_eq!(world.driver(table, "WindowPosChanged", &shown), 0);
     let calls = world.calls();
     assert_eq!(calls[0].0, "ClientToScreen");
-    let window = crate::user::window(&world.services.ext, HWND as u32).unwrap();
+    let window = crate::user::window(&world.ext, HWND as u32).unwrap();
     assert!(window.visible);
     assert_eq!(
         (window.client, window.origin),
@@ -682,8 +668,7 @@ fn an_amd64_window_lives_from_creation_to_destruction() {
     world.write_words(surface + 96, &[0, 0, 4, 2]);
     for (locked, bounds) in [(1, [0, 0, 4, 2]), (0, EMPTY)] {
         world.write_words(surface + 56, &[locked]);
-        let mut env = env(&mut world.services);
-        let outcome = lend(&mut world.guest.vm, &mut env, crate::user::flush_on_wait);
+        let outcome = flush_on_wait(&mut world.guest.vm, &mut world.services, &mut world.ext, 0);
         assert!(outcome.is_none());
         let left: Vec<_> = (0..4).map(|i| world.u32(surface + 96 + 4 * i)).collect();
         assert_eq!(left, bounds);
@@ -696,9 +681,7 @@ fn an_amd64_window_lives_from_creation_to_destruction() {
     world.write_words(surface + 96, &[0, 0, 4, 2]);
     for (pause, bounds) in [(0, [0, 0, 4, 2]), (60, EMPTY)] {
         std::thread::sleep(std::time::Duration::from_millis(pause));
-        let mut env = env(&mut world.services);
-        env.context = 1;
-        let outcome = lend(&mut world.guest.vm, &mut env, crate::user::flush_on_wait);
+        let outcome = flush_on_wait(&mut world.guest.vm, &mut world.services, &mut world.ext, 1);
         assert!(outcome.is_none());
         let left: Vec<_> = (0..4).map(|i| world.u32(surface + 96 + 4 * i)).collect();
         assert_eq!(left, bounds);
@@ -711,7 +694,7 @@ fn an_amd64_window_lives_from_creation_to_destruction() {
     assert_eq!(world.driver(table, "SetWindowStyle", &styled), 0);
 
     // ProcessEvents(mask) hands host input to NtUserSendHardwareInput.
-    let ext = &mut world.services.ext;
+    let ext = &mut world.ext;
     input::presented(ext);
     input::post(ext, input::Pointer::Frame, 0x200, 0, 1 << 16 | 2).unwrap();
     world.calls();
@@ -732,7 +715,7 @@ fn an_amd64_window_lives_from_creation_to_destruction() {
     assert_eq!(world.driver(table, "SurfaceDestroy", &[surface]), 0);
     assert!(world.guest.vm.memory.read(pixels, &mut [0]).is_err());
     assert_eq!(world.driver(table, "DestroyWindow", &[HWND]), 0);
-    assert!(crate::user::window(&world.services.ext, HWND as u32).is_none());
+    assert!(crate::user::window(&world.ext, HWND as u32).is_none());
 }
 
 // spec: WINE-GFX-10
@@ -741,62 +724,60 @@ fn a_call_from_the_host_reaches_the_guests_user32() {
     let mut world = World::new();
     world.attach();
     let target = world.fake("SetWindowPos");
-    let mut env = env(&mut world.services);
-    let mut returned = None;
-    // user32 lies in the module list the last trap's thread names.
-    let outcome = lend(&mut world.guest.vm, &mut env, |env| {
-        let then: Continuation = Box::new(|_, resume| Outcome::Return(resume.value()));
-        crate::user::set_window_rect(env, HWND as u32, [-10, 5, 30, 25], then)
+    let peb = world.u64(world.guest.state.gs_base + 0x60);
+    world.ext.insert(CallFrame {
+        peb,
+        teb: world.guest.state.gs_base,
+        ..Default::default()
     });
-    let Outcome::Call {
-        target: to, then, ..
+    let mut env = ServiceEnv {
+        context: 0,
+        vm: &mut world.guest.vm,
+        services: &mut world.services,
+        ext: &mut world.ext,
+        thunk: 0,
+    };
+    let then: ServiceContinuation = Box::new(|_, resume| ServiceOutcome::Return(resume.value()));
+    let outcome =
+        crate::user::set_window_rect_service(&mut env, HWND as u32, [-10, 5, 30, 25], then);
+    let ServiceOutcome::Call {
+        target: call_target,
+        abi,
+        args,
+        then,
     } = outcome
     else {
         panic!("no guest call");
     };
-    assert_eq!(take_call(env.ext, 0x1000), None);
-    let call = take_call(env.ext, to).unwrap();
     // The jump to the trap lies in the mapped user32.dll.
-    assert_ne!(call.target, target);
-    assert_eq!(call.abi, Abi::Windows);
+    assert_ne!(GuestVa(call_target), target);
+    assert_eq!(abi, Abi::Windows);
     let x = u64::from(-10i32 as u32);
-    assert_eq!(call.args, [HWND, 0, x, 5, 40, 20, 0x4014]);
-    call_returned(env.ext, 7);
-    if let Outcome::Return(value) = lend(&mut world.guest.vm, &mut env, |env| {
-        then(env, Resume::Returned(7))
-    }) {
-        returned = Some(value);
-    }
+    assert_eq!(args, [HWND, 0, x, 5, 40, 20, 0x4014]);
+    let returned = match then(&mut env, Resume::Returned(7)) {
+        ServiceOutcome::Return(value) => Some(value),
+        _ => None,
+    };
     assert_eq!(returned, Some(7));
 }
 
-/// The process's memory where a call that runs has it.
-struct Held(Rc<RefCell<SparseMemory>>);
-
 // spec: WINE-GFX-10
 #[test]
-fn window_pixels_are_in_reach_while_a_call_has_the_process_memory() {
+fn window_pixels_are_in_reach_directly_on_vm64() {
     let mut world = World::new();
     let at = world.data;
-    let copy = |world: &mut World| {
-        crate::guest::with_pixels(&mut env(&mut world.services), |_, _, memory| {
-            memory.writable_wide(at, 6)?;
-            memory.write_wide(at, b"pixels")?;
-            memory.copy_wide(at, PIXELS.into(), 6)?;
-            Ok(memory.read_wide(PIXELS.into(), 6)?.into_owned())
-        })
-    };
-    assert_eq!(copy(&mut world).unwrap_err(), NOT_LENT);
-
-    let memory = std::mem::replace(&mut world.guest.vm.memory, SparseMemory::new(0));
-    let held = Rc::new(RefCell::new(memory));
-    world.services.ext.insert(Held(held.clone()));
-    let provider = world.services.ext.get_mut::<Provider>();
-    provider.caller = |ext| Some(ext.get::<Held>().0.clone());
-    assert_eq!(copy(&mut world).unwrap(), b"pixels");
-    let mut bytes = [0; 6];
-    held.borrow().read(at, &mut bytes).unwrap();
-    assert_eq!(&bytes, b"pixels");
+    let dst = world.data + 0x100;
+    let bytes = with_pixels(&mut world.guest.vm, &mut world.ext, 0, |_, _, memory| {
+        memory.writable_wide(at, 6)?;
+        memory.write_wide(at, b"pixels")?;
+        memory.copy_wide(at, dst, 6)?;
+        Ok(memory.read_wide(dst, 6)?.into_owned())
+    })
+    .unwrap();
+    assert_eq!(bytes, b"pixels");
+    let mut check = [0; 6];
+    world.guest.vm.memory.read(at, &mut check).unwrap();
+    assert_eq!(&check, b"pixels");
 }
 
 // spec: WINE-UI-7 WINE-UI-9 WINE-UI-10
@@ -828,7 +809,7 @@ fn an_amd64_dialog_and_menu_reach_the_host() {
         let place = [hwnd, 0, 0, 0x40, rects, 0];
         assert_eq!(world.driver(table, "WindowPosChanged", &place), 0);
     }
-    let ext = &mut world.services.ext;
+    let ext = &mut world.ext;
     let set = project::dialogs(ext);
     let [shown] = &set.dialogs[..] else {
         panic!("{set:?}");
@@ -873,7 +854,7 @@ impl World {
 #[test]
 fn an_amd64_stream_plays_from_buffers_above_four_gib() {
     let mut world = World::new();
-    let mixer = world.services.ext.get::<AudioControl>().clone();
+    let mixer = world.ext.get::<AudioControl>().clone();
     let mut reader = mixer.stream().device_reader(44100, 2).unwrap();
     let (args, out) = (world.data, world.data + 0x200);
 
@@ -947,8 +928,8 @@ fn an_amd64_stream_plays_from_buffers_above_four_gib() {
         reader.read(&mut heard, 0);
         let close = |level: &&f32| (**level - 0.25).abs() < 0.005;
         assert!(heard.iter().filter(close).count() >= 800, "{tag}/{bits}");
-        let now = world.services.sys.clock.now_us();
-        world.services.sys.clock.advance_to(now + 10_000);
+        let now = world.services.clock.now_us();
+        world.services.clock.advance_to(now + 10_000);
         // get_current_padding { stream, result, padding }.
         world.write_fields(args, &[(0, stream), (16, out + 24)]);
         world.audio(20, args);
@@ -976,21 +957,27 @@ fn an_amd64_stream_plays_from_buffers_above_four_gib() {
         state.abi = GuestAbi::SysV64;
         world.write_u64(world.stack.top.0 - 0x208, world.returned.0);
         assert_eq!(world.guest.run(10), Stop64::HostCall(TRAP));
-        let mut env = env(&mut world.services);
-        let now = env.sys.clock.now_us();
-        let flow = handle(&mut world.guest, &mut env).unwrap();
+        let now = world.services.clock.now_us();
+        let flow = handle(&mut world.guest, &mut world.services, &mut world.ext, 0).unwrap();
         let until = |flow: Flow| match flow {
             Flow::Block { wait, .. } => wait,
             flow => panic!("{flow:?}"),
         };
         assert_eq!(until(flow.unwrap()), Wait::Until(now + 10_000));
-        env.sys.clock.advance_to(now + 10_000);
-        let flow = resume(&mut world.guest, &mut env, WakeReason::Timeout).unwrap();
+        world.services.clock.advance_to(now + 10_000);
+        let flow = resume(
+            &mut world.guest,
+            &mut world.services,
+            &mut world.ext,
+            0,
+            WakeReason::Timeout,
+        )
+        .unwrap();
         assert_eq!(until(flow), Wait::Until(now + 20_000));
 
         // release_stream { stream, timer_thread, result }. The timer's thread
         // has ended meanwhile.
-        abandon(&mut world.services.ext, 0);
+        abandon(&mut world.ext, 0);
         world.write_fields(args, &[(0, stream), (16, 5)]);
         world.audio(5, args);
         assert_eq!(world.u32(args + 16), 0);
@@ -1087,7 +1074,7 @@ fn a_guest_can_leave_a_drivers_call_without_returning() {
     (state.regs[7], state.regs[RSP], state.rip) = (manager, deep, update);
     state.abi = GuestAbi::SysV64;
     assert_eq!(world.guest.run(10), Stop64::HostCall(TRAP));
-    let flow = handle(&mut world.guest, &mut env(&mut world.services));
+    let flow = handle(&mut world.guest, &mut world.services, &mut world.ext, 0);
     assert_eq!(flow, Ok(Some(Flow::Run)));
     let add_gpu = FAKE + WIN32U.len() as u32;
     assert_eq!(world.guest.run(10), Stop64::HostCall(add_gpu));
@@ -1095,6 +1082,6 @@ fn a_guest_can_leave_a_drivers_call_without_returning() {
     let args = [manager, 0];
     assert_eq!(world.driver(table, "UpdateDisplayDevices", &args), 0);
     assert_eq!(world.calls().len(), MANAGER.len());
-    let wide = world.services.ext.get::<Wide>();
+    let wide = world.ext.get::<Wide>();
     assert!(wide.frames[&0].is_empty());
 }

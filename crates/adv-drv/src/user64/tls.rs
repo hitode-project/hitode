@@ -1,12 +1,11 @@
 //! Static TLS for the AMD64 desktop thread, which skips the loader but calls
 //! into user32, and so into code compiled with static TLS. As Wine's
 //! alloc_thread_tls, but from the images it has assigned an index.
-use adv_abi::{Env, Outcome};
-use adv_nt::process::Started;
+use adv_machine::{ServiceDeferred, ServiceEnv, ServiceOutcome};
 
 use crate::guest::{self, Target};
 use crate::user::loader_lock;
-use crate::win64::{Wide, modules};
+use crate::win64::modules_mem;
 
 const TEB_TLS_POINTER: u64 = 0x58;
 const PEB_PROCESS_HEAP: u64 = 0x30;
@@ -27,7 +26,7 @@ struct Template {
 
 /// The TLS directory of the module of LDR_DATA_TABLE_ENTRY `entry`, or None
 /// when the loader gave it no slot. Relocation has made its fields addresses.
-fn template(env: &Env<'_>, entry: u64) -> Result<Option<Template>, String> {
+fn template(env: &ServiceEnv<'_>, entry: u64) -> Result<Option<Template>, String> {
     let mut index = [0; 2];
     guest::read(env, entry + 0x6e, &mut index)?;
     if index != [0xff; 2] {
@@ -60,12 +59,16 @@ fn template(env: &Env<'_>, entry: u64) -> Result<Option<Template>, String> {
 /// Give the calling thread its TLS vector if it has none, then go on with
 /// `then`. The loader lock, which may be on loan from the waiting thread,
 /// keeps the slots as they are meanwhile.
-pub(crate) fn init(env: &mut Env<'_>, caller_teb: u64, then: Started) -> Outcome {
+pub(crate) fn init(
+    env: &mut ServiceEnv<'_>,
+    caller_teb: u64,
+    then: ServiceDeferred,
+) -> ServiceOutcome {
     let teb = guest::teb(env);
     match guest::read_pointer(env, teb + TEB_TLS_POINTER) {
         Ok(0) => {}
         Ok(_) => return then(env),
-        Err(error) => return Outcome::Fail(format!("desktop TLS: {error}")),
+        Err(error) => return ServiceOutcome::Fail(format!("desktop TLS: {error}")),
     }
     let ntdll = guest::module_named(env, "ntdll.dll");
     let export = |name| ntdll.and_then(|base| guest::export_at(env, base, name));
@@ -77,17 +80,19 @@ pub(crate) fn init(env: &mut Env<'_>, caller_teb: u64, then: Started) -> Outcome
         loader_lock(env),
         guest::read_pointer(env, guest::peb(env) + PEB_PROCESS_HEAP),
     ) else {
-        return Outcome::Fail("desktop TLS requires the Wine loader and process heap".into());
+        return ServiceOutcome::Fail(
+            "desktop TLS requires the Wine loader and process heap".into(),
+        );
     };
     guest::call(env, enter, [lock], move |env, status| {
         if status.value() != 0 {
-            return Outcome::Fail("cannot lock the loader for desktop TLS".into());
+            return ServiceOutcome::Fail("cannot lock the loader for desktop TLS".into());
         }
-        let done: Started =
+        let done: ServiceDeferred =
             Box::new(move |env| guest::call(env, leave, [lock], move |env, _| then(env)));
         let templates = match templates(env) {
             Ok(templates) => templates,
-            Err(error) => return Outcome::Fail(format!("desktop TLS: {error}")),
+            Err(error) => return ServiceOutcome::Fail(format!("desktop TLS: {error}")),
         };
         let used = templates.iter().map(|tls| tls.slot + 1).max().unwrap_or(0);
         // When the loader runs out of slots it copies as many as it had from
@@ -96,16 +101,17 @@ pub(crate) fn init(env: &mut Env<'_>, caller_teb: u64, then: Started) -> Outcome
         if caller == 0 {
             return vector(env, (heap, allocate), 0, used, templates, done);
         }
-        guest::call(env, measure, [heap, 0, caller], move |env, _| {
-            let size = env.ext.get::<Wide>().result;
+        guest::call(env, measure, [heap, 0, caller], move |env, result| {
+            let size = guest::returned(env, result);
             vector(env, (heap, allocate), size, used, templates, done)
         })
     })
 }
 
-fn templates(env: &Env<'_>) -> Result<Vec<Template>, String> {
-    let memory = &env.ext.get::<Wide>().vm()?.memory;
-    modules(memory, guest::peb(env))
+fn templates(env: &ServiceEnv<'_>) -> Result<Vec<Template>, String> {
+    let entries: Vec<u64> = modules_mem(env.mem(), guest::peb(env)).collect();
+    entries
+        .into_iter()
         .filter_map(|entry| template(env, entry).transpose())
         .collect()
 }
@@ -114,13 +120,13 @@ fn templates(env: &Env<'_>) -> Result<Vec<Template>, String> {
 /// thread's or enough for `used` slots, and then the blocks. Wine may free or
 /// replace each, so they come from the process heap.
 fn vector(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     (heap, allocate): (u64, Target),
     size: u64,
     used: u64,
     templates: Vec<Template>,
-    done: Started,
-) -> Outcome {
+    done: ServiceDeferred,
+) -> ServiceOutcome {
     // RtlSizeHeap answers -1 for memory that is not the heap's.
     let slots = if (used * 8..=MAX_SLOTS * 8).contains(&size) && size >= 8 {
         size / 8
@@ -132,7 +138,7 @@ fn vector(
         let vector = guest::returned(env, block);
         let at = guest::teb(env) + TEB_TLS_POINTER;
         if vector == 0 || guest::write_pointer(env, at, vector).is_err() {
-            return Outcome::Fail("cannot initialize desktop TLS vector".into());
+            return ServiceOutcome::Fail("cannot initialize desktop TLS vector".into());
         }
         let blocks = templates.into_iter();
         populate(env, blocks, vector, (heap, allocate), done)
@@ -140,12 +146,12 @@ fn vector(
 }
 
 fn populate(
-    env: &mut Env<'_>,
+    env: &mut ServiceEnv<'_>,
     mut templates: std::vec::IntoIter<Template>,
     vector: u64,
     (heap, allocate): (u64, Target),
-    done: Started,
-) -> Outcome {
+    done: ServiceDeferred,
+) -> ServiceOutcome {
     let Some(tls) = templates.find(|tls| tls.total != 0) else {
         return done(env);
     };
@@ -159,7 +165,7 @@ fn populate(
             guest::write_pointer(env, vector + 8 * tls.slot, block)
         })();
         if block == 0 || filled.is_err() {
-            return Outcome::Fail("cannot initialize desktop TLS block".into());
+            return ServiceOutcome::Fail("cannot initialize desktop TLS block".into());
         }
         populate(env, templates, vector, (heap, allocate), done)
     })

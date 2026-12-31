@@ -328,8 +328,8 @@ impl Env<'_> {
 
     /// Run `f` with an architecture-neutral [`ServiceEnv`] view of this Win32 environment.
     pub fn with_service_env<R>(&mut self, f: impl FnOnce(&mut ServiceEnv<'_>) -> R) -> R {
-        let mut vm = Vm32::new(&mut self.sys.vm, self.cpu);
         let result = {
+            let mut vm = Vm32::new(&mut self.sys.vm, self.cpu);
             let mut senv = ServiceEnv {
                 context: self.context,
                 vm: &mut vm,
@@ -339,7 +339,10 @@ impl Env<'_> {
             };
             f(&mut senv)
         };
-        drop(vm);
+        let frames = std::mem::take(&mut self.sys.services.pending_frame_completions);
+        for _ in 0..frames {
+            self.sys.complete_frame();
+        }
         if std::mem::take(&mut self.sys.services.service_poll_work) {
             self.sys.poll_work();
         }

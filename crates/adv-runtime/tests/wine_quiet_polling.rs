@@ -209,7 +209,8 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
     let flushed = session
         .machine
         .visit_context(None, |env| {
-            let mut memory = (env.ext.get::<adv_drv::Provider>().memory)(env.cpu);
+            let mut mem = adv_cpu::Guest32::new(env.cpu);
+            let mut memory = adv_drv::surface_memory(&mut mem);
             let store = env.ext.get_mut::<SurfaceStore>();
             store.set_frame_mailbox(tx, wake.clone());
             let id = store.primary(&mut memory).unwrap();

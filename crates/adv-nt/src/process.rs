@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use adv_cpu::backend::{ArchitecturalState, Backend, Guest, GuestExt, MemFault};
-use adv_cpu::{PROCESSOR_MASK, PROCESSORS};
+use adv_cpu::{GuestMem, GuestMemExt, PROCESSOR_MASK, PROCESSORS};
 use adv_machine::layout::{DEFAULT_STACK, PAGE, teb};
 use adv_machine::{CtxId, Env, Machine, Sys};
 use adv_pe::{ExportTarget, Pe, PeError};
@@ -134,6 +134,87 @@ pub fn module_base(cpu: &dyn Guest, peb: u32, name: &str) -> Option<u32> {
         entry = cpu.read_u32(entry).ok()?;
     }
     fallback
+}
+
+/// Architecture-neutral 32-bit [`module_base`] over [`GuestMem`].
+pub fn module_base_mem(mem: &dyn GuestMem, peb: u32, name: &str) -> Option<u32> {
+    let head = mem
+        .read_u32(u64::from(peb) + u64::from(peb::LDR))
+        .ok()?
+        .checked_add(ldr::IN_LOAD_ORDER)?;
+    let mut entry = mem.read_u32(u64::from(head)).ok()?;
+    let mut fallback = None;
+    for _ in 0..65536 {
+        if entry == head {
+            break;
+        }
+        if read_unicode_string_mem(mem, entry.checked_add(ldr::BASE_DLL_NAME)?)?
+            .eq_ignore_ascii_case(name)
+        {
+            let base = mem
+                .read_u32(u64::from(entry.checked_add(ldr::DLL_BASE)?))
+                .ok()?;
+            if read_unicode_string_mem(mem, entry.checked_add(ldr::FULL_DLL_NAME)?)
+                .is_some_and(|full| is_system_module_path(&full, name))
+            {
+                return Some(base);
+            }
+            fallback.get_or_insert(base);
+        }
+        entry = mem.read_u32(u64::from(entry)).ok()?;
+    }
+    fallback
+}
+
+/// Architecture-neutral 32-bit [`module_export`] over [`GuestMem`].
+pub fn module_export_mem(mem: &dyn GuestMem, base: u32, name: &str) -> Option<u32> {
+    let nt = base.checked_add(mem.read_u32(u64::from(base) + 0x3c).ok()?)?;
+    let (rva, size) = (
+        mem.read_u32(u64::from(nt) + 0x78).ok()?,
+        mem.read_u32(u64::from(nt) + 0x7c).ok()?,
+    );
+    let directory = base.checked_add(rva)?;
+    let count = mem.read_u32(u64::from(directory) + 0x18).ok()?;
+    let [functions, names, ordinals] = [0x1c, 0x20, 0x24].map(|at| {
+        mem.read_u32(u64::from(directory) + at)
+            .map_or(0, |rva| base.wrapping_add(rva))
+    });
+    let mut wanted = name.as_bytes().to_vec();
+    wanted.push(0);
+    let mut text = vec![0; wanted.len()];
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let index = low + (high - low) / 2;
+        let name_rva = mem.read_u32(u64::from(names) + 4 * u64::from(index)).ok()?;
+        mem.read(u64::from(base) + u64::from(name_rva), &mut text)
+            .ok()?;
+        match text.as_slice().cmp(&wanted) {
+            std::cmp::Ordering::Less => low = index + 1,
+            std::cmp::Ordering::Greater => high = index,
+            std::cmp::Ordering::Equal => {
+                let ordinal = u32::from(
+                    mem.read_u16(u64::from(ordinals) + 2 * u64::from(index))
+                        .ok()?,
+                );
+                let target = mem
+                    .read_u32(u64::from(functions) + 4 * u64::from(ordinal))
+                    .ok()?;
+                return (!(rva..rva.checked_add(size)?).contains(&target))
+                    .then_some(base.wrapping_add(target));
+            }
+        }
+    }
+    None
+}
+
+fn read_unicode_string_mem(mem: &dyn GuestMem, at: u32) -> Option<String> {
+    let length = usize::from(mem.read_u16(u64::from(at)).ok()?);
+    let buffer = mem.read_u32(u64::from(at) + 4).ok()?;
+    let mut bytes = vec![0; length];
+    mem.read(u64::from(buffer), &mut bytes).ok()?;
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// A PE image in Wine's loader-owned load-order list.

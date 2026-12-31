@@ -497,8 +497,12 @@ impl Host {
             .ext
             .insert(super::super::dc64::Dcs::new(process.peb.0));
         let provider = *services.ext.get::<adv_drv::Provider>();
-        let drivers =
-            adv_drv::win64::install(&mut machine, &mut service_env(&mut services, 0), provider)?;
+        let drivers = adv_drv::win64::install(
+            &mut machine,
+            &mut services.sys.services,
+            &mut services.ext,
+            provider,
+        )?;
         process.name_unix_table(drivers.audio.name(), drivers.audio_table);
         process.name_unix_table(super::super::bcrypt::MODULE, fronts64::BCRYPT_UNIXLIB);
         let images = [drivers.user, drivers.audio].into_iter();
