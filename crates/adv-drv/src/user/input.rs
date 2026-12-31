@@ -11,8 +11,8 @@ use adv_abi::{Conv, Env, Outcome, Registry};
 use adv_machine::{CtxId, Ext};
 use adv_nt::{protocol::SetQueueFdRequest, server};
 
-use super::{MODULE, win32u, window};
-use crate::{free_slot, slot, write_words};
+use super::{MODULE, window};
+use crate::guest::{self, Field, free_slot, slot, win32u, write_words};
 
 const QS_KEY: u32 = 1;
 const QS_MOUSEMOVE: u32 = 2;
@@ -20,6 +20,9 @@ const QS_MOUSEBUTTON: u32 = 4;
 const QS_ALLINPUT: u32 = 0x1cff;
 /// NtUserCallHwndParam_SendHardwareInput from Wine's ntuser.h.
 const SEND_HARDWARE_INPUT: u32 = 26;
+
+/// `sizeof(INPUT)`, for i386 and AMD64.
+const INPUT: (u32, u32) = (28, 40);
 
 /// A graphics front (Direct3D 9, DirectDraw, DXGI) presenting a top-level window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +43,7 @@ pub(super) struct FrontSurface {
 /// last completed presentation, and the active graphics fronts by top-level
 /// window. Geometry callbacks take shared extensions.
 #[derive(Default)]
-pub(super) struct Presentation {
+pub(crate) struct Presentation {
     candidate: Cell<Option<Frame>>,
     last: Cell<Option<Frame>>,
     fronts: RefCell<HashMap<u32, FrontSurface>>,
@@ -642,8 +645,8 @@ pub fn post_queued(
     Ok(true)
 }
 
-fn process(env: &mut Env<'_>) -> Outcome {
-    let mask = env.arg(0);
+pub(super) fn process(env: &mut Env<'_>) -> Outcome {
+    let mask = guest::arg(env, 0) as u32;
     let queue = env.ext.get_or_default::<Queues>().0.get_mut(&env.context);
     let Some(queue) = queue else {
         return Outcome::Return(0);
@@ -655,13 +658,37 @@ fn process(env: &mut Env<'_>) -> Outcome {
     next(env, mask)
 }
 
+/// The i386 INPUT `words` at `at` in the process's own layout, then what
+/// NtUserSendHardwareInput's inline wrapper passes with it:
+/// send_hardware_input_params { flags, input, lparam }.
+fn write_input(env: &mut Env<'_>, at: u64, words: &[u32; 7]) -> Result<(), String> {
+    if guest::wide(env.ext) {
+        // The union is 8-byte aligned. No event carries dwExtraInfo, which
+        // also ends a mouse event later.
+        write_words(env, at, &[words[0], 0])?;
+        write_words(env, at + 8, &words[1..6])?;
+        write_words(env, at + 28, &[0; 3])?;
+    } else {
+        write_words(env, at, words)?;
+    }
+    let (size, input, lparam) = guest::pick(env.ext, (INPUT.0, 4, 8), (INPUT.1, 8, 16));
+    guest::write_fields(
+        env,
+        at + u64::from(size),
+        &[
+            (0, Field::Word(0)),
+            (input, Field::Pointer(at)),
+            (lparam, Field::Pointer(0)),
+        ],
+    )
+}
+
 fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
     let queue = env.ext.get_mut::<Queues>().0.get_mut(&env.context).unwrap();
     let Some(index) = queue.events.iter().position(|event| event.wanted(mask)) else {
         queue.processing = false;
         return Outcome::Return(u32::from(mask == QS_ALLINPUT && queue.events.is_empty()));
     };
-    env.sys.poll_work();
     let event = queue.events.remove(index).unwrap();
     queue.changed(&event, false);
     if queue.events.is_empty()
@@ -669,6 +696,7 @@ fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
     {
         return Outcome::Fail(error.to_string());
     }
+    guest::poll_work(env);
     let input = match event {
         Event::Input(input) => input,
         Event::Job(job) => return job(env, Box::new(move |env| next(env, mask))),
@@ -681,17 +709,14 @@ fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
         Ok(scratch) => scratch,
         Err(error) => return Outcome::Fail(error),
     };
-    // NtUserSendHardwareInput's inline wrapper uses these three words:
-    // send_hardware_input_params { flags, input, lparam }.
-    if let Err(error) = write_words(env, scratch, &input.words)
-        .and_then(|()| write_words(env, scratch + 28, &[0, scratch, 0]))
-    {
+    if let Err(error) = write_input(env, scratch.into(), &input.words) {
         return Outcome::Fail(error);
     }
-    Outcome::call_aligned(
+    let params = scratch + guest::pick(env.ext, INPUT.0, INPUT.1);
+    guest::call(
         env,
         send,
-        [input.hwnd, scratch + 28, SEND_HARDWARE_INPUT],
+        [input.hwnd, params, SEND_HARDWARE_INPUT],
         move |env, _| {
             if let Some(milestones) = env.ext.try_get::<std::sync::Arc<adv_device::Milestones>>() {
                 milestones.input.get_or_init(|| milestones.elapsed_ms());
@@ -700,6 +725,21 @@ fn next(env: &mut Env<'_>, mask: u32) -> Outcome {
             next(env, mask)
         },
     )
+}
+
+/// Give `context` a queue without a server to tell of it.
+#[cfg(test)]
+pub(crate) fn open_queue(ext: &mut Ext, context: CtxId) {
+    let (read, write) = std::io::pipe().unwrap();
+    let queue = Queue {
+        read,
+        write,
+        events: VecDeque::new(),
+        processing: false,
+        pending: Rc::new(Cell::new(0)),
+        counts: [0; 4],
+    };
+    ext.get_or_default::<Queues>().0.insert(context, queue);
 }
 
 #[cfg(test)]
@@ -713,18 +753,7 @@ mod tests {
 
         let mut ext = Ext::default();
         ext.insert(Presentation::default());
-        let (read, write) = std::io::pipe().unwrap();
-        ext.get_or_default::<Queues>().0.insert(
-            1,
-            Queue {
-                read,
-                write,
-                events: VecDeque::new(),
-                processing: false,
-                pending: Rc::new(Cell::new(0)),
-                counts: [0; 4],
-            },
-        );
+        open_queue(&mut ext, 1);
         // The child last heard its screen origin before its parent moved.
         let windows = &mut ext.get_or_default::<Windows>().0;
         windows.insert(
@@ -786,18 +815,7 @@ mod tests {
         let mut ext = Ext::default();
         ext.insert(Presentation::default());
         assert!(project::close(&mut ext));
-        let (read, write) = std::io::pipe().unwrap();
-        ext.get_or_default::<Queues>().0.insert(
-            1,
-            Queue {
-                read,
-                write,
-                events: VecDeque::new(),
-                processing: false,
-                pending: Rc::new(Cell::new(0)),
-                counts: [0; 4],
-            },
-        );
+        open_queue(&mut ext, 1);
         ext.get_or_default::<Windows>().0.insert(
             2,
             Window {

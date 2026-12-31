@@ -2,10 +2,12 @@
 //! 2560x1440 desktop, with the bounded mode list the old stack's DirectDraw
 //! offers. Fronts change what is presented; the desktop never changes.
 use adv_abi::{Conv, Env, Outcome, Registry};
-use adv_cpu::backend::{GuestExt, Prot};
+use adv_cpu::backend::Prot;
 use adv_machine::layout::PAGE;
 
 use super::MODULE;
+use crate::guest::{self, Target};
+use crate::win64::Abi;
 
 /// The desktop's size. A high-density host screen shows a 1920x1080 client at one
 /// device pixel per game pixel, so the desktop leaves room for it and its frame:
@@ -48,14 +50,14 @@ const CURRENT: u32 = 64;
 const MODES: u32 = CURRENT + DEVMODE;
 
 /// The guest page that describes the display.
-struct Display(u32);
+struct Display(u64);
 
 pub(super) fn register(registry: &mut Registry) {
     registry.add(
         MODULE,
         "UpdateDisplayDevices",
         Conv::Cdecl { argc: 2 },
-        update_display_devices,
+        update,
     );
 }
 
@@ -89,6 +91,25 @@ pub(super) fn install(
         .vm
         .alloc(&mut machine.cpu, PAGE, Prot::RW)
         .map_err(|e| e.to_string())?;
+    machine
+        .cpu
+        .write(page, &contents())
+        .map_err(|e| e.to_string())?;
+    machine.ext.insert(Display(page.into()));
+    Ok(())
+}
+
+/// [`install`] for the process [`crate::win64`] serves.
+pub(crate) fn install_wide(env: &mut Env<'_>) -> Result<(), String> {
+    let page = guest::alloc(env, PAGE)?;
+    guest::write(env, page, &contents())?;
+    env.ext.insert(Display(page));
+    Ok(())
+}
+
+/// The page both widths share: AMD64's `struct gdi_monitor` ends where the
+/// current mode starts, and leaves its EDID empty.
+fn contents() -> Vec<u8> {
     let mut bytes = vec![0u8; PAGE as usize];
     bytes[NAME as usize..NAME as usize + 8].copy_from_slice(b"Default\0");
     let (width, height) = DESKTOP;
@@ -107,38 +128,44 @@ pub(super) fn install(
         let at = (MODES + DEVMODE * index as u32) as usize;
         bytes[at..at + DEVMODE as usize].copy_from_slice(&mode);
     }
-    machine.cpu.write(page, &bytes).map_err(|e| e.to_string())?;
-    machine.ext.insert(Display(page));
-    Ok(())
+    bytes
 }
 
 /// The virtual screen's rectangle, in guest memory.
-pub(super) fn screen(env: &Env<'_>) -> u32 {
+pub(super) fn screen(env: &Env<'_>) -> u64 {
     // The monitor's rectangle comes first in `struct gdi_monitor`.
-    env.ext.get::<Display>().0 + MONITOR
+    env.ext.get::<Display>().0 + u64::from(MONITOR)
 }
 
 /// UpdateDisplayDevices(*manager, param): the adapter, its source, the
 /// monitor and the modes, through the manager's callbacks.
-fn update_display_devices(env: &mut Env<'_>) -> Outcome {
-    let (manager, param) = (env.arg(0), env.arg(1));
+pub(super) fn update(env: &mut Env<'_>) -> Outcome {
+    let (manager, param) = (guest::arg(env, 0), guest::arg(env, 1));
     let page = env.ext.get::<Display>().0;
+    let part = move |offset: u32| page + u64::from(offset);
+    let pointer = guest::pick(env.ext, 4, 8);
     let callbacks = (0..4)
-        .map(|index| env.cpu.read_u32(manager + 4 * index))
+        .map(|index| {
+            let address = guest::read_pointer(env, manager + pointer * index)?;
+            Ok(Target {
+                address,
+                abi: Abi::Unix,
+            })
+        })
         .collect();
-    let Ok::<Vec<u32>, _>(callbacks) = callbacks else {
+    let Ok::<Vec<_>, String>(callbacks) = callbacks else {
         return Outcome::Fail(format!("{MODULE}: unreadable device manager"));
     };
     let &[add_gpu, add_source, add_monitor, add_modes] = callbacks.as_slice() else {
         unreachable!()
     };
-    let count = (SIZES.len() * DEPTHS.len()) as u32;
-    Outcome::call_aligned(env, add_gpu, [0, page + PCI_ID, 0, param], move |env, _| {
-        let source = [page + NAME, SOURCE_FLAGS, DPI, param];
-        Outcome::call_aligned(env, add_source, source, move |env, _| {
-            Outcome::call_aligned(env, add_monitor, [page + MONITOR, param], move |env, _| {
-                let modes = [page + CURRENT, count, page + MODES, param];
-                Outcome::call_aligned(env, add_modes, modes, |_, _| Outcome::Return(0))
+    let count = (SIZES.len() * DEPTHS.len()) as u64;
+    guest::call(env, add_gpu, [0, part(PCI_ID), 0, param], move |env, _| {
+        let source = [part(NAME), SOURCE_FLAGS.into(), DPI.into(), param];
+        guest::call(env, add_source, source, move |env, _| {
+            guest::call(env, add_monitor, [part(MONITOR), param], move |env, _| {
+                let modes = [part(CURRENT), count, part(MODES), param];
+                guest::call(env, add_modes, modes, |_, _| Outcome::Return(0))
             })
         })
     })
