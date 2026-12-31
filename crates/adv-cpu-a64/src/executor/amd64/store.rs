@@ -18,7 +18,7 @@ use adv_cpu_core::{
     amd64::{Amd64State, LegacyValue, SimdValue, SparseMemory},
     fault_recovery,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
 const DOMAIN: usize = 128 << 20;
@@ -52,7 +52,19 @@ struct Patch {
     call: bool,
 }
 
-fn append(cache: &mut CodeCache, sites: &mut Vec<Site>, unit: &tier1::Unit) -> Option<usize> {
+fn redirect_soft(cache: &mut CodeCache, site: Site) {
+    cache.patch(
+        cache.base() + site.offset,
+        a::b((site.resume - site.offset) as i32),
+    );
+}
+
+fn append(
+    cache: &mut CodeCache,
+    sites: &mut Vec<Site>,
+    soft: &FxHashSet<u64>,
+    unit: &tier1::Unit,
+) -> Option<usize> {
     if !cache.ensure_in_domain(unit.words.len() * 4, DOMAIN) {
         return None;
     }
@@ -61,6 +73,9 @@ fn append(cache: &mut CodeCache, sites: &mut Vec<Site>, unit: &tier1::Unit) -> O
     sites.extend(unit.sites.iter().copied().map(|mut s| {
         s.offset += start;
         s.resume += start;
+        if s.tlb_rip.is_some_and(|rip| soft.contains(&rip)) {
+            redirect_soft(cache, s);
+        }
         s
     }));
     Some(root)
@@ -113,6 +128,7 @@ pub(super) struct Store {
     prefixes: FxHashMap<(u64, u64), usize>,
     incoming: FxHashMap<u64, Vec<Patch>>,
     sites: Vec<Site>,
+    soft: FxHashSet<u64>,
     counters: Vec<u32>,
     ibt: Vec<Target>,
     fibers: Vec<Fiber>,
@@ -120,6 +136,10 @@ pub(super) struct Store {
     pub completed: bool,
     #[cfg(test)]
     pub exact_values: usize,
+    #[cfg(test)]
+    pub faults: usize,
+    #[cfg(test)]
+    pub rep_blocks: u64,
 }
 
 impl Store {
@@ -148,6 +168,7 @@ impl Store {
         self.legacy.clear();
         self.incoming.clear();
         self.sites.clear();
+        self.soft.clear();
         for f in &mut self.fibers {
             *f = Fiber::new(f.bounds.clone())
         }
@@ -195,7 +216,7 @@ impl Store {
                 continue;
             }
             let cache = self.cache.as_mut().unwrap();
-            let Some(root) = append(cache, &mut self.sites, &result.unit) else {
+            let Some(root) = append(cache, &mut self.sites, &self.soft, &result.unit) else {
                 self.clear();
                 continue;
             };
@@ -274,7 +295,7 @@ impl Store {
             calls,
         );
         let cache = self.cache.as_mut()?;
-        let Some(root) = append(cache, &mut self.sites, &unit) else {
+        let Some(root) = append(cache, &mut self.sites, &self.soft, &unit) else {
             self.clear();
             self.place(memory, state, checked, u64::MAX)?;
             if prefix {
@@ -460,6 +481,9 @@ impl Store {
             base: self.cache.as_ref().unwrap().base(),
             runtime: pointer as usize,
             sites: &self.sites,
+            soft: Default::default(),
+            #[cfg(test)]
+            faults: Default::default(),
         };
         let entry = self.entries.get_mut(&rip).unwrap();
         let root = if prefix {
@@ -486,6 +510,21 @@ impl Store {
                 fuel,
             )
         });
+        // Patch all recorded sites once the owner has the cache back.
+        if active.soft[0].get().is_some() {
+            let cache = self.cache.as_mut().unwrap();
+            for index in active.soft.iter().map_while(|slot| slot.get()) {
+                let site = self.sites[index];
+                self.soft.insert(site.tlb_rip.unwrap());
+                redirect_soft(cache, site);
+            }
+            cache.sync();
+        }
+        #[cfg(test)]
+        {
+            self.faults += active.faults.get();
+            self.rep_blocks = runtime.rep_blocks;
+        }
         #[cfg(test)]
         if result & !abi::COUNTED == abi::SIMD_VALUE {
             self.exact_values += 1;

@@ -502,6 +502,76 @@ fn both_native_tiers_match_scalar_widths_flags_and_double_width_arithmetic() {
     }
 }
 
+// spec: A64-AMD64-2
+#[test]
+fn guest_store_and_full_fences_emit_inner_shareable_barriers() {
+    // sfence; mfence; nop; int3
+    let mut e = executor(&[0x0f, 0xae, 0xf8, 0x0f, 0xae, 0xf0, 0x90, 0xcc]);
+    let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+    let unit = super::tier1::compile(&trace, None, H::EMPTY, false, 0, false);
+    assert_eq!(
+        &unit.words[unit.offsets[0]..unit.offsets[2]],
+        &[0xd503_3abf, 0xd503_3bbf]
+    );
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn one_slice_redirects_all_distinct_shared_sites() {
+    // mov [rdi],rax; mov rdx,[rdi]; mov [rdi+8],rdx; jmp head
+    let mut e = executor(&[
+        0x48, 0x89, 7, 0x48, 0x8b, 0x17, 0x48, 0x89, 0x57, 8, 0xeb, 0xf4,
+    ]);
+    let shared = SP + 0x4000;
+    let view = e.memory.map_shared(shared, 4096, Prot::RW.into()).unwrap();
+    e.state.regs[7] = shared;
+    for value in [17, 42] {
+        e.state.regs[0] = value;
+        assert_eq!(e.dispatch(4), None);
+        assert_eq!(e.code.native.faults, 3);
+        assert_eq!(view.load_u8(8), value as u8);
+    }
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2
+#[test]
+fn redirected_rep_keeps_neon_blocks_on_shared_then_private_pages() {
+    for (op, streams) in [(0xab, 1), (0xa5, 2)] {
+        let mut e = executor(&[0xf3, 0x48, op, 0xcc]); // rep stosq / movsq
+        let shared = SP + 0x4000;
+        let view = e.memory.map_shared(shared, 8192, Prot::RW.into()).unwrap();
+        // Reuse the patched RIP on private pages that have no TLB entries.
+        for (src, seed) in [(shared, 17), (shared, 42), (DATA, 73)] {
+            let dst = src + 4096;
+            e.state.rip = G;
+            e.state.regs[0] = 0x0123_4567_89ab_cd00 | seed;
+            e.state.regs[1] = 512;
+            e.state.regs[6] = src;
+            e.state.regs[7] = dst;
+            let expected = if streams == 1 {
+                e.state.regs[0].to_le_bytes().repeat(512)
+            } else {
+                (0..4096).map(|i| (i + seed) as u8).collect()
+            };
+            e.memory.write(src, &expected).unwrap();
+            assert_eq!(e.dispatch(512), None);
+            assert_eq!(e.state.regs[7], dst + 4096);
+            assert_eq!(e.state.regs[1], 0);
+            // One direct fault per 64-byte block per stream on the first
+            // slice, then none. Scalar recovery would fault per qword.
+            assert_eq!(e.code.native.faults, 64 * streams);
+            assert_eq!(e.code.native.rep_blocks, 64);
+            let mut bytes = [0; 4096];
+            if src == shared {
+                view.copy_into(4096, &mut bytes);
+            } else {
+                e.memory.read(dst, &mut bytes).unwrap();
+            }
+            assert_eq!(bytes.as_slice(), expected);
+        }
+    }
+}
+
 // spec: A64-MEM-11, A64-CTL-10
 #[test]
 fn shared_store_is_visible_from_both_native_tiers() {
@@ -529,6 +599,136 @@ fn shared_store_is_visible_from_both_native_tiers() {
     assert!(!e.code.native.ready(&e.memory, G));
     e.memory.unmap(shared, 4096).unwrap();
     assert_eq!(view.load_u8(0), 42);
+}
+
+// spec: A64-AMD64-2, A64-MEM-11
+#[test]
+fn shared_tlb_through_both_ways_matches_tier0_until_revoked() {
+    // mov [rdi],rax; mov rdx,[rdi]; add rdi,8; jmp head
+    let code = [
+        0x48, 0x89, 7, 0x48, 0x8b, 0x17, 0x48, 0x83, 0xc7, 8, 0xeb, 0xf4,
+    ];
+    for base in [SP + 0x4000, 0x7fff_1234_0000] {
+        let mut e = executor(&code);
+        let mut oracle = executor(&code);
+        let at = base + 4096 + 24;
+        let map = |cpu: &mut Amd64Executor| {
+            let view = cpu.memory.map_shared(base, 8192, Prot::RWX.into()).unwrap();
+            // Put the second shared page in way one. A checked call would
+            // refill it and displace the other tag from way zero.
+            cpu.memory
+                .map_zeroed(base + 4096 + (4 << 20), 4096, Prot::RW.into())
+                .unwrap();
+            cpu.state.regs[7] = at;
+            view
+        };
+        let view = map(&mut e);
+        map(&mut oracle);
+        for value in 1..=u64::from(super::tier2::HOT) + 1 {
+            e.state.regs[0] = value * 0x0102_0304_0506_0708;
+            oracle.state.regs[0] = e.state.regs[0];
+            compare_dispatch(&mut e, &mut oracle, 4, 4);
+            e.code.native.finish_compilation();
+            let mut bytes = [0; 8];
+            view.copy_into((e.state.regs[7] - base - 8) as usize, &mut bytes);
+            assert_eq!(bytes, e.state.regs[0].to_le_bytes());
+        }
+        assert!(e.code.native.optimized(G));
+        let n = (at >> 12) as usize & 1023;
+        // SAFETY: the owner is stopped and the table stays live.
+        let tlb = unsafe { &*e.memory.native_tlb() };
+        assert_eq!(tlb.read[n][1][0], at >> 12);
+        assert_eq!(tlb.write[n][1][0], at >> 12);
+        let saved = view.load_u8(4096 + 24);
+        e.state.regs[7] = at;
+        e.state.regs[0] = 0;
+        e.memory
+            .protect(base + 4096, 4096, Prot::READ.into())
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(e.dispatch(4), Some(Exit64::Fault(Fault64 {
+                kind: FaultKind64::Write(GuestVa(addr)), ..
+            })) if addr == at));
+            if e.memory.page_permissions(base).is_some() {
+                e.memory.unmap(base, 8192).unwrap();
+            }
+        }
+        drop(e);
+        assert_eq!(view.load_u8(4096 + 24), saved);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn mixed_stack_pairs_redirect_to_full_tlb_hits() {
+    if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
+        return;
+    }
+    let mut e = executor(&[
+        0x48, 0x89, 0x04, 0x24, 0x48, 0x89, 0x54, 0x24, 8, // store rax,rdx
+        0x4c, 0x8b, 0x04, 0x24, 0x4c, 0x8b, 0x4c, 0x24, 8, // load r8,r9
+        0xeb, 0xec,
+    ]);
+    e.state.regs[4] = SP - 16;
+    promote(&mut e, 5);
+    e.memory
+        .protect(SP - 8192, 4096, Default::default())
+        .unwrap();
+    e.memory.fill_tlb(SP - 16);
+    for value in [23, 42] {
+        e.state.regs[0] = value;
+        e.state.regs[2] = value + 1;
+        assert_eq!(e.dispatch(5), None);
+        assert_eq!(e.state.rip, G);
+        assert_eq!(&e.state.regs[8..10], &[value, value + 1]);
+        assert_eq!(e.code.native.faults, 2);
+    }
+    // A cold pair must resume at the second MOV after checking only the first.
+    e.memory.protect(SP - 4096, 4096, Prot::RW.into()).unwrap();
+    e.state.regs[0] = 99;
+    e.state.regs[2] = 100;
+    assert_eq!(e.dispatch(5), None);
+    assert_eq!(e.state.rip, G + 4);
+    let mut bytes = [0; 16];
+    e.memory.read(SP - 16, &mut bytes).unwrap();
+    assert_eq!(
+        bytes.as_slice(),
+        [99u64, 43].map(u64::to_le_bytes).as_flattened()
+    );
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2
+#[test]
+fn mixed_indirect_call_target_and_return_slot_redirect_once() {
+    if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
+        return;
+    }
+    for guard in [SP - 8192, DATA + 4096] {
+        // nop; call [rsi]; dec rcx; jnz call; int3; add edx,1; ret
+        let mut e = executor(&[
+            0x90, 0xff, 0x16, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xcc, 0x83, 0xc2, 1, 0xc3,
+        ]);
+        e.state.regs[1] = 32;
+        e.state.regs[6] = DATA;
+        e.memory.write(DATA, &(G + 9).to_le_bytes()).unwrap();
+        for rip in [G + 9, G + 3, G + 1] {
+            assert_eq!(e.dispatch(32), None);
+            assert_eq!(e.state.rip, rip);
+        }
+        e.memory.protect(guard, 4096, Default::default()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(e.dispatch(20), None);
+        }
+        let faults = e.code.native.faults;
+        assert!(faults > 0);
+        let previous = e.state.regs[2];
+        for _ in 0..3 {
+            assert_eq!(e.dispatch(20), None);
+        }
+        assert!(e.state.regs[2] > previous);
+        assert_eq!(e.code.native.faults, faults);
+        assert_eq!(e.interpreter_fallbacks(), 0);
+    }
 }
 
 // spec: A64-MEM-5, A64-MEM-7, A64-AMD64-3
@@ -1304,7 +1504,7 @@ fn check_map(
         }
     };
     for profile in profiles() {
-        // Exercise both the checked aperture alias and private sparse pages.
+        // Exercise both the protected aperture and private sparse pages.
         let mut e = make(if profile == H::EMPTY {
             1 << 16
         } else {
@@ -1340,6 +1540,29 @@ const MAP: &[u8] = &[
     0x48, 0x83, 0xc6, 4, 0x48, 0x83, 0xc2, 4, 0x48, 0x83, 0xc7, 4, 0x48, 0xff,
     0xc9, // dec rcx
 ];
+
+// spec: A64-AMD64-2, A64-AMD64-5
+#[test]
+fn shared_site_can_later_offload_a_private_stream() {
+    // xor dword [rdi+rax*4],5a5a5a5ah; inc eax; cmp eax,ebx; jb head
+    let code = [
+        0x81, 0x34, 0x87, 0x5a, 0x5a, 0x5a, 0x5a, 0xff, 0xc0, 0x39, 0xd8, 0x72, 0xf3, 0xcc,
+    ];
+    let mut e = stream_executor(&code, 1 << 20, 80);
+    e.memory.unmap(OUTPUT, 4096).unwrap();
+    let shared = e.memory.map_shared(OUTPUT, 4096, Prot::RW.into()).unwrap();
+    promote(&mut e, 4);
+    assert_eq!(shared.load_u8(0), 0x5a);
+    e.memory.unmap(OUTPUT, 4096).unwrap();
+    e.memory.map_zeroed(OUTPUT, 4096, Prot::RW.into()).unwrap();
+    e.state.regs[0] = 0;
+    assert_eq!(e.dispatch(4 * MAP_LEN), None);
+    assert_eq!(e.offloaded_iterations(), MAP_LEN);
+    let mut bytes = [0; 4096];
+    e.memory.read(OUTPUT, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x5a; 4096]);
+    assert_eq!(shared.load_u8(0), 0x5a);
+}
 
 // spec: A64-AMD64-5
 #[test]

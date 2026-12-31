@@ -1,5 +1,5 @@
 //! The memory commit precedes all register and flag effects of a locked op.
-//! Private memory has a single writer. Shared pages use checked word atomics.
+//! Private memory has a single writer. Sparse locked stores use checked word atomics.
 use super::{
     abi::{EA, FLAGS, PTR, imm, pinned, r},
     lower::Lower,

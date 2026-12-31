@@ -76,6 +76,8 @@ pub(super) struct Runtime {
     pub gs_base: u64,
     pub fs_base: u64,
     ibt: *const Target,
+    #[cfg(test)]
+    pub rep_blocks: u64,
 }
 impl Runtime {
     pub fn slice(
@@ -97,6 +99,8 @@ impl Runtime {
             gs_base: state.gs_base,
             fs_base: state.fs_base,
             ibt: std::ptr::null(),
+            #[cfg(test)]
+            rep_blocks: 0,
         }
     }
 }
@@ -288,6 +292,7 @@ impl CallLoop {
             l.a.b_cond(Cond::Ls, fallback);
             l.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
             l.access(a::ldr(X, NEXT, PTR, 0), 8);
+            l.sites.last_mut().unwrap().tlb_rip = Some(call.ip());
         } else {
             l.read(gpr(call.op0_register()), NEXT);
         }
@@ -310,6 +315,7 @@ impl CallLoop {
         // A successful aligned store through the protected view also
         // guarantees readability. A fault retries the ordinary CALL.
         l.access(a::str(X, r(0), PTR, 0), 8);
+        l.sites.last_mut().unwrap().tlb_rip = Some(call.ip());
         imm(&mut l.a, r(0), u64::from(count));
         l.a.emit_all(&[
             a::mov(size, r(1), ctr),

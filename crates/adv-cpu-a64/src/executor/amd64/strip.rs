@@ -427,7 +427,7 @@ impl Strip {
             }
         }
         // SAFETY: all accesses are naturally aligned inside the granted
-        // spans. Execution is serial and leaves the alias before returning.
+        // spans. Execution is serial and ends before releasing the view.
         unsafe {
             memory.with_native_lease(&grants, |base, tlb| {
                 let features = if self.packed_fp { H::AFP } else { H::EMPTY };

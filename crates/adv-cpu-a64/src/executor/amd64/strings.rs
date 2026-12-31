@@ -130,11 +130,11 @@ impl Lower<'_> {
         self.a.bind(done);
     }
 
-    // Both pairs stay on one guest page. An inaccessible direct mapping
-    // lands at the first uncommitted scalar element with RCX and fuel intact.
+    // Both pairs stay on one guest page. Recovery keeps RCX and fuel
+    // intact until the entire block succeeds.
     fn bulk_page(&mut self, write: bool, copy: bool, scalar: Label, crossing: Label) {
         let sparse = self.a.label();
-        let ready = self.a.label();
+        let done = self.a.label();
         self.a.emit_all(&[
             a::mov(X, EA, pinned(if write { 7 } else { 6 })),
             a::and_imm(X, r(6), EA, 4095),
@@ -143,26 +143,40 @@ impl Lower<'_> {
         self.a.b_cond(Cond::Hi, crossing);
         self.aperture(sparse);
         self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
-        self.a.b(ready);
-        self.a.bind(sparse);
-        self.sparse_pointer(write, scalar);
-        self.a.bind(ready);
         let pair = if write { a::stp_v } else { a::ldp_v };
         let vector = |n| VReg::new(if copy { n } else { 0 });
-        for n in [0, 2] {
-            self.access(
-                pair(
-                    Q,
-                    Index::Offset,
-                    vector(n),
-                    vector(n + 1),
-                    PTR,
-                    i32::from(n) * 16,
-                ),
-                64,
-            );
+        let words = [0, 2].map(|n| {
+            pair(
+                Q,
+                Index::Offset,
+                vector(n),
+                vector(n + 1),
+                PTR,
+                i32::from(n) * 16,
+            )
+        });
+        for word in words {
+            self.access(word, 64);
+            let site = self.sites.last_mut().unwrap();
+            site.checked = Some(sparse);
+            site.tlb_rip = Some(self.rip);
+        }
+        self.a.b(done);
+        self.a.bind(sparse);
+        let retry = self.a.label();
+        self.sparse_pointer(write, retry);
+        self.a.emit_all(&words);
+        self.a.b(done);
+        // A patched site can later see a private page with no TLB entry.
+        // Retry directly once, without branching back to the patched site.
+        self.a.bind(retry);
+        self.aperture(scalar);
+        self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+        for word in words {
+            self.access(word, 64);
             self.sites.last_mut().unwrap().checked = Some(scalar);
         }
+        self.a.bind(done);
     }
 
     fn bulk(&mut self, copy: bool, bytes: u32, done: Label, exhausted: Label) -> Label {
@@ -198,6 +212,15 @@ impl Lower<'_> {
             self.bulk_page(false, true, scalar, crossing);
         }
         self.bulk_page(true, copy, scalar, crossing);
+        #[cfg(test)]
+        {
+            let blocks = offset_of!(Runtime, rep_blocks) as u32;
+            self.a.emit_all(&[
+                a::ldr(X, r(6), RUN, blocks),
+                a::add_imm(X, r(6), r(6), 1, false),
+                a::str(X, r(6), RUN, blocks),
+            ]);
+        }
         if copy {
             self.a.emit(a::add_imm(X, si, si, 64, false));
         }

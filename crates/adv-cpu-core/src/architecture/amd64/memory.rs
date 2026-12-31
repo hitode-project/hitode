@@ -82,14 +82,16 @@ struct NativeChunk {
 
 /// `[guest, guest + width)` translates to the direct view by subtraction.
 /// The inaccessible host granule after the view is never part of a chunk.
-/// The checked RW alias begins beyond that guard, even for guest base zero.
+/// Each committed chunk owns a separate checked RW alias.
 #[cfg(unix)]
 pub struct NativeAperture {
     guest: GuestVa,
     width: usize,
     host: NonNull<u8>,
-    guard: usize,
+    host_page: usize,
     chunks: BTreeMap<usize, NativeChunk>,
+    #[cfg(test)]
+    commits: usize,
 }
 
 #[cfg(unix)]
@@ -102,8 +104,7 @@ impl NativeAperture {
         }
         last_address(guest.0, width as u64)?;
         let len = width
-            .checked_mul(2)
-            .and_then(|size| size.checked_add(guard))
+            .checked_add(guard)
             .filter(|size| *size <= isize::MAX as usize)
             .ok_or(MemoryError::AddressOverflow)?;
         // SAFETY: a fresh, inaccessible reservation. Only chunk ranges are replaced.
@@ -129,8 +130,10 @@ impl NativeAperture {
             guest,
             width,
             host,
-            guard,
+            host_page: guard,
             chunks: BTreeMap::new(),
+            #[cfg(test)]
+            commits: 0,
         })
     }
 
@@ -140,10 +143,9 @@ impl NativeAperture {
     pub fn width(&self) -> usize {
         self.width
     }
-    /// Byte offsets within the reservation. Host addresses stay private
-    /// so writes to the checked alias always pass through the page store.
+    /// Byte offsets of the permanently inaccessible trailing host page.
     pub fn guard_offsets(&self) -> Range<usize> {
-        self.width..self.width + self.guard
+        self.width..self.width + self.host_page
     }
 
     fn host_base(&self) -> usize {
@@ -159,30 +161,29 @@ impl NativeAperture {
     fn commit(
         &mut self,
         offset: usize,
+        len: usize,
         permissions: Permissions,
     ) -> Result<NonNull<u8>, MemoryError> {
         let start = offset & !(CHUNK - 1);
         if let std::collections::btree_map::Entry::Vacant(entry) = self.chunks.entry(start) {
             let len = CHUNK.min(self.width);
-            // SAFETY: width and CHUNK are powers of two, so the two aligned
-            // ranges fit wholly in their respective views and exclude the guard.
-            let view = unsafe {
-                Reservation::new_direct_chunk(
-                    len,
-                    self.host.add(start),
-                    self.host.add(self.width + self.guard + start),
-                )
-            }
-            .map_err(|_| MemoryError::HostMapping)?;
+            // SAFETY: width and CHUNK are powers of two. The aligned
+            // chunk fits in the reserved view and excludes its guard.
+            let view = unsafe { Reservation::new_direct_chunk(len, self.host.add(start)) }
+                .map_err(|_| MemoryError::HostMapping)?;
             entry.insert(NativeChunk { view, mapped: 0 });
         }
         let chunk = self.chunks.get_mut(&start).unwrap();
         chunk
             .view
-            .commit_direct(offset - start, PAGE_SIZE, permissions.native(false))
+            .commit_direct(offset - start, len, permissions.native(false))
             .map_err(|_| MemoryError::HostMapping)?;
-        chunk.mapped += 1;
-        // SAFETY: this guest page is now live in the checked alias.
+        #[cfg(test)]
+        {
+            self.commits += 1;
+        }
+        chunk.mapped += len / PAGE_SIZE;
+        // SAFETY: the whole run is now live in the checked alias.
         Ok(unsafe { chunk.view.alias().unwrap().add(offset - start) })
     }
 
@@ -191,7 +192,7 @@ impl NativeAperture {
             let key = offset & !(CHUNK - 1);
             let chunk = self.chunks.get_mut(&key).unwrap();
             if chunk.mapped == 1 {
-                // Dropping a placed chunk restores both PROT_NONE reservations.
+                // Dropping a placed chunk restores the PROT_NONE reservation.
                 self.chunks.remove(&key);
             } else {
                 chunk
@@ -217,6 +218,34 @@ impl NativeAperture {
                 .map_err(|_| MemoryError::HostMapping)?;
         }
         Ok(())
+    }
+
+    /// Guest permissions were checked separately. Check the intersection
+    /// of permissions across each host granule touched by the grant.
+    fn host_allows(&self, range: &Range<u64>, access: Access) -> bool {
+        let access = match access {
+            Access::Read => crate::GuestAccess::Read,
+            Access::Write => crate::GuestAccess::Write,
+            Access::Execute => return false,
+        };
+        let start = range.start.saturating_sub(self.guest.0);
+        let end = range
+            .end
+            .saturating_sub(self.guest.0)
+            .min(self.width as u64);
+        let mut at = start & !(self.host_page as u64 - 1);
+        while at < end {
+            let key = at as usize & !(CHUNK - 1);
+            let view = self.chunks[&key].view.direct_fault_view().unwrap();
+            let stop = end.min((key + CHUNK) as u64);
+            while at < stop {
+                if !view.host_allows(at as usize - key, access) {
+                    return false;
+                }
+                at += self.host_page as u64;
+            }
+        }
+        true
     }
 
     pub fn classify(
@@ -246,7 +275,7 @@ impl Drop for NativeAperture {
         self.chunks.clear();
         // SAFETY: all placed views have returned their ranges.
         unsafe {
-            libc::munmap(self.host.as_ptr().cast(), self.width * 2 + self.guard);
+            libc::munmap(self.host.as_ptr().cast(), self.width + self.host_page);
         }
     }
 }
@@ -309,8 +338,8 @@ fn line_mask(offset: usize, len: usize) -> u64 {
 }
 
 /// The full 52-bit VPN leaves an impossible tag for an empty slot.
-/// The second word is the private page pointer minus its guest address.
-pub const TLB_BITS: u32 = 8;
+/// The second word is the backing pointer minus its guest address.
+pub const TLB_BITS: u32 = 10;
 const TLB_LEN: usize = 1 << TLB_BITS;
 const INVALID: [u64; 2] = [u64::MAX, 0];
 
@@ -399,13 +428,29 @@ impl GuestAddressSpace {
         })
     }
 
+    /// Prefer a zero-based direct view large enough for Win64 images.
+    /// iOS has a smaller virtual address budget. Only commits need backing.
+    #[cfg(unix)]
+    pub fn with_adaptive_aperture(max_pages: usize) -> Result<Self, MemoryError> {
+        let widths: &[u32] = if cfg!(target_os = "ios") {
+            &[33, 32, 31, 30, 28]
+        } else {
+            &[35, 34, 33, 32, 30, 28]
+        };
+        widths
+            .iter()
+            .filter_map(|&bits| 1usize.checked_shl(bits))
+            .find_map(|width| Self::with_aperture(max_pages, GuestVa(0), width).ok())
+            .ok_or(MemoryError::HostMapping)
+    }
+
     #[cfg(unix)]
     pub fn aperture(&self) -> Option<&NativeAperture> {
         self.aperture.as_ref()
     }
 
-    /// Only private sparse pages can be addressed through this table.
-    /// The exclusive native invocation bounds every cached access.
+    /// Permission-specific single-page accesses only. Each mapped page
+    /// retains its backing until both tables have revoked the pointer.
     pub fn native_tlb(&self) -> *const NativeTlb {
         &*self.tlb
     }
@@ -414,13 +459,13 @@ impl GuestAddressSpace {
         let vpn = address >> 12;
         let n = vpn as usize & (TLB_LEN - 1);
         let page = self.page_mut(address);
-        let Bytes::Private(data) = &mut page.bytes else {
-            return;
+        let ptr = match &mut page.bytes {
+            Bytes::Private(data) => data.as_mut_ptr(),
+            Bytes::Shared(storage, offset) => storage.native_ptr().wrapping_add(*offset),
+            #[cfg(unix)]
+            Bytes::Alias(ptr) => ptr.as_ptr(),
         };
-        let slot = [
-            vpn,
-            (data.as_mut_ptr() as u64).wrapping_sub(address & !PAGE_MASK),
-        ];
+        let slot = [vpn, (ptr as u64).wrapping_sub(address & !PAGE_MASK)];
         let read = page.permissions.read;
         let write = page.permissions.write && page.code_lines == 0;
         if read {
@@ -431,9 +476,8 @@ impl GuestAddressSpace {
         }
     }
 
-    /// Lend the checked aperture alias and a frozen sparse TLB to a split
-    /// native loop. Host granules can mix guest permissions, so the protected
-    /// view alone cannot guarantee a fault-free access even after validation.
+    /// Lend the direct view and frozen sparse TLB to a private native loop.
+    /// A lease has no fault recovery, so every host granule must be open.
     ///
     /// # Safety
     /// All accesses must stay within the supplied grants. Workers must use
@@ -445,21 +489,28 @@ impl GuestAddressSpace {
         grants: &[(Range<u64>, Access)],
         run: impl FnOnce(usize, *const NativeTlb) -> T,
     ) -> Option<T> {
-        let mut slots = [[u64::MAX; 2]; TLB_LEN];
-        let mut sparse = false;
+        let mut slots = None;
         for (range, access) in grants {
             let len = range.end.checked_sub(range.start)?;
             if len == 0 || *access == Access::Execute {
                 return None;
             }
             let last = last_address(range.start, len).ok()?;
-            for vpn in (range.start >> 12)..=(last >> 12) {
+            // Long streams visit consecutive slots. Look up each leaf once
+            // while checking the individual 4 KiB grants.
+            let first = range.start >> 12;
+            let mut leaf = self.leaves.get(&(range.start & !CHUNK_MASK))?;
+            for vpn in first..=(last >> 12) {
                 #[cfg(feature = "testing")]
                 {
                     self.lease_page_checks += 1;
                 }
                 let address = vpn << 12;
-                let page = self.page(address)?;
+                let index = slot(address);
+                if index == 0 && vpn != first {
+                    leaf = self.leaves.get(&address)?;
+                }
+                let page = leaf[index].as_ref()?;
                 if !page.permissions.allows(*access)
                     || *access == Access::Write && page.code_lines != 0
                 {
@@ -469,30 +520,36 @@ impl GuestAddressSpace {
                     Bytes::Shared(..) => return None,
                     Bytes::Alias(_) => {}
                     Bytes::Private(_) => {
-                        let set = &mut slots[vpn as usize & (TLB_LEN - 1)];
+                        let sets = slots.get_or_insert([[u64::MAX; 2]; TLB_LEN]);
+                        let set = &mut sets[vpn as usize & (TLB_LEN - 1)];
                         if !set.contains(&vpn) {
                             *set.iter_mut().find(|v| **v == u64::MAX)? = vpn;
                         }
-                        sparse = true;
                     }
                 }
             }
         }
+        let mut base = 0;
+        if let Some(window) = &self.aperture {
+            if !grants
+                .iter()
+                .all(|(span, access)| window.host_allows(span, *access))
+            {
+                return None;
+            }
+            base = window.host_base();
+        }
         // A refused lease must leave the serial path's hot TLB entries intact.
-        if sparse {
+        if let Some(slots) = slots {
             for vpn in slots.into_iter().flatten().filter(|&vpn| vpn != u64::MAX) {
                 self.fill_tlb(vpn << 12);
             }
         }
-        let base = self
-            .aperture
-            .as_ref()
-            .map_or(0, |w| w.host_base() + w.width + w.guard);
         Some(run(base, self.native_tlb()))
     }
 
-    /// Enter translated code with the protected view. The checked write
-    /// alias and its lifetime never leave the page store.
+    /// Enter translated code with the protected view. A soft page can
+    /// use its checked alias through a validated TLB entry.
     ///
     /// # Safety
     /// The entry must obey the native AMD64 execution ABI. Direct accesses
@@ -514,7 +571,10 @@ impl GuestAddressSpace {
     ) -> u64 {
         let base = self.aperture.as_ref().map_or(0, NativeAperture::host_base);
         // SAFETY: the owner holds exclusive access for this invocation.
-        unsafe { entry(state, runtime, base, fuel, self) }
+        let result = unsafe { entry(state, runtime, base, fuel, self) };
+        // Publish native shared stores before the owner signals device readers.
+        std::sync::atomic::fence(Ordering::Release);
+        result
     }
 
     fn page(&self, address: u64) -> Option<&Page> {
@@ -605,6 +665,7 @@ impl GuestAddressSpace {
                             .protect(start + (i * PAGE_SIZE) as u64, page.permissions, false)
                             .expect("restore unwatched permissions");
                     }
+                    self.tlb.invalidate((start >> 12) + i as u64);
                     page.code_lines = 0;
                     page.version = self.version;
                 }
@@ -653,8 +714,8 @@ impl GuestAddressSpace {
         self.map_pages(address, len, permissions, false).map(drop)
     }
 
-    /// Shared guest pages use the checked owner path even inside the aperture.
-    /// The independent read view retains its backing after guest unmap.
+    /// Shared guest pages stay outside the direct view. The independent
+    /// read view retains its backing after guest unmap.
     pub fn map_shared(
         &mut self,
         address: u64,
@@ -671,13 +732,13 @@ impl GuestAddressSpace {
         permissions: Permissions,
         shared: bool,
     ) -> Result<Option<Arc<SharedAllocation>>, MemoryError> {
-        let pages = page_range(address, len)?;
+        let mut pages = page_range(address, len)?;
         let count = usize::try_from(len / PAGE_SIZE as u64).map_err(|_| MemoryError::PageLimit)?;
 
         if count > self.max_pages - self.mapped {
             return Err(MemoryError::PageLimit);
         }
-        if let Some(hit) = pages.clone().find(|&base| self.page(base).is_some()) {
+        if let Some(hit) = pages.find(|&base| self.page(base).is_some()) {
             return Err(MemoryError::AlreadyMapped(hit));
         }
         let storage = if shared {
@@ -689,14 +750,18 @@ impl GuestAddressSpace {
             None
         };
         self.version += 1;
-        for base in pages {
+        let mut done = 0;
+        while done < count {
+            let base = address + done as u64 * PAGE_SIZE as u64;
             #[cfg(unix)]
-            let alias = if !shared
+            let (alias, run) = if !shared
                 && let Some(window) = &mut self.aperture
                 && let Some(offset) = window.offset(GuestVa(base), PAGE_SIZE)
             {
-                match window.commit(offset, permissions) {
-                    Ok(ptr) => Some(Bytes::Alias(ptr)),
+                let available = (CHUNK - offset % CHUNK).min(window.width - offset);
+                let run = (count - done).min(available / PAGE_SIZE);
+                match window.commit(offset, run * PAGE_SIZE, permissions) {
+                    Ok(ptr) => (Some(ptr), run),
                     Err(error) => {
                         if base != address {
                             self.unmap(address, base - address)?;
@@ -705,27 +770,42 @@ impl GuestAddressSpace {
                     }
                 }
             } else {
-                None
+                (None, 1)
             };
             #[cfg(not(unix))]
-            let alias: Option<Bytes> = None;
-            let bytes = if let Some(storage) = &storage {
-                Bytes::Shared(storage.clone(), (base - address) as usize)
-            } else {
-                alias.unwrap_or_else(|| Bytes::Private(Box::new([0; PAGE_SIZE])))
-            };
-            let leaf = self
-                .leaves
-                .entry(base & !CHUNK_MASK)
-                .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-            leaf[slot(base)] = Some(Page {
-                bytes,
-                permissions,
-                version: self.version,
-                code_lines: 0,
-            });
-            self.mapped += 1;
-            self.fill_tlb(base);
+            let run = 1;
+            for i in 0..run {
+                let base = base + (i * PAGE_SIZE) as u64;
+                #[cfg(unix)]
+                let alias = alias.map(|ptr| {
+                    // SAFETY: the entire run was committed in this chunk.
+                    Bytes::Alias(unsafe { ptr.add(i * PAGE_SIZE) })
+                });
+                #[cfg(not(unix))]
+                let alias: Option<Bytes> = None;
+                let sparse = alias.is_none();
+                let bytes = if let Some(storage) = &storage {
+                    Bytes::Shared(storage.clone(), (base - address) as usize)
+                } else {
+                    alias.unwrap_or_else(|| Bytes::Private(Box::new([0; PAGE_SIZE])))
+                };
+                let leaf = self
+                    .leaves
+                    .entry(base & !CHUNK_MASK)
+                    .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                leaf[slot(base)] = Some(Page {
+                    bytes,
+                    permissions,
+                    version: self.version,
+                    code_lines: 0,
+                });
+                self.mapped += 1;
+                // Direct pages only need a slot after an actual soft fault.
+                if sparse {
+                    self.fill_tlb(base);
+                }
+            }
+            done += run;
         }
         self.mapping_generation += 1;
         Ok(storage)
@@ -991,6 +1071,42 @@ mod tests {
         assert_eq!(memory.tlb.read[n], [INVALID; 2]);
     }
 
+    // spec: A64-AMD64-2, A64-AMD64-5
+    #[cfg(unix)]
+    #[test]
+    fn shared_slots_revoke_both_ways_and_never_grant_a_lease() {
+        assert_eq!(std::mem::size_of::<NativeTlb>(), 64 << 10);
+        let mut memory = GuestAddressSpace::new(3);
+        let other = BASE + (4 << 20);
+        let third = other + (4 << 20);
+        let n = (BASE >> 12) as usize & 1023;
+        let tags = |set: [[u64; 2]; 2]| set.map(|slot| slot[0]);
+        for at in [BASE, other, third] {
+            memory.map_shared(at, PAGE, RW).unwrap();
+        }
+        assert_eq!(tags(memory.tlb.write[n]), [third >> 12, other >> 12]);
+        for access in [Access::Read, Access::Write] {
+            // SAFETY: the closure does not access any memory.
+            assert!(
+                unsafe { memory.with_native_lease(&[(other..other + 1, access)], |_, _| ()) }
+                    .is_none()
+            );
+        }
+        memory.watch_code(other, 1);
+        assert_eq!(tags(memory.tlb.read[n]), [third >> 12, u64::MAX]);
+        memory.fill_tlb(other);
+        assert_eq!(tags(memory.tlb.read[n]), [other >> 12, third >> 12]);
+        assert_eq!(tags(memory.tlb.write[n]), [third >> 12, u64::MAX]);
+        memory.clear_code_watches();
+        assert_eq!(tags(memory.tlb.read[n]), [third >> 12, u64::MAX]);
+        memory.fill_tlb(other);
+        memory.protect(third, PAGE, RO).unwrap();
+        assert_eq!(tags(memory.tlb.write[n]), [other >> 12, u64::MAX]);
+        memory.unmap(other, PAGE).unwrap();
+        assert_eq!(memory.tlb.read[n], [INVALID; 2]);
+        assert_eq!(memory.tlb.write[n], [INVALID; 2]);
+    }
+
     // spec: A64-MEM-11, A64-CTL-10
     #[cfg(unix)]
     #[test]
@@ -1022,6 +1138,54 @@ mod tests {
         assert_eq!(view.load_u8(PAGE_SIZE), 8);
     }
 
+    // spec: A64-AMD64-2, A64-AMD64-5
+    #[cfg(unix)]
+    #[test]
+    fn leases_require_open_host_granules_across_the_whole_span() {
+        let host = crate::virtual_memory::host_page_size().unwrap() as u64;
+        let mut memory = GuestAddressSpace::with_aperture(32, GuestVa(0), CHUNK).unwrap();
+        memory.map_zeroed(0, 2 * host, RW).unwrap();
+        let start = host - 1;
+        let end = host + 1;
+        let base = memory.aperture().unwrap().host_base();
+        let lease = |memory: &mut GuestAddressSpace, access| {
+            // SAFETY: only compare the base, without dereferencing or retaining it.
+            unsafe {
+                memory.with_native_lease(&[(start..end, access)], |ptr, _| assert_eq!(ptr, base))
+            }
+        };
+        assert_eq!(lease(&mut memory, Access::Write), Some(()));
+        let last = 2 * host - PAGE;
+        memory.protect(last, PAGE, RO).unwrap();
+        assert_eq!(lease(&mut memory, Access::Read), Some(()));
+        assert_eq!(lease(&mut memory, Access::Write), None);
+        memory.unmap(last, PAGE).unwrap();
+        assert_eq!(lease(&mut memory, Access::Read), None);
+    }
+
+    // spec: A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn direct_runs_stop_at_chunk_and_window_boundaries() {
+        let mut m = GuestAddressSpace::with_aperture(PAGES + 3, GuestVa(0), 2 * CHUNK).unwrap();
+        let start = CHUNK as u64 - 2 * PAGE;
+        let len = CHUNK as u64 + 3 * PAGE;
+        m.map_zeroed(start, len, RW).unwrap();
+        let aperture = m.aperture().unwrap();
+        assert_eq!(aperture.commits, 2);
+        let chunks = &aperture.chunks;
+        assert_eq!(chunks[&0].mapped, 2);
+        assert_eq!(chunks[&CHUNK].mapped, PAGES);
+        for boundary in [CHUNK as u64, 2 * CHUNK as u64] {
+            m.write(boundary - 1, &[1, 2]).unwrap();
+            let mut bytes = [0; 2];
+            m.read(boundary - 1, &mut bytes).unwrap();
+            assert_eq!(bytes, [1, 2]);
+        }
+        m.unmap(start, len).unwrap();
+        assert!(m.aperture().unwrap().chunks.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn guard_metadata_and_instruction_fetch_keep_the_write_alias_private() {
@@ -1042,7 +1206,7 @@ mod tests {
         let alias = aperture.chunks[&0].view.alias().unwrap().as_ptr() as usize;
         let guard = aperture.guard_offsets();
         assert_eq!(guard.start, width);
-        assert_eq!(guard.end, alias - aperture.host_base());
+        assert!(alias + CHUNK <= aperture.host_base() || alias >= aperture.host_base() + guard.end);
         memory
             .with_executable_bytes(0, |bytes| {
                 assert_eq!(bytes[0], 0x90);

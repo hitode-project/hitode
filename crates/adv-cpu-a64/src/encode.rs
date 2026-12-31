@@ -901,6 +901,11 @@ pub const fn brk(imm: u16) -> u32 {
 /// `nop`.
 pub const NOP: u32 = 0xD503_201F;
 
+/// `dmb ishst`.
+pub const DMB_ISHST: u32 = 0xD503_3ABF;
+/// `dmb ish`.
+pub const DMB_ISH: u32 = 0xD503_3BBF;
+
 /// A vector arrangement: lane size and count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arr {

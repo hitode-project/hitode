@@ -16,6 +16,7 @@ pub(super) struct Site {
     pub width: u32,
     pub resume: usize,
     pub checked: Option<crate::asm::Label>,
+    pub tlb_rip: Option<u64>,
     pub address: Address,
 }
 
@@ -23,6 +24,9 @@ pub(super) struct Active<'a> {
     pub base: usize,
     pub sites: &'a [Site],
     pub runtime: usize,
+    pub soft: [Cell<Option<usize>>; 16],
+    #[cfg(test)]
+    pub faults: Cell<usize>,
 }
 
 thread_local! {
@@ -69,6 +73,19 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
             let delta = address.wrapping_sub(start as usize);
             if delta >= site.width as usize {
                 return 0;
+            }
+            #[cfg(test)]
+            active.faults.set(active.faults.get().wrapping_add(1));
+            if site.tlb_rip.is_some() {
+                // Signal context: bounded, allocation-free, one slot per PC.
+                for slot in &active.soft {
+                    match slot.get() {
+                        Some(index) if index != n => continue,
+                        None => slot.set(Some(n)),
+                        _ => {}
+                    }
+                    break;
+                }
             }
             active.base + site.resume
         })

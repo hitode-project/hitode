@@ -325,11 +325,9 @@ use std::ptr::NonNull;
 pub(super) struct SharedAlias {
     pointer: NonNull<u8>,
     len: usize,
-    /// Mapped inside a compact `GuestWindow`, which owns the range.
-    placed: bool,
     /// Kept so a compact window shared by several memories can map both
     /// views again when this one takes its turn (IOS-MEM-2).
-    backing: crate::dual_view::Backing,
+    backing: Option<crate::dual_view::Backing>,
     /// Guest view ranges showing another owner's shared pages instead, as
     /// offset to (source, length); see `Reservation::overlay_direct`.
     overlays: std::cell::RefCell<std::collections::BTreeMap<usize, (NonNull<u8>, usize)>>,
@@ -446,8 +444,7 @@ impl SharedAlias {
             Self {
                 pointer: alias,
                 len,
-                placed: alias_place.is_some(),
-                backing,
+                backing: alias_place.map(|_| backing),
                 overlays: Default::default(),
                 open: sparse.map(|host| vec![false; len / host].into()),
                 #[cfg(test)]
@@ -588,7 +585,7 @@ impl Drop for SharedAlias {
     fn drop(&mut self) {
         // SAFETY: the alias is unused; a placed one returns to its window.
         unsafe {
-            if self.placed {
+            if self.backing.is_some() {
                 super::window::vacate(self.pointer.as_ptr(), self.len);
             } else {
                 libc::munmap(self.pointer.as_ptr().cast(), self.len);
@@ -774,17 +771,13 @@ impl Reservation {
         Self::new_direct_at_host_size(len, host_size, Some(place), alias_place, window.tight())
     }
 
-    /// Place one sparse AMD64 chunk in two private reserved ranges.
+    /// Place one sparse AMD64 chunk with a separately allocated checked alias.
     ///
     /// # Safety
-    /// Both ranges must be disjoint, host-page aligned, exclusively owned
-    /// for `len` bytes and kept reserved until this reservation drops.
-    pub(crate) unsafe fn new_direct_chunk(
-        len: usize,
-        place: NonNull<u8>,
-        alias: NonNull<u8>,
-    ) -> Result<Self, String> {
-        Self::new_direct_at_host_size(len, super::os::page_size()?, Some(place), Some(alias), true)
+    /// `place` must be host-page aligned and exclusively reserved for
+    /// `len` bytes until this reservation drops.
+    pub(crate) unsafe fn new_direct_chunk(len: usize, place: NonNull<u8>) -> Result<Self, String> {
+        Self::new_direct_at_host_size(len, super::os::page_size()?, Some(place), None, true)
     }
 
     fn new_direct_at_host_size(
@@ -817,19 +810,19 @@ impl Reservation {
     /// Maps both views of a placed reservation over whatever another memory
     /// left in its range, then restores the window view's protection.
     pub(crate) fn reattach(&self) -> Result<(), String> {
-        let alias = self
-            .direct_alias
+        let alias = self.direct_alias.as_ref().ok_or("missing direct alias")?;
+        let backing = alias
+            .backing
             .as_ref()
-            .filter(|alias| alias.placed)
             .ok_or("only placed reservations reattach")?;
         let pages = self.pages.borrow();
         let host = &pages.direct.as_ref().unwrap().host;
         // SAFETY: both ranges belong to this reservation's window, and the
         // caller has stopped every user of the memory mapped there before.
         unsafe {
-            alias.backing.map(Some(self.ptr), libc::PROT_NONE)?;
+            backing.map(Some(self.ptr), libc::PROT_NONE)?;
             let protection = SharedAlias::alias_protection(alias.open.is_none());
-            alias.backing.map(Some(alias.pointer), protection)?;
+            backing.map(Some(alias.pointer), protection)?;
             if let Some(open) = &alias.open {
                 let states = open.replace_with(|states| vec![false; states.len()]);
                 let host = pages.host_page_size;
@@ -1207,6 +1200,17 @@ mod tests {
         let mut bytes = vec![0; len];
         r.checked_read(offset, &mut bytes).unwrap();
         assert!(bytes.iter().all(|&b| b == byte));
+    }
+
+    // spec: A64-AMD64-2
+    #[test]
+    fn standalone_chunk_alias_releases_the_mapping_handle() {
+        let len = 1 << 20;
+        let window = Reservation::new(len).unwrap();
+        // SAFETY: window exclusively reserves the entire chunk until it drops.
+        let chunk = unsafe { Reservation::new_direct_chunk(len, window.ptr) }.unwrap();
+        assert!(chunk.direct_alias.as_ref().unwrap().backing.is_none());
+        assert!(chunk.reattach().is_err());
     }
 
     // spec: A64-MEM-2

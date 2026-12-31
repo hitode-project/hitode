@@ -149,6 +149,7 @@ impl Lower<'_> {
             width,
             resume: 0,
             checked: None,
+            tlb_rip: None,
             address: super::fault::Address::Pointer,
         });
         self.a.emit(word)
@@ -239,22 +240,20 @@ impl Lower<'_> {
     }
 
     pub fn scalar(&mut self, i: &Instruction) {
-        if matches!(
-            i.mnemonic(),
+        match i.mnemonic() {
+            M::Sfence => return self.a.emit(a::DMB_ISHST),
+            M::Mfence => return self.a.emit(a::DMB_ISH),
             M::Nop
-                | M::Endbr64
-                | M::Endbr32
-                | M::Pause
-                | M::Lfence
-                | M::Sfence
-                | M::Mfence
-                | M::Prefetcht0
-                | M::Prefetcht1
-                | M::Prefetcht2
-                | M::Prefetchnta
-                | M::Prefetchw
-        ) {
-            return;
+            | M::Endbr64
+            | M::Endbr32
+            | M::Pause
+            | M::Lfence
+            | M::Prefetcht0
+            | M::Prefetcht1
+            | M::Prefetcht2
+            | M::Prefetchnta
+            | M::Prefetchw => return,
+            _ => {}
         }
         if matches!(i.mnemonic(), M::Mov | M::Movnti) && width(i) >= 32 {
             let bytes = width(i) / 8;

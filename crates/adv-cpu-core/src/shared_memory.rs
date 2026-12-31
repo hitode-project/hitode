@@ -214,6 +214,12 @@ impl SharedAllocation {
         self.writable
     }
 
+    /// Guest machine code accesses this OS mapping without forming Rust
+    /// references. Mapped pages retain the allocation throughout execution.
+    pub(crate) fn native_ptr(&self) -> *mut u8 {
+        self.mapping.write.as_ptr()
+    }
+
     pub(crate) fn update_word(&self, offset: usize, width: usize, update: impl FnMut(u32) -> u32) {
         // SAFETY: Memory supplies a checked, writable span in one shared word.
         unsafe { atomic_update(self.mapping.write.as_ptr().add(offset), width, update) };

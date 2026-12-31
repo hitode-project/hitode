@@ -1,5 +1,5 @@
-//! The aperture path joins sparse TLB hits at the same load/store. Only
-//! collisions, split operands and soft pages call the checked memory owner.
+//! A direct fault joins the sparse TLB path. Split operands, locked
+//! stores and misses use the checked memory owner.
 use super::{
     abi::{BASE, EA, PTR, RUN, STACK, imm, r},
     fault::Address,
@@ -20,7 +20,11 @@ use adv_cpu_core::amd64::{NativeTlb, TLB_BITS};
 use std::mem::offset_of;
 
 pub(super) struct Access {
-    sparse: Option<Label>,
+    // A direct fault and an aperture miss join the same TLB lookup.
+    soft: Label,
+    lookup: Label,
+    // A hit completes both operations. A checked miss commits only the first.
+    pair: Option<(u32, Label)>,
     address: Address,
     pub next: Option<u64>,
     pub restore_flags: bool,
@@ -61,17 +65,24 @@ impl Lower<'_> {
         self.a.cbz(X, true, r(6), miss);
     }
 
-    // Split and soft pairs commit just the first guest access, then
+    // Split pairs and TLB misses commit just the first guest access, then
     // dispatch the second RIP with its own permission and fuel boundary.
     pub fn pair_access(&mut self, word: u32, first: Reg, write: bool, done: Label) {
         let checked = self.a.label();
         self.crossing(16, checked);
         self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
         self.access(word, 16);
-        self.sites.last_mut().unwrap().checked = Some(checked);
+        let soft = self.a.label();
+        let site = self.sites.last_mut().unwrap();
+        site.checked = Some(soft);
+        site.tlb_rip = Some(self.rip);
+        let paired = self.a.label();
+        self.a.bind(paired);
         let single = if write { a::str } else { a::ldr };
         self.accesses.push(Access {
-            sparse: None,
+            soft,
+            lookup: self.a.label(),
+            pair: Some((word, paired)),
             address: Address::Pointer,
             checked,
             done,
@@ -86,10 +97,10 @@ impl Lower<'_> {
     }
 
     pub fn transfer(&mut self, word: u32, bytes: u32, write: bool, proven: bool) {
-        let sparse = (!proven && !self.elide).then(|| self.a.label());
+        let sparse = self.a.label();
         let checked = self.a.label();
         let done = self.a.label();
-        if let Some(sparse) = sparse {
+        if !proven && !self.elide {
             self.aperture(sparse);
         }
         if write
@@ -101,10 +112,15 @@ impl Lower<'_> {
         }
         self.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
         self.access(word, bytes);
-        self.sites.last_mut().unwrap().checked = Some(checked);
+        let soft = self.a.label();
+        let site = self.sites.last_mut().unwrap();
+        site.checked = Some(soft);
+        site.tlb_rip = Some(self.rip);
         self.a.bind(done);
         self.accesses.push(Access {
-            sparse,
+            soft,
+            lookup: sparse,
+            pair: None,
             address: Address::Pointer,
             next: None,
             restore_flags: false,
@@ -161,12 +177,16 @@ impl Lower<'_> {
         let checked = self.a.label();
         let done = self.a.label();
         self.access(word, bytes);
+        let soft = self.a.label();
         let site = self.sites.last_mut().unwrap();
-        site.checked = Some(checked);
+        site.checked = Some(soft);
+        site.tlb_rip = Some(self.rip);
         site.address = address;
         self.a.bind(done);
         self.accesses.push(Access {
-            sparse: None,
+            soft,
+            lookup: self.a.label(),
+            pair: None,
             checked,
             done,
             address,
@@ -184,13 +204,9 @@ impl Lower<'_> {
         let a = &mut self.a;
         a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
         if write {
-            a.emit(a::add_imm(
-                X,
-                PTR,
-                PTR,
-                (offset_of!(NativeTlb, write) >> 12) as u32,
-                true,
-            ));
+            const WRITE: usize = offset_of!(NativeTlb, write);
+            const { assert!(WRITE.is_multiple_of(4096)) };
+            a.emit(a::add_imm(X, PTR, PTR, (WRITE >> 12) as u32, true));
         }
         let hit = a.label();
         a.emit_all(&[
@@ -216,15 +232,9 @@ impl Lower<'_> {
         }
         let call = self.a.label();
         for op in std::mem::take(&mut self.accesses) {
-            if let Some(sparse) = op.sparse {
-                self.a.bind(sparse);
-                self.crossing(op.bytes, op.checked);
-                self.sparse_pointer(op.write, op.checked);
-                self.a.emit(op.word);
-                self.a.b(op.done);
-            }
+            let (word, done) = op.pair.unwrap_or((op.word, op.done));
             let a = &mut self.a;
-            a.bind(op.checked);
+            a.bind(op.soft);
             match op.address {
                 Address::Pointer => {}
                 Address::Indexed(index) => a.emit(a::mov(X, EA, index)),
@@ -234,6 +244,26 @@ impl Lower<'_> {
                     a.emit(a::add(X, EA, EA, r(6), Lsl, 0));
                 }
             }
+            // A patched direct site may later run under a private lease.
+            // Workers have no memory owner and the grant proves this
+            // original aperture access is open, even on a cold TLB.
+            a.emit(a::ldr(X, r(6), RUN, offset_of!(Runtime, memory) as u32));
+            a.cbz(X, true, r(6), op.lookup);
+            a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+            a.emit(word);
+            a.b(done);
+            a.bind(op.lookup);
+            if op.pair.is_none() {
+                self.crossing(op.bytes, op.checked);
+            }
+            // Keep sparse locked stores on the owner's word-atomic path.
+            if !op.locked {
+                self.sparse_pointer(op.write, op.checked);
+                self.a.emit(word);
+                self.a.b(done);
+            }
+            let a = &mut self.a;
+            a.bind(op.checked);
             a.emit(a::add_imm(
                 X,
                 PTR,
