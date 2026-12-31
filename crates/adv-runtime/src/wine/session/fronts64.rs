@@ -621,6 +621,10 @@ impl Session64 {
     }
 
     pub(super) fn handle_direct(&mut self, id: u32) -> Result<bool, String> {
+        #[cfg(feature = "gpu")]
+        if id == adv_dx::vulkan::DIRECT {
+            return self.handle_thunk(id);
+        }
         let entry = self.machine.state.rip - 1;
         // Native bodies can write directly into the sparse memory. Run the
         // guest implementation when a destination needs view store traps.
@@ -638,7 +642,7 @@ impl Session64 {
     pub(super) fn handle_thunk(&mut self, id: u32) -> Result<bool, String> {
         let entry = self.machine.state.rip - 1;
         #[cfg(feature = "gpu")]
-        if id == adv_dx::vulkan::TRAP {
+        if matches!(id, adv_dx::vulkan::TRAP | adv_dx::vulkan::DIRECT) {
             self.reschedule = self.fronts.vulkan.dispatch(
                 entry,
                 &mut self.machine.state,

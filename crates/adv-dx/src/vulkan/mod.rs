@@ -24,6 +24,7 @@ pub struct Windows {
 
 pub const DLL: &str = "vulkan-1.dll";
 pub const TRAP: u32 = 0x564b_0000;
+pub const DIRECT: u32 = TRAP + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scope {
@@ -111,8 +112,29 @@ pub struct Loader {
 }
 impl Loader {
     pub fn install(&mut self, vm: &mut Vm64) -> Result<ModuleImage64, String> {
+        // Recording only reads command arguments and retains the data it
+        // needs. Keep the caller's quantum across consecutive recording calls.
+        let traps: Vec<_> = ENTRIES
+            .iter()
+            .map(|&(name, _, api, _)| {
+                if name.starts_with("vkCmd")
+                    || matches!(
+                        api,
+                        Api::GetInstanceProcAddr
+                            | Api::GetDeviceProcAddr
+                            | Api::BeginCommandBuffer
+                            | Api::EndCommandBuffer
+                            | Api::UpdateDescriptorSets
+                    )
+                {
+                    DIRECT
+                } else {
+                    TRAP
+                }
+            })
+            .collect();
         self.base = vm
-            .install_thunks(&[TRAP; ENTRIES.len()])
+            .install_thunks(&traps)
             .map_err(|e| format!("{DLL}: {e:?}"))?
             .0;
         let exports: Vec<_> = ENTRIES
