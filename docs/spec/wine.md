@@ -110,6 +110,7 @@ An image that other memory displaces from that base MUST be relocated to its vie
 
 **Rule**: `NtCreateUserProcess` MUST start supported children in separate machines on the family's Wine server and return `STATUS_NOT_SUPPORTED` for unsupported architectures.
 Server startup MUST preserve command lines, working directories, environments and inherited handles, and process waits MUST expose the exact exit code.
+The server MUST know the main image of each process so both NT and Win32 image name queries can retrieve it.
 Calls on the current process MUST accept its server handles as well as its pseudo-handle.
 **Verification**: Test
 

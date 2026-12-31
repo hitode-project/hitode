@@ -882,6 +882,7 @@ impl Session64 {
         let budget = self.machine.execution_budget();
         let quantum = adv_machine::scheduling::DEFAULT_QUANTUM;
         let mut turn = Instant::now() + quantum;
+        let mut last_generation = None;
         let mut schedule = std::mem::take(&mut self.reschedule);
         loop {
             if let Some(code) = self.finished {
@@ -945,7 +946,11 @@ impl Session64 {
                     let end = deadline.map_or(turn, |limit| turn.min(limit));
                     self.machine
                         .set_execution_budget(Some(end.saturating_duration_since(Instant::now())));
-                    let stop = self.process.execute(&mut self.machine);
+                    // Other processes run only between slices. Within a slice
+                    // the server is the sole external writer of shared sections.
+                    let generation = self.shared.driver.borrow().generation;
+                    let refresh = last_generation.replace(generation) != Some(generation);
+                    let stop = self.process.execute(&mut self.machine, refresh);
                     self.machine.set_execution_budget(budget);
                     (stop.map_err(|s| format!("shared mapping: {s:#x}"))?, false)
                 };

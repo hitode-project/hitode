@@ -83,6 +83,18 @@ impl Frame<'_, '_> {
         Ok(ptr)
     }
 
+    fn handles(&mut self, slot: usize, count: u32) -> Result<(), Status> {
+        let mut handles = Vec::new();
+        for i in 0..count {
+            let at = self.guest[slot]
+                .checked_add(u64::from(i) * 8)
+                .ok_or(ACCESS_VIOLATION)?;
+            handles.extend_from_slice(&(wide(self.mem, at)? as u32).to_le_bytes());
+        }
+        self.slots[slot] = self.store(&handles)?;
+        Ok(())
+    }
+
     fn store(&mut self, bytes: &[u8]) -> Result<u32, Status> {
         let at = self.allocate(bytes.len() as u32)?;
         write_bytes(self.env, at, bytes)?;
@@ -397,16 +409,12 @@ pub(super) fn call(
         }
         "NtCancelTimer" => f.out(1, 1)?,
         "NtWaitForSingleObject" => f.input(2, 8)?,
+        "NtAlertMultipleThreadByThreadId" => f.handles(0, size(1))?,
         "NtWaitForMultipleObjects" => {
             if !(1..=64).contains(&size(0)) {
                 return Err(0xc000_00ef.into());
             }
-            let mut handles = Vec::new();
-            for i in 0..size(0) {
-                let at = a[1].checked_add(u64::from(i) * 8).ok_or(ACCESS_VIOLATION)?;
-                handles.extend_from_slice(&(wide(f.mem, at)? as u32).to_le_bytes());
-            }
-            f.slots[1] = f.store(&handles)?;
+            f.handles(1, size(0))?;
             f.input(4, 8)?;
         }
         "NtSignalAndWaitForSingleObject" => f.input(3, 8)?,

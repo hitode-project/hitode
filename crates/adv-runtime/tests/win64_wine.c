@@ -39,6 +39,28 @@ static int suspended_start(void)
     return 0;
 }
 
+static DWORD WINAPI wait_alert(void *arg)
+{
+    LONG (WINAPI *wait)(void *, LARGE_INTEGER *) = (void *)GetProcAddress(
+        GetModuleHandleA("ntdll.dll"), "NtWaitForAlertByThreadId");
+    LARGE_INTEGER timeout = { .QuadPart = -50000000 };
+    return wait && wait(NULL, &timeout) == 0x101 ? 0 : 9;
+}
+
+static int alert_pair(void)
+{
+    LONG (WINAPI *alert)(HANDLE *, ULONG, void *, void *) = (void *)GetProcAddress(
+        GetModuleHandleA("ntdll.dll"), "NtAlertMultipleThreadByThreadId");
+    DWORD tid, result;
+    HANDLE thread = CreateThread(NULL, 0, wait_alert, NULL, 0, &tid);
+    HANDLE ids[] = { ULongToHandle(tid), ULongToHandle(GetCurrentThreadId()) };
+    if (!thread || !alert || alert(ids, 2, NULL, NULL)) return 10;
+    if (wait_alert(NULL) || WaitForSingleObject(thread, 5000) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(thread, &result) || result) return 11;
+    CloseHandle(thread);
+    return 0;
+}
+
 int main(void)
 {
     HANDLE file = CreateFileA("wine64-probe.txt", GENERIC_WRITE, 0, NULL,
@@ -55,5 +77,6 @@ int main(void)
     if (!create || FAILED(create(NULL, &sound, NULL)) || !sound) return 3;
     IDirectSound_Release(sound);
     FreeLibrary(module);
-    return suspended_start();
+    int result = suspended_start();
+    return result ? result : alert_pair();
 }

@@ -121,6 +121,17 @@ pub(super) fn service(
                 }
                 a[2] as u32 as usize
             }
+            5 | 57 => {
+                let (bytes, length, code) =
+                    crate::system::process_list(env, handle, a[1], a[2] as u32, true)?;
+                if !bytes.is_empty() {
+                    process.write_guest(mem, a[1], &bytes)?;
+                }
+                if a[3] != 0 {
+                    process.write_guest(mem, a[3], &length.to_le_bytes())?;
+                }
+                return status::check(code);
+            }
             2 | 8 | 23 | 28 | 35 | 44 | 58 | 102 | 103 | 1000 => return shared(process, env, mem),
             _ => return Err(status::INVALID_INFO_CLASS.into()),
         };
@@ -172,6 +183,20 @@ pub(super) fn service(
     }
     let mut data = [0; 48];
     let size = match name {
+        "NtQueryInformationProcess" if matches!(class, 27 | 43) => {
+            let mut bytes = vec![0; len.saturating_sub(18).min(65536) as usize];
+            let mut request = GetProcessImageNameRequest {
+                handle,
+                win32: i32::from(class == 43),
+                ..Default::default()
+            };
+            let (reply, n) = server::request(env, &mut request, &[], &mut bytes)?;
+            let code = match reply.header.error {
+                status::BUFFER_TOO_SMALL => status::INFO_LENGTH_MISMATCH,
+                other => other,
+            };
+            return counted(process, mem, a, reply.len, &bytes[..n], code, true);
+        }
         "NtQueryInformationProcess" if class == 37 => {
             resolve_process(env, process.pid, handle)?;
             let base = process.image_base;

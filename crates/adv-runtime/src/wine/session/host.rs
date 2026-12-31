@@ -468,6 +468,11 @@ impl Host {
                 first.info_size,
             )
             .map_err(|e| format!("process parameters: {e:?}"))?;
+        if loader.is_some() {
+            process
+                .register_image(&mut service_env(&mut services, 0), startup.image, &image)
+                .map_err(|e| format!("main image view: {e:?}"))?;
+        }
         let mut done = adv_nt::protocol::InitProcessDoneRequest {
             teb: thread.teb.0,
             peb: process.peb.0,

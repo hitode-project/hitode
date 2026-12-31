@@ -365,24 +365,15 @@ fn api_set_section<'a>(dll: &'a [u8], sections: &[adv_pe::Section]) -> Result<&'
     Ok(map)
 }
 
-/// Maps the main image as Wine's `load_main_exe` does: through a section of
-/// the file, so the server knows the process's image. `hold` is the image's
-/// preferred range, held until the view is placed so that nothing opening
-/// the file allocates there first.
-fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<View, Error> {
+fn main_section(env: &mut Env<'_>, image: &str) -> Result<u32, status::Error> {
     let name: Vec<u16> = format!(r"\??\{image}").encode_utf16().collect();
-    let failed = |what: &str, error: status::Error| match error {
-        status::Error::Status(code) => Error::Status("main image", code),
-        status::Error::Unsupported(reason) => Error::Context(format!("{what}: {reason}")),
-    };
     let file = file::open_path(
         env,
         name,
         GENERIC_READ | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-    )
-    .map_err(|error| failed("main image", error))?;
+    )?;
     let mapping = section::create_mapping(
         env,
         SECTION_ACCESS,
@@ -392,8 +383,20 @@ fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<
         SEC_IMAGE,
         file,
     );
-    server::close(env, file).map_err(|error| failed("main image", error))?;
-    let (mapping, _) = mapping.map_err(|error| failed("main image section", error))?;
+    server::close(env, file)?;
+    Ok(mapping?.0)
+}
+
+/// Maps the main image as Wine's `load_main_exe` does: through a section of
+/// the file, so the server knows the process's image. `hold` is the image's
+/// preferred range, held until the view is placed so that nothing opening
+/// the file allocates there first.
+fn load_main_image(env: &mut Env<'_>, image: &str, hold: Option<u32>) -> Result<View, Error> {
+    let failed = |what: &str, error: status::Error| match error {
+        status::Error::Status(code) => Error::Status("main image", code),
+        status::Error::Unsupported(reason) => Error::Context(format!("{what}: {reason}")),
+    };
+    let mapping = main_section(env, image).map_err(|error| failed("main image section", error))?;
     if let Some(base) = hold {
         env.sys.vm.release_reservation(base);
     }

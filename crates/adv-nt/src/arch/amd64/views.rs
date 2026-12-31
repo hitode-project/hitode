@@ -215,7 +215,9 @@ impl Process64 {
         let mut changes = Vec::new();
         let mut page = [0; PAGE as usize];
         for (&base, view) in &self.views {
-            if matches!(scope,FlushScope::View(target) if base!=target) {
+            if (view.protection == memory::PAGE_READONLY && view.pages.is_empty())
+                || matches!(scope,FlushScope::View(target) if base!=target)
+            {
                 continue;
             }
             for b in &view.files {
@@ -423,13 +425,21 @@ impl Process64 {
 
     /// Retry a store to an aliased page for one instruction with its guest
     /// permissions restored. Publish it before the next instruction can read.
-    pub fn execute(&mut self, m: &mut Machine64) -> Result<Stop64, Status> {
+    /// Refresh anonymous shared sections after another owner has run. Local
+    /// stores are already published through store() and propagate().
+    pub fn execute(&mut self, m: &mut Machine64, refresh_shared: bool) -> Result<Stop64, Status> {
         use adv_cpu::backend::SharedReadView;
         let mut watched = BTreeMap::new();
         let mut external = Vec::new();
         for view in self.views.values() {
             for b in &view.files {
                 let Some(id) = b.identity else { continue };
+                if view.protection == memory::PAGE_READONLY
+                    && view.pages.is_empty()
+                    && (b.server.is_none() || !refresh_shared)
+                {
+                    continue;
+                }
                 let shared = b.server.is_some()
                     || self.views.values().flat_map(|v| &v.files).any(|peer| {
                         peer.at != b.at
@@ -437,12 +447,15 @@ impl Process64 {
                             && peer.offset < b.offset + b.original.len() as u64
                             && b.offset < peer.offset + peer.original.len() as u64
                     });
+                if view.pages.is_empty() && !shared && !view.copy_on_write(b.at) {
+                    continue;
+                }
                 for offset in (0..b.original.len()).step_by(PAGE as usize) {
                     let at = b.at + offset as u64;
                     if view.private.contains(&at) || (!shared && !view.copy_on_write(at)) {
                         continue;
                     }
-                    if let Some(server) = &b.server {
+                    if refresh_shared && let Some(server) = &b.server {
                         let n = (b.original.len() - offset).min(PAGE as usize);
                         let mut bytes = [0u8; PAGE as usize];
                         server.copy_into(offset, &mut bytes[..n]);
@@ -510,6 +523,38 @@ impl Process64 {
 #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
 mod tests {
     use super::*;
+
+    // spec: NT-FILE-1, NT-SYS-2
+    #[test]
+    fn read_only_view_refreshes_when_an_external_writer_has_run() {
+        let (mut machine, mut process, _) = crate::process::amd64::tests::syscall_fixture(1);
+        let base = GuestVa(machine.state.regs[4]);
+        let path = std::env::temp_dir().join(format!("adv-view-refresh-{}", std::process::id()));
+        let file = Arc::new(
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+        );
+        std::fs::remove_file(path).unwrap();
+        file.set_len(PAGE).unwrap();
+        let mut view = View::new(memory::PAGE_READONLY, 0, 0, PAGE);
+        view.files.push(Backing::new(
+            base.0,
+            file.clone(),
+            0,
+            vec![0; PAGE as usize],
+            true,
+            false,
+        ));
+        process.views.insert(base, view);
+        file.write_all_at(b"updated", 0).unwrap();
+        process.execute(&mut machine, true).unwrap();
+        assert_eq!(&read::<7>(&machine.vm.memory, base.0).unwrap(), b"updated");
+        assert!(process.view_writes(&machine.vm).unwrap().is_none());
+    }
 
     // spec: NT-FILE-1, NT-SYS-2
     #[test]
