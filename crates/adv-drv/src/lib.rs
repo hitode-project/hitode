@@ -1,7 +1,7 @@
 //! Wine's driver modules on the Wine userland (issue #58), as host modules
 //! over the host devices. The user driver places windows and gives them
 //! surfaces in the process surface store; win32u loads it as Wine's Mac or X11
-//! driver. One set of its functions serves i386 processes and, through
+//! driver. One set of driver functions serves i386 processes and, through
 //! [`win64`], AMD64 ones.
 #![cfg(unix)]
 
@@ -18,6 +18,7 @@ use adv_machine::Machine;
 use adv_machine::layout::PAGE;
 
 pub mod audio;
+mod audio64;
 pub mod codec;
 mod guest;
 pub mod media;

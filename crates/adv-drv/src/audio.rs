@@ -1,14 +1,18 @@
 //! mmdevapi's Wine 11 Unix table over the device mixer. Stream bookkeeping
 //! follows winecoreaudio: guest render buffers, held frames and period events.
+//! [`crate::audio64`] publishes the same entries to an AMD64 process, whose
+//! parameter structures differ in offsets alone.
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use adv_abi::dll::{Export, ModuleImage};
-use adv_abi::{Conv, Env, Outcome, Registry};
+use adv_abi::{Conv, Env, Handler, Outcome, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_device::{AudioControl, RingState, ring::RingConfig};
 use adv_machine::Machine;
+
+use crate::guest;
 
 pub mod midi;
 mod stream;
@@ -64,6 +68,22 @@ const NAMES: [&str; 37] = [
     "aux_message",
 ];
 
+macro_rules! entries {
+    ($($index:literal),*) => { [$(|env| dispatch(env, $index)),*] };
+}
+/// The Unix entries, in the order of [`NAMES`].
+pub(crate) const ENTRIES: [Handler; 37] = entries!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
+);
+/// The driver's exports, by ordinal from 1. Each takes five arguments.
+pub(crate) const EXPORTS: [(&str, Handler); 4] = [
+    ("DriverProc", driver_proc),
+    ("auxMessage", |env| no_devices(env, 3)),
+    ("midMessage", |env| no_devices(env, 53)),
+    ("modMessage", midi::output),
+];
+
 #[derive(Clone, Copy)]
 struct Format {
     tag: u16,
@@ -87,9 +107,13 @@ impl Format {
 
 struct Stream {
     format: Format,
-    ring: u32,
+    /// The buffer the guest renders into.
+    ring: u64,
+    /// The PCM the mixer reads, in the machine that holds the services.
     mix: u32,
-    temporary: u32,
+    /// Whether `ring` is `mix` itself.
+    direct: bool,
+    temporary: u64,
     frames: u32,
     period: u64,
     share: u32,
@@ -121,43 +145,32 @@ struct Streams {
 
 pub(super) fn register(registry: &mut Registry) {
     // One thunk per Unix entry; the ordinary Unix dispatcher calls these.
-    macro_rules! entries {
-        ($($index:literal),*) => { $(registry.add(MODULE, NAMES[$index],
-            Conv::Cdecl { argc: 1 }, |env| dispatch(env, $index));)* };
+    for (name, handler) in NAMES.into_iter().zip(ENTRIES) {
+        registry.add(MODULE, name, Conv::Cdecl { argc: 1 }, handler);
     }
-    entries!(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
-    );
-    for (name, get_num) in [("midMessage", 53), ("auxMessage", 3)] {
-        registry.add_with_data(
-            MODULE,
-            name,
-            Conv::Stdcall { argc: 5 },
-            |env| {
-                let get_num = env.sys.thunks.get(env.thunk).f.data as u32;
-                let msg = env.arg(1);
-                Outcome::Return(if msg == get_num || (100..=103).contains(&msg) {
-                    0
-                } else {
-                    8
-                })
-            },
-            get_num,
-        );
+    for (name, handler) in EXPORTS {
+        registry.add(MODULE, name, Conv::Stdcall { argc: 5 }, handler);
     }
-    registry.add(
-        MODULE,
-        "modMessage",
-        Conv::Stdcall { argc: 5 },
-        midi::output,
-    );
-    registry.add(MODULE, "DriverProc", Conv::Stdcall { argc: 5 }, |env| {
-        Outcome::Return(match env.arg(2) {
-            1 | 3 | 4 | 6 | 7 | 8 => 1,
-            _ => 0,
-        })
-    });
+}
+
+fn driver_proc(env: &mut Env<'_>) -> Outcome {
+    Outcome::Return(match guest::arg(env, 2) as u32 {
+        1 | 3 | 4 | 6 | 7 | 8 => 1,
+        _ => 0,
+    })
+}
+
+/// A message to a class without devices, of which `get_num` counts them.
+fn no_devices(env: &mut Env<'_>, get_num: u32) -> Outcome {
+    Outcome::Return(no_device_result(guest::arg(env, 1) as u32, get_num))
+}
+
+fn no_device_result(msg: u32, get_num: u32) -> u32 {
+    if msg == get_num || (100..=103).contains(&msg) {
+        0
+    } else {
+        8
+    }
 }
 
 pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Result<(), String> {
@@ -182,10 +195,10 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         .get_or_default::<adv_nt::unixlib::HostTables>()
         .0
         .insert(MODULE.into(), table);
-    let exports: Vec<_> = ["DriverProc", "auxMessage", "midMessage", "modMessage"]
+    let exports: Vec<_> = EXPORTS
         .into_iter()
         .zip(1..)
-        .map(|(name, ordinal)| Export { name, ordinal })
+        .map(|((name, _), ordinal)| Export { name, ordinal })
         .collect();
     let image = ModuleImage::build(machine, MODULE, &exports, &[])?;
     adv_unix::builtin::install(drive, &image)
@@ -193,25 +206,34 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         .map_err(|e| e.to_string())
 }
 
-fn read(env: &Env<'_>, at: u32) -> Result<u32, String> {
-    env.cpu.read_u32(at).map_err(|e| e.to_string())
+fn read(env: &Env<'_>, at: u64) -> Result<u32, String> {
+    guest::read_u32(env, at)
 }
-fn write(env: &mut Env<'_>, at: u32, value: u32) -> Result<(), String> {
-    env.cpu.write_u32(at, value).map_err(|e| e.to_string())
+fn read_u64(env: &Env<'_>, at: u64) -> Result<u64, String> {
+    Ok(u64::from(read(env, at)?) | u64::from(read(env, at + 4)?) << 32)
 }
-fn wide(env: &mut Env<'_>, at: u32, value: u64) -> Result<(), String> {
-    env.cpu
-        .write(at, &value.to_le_bytes())
-        .map_err(|e| e.to_string())
+fn write(env: &mut Env<'_>, at: u64, value: u32) -> Result<(), String> {
+    guest::write_u32(env, at, value)
 }
-fn format(env: &Env<'_>, at: u32) -> Result<Option<Format>, String> {
+fn write_u64(env: &mut Env<'_>, at: u64, value: u64) -> Result<(), String> {
+    guest::write(env, at, &value.to_le_bytes())
+}
+/// The pointer a parameter structure holds at `at`.
+fn pointer(env: &Env<'_>, at: u64) -> Result<u64, String> {
+    guest::read_pointer(env, at)
+}
+/// Addresses of the fields of the structure at `args`, by their i386 and AMD64
+/// offsets.
+fn fields(env: &Env<'_>, args: u64) -> impl Fn(u32, u32) -> u64 + Copy + use<> {
+    let wide = guest::wide(env.ext);
+    move |i386, amd64| args + u64::from(if wide { amd64 } else { i386 })
+}
+fn format(env: &Env<'_>, at: u64) -> Result<Option<Format>, String> {
     let head = read(env, at)?;
     let mut tag = head as u16;
     if tag == 0xfffe {
         let mut guid = [0; 16];
-        env.cpu
-            .read(at + 24, &mut guid)
-            .map_err(|e| e.to_string())?;
+        guest::read(env, at + 24, &mut guid)?;
         if guid[4..] != [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71] {
             return Ok(None);
         }
@@ -232,20 +254,20 @@ fn format(env: &Env<'_>, at: u32) -> Result<Option<Format>, String> {
     .then_some(format))
 }
 
-fn allocate(env: &mut Env<'_>, bytes: u32) -> Result<u32, String> {
-    env.sys
-        .vm
-        .alloc(env.cpu, bytes.div_ceil(4096) * 4096, Prot::RW)
-        .map_err(|e| e.to_string())
+fn allocate(env: &mut Env<'_>, bytes: u32) -> Result<u64, String> {
+    guest::alloc(env, bytes.div_ceil(4096) * 4096)
 }
-fn silence(env: &mut Env<'_>, at: u32, bytes: u32, value: u8) -> Result<(), String> {
+fn silence(env: &mut Env<'_>, at: u64, bytes: u32, value: u8) -> Result<(), String> {
+    guest::write(env, at, &vec![value; bytes as usize])
+}
+fn silence_mix(env: &mut Env<'_>, at: u32, bytes: u32, value: u8) -> Result<(), String> {
     env.cpu
         .write(at, &vec![value; bytes as usize])
         .map_err(|e| e.to_string())
 }
 
 fn dispatch(env: &mut Env<'_>, code: u32) -> Outcome {
-    let args = env.arg(0);
+    let args = guest::arg(env, 0);
     if code == 9 {
         return match read(env, args) {
             Ok(id) => stream::timer(env, id, None),
@@ -261,7 +283,8 @@ fn dispatch(env: &mut Env<'_>, code: u32) -> Outcome {
     }
 }
 
-fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
+fn execute(env: &mut Env<'_>, code: u32, args: u64) -> Result<(), String> {
+    let at = fields(env, args);
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
         audio.sync_clock(env.sys.clock.now_us());
     }
@@ -276,42 +299,38 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
         }
         3 => {
             let render = read(env, args)? == 0;
-            write(env, args + 16, u32::from(render))?;
-            write(env, args + 20, 0)?;
+            write(env, at(16, 24), u32::from(render))?;
+            write(env, at(20, 28), 0)?;
             let name: Vec<u8> = "Hitode audio\0"
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
             let needed = 8 + name.len() as u32 + 8;
-            let size = read(env, args + 8)?;
+            let size = read(env, at(8, 16))?;
             let hr = if render && size < needed {
-                write(env, args + 8, needed)?;
+                write(env, at(8, 16), needed)?;
                 0x8007_007a
             } else {
                 if render {
-                    let out = read(env, args + 4)?;
+                    let out = pointer(env, at(4, 8))?;
                     write(env, out, 8)?;
                     write(env, out + 4, 8 + name.len() as u32)?;
-                    env.cpu.write(out + 8, &name).map_err(|e| e.to_string())?;
-                    env.cpu
-                        .write(out + 8 + name.len() as u32, b"advaudio\0")
-                        .map_err(|e| e.to_string())?;
+                    guest::write(env, out + 8, &name)?;
+                    guest::write(env, out + 8 + name.len() as u64, b"advaudio\0")?;
                 }
                 0
             };
-            write(env, args + 12, hr)?;
+            write(env, at(12, 20), hr)?;
         }
         4 => {
-            let fmt = format(env, read(env, args + 40)?)?;
-            if read(env, args + 8)? != 0 || fmt.is_none() {
-                return write(env, args + 44, UNSUPPORTED);
+            let fmt = format(env, pointer(env, at(40, 48))?)?;
+            if read(env, at(8, 16))? != 0 || fmt.is_none() {
+                return write(env, at(44, 56), UNSUPPORTED);
             }
             let fmt = fmt.unwrap();
-            let duration =
-                u64::from(read(env, args + 24)?) | (u64::from(read(env, args + 28)?) << 32);
-            let period =
-                u64::from(read(env, args + 32)?) | (u64::from(read(env, args + 36)?) << 32);
-            let share = read(env, args + 12)?;
+            let duration = read_u64(env, at(24, 32))?;
+            let period = read_u64(env, at(32, 40))?;
+            let share = read(env, at(12, 20))?;
             let period_frames = (period * u64::from(fmt.rate) + 5_000_000) / 10_000_000;
             let mut frames = ((duration * u64::from(fmt.rate) + 5_000_000) / 10_000_000) as u32;
             if share == 1 && period_frames != 0 {
@@ -329,8 +348,9 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                 .cpu
                 .map_shared_audio(mix, mix_bytes)
                 .map_err(|e| e.to_string())?;
-            let ring = if native {
-                mix
+            let direct = native && !guest::wide(env.ext);
+            let ring = if direct {
+                mix.into()
             } else {
                 allocate(env, frames * fmt.align)?
             };
@@ -344,6 +364,14 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     0
                 },
             )?;
+            if !direct {
+                silence_mix(
+                    env,
+                    mix,
+                    mix_bytes,
+                    if fmt.mixer_bits() == 8 { 128 } else { 0 },
+                )?;
+            }
             let temporary = allocate(env, frames * fmt.align)?;
             let id = {
                 let streams = env.ext.get_or_default::<Streams>();
@@ -364,13 +392,14 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     notifications: Vec::new(),
                 },
             )?;
-            let flags = read(env, args + 16)?;
+            let flags = read(env, at(16, 24))?;
             env.ext.get_mut::<Streams>().streams.insert(
                 id,
                 Stream {
                     format: fmt,
                     ring,
                     mix,
+                    direct,
                     temporary,
                     frames,
                     period,
@@ -392,17 +421,17 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     quit: false,
                 },
             );
-            write(env, read(env, args + 48)?, u32::from(fmt.channels))?;
-            wide(env, read(env, args + 52)?, u64::from(id))?;
-            write(env, args + 44, 0)?;
+            write(env, pointer(env, at(48, 64))?, u32::from(fmt.channels))?;
+            write_u64(env, pointer(env, at(52, 72))?, u64::from(id))?;
+            write(env, at(44, 56), 0)?;
         }
         14 => {
             let supported =
-                read(env, args + 4)? == 0 && format(env, read(env, args + 12)?)?.is_some();
-            write(env, args + 16, if supported { 0 } else { UNSUPPORTED })?;
+                read(env, at(4, 8))? == 0 && format(env, pointer(env, at(12, 16))?)?.is_some();
+            write(env, at(16, 24), if supported { 0 } else { UNSUPPORTED })?;
         }
         16 => {
-            let out = read(env, args + 8)?;
+            let out = pointer(env, at(8, 16))?;
             // Stereo PCM16 at the mixer's native rate, WAVEFORMATEXTENSIBLE.
             let mut fmt = vec![0u8; 40];
             fmt[0..2].copy_from_slice(&0xfffeu16.to_le_bytes());
@@ -417,39 +446,32 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
             fmt[24..40].copy_from_slice(&[
                 1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
             ]);
-            env.cpu.write(out, &fmt).map_err(|e| e.to_string())?;
-            write(env, args + 12, 0)?;
+            guest::write(env, out, &fmt)?;
+            write(env, at(12, 24), 0)?;
         }
         17 => {
-            for (offset, period) in [12, 16].into_iter().zip(PERIODS) {
-                let out = read(env, args + offset)?;
+            for (out, period) in [at(12, 16), at(16, 24)].into_iter().zip(PERIODS) {
+                let out = pointer(env, out)?;
                 if out != 0 {
-                    wide(env, out, period)?;
+                    write_u64(env, out, period)?;
                 }
             }
-            write(env, args + 8, 0)?;
+            write(env, at(8, 12), 0)?;
         }
-        27 => write(env, args + 4, 3)?,
-        29 => write(env, args + 16, 0x8000_4001)?,
-        31 => write(env, read(env, args)?, 1)?,
+        27 => write(env, at(4, 8), 3)?,
+        29 => write(env, at(16, 32), 0x8000_4001)?,
+        31 => write(env, pointer(env, args)?, 1)?,
         33 => midi::unix_output(env, args)?,
         34 | 36 => {
             let msg = read(env, args + 4)?;
             let get_num = if code == 34 { 53 } else { 3 };
-            write(
-                env,
-                read(env, args + 20)?,
-                if msg == get_num || (100..=103).contains(&msg) {
-                    0
-                } else {
-                    8
-                },
-            )?;
+            let error = pointer(env, at(20, 32))?;
+            write(env, error, no_device_result(msg, get_num))?;
             if code != 36 {
-                write(env, read(env, args + 24)?, 0)?;
+                write(env, pointer(env, at(24, 40))?, 0)?;
             }
         }
-        35 => write(env, read(env, args)?, 1)?,
+        35 => write(env, pointer(env, args)?, 1)?,
         12 | 13 | 21 => return Err(format!("unsupported Unix entry {code}")),
         _ => {
             let id = read(env, args)?;

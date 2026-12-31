@@ -6,6 +6,7 @@ use adv_abi::dll64::Export64;
 use adv_abi::{Registry, guest::check_range};
 use adv_cpu::Cpu;
 use adv_cpu::backend::Prot;
+use adv_device::AudioControl;
 use adv_device::surface::{MemoryOperations, PresentedFrames, Snapshot, SurfaceStore};
 use adv_machine::amd64::{PAGE, RX, Stack64, Stop64};
 use adv_machine::{Clock, Machine, layout::PARK_ADDR};
@@ -19,7 +20,7 @@ const STYLE: u32 = 0x14cf_0000;
 /// The stand-ins have identifiers from here on, in the order of [`fakes`].
 const FAKE: u32 = 100;
 /// Windows modules and the functions the drivers call from them.
-const DLLS: [(&str, &[&str]); 2] = [
+const DLLS: [(&str, &[&str]); 4] = [
     (
         "user32.dll",
         &[
@@ -44,6 +45,8 @@ const DLLS: [(&str, &[&str]); 2] = [
         ],
     ),
     ("gdi32.dll", &["GetDIBits", "GetObjectW"]),
+    ("ntdll.dll", &["NtWaitForSingleObject"]),
+    ("winmm.dll", &["DriverCallback"]),
 ];
 /// The functions of `struct gdi_device_manager`.
 const MANAGER: [&str; 4] = ["add_gpu", "add_source", "add_monitor", "add_modes"];
@@ -119,6 +122,7 @@ impl World {
         services.cpu.map(PIXELS, 0x1_0000, Prot::RW).unwrap();
         let store = SurfaceStore::new(4, 2, PIXELS, 0x1_0000, Snapshot::default()).unwrap();
         services.ext.insert(store);
+        services.ext.insert(AudioControl::new(false));
         input::open_queue(&mut services.ext, 0);
         let mut guest = Machine64::new(0x1000);
         let provider = Provider {
@@ -351,7 +355,7 @@ impl World {
                 1
             }
             _ if name.starts_with("Get") || name.starts_with("Send") => self.window(name, args),
-            "InternalGetWindowText" => 0,
+            "InternalGetWindowText" | "NtWaitForSingleObject" => 0,
             _ => 1,
         };
         let state = &mut self.guest.state;
@@ -772,6 +776,210 @@ fn an_amd64_dialog_and_menu_reach_the_host() {
     assert_eq!(String::from_utf16_lossy(&file.text), "File");
     assert_eq!((file.submenu, file.command.id), (0x78, 0x99));
     assert_eq!(String::from_utf16_lossy(&file.children[0].text), "Open");
+}
+
+impl World {
+    /// Call entry `code` of the audio driver's Unix table with `args`.
+    fn audio(&mut self, code: u64, args: u64) {
+        let entry = self.u64(self.drivers.audio_table.0 + 8 * code);
+        assert_eq!(self.call(Abi::Unix, entry, &[args]), 0, "entry {code}");
+    }
+
+    /// Write 64-bit fields at `args`, after clearing the structure.
+    fn write_fields(&mut self, args: u64, fields: &[(u64, u64)]) {
+        self.write(args, &[0; 128]);
+        for &(offset, value) in fields {
+            self.write_u64(args + offset, value);
+        }
+    }
+}
+
+// spec: WINE-AUD-1 WINE-AUD-2 WINE-AUD-3
+#[test]
+fn an_amd64_stream_plays_from_buffers_above_four_gib() {
+    let mut world = World::new();
+    let mixer = world.services.ext.get::<AudioControl>().clone();
+    let mut reader = mixer.stream().device_reader(44100, 2).unwrap();
+    let (args, out) = (world.data, world.data + 0x200);
+
+    // get_endpoint_ids { flow, endpoints, size, result, num, default_idx }.
+    world.write_fields(args, &[(8, out), (16, 4)]);
+    world.audio(3, args);
+    assert_eq!(world.u32(args + 20), 0x8007_007a);
+    let needed = world.u32(args + 16);
+    world.audio(3, args);
+    let answer: Vec<_> = (5..8).map(|i| world.u32(args + 4 * i)).collect();
+    assert_eq!((needed, answer), (42, vec![0, 1, 0]));
+    // struct endpoint { name, device }, offsets of a string of each.
+    let (name, device) = (world.u32(out), world.u32(out + 4));
+    let mut text = [0; 9];
+    let memory = &world.guest.vm.memory;
+    memory.read(out + u64::from(device), &mut text).unwrap();
+    assert_eq!(&text, b"advaudio\0");
+    memory.read(out + u64::from(name), &mut text).unwrap();
+    assert_eq!(&text, b"H\0i\0t\0o\0d");
+
+    // create_stream of stereo floats and of the mixer's own PCM16.
+    for (tag, bits, sample) in [
+        (3, 32, 0.25f32.to_le_bytes().to_vec()),
+        (1, 16, 8192i16.to_le_bytes().to_vec()),
+    ] {
+        let align = bits / 4;
+        let format = args + 0x100;
+        let rates = [44100, 44100 * align, align | bits << 16, 0];
+        world.write_words(format, &[tag | 2 << 16]);
+        world.write_words(format + 4, &rates);
+        world.write_fields(
+            args,
+            &[
+                (32, 300_000),
+                (40, 100_000),
+                (48, format),
+                (64, out),
+                (72, out + 8),
+            ],
+        );
+        world.audio(4, args);
+        assert_eq!((world.u32(args + 56), world.u32(out)), (0, 2));
+        let stream = world.u64(out + 8);
+
+        // get_render_buffer { stream, frames, result, data }.
+        world.write_fields(args, &[(0, stream), (8, 882), (16, out + 16)]);
+        world.audio(10, args);
+        assert_eq!(world.u32(args + 12), 0);
+        let data = world.u64(out + 16);
+        assert!(data >> 32 != 0);
+        world.write(data, &sample.repeat(2 * 882));
+        // release_render_buffer { stream, written_frames, flags, result }.
+        world.write_fields(args, &[(0, stream), (8, 882)]);
+        world.audio(11, args);
+        assert_eq!(world.u32(args + 16), 0);
+
+        world.audio(6, args);
+        assert_eq!(world.u32(args + 8), 0);
+        let mut heard = [0.0; 882];
+        reader.read(&mut heard, 0);
+        let close = |level: &&f32| (**level - 0.25).abs() < 0.005;
+        assert!(heard.iter().filter(close).count() >= 800, "{tag}/{bits}");
+        let now = world.services.sys.clock.now_us();
+        world.services.sys.clock.advance_to(now + 10_000);
+        // get_current_padding { stream, result, padding }.
+        world.write_fields(args, &[(0, stream), (16, out + 24)]);
+        world.audio(20, args);
+        assert_eq!((world.u32(args + 8), world.u32(out + 24)), (0, 441));
+        // set_volumes { stream, master, volumes, session_volumes }.
+        world.write_words(out + 32, &[1f32.to_bits(); 2]);
+        let volumes = [
+            (0, stream),
+            (8, u64::from(1f32.to_bits())),
+            (16, out + 32),
+            (24, out + 32),
+        ];
+        world.write_fields(args, &volumes);
+        world.audio(24, args);
+
+        world.write_fields(args, &[(0, stream), (8, 5)]);
+        world.audio(7, args);
+        assert_eq!(world.u32(args + 8), 0);
+        // timer_loop keeps its thread waiting for the next period.
+        let entry = world.u64(world.drivers.audio_table.0 + 8 * 9);
+        let state = &mut world.guest.state;
+        state.regs[7] = args;
+        state.regs[RSP] = world.stack.top.0 - 0x208;
+        state.rip = entry;
+        state.abi = GuestAbi::SysV64;
+        world.write_u64(world.stack.top.0 - 0x208, world.returned.0);
+        assert_eq!(world.guest.run(10), Stop64::HostCall(TRAP));
+        let mut env = env(&mut world.services);
+        let now = env.sys.clock.now_us();
+        let flow = handle(&mut world.guest, &mut env).unwrap();
+        let until = |flow: Flow| match flow {
+            Flow::Block { wait, .. } => wait,
+            flow => panic!("{flow:?}"),
+        };
+        assert_eq!(until(flow.unwrap()), Wait::Until(now + 10_000));
+        env.sys.clock.advance_to(now + 10_000);
+        let flow = resume(&mut world.guest, &mut env, WakeReason::Timeout).unwrap();
+        assert_eq!(until(flow), Wait::Until(now + 20_000));
+
+        // release_stream { stream, timer_thread, result }. The timer's thread
+        // has ended meanwhile.
+        abandon(&mut world.services.ext, 0);
+        world.write_fields(args, &[(0, stream), (16, 5)]);
+        world.audio(5, args);
+        assert_eq!(world.u32(args + 16), 0);
+        assert!(world.guest.vm.memory.read(data, &mut [0]).is_err());
+    }
+}
+
+// spec: WINE-AUD-1 WINE-AUD-5
+#[test]
+fn amd64_winmm_messages_reach_the_synthesizer() {
+    let mut world = World::new();
+    let image = world.drivers.audio.bytes().to_vec();
+    let base = world.map(&image);
+    let exports = Pe64Image::parse(&image).unwrap().exports().unwrap();
+    let mut names: Vec<_> = exports
+        .iter()
+        .map(|export| (export.ordinal, export.name.clone().unwrap()))
+        .collect();
+    names.sort();
+    let expected = ["DriverProc", "auxMessage", "midMessage", "modMessage"];
+    let expected: Vec<_> = (1..).zip(expected.map(String::from)).collect();
+    assert_eq!(names, expected);
+    let export = |name: &str| {
+        let memory = &world.guest.vm.memory;
+        module_export(memory, base, name).unwrap()
+    };
+    let [driver, aux, mid, out] =
+        ["DriverProc", "auxMessage", "midMessage", "modMessage"].map(export);
+    // DRV_LOAD, then the device counts of the classes without devices.
+    assert_eq!(world.call(Abi::Windows, driver, &[0, 0, 1, 0, 0]), 1);
+    assert_eq!(world.call(Abi::Windows, aux, &[0, 3, 0, 0, 0]), 0);
+    assert_eq!(world.call(Abi::Windows, mid, &[0, 53, 0, 0, 0]), 0);
+    assert_eq!(world.call(Abi::Windows, mid, &[0, 3, 0, 0, 0]), 8);
+    assert_eq!(world.call(Abi::Windows, out, &[0, 1, 0, 0, 0]), 1);
+
+    // MODM_OPEN with MIDIOPENDESC { hMidi, dwCallback, dwInstance }.
+    let (args, notify) = (world.data, world.data + 0x100);
+    let (desc, header) = (world.data + 0x200, world.data + 0x300);
+    let (callback, instance) = (0x7ff6_0000_1234, 0x1_2345_6789);
+    world.write_fields(desc, &[(0, 0x24), (8, callback), (16, instance)]);
+    let flags = 0x3_0000;
+    assert_eq!(world.call(Abi::Windows, out, &[0, 3, 0, desc, flags]), 0);
+    let calls = world.calls();
+    let told = ("DriverCallback", [callback, 3, 0x24, 0x3c7, instance, 0, 0]);
+    assert_eq!(calls, [told]);
+
+    // midi_out_message { dev_id, msg, user, param_1, param_2, err, notify }
+    // answers with struct notify_context.
+    let sysex = world.data + 0x400;
+    world.write(sysex, &[0xf0, 0x7e, 0x7f, 9, 1, 0xf7]);
+    world.write_fields(header, &[(0, sysex), (8, 6)]);
+    let mut message = |msg: u64, p1: u64, p2: u64| {
+        let error = args + 0x80;
+        let fields = [
+            (0, msg << 32),
+            (16, p1),
+            (24, p2),
+            (32, error),
+            (40, notify),
+        ];
+        world.write_fields(args, &fields);
+        world.write(notify, &[0xee; 56]);
+        world.audio(33, args);
+        let words: Vec<_> = (0..7).map(|i| world.u64(notify + 8 * i)).collect();
+        (world.u32(error), words, world.u32(header + 24))
+    };
+    assert_eq!(message(7, 0x0064_3c90, 0), (0, vec![0; 7], 0));
+    // MODM_PREPARE needs MIDIHDR up to dwOffset, and MODM_LONGDATA reports
+    // MOM_DONE for the header.
+    assert_eq!(message(5, header, 43).0, 11);
+    assert_eq!(message(5, header, 112), (0, vec![0; 7], 2));
+    let done = vec![1 | 0x3c9_0000 << 32, header, 0, callback, 3, 0x24, instance];
+    assert_eq!(message(8, header, 112), (0, done, 3));
+    let closed = vec![1 | 0x3c8_0000 << 32, 0, 0, callback, 3, 0x24, instance];
+    assert_eq!(message(4, 0, 0), (0, closed, 3));
 }
 
 // spec: WINE-DLL-2

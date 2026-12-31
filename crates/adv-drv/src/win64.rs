@@ -1,4 +1,4 @@
-//! The user driver in an AMD64 process. Its guest runs on a [`Machine64`], beside
+//! The drivers in an AMD64 process. Its guest runs on a [`Machine64`], beside
 //! the machine whose environment holds the drivers' state and services. The
 //! handlers are the i386 ones: [`handle`] lends them the guest's memory, gives
 //! them the arguments of the trap the guest reached, and makes the guest calls
@@ -250,12 +250,16 @@ impl SurfaceMemory for Pixels<'_> {
 
 /// What [`install`] made for the session to publish.
 pub struct Drivers {
-    /// The driver's image, for the drive's `system32`.
+    /// The driver images, for the drive's `system32`.
     pub user: ModuleImage64,
+    pub audio: ModuleImage64,
+    /// [`crate::audio64`]'s Unix call table, which the loader binds to the
+    /// module [`crate::audio::MODULE`].
+    pub audio_table: GuestVa,
 }
 
-/// Install the driver for the process `machine` runs, with its state in `env`,
-/// over its surface store.
+/// Install both drivers for the process `machine` runs, with their state in
+/// `env`, over its surface store and mixer.
 pub fn install<C>(
     machine: &mut Machine64<C>,
     env: &mut Env<'_>,
@@ -272,7 +276,12 @@ pub fn install<C>(
     env.ext.insert(provider);
     env.ext.insert(wide);
     let user = crate::user64::install(&mut machine.vm, env)?;
-    Ok(Drivers { user })
+    let (audio, audio_table) = crate::audio64::install(&mut machine.vm, env)?;
+    Ok(Drivers {
+        user,
+        audio,
+        audio_table,
+    })
 }
 
 /// Take the functions the user driver calls from win32u.so, once it is loaded
