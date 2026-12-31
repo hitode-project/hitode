@@ -12,7 +12,7 @@
     type RepositoryDraft, type RepositoryKind,
   } from "../lib/repository";
   import {
-    cloudSync, configureCloud, configureRepository, exportCloudPassphrase, generateCloudPassphrase,
+    cloudServiceName, cloudSync, configureCloud, configureRepository, exportCloudPassphrase, generateCloudPassphrase,
     sameCloudBackendIdentity, testCloudConnection, testRepository,
     type PassphraseSource, type CloudConfigureInput, type CloudStatusView, type TrustedPeer,
   } from "../lib/save-sync.svelte";
@@ -26,6 +26,8 @@
     busy: boolean;
     onclose: () => void;
   } = $props();
+
+  const services = ["webDav", "smb", "r2", "s3", "directory"] as const;
 
   // The parent keys each edit session. Background refreshes must not reset a draft.
   const primary = untrack(() => id === null && (saved !== null || !cloudSync.enabled));
@@ -226,11 +228,9 @@
         {#if saved?.backend.kind === "hub"}
           <option value="hub">{t("Hitode 托管设备")}</option>
         {/if}
-        <option value="webDav">{t("网盘（WebDAV）")}</option>
-        <option value="smb">{t("家庭 NAS（SMB）")}</option>
-        <option value="r2">Cloudflare R2</option>
-        <option value="s3">{t("S3 兼容存储")}</option>
-        <option value="directory">{t("同步盘文件夹")}</option>
+        {#each services as kind}
+          <option value={kind}>{cloudServiceName(kind)}</option>
+        {/each}
       </select>
     </SelectFace>
   </div>

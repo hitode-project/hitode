@@ -6,7 +6,7 @@ import { pairedComputers } from "./sharing";
 import { collectSaveSources } from "./save-sync-pass";
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
 import { library } from "./library.svelte";
-import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig } from "./repository";
+import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig, type RepositoryKind } from "./repository";
 import { mergeSubtitleSync, prepareSubtitleSync } from "./fake-settings";
 import type { SharedSubtitles } from "./subtitle-sync";
 import { t } from "./i18n.svelte";
@@ -1726,13 +1726,18 @@ export const lanSync = new LanSyncStore();
 export const cloudSync = new CloudSyncStore();
 
 export function cloudService(backend: CloudBackendConfig): string {
-  switch (repositoryDraft(backend).kind) {
+  if (backend.kind === "hub" && !backend.peer) return t("本机托管");
+  return cloudServiceName(repositoryDraft(backend).kind);
+}
+
+export function cloudServiceName(kind: RepositoryKind): string {
+  switch (kind) {
     case "webDav": return "WebDAV";
     case "r2": return "Cloudflare R2";
-    case "s3": return "S3";
-    case "hub": return backend.kind === "hub" && !backend.peer ? t("本机托管") : t("托管设备");
-    case "smb": return "SMB / NAS";
-    case "directory": return t("同步盘文件夹");
+    case "s3": return t("S3 兼容");
+    case "hub": return t("托管设备");
+    case "smb": return "SMB";
+    case "directory": return t("本地文件夹");
     case "none": return t("同步位置");
   }
 }

@@ -5,7 +5,7 @@
   import { revealControl } from "../lib/reduced-motion";
   import { syncPortable } from "../lib/portable-sync.svelte";
   import {
-    acceptCloudOffer, cloudSync, labelFor, declineCloudOffer, lanSync, previewCloudOffer,
+    acceptCloudOffer, cloudServiceName, cloudSync, labelFor, declineCloudOffer, lanSync, previewCloudOffer,
     type IncomingCloudOfferView,
   } from "../lib/save-sync.svelte";
   import CloudPanel from "./CloudPanel.svelte";
@@ -92,7 +92,7 @@
     </div>
     {#each preview.repositories as repo}
       <div>
-        <strong>{repo.kind === "hub" ? t("托管设备") : repo.kind === "webDav" ? "WebDAV" : repo.kind === "s3" ? "S3" : "SMB / NAS"}</strong>
+        <strong>{cloudServiceName(repo.kind)}</strong>
         <bdi>{repo.kind === "hub" ? preview.senderDeviceName : repo.endpoint}{repo.bucketOrShare ? "/" + repo.bucketOrShare : ""}</bdi>
         · {repo.encrypted ? t("已加密") : t("未加密")}
         {#if repo.alreadyConfigured} · {t("已配置")}{/if}
