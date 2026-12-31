@@ -480,7 +480,7 @@ fn notify(env: &mut ServiceEnv<'_>, notice: Notice) -> Result<(), String> {
     if callback.flags & 0x70000 == 0x50000 {
         let event = callback.target as u32;
         if env.is_64() {
-            return settled(adv_nt::sync::set_event_service(env, event).map(drop));
+            return settled(adv_nt::sync::set_audio_event(env, event));
         }
         env.ext.get_mut::<Callbacks>().events.push(event);
         return Ok(());
