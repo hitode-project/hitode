@@ -84,7 +84,7 @@ System memory to a default surface MUST upload, and default to default MUST copy
 
 ### GFX-VK-1 Win64 Vulkan
 
-**Rule**: Win64 Vulkan calls MUST retain full-width guest pointers. A submitted buffer copy MUST observe writes to coherent mapped memory made before submission and expose the result after its fence signals. Dynamic rendering MUST publish the acquired swap chain image through the shared surface store in queue order.
+**Rule**: Win64 Vulkan calls MUST retain full-width guest pointers and report the current Win32 drawable area in pixels. A submitted buffer copy MUST observe writes to coherent mapped memory made before submission and expose the result after its fence signals. Dynamic rendering MUST publish the acquired swap chain image through the shared surface store in queue order.
 **Verification**: Test
 
 ## DXGI

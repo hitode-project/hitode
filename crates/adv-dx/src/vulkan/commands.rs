@@ -90,6 +90,7 @@ pub(super) struct Queries {
     written: Vec<bool>,
 }
 enum Cmd {
+    Execute(u64),
     Timestamp(u64, u32),
     Reset(u64, u32, u32),
     Transfer(Box<Transfer>),
@@ -157,6 +158,7 @@ impl State {
             for id in handles(m, wide(m, at + 48)?, word(m, at + 40)?)? {
                 let list = self.commands.get(&id).ok_or(Error::Status(-4))?;
                 list.execute(
+                    &self.commands,
                     &mut self.gpu,
                     &self.pipelines,
                     &self.sets,
@@ -430,6 +432,12 @@ impl State {
                     .commands;
                 let r = &self.resources;
                 let cmd = match api {
+                    CmdExecuteCommands => {
+                        for i in 0..p as u32 {
+                            list.push(Cmd::Execute(wide(m, q + 8 * u64::from(i))?));
+                        }
+                        return Ok(0);
+                    }
                     CmdResetQueryPool => Cmd::Reset(p, q as u32, out as u32),
                     CmdWriteTimestamp => Cmd::Timestamp(q, out as u32),
                     CmdCopyBuffer => {
@@ -621,6 +629,7 @@ impl State {
 impl List {
     fn execute(
         &self,
+        lists: &Map<u64, List>,
         gpu: &mut Gpu,
         pipelines: &Map<u64, Pipeline>,
         sets: &Map<u64, pipeline::Set>,
@@ -634,8 +643,14 @@ impl List {
         let mut index = None;
         let mut push = [0u8; 128];
         let mut slots = SlotBindings::default();
-        for cmd in &self.commands {
+        // Secondary command buffers inherit the active render pass. Replay their
+        // recorded commands in place without copying resources or guest data.
+        for cmd in self.commands.iter().flat_map(|cmd| match cmd {
+            Cmd::Execute(id) => lists[id].commands.as_slice(),
+            _ => std::slice::from_ref(cmd),
+        }) {
             match cmd {
+                Cmd::Execute(_) => return Err(Error::Status(-8)),
                 Cmd::Timestamp(id, n) => {
                     let pool = queries.get_mut(id).ok_or(Error::Status(-4))?;
                     gpu.timestamp(gpu::QuerySlot {
@@ -674,8 +689,8 @@ impl List {
                     let mut dynamic = offsets.iter();
                     for (i, id) in ids.iter().enumerate() {
                         let set = &sets[id];
-                        for (&binding, &desc) in &set.bindings {
-                            let slot = register(*first + i as u32, binding) as usize;
+                        for (&(binding, element), &desc) in &set.bindings {
+                            let slot = register(*first + i as u32, binding, element) as usize;
                             match desc {
                                 Descriptor::Buffer {
                                     buffer,

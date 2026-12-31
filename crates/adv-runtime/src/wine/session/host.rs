@@ -504,6 +504,13 @@ impl Host {
         let images = [drivers.user, drivers.audio].into_iter();
         #[cfg(feature = "gpu")]
         let images = images.chain(if graphics || frames.is_some() {
+            services.ext.insert(adv_dx::vulkan::Windows {
+                client: |ext, hwnd| {
+                    let [left, top, right, bottom] = adv_drv::user::window(ext, hwnd)?.client;
+                    Some([(right - left).max(0) as u32, (bottom - top).max(0) as u32])
+                },
+                front_frame: adv_drv::user::input::front_frame,
+            });
             Some(fronts.vulkan.install(&mut machine.vm)?)
         } else {
             None

@@ -635,7 +635,7 @@ impl Session64 {
                 entry,
                 &mut self.machine.state,
                 &mut self.machine.vm,
-                self.services.borrow_mut().ext.get_mut::<SurfaceStore>(),
+                &mut self.services.borrow_mut().ext,
             )?;
             return Ok(true);
         }

@@ -29,6 +29,7 @@ struct Binding {
 pub(super) struct Swap {
     images: Vec<u64>,
     surfaces: Vec<u32>,
+    hwnd: u32,
     next: usize,
     acquired: Vec<bool>,
 }
@@ -121,7 +122,7 @@ fn image_bytes(d: &ImageDesc) -> u64 {
     }
     size * u64::from(d.size.depth_or_layers) * u64::from(texel(d.format))
 }
-fn image_desc(m: &SparseMemory, p: u64, swap: bool) -> Vk<ImageDesc> {
+fn image_desc(m: &SparseMemory, p: u64, swap: bool, dim: u32) -> Vk<ImageDesc> {
     let (fmt, at, layers, mips, flags) = if swap {
         (word(m, p + 36)?, p + 44, 1, 1, word(m, p + 56)?)
     } else {
@@ -142,6 +143,9 @@ fn image_desc(m: &SparseMemory, p: u64, swap: bool) -> Vk<ImageDesc> {
         height: word(m, at + 4)?,
         depth_or_layers: layers,
     };
+    if !(1..=dim).contains(&size.width) || !(1..=dim).contains(&size.height) {
+        return Err(Error::Status(if swap { -1000001004 } else { -11 }));
+    }
     let mut usage = Usage::COPY_SRC | Usage::COPY_DST;
     if flags & 4 != 0 || swap {
         usage |= Usage::SAMPLED;
@@ -244,7 +248,12 @@ impl State {
                 r.buffers.remove(&p);
             }
             CreateImage => {
-                let native = self.gpu.device().create_image(&image_desc(m, p, false)?)?;
+                let native = self.gpu.device().create_image(&image_desc(
+                    m,
+                    p,
+                    false,
+                    self.gpu.device().caps().limits.max_image_2d,
+                )?)?;
                 let id = self.id();
                 self.resources.images.insert(id, native);
                 put(m, out, id)?;
@@ -272,9 +281,15 @@ impl State {
                     GetDeviceBufferMemoryRequirements | GetDeviceBufferMemoryRequirementsKHR => {
                         (wide(m, id + 24)?, 3u32)
                     }
-                    GetDeviceImageMemoryRequirements | GetDeviceImageMemoryRequirementsKHR => {
-                        (image_bytes(&image_desc(m, id, false)?), 1)
-                    }
+                    GetDeviceImageMemoryRequirements | GetDeviceImageMemoryRequirementsKHR => (
+                        image_bytes(&image_desc(
+                            m,
+                            id,
+                            false,
+                            self.gpu.device().caps().limits.max_image_2d,
+                        )?),
+                        1,
+                    ),
                     GetBufferMemoryRequirements
                     | GetBufferMemoryRequirements2
                     | GetBufferMemoryRequirements2KHR => (r.buffers[&id].size, 3),
@@ -396,7 +411,7 @@ impl State {
         api: Api,
         m: &mut SparseMemory,
         a: [u64; 10],
-        store: &mut SurfaceStore,
+        ext: &mut Ext,
     ) -> Vk<u64> {
         use Api::*;
         let [_, p, q, out, ..] = a;
@@ -406,10 +421,13 @@ impl State {
                 if !(2..=4).contains(&count) {
                     return Err(Error::Status(-3));
                 }
+                let hwnd = self.surfaces[&wide(m, p + 24)?];
+                let desc = image_desc(m, p, true, self.gpu.device().caps().limits.max_image_2d)?;
+                let store = ext.get_mut::<SurfaceStore>();
                 let mut images = Vec::new();
                 let mut surfaces = Vec::new();
                 for _ in 0..count {
-                    let native = self.gpu.device().create_image(&image_desc(m, p, true)?)?;
+                    let native = self.gpu.device().create_image(&desc)?;
                     let target = Target::from_parts(Image::from_native(native.clone()), None);
                     surfaces.push(store.insert_native(target).map_err(Error::Fault)?);
                     let id = self.id();
@@ -420,6 +438,7 @@ impl State {
                 self.swaps.insert(
                     id,
                     Swap {
+                        hwnd,
                         images,
                         surfaces,
                         next: 0,
@@ -434,7 +453,7 @@ impl State {
                         self.resources.images.remove(&id);
                     }
                     for id in s.surfaces {
-                        store.delete(id);
+                        ext.get_mut::<SurfaceStore>().delete(id);
                     }
                 }
             }
@@ -470,9 +489,10 @@ impl State {
                         .ok_or(Error::Status(-1000001004))?;
                     let index = word(m, indices + i * 4)? as usize;
                     let id = swap.surfaces[index];
-                    store
+                    ext.get_mut::<SurfaceStore>()
                         .present_native(id, None, &mut self.gpu)
                         .map_err(Error::Fault)?;
+                    (ext.get::<Windows>().front_frame)(ext, swap.hwnd, id);
                     swap.acquired[index] = false;
                     if results != 0 {
                         put(m, results + 4 * i, 0u32)?;

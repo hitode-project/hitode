@@ -35,7 +35,7 @@ pub(super) struct Graphics {
 }
 pub(super) struct Set {
     pool: u64,
-    pub bindings: std::collections::BTreeMap<u32, Descriptor>,
+    pub bindings: std::collections::BTreeMap<(u32, u32), Descriptor>,
 }
 #[derive(Clone, Copy)]
 pub(super) enum Descriptor {
@@ -99,8 +99,8 @@ fn component(m: &SparseMemory, at: u64) -> Vk<p::BlendComponent> {
         },
     })
 }
-pub(super) fn register(set: u32, binding: u32) -> u32 {
-    (set << 16) | binding
+pub(super) fn register(set: u32, binding: u32, element: u32) -> u32 {
+    (set << 24) | (binding << 8) | element
 }
 
 fn parse(code: &[u32]) -> Vk<Shader> {
@@ -115,7 +115,7 @@ fn parse(code: &[u32]) -> Vk<Shader> {
                 binding: PUSH,
             });
         } else if let Some(b) = &mut v.binding {
-            b.binding = register(b.group, b.binding);
+            b.binding = register(b.group, b.binding, 0);
             b.group = match v.space {
                 Space::Uniform => 0,
                 Space::Storage { .. } => 3,
@@ -131,11 +131,129 @@ fn parse(code: &[u32]) -> Vk<Shader> {
             };
         }
     }
+    split_arrays(&mut module)?;
     Ok(Shader {
         hash: xxh3_64(bytemuck::cast_slice(code)),
         variants: Map::default(),
         module,
     })
+}
+
+// The GPU front uses individual slots. Static accesses to a descriptor array
+// become globals so both backends see the same compact resource interface.
+fn split_arrays(module: &mut naga::Module) -> Vk {
+    use naga::{Expression as E, Literal as L};
+    let mut arrays = Map::default();
+    let mut globals = Vec::new();
+    for (handle, v) in module.global_variables.iter() {
+        if let TypeInner::BindingArray {
+            base,
+            size: naga::ArraySize::Constant(n),
+        } = module.types[v.ty].inner
+        {
+            globals.push((handle, v.clone(), base, n.get()));
+        }
+    }
+    for (handle, mut v, base, n) in globals {
+        v.ty = base;
+        let binding = v.binding.ok_or(Error::Status(-8))?;
+        let mut elements = Vec::new();
+        for i in 0..n {
+            v.binding = Some(ResourceBinding {
+                binding: binding.binding + i,
+                ..binding
+            });
+            elements.push(
+                module
+                    .global_variables
+                    .append(v.clone(), naga::Span::UNDEFINED),
+            );
+        }
+        arrays.insert(handle, elements);
+    }
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    for f in module
+        .functions
+        .iter_mut()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter_mut().map(|ep| &mut ep.function))
+    {
+        let mut replacements = Vec::new();
+        for (handle, e) in f.expressions.iter() {
+            let base = match *e {
+                E::AccessIndex { base, .. } | E::Access { base, .. } => base,
+                _ => continue,
+            };
+            let E::GlobalVariable(g) = f.expressions[base] else {
+                continue;
+            };
+            let Some(elements) = arrays.get(&g) else {
+                continue;
+            };
+            let index = match *e {
+                E::AccessIndex { index, .. } => index,
+                E::Access { index, .. } => {
+                    let expr = match f.expressions[index] {
+                        E::Constant(c) => &module.global_expressions[module.constants[c].init],
+                        ref e => e,
+                    };
+                    match *expr {
+                        E::Literal(L::U32(n)) => n,
+                        E::Literal(L::I32(n)) => n as u32,
+                        _ => return Err(Error::Status(-8)),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            replacements.push((
+                handle,
+                *elements.get(index as usize).ok_or(Error::Status(-8))?,
+            ));
+        }
+        if !replacements.is_empty() {
+            for (h, g) in replacements {
+                f.expressions[h] = E::GlobalVariable(g);
+            }
+            filter_emits(&mut f.body, &f.expressions);
+        }
+    }
+    Ok(())
+}
+
+fn filter_emits(block: &mut naga::Block, expressions: &naga::Arena<naga::Expression>) {
+    use naga::Statement as S;
+    for (mut stmt, span) in std::mem::take(block).span_into_iter() {
+        match &mut stmt {
+            S::Emit(range) => {
+                for h in range.clone() {
+                    if !expressions[h].needs_pre_emit() {
+                        block.push(S::Emit(naga::Range::new_from_bounds(h, h)), span);
+                    }
+                }
+                continue;
+            }
+            S::Block(child) => filter_emits(child, expressions),
+            S::If { accept, reject, .. } => {
+                filter_emits(accept, expressions);
+                filter_emits(reject, expressions);
+            }
+            S::Switch { cases, .. } => {
+                for case in cases {
+                    filter_emits(&mut case.body, expressions);
+                }
+            }
+            S::Loop {
+                body, continuing, ..
+            } => {
+                filter_emits(body, expressions);
+                filter_emits(continuing, expressions);
+            }
+            _ => {}
+        }
+        block.push(stmt, span);
+    }
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -397,42 +515,48 @@ impl State {
                         .ok_or(Error::Status(-4))?;
                     let binding = word(m, at + 24)?;
                     let kind = word(m, at + 36)?;
-                    if word(m, at + 28)? != 0 || word(m, at + 32)? != 1 {
-                        return Err(Error::Fault("Vulkan descriptor arrays".into()));
+                    let first = word(m, at + 28)?;
+                    for element in 0..word(m, at + 32)? {
+                        let descriptor = match kind {
+                            0..=3 => {
+                                let info = wide(m, at + 40)? + 24 * u64::from(element);
+                                Descriptor::Image {
+                                    view: if kind == 0 { 0 } else { wide(m, info + 8)? },
+                                    sampler: if kind < 2 { wide(m, info)? } else { 0 },
+                                    storage: kind == 3,
+                                }
+                            }
+                            6..=9 => {
+                                let info = wide(m, at + 48)? + 24 * u64::from(element);
+                                Descriptor::Buffer {
+                                    buffer: wide(m, info)?,
+                                    offset: wide(m, info + 8)?,
+                                    size: wide(m, info + 16)?,
+                                    storage: kind % 2 == 1,
+                                    dynamic: kind >= 8,
+                                }
+                            }
+                            _ => {
+                                return Err(Error::Fault(format!("Vulkan descriptor type {kind}")));
+                            }
+                        };
+                        set.bindings.insert((binding, first + element), descriptor);
                     }
-                    let descriptor = match kind {
-                        0..=3 => {
-                            let info = wide(m, at + 40)?;
-                            Descriptor::Image {
-                                view: if kind == 0 { 0 } else { wide(m, info + 8)? },
-                                sampler: if kind < 2 { wide(m, info)? } else { 0 },
-                                storage: kind == 3,
-                            }
-                        }
-                        6..=9 => {
-                            let info = wide(m, at + 48)?;
-                            Descriptor::Buffer {
-                                buffer: wide(m, info)?,
-                                offset: wide(m, info + 8)?,
-                                size: wide(m, info + 16)?,
-                                storage: kind % 2 == 1,
-                                dynamic: kind >= 8,
-                            }
-                        }
-                        _ => return Err(Error::Fault(format!("Vulkan descriptor type {kind}"))),
-                    };
-                    set.bindings.insert(binding, descriptor);
                 }
                 for i in 0..out as u32 {
                     let at = a[4] + 56 * u64::from(i);
                     let src = wide(m, at + 16)?;
                     let dst = wide(m, at + 32)?;
-                    let descriptor = self.sets[&src].bindings[&word(m, at + 24)?];
-                    self.sets
-                        .get_mut(&dst)
-                        .ok_or(Error::Status(-4))?
-                        .bindings
-                        .insert(word(m, at + 40)?, descriptor);
+                    let source = word(m, at + 24)?;
+                    let dest = word(m, at + 40)?;
+                    for i in 0..word(m, at + 48)? {
+                        let descriptor = self.sets[&src].bindings[&(source, word(m, at + 28)? + i)];
+                        self.sets
+                            .get_mut(&dst)
+                            .ok_or(Error::Status(-4))?
+                            .bindings
+                            .insert((dest, word(m, at + 44)? + i), descriptor);
+                    }
                 }
             }
             _ => unreachable!(),
@@ -498,7 +622,9 @@ fn pull(module: &mut naga::Module, name: &str, attrs: &[Attribute]) -> Vk {
     let mut globals = Map::default();
     let mut prefix = naga::Block::new();
     for (old_handle, ty, a) in inputs {
-        if (a.offset | a.stride) & 3 != 0 || !matches!(a.format, 37 | 100 | 103 | 106 | 109) {
+        if (a.offset | a.stride) & 3 != 0
+            || !matches!(a.format, 37 | 83 | 97 | 100 | 103 | 106 | 109)
+        {
             return Err(Error::Status(-8));
         }
         let builtin = Binding::BuiltIn(if a.instance {
@@ -541,7 +667,7 @@ fn pull(module: &mut naga::Module, name: &str, attrs: &[Attribute]) -> Vk {
         let base = ex.append(E::GlobalVariable(stream), span);
         let stride = ex.append(E::Literal(naga::Literal::U32(a.stride / 4)), span);
         let lanes = match a.format {
-            103 => 2,
+            97 | 103 => 2,
             106 => 3,
             109 => 4,
             _ => 1,
@@ -549,6 +675,12 @@ fn pull(module: &mut naga::Module, name: &str, attrs: &[Attribute]) -> Vk {
         let offsets: Vec<_> = (0..lanes)
             .map(|i| ex.append(E::Literal(naga::Literal::U32(a.offset / 4 + i)), span))
             .collect();
+        let width = match module.types[ty].inner {
+            TypeInner::Vector { size, .. } => size as usize,
+            _ => 1,
+        };
+        let zero = ex.append(E::Literal(naga::Literal::F32(0.)), span);
+        let one = ex.append(E::Literal(naga::Literal::F32(1.)), span);
         let start = ex.len();
         let first = ex.append(
             E::Binary {
@@ -570,9 +702,13 @@ fn pull(module: &mut naga::Module, name: &str, attrs: &[Attribute]) -> Vk {
             );
             let pointer = ex.append(E::Access { base, index }, span);
             let expr = ex.append(E::Load { pointer }, span);
-            let value = if a.format == 37 {
+            let value = if matches!(a.format, 37 | 83 | 97) {
                 E::Math {
-                    fun: naga::MathFunction::Unpack4x8unorm,
+                    fun: if a.format == 37 {
+                        naga::MathFunction::Unpack4x8unorm
+                    } else {
+                        naga::MathFunction::Unpack2x16float
+                    },
                     arg: expr,
                     arg1: None,
                     arg2: None,
@@ -585,9 +721,26 @@ fn pull(module: &mut naga::Module, name: &str, attrs: &[Attribute]) -> Vk {
                     convert: None,
                 }
             };
-            components.push(ex.append(value, span));
+            let part = ex.append(value, span);
+            let count = match a.format {
+                37 => 4,
+                83 | 97 => 2,
+                _ => 1,
+            };
+            if count == 1 {
+                components.push(part);
+            } else {
+                for index in 0..count {
+                    components.push(ex.append(E::AccessIndex { base: part, index }, span));
+                }
+            }
         }
-        let loaded = if lanes == 1 {
+        // Vertex fetch drops extra components and fills absent ones with (0,0,0,1).
+        components.truncate(width);
+        while components.len() < width {
+            components.push(if components.len() == 3 { one } else { zero });
+        }
+        let loaded = if width == 1 {
             components[0]
         } else {
             ex.append(E::Compose { ty, components }, span)

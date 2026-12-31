@@ -12,9 +12,15 @@ use adv_abi::guest::GuestPtr64;
 use adv_abi::guest::ms_x64::{Callee, Class, Invocation, ReturnValue};
 use adv_cpu::GuestVa;
 use adv_device::{gpu::Gpu, surface::SurfaceStore};
+use adv_machine::Ext;
 use adv_machine::amd64::{Amd64State, MemoryError, SparseMemory, Vm64};
 use rustc_hash::FxHashMap as Map;
 use std::sync::Arc;
+
+pub struct Windows {
+    pub client: fn(&Ext, u32) -> Option<[u32; 2]>,
+    pub front_frame: fn(&Ext, u32, u32),
+}
 
 pub const DLL: &str = "vulkan-1.dll";
 pub const TRAP: u32 = 0x564b_0000;
@@ -78,7 +84,7 @@ entries! {
     CreateCommandPool:4, ResetCommandPool:3, DestroyCommandPool:3, AllocateCommandBuffers:3,
     FreeCommandBuffers:4, BeginCommandBuffer:2, EndCommandBuffer:1, ResetCommandBuffer:2,
     CmdCopyBuffer:5, CmdCopyBufferToImage:6, CmdCopyImageToBuffer:6, CmdCopyImage:7,
-    CmdPipelineBarrier:10, CmdClearColorImage:6, CmdBeginRendering:2, CmdBeginRenderingKHR:2,
+    CmdExecuteCommands:3, CmdPipelineBarrier:10, CmdClearColorImage:6, CmdBeginRendering:2, CmdBeginRenderingKHR:2,
     CmdEndRendering:1, CmdEndRenderingKHR:1, CmdSetViewport:4, CmdSetScissor:4,
     CmdBindPipeline:3, CmdDraw:5, CmdDrawIndexed:6, CmdBindIndexBuffer:4,
     CmdBindVertexBuffers:5, CmdBindDescriptorSets:8, CmdPushConstants:6, CmdDispatch:4,
@@ -132,7 +138,7 @@ impl Loader {
         entry: u64,
         state: &mut Amd64State,
         vm: &mut Vm64,
-        store: &mut SurfaceStore,
+        ext: &mut Ext,
     ) -> Result<bool, String> {
         let index = (entry - self.base) / 2;
         let &(name, _, api, arity) = ENTRIES.get(index as usize).ok_or("unknown Vulkan entry")?;
@@ -163,7 +169,7 @@ impl Loader {
             .state
             .as_mut()
             .unwrap()
-            .call(api, a, self.base, vm, store);
+            .call(api, a, self.base, vm, ext);
         let value = match result {
             Ok(v) => v,
             Err(Error::Yield) => {
@@ -255,6 +261,7 @@ struct State {
     passes: Map<u64, commands::Pass>,
     framebuffers: Map<u64, Vec<u64>>,
     semaphores: Map<u64, bool>,
+    surfaces: Map<u64, u32>,
     swaps: Map<u64, resources::Swap>,
     shaders: Map<u64, pipeline::Shader>,
     pipelines: Map<u64, pipeline::Pipeline>,
@@ -272,6 +279,7 @@ impl State {
             passes: Map::default(),
             framebuffers: Map::default(),
             semaphores: Map::default(),
+            surfaces: Map::default(),
             swaps: Map::default(),
             shaders: Map::default(),
             pipelines: Map::default(),
@@ -282,14 +290,7 @@ impl State {
         self.next += 1;
         self.next
     }
-    fn call(
-        &mut self,
-        api: Api,
-        a: [u64; 10],
-        base: u64,
-        vm: &mut Vm64,
-        store: &mut SurfaceStore,
-    ) -> Vk<u64> {
+    fn call(&mut self, api: Api, a: [u64; 10], base: u64, vm: &mut Vm64, ext: &mut Ext) -> Vk<u64> {
         use Api::*;
         let m = &mut vm.memory;
         match api {
@@ -306,11 +307,26 @@ impl State {
                 return Ok(found.map_or(0, |i| base + 2 * i as u64));
             }
             CreateInstance => put(m, a[2], self.id())?,
-            CreateWin32SurfaceKHR
-            | CreateDevice
-            | CreatePipelineCache
-            | CreateCommandPool
-            | CreateDescriptorPool
+            CreateWin32SurfaceKHR => {
+                let id = self.id();
+                self.surfaces.insert(id, word(m, a[1] + 32)?);
+                put(m, a[3], id)?;
+            }
+            DestroySurfaceKHR => {
+                self.surfaces.remove(&a[1]);
+            }
+            GetPhysicalDeviceSurfaceCapabilitiesKHR => {
+                let hwnd = self.surfaces[&a[1]];
+                let [width, height] =
+                    (ext.get::<Windows>().client)(ext, hwnd).ok_or(Error::Status(-1000000000))?;
+                let dim = self.gpu.device().caps().limits.max_image_2d;
+                put(
+                    m,
+                    a[2],
+                    [2u32, 4, width, height, 1, 1, dim, dim, 1, 1, 1, 1, 0x17],
+                )?;
+            }
+            CreateDevice | CreatePipelineCache | CreateCommandPool | CreateDescriptorPool
             | CreatePipelineLayout => put(m, a[3], self.id())?,
             CreateDescriptorSetLayout
             | GetDescriptorSetLayoutSupport
@@ -319,7 +335,7 @@ impl State {
                 let bindings = wide(m, a[1] + 24)?;
                 for i in 0..u64::from(word(m, a[1] + 20)?) {
                     let at = bindings + i * 24;
-                    supported &= matches!(word(m,at+4)?,0..=3|6..=9) && word(m, at + 8)? == 1;
+                    supported &= matches!(word(m,at+4)?,0..=3|6..=9) && word(m, at + 8)? <= 256;
                 }
                 if api == CreateDescriptorSetLayout {
                     if !supported {
@@ -347,7 +363,6 @@ impl State {
             | MergePipelineCaches
             | DestroyInstance
             | DestroyDevice
-            | DestroySurfaceKHR
             | DestroyDescriptorSetLayout
             | DestroyPipelineLayout => {}
             GetDeviceQueue => put(m, a[3], 2u64)?,
@@ -378,7 +393,6 @@ impl State {
             | EnumerateDeviceLayerProperties
             | GetPhysicalDeviceWin32PresentationSupportKHR
             | GetPhysicalDeviceSurfaceSupportKHR
-            | GetPhysicalDeviceSurfaceCapabilitiesKHR
             | GetPhysicalDeviceSurfaceFormatsKHR
             | GetPhysicalDeviceSurfacePresentModesKHR => {
                 return adapter::query(self.gpu.device().caps(), api, m, a);
@@ -387,7 +401,7 @@ impl State {
             | DestroySwapchainKHR
             | GetSwapchainImagesKHR
             | AcquireNextImageKHR
-            | QueuePresentKHR => return self.swap(api, m, a, store),
+            | QueuePresentKHR => return self.swap(api, m, a, ext),
             AllocateMemory
             | FreeMemory
             | MapMemory

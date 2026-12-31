@@ -91,7 +91,7 @@ fn format_flags(caps: &Caps, n: u32) -> [u32; 3] {
     [
         0,
         optimal,
-        if matches!(n, 37 | 100 | 103 | 106 | 109) {
+        if matches!(n, 37 | 83 | 97 | 100 | 103 | 106 | 109) {
             64
         } else {
             0
@@ -329,25 +329,6 @@ pub(super) fn query(c: &Caps, api: Api, m: &mut SparseMemory, a: [u64; 10]) -> V
         }
         GetPhysicalDeviceWin32PresentationSupportKHR => return Ok(u64::from(y == 0)),
         GetPhysicalDeviceSurfaceSupportKHR => put(m, w, u32::from(y == 0))?,
-        GetPhysicalDeviceSurfaceCapabilitiesKHR => put(
-            m,
-            z,
-            [
-                2u32,
-                4,
-                u32::MAX,
-                u32::MAX,
-                1,
-                1,
-                dim,
-                dim,
-                1,
-                1,
-                1,
-                1,
-                0x17,
-            ],
-        )?,
         GetPhysicalDeviceSurfaceFormatsKHR => {
             return enumerate(m, z, w, &[[44u32, 0], [50, 0], [37, 0], [43, 0]]);
         }

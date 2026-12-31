@@ -3564,12 +3564,15 @@ mod launch {
             &[h + 24, h + 40, h + 48, h + 104],
             &[0, 1]
         );
+        call!("vkCreateSemaphore", &[h + 24, p, 0, h + 168], &[0]);
+        call!("vkCreateSemaphore", &[h + 24, p, 0, h + 176], &[0]);
         call!(
             "vkAcquireNextImageKHR",
-            &[h + 24, h + 40, u64::MAX, 0, 0, h + 56],
-            &[0, 1]
+            &[h + 24, h + 40, u64::MAX, h + 168, 0, h + 56],
+            &[0, 1, 3]
         );
-        a.mov(rax, qword_ptr(rbx + 104)).unwrap();
+        a.mov(eax, dword_ptr(rbx + 56)).unwrap();
+        a.mov(rax, qword_ptr(rbx + rax * 8 + 104)).unwrap();
         a.mov(qword_ptr(rbx + 440), rax).unwrap();
         call!("vkCreateImageView", &[h + 24, p + 160, 0, p + 1040], &[0]);
         call!("vkCreateShaderModule", &[h + 24, p + 240, 0, p + 312], &[0]);
@@ -3625,7 +3628,15 @@ mod launch {
         );
         a.mov(rbx, h).unwrap();
         a.mov(qword_ptr(rbx + 160), rax).unwrap();
-        call!("vkQueuePresentKHR", &[h + 32, p + 1184], &[0]);
+        call!("vkGetDeviceProcAddr", &[h + 24, p + 1552], &[0]);
+        a.mov(qword_ptr(rbx + 184), rax).unwrap();
+        call_front(
+            &mut a,
+            Target::Import(h + 184),
+            &[h + 32, p + 1184],
+            &[0],
+            h + 192,
+        );
         a.add(rsp, 104).unwrap();
         a.ret().unwrap();
         fs::write(config.exe.unwrap(), program(a)).unwrap();
@@ -3640,6 +3651,7 @@ mod launch {
             .unwrap();
         write_words(m, code, &words);
         m.vm.memory.write(p + 1280, b"vkCreateInstance\0").unwrap();
+        m.vm.memory.write(p + 1552, b"vkQueuePresentKHR\0").unwrap();
         write_words(m, h + 8, &[1]);
         write_words(m, h + 48, &[2]);
         write_words(m, p + 96, &[2, 44, 0, 32, 32, 1, 16]);
@@ -3665,7 +3677,12 @@ mod launch {
             (616, p + 648),
             (768, p + 792),
             (976, p + 1024),
+            // VkSubmitInfo waits on acquisition and signals the present wait.
+            (1128, h + 168),
+            (1136, p + 1264),
             (1152, h + 80),
+            (1168, h + 176),
+            (1208, h + 176),
             (1224, h + 40),
             (1232, h + 56),
         ] {
@@ -3689,7 +3706,11 @@ mod launch {
             (876, 1),
             (972, 1),
             (1068, 1),
+            (1120, 1),
+            (1264, 0x400),
             (1144, 1),
+            (1160, 1),
+            (1200, 1),
             (1216, 1),
         ] {
             write_words(m, p + offset, &[value]);

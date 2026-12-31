@@ -7,7 +7,11 @@ fn mapped_suballocations_copy_at_submit_and_signal_the_fence() {
     use Api::*;
     let mut vm = Vm64::new(SparseMemory::new(1024));
     let base = vm.allocate(Placement::TopDown, 4096).unwrap().0;
-    let mut store = SurfaceStore::new(16, 16, 0x10000, 0x10000, Default::default()).unwrap();
+    let mut ext = Ext::default();
+    ext.insert(Windows {
+        client: |_, hwnd| (hwnd == 42).then_some([800, 600]),
+        front_frame: |_, _, _| {},
+    });
     let mut loader = Loader::default();
     loader.install(&mut vm).unwrap();
     let out = base + 512;
@@ -25,10 +29,20 @@ fn mapped_suballocations_copy_at_submit_and_signal_the_fence() {
                 put(&mut vm.memory, rsp + 8 + i as u64 * 8, arg).unwrap();
             }
         }
-        while loader.dispatch(entry, &mut state, vm, &mut store).unwrap() {}
+        while loader.dispatch(entry, &mut state, vm, &mut ext).unwrap() {}
         assert_eq!(state.rip, base);
         state.regs[0]
     };
+    put(&mut vm.memory, base + 32, 42u64).unwrap();
+    invoke(&mut vm, CreateWin32SurfaceKHR, &[1, base, 0, out]);
+    let surface = wide(&vm.memory, out).unwrap();
+    invoke(
+        &mut vm,
+        GetPhysicalDeviceSurfaceCapabilitiesKHR,
+        &[1, surface, out],
+    );
+    assert_eq!(word(&vm.memory, out + 8).unwrap(), 800);
+    assert_eq!(word(&vm.memory, out + 12).unwrap(), 600);
     put(&mut vm.memory, base + 16, 4096u64).unwrap();
     put(&mut vm.memory, base + 24, 1u32).unwrap();
     invoke(&mut vm, AllocateMemory, &[1, base, 0, out]);
@@ -46,9 +60,15 @@ fn mapped_suballocations_copy_at_submit_and_signal_the_fence() {
     put(&mut vm.memory, base + 28, 1u32).unwrap();
     invoke(&mut vm, AllocateCommandBuffers, &[1, base, out]);
     let cb = wide(&vm.memory, out).unwrap();
-    invoke(&mut vm, BeginCommandBuffer, &[cb, base]);
+    put(&mut vm.memory, base + 24, 1u32).unwrap();
+    invoke(&mut vm, AllocateCommandBuffers, &[1, base, out + 16]);
+    let secondary = wide(&vm.memory, out + 16).unwrap();
+    invoke(&mut vm, BeginCommandBuffer, &[secondary, base]);
     put(&mut vm.memory, base, [4u64, 8, 4]).unwrap();
-    invoke(&mut vm, CmdCopyBuffer, &[cb, src, dst, 1, base]);
+    invoke(&mut vm, CmdCopyBuffer, &[secondary, src, dst, 1, base]);
+    invoke(&mut vm, EndCommandBuffer, &[secondary]);
+    invoke(&mut vm, BeginCommandBuffer, &[cb, base]);
+    invoke(&mut vm, CmdExecuteCommands, &[cb, 1, out + 16]);
     invoke(&mut vm, EndCommandBuffer, &[cb]);
     put(&mut vm.memory, mapped + 4, 0x0123_4567u32).unwrap();
     invoke(&mut vm, CreateFence, &[1, base, 0, out + 8]);
