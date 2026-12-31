@@ -183,6 +183,54 @@ fn bindings_place_stack_and_floating_arguments_and_results() {
     assert!(DirectBody64::bind(weigh, &variadic).is_none());
 }
 
+// spec: NAT-BODY-6
+#[test]
+fn a_large_backward_copy_reenters_with_the_prefix_and_returns_once() {
+    let mut space = GuestAddressSpace::new(4097);
+    let chunk = 16u64 << 20;
+    let stack = DATA + chunk + 128;
+    space
+        .map_zeroed(
+            DATA,
+            chunk + PAGE,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+    let mut state = ScalarState::new(HOST);
+    state.regs[Gpr::Rsp as usize] = stack;
+    state.regs[Gpr::Rcx as usize] = DATA + 8;
+    state.regs[Gpr::Rdx as usize] = DATA;
+    state.regs[Gpr::R8 as usize] = chunk + 8;
+    let mut guest = Guest { state, space };
+    guest.put(stack, CODE);
+    guest.put(DATA, 1u64);
+    guest.put(DATA + 8, 2u64);
+    guest.put(DATA + chunk, 3u64);
+    let step = |g: &mut Guest| {
+        copy_step(Invocation {
+            state: &mut g.state,
+            space: &mut g.space,
+        })
+        .unwrap()
+    };
+    step(&mut guest);
+    assert_eq!(guest.state.rip, HOST);
+    assert_eq!(guest.state.regs[Gpr::Rsp as usize], stack);
+    assert_eq!(guest.state.regs[Gpr::R8 as usize], 8);
+    assert_eq!(guest.get::<u64>(DATA + 8), 2);
+    assert_eq!(guest.get::<u64>(DATA + 16), 2);
+    assert_eq!(guest.get::<u64>(DATA + chunk + 8), 3);
+    step(&mut guest);
+    assert_eq!(guest.get::<u64>(DATA + 8), 1);
+    assert_eq!(guest.state.rip, CODE);
+    assert_eq!(guest.state.regs[Gpr::Rsp as usize], stack + 8);
+    assert_eq!(guest.state.regs[Gpr::Rax as usize], DATA + 8);
+}
+
 #[test]
 fn copies_match_the_host_for_every_overlap() {
     let pattern: Vec<u8> = (0..3 * PAGE).map(|i| (i * 7 + i / 251) as u8).collect();

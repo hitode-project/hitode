@@ -389,6 +389,14 @@ impl Session64 {
         let mut bindings = Vec::new();
         for (name, slot, rva) in exports {
             let original = GuestVa(base.0 + u64::from(rva));
+            if module == "ntdll.dll"
+                && name == "memcpy"
+                && self
+                    .bind_internal_copy(original)
+                    .map_err(|e| format!("ntdll memcpy: {e:?}"))?
+            {
+                continue;
+            }
             let target = if dx {
                 let Some(target) = self.win64_import(&module, &name, None)? else {
                     continue;

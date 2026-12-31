@@ -72,7 +72,7 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 **Rule**: Hot functions that complete without waits, thread switches or guest calls MUST bind as direct bodies under A64-CALL-2. Service bodies MAY change host state, such as server objects, queues and file positions, but MUST NOT read guest registers or schedule threads. Each binding MUST declare its calling convention, argument bytes and result registers.
 **Verification**: Test
 
-On AMD64, consecutive direct bodies retain the running thread and its quantum. Reentry checks the remaining deadline and frontend interrupt. Calls that write to tracked section views still take the guest path.
+On AMD64, consecutive direct bodies retain the running thread and its quantum. Reentry checks the remaining deadline and frontend interrupt. Calls that write to tracked section views still take the guest path. The identified AMD64 `ntdll` copy entry also serves calls from within the module. Large disjoint and backward copies can leave a shorter prefix at the same thunk between scheduling checks.
 
 | Group | Service functions |
 |---|---|

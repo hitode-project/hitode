@@ -19,6 +19,7 @@ use super::{
 };
 
 mod crt;
+pub use crt::copy_step;
 mod sync;
 
 /// What the machine tells a body about itself. The default lends no services,

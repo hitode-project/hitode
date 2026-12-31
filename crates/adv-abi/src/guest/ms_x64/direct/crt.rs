@@ -35,6 +35,37 @@ fn page_rest(at: u64) -> usize {
     PAGE - at as usize % PAGE
 }
 
+/// Run one preemptible Win64 copy step. For a large disjoint or backward
+/// copy the remaining prefix is itself a valid call with the same return
+/// value. Leave RIP at the thunk so the owner checks its deadline and inputs
+/// before executing the next step.
+pub fn copy_step(call: Invocation<'_>) -> Result<(), Stop> {
+    let length = call.gpr(Gpr::R8);
+    if length <= LONGEST {
+        return MEMMOVE.run(call, Host::default());
+    }
+    let target = call.gpr(Gpr::Rcx);
+    let source = call.gpr(Gpr::Rdx);
+    if source.wrapping_sub(target) < length {
+        return Err(Stop::Slow);
+    }
+    call.return_target().map_err(|_| Stop::Slow)?;
+    let mut memory = Memory64 {
+        return_slot: call.gpr(Gpr::Rsp),
+        space: call.space,
+        host: Host::default(),
+    };
+    memory.check(source, length as usize, Access::Read)?;
+    memory.check(target, length as usize, Access::Write)?;
+    let remaining = length - LONGEST;
+    memmove(
+        &mut memory,
+        [target + remaining, source + remaining, LONGEST, 0, 0, 0, 0],
+    )?;
+    call.state.regs[Gpr::R8 as usize] = remaining;
+    Ok(())
+}
+
 fn memmove(memory: &mut Memory64<'_>, [target, source, length, ..]: [u64; 7]) -> Result<u64, Stop> {
     let length = whole(length)?;
     // Both ranges are in reach before the first write, so no piece can stop.

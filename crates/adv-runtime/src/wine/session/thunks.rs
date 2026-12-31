@@ -64,6 +64,61 @@ impl Session64 {
         Ok(entry)
     }
 
+    /// Heap reallocations call ntdll's memcpy internally, without reading
+    /// its export table. Bind the identity-checked entry as well. The first
+    /// two instructions are position independent and have no memory operands.
+    pub(super) fn bind_internal_copy(&mut self, original: GuestVa) -> Result<bool, MemoryError> {
+        use adv_machine::amd64::{GRANULE, PAGE, RW};
+        let vm = &mut self.machine.vm;
+        let mut prefix = [0; 6];
+        vm.memory.read(original.0, &mut prefix)?;
+        if prefix != [0x48, 0x89, 0xc8, 0x48, 0x29, 0xd1] {
+            return Ok(false);
+        }
+        let Ok(relay) = vm.reserve_in(
+            Placement::BottomUp,
+            24,
+            original.0..original.0 + i32::MAX as u64 - 24,
+            GRANULE,
+        ) else {
+            return Ok(false);
+        };
+        vm.commit(relay, 24, RW)?;
+        // On a decline execute mov rax,rcx / sub rcx,rdx and rejoin the body.
+        vm.memory.write(relay.0, &prefix)?;
+        vm.memory.write(relay.0 + 6, &[0xe9])?;
+        let back = (original.0 as i64 + 6 - (relay.0 as i64 + 11)) as i32;
+        vm.memory.write(relay.0 + 7, &back.to_le_bytes())?;
+        let entry = self.register_host_thunk(
+            self.fronts.direct.len() as u32,
+            move |Invocation { state, space }| match direct::copy_step(Invocation { state, space })
+            {
+                Ok(()) => Ok(()),
+                Err(Stop::Slow) => {
+                    state.rip = relay.0;
+                    Ok(())
+                }
+                Err(e) => Err(format!("AMD64 copy: {e:?}")),
+            },
+        )?;
+        self.fronts.direct.insert(entry.0, relay);
+        let vm = &mut self.machine.vm;
+        vm.memory.write(relay.0 + 16, &entry.0.to_le_bytes())?;
+        vm.protect(relay, 24, RX)?;
+        // jmp qword ptr [rip+disp32] through the adjacent relay slot.
+        let mut jump = [0xff, 0x25, 0, 0, 0, 0];
+        jump[2..].copy_from_slice(&((relay.0 + 16 - (original.0 + 6)) as i32).to_le_bytes());
+        let page = GuestVa(original.0 & !(PAGE - 1));
+        let perm = vm
+            .memory
+            .page_permissions(original.0)
+            .ok_or(MemoryError::Unmapped(original.0))?;
+        vm.protect(page, PAGE, RW)?;
+        vm.memory.write(original.0, &jump)?;
+        vm.protect(page, PAGE, perm)?;
+        Ok(true)
+    }
+
     /// Bind a method or export of the installed DirectX fronts. The same
     /// owner supplies the hot body's services and its full handler's Env.
     pub fn register_dx(
