@@ -11,6 +11,37 @@
   --sel: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
+/* Save sync uses native disclosures for static content and buttons for lists loaded on demand. */
+.sync-disclosure {
+  box-sizing: border-box;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: var(--inline-gap);
+  width: 100%;
+  min-width: 0;
+  min-height: var(--row-height-sm);
+  padding: 0;
+  list-style: none;
+  color: var(--fg2);
+  font-size: var(--text-body);
+  line-height: 1.4;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.sync-disclosure:disabled { cursor: default; color: var(--fg3); }
+summary.sync-disclosure::-webkit-details-marker { display: none; }
+.sync-disclosure:hover:not(:disabled) { color: var(--accent); }
+.sync-disclosure:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sync-disclosure > svg { flex: none; margin-inline-start: auto; }
+details[open] > .sync-disclosure > svg,
+.sync-disclosure[aria-expanded="true"] > svg { transform: rotate(180deg); }
+details[open] > .sync-disclosure { margin-bottom: var(--label-gap); }
+
 /* Segmented choices: a tinted track, a raised thumb, accent ink. `.mini` is
    the small one inside list rows, whose own tint shows through the track. */
 :root[data-panels="cards"] .seg {
@@ -221,6 +252,7 @@
     transition: opacity var(--motion-base) var(--ease-enter);
     @starting-style { opacity: 0; }
   }
+  .sync-disclosure > svg,
   :root[data-panels="cards"] :is(.settings-groups, .subpage, .game-sheet) summary > span[aria-hidden="true"] {
     transition: transform var(--motion-medium) var(--ease-glide);
   }

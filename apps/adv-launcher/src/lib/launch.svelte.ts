@@ -457,7 +457,7 @@ export class LaunchFlow {
           return;
         }
         if (pass.cloudError && isPersistentCloudSyncError(pass.cloudError)) {
-          this.#blocked(t("存档仓库同步失败"), "sync-error");
+          this.#blocked(t("云同步失败"), "sync-error");
           return;
         }
       }

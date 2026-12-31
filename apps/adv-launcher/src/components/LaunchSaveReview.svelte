@@ -20,8 +20,7 @@
 
 <section aria-label={t("确认存档位置")}>
   <h2>{t("确认存档位置")}</h2>
-  <p>{t("同步存档将写入此电脑上经你确认的位置。")}</p>
-  <p>{t("同步可能覆盖所选位置的数据。请只允许此游戏专用的文件、文件夹和注册表项。")}</p>
+  <p>{t("同步可能覆盖数据，请只选择此游戏专用的位置。")}</p>
   {#if items.length}
     <div class="choices">
       {#each items as choice, i}
@@ -73,7 +72,7 @@
 <style>
   section { flex: 0 0 auto; width: min(100%, 30rem); margin: 1rem auto; overflow-wrap: anywhere; }
   h2 { font-size: 1.1rem; }
-  p, small { color: var(--fg2); }
+  p, small { color: var(--fg3); font-size: var(--text-caption); }
   p[role="alert"] { color: var(--danger); }
   .choices { max-height: 32vh; overflow: auto; overscroll-behavior: contain; text-align: start; }
   label { display: flex; gap: 12px; padding: 10px; align-items: flex-start; border-bottom: 1px solid var(--line); cursor: pointer; }

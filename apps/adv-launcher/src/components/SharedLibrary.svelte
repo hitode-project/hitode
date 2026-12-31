@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import { onMount } from "svelte";
   import { revealControl } from "../lib/reduced-motion";
   import { expand } from "../lib/transitions";
@@ -54,9 +55,9 @@
 </script>
 
 <div class="shared">
-  <button class="quiet" bind:this={trigger} aria-expanded={open}
+  <button class="sync-disclosure" bind:this={trigger} aria-expanded={open}
     onclick={() => { open = !open; if (open) void load(0); }}>
-    {t("浏览 {0} 的游戏库", name)} {open ? "▴" : "▾"}
+    {t("浏览 {0} 的游戏库", name)} <Icon name="chevron-down" size={14} />
   </button>
   {#if active}
     <div class="activity" role="status">
@@ -80,7 +81,7 @@
   {/if}
   {#if open}
     <div class="toolbar">
-      <p>{t("仅添加来自可信电脑的游戏。存档由配对同步单独处理。")}</p>
+      <p>{t("仅添加来自可信电脑的游戏。")}</p>
       <button class="quiet" disabled={busy} onclick={() => load(0)}>{t("刷新")}</button>
     </div>
     {#if loading}<progress></progress>
@@ -151,7 +152,7 @@
 </div>
 <style>
   .shared { padding: 0 0 12px; }
-  .shared p { font-size: 12.5px; line-height: 1.5; color: var(--fg3); margin: 4px 0; }
+  .shared p { font-size: var(--text-caption); line-height: 1.5; color: var(--fg3); margin: 4px 0; }
   .shared .offer { color: var(--accent); }
   .shared [role="alert"] { color: var(--danger); }
   .items { max-height: min(56vh, 580px); overflow: auto; }
@@ -161,5 +162,5 @@
   .title, .activity { font-size: 14px; overflow-wrap: anywhere; }
   .activity { padding: 8px 0; }
   progress { accent-color: var(--accent); width: 100%; height: 6px; }
-  .shared button { min-height: var(--action-height-lg); white-space: normal; overflow-wrap: anywhere; }
+  .shared button:not(.sync-disclosure) { min-height: var(--action-height-lg); white-space: normal; overflow-wrap: anywhere; }
 </style>

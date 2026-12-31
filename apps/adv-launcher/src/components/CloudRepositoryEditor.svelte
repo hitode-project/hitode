@@ -17,12 +17,11 @@
     type PassphraseSource, type CloudConfigureInput, type CloudStatusView, type TrustedPeer,
   } from "../lib/save-sync.svelte";
 
-  let { title, id, saved, sources, hubPeer, peers, busy = $bindable(), onclose }: {
+  let { title, id, saved, sources, peers, busy = $bindable(), onclose }: {
     sources: PassphraseSource[];
     title: string;
     id: string | null;
     saved: CloudStatusView | null;
-    hubPeer: string | undefined;
     peers: TrustedPeer[];
     busy: boolean;
     onclose: () => void;
@@ -32,7 +31,7 @@
   const primary = untrack(() => id === null && (saved !== null || !cloudSync.enabled));
   const targetFixed = $derived(id !== null);
   let draft = $state<RepositoryDraft>(untrack(() => saved ? repositoryDraft(saved.backend)
-    : hubPeer !== undefined ? newRepository("hub", hubPeer) : newRepository("webDav")));
+    : newRepository("webDav")));
   let cloudEncrypt = $state(untrack(() => saved?.encrypt ?? true));
   let mounted = true;
   let done = $state(false);
@@ -57,7 +56,7 @@
   let revealedPassphrase = $state<string | null>(null);
   let editingPassphrase = $state(false);
   const sameSavedCloudBackend = $derived(sameCloudBackendIdentity(saved?.backend, backend));
-  const source = untrack(() => !saved && hubPeer !== "" ? sources[0] : undefined);
+  const source = untrack(() => !saved ? sources[0] : undefined);
   const reuse = $derived(source && !editingPassphrase ? source : null);
   const passphraseId = $derived(reuse ? (reuse.slot === "primary" ? null : reuse.slot) : id);
   const passphraseLocked = $derived(!!reuse ||
@@ -68,7 +67,7 @@
   );
 
   onMount(() => {
-    if (!saved && !source && hubPeer === undefined) void generateKey();
+    if (!saved && !source) void generateKey();
     return () => {
       mounted = false;
       davPass = s3SecretKey = cloudPassphrase = "";
@@ -85,10 +84,10 @@
     revealedPassphrase = null;
     editingPassphrase = false;
     passphraseError = false;
-    const host = device.windowsNative ? "" : peers.find((p) => p.platform === "windows")?.deviceId;
-    draft = newRepository(kind, host);
+    draft = kind === "hub" && saved?.backend.kind === "hub"
+      ? repositoryDraft(saved.backend) : newRepository(kind);
     cloudEncrypt = true;
-    if (!saved && !source && (kind !== "hub" || host === "")) void generateKey();
+    if (!saved && !source) void generateKey();
   }
 
   function buildCloudInput(): CloudConfigureInput {
@@ -123,7 +122,7 @@
       davPass = s3SecretKey = cloudPassphrase = "";
       revealedPassphrase = null;
       done = true;
-      notice = t("已保存仓库配置");
+      notice = t("已保存云同步配置");
       await cloudSync.configurationSaved(true);
     } catch (e) {
       error = String(e);
@@ -144,7 +143,6 @@
       passphraseError = false;
       showPassphrase = false;
       revealedPassphrase = null;
-      notice = t("已生成口令，可直接发送给已配对设备。");
     } catch (e) {
       error = String(e);
     }
@@ -203,11 +201,11 @@
         ? await testCloudConnection(buildCloudInput())
         : await testRepository(id, buildCloudInput());
       if (!res.repoExisted) {
-        notice = t("连接成功 · 尚未初始化同步仓库（保存后首次同步将创建）");
+        notice = t("连接成功，首次同步时将创建备份。");
       } else if (res.repoEncrypted) {
-        notice = t("连接成功 · 端到端加密仓库（{0} 台设备）", res.deviceCount);
+        notice = t("连接成功 · 端到端加密（{0} 台设备）", res.deviceCount);
       } else {
-        notice = t("连接成功 · 未加密仓库（{0} 台设备）", res.deviceCount);
+        notice = t("连接成功 · 未加密（{0} 台设备）", res.deviceCount);
       }
     } catch (e) {
       error = String(e);
@@ -219,24 +217,23 @@
 </script>
 
 <CloudPanel {title} {busy} {error} {notice} {done} {onclose}
-  focus={hubPeer !== undefined ? "#cloud-e2ee-passphrase" : "input:enabled, select:enabled, button:enabled"}>
+  focus="input:enabled, select:enabled, button:enabled">
   <div class="row cloud-service">
-    <span class="t">{primary ? t("主仓库") : t("附加仓库")}</span>
+    <span class="t">{t("同步服务")}</span>
     <SelectFace>
-      <select class="field" aria-label={t("仓库类型")} value={cloudKind}
+      <select class="field" aria-label={t("同步服务")} value={cloudKind}
         disabled={targetFixed || busy} onchange={(e) => pickService(e.currentTarget.value as RepositoryKind)}>
-        <option value="hub">{t("Hitode 托管设备")}</option>
-        <option value="smb">SMB / NAS</option>
-        <option value="webDav">WebDAV</option>
+        {#if saved?.backend.kind === "hub"}
+          <option value="hub">{t("Hitode 托管设备")}</option>
+        {/if}
+        <option value="webDav">{t("网盘（WebDAV）")}</option>
+        <option value="smb">{t("家庭 NAS（SMB）")}</option>
         <option value="r2">Cloudflare R2</option>
-        <option value="s3">{t("S3 兼容")}</option>
-        <option value="directory">{t("本地文件夹")}</option>
+        <option value="s3">{t("S3 兼容存储")}</option>
+        <option value="directory">{t("同步盘文件夹")}</option>
       </select>
     </SelectFace>
   </div>
-  {#if !primary}
-    <p class="meta">{t("附加仓库会同步所有允许的存档和已选附加内容，沿用主仓库的自动同步设置。各仓库可使用不同口令。")}</p>
-  {/if}
   {#if saved?.plaintextCredentials && (saved.hasPassword || saved.hasSecretKey || saved.hasPassphrase)}
     <p class="alert">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
   {/if}
@@ -252,7 +249,7 @@
     {#if cloudEncrypt}
       <span class="t two">
         <span>{t("端到端加密")}</span>
-        <span class="meta">{t("忘记口令将无法恢复仓库中的存档")}</span>
+        <span class="meta">{t("忘记口令将无法恢复存档。")}</span>
       </span>
     {:else}
       <span class="t">{t("端到端加密")}</span>
@@ -271,13 +268,14 @@
   </div>
 
   {#if cloudEncrypt}
-    {#if reuse}
-      <p class="hint">{t("沿用「{0}」的加密口令，无需重复记录。", reuse.label)}</p>
-    {/if}
     <div class="form-row">
       <div class="field-head">
-        <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
-        <div class="field-links">
+        {#if passphraseLocked}
+          <span class="meta">{reuse ? t("沿用「{0}」的口令", reuse.label) : t("加密口令")}</span>
+        {:else}
+          <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
+        {/if}
+        <div class="field-links row-acts">
           {#if passphraseLocked}
             <button class="quiet" disabled={busy} type="button" onclick={() => void togglePassphraseView()}>
               {revealedPassphrase ? t("隐藏") : t("查看")}
@@ -293,7 +291,7 @@
                 revealedPassphrase = null;
                 cloudPassphrase = "";
                 showPassphrase = false;
-                if (source && cloudKind !== "hub") void generateKey();
+                if (source) void generateKey();
               }}
             >
               {reuse ? t("改用独立口令") : t("重新输入")}
@@ -347,7 +345,7 @@
           autocomplete="new-password"
           placeholder={
             sameSavedCloudBackend && saved?.knownRepoId
-              ? t("输入该仓库原有的加密口令")
+              ? t("输入原有的加密口令")
               : t("输入或随机生成加密口令")
           }
           bind:value={cloudPassphrase}
@@ -394,7 +392,7 @@
     gap: 2px;
   }
   .meta {
-    font-size: 12px;
+    font-size: var(--text-caption);
     color: var(--fg3);
   }
   .form-row {
@@ -404,7 +402,7 @@
     min-width: 0;
   }
   .row.compact {
-    min-height: 46px;
+    min-height: var(--row-height-sm);
     padding: 4px 0;
   }
   .field { width: 100%; }
@@ -415,6 +413,7 @@
     flex-wrap: wrap;
     gap: var(--inline-gap);
   }
+  .field-links button { white-space: normal; }
   .field-links {
     display: flex;
     flex-wrap: wrap;
@@ -427,7 +426,7 @@
     border-radius: var(--radius-control);
     background: var(--field);
     color: var(--fg);
-    font-size: 13px;
+    font-size: var(--text-body);
     letter-spacing: 0.04em;
     user-select: all;
     white-space: pre-wrap;
@@ -443,11 +442,5 @@
   }
   .alert {
     color: var(--danger);
-  }
-  .hint {
-    margin: 10px 0 0;
-    font-size: 13px;
-    line-height: 1.5;
-    color: var(--fg3);
   }
 </style>

@@ -1,9 +1,10 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import { bundleQr } from "../lib/pairing-qr";
   import SecretField from "./SecretField.svelte";
   import CloudPanel from "./CloudPanel.svelte";
   import { t } from "../lib/i18n.svelte";
-  import { cloudSync, exportCloudBundle, importCloudBundle } from "../lib/save-sync.svelte";
+  import { cloudSync, labelFor, exportCloudBundle, importCloudBundle } from "../lib/save-sync.svelte";
 
   let { target, busy = $bindable(), onclose }: {
     target: { id: string | null; title: string } | null;
@@ -19,6 +20,7 @@
   let importBundleText = $state("");
   let importProtectCode = $state("");
   const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v2e#"));
+  const canImport = $derived(!busy && !!importBundleText.trim() && (!importNeedsCode || !!importProtectCode.trim()));
 
   function fillRandomProtectCode() {
     const buf = new Uint32Array(1);
@@ -38,10 +40,10 @@
       try {
         await navigator.clipboard.writeText(bundle);
         notice = exportProtectCode.trim()
-          ? t("已复制加密后的存档仓库配置，请将保护码另行告知另一台设备")
-          : t("已复制存档仓库配置");
+          ? t("已复制加密配置，请单独发送保护码。")
+          : t("已复制云同步配置");
       } catch {
-        notice = t("已生成存档仓库配置，请从下方手动复制");
+        notice = t("请手动复制生成的配置。");
       }
     } catch (e) {
       error = String(e);
@@ -50,7 +52,7 @@
     }
   }
 
-  async function submitImportCloud(additional = false) {
+  async function submitImportCloud(additional: boolean) {
     const raw = importBundleText.trim();
     if (busy || !raw || (importNeedsCode && !importProtectCode.trim())) return;
     busy = true;
@@ -59,7 +61,7 @@
       await importCloudBundle(raw, importProtectCode, additional);
       importBundleText = importProtectCode = "";
       done = true;
-      notice = t("已导入存档仓库配置");
+      notice = t("已导入云同步配置");
       await cloudSync.configurationSaved(true);
     } catch (e) {
       error = String(e);
@@ -69,26 +71,29 @@
   }
 </script>
 
-<CloudPanel title={target?.title ?? t("导入存档仓库配置")} focus="input, textarea"
+<CloudPanel title={target?.title ?? t("导入同步配置")} focus={target ? "summary" : "textarea"}
   {busy} {error} {notice} {done} {onclose}>
-  <p class="meta">{t("局域网内已配对的设备可直接使用「发送仓库配置…」，无需复制配置或保护码。")}</p>
   {#if target}
+    <p class="meta">{t("配置含登录凭据和加密口令，仅分享给可信设备。")}</p>
     <details>
-      <summary>{t("通过聊天软件发送时可设传输保护码（可选）")}</summary>
-      <SecretField label={t("传输保护码（可选）")} {busy} onerror={e => error = e}
+      <summary class="sync-disclosure" tabindex="0">
+        {exportProtectCode.trim() ? t("已设置传输保护码") : t("传输保护码（可选）")}
+        <Icon name="chevron-down" size={14} />
+      </summary>
+      <SecretField label={t("传输保护码")} {busy} onerror={e => error = e}
         bind:value={() => exportProtectCode, v => { exportProtectCode = v; exportedBundle = ""; }} />
-      <button class="quiet" type="button" disabled={busy} onclick={fillRandomProtectCode}>
-        {t("随机 6 位码")}
-      </button>
+      <div class="toolbar">
+        <button class="quiet" type="button" disabled={busy} onclick={fillRandomProtectCode}>{t("随机 6 位码")}</button>
+      </div>
     </details>
     {#if exportedBundle}
       {#await bundleQr(exportedBundle).catch(() => "") then qr}
-        {#if qr}<img src={qr} alt={t("存档仓库配置二维码")} style="width: min(100%, 360px); align-self: center" />{/if}
+        {#if qr}<img src={qr} alt={t("云同步配置二维码")} class="qr" />{/if}
       {/await}
       <textarea
         class="field mono bundle-box"
         rows="3"
-        aria-label={t("导出存档仓库配置")}
+        aria-label={t("导出云同步配置")}
         readonly
         value={exportedBundle}
         onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
@@ -117,24 +122,27 @@
         {t("复制配置")}
       </button>
     {:else}
-      <button
-        class="primary"
-        disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
-        onclick={() => void submitImportCloud()}
-      >
-        {cloudSync.enabled ? t("替换主仓库") : t("导入并保存")}
-      </button>
-      {#if cloudSync.enabled && cloudSync.repositories.length < 7}
-        <button class="quiet" disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
-          onclick={() => void submitImportCloud(true)}>{t("导入为附加仓库")}</button>
+      {#if !cloudSync.enabled || cloudSync.repositories.length < 7}
+        <button class="primary" disabled={!canImport} onclick={() => void submitImportCloud(cloudSync.enabled)}>
+          {cloudSync.enabled ? t("添加为新位置") : t("导入并保存")}
+        </button>
+      {/if}
+      {#if cloudSync.status?.enabled}
+        <button class="quiet replace" disabled={!canImport} onclick={() => void submitImportCloud(false)}>
+          {t("替换「{0}」", labelFor(cloudSync.status.backend))}
+        </button>
       {/if}
     {/if}
   {/snippet}
 </CloudPanel>
 
 <style>
+  .replace { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
+  .qr { width: min(100%, 22rem); align-self: center; }
+  .toolbar { margin-top: var(--inline-gap); }
   .meta {
-    font-size: 12px;
+    margin: 0;
+    font-size: var(--text-caption);
     color: var(--fg3);
   }
   .form-stack {
@@ -154,7 +162,7 @@
     min-height: calc(2 * var(--action-height));
     padding: 8px 10px;
     resize: vertical;
-    font-size: 12px;
+    font-size: var(--text-caption);
     line-height: 1.45;
     word-break: break-all;
   }

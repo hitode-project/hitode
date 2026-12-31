@@ -79,7 +79,7 @@
     })}>{t("导出游戏库与配置…")}</button>
     <button class="quiet" bind:this={opener} disabled={busy || !!preview} onclick={pick}>{t("导入游戏库与配置…")}</button>
   </div>
-  <p>{t("备份文件未加密，不含游戏文件、存档或密钥。请妥善保管。")}</p>
+  <p class="meta">{t("备份未加密，不含游戏文件、存档或密钥。")}</p>
   {#if preview}
     {@const { path, view } = preview}
     <CloudPanel title={t("导入游戏库与配置…")} focus="button" {busy} {error} notice="" done={false} onclose={close}>
@@ -103,6 +103,7 @@
   .toolbar { justify-content: flex-start; }
   h2 { margin: 0; font-size: var(--text-body); font-weight: 500; }
   p { margin: 0; color: var(--fg2); font-size: var(--text-body); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
+  .meta { color: var(--fg3); font-size: var(--text-caption); }
   [role="alert"] { color: var(--danger); }
   button { white-space: normal; max-width: 100%; }
 </style>

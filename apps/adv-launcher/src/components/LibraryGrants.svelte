@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import { expand } from "../lib/transitions";
   import SelectFace from "./SelectFace.svelte";
   import { onMount } from "svelte";
@@ -118,11 +119,11 @@
 </script>
 
 <div class="grant">
-  <button class="quiet" aria-expanded={open} disabled={loading || busy} onclick={() => toggle()}>
-    {permissions.fullLibrary ? t("向 {0} 默认共享兼容游戏", name) : t("向 {0} 共享游戏", name)} {open ? "▴" : "▾"}
+  <button class="sync-disclosure" aria-expanded={open} disabled={loading || busy} onclick={() => toggle()}>
+    {permissions.fullLibrary ? t("向 {0} 默认共享兼容游戏", name) : t("向 {0} 共享游戏", name)} <Icon name="chevron-down" size={14} />
   </button>
   {#if open}
-    <p>{t("授权仅适用于这台设备。按需游玩允许读取游戏文件，撤销共享不会删除对方已保存的副本。")}</p>
+    <p>{t("按需游玩可读取游戏文件，撤销共享不会删除已有副本。")}</p>
     {#if !loading && !failed}
       <div class="row-acts">
         {#if !permissions.fullLibrary}
@@ -152,8 +153,7 @@
             <div class="title">
               <strong>{game.title}</strong>
               {#if info}
-                <p class:playable={!incompatible}>{info.machine || t("兼容性未知")} · {incompatible ? t("仅本机") : t("可玩")}</p>
-                <p>{t(assessment(info))} {info.codepage ? "· CP" + info.codepage : ""}
+                <p>{#if info.machine}{info.machine} · {/if}{t(assessment(info))} {info.codepage ? "· CP" + info.codepage : ""}
                   {info.opengl ? "· OpenGL" : ""} {info.disc ? "· " + t("光盘") : ""} {info.registry ? "· .reg" : ""}</p>
               {:else}
                 <p>{info === null ? t("检查失败，请稍后再试") : t("正在检查…")}</p>
@@ -184,11 +184,11 @@
 <style>
   .grant { padding: 0 0 12px; }
   .grant p { margin: 5px 0; font-size: var(--text-caption); color: var(--fg3); overflow-wrap: anywhere; }
-  .grant p.playable { color: var(--ok); }
   .grant p[role="alert"] { color: var(--danger); }
-  .grant button { min-height: var(--action-height); white-space: normal; overflow-wrap: anywhere; }
+  .grant button:not(.sync-disclosure) { min-height: var(--action-height); white-space: normal; overflow-wrap: anywhere; }
+  .row-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--inline-gap); }
   .list { max-height: min(48vh, 480px); overflow: auto; }
-  .entry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--inline-gap); padding: var(--form-gap) 0; border-bottom: 1px solid var(--line); }
+  .entry { padding: var(--form-gap) 0; border-bottom: 1px solid var(--line); }
   .title { flex: 1 1 135px; overflow-wrap: anywhere; font-size: var(--text-lead); }
   select { border: 1px solid var(--line); border-radius: var(--radius-control); color: inherit; background: transparent; font: inherit; padding: 7px; }
   option { color: CanvasText; background: Canvas; }

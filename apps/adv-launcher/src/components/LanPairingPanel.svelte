@@ -13,7 +13,7 @@
     setLanSyncEnabled, startLanPairing, stopLanPairing, type DiscoveredPeer, type LanStatusView,
   } from "../lib/save-sync.svelte";
 
-  let { statusView, busy = $bindable() }: { statusView: LanStatusView; busy: boolean } = $props();
+  let { statusView, hosting, busy = $bindable() }: { statusView: LanStatusView; hosting: boolean; busy: boolean } = $props();
   let toolbar = $state<HTMLElement>();
   onMount(() => {
     if (nav.visit.onboarding) {
@@ -245,7 +245,9 @@
       onchange={(v) => void toggleEnabled(v)}
     />
   </div>
-  <p class="meta">{t("请只与可信设备配对。Windows 会允许新配对设备读写托管仓库，并向非 Windows 设备共享现有和新增的兼容游戏，允许游玩和离线下载。可随时撤销。")}</p>
+  <p class="meta">{hosting
+    ? t("仅与可信设备配对，对方可读写托管存档并下载共享游戏。")
+    : t("仅与可信设备配对，Windows 会共享兼容游戏并允许下载。")}</p>
 
   <div class="toolbar" bind:this={toolbar}>
     {#if canScan}
@@ -308,7 +310,7 @@
             {#if image}
               <figure class="pair-qr">
                 <img src={image} alt={t("局域网配对二维码")} draggable="false" />
-                <figcaption class="meta">{t("在另一台设备的「存档与同步」中点「扫码配对」，或用系统相机扫码打开。")}</figcaption>
+                <figcaption class="meta">{t("用另一台设备的 Hitode 或系统相机扫码。")}</figcaption>
               </figure>
             {/if}
           {:catch}
@@ -429,14 +431,14 @@
 <style>
   h2 {
     margin: 0 0 4px;
-    font-size: 12px;
+    font-size: var(--text-caption);
     font-weight: 500;
     color: var(--fg3);
     letter-spacing: 0.04em;
   }
   h3 {
     margin: 12px 0 4px;
-    font-size: 12px;
+    font-size: var(--text-caption);
     font-weight: 500;
     color: var(--fg3);
   }
@@ -465,8 +467,9 @@
     flex-direction: column;
     gap: 2px;
   }
+  p.meta { margin: 0; line-height: 1.5; }
   .meta {
-    font-size: 12px;
+    font-size: var(--text-caption);
     color: var(--fg3);
   }
   .pair-acts .primary { min-height: var(--action-height-lg); }
@@ -541,7 +544,7 @@
     padding: 3px 8px;
     border-radius: 6px;
     background: var(--field);
-    font-size: 12px;
+    font-size: var(--text-caption);
     color: var(--fg2);
     user-select: all;
   }
@@ -578,7 +581,7 @@
   }
   .hint {
     margin: 10px 0 0;
-    font-size: 13px;
+    font-size: var(--text-caption);
     line-height: 1.5;
     color: var(--fg3);
   }

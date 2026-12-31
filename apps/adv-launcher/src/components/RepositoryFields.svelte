@@ -62,18 +62,13 @@
         </select>
       </SelectFace>
     </label>
-    {#if !draft.peer && device.windowsNative}
-      <p>{t("启用后，可直接向已配对设备发送仓库配置。")}</p>
-    {:else}
-      <p>{t("在 Windows 电脑的已配对设备中点击「发送仓库配置…」，即可免输口令。也可在这里输入电脑上的仓库口令。")}</p>
-    {/if}
   {:else if draft.kind === "directory"}
     <label>
-      {t("本地文件夹")}
-      <input class="field" type="text" spellcheck="false" bind:value={draft.path} placeholder={t("文件夹的绝对路径")} />
+      {t("文件夹")}
+      <input class="field" type="text" spellcheck="false" bind:value={draft.path} placeholder={t("OneDrive、Dropbox 等本地同步目录")} />
     </label>
     {#if device.platform === "android" || device.platform === "ios"}
-      <p>{t("请输入应用可持续读写的目录路径。")}</p>
+      <p>{t("请选择应用可持续读写的目录。")}</p>
     {:else if !fixed}
       <button class="secondary" type="button" disabled={choosing} onclick={() => void chooseFolder()}>{t("选择…")}</button>
     {/if}
@@ -93,7 +88,7 @@
       <input class="field" type="text" spellcheck="false" placeholder="Hitode/Saves" bind:value={draft.folder} />
     </label>
     {#if device.windowsNative}
-      <p>{t("使用 Windows 当前登录的账号访问共享文件夹。")}</p>
+      <p>{t("使用当前 Windows 账号访问。")}</p>
     {:else}
       <label>{t("用户名")}<input class="field" type="text" autocomplete="username" bind:value={draft.username} /></label>
     {/if}
@@ -109,7 +104,7 @@
         Cloudflare Account ID
         <input class="field" type="text" spellcheck="false" bind:value={draft.account} />
       </label>
-      <p>{t("R2 使用自动区域和路径风格地址。自定义地址请选择 S3 兼容。")}</p>
+      <p>{t("自定义地址请选择「S3 兼容存储」。")}</p>
     {:else}
       <label>
         {t("Endpoint 地址")}
@@ -192,7 +187,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    min-height: 42px;
+    min-height: var(--row-height-sm);
     font-size: var(--text-lead);
   }
 </style>

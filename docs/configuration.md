@@ -79,7 +79,7 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 | Setting | Default and scope |
 |---|---|
 | LAN (`lan.json`) | On. While active, listens and advertises this device even before pairing, including in the Windows tray. Pair only with trusted devices. Windows grants new peers hosted save access and shares compatible games with non-Windows peers. Both permissions can be revoked. |
-| Save repositories (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Primary repository plus up to seven additional destinations across WebDAV, S3 / Cloudflare R2, dedicated directories, SMB shares and paired Windows companion hosts. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to all active destinations. Pausing a repository skips connections without clearing credentials, identity or order. Resume to include it in the next pass. Removing the primary promotes the first additional destination and keeps queued uploads. Replacing the primary leaves additional destinations configured. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
+| Cloud sync & backup (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Up to eight locations across WebDAV, SMB shares, Cloudflare R2, S3-compatible storage and synced folders. Existing Windows hosts remain supported. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to all active destinations. Pausing a location preserves its credentials, identity and order. Removing the first location moves the next one into its slot and keeps queued uploads. Replacing it leaves other locations intact. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
 | Portable library and preferences (`syncLibrary`) | On for paired LAN and end-to-end encrypted repositories. Shares titles, favorites, adult flags, linked metadata, display and reading preferences, per-work overrides and verified custom covers up to 2 MiB each. Consent, credentials, game files, local paths, tools and launch options stay local. Turning it off stops sending and applying these fields without deleting existing copies. |
 | Sync and combine playtime | On for matching keys over paired LAN or encrypted save repositories. Per-game exclusions persist. Disabling tracking pauses sharing. Turning off sync hides remote totals and leaves existing copies on peers. |
 
@@ -103,8 +103,9 @@ then linked titles and executable names. Only fingerprint matches start
 selected. Review other suggestions before selecting them. Ambiguous matches
 are omitted.
 
-In **Saves & sync**, choose **Browse saves…** beside an active repository,
-or expand **More import and recovery options** to read a downloaded copy.
+Under **Saves & sync → Cloud sync & backup**, choose **Browse saves…** beside
+an active location. For a downloaded copy, open **Import & recovery** and
+choose **Restore from a local backup folder…**.
 Select a folder containing `repo.json`. Choose a saved passphrase or enter
 one manually (leave it blank for plaintext). Browsing uses saved credentials when available and does
 not save temporary passphrases. No library game is required. Export a
@@ -126,9 +127,12 @@ tapping **Pair**. Without camera permission, use nearby discovery or enter
 the address and eight-character code manually. If no camera is available,
 Hitode starts nearby discovery.
 
-In **Saves & sync**, choose **Add repository** or import a configuration.
-Each row shows its connection status and last sync. Pause, resume, test, edit
-or remove a repository on its row. **Refresh** checks all active repositories.
+Paired devices on the same LAN sync directly. For backups or sync across
+networks, choose **Saves & sync → Cloud sync & backup → Add cloud sync**.
+WebDAV is selected by default. Each location shows its service, address or
+path, connection status and last sync. Pause, resume, test, edit or remove
+a location on its row. **Refresh** checks all active locations.
+**Sync before launch** and **Sync after exit** apply to all active locations.
 Expand pending uploads to review failures, retry a game or open its Saves page.
 After 15 seconds idle in the foreground, Hitode checks up to five recent
 installed games, at most once every five minutes. The Windows companion also
@@ -146,10 +150,11 @@ passwords and S3 secret keys. Status never includes these values.
 WebDAV, S3, R2 and SMB settings can be
 exported directly from the corresponding row. The launcher also renders
 short links as QR codes locally. Treat both as credentials.
-Import it as the primary or add it alongside the existing repositories.
+Under **Import & recovery → Import sync settings…**, paste the link.
+Add a new location or replace the location named on the button.
 A paired device can also receive selected repository credentials and passphrases
-over an authenticated LAN session. Choose **Send repository settings** beside an online peer. On the receiver, check the sender fingerprint,
-destinations and encryption before accepting or replacing the primary.
+over an authenticated LAN session. Choose **Send cloud sync settings…** beside an online peer. On the receiver, check the sender fingerprint,
+destinations and encryption before accepting or replacing the named location.
 The offer expires after three minutes or one retrieval. Declining, cancelling
 or unpairing clears it. Directory paths stay local. Only the hosting PC can
 send its hosted repository, and only over a paired connection.
@@ -316,12 +321,13 @@ link**. Check the address before pairing, or use the short code. Keep it
 private until it expires. The QR code is generated locally. Windows protects
 the LAN identity and cloud credentials with DPAPI for the signed-in user.
 
-To host saves, choose **Host saves on this PC** under paired devices.
-Keep Hitode running and select **Send repository settings** beside the peer.
-Confirming a send that includes this PC restores the recipient’s repository
-access. Withdrawing the offer leaves access enabled. Revoke it separately
-under paired devices. As a fallback, choose **Add as a save repository**
-on the receiver and enter the PC’s passphrase. Existing primary settings stay intact.
+Existing Windows hosts appear as **Hosted on this PC** under **Cloud sync &
+backup**. New locations no longer offer hosting. Keep Hitode running for
+other devices to sync with an existing host. Use **Send cloud sync settings…**
+beside an online peer to share the configuration. Including this PC restores
+the peer’s read and write access. Withdrawing the offer leaves access enabled.
+Revoke it separately under paired devices. You can still edit or remove a
+previously configured host.
 
 Windows automatically shares current and future compatible games with newly
 paired non-Windows devices for on-demand play and offline download.

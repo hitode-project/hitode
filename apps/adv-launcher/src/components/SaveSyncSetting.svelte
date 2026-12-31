@@ -42,10 +42,10 @@
     }
     if (cloudSync.enabled && cloudSync.backendLabel) {
       const count = cloudSync.repositories.length + 1;
-      parts.push(count > 1 ? t("{0} 个存档仓库", count) : cloudSync.backendLabel);
+      parts.push(count > 1 ? t("{0} 个同步位置", count) : cloudSync.backendLabel);
       if (cloudSync.health === "paused") parts.push(t("已暂停"));
       else if (cloudSync.health === "auth_error") parts.push(t("凭据异常"));
-      else if (cloudSync.health === "degraded") parts.push(t("部分仓库离线"));
+      else if (cloudSync.health === "degraded") parts.push(t("部分同步位置离线"));
       else if (cloudSync.health === "offline") parts.push(t("离线"));
       if (cloudSync.pending.some((p) => p.reason === "conflict")) parts.push(t("有同步冲突"));
       else if (cloudSync.pending.length > 0) parts.push(t("{0} 项待上传", cloudSync.pending.length));
@@ -75,7 +75,7 @@
 
 {#each lanSync.cloudOffers as peer (peer.deviceId)}
   <div class="row offer">
-    <span class="t" role="status">{t("来自「{0}」的存档仓库配置与密钥等待接收", peer.deviceName)}</span>
+    <span class="t" role="status">{t("「{0}」发来了云同步配置和密钥", peer.deviceName)}</span>
     <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { cloudOffer: peer.deviceId })}>
       {t("查看并接收…")}
     </button>

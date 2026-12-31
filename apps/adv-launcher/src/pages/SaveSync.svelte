@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "../components/Icon.svelte";
   import { browseDefault } from "../lib/save-sync-health";
   import CloudOfferInbox from "../components/CloudOfferInbox.svelte";
   import CloudPanel from "../components/CloudPanel.svelte";
@@ -26,11 +27,11 @@
   import { revealControl } from "../lib/reduced-motion";
   import {
     cancelCloudOffer, cloudOfferStatus, offerCloudKeys, type OutgoingCloudOffer,
-    clearCloudConfig, cloudSync, configureCloud, configureRepository, exportCloudPassphrase,
-    generateCloudPassphrase, formatPlatform, hasRetryablePending, lanSync,
+    clearCloudConfig, cloudSync, configureCloud, exportCloudPassphrase,
+    cloudService, labelFor, formatPlatform, hasRetryablePending, lanSync,
     removeLanPeer, removeRepository, renameSyncDevice, setHubAccess, setRepositoryPaused,
     testCloudConnection, testRepository,
-    type CloudBackendConfig, type CloudHealthStatus, type CloudStatusView,
+    type CloudHealthStatus, type CloudStatusView,
   } from "../lib/save-sync.svelte";
 
   const onboarding = nav.visit.onboarding;
@@ -46,8 +47,6 @@
   let editingName = $state(false);
   let nameDraft = $state("");
   let startup = $state<boolean>();
-  const hubs = $derived(new Set([cloudView, ...repositories.map(r => r.status)]
-    .flatMap(view => view?.enabled && view.backend.kind === "hub" ? [view.backend.peer] : [])));
   const room = $derived(repositories.length < 7);
   let pendingConfirm = $state<Confirmation | null>(null);
 
@@ -55,7 +54,7 @@
   type Panel =
     | { kind: "browse"; target: { id: string | null; title: string; needsPassphrase: boolean } | null }
     | { kind: "edit"; id: string | null }
-    | { kind: "add"; hubPeer?: string }
+    | { kind: "add" }
     | { kind: "export"; id: string | null; title: string }
     | { kind: "import" };
 
@@ -63,6 +62,7 @@
     ...(cloudView?.enabled || cloudView?.error ? [{ id: null, status: cloudView, error: cloudView.error ?? null }] : []),
     ...repositories,
   ]);
+  const hosting = $derived(device.windowsNative && rows.some(row => row.status.enabled && localHub(row)));
   const transferable = $derived(rows.filter(row => row.status.enabled && !row.error &&
     (["smb", "webDav", "s3"].includes(row.status.backend.kind) || localHub(row))));
   function localHub({ status }: Row) {
@@ -71,33 +71,7 @@
   const includeHub = $derived(transferable.some(row => localHub(row) && selected.includes(row.id)));
   const sources = $derived(rows.filter(({ status, error }) =>
     status.enabled && status.encrypt && status.hasPassphrase && !error
-  ).map(({ id, status }) => ({ slot: id ?? "primary", label: id ? labelFor(status.backend) : t("主仓库") })));
-
-  async function enableHub(opener: HTMLElement) {
-    await run(async () => {
-      const source = sources[0];
-      const input = {
-        enabled: true, backend: { kind: "hub" as const, peer: "" }, encrypt: true,
-        autoSyncOnLaunch: cloudView?.autoSyncOnLaunch ?? true,
-        autoSyncOnExit: cloudView?.autoSyncOnExit ?? true,
-        reusePassphraseFrom: source?.slot ?? null,
-        passphrase: source ? null : await generateCloudPassphrase(),
-      };
-      // A previously removed host may still have an encrypted repository on disk.
-      try {
-        await testRepository(null, input);
-      } catch (e) {
-        if (!/passphrase/i.test(String(e))) throw e;
-        openPanel({ kind: "add", hubPeer: "" }, opener);
-        error = t("请输入此仓库的正确加密口令。");
-        return;
-      }
-      if (cloudView?.enabled) await configureRepository(null, input);
-      else await configureCloud(input);
-      await cloudSync.configurationSaved(true);
-      notice = t("已启用本机存档仓库。在下方已配对设备中点击「发送仓库配置」即可免抄口令同步，或随时点击「查看口令」查看。");
-    });
-  }
+  ).map(({ id, status }) => ({ slot: id ?? "primary", label: labelFor(status.backend) })));
 
   let mounted = true;
   let revealed = $state.raw<{ row: Row; value: string } | null>(null);
@@ -106,12 +80,18 @@
     if (current && !rows.some(r => r.id === current.id && r.status === current.status)) revealed = null;
   });
 
-  function reveal(row: Row) {
-    void run(async () => {
+  async function reveal(row: Row, button: HTMLButtonElement) {
+    if (revealed?.row.id === row.id) {
+      revealed = null;
+      return;
+    }
+    await run(async () => {
       revealed = null;
       const value = await exportCloudPassphrase(row.id);
       if (mounted && value) revealed = { row, value };
     });
+    await tick();
+    if (button.isConnected && document.activeElement === document.body) button.focus({ preventScroll: true });
   }
 
   function copy(value: string) {
@@ -168,7 +148,7 @@
       await tick();
       revealControl(document.getElementById("withdraw-" + id));
     } catch {
-      offerError = t("无法发送，请检查仓库凭据和设备连接。");
+      offerError = t("发送失败，请检查登录凭据和设备连接。");
     } finally {
       busy = false;
     }
@@ -192,23 +172,11 @@
     (opener.isConnected && !opener.matches(":disabled") ? opener : repositoryHeading)?.focus({ preventScroll: true });
   }
 
-  function labelFor(backend: CloudBackendConfig) {
-    switch (backend.kind) {
-      case "none": return t("选项|关闭");
-      case "directory": return backend.path;
-      case "hub": return !backend.peer
-        ? t("本机") : statusView?.peers.find((p) => p.deviceId === backend.peer)?.deviceName ?? t("设备未配对");
-      case "smb": return [backend.server, backend.share, backend.folder].filter(Boolean).join("/");
-      case "webDav": return backend.url;
-      case "s3": return [backend.endpoint, backend.bucket, backend.prefix].filter(Boolean).join("/");
-    }
-  }
-
   const browseTargets = $derived(rows.filter(r => r.status.enabled && !r.status.paused).map(browseTarget));
 
   function browseTarget({ id, status }: Row) {
     return {
-      id, title: t("浏览存档…") + " — " + labelFor(status.backend),
+      id, title: cloudService(status.backend) + " — " + labelFor(status.backend),
       needsPassphrase: status.encrypt && !status.hasPassphrase,
     };
   }
@@ -253,12 +221,8 @@
 
   function confirmRemove(row: Row) {
     const { id } = row;
-    const next = repositories[0];
-    const text = id !== null
-      ? t("移除附加仓库「{0}」？仅清除本机配置和凭据，保留仓库中的存档。", labelFor(row.status.backend))
-      : next
-        ? t("移除主仓库并将「{0}」设为主仓库？仓库中的存档将保留。", labelFor(next.status.backend))
-        : t("清除本机的仓库配置和凭据？仓库中的存档将保留。");
+    const label = labelFor(row.status.backend);
+    const text = t("移除「{0}」？仅清除本机配置和凭据，保留存档。", label);
     pendingConfirm = {
       text, label: t("移除"),
       act: () => run(async () => {
@@ -268,7 +232,7 @@
         // Promotion changes which credentials the primary slot refers to.
         panel = null;
         await cloudSync.configurationSaved();
-      }, id !== null ? t("已移除附加仓库") : next ? t("已更换主仓库") : t("已清除仓库配置")),
+      }, t("已移除「{0}」", label)),
     };
   }
 
@@ -296,7 +260,7 @@
     notice = "";
     const res = await cloudSync.retryPending(true);
     if (res && res.synced > 0 && res.remaining.length === 0) {
-      notice = t("已同步到存档仓库");
+      notice = t("云同步完成");
     } else if (res?.health.error) {
       error = res.health.error;
     }
@@ -406,7 +370,7 @@
     {#if state === "paused"}{t("已暂停")}
     {:else if state === "checking"}{t("检测中…")}
     {:else if state === "connected"}{t("已连接")}
-    {:else if state === "degraded"}{t("部分仓库离线")}
+    {:else if state === "degraded"}{t("部分同步位置离线")}
     {:else if state === "auth_error"}{t("凭据异常")}
     {:else if state === "offline"}{t("离线")}
     {:else}{t("未检测")}{/if}
@@ -430,7 +394,7 @@
   {:else if statusView}
     <div class="section-stack">
       <CloudOfferInbox bind:busy />
-      {#if onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
+      {#if onboarding}<LanPairingPanel {statusView} {hosting} bind:busy />{/if}
       <PortableSettings bind:busy />
       <section class="sec" aria-labelledby="sync-self">
         <h2 id="sync-self">{t("本机")}</h2>
@@ -469,7 +433,6 @@
         </div>
         <PlaytimeSync />
         <SubtitleSyncSetting />
-        <p class="meta">{t("只与已配对的设备和配置的存档仓库同步。不会自动上传到 NextMoe。")}</p>
       </section>
 
       <section class="sec" aria-labelledby="sync-peers" use:focusPeers>
@@ -486,21 +449,10 @@
             </button>
           {/if}
         </div>
-        {#if device.windowsNative}
-          {#if !hubs.has("")}
-            <div class="pair-card">
-              <span class="meta">{t("启用后，可直接向已配对设备发送仓库配置。")}</span>
-              {#if room}
-                <button class="secondary" disabled={busy || !!cloudView?.error} onclick={(e) => enableHub(e.currentTarget)}>{t("启用本机作为存档仓库")}</button>
-              {:else}
-                <span class="meta">{t("仓库已满，请先移除一个仓库。")}</span>
-              {/if}
-            </div>
-          {:else if startup === false}
-            <p class="hint">{t("其他设备同步时需保持 Hitode 运行。可在「设置 → 后台运行与存档追踪」中开启登录时启动。")}
-              <button class="quiet" onclick={() => nav.go({ name: "settings" }, { focusCompanion: true })}>{t("去设置…")}</button>
-            </p>
-          {/if}
+        {#if hosting && startup === false}
+          <p class="hint">{t("其他设备同步时需保持 Hitode 运行。")}
+            <button class="quiet" onclick={() => nav.go({ name: "settings" }, { focusCompanion: true })}>{t("去设置…")}</button>
+          </p>
         {/if}
         {#if statusView.peers.length === 0}
           <p class="empty">{t("暂无已配对设备")}</p>
@@ -535,7 +487,7 @@
             {@const offer = outgoing.find(item => item.peerId === peer.deviceId)}
             {#if offer}
               <div class="row compact">
-                <span class="t" role="status">{t("已发送 {0} 个仓库，等待接收", offer.repositories.length)}</span>
+                <span class="t" role="status">{t("已发送 {0} 项配置，等待接收", offer.repositories.length)}</span>
                 <button class="quiet" id={"withdraw-" + peer.deviceId} disabled={busy} onclick={() => run(async () => {
                   offerRequest++;
                   await cancelCloudOffer(peer.deviceId);
@@ -548,31 +500,31 @@
                   sendButton = e.currentTarget;
                   selected = transferable.map(row => row.id);
                   recipient = peer.deviceId;
-                }}>{t("发送仓库配置…")}</button>
+                }}>{t("发送云同步配置…")}</button>
               </div>
             {/if}
             {#if recipient === peer.deviceId}
               <CloudPanel title={t("发送给「{0}」", peer.deviceName)} focus="input" {busy} error={offerError} notice="" done={false} onclose={closeSend}>
                 <span class="meta">{t("指纹")} <bdi>{peer.fingerprint}</bdi> · {t("3 分钟内有效")}</span>
-                <span class="meta">{t("将通过加密连接发送所选仓库的配置、登录凭据和加密口令。")}</span>
+                <span class="meta">{t("将加密发送登录凭据和存档口令。")}</span>
                 {#if includeHub}
-                  <span class="meta">{t("发送本机托管仓库也会授权这台设备读写仓库。撤回发送不会撤销授权。")}</span>
+                  <span class="meta">{t("发送即授予本机存档读写权限，撤回后权限仍有效。")}</span>
                 {/if}
                 {#each transferable as repo (repo.id)}
                   <label class="repo-option">
                     <input type="checkbox" disabled={busy} checked={selected.includes(repo.id)}
                       onchange={e => selected = e.currentTarget.checked ? [...selected, repo.id] : selected.filter(id => id !== repo.id)} />
-                    <bdi>{labelFor(repo.status.backend)}</bdi>
+                    <bdi>{cloudService(repo.status.backend)} — {labelFor(repo.status.backend)}</bdi>
                   </label>
                 {/each}
                 {#snippet actions()}
                   <button class="primary" disabled={busy || !online || !selected.length} onclick={() => send(peer.deviceId)}>
-                    {t("发送所选仓库（{0}）", selected.length)}
+                    {t("发送所选配置（{0}）", selected.length)}
                   </button>
                 {/snippet}
               </CloudPanel>
             {/if}
-            {#if device.windowsNative}
+            {#if hosting}
               <div class="row compact">
                 <span class="t two">
                   <span>{t("允许读写本机存档仓库")}</span>
@@ -592,17 +544,6 @@
             {#if device.windowsNative && peer.platform !== "windows"}
               <LibraryGrants peer={peer.deviceId} name={peer.deviceName} initial={peer.deviceId === firstReceiver ? nav.visit.shareGame : undefined} />
             {:else if !device.windowsNative && peer.platform === "windows"}
-              {#if online && lanSync.presence[peer.deviceId]?.hubAvailable && !hubs.has(peer.deviceId)}
-                {#if room}
-                  <div class="row-acts peer-acts">
-                    <button class="quiet" disabled={busy} onclick={(e) => openPanel({ kind: "add", hubPeer: peer.deviceId }, e.currentTarget)}>
-                      {t("添加为存档仓库…")}
-                    </button>
-                  </div>
-                {:else}
-                  <p class="hint">{t("仓库已满，请先移除一个仓库。")}</p>
-                {/if}
-              {/if}
               <SharedLibrary peer={peer.deviceId} name={peer.deviceName} />
             {/if}
           {/each}
@@ -610,13 +551,13 @@
       </section>
     </div>
     <div class="section-stack">
-      {#if !onboarding}<LanPairingPanel {statusView} bind:busy />{/if}
+      {#if !onboarding}<LanPairingPanel {statusView} {hosting} bind:busy />{/if}
 
       <section class="sec" aria-labelledby="sync-cloud">
         <div class="sec-head">
           <div class="sec-title-group">
-            <h2 id="sync-cloud" bind:this={repositoryHeading} tabindex="-1">{t("存档仓库")}</h2>
-            {#if cloudView?.enabled}{@render health(cloudSync.health, cloudSync.lastError)}{/if}
+            <h2 id="sync-cloud" bind:this={repositoryHeading} tabindex="-1">{t("云同步与备份")}</h2>
+            {#if rows.length > 1 && cloudView?.enabled}{@render health(cloudSync.health, cloudSync.lastError)}{/if}
           </div>
           {#if cloudView?.enabled}
             <button
@@ -631,21 +572,24 @@
         </div>
         {#each rows as row (row.id)}
           {@const { id, status } = row}
-          {@const role = id === null ? t("主仓库") : t("附加仓库")}
+          {@const service = cloudService(status.backend)}
           {@const label = labelFor(status.backend)}
           {@const probe = cloudSync.probes.find(p => p.id === id)}
+          {@const connection = rows.length === 1 ? cloudSync.health : probe?.status ?? "unknown"}
+          {@const problem = row.error ?? (rows.length === 1 ? cloudSync.lastError : probe?.error)}
           {@const checking = testing === id || cloudSync.probing}
+          {@const passphrase = revealed?.row.id === id && revealed.row.status === status ? revealed.value : null}
           {@const editing = panel?.kind === "edit" && panel.id === id}
-          <div class="row repository-row" role="group" aria-label={role + " — " + label}>
+          <div class="row repository-row destination" role="group" aria-label={service + " — " + label}>
             <div class="t two">
               <div class="sec-title-group">
-                {role}
-                {@render health(status.paused ? "paused" : row.error ? "auth_error" : checking ? "checking" : probe?.status ?? "unknown")}
+                {service}
+                {@render health(status.paused ? "paused" : row.error ? "auth_error" : checking ? "checking" : connection)}
               </div>
               <span class="location">{label}</span>
               <span class="meta">{status.lastSyncedAt ? t("最近同步 {0}", formatSaveTime(status.lastSyncedAt)) : t("尚未同步")}</span>
-              {#if row.error || probe?.error}
-                <span class="alert location" role="alert">{row.error ?? probe?.error}</span>
+              {#if problem}
+                <span class="alert location" role="alert">{problem}</span>
               {/if}
             </div>
             <div class="row-acts">
@@ -653,12 +597,16 @@
                 onclick={(event) => browse(row, event.currentTarget)}>{t("浏览存档…")}</button>
               <button class="quiet" disabled={busy}
                 onclick={() => togglePaused(row)}>
-                {status.paused ? t("仓库|恢复") : t("暂停")}
+                {status.paused ? t("同步|恢复") : t("暂停")}
               </button>
               <button class="quiet" disabled={busy || status.paused || cloudSync.probing || cloudSync.retrying}
                 onclick={() => testSaved(row)}>{testing === id ? t("正在测试…") : t("测试连接")}</button>
-              {#if status.encrypt && status.hasPassphrase && revealed?.row.id !== id}
-                <button class="quiet" disabled={busy} onclick={() => reveal(row)}>{t("查看口令")}</button>
+              {#if status.encrypt && status.hasPassphrase}
+                <button class="quiet" disabled={busy} aria-expanded={!!passphrase}
+                  onclick={(e) => reveal(row, e.currentTarget)}>{passphrase ? t("隐藏口令") : t("查看口令")}</button>
+                {#if passphrase}
+                  <button class="quiet" disabled={busy} onclick={() => copy(passphrase)}>{t("复制")}</button>
+                {/if}
               {/if}
               <button class="quiet" disabled={busy || editing}
                 onclick={(e) => openPanel({ kind: "edit", id }, e.currentTarget)}>
@@ -666,75 +614,42 @@
               </button>
               {#if status.backend.kind === "webDav" || status.backend.kind === "s3" || status.backend.kind === "smb"}
                 <button class="quiet" disabled={busy}
-                  onclick={(e) => openPanel({ kind: "export", id, title: t("导出配置：{0} — {1}", role, label) }, e.currentTarget)}>
+                  onclick={(e) => openPanel({ kind: "export", id, title: t("导出配置：{0} — {1}", service, label) }, e.currentTarget)}>
                   {t("导出配置…")}
                 </button>
               {/if}
               <button class="quiet destructive" disabled={busy} onclick={() => confirmRemove(row)}>{t("移除")}</button>
             </div>
-            {#if revealed && revealed.row.id === id && revealed.row.status === status}
-              {@const value = revealed.value}
-              <div class="row-acts revealed">
-                <bdi class="mono">{value}</bdi>
-                <button class="quiet" onclick={() => copy(value)}>{t("复制")}</button>
-                <button class="quiet" onclick={() => revealed = null}>{t("隐藏")}</button>
-              </div>
+            {#if passphrase}
+              <bdi class="mono revealed">{passphrase}</bdi>
             {/if}
           </div>
         {:else}
-          <p class="empty">{t("尚未配置存档仓库")}</p>
+          <p class="hint">{t("同一局域网内的配对设备会直接同步，跨网络同步或云备份时再添加。")}</p>
         {/each}
 
         {#if room}
           <div class="toolbar">
             <button class="primary" disabled={busy}
-              onclick={(e) => openPanel({ kind: "add" }, e.currentTarget)}>{t("添加存档仓库")}</button>
+              onclick={(e) => openPanel({ kind: "add" }, e.currentTarget)}>{t("添加云同步")}</button>
           </div>
         {/if}
-        <details>
-          <summary>{t("更多导入与恢复方式")}</summary>
-          <div class="toolbar">
-            <button class="quiet" disabled={busy}
-              onclick={(e) => openPanel({ kind: "import" }, e.currentTarget)}>{t("导入配置…")}</button>
-            <button class="quiet" disabled={busy}
-              onclick={(event) => openPanel({ kind: "browse", target: null }, event.currentTarget)}>{t("用密钥读取本地仓库…")}</button>
-          </div>
-        </details>
-
-        {#key panel}
-          {#if panel?.kind === "edit" || panel?.kind === "add"}
-            {@const target = panel}
-            {@const row = target.kind === "edit" ? rows.find(r => r.id === target.id) : null}
-            {#if row !== undefined}
-              <CloudRepositoryEditor {sources}
-                title={row ? t("正在编辑：{0} — {1}", row.id === null ? t("主仓库") : t("附加仓库"), labelFor(row.status.backend)) : t("正在添加新的存档仓库")}
-                id={row?.id ?? null} saved={row?.status ?? null}
-                hubPeer={target.kind === "add" ? target.hubPeer : undefined}
-                peers={statusView.peers} bind:busy onclose={closePanel} />
-            {/if}
-          {:else if panel?.kind === "browse"}
-            <CloudBrowsePanel {sources} targets={browseTargets} initial={panel.target} bind:busy onclose={closePanel} />
-          {:else if panel}
-            <CloudTransferPanel target={panel.kind === "export" ? panel : null} bind:busy onclose={closePanel} />
-          {/if}
-        {/key}
-
         {#if cloudView?.enabled}
           <div class="row compact">
-            <span class="t">{t("启动游戏前检查所有仓库")}</span>
+            <span class="t">{t("启动前自动同步")}</span>
             <SettingsSwitch
               touch={device.touch}
-              label={t("启动游戏前检查所有仓库")}
+              label={t("启动前自动同步")}
               disabled={busy}
               checked={cloudView.autoSyncOnLaunch}
               onchange={(v) => setSchedule(v, cloudView!.autoSyncOnExit)}
             />
           </div>
           <div class="row compact last">
-            <span class="t">{t("退出游戏后同步到所有仓库")}</span>
+            <span class="t">{t("退出后自动同步")}</span>
             <SettingsSwitch
               touch={device.touch}
-              label={t("退出游戏后同步到所有仓库")}
+              label={t("退出后自动同步")}
               disabled={busy}
               checked={cloudView.autoSyncOnExit}
               onchange={(v) => setSchedule(cloudView!.autoSyncOnLaunch, v)}
@@ -746,11 +661,11 @@
           {@const hasDangerPending = cloudSync.pending.some((p) => p.reason === "auth" || p.reason === "conflict")}
           {@const canRetryNow = hasRetryablePending(cloudSync.pending, true)}
           {@const firstConflict = cloudSync.pending.find((p) => p.reason === "conflict")}
-          <div class="row pending-row" transition:unfold>
-            <button class="quiet pending-label" aria-expanded={expanded} onclick={() => expanded = !expanded}>
-              <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+          <div class="row compact" transition:unfold>
+            <button class="sync-disclosure" aria-expanded={expanded} onclick={() => expanded = !expanded}>
               <span class="status-dot" class:muted={paused} class:danger={!paused && hasDangerPending} class:warn={!paused && !hasDangerPending} aria-hidden="true"></span>
               <span>{t("{0} 项待上传", cloudSync.pending.length)}</span>
+              <Icon name="chevron-down" size={14} />
             </button>
             {#if canRetryNow}
               <button
@@ -790,6 +705,35 @@
             </div>
           {/if}
         {/if}
+
+        <details>
+          <summary class="sync-disclosure" tabindex="0">
+            {t("导入与恢复")} <Icon name="chevron-down" size={14} />
+          </summary>
+          <div class="toolbar recovery">
+            <button class="quiet" disabled={busy}
+              onclick={(e) => openPanel({ kind: "import" }, e.currentTarget)}>{t("导入同步配置…")}</button>
+            <button class="quiet" disabled={busy}
+              onclick={(event) => openPanel({ kind: "browse", target: null }, event.currentTarget)}>{t("从本地备份目录恢复…")}</button>
+          </div>
+        </details>
+
+        {#key panel}
+          {#if panel?.kind === "edit" || panel?.kind === "add"}
+            {@const target = panel}
+            {@const row = target.kind === "edit" ? rows.find(r => r.id === target.id) : null}
+            {#if row !== undefined}
+              <CloudRepositoryEditor {sources}
+                title={row ? t("正在编辑：{0} — {1}", cloudService(row.status.backend), labelFor(row.status.backend)) : t("添加云同步")}
+                id={row?.id ?? null} saved={row?.status ?? null}
+                peers={statusView.peers} bind:busy onclose={closePanel} />
+            {/if}
+          {:else if panel?.kind === "browse"}
+            <CloudBrowsePanel {sources} targets={browseTargets} initial={panel.target} bind:busy onclose={closePanel} />
+          {:else if panel}
+            <CloudTransferPanel target={panel.kind === "export" ? panel : null} bind:busy onclose={closePanel} />
+          {/if}
+        {/key}
       </section>
     </div>
   {/if}
@@ -798,7 +742,7 @@
 <style>
   h2 {
     margin: 0 0 4px;
-    font-size: 12px;
+    font-size: var(--text-caption);
     font-weight: 500;
     color: var(--fg3);
     letter-spacing: 0.04em;
@@ -810,7 +754,7 @@
     display: flex;
     flex-direction: column;
   }
-  .repo-option { display: flex; align-items: flex-start; gap: 8px; font-size: var(--text-body); line-height: 1.4; cursor: pointer; }
+  .repo-option { overflow-wrap: anywhere; display: flex; align-items: flex-start; gap: 8px; font-size: var(--text-body); line-height: 1.4; cursor: pointer; }
   .repo-option input { flex: 0 0 auto; margin: 2px 0 0; }
   .peer-acts { padding: 4px 0 6px; }
   .pending-list { max-height: 40vh; overflow: auto; overscroll-behavior: contain; padding-inline-end: 4px; }
@@ -835,7 +779,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
+    font-size: var(--text-caption);
     color: var(--fg3);
     white-space: nowrap;
   }
@@ -854,14 +798,11 @@
   .status-dot.warn { background: var(--warn); }
   .status-dot.danger { background: var(--danger); }
   .status-dot.muted { background: var(--fg3); opacity: 0.38; }
-  .peer-title,
-  .pending-label {
+  .row > .sync-disclosure { flex: 1; width: auto; }
+  .peer-title {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-  }
-  .pending-row {
-    min-height: 46px;
   }
   .row {
     min-height: var(--row-height);
@@ -880,10 +821,14 @@
     color: var(--fg);
   }
   .row-acts { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-  .revealed { flex-basis: 100%; padding: var(--inline-gap); background: var(--field); border-radius: var(--radius-control); }
-  .revealed bdi { flex: 1 1 12rem; overflow-wrap: anywhere; user-select: all; white-space: pre-wrap; }
+  .revealed { padding: var(--inline-gap); background: var(--field); border-radius: var(--radius-control); overflow-wrap: anywhere; user-select: all; white-space: pre-wrap; }
+  .destination { align-items: stretch; flex-direction: column; padding-block: var(--form-gap); border-bottom: none; }
+  .destination .two { flex: auto; }
+  .destination + .destination { border-top: 1px solid var(--line); }
+  .destination .location:not(.alert) { color: var(--fg2); font-size: var(--text-body); }
   .repository-row { flex-wrap: wrap; gap: 8px; }
-  .repository-row .two { flex: 1 1 12rem; overflow-wrap: anywhere; }
+  .repository-row .two { overflow-wrap: anywhere; }
+  .pending-list .two { flex: 1 1 12rem; }
   .location { overflow-wrap: anywhere; }
   .t.two {
     display: flex;
@@ -891,7 +836,7 @@
     gap: 2px;
   }
   .meta {
-    font-size: 12px;
+    font-size: var(--text-caption);
     color: var(--fg3);
   }
   .toolbar {
@@ -900,17 +845,7 @@
     gap: 8px;
     padding: 12px 0 4px;
   }
-  .pair-card {
-    margin-top: 10px;
-    padding: 14px 16px;
-    border-radius: 12px;
-    background: var(--pop);
-    border: 1px solid var(--line);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .pair-card .secondary { min-height: var(--action-height-lg); white-space: normal; }
+  .toolbar.recovery { padding-block: 0 var(--inline-gap); }
   .inline-form {
     flex: 1;
     display: flex;
@@ -919,7 +854,7 @@
     flex-wrap: wrap;
   }
   .row.compact {
-    min-height: 46px;
+    min-height: var(--row-height-sm);
     padding: 4px 0;
   }
   .row.compact.last {
@@ -934,9 +869,9 @@
   .status {
     margin: 0;
     padding: 10px 12px;
-    border-radius: 10px;
+    border-radius: var(--radius-control);
     background: var(--field);
-    font-size: 13px;
+    font-size: var(--text-caption);
   }
   .alert {
     color: var(--danger);
@@ -947,7 +882,7 @@
   .empty,
   .hint {
     margin: 10px 0 0;
-    font-size: 13px;
+    font-size: var(--text-caption);
     line-height: 1.5;
     color: var(--fg3);
   }

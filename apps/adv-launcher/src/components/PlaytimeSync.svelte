@@ -94,7 +94,7 @@
         <button class="link" onclick={() => nav.go({ name: "game-saves", gameId: game.id }, { focusSync: true })}>{t("跨设备同步")}</button>
       {/if}
     {:else}
-      {t(active ? "随存档合计各设备的累计和每日时长。可在游戏存档页单独关闭。" : "只显示本机时长，保留各游戏的同步选择。")}
+      {t(active ? "可在各游戏的存档页单独关闭。" : "只显示本机时长，保留各游戏的同步选择。")}
     {/if}
   </div>
 </div>
@@ -117,7 +117,7 @@
   label { flex: 1; padding: 12px 0; cursor: pointer; }
   fieldset:disabled { opacity: .6; }
   fieldset:disabled label { cursor: default; }
-  .note { font-size: 13px; line-height: 1.55; color: var(--fg2); overflow-wrap: anywhere; }
+  .note { font-size: var(--text-caption); line-height: 1.5; color: var(--fg3); overflow-wrap: anywhere; }
   .time { font-variant-numeric: tabular-nums; }
   .total { color: var(--accent); }
   .danger { color: var(--danger); }

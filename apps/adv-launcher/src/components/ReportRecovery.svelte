@@ -84,7 +84,7 @@
   {#if typeof recovery === "object"}
     <small>{t(recovering ? "正在安装运行库" : "从微软官方获取并安装到共享环境，所有游戏只需一次。")}</small>
   {:else if recovery === "sync-error"}
-    <small>{t("同步凭据、加密口令或仓库状态异常，仍可先使用本机存档启动。")}</small>
+    <small>{t("云同步异常，仍可使用本机存档启动。")}</small>
   {:else if recovery === "save-tx"}
     <small>{t("原存档已安全备份，恢复后即可继续。")}</small>
   {:else if registryFile}
@@ -161,7 +161,7 @@
   .retry { display: inline-flex; align-items: center; gap: var(--label-gap); }
   .reason { display: flex; align-items: flex-start; gap: var(--label-gap); color: var(--fg); font-size: var(--text-lead); }
   .reason :global(svg) { flex: none; color: var(--accent); }
-  small { font-size: var(--text-caption); color: var(--fg2); line-height: 1.5; }
+  small { font-size: var(--text-caption); color: var(--fg3); line-height: 1.5; }
   small[role="alert"] { color: var(--danger); }
   .actions { display: flex; flex-wrap: wrap; gap: var(--label-gap); margin-top: var(--nav-inset); }
   button { box-sizing: border-box; min-height: var(--control-height); font-size: var(--text-body); border-radius: var(--radius-control); }

@@ -748,7 +748,7 @@ function mockPassphrase(input: CloudConfigureInput) {
   const slot = input.reusePassphraseFrom;
   if (!slot) return input.passphrase;
   const value = (slot === "primary" ? mockCloudSecrets : mockSecrets.get(slot))?.passphrase;
-  if (!value) throw new Error(t("所选仓库没有已保存的口令。"));
+  if (!value) throw new Error(t("此位置没有已保存的口令。"));
   return value;
 }
 
@@ -762,7 +762,7 @@ export async function configureRepository(
         (previous && !sameCloudBackendIdentity(previous.backend, input.backend)) ||
         sameCloudBackendIdentity(mockCloudStatus.backend, input.backend) ||
         mockRepositories.some((entry) => entry.id !== id && sameCloudBackendIdentity(entry.status.backend, input.backend))) {
-      throw new Error(t("请选择其他存档仓库。"));
+      throw new Error(t("请选择其他同步位置。"));
     }
     const status: CloudStatusView = {
       ...mockCloudStatus, paused: previous?.paused ?? false, backend: { ...input.backend }, encrypt: input.encrypt,
@@ -1668,15 +1668,7 @@ class CloudSyncStore {
 
   get backendLabel(): string {
     if (!this.status) return "";
-    switch (repositoryDraft(this.status.backend).kind) {
-      case "webDav": return "WebDAV";
-      case "r2": return "R2";
-      case "s3": return "S3";
-      case "hub": return "Hitode";
-      case "smb": return "SMB";
-      case "directory": return t("本地文件夹");
-      case "none": return "";
-    }
+    return cloudService(this.status.backend);
   }
 
   get attentionTone(): AttentionDotTone {
@@ -1732,6 +1724,30 @@ class CloudSyncStore {
 
 export const lanSync = new LanSyncStore();
 export const cloudSync = new CloudSyncStore();
+
+export function cloudService(backend: CloudBackendConfig): string {
+  switch (repositoryDraft(backend).kind) {
+    case "webDav": return "WebDAV";
+    case "r2": return "Cloudflare R2";
+    case "s3": return "S3";
+    case "hub": return backend.kind === "hub" && !backend.peer ? t("本机托管") : t("托管设备");
+    case "smb": return "SMB / NAS";
+    case "directory": return t("同步盘文件夹");
+    case "none": return t("同步位置");
+  }
+}
+
+export function labelFor(backend: CloudBackendConfig) {
+  switch (backend.kind) {
+    case "none": return t("选项|关闭");
+    case "directory": return backend.path;
+    case "hub": return !backend.peer
+      ? t("本机") : lanSync.status?.peers.find((p) => p.deviceId === backend.peer)?.deviceName ?? t("设备未配对");
+    case "smb": return [backend.server, backend.share, backend.folder].filter(Boolean).join("/");
+    case "webDav": return backend.url;
+    case "s3": return [backend.endpoint, backend.bucket, backend.prefix].filter(Boolean).join("/");
+  }
+}
 
 /**
  * Coordinates one-shot startup/foreground/network-restore health probes,

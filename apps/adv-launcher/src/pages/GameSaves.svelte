@@ -305,14 +305,14 @@
       const report = pass.cloud;
       const failure = report?.outcomes.find((o) => o.action === "skipped");
       if (pass.cloudError || failure) {
-        messages.push(t("存档仓库同步未完成：{0}", pass.cloudError ?? failure?.reason ?? ""));
+        messages.push(t("云同步未完成：{0}", pass.cloudError ?? failure?.reason ?? ""));
       } else if (report) {
         if (report.outcomes.some((o) => o.action === "pulled" || o.action === "createdLocalSet")) {
-          messages.push(t("已从仓库拉取最新存档"));
+          messages.push(t("已获取最新云端存档"));
         } else if (report.headPublished || report.outcomes.some((o) => o.action === "pushed")) {
-          messages.push(t("已同步到存档仓库"));
+          messages.push(t("云同步完成"));
         } else {
-          messages.push(t("仓库中的存档已是最新"));
+          messages.push(t("云端存档已是最新"));
         }
       }
       if (pass.cloudError || pass.lanError || failure || skipped) error = messages.join(" · ");

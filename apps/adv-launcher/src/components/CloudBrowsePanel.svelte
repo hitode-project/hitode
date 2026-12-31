@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { RequestSequence } from "../lib/save-sync-health";
   import { call } from "../lib/bridge";
@@ -87,7 +88,7 @@
       if (/passphrase/i.test(String(e))) {
         view = null;
         passphrase = "";
-        error = t("请输入此仓库的正确加密口令。");
+        error = t("加密口令不正确，请重新输入。");
       } else error = String(e);
     } finally {
       if (current()) {
@@ -209,10 +210,10 @@
   }
 </script>
 
-<CloudPanel title={target?.title ?? t("用密钥读取本地仓库…")} focus={target ? "input" : "button"}
+<CloudPanel title={target ? (targets.length > 1 ? t("浏览存档…") : target.title) : t("从本地备份目录恢复…")} focus={target ? "input" : "button"}
   busy={busy && !reading} error="" notice="" done={false} onclose={() => { reset(); onclose(); }}>
   {#if target && targets.length > 1}
-    <select class="field repository" aria-label={t("存档仓库")} disabled={busy && !reading}
+    <select class="field repository" aria-label={t("同步位置")} disabled={busy && !reading}
       onchange={e => switchTarget(targets[e.currentTarget.selectedIndex]!)}>
       {#each targets as option (option.id)}
         <option selected={target.id === option.id}>{option.title}</option>
@@ -220,7 +221,7 @@
     </select>
   {/if}
   {#if !view && !progress}
-    <p>{target ? t("口令仅在此面板内使用。") : t("选择包含 repo.json 的仓库文件夹。未加密时请留空。口令仅在此面板内使用。")}</p>
+    <p>{target ? t("本次输入的口令不会保存。") : t("请选择包含 repo.json 的备份目录。")}</p>
     {#if !target}
       <div class="toolbar">
         <button class="quiet" bind:this={picker} disabled={busy} onclick={pick}>{t("选择文件夹…")}</button>
@@ -242,7 +243,7 @@
     {/if}
     <form class="toolbar" onsubmit={(event) => { event.preventDefault(); void open(); }}>
       <input class="field" type={show ? "text" : "password"} autocomplete="off" spellcheck="false" aria-label={t("加密口令")}
-        placeholder={t("加密口令")} bind:this={password} bind:value={passphrase} disabled={busy} />
+        placeholder={target ? t("加密口令") : t("加密口令（未加密请留空）")} bind:this={password} bind:value={passphrase} disabled={busy} />
       <button type="button" class="quiet" disabled={busy} onclick={() => show = !show}>{show ? t("隐藏") : t("显示")}</button>
       {#if passphrase}
         <button type="button" class="quiet" disabled={busy} onclick={() => run("", async () => {
@@ -256,7 +257,7 @@
   {#if progress || notice}<p role="status" tabindex="-1" bind:this={loading}>{progress || notice}</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if view}
-    <p>{t("ZIP 包含原始存档和可用的注册表文件。全部导出会为每个存档集保留最新版本。")}</p>
+    <p>{t("批量导出仅保留每个存档集的最新版本。")}</p>
     <div class="toolbar">
       <input class="field" type="search" placeholder={t("搜索游戏、设备或路径")} aria-label={t("搜索游戏、设备或路径")}
         bind:this={search} bind:value={query} />
@@ -267,10 +268,10 @@
         <span class="count tabular">{entries.length} / {view.entries.length}</span>
         {#if showUnmatchedFilter}
           <div class="row-acts">
-            <button class="quiet" class:active-filter={!unmatchedOnly} type="button" onclick={() => (unmatchedOnly = false)}>
+            <button class="quiet" aria-pressed={!unmatchedOnly} class:active-filter={!unmatchedOnly} type="button" onclick={() => (unmatchedOnly = false)}>
               {t("全部")}
             </button>
-            <button class="quiet" class:active-filter={unmatchedOnly} type="button" onclick={() => (unmatchedOnly = true)}>
+            <button class="quiet" aria-pressed={unmatchedOnly} class:active-filter={unmatchedOnly} type="button" onclick={() => (unmatchedOnly = true)}>
               {t("未关联")} ({unmatchedCount})
             </button>
           </div>
@@ -279,7 +280,7 @@
     {/if}
     {#if view.failed.length}
       <details class="warning">
-        <summary>{t("有 {0} 项无法读取", view.failed.length)}</summary>
+        <summary class="sync-disclosure" tabindex="0">{t("有 {0} 项无法读取", view.failed.length)} <Icon name="chevron-down" size={14} /></summary>
         {#each view.failed as failure}<p>{failure}</p>{/each}
       </details>
     {/if}
@@ -288,15 +289,15 @@
         {@const title = entry.matchedGameTitle || entry.workTitle}
         <article>
           <strong>{title || entry.setName} · {title ? entry.setName : entry.workKey}</strong>
-          <p>{entry.deviceName || entry.deviceId} · {formatPlatform(entry.platform)}
-            {#if entry.exeName} · <bdi>{entry.exeName}</bdi>{/if}
-          </p>
-          <p>{formatSaveTime(entry.updatedAt)} · {t("{0} 个文件", entry.fileCount)} · {storageSize(entry.totalBytes)}</p>
-          <details>
-            <summary>{t("存档位置")}</summary>
-            {#if title}<bdi>{entry.workKey}</bdi>{/if}
-            {#each entry.locations as location}<div><bdi>{location}</bdi></div>{/each}
-          </details>
+          <p>{entry.deviceName || entry.deviceId} · {formatSaveTime(entry.updatedAt)} · {t("{0} 个文件", entry.fileCount)} · {storageSize(entry.totalBytes)}</p>
+          {#if title || entry.exeName || entry.locations.length}
+            <details>
+              <summary class="sync-disclosure" tabindex="0">{t("存档位置")} <Icon name="chevron-down" size={14} /></summary>
+              <p>{formatPlatform(entry.platform)}{#if entry.exeName} · <bdi>{entry.exeName}</bdi>{/if}</p>
+              {#if title}<bdi>{entry.workKey}</bdi>{/if}
+              {#each entry.locations as location}<div><bdi>{location}</bdi></div>{/each}
+            </details>
+          {/if}
           <div class="row-acts">
             <button class="secondary" disabled={busy} onclick={() => exportSave(entry, true)}>{t("导出 ZIP")}</button>
             <button class="quiet" disabled={busy} onclick={() => exportSave(entry, false)}>{t("导出 .htsave")}</button>
@@ -317,7 +318,7 @@
             {/if}
           </div>
           {#if binding === entry}
-            <p>{t("绑定会更改本机游戏的同步标识。请确认是同一款游戏。")}</p>
+            <p>{t("绑定会更改同步标识，请确认是同一款游戏。")}</p>
             <div class="toolbar">
               <select class="field" aria-label={t("绑定到本机游戏…")} bind:value={gameId} disabled={busy}>
                 <option value="" disabled>{t("选择本机游戏")}</option>
@@ -342,7 +343,7 @@
 </CloudPanel>
 
 <style>
-  .field.repository { flex: none; width: 100%; min-height: max(36px, var(--control-height)); }
+  .field.repository { flex: none; width: 100%; min-height: var(--control-height); }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .row-acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 2px; }
   .browse-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
@@ -351,9 +352,11 @@
   .field { flex: 1 1 13rem; min-width: 0; max-width: 100%; }
   button { white-space: normal; max-width: 100%; }
   .list { max-height: 52vh; overflow: auto; overscroll-behavior: contain; padding-inline-end: 4px; }
-  article { display: grid; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); }
+  article { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); }
   article:first-child { border-top: none; }
-  p, details, bdi { margin: 0; color: var(--fg2); font-size: var(--text-body); line-height: 1.45; }
-  summary { cursor: pointer; padding-block: 4px; }
+  p, details, bdi { margin: 0; color: var(--fg3); font-size: var(--text-caption); line-height: 1.45; }
+  details[open] { padding-bottom: var(--inline-gap); }
+  .warning p { color: var(--danger); }
+  [role="status"] { color: var(--fg2); font-size: var(--text-body); }
   .warning, [role="alert"] { color: var(--danger); white-space: pre-wrap; max-height: 9rem; overflow: auto; }
 </style>

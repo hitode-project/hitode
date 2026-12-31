@@ -264,7 +264,7 @@
       {#if toast.kind === "uploading"}
         {t("正在上传存档…")}
       {:else if toast.kind === "succeeded"}
-        {t("已同步到存档仓库")}
+        {t("云同步完成")}
       {:else if toast.kind === "conflict"}
         {t("检测到存档同步冲突")}
       {:else}
