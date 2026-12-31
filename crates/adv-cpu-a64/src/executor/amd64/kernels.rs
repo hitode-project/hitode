@@ -522,8 +522,8 @@ unsafe extern "C" fn enter(
 }
 
 impl Kernel {
-    /// Trace an entry. A straight-line loop beyond the trace limit stays whole
-    /// so Tier 2 and whole-loop kernels see the complete body.
+    /// Trace an entry. A loop beyond the trace limit stays whole, with its
+    /// forward branches, so Tier 2 and kernels see the complete body.
     pub fn discover(memory: &mut SparseMemory, rip: u64) -> (Vec<Instruction>, Option<Self>) {
         let insns = trace(memory, rip);
         if tier2::candidate(&insns) {
@@ -531,13 +531,20 @@ impl Kernel {
             return (insns, kernel);
         }
         if insns.len() < LONG_TRACE
-            || insns.iter().any(Instruction::is_jcc_short_or_near)
-            || insns[insns.len() - 1].flow_control() != FlowControl::Next
+            || match insns[insns.len() - 1].flow_control() {
+                FlowControl::Next => false,
+                // A backward branch ends its trace on purpose.
+                FlowControl::ConditionalBranch => {
+                    let last = &insns[insns.len() - 1];
+                    last.near_branch_target() <= last.ip()
+                }
+                _ => true,
+            }
         {
             return (insns, None);
         }
-        // Straight code runs into this next unit anyway, so watching its
-        // bytes early changes nothing.
+        // Most paths run into this next unit anyway, so watching its bytes
+        // early changes little.
         let rest = trace(memory, insns[insns.len() - 1].next_ip());
         let whole = [&insns[..], &rest].concat();
         if tier2::candidate(&whole) {
