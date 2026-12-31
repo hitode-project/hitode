@@ -45,7 +45,8 @@ enum State64 {
     File,
     Boundary(Stop64, bool),
     Ready,
-    Waiting(Wait, Continuation, u32),
+    /// A wait of a system call, or of the DirectX method at an address.
+    Waiting(Wait, Continuation, Option<u64>),
     Exited,
 }
 
@@ -66,12 +67,11 @@ pub(super) struct ThreadSlot64 {
     suspended: Option<Suspension>,
     pub(super) unix: Vec<(adv_unix::sysv64::Call, Option<u64>)>,
     pub(super) callbacks: Vec<amd64::win32k::Callback>,
-    pub(super) front: Option<fronts64::Pending>,
 }
 
 impl ThreadSlot64 {
-    pub(super) fn wait(&mut self, wait: Wait, then: Continuation, thunk: u32) {
-        self.state = State64::Waiting(wait, then, thunk);
+    pub(super) fn wait(&mut self, wait: Wait, then: Continuation, front: Option<u64>) {
+        self.state = State64::Waiting(wait, then, front);
     }
     pub(super) fn main() -> Self {
         Self {
@@ -82,7 +82,6 @@ impl ThreadSlot64 {
             parked: None,
             unix: Vec::new(),
             callbacks: Vec::new(),
-            front: None,
             state: State64::Ready,
             suspended: None,
         }
@@ -165,7 +164,6 @@ impl Session64 {
             parked: Some((context, tls)),
             unix: Vec::new(),
             callbacks: Vec::new(),
-            front: None,
             state: State64::Ready,
         };
         if id == self.threads.len() {
@@ -189,12 +187,15 @@ impl Session64 {
                 .unwrap();
             self.switch_to(next)?;
         }
-        if let Some(call) = self.threads[id].front.take() {
-            self.cancel_front(call);
-        }
         let slot = &mut self.threads[id];
+        let teb = slot
+            .parked
+            .as_ref()
+            .map_or(self.thread.teb, |(ctx, _)| ctx.thread.teb)
+            .0;
         self.workers.files.detach(id);
         slot.signal_wait = false;
+        // A DirectX call that waits ends here with all it holds.
         slot.state = State64::Exited;
         slot.suspended = None;
         slot.unix.clear();
@@ -211,6 +212,8 @@ impl Session64 {
 
         self.live.set(self.live.get() - 1);
         let mut services = self.services.borrow_mut();
+        // Callbacks of its DirectX calls that will not return.
+        adv_dx::win64::abandon(&mut services.ext, teb);
         let mut env = service_env(&mut services, id as u32);
         let _ = amd64::complete_io(
             &mut self.process,
@@ -299,7 +302,7 @@ impl Session64 {
                 return Ok(false);
             }
             Action::Yield => {}
-            Action::Wait(wait, then) => self.threads[current].wait(wait, then, 0),
+            Action::Wait(wait, then) => self.threads[current].wait(wait, then, None),
             Action::File(request) => {
                 let (target, run) = request.begin();
                 let recv = self.submit_file(run)?;
@@ -533,11 +536,25 @@ impl Session64 {
         Ok(())
     }
 
+    /// Whether the run ends here: its time passed or the host takes over.
+    fn pauses(&self, deadline: Option<Instant>) -> bool {
+        deadline.is_some_and(|end| Instant::now() >= end) || self.yields()
+    }
+
+    /// Whether the host has something for the session or the frame it runs for
+    /// was presented.
+    fn yields(&self) -> bool {
+        self.interruptible && self.wake.frontend_pending()
+            || self
+                .pause_at
+                .is_some_and(|frame| self.frames_presented() >= frame)
+    }
+
     /// Poll Wine's registered waits without reissuing an acquisition. Only the
     /// waiting slot runs its continuation. Relative timeouts stay absolute.
     fn select(&mut self, deadline: Option<Instant>) -> Result<bool, String> {
         'select: loop {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
+            if self.pauses(deadline) {
                 return Ok(false);
             }
             self.poll_files()?;
@@ -610,7 +627,7 @@ impl Session64 {
                                 ..
                             } => (services.sys.try_acquire_objects(handles, *all), *deadline),
                         };
-                        let expired = until.is_some_and(|t| t <= self.clock.now_us());
+                        let expired = until.is_some_and(|t| t <= services.sys.clock.now_us());
                         if let Some(reason) =
                             reason.or_else(|| expired.then_some(WakeReason::Timeout))
                         {
@@ -622,20 +639,31 @@ impl Session64 {
                     }
                 };
                 if let Some(reason) = wake {
-                    let State64::Waiting(_, then, thunk) =
+                    let State64::Waiting(_, then, front) =
                         std::mem::replace(&mut slot.state, State64::Ready)
                     else {
                         unreachable!()
                     };
-                    let mut env = service_env(&mut services, id as u32);
-                    env.thunk = thunk;
-                    let mut outcome = then(&mut env, Resume::Woke(reason));
-                    if slot.front.is_some() {
-                        outcome = thunks::service_result(&mut env, outcome);
-                    } else {
-                        while let Outcome::Defer { then } = outcome {
-                            outcome = then(&mut env);
+                    if let Some(entry) = front {
+                        // The method goes on in its caller's memory and may
+                        // call it or wait again, so its thread runs first.
+                        drop(services);
+                        self.switch_to(id)?;
+                        let mut services = self.services.borrow_mut();
+                        let mut env = service_env(&mut services, id as u32);
+                        env.thunk = self.fronts.dx[&entry].thunk;
+                        let outcome = then(&mut env, Resume::Woke(reason));
+                        drop(services);
+                        self.run_front(entry, Some(outcome))?;
+                        if matches!(self.threads[id].state, State64::Waiting(..)) {
+                            continue 'select;
                         }
+                        return Ok(true);
+                    }
+                    let mut env = service_env(&mut services, id as u32);
+                    let mut outcome = then(&mut env, Resume::Woke(reason));
+                    while let Outcome::Defer { then } = outcome {
+                        outcome = then(&mut env);
                     }
                     match outcome {
                         Outcome::Return(code) => {
@@ -655,8 +683,8 @@ impl Session64 {
                             }
                         }
                         Outcome::Block { wait, then, .. } => {
-                            slot.wait(wait, then, thunk);
-                            next = Some(self.clock.now_us());
+                            slot.wait(wait, then, None);
+                            next = Some(services.sys.clock.now_us());
                             continue;
                         }
                         Outcome::Fail(error) => return Err(error),
@@ -668,6 +696,7 @@ impl Session64 {
                 return Ok(true);
             }
             next = with_notices(&services, next);
+            let now = services.sys.clock.now_us();
             drop(services);
             let server = self
                 ._lease
@@ -677,7 +706,7 @@ impl Session64 {
                 .guest_deadline
                 .map(|ticks| ticks.div_ceil(10));
             let until = next.into_iter().chain(server).min();
-            let delay = until.map(|t| Duration::from_micros(t.saturating_sub(self.clock.now_us())));
+            let delay = until.map(|t| Duration::from_micros(t.saturating_sub(now)));
             let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
             let timeout = delay.into_iter().chain(remaining).min();
             self.wake.wait(timeout).map_err(|e| e.to_string())?;
@@ -714,7 +743,7 @@ impl Session64 {
             if let Some(code) = self.finished {
                 return Ok(FrameExit64::Terminated(code));
             }
-            if deadline.is_some_and(|end| Instant::now() >= end) {
+            if self.pauses(deadline) {
                 self.reschedule = true;
                 return Ok(FrameExit64::Paused);
             }
@@ -730,11 +759,14 @@ impl Session64 {
                 if self.finished.is_some() {
                     continue;
                 }
+                // What woke the thread can be what the host waits for. The thread
+                // has yet to run, so the next run starts with it. A time limit
+                // still lets it: slices shorter than a selection get somewhere.
+                if self.yields() {
+                    return Ok(FrameExit64::Paused);
+                }
                 turn = Instant::now() + quantum;
                 schedule = false;
-            }
-            if let Some(call) = self.threads[self.current].front.take() {
-                self.finish_front(call);
             }
             self.refresh_time()?;
             if self.threads[self.current].notify

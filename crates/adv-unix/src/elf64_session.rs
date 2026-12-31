@@ -245,7 +245,7 @@ impl Elf64Session {
         let thread = self.init_thread(machine)?;
         let mut allocations = Vec::new();
         let result = (|| {
-            let stack = machine.vm.allocate(Placement::TopDown, 4 * PAGE)?;
+            let stack = machine.vm.allocate(Placement::ApertureTopDown, 4 * PAGE)?;
             allocations.push(stack);
             let gate = machine.vm.install_thunks(&[0])?;
             allocations.push(gate);
@@ -316,7 +316,7 @@ impl Elf64Session {
             .checked_add(align)
             .and_then(|n| n.checked_add(64 + 16 * self.templates.len() as u64))
             .ok_or(MemoryError::AddressOverflow)?;
-        let base = vm.allocate(Placement::TopDown, total)?;
+        let base = vm.allocate(Placement::ApertureTopDown, total)?;
         let fs = (base.0 + size).next_multiple_of(align);
         let dtv = fs + 48;
         let init = (|| {

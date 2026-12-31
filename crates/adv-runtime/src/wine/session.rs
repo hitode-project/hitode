@@ -62,7 +62,7 @@ pub fn notify_names_changed() {
 
 use adv_drv::user::project;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -201,9 +201,12 @@ pub struct Session64 {
     failed: Option<String>,
     callbacks: Vec<u64>,
     reschedule: bool,
+    /// Whether the host's own events end a run, as they do once it has started.
+    interruptible: bool,
+    /// The frame whose presentation ends the run.
+    pause_at: Option<u64>,
     services: Rc<RefCell<Machine<Cpu>>>,
     _lease: host::Lease,
-    clock: adv_machine::Clock,
 }
 
 fn service_env(owner: &mut Machine<Cpu>, context: u32) -> adv_machine::Env<'_> {
@@ -232,8 +235,9 @@ impl Session64 {
     }
 
     fn refresh_time(&mut self) -> Result<(), String> {
+        let now = Time::now(&mut self.services.borrow_mut().sys.clock);
         self.shared_data
-            .refresh(&mut self.machine.vm, Time::now(&mut self.clock))
+            .refresh(&mut self.machine.vm, now)
             .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))
     }
 
@@ -261,6 +265,14 @@ impl Session64 {
         self.finish_process(code)
     }
 
+    /// Run until the next presented frame at the latest.
+    pub fn run_ui(&mut self) -> Stop {
+        self.pause_at = Some(self.frames_presented() + 1);
+        let stop = self.run();
+        self.pause_at = None;
+        stop
+    }
+
     pub fn run(&mut self) -> Stop {
         if let Some(error) = &self.failed {
             return Stop::Failed(error.clone());
@@ -280,6 +292,60 @@ impl Session64 {
             Ok(()) => Stop::Exited(code),
             Err(error) => self.fail_process(error),
         }
+    }
+}
+
+/// The journal's writes, unless its caller has them all from the `last` revision.
+fn clone_journal(
+    journal: &adv_nt::journal::SharedJournal,
+    context: &saves::SaveTrackingContext,
+    last: &Cell<u64>,
+) -> Option<saves::PendingSaves> {
+    let journal = journal.borrow();
+    let mapped = journal.mapped_candidates.iter().any(|c| c.mapped_rw);
+    if journal.revision == 0 || (!mapped && journal.revision == last.get()) {
+        return None;
+    }
+    last.set(journal.revision);
+    Some(saves::PendingSaves {
+        journal: journal.clone(),
+        context: context.clone(),
+    })
+}
+
+/// Take the latest presented frame of `machine` into its presenter.
+fn capture(machine: &mut Machine<Cpu>) -> Result<(), String> {
+    #[cfg(feature = "gpu")]
+    {
+        if machine.ext.get::<SurfaceStore>().stats.presentations == 0 {
+            return Ok(());
+        }
+        let waker = machine.ext.try_get::<adv_device::frame::Waker>();
+        let receiver = waker.ok_or("the session has no display")?.capture();
+        let frame = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("capture: {e}"))??;
+        let surfaces = machine.ext.get_mut::<SurfaceStore>();
+        adv_device::surface::Presenter::present(
+            &mut surfaces.presenter,
+            adv_device::surface::FrameView {
+                width: frame.width,
+                height: frame.height,
+                pitch: frame.width * 4,
+                bgra: &frame.bgra,
+                serial: frame.serial,
+            },
+        )?;
+        Ok(())
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let memory = crate::graphics::guest_memory(&mut machine.cpu);
+        machine
+            .ext
+            .get_mut::<SurfaceStore>()
+            .capture_latest(&memory)
+            .map(|_| ())
     }
 }
 
@@ -1945,20 +2011,11 @@ impl Session {
     /// filesystem I/O so pause/background checkpoints can settle off the
     /// execution thread.
     pub fn clone_save_journal(&self) -> Option<saves::PendingSaves> {
-        let journal = self.write_journal.as_ref()?;
-        let context = self.save_context.as_ref()?;
-        let borrowed = journal.borrow();
-        let has_rw_mmap = borrowed.mapped_candidates.iter().any(|c| c.mapped_rw);
-        if borrowed.revision == 0
-            || (!has_rw_mmap && borrowed.revision == self.last_snapshot_revision.get())
-        {
-            return None;
-        }
-        self.last_snapshot_revision.set(borrowed.revision);
-        Some(saves::PendingSaves {
-            journal: borrowed.clone(),
-            context: context.clone(),
-        })
+        clone_journal(
+            self.write_journal.as_ref()?,
+            self.save_context.as_ref()?,
+            &self.last_snapshot_revision,
+        )
     }
 
     /// Produces a non-destructive snapshot of save locations observed so far
@@ -2289,39 +2346,7 @@ impl Session {
     /// Take the latest presented frame into [`Session::frame`], reading a
     /// native one back from the GPU.
     pub fn capture(&mut self) -> Result<(), String> {
-        #[cfg(feature = "gpu")]
-        {
-            if self.presented_frames() == 0 {
-                return Ok(());
-            }
-            let receiver = self.machine.ext.get::<adv_device::frame::Waker>().capture();
-            let frame = receiver
-                .recv_timeout(Duration::from_secs(10))
-                .map_err(|e| format!("capture: {e}"))??;
-            let surfaces = self.machine.ext.get_mut::<SurfaceStore>();
-            adv_device::surface::Presenter::present(
-                &mut surfaces.presenter,
-                adv_device::surface::FrameView {
-                    width: frame.width,
-                    height: frame.height,
-                    pitch: frame.width * 4,
-                    bgra: &frame.bgra,
-                    serial: frame.serial,
-                },
-            )?;
-            Ok(())
-        }
-        #[cfg(not(feature = "gpu"))]
-        self.capture_surface()
-    }
-    #[cfg(not(feature = "gpu"))]
-    fn capture_surface(&mut self) -> Result<(), String> {
-        let memory = crate::graphics::guest_memory(&mut self.machine.cpu);
-        self.machine
-            .ext
-            .get_mut::<SurfaceStore>()
-            .capture_latest(&memory)
-            .map(|_| ())
+        capture(&mut self.machine)
     }
 
     /// Attach the shared GPU to the Direct3D fronts. Call from the

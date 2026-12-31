@@ -1,29 +1,30 @@
-//! Win64 imports, Wine Unix calls, and publication of the vtables produced
-//! by the installed fronts. Interface keys stay in the fronts' low arena.
+//! Win64 imports and Wine Unix calls. [`adv_dx::win64`] publishes the
+//! interfaces and vtables of the DirectX fronts.
 use super::*;
-use adv_abi::guest::ms_x64::{Callee, ReturnValue, direct};
-use adv_cpu::{
-    GuestVa,
-    backend::{Prot, Reg},
-};
-use adv_machine::amd64::GRANULE;
+use adv_abi::guest::ms_x64::direct;
+use adv_cpu::GuestVa;
 use adv_pe::{ImportModule, ImportName};
 use adv_sync::background::{self, Priority, Task};
 use std::sync::mpsc;
-mod interfaces;
-pub(super) use interfaces::Pending;
+
+/// Sets up the machine whose services a Win64 process uses, before any runs.
+pub type Configure<'a> = Box<dyn FnOnce(&mut Machine<Cpu>) -> Result<(), String> + 'a>;
 
 /// A display endpoint is moved into its session. The ordinary SessionOptions
 /// remains usable by shells that construct it as a struct literal.
-pub struct Win64Options {
+pub struct Win64Options<'a> {
     pub session: SessionOptions,
     pub frames: Option<(crate::FrameProducer, WakeEvent)>,
     pub graphics: bool,
     #[cfg(feature = "gpu")]
     pub gpu: Option<adv_device::gpu::Gpu>,
+    /// What the host wakes an idle session with. Otherwise it has one of its own.
+    pub wake: Option<WakeEvent>,
+    /// The host's display grid, capture and codecs, and settings of the fronts.
+    pub configure: Option<Configure<'a>>,
 }
 
-impl From<SessionOptions> for Win64Options {
+impl From<SessionOptions> for Win64Options<'_> {
     fn from(session: SessionOptions) -> Self {
         Self {
             session,
@@ -31,22 +32,24 @@ impl From<SessionOptions> for Win64Options {
             graphics: false,
             #[cfg(feature = "gpu")]
             gpu: None,
+            wake: None,
+            configure: None,
         }
     }
 }
 
 impl SessionOptions {
-    pub fn with_frame_producer(
+    pub fn with_frame_producer<'a>(
         self,
         frames: crate::FrameProducer,
         wake: WakeEvent,
-    ) -> Win64Options {
+    ) -> Win64Options<'a> {
         Win64Options {
             frames: Some((frames, wake)),
             ..self.into()
         }
     }
-    pub fn with_graphics(self) -> Win64Options {
+    pub fn with_graphics<'a>(self) -> Win64Options<'a> {
         Win64Options {
             graphics: true,
             ..self.into()
@@ -59,12 +62,9 @@ pub(super) struct Fronts {
     pub imports: Vec<ImportModule>,
     pub ntdll: BTreeMap<String, GuestVa>,
     pub(super) direct: BTreeMap<u64, GuestVa>,
-    bindings: BTreeMap<(String, String), GuestVa>,
-    tables: BTreeMap<u32, GuestVa>,
-    scalar_frame: Option<u32>,
-    methods: BTreeMap<u64, (String, String)>,
-    com: interfaces::Objects,
-    unsupported: Option<GuestVa>,
+    /// DirectX methods and exports by the address of their trap.
+    pub(super) dx: HashMap<u64, thunks::Front>,
+    pub(super) bindings: BTreeMap<(String, String), GuestVa>,
     pub unix: GuestVa,
     pub returned: GuestVa,
     pub register: GuestVa,
@@ -115,6 +115,8 @@ pub(super) struct Saves {
     pub journal: adv_nt::journal::SharedJournal,
     pub context: SaveTrackingContext,
     pub checkpoint: RefCell<Option<(u64, mpsc::Receiver<SaveObservation>)>>,
+    /// The revision last given to [`Session64::clone_save_journal`]'s caller.
+    pub cloned: Cell<u64>,
 }
 
 impl Session64 {
@@ -133,6 +135,32 @@ impl Session64 {
             .ext
             .get::<adv_device::AudioControl>()
             .stream()
+    }
+
+    /// Show `take` the latest presented frame, read back from the GPU if native.
+    pub fn capture<T>(&mut self, take: impl FnOnce(&crate::Snapshot) -> T) -> Result<T, String> {
+        let services = &mut *self.services.borrow_mut();
+        capture(services)?;
+        Ok(take(&services.ext.get::<SurfaceStore>().presenter))
+    }
+
+    /// Stop or resume the clock and the PCM of a process that is not run
+    /// meanwhile. The host stops its audio callback first.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        let services = &mut *self.services.borrow_mut();
+        if suspended {
+            services.sys.clock.pause();
+        } else {
+            services.sys.clock.resume();
+        }
+        let audio = services.ext.get::<adv_device::AudioControl>();
+        audio.suspend(suspended);
+    }
+
+    /// The saves written since the last clone, for the host to settle.
+    pub fn clone_save_journal(&self) -> Option<PendingSaves> {
+        let saves = self.saves.as_ref()?;
+        clone_journal(&saves.journal, &saves.context, &saves.cloned)
     }
 
     pub fn take_save_journal(&mut self) -> Option<PendingSaves> {
@@ -256,12 +284,7 @@ impl Session64 {
         let modules = std::mem::take(&mut self.fronts.imports);
         for module in modules {
             let dll = module.dll.to_ascii_lowercase();
-            if !graphics
-                && matches!(
-                    dll.as_str(),
-                    "d3d9.dll" | "dxgi.dll" | "d3d11.dll" | "dsound.dll"
-                )
-            {
+            if !graphics && is_front(&dll) {
                 self.fronts.imports.push(module);
                 continue;
             }
@@ -329,7 +352,8 @@ impl Session64 {
         } else if matches!(
             module,
             "msvcrt.dll" | "ucrtbase.dll" | "ntdll.dll" | "kernel32.dll" | "kernelbase.dll"
-        ) && let Some(body) = direct::lookup(name)
+        ) && !answers_differently(module, name)
+            && let Some(body) = direct::lookup(name)
         {
             let executable = |p: &GuestVa| {
                 self.machine
@@ -339,15 +363,14 @@ impl Session64 {
                     .is_some_and(|v| v.execute)
             };
             let fallback = guest.filter(executable).or_else(|| {
-                let export = match name {
-                    "EnterCriticalSection" => "RtlEnterCriticalSection",
-                    "TryEnterCriticalSection" => "RtlTryEnterCriticalSection",
-                    "LeaveCriticalSection" => "RtlLeaveCriticalSection",
-                    "AcquireSRWLockExclusive" => "RtlAcquireSRWLockExclusive",
-                    "ReleaseSRWLockExclusive" => "RtlReleaseSRWLockExclusive",
-                    other => other,
+                // kernel32 forwards its locks to the names ntdll has.
+                let lock = name.contains("CriticalSection") || name.contains("SRWLock");
+                let export = if lock && !name.starts_with("Rtl") {
+                    format!("Rtl{name}")
+                } else {
+                    name.to_owned()
                 };
-                self.fronts.ntdll.get(export).copied().filter(executable)
+                self.fronts.ntdll.get(&export).copied().filter(executable)
             });
             let fallback = match fallback {
                 Some(entry) => entry,
@@ -374,210 +397,68 @@ impl Session64 {
             };
             self.register_direct(self.fronts.bindings.len() as u32, body, fallback)
                 .map_err(|e| format!("{name}: {e:?}"))?
-        } else if adv_dx::win64::lookup(module, name).is_some() {
+        } else if self.has_front(module, name)? {
+            self.bind_bodies(module)?;
+            // Which may have been what was asked for.
+            if let Some(&target) = self.fronts.bindings.get(&key) {
+                return Ok(Some(target));
+            }
             let owner = self.services.clone();
             self.register_dx(&owner, module, name)?
-        } else if matches!(
-            (module, name),
-            (
-                "d3d9.dll",
-                "Direct3DCreate9"
-                    | "Direct3DCreate9Ex"
-                    | "IDirect3D9::CreateDevice"
-                    | "IDirect3D9Ex::CreateDeviceEx"
-            ) | ("dxgi.dll", "CreateDXGIFactory" | "CreateDXGIFactory1")
-        ) || matches!(module, "d3d9.dll" | "dxgi.dll" | "d3d11.dll" | "dsound.dll")
-            && name.rsplit_once("::").is_some_and(|(_, method)| {
-                matches!(
-                    method,
-                    "AddRef" | "Release" | "GetAdapterCount" | "QueryInterface"
-                )
-            })
-        {
-            self.scalar_front(module, name)?
         } else {
             return Ok(guest);
         };
-        if matches!(module, "d3d9.dll" | "dxgi.dll" | "d3d11.dll" | "dsound.dll") {
-            self.fronts.methods.insert(target.0, key.clone());
-        }
         self.fronts.bindings.insert(key, target);
         Ok(Some(target))
     }
 
-    // A small number of factories and scalar IUnknown edges have only
-    // registered host entries. Invoke those same implementations explicitly.
-    fn scalar_front(&mut self, module: &str, name: &str) -> Result<GuestVa, String> {
+    /// Whether this build has the front behind an entry: those that draw need a GPU.
+    fn has_front(&self, module: &str, name: &str) -> Result<bool, String> {
+        Ok(is_front(module)
+            && adv_dx::win64::lookup(module, name).is_some()
+            && self.registry(|registry| registry.is_implemented(module, name))?)
+    }
+
+    fn registry<T>(&self, body: impl FnOnce(&Registry) -> T) -> Result<T, String> {
+        let owner = &mut *self.services.borrow_mut();
+        let resolver = owner.sys.thunks.resolver_mut::<Resolver>();
+        Ok(body(&resolver.ok_or("missing front registry")?.0))
+    }
+
+    /// Give the methods of `module` that have a faster form traps of their own,
+    /// before any vtable lists them. The others share the trap their process
+    /// first entered.
+    fn bind_bodies(&mut self, module: &str) -> Result<(), String> {
+        if self
+            .fronts
+            .bindings
+            .keys()
+            .any(|(known, _)| known == module)
+        {
+            return Ok(());
+        }
+        let names: Vec<_> = self.registry(|registry| {
+            registry
+                .registered()
+                .filter(|&(dll, name, _)| {
+                    dll == module && adv_dx::win64::body(module, name).is_some()
+                })
+                .map(|(_, name, _)| name.to_owned())
+                .collect()
+        })?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let listed: Vec<_> = names.iter().map(String::as_str).collect();
         let owner = self.services.clone();
-        let (id, count) = {
-            let owner = &mut *owner.borrow_mut();
-            owner
-                .sys
-                .thunks
-                .publish(&mut owner.cpu, module, name)
-                .map_err(|e| e.to_string())?;
-            let id = owner
-                .sys
-                .thunks
-                .published_index(module, name)
-                .ok_or("missing DX binding")?;
-            let thunk = owner.sys.thunks.get(id);
-            if !thunk.implemented {
-                return Err(format!("missing {module}!{name}"));
-            }
-            (id, thunk.f.conv.argc() as usize)
-        };
-        // The registered ABI decoders read scalar words from their service
-        // CPU stack. These handlers are synchronous and share one call area
-        // for the frame, GUID, output and optional presentation parameters.
-        let scratch = match self.fronts.scalar_frame {
-            Some(at) => at,
-            None => {
-                let owner = &mut *owner.borrow_mut();
-                let at = owner
-                    .sys
-                    .vm
-                    .alloc(&mut owner.cpu, 160, Prot::RW)
-                    .map_err(|e| e.to_string())?;
-                self.fronts.scalar_frame = Some(at);
-                at
-            }
-        };
-        let device = matches!(
-            name,
-            "IDirect3D9::CreateDevice" | "IDirect3D9Ex::CreateDeviceEx"
-        );
-        let iid = if name.starts_with("CreateDXGIFactory") {
-            Some(0)
-        } else if name.ends_with("::QueryInterface") {
-            Some(1)
-        } else {
-            None
-        };
-        let invalid = match module {
-            "d3d9.dll" => 0x8876086cu64,
-            "dxgi.dll" => 0x887a0001,
-            _ => 0x80070057,
-        };
-        self.register_host_thunk(id, move |call| {
-            let mut owner = owner.borrow_mut();
-            let context = owner.sys.current;
-            let mut env = super::service_env(&mut owner, context);
-            let mut incoming = call.arguments(Callee::Function, None);
-            let mut regs = [0u64; 8];
-            for reg in &mut regs[..count] {
-                let Ok(value) = incoming.next() else {
-                    return call
-                        .finish(Some(ReturnValue::Rax(invalid)))
-                        .map_err(|e| format!("DX response: {e:?}"));
-                };
-                *reg = value;
-            }
-            let mut args = regs[..count].iter().map(|&v| v as u32).collect::<Vec<_>>();
-            let reject = |call: adv_abi::guest::ms_x64::Invocation<'_>| {
-                call.finish(Some(ReturnValue::Rax(invalid)))
-                    .map_err(|e| format!("factory refusal: {e:?}"))
-            };
-            let mut guid = [0; 16];
-            let valid_iid = iid.is_none_or(|i| call.space.read(regs[i], &mut guid).is_ok());
-            if count > 1
-                && call
-                    .space
-                    .write(regs[count - 1], &0u64.to_le_bytes())
-                    .is_err()
-            {
-                return reject(call);
-            }
-            if !valid_iid {
-                return reject(call);
-            }
-            let mut params = [0; 64];
-            if device {
-                // D3DPRESENT_PARAMETERS has seven DWORDs, alignment padding,
-                // an HWND, and six DWORDs. Only the HWND changes width.
-                if call.space.read(regs[5], &mut params).is_err()
-                    || call
-                        .space
-                        .check(regs[5], 64, adv_cpu::amd64::Access::Write)
-                        .is_err()
-                {
-                    return reject(call);
-                }
-                let pp = scratch + 72;
-                env.cpu
-                    .write(pp, &params[..28])
-                    .map_err(|e| e.to_string())?;
-                env.cpu
-                    .write(pp + 28, &params[32..36])
-                    .map_err(|e| e.to_string())?;
-                env.cpu
-                    .write(pp + 32, &params[40..])
-                    .map_err(|e| e.to_string())?;
-                args[5] = pp;
-                if count == 8 && regs[6] != 0 {
-                    let mut mode = [0; 24];
-                    if call.space.read(regs[6], &mut mode).is_err() {
-                        return reject(call);
-                    }
-                    env.cpu
-                        .write(scratch + 128, &mode)
-                        .map_err(|e| e.to_string())?;
-                    args[6] = scratch + 128;
-                }
-            }
-            if count > 1 {
-                env.cpu
-                    .write_u32(scratch + 16, 0)
-                    .map_err(|e| e.to_string())?;
-                if let Some(i) = iid {
-                    env.cpu.write(scratch, &guid).map_err(|e| e.to_string())?;
-                    args[i] = scratch;
-                }
-                args[count - 1] = scratch + 16;
-            }
-            let stack = scratch + 32;
-            for (index, &value) in args.iter().enumerate() {
-                env.cpu
-                    .write_u32(stack + 4 + index as u32 * 4, value)
-                    .map_err(|e| e.to_string())?;
-            }
-            let previous = env.cpu.reg(Reg::Esp);
-            env.cpu.set_reg(Reg::Esp, stack);
-            let result = env.invoke_host_u32(id, args, |_, result| {
-                adv_machine::Outcome::Return(result.value())
-            });
-            env.cpu.set_reg(Reg::Esp, previous);
-            if count > 1 {
-                let ptr = env.cpu.read_u32(scratch + 16).map_err(|e| e.to_string())?;
-                call.space
-                    .write(regs[count - 1], &u64::from(ptr).to_le_bytes())
-                    .map_err(|e| format!("interface: {e:?}"))?;
-            }
-            let value = match thunks::service_result(&mut env, result) {
-                adv_machine::Outcome::Return(value) => value,
-                adv_machine::Outcome::Fail(e) => return Err(e),
-                _ => return Err("unexpected DX factory continuation".into()),
-            };
-            if device && value == 0 {
-                let pp = scratch + 72;
-                env.cpu
-                    .read(pp, &mut params[..28])
-                    .map_err(|e| e.to_string())?;
-                env.cpu
-                    .read(pp + 28, &mut params[32..36])
-                    .map_err(|e| e.to_string())?;
-                params[36..40].fill(0);
-                env.cpu
-                    .read(pp + 32, &mut params[40..])
-                    .map_err(|e| e.to_string())?;
-                call.space
-                    .write(regs[5], &params)
-                    .map_err(|e| format!("presentation parameters: {e:?}"))?;
-            }
-            call.finish(Some(ReturnValue::Rax(value.into())))
-                .map_err(|e| format!("factory return: {e:?}"))
-        })
-        .map_err(|e| format!("factory binding: {e:?}"))
+        let first = self.bind_dx(&owner, module, &listed)?;
+        for (index, name) in names.into_iter().enumerate() {
+            let entry = GuestVa(first.0 + 2 * index as u64);
+            self.fronts
+                .bindings
+                .insert((module.to_owned(), name), entry);
+        }
+        Ok(())
     }
 
     pub(super) fn handle_thunk(&mut self, id: u32) -> Result<bool, String> {
@@ -634,119 +515,26 @@ impl Session64 {
                 .map_err(|e| format!("Unix return: {e:?}"))?;
             return Ok(true);
         }
-        let mut pending = if let Some((module, name)) = self.fronts.methods.get(&entry).cloned() {
-            match self.prepare_front(&module, &name) {
-                Ok(call) => Some(call),
-                Err(hr) => {
-                    self.machine.state.regs[0] = hr.into();
-                    return Ok(true);
-                }
-            }
-        } else {
-            None
-        };
-        let dispatched = self.machine.dispatch_host_call(id);
-        if let Some(call) = &mut pending {
-            call.restore_stack(&mut self.machine);
-        }
-        if !matches!(dispatched, Ok(true)) {
-            if let Some(call) = pending {
-                self.cancel_front(call);
-            }
-            return dispatched;
-        }
-        let blocked = self
-            .services
-            .borrow_mut()
-            .ext
-            .try_get_mut::<thunks::FrontWait>()
-            .and_then(|v| v.0.take());
-        if let Some((wait, then)) = blocked {
-            // The front returns its HRESULT after the GPU event. Leave the
-            // native RET in the thunk to pop the caller's own return slot.
-            self.machine.state.rip = entry + 1;
-            self.threads[self.current].front = pending;
-            self.threads[self.current].wait(wait, then, id);
+        if self.fronts.dx.contains_key(&entry) {
+            self.machine.state.rip = entry;
+            self.run_front(entry, None)?;
             return Ok(true);
         }
-        if let Some(call) = pending {
-            self.finish_front(call);
-        }
-        Ok(true)
+        self.machine.dispatch_host_call(id)
     }
+}
 
-    fn publish_interface(&mut self, key: u32) -> Result<GuestVa, String> {
-        use adv_machine::layout::{THUNK_BASE, THUNK_STRIDE};
-        let table = self
-            .services
-            .borrow()
-            .cpu
-            .read_u32(key)
-            .map_err(|e| e.to_string())?;
-        let vtable = if let Some(&vtable) = self.fronts.tables.get(&table) {
-            vtable
-        } else {
-            let mut entries = Vec::new();
-            {
-                let owner = self.services.borrow();
-                let mut at = table;
-                while let Ok(addr) = owner.cpu.read_u32(at) {
-                    let Some(offset) = addr.checked_sub(THUNK_BASE) else {
-                        break;
-                    };
-                    let id = offset / THUNK_STRIDE;
-                    if !offset.is_multiple_of(THUNK_STRIDE) || id >= owner.sys.thunks.len() {
-                        break;
-                    }
-                    let thunk = owner.sys.thunks.get(id);
-                    if !thunk.name.contains("::")
-                        || !entries.is_empty() && thunk.name.ends_with("::QueryInterface")
-                    {
-                        break;
-                    }
-                    entries.push((thunk.module.clone(), thunk.name.clone()));
-                    at += 4;
-                }
-            }
-            let Some((module, _)) = entries.first() else {
-                return Err("unregistered COM vtable".into());
-            };
-            let mut methods = Vec::new();
-            for (dll, name) in &entries {
-                let method = if let Some(method) = self.win64_import(dll, name, None)? {
-                    method
-                } else if let Some(entry) = self.fronts.unsupported {
-                    entry
-                } else {
-                    let entry = self
-                        .register_host_thunk(u32::MAX, |call| {
-                            call.finish(Some(ReturnValue::Rax(0x80004001)))
-                                .map_err(|e| format!("unsupported COM method: {e:?}"))
-                        })
-                        .map_err(|e| format!("COM method: {e:?}"))?;
-                    self.fronts.unsupported = Some(entry);
-                    entry
-                };
-                methods.extend_from_slice(&method.0.to_le_bytes());
-            }
-            let vm = &mut self.machine.vm;
-            let vtable = vm
-                .allocate(Placement::TopDown, methods.len() as u64)
-                .map_err(|e| format!("vtable: {e:?}"))?;
-            vm.memory
-                .write(vtable.0, &methods)
-                .map_err(|e| format!("vtable: {e:?}"))?;
-            self.bind_refcounts(module, vtable)
-                .map_err(|e| format!("refcounts: {e:?}"))?;
-            self.fronts.tables.insert(table, vtable);
-            vtable
-        };
-        let owner = self.services.borrow();
-        let heaps = owner.ext.get::<adv_os::Heaps>();
-        let vm = &mut self.machine.vm;
-        self.fronts
-            .com
-            .publish(vm, key, vtable, |id| heaps.owner(&owner.cpu, id).is_some())
-            .map_err(|e| format!("COM header: {e:?}"))
-    }
+/// The modules whose exports and interfaces [`adv_dx::win64`] answers.
+fn is_front(module: &str) -> bool {
+    matches!(
+        module,
+        "d3d9.dll" | "d3d11.dll" | "ddraw.dll" | "dsound.dll" | "dxgi.dll"
+    )
+}
+
+/// Whether `module` has its own form of a function the shared bodies answer.
+/// The comparisons of Wine 11's ntdll return the difference of the characters,
+/// where those of the CRT return its sign.
+fn answers_differently(module: &str, name: &str) -> bool {
+    module == "ntdll.dll" && matches!(name, "strncmp" | "wcscmp")
 }

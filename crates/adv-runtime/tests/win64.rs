@@ -1273,6 +1273,8 @@ mod launch {
             fs::read(config.prefix.join("drive_c/native.sav")).unwrap(),
             b"BdventurA"
         );
+        // A snapshot leaves the writes for the end.
+        assert!(session.clone_save_journal().is_some());
         assert!(session.take_save_journal().is_some());
         assert!(session.take_save_journal().is_none());
     }
@@ -1744,6 +1746,9 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0x102)), "{stop:?}");
     }
 
+    /// Where the fronts' interfaces live, in a 64-bit process's memory too.
+    const INTERFACES: std::ops::Range<u64> = 0xe000_0000..0xffff_0000;
+
     // spec: WINE-SES-1, A64-AMD64-1
     fn automatic_fronts(host: &mut Host, config: &Config<'_>) {
         use adv_runtime::wine::session::SessionOptions;
@@ -1976,7 +1981,8 @@ mod launch {
         assert_eq!(word(&session.machine, RESULTS), 0x41_4141_4141);
         let device = word(&session.machine, RESULTS + 8);
         let buffer = word(&session.machine, RESULTS + 64);
-        assert!(device > u64::from(u32::MAX) && buffer.abs_diff(device) >= 16);
+        assert!(INTERFACES.contains(&device) && INTERFACES.contains(&buffer));
+        assert!(buffer.abs_diff(device) >= 16);
         assert_eq!(word(&session.machine, RESULTS + 120), 0x80070057);
         assert_eq!(word(&session.machine, RESULTS + 104), 0x5060708010203040);
         for offset in [72, 88] {
@@ -2107,11 +2113,16 @@ mod launch {
         assert_eq!(word(m, DATA + 216), 1);
         assert_eq!(word(m, DATA + 224), 0);
         assert_eq!(word(m, word(m, DATA + 208)), word(m, word(m, DATA + 32)));
-        let mut pointers = [8, 16, 32, 48, 56, 208].map(|at| word(m, DATA + at));
-        pointers.sort_unstable();
-        assert!(pointers[0] > u64::from(u32::MAX));
-        assert!(pointers.windows(2).all(|pair| pair[1] - pair[0] >= 16));
-        for ptr in pointers {
+        // A released interface's address can serve the next one, so only those
+        // that lived together are apart.
+        for together in [&[8, 16, 32, 48, 56][..], &[8, 16, 32, 208]] {
+            let mut pointers: Vec<_> = together.iter().map(|at| word(m, DATA + at)).collect();
+            pointers.sort_unstable();
+            assert!(pointers.iter().all(|at| INTERFACES.contains(at)));
+            assert!(pointers.windows(2).all(|pair| pair[1] - pair[0] >= 16));
+        }
+        for at in [8, 16, 32, 48, 56, 208] {
+            let ptr = word(m, DATA + at);
             let vtable = word(m, ptr);
             assert!(
                 m.vm.memory
@@ -2120,6 +2131,635 @@ mod launch {
                     .execute
             );
         }
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    /// What guest code calls: the function whose address is in a slot, or a
+    /// method by its place in the vtable of the interface in one.
+    #[derive(Clone, Copy)]
+    enum Target {
+        Import(u64),
+        Method(u64, i32),
+    }
+
+    /// Call `target` as a compiler would and keep EAX at `result`. An argument in
+    /// `slots` is what a guest slot holds, any other a full-width immediate.
+    fn call_front(
+        a: &mut iced_x86::code_asm::CodeAssembler,
+        target: Target,
+        args: &[u64],
+        slots: &[usize],
+        result: u64,
+    ) {
+        use iced_x86::code_asm::*;
+        let first = usize::from(matches!(target, Target::Method(..)));
+        for (i, &value) in args.iter().enumerate() {
+            a.mov(rax, value).unwrap();
+            if slots.contains(&i) {
+                a.mov(rax, qword_ptr(rax)).unwrap();
+            }
+            match first + i {
+                at @ 0..4 => a.mov([rcx, rdx, r8, r9][at], rax).unwrap(),
+                at => a.mov(qword_ptr(rsp + at as i32 * 8), rax).unwrap(),
+            }
+        }
+        match target {
+            Target::Import(slot) => {
+                a.mov(rax, slot).unwrap();
+                a.call(qword_ptr(rax)).unwrap();
+            }
+            Target::Method(this, slot) => {
+                a.mov(rcx, this).unwrap();
+                a.mov(rcx, qword_ptr(rcx)).unwrap();
+                a.mov(rax, qword_ptr(rcx)).unwrap();
+                a.call(qword_ptr(rax + slot * 8)).unwrap();
+            }
+        }
+        a.mov(r11, result).unwrap();
+        a.mov(dword_ptr(r11), eax).unwrap();
+    }
+
+    fn write_words(m: &mut Machine64, at: u64, words: &[u32]) {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        m.vm.memory.write(at, &bytes).unwrap();
+    }
+
+    /// Put the entries of DirectX exports where the program finds them.
+    fn import_fronts(session: &mut Session64, imports: &[(u64, &str, &str)]) {
+        for &(slot, module, name) in imports {
+            let entry = session.win64_import(module, name, None).unwrap().unwrap();
+            let memory = &mut session.machine.vm.memory;
+            memory.write(slot, &entry.0.to_le_bytes()).unwrap();
+        }
+    }
+
+    /// Nothing a guest allocates or asks for can take the pages the fronts map
+    /// when it first calls them.
+    fn front_addresses_are_kept(session: &mut Session64) {
+        use memory::{MEM_COMMIT, MEM_RESERVE, MEM_TOP_DOWN, PAGE_READWRITE};
+        let ranges = [
+            INTERFACES,
+            0x5000_0000_0000..0x5000_0005_0000,
+            0x5000_0100_0000..0x5000_0108_0000,
+            0x5001_0000_0000..0x5001_b000_0000,
+        ];
+        let (process, vm) = (&mut session.process, &mut session.machine.vm);
+        let count = vm.reservation_count();
+        for range in &ranges {
+            for at in [range.start, range.end - 0x1_0000] {
+                for kind in [MEM_COMMIT, MEM_RESERVE, MEM_RESERVE | MEM_COMMIT] {
+                    let taken =
+                        process.nt_allocate_virtual_memory(vm, at, 1, 0, kind, PAGE_READWRITE);
+                    assert_eq!(
+                        taken,
+                        Err(status::CONFLICTING_ADDRESSES),
+                        "{at:#x} {kind:#x}"
+                    );
+                }
+                assert!(vm.memory.page_permissions(at).is_none());
+            }
+        }
+        // Below 4 GiB, below the stubs and wherever the VM would rather have them.
+        let mut found = Vec::new();
+        for (kind, bits) in [
+            (MEM_TOP_DOWN, 0xffff_ffff),
+            (MEM_TOP_DOWN, 0x5000_ffff_ffff),
+            (0, 0),
+        ] {
+            let kind = kind | MEM_RESERVE | MEM_COMMIT;
+            let given = process
+                .nt_allocate_virtual_memory(vm, 0, 0x20_0000, bits, kind, PAGE_READWRITE)
+                .unwrap();
+            found.push(given);
+        }
+        for placement in [
+            Placement::BottomUp,
+            Placement::ApertureTopDown,
+            Placement::TopDown,
+        ] {
+            let at = vm.allocate(placement, 0x20_0000).unwrap().0;
+            found.push(at..at + 0x20_0000);
+        }
+        for range in &ranges {
+            for given in &found {
+                assert!(
+                    given.end <= range.start || range.end <= given.start,
+                    "{given:x?} is in {range:x?}"
+                );
+            }
+        }
+        assert_eq!(vm.reservation_count(), count + found.len());
+    }
+
+    // spec: GFX-DDRAW-19, A64-CALL-6, WINE-SES-1
+    fn native_surfaces(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        const CALLBACKS: u64 = PREFERRED + 0x1c00;
+        let (create, enumerate, dd, surface) = (DATA, DATA + 8, DATA + 16, DATA + 24);
+        let (description, pixels) = (DATA + 0x100, DATA + 0x100 + 40);
+        let (iid, key) = (DATA + 0x1a0, DATA + 0x1b0);
+        // An interface of the guest's own, its vtable and its counts.
+        let (unknown, methods, counts) = (DATA + 0x1c0, DATA + 0x1d0, DATA + 0x1f0);
+        let (screen, primary) = (DATA + 32, DATA + 0x300);
+        let codes = DATA + 0x40;
+        let read = DATA + 0xa0;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let mut next = codes;
+        let mut call = |a: &mut CodeAssembler, target, args: &[u64], slots: &[usize]| {
+            call_front(a, target, args, slots, next);
+            next += 4;
+        };
+        let import = Target::Import;
+        call(
+            &mut a,
+            import(enumerate),
+            &[CALLBACKS + 64, counts + 8],
+            &[],
+        );
+        call(&mut a, import(create), &[0, dd, iid, 0], &[]);
+        let draw = |slot| Target::Method(dd, slot);
+        let on_surface = |slot| Target::Method(surface, slot);
+        call(&mut a, draw(20), &[0, 8], &[]); // SetCooperativeLevel(DDSCL_NORMAL)
+        call(&mut a, draw(6), &[description, surface, 0], &[]); // CreateSurface
+        for first in [true, false] {
+            call(&mut a, on_surface(25), &[0, description, 1, 0], &[]); // Lock
+            a.mov(rdx, pixels).unwrap();
+            a.mov(rdx, qword_ptr(rdx)).unwrap();
+            a.mov(rcx, read).unwrap();
+            if first {
+                a.mov(qword_ptr(rcx + 8), rdx).unwrap();
+                a.mov(dword_ptr(rdx + 28), 0x1234_5678).unwrap();
+            } else {
+                a.mov(eax, dword_ptr(rdx + 28)).unwrap();
+                a.mov(dword_ptr(rcx), eax).unwrap();
+            }
+            call(&mut a, on_surface(32), &[0], &[]); // Unlock
+        }
+        // The surface takes and gives back a reference in guest code.
+        call(&mut a, on_surface(40), &[key, unknown, 8, 1], &[]); // SetPrivateData
+        call(&mut a, on_surface(2), &[], &[]);
+        // Unlocking the screen's own surface presents what changed.
+        let on_screen = |slot| Target::Method(screen, slot);
+        call(&mut a, draw(6), &[primary, screen, 0], &[]);
+        for color in [0x20_4060, 0x60_4020] {
+            call(&mut a, on_screen(25), &[0, description, 1, 0], &[]);
+            a.mov(rdx, pixels).unwrap();
+            a.mov(rdx, qword_ptr(rdx)).unwrap();
+            a.mov(dword_ptr(rdx), color).unwrap();
+            call(&mut a, on_screen(32), &[0], &[]);
+        }
+        call(&mut a, on_screen(2), &[], &[]);
+        call(&mut a, draw(2), &[], &[]);
+        a.mov(eax, 45).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        for (at, by) in [(16, 1), (32, -1)] {
+            let mut a = CodeAssembler::new(64).unwrap();
+            a.mov(eax, dword_ptr(rcx + 48)).unwrap();
+            a.add(eax, by).unwrap();
+            a.mov(dword_ptr(rcx + 48), eax).unwrap();
+            a.inc(dword_ptr(rcx + 52)).unwrap();
+            a.ret().unwrap();
+            let bytes = a.assemble(CALLBACKS + at).unwrap();
+            file[(0x1200 + at) as usize..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        // Each driver's callback gets the full-width context.
+        file[0x1240..0x1249].copy_from_slice(&[0x41, 0xff, 1, 0xb8, 1, 0, 0, 0, 0xc3]);
+        fs::write(config.exe.unwrap(), file).unwrap();
+
+        let options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        import_fronts(
+            &mut session,
+            &[
+                (create, "ddraw.dll", "DirectDrawCreateEx"),
+                (enumerate, "ddraw.dll", "DirectDrawEnumerateA"),
+            ],
+        );
+        let plain = session.win64_import("ddraw.dll", "DirectDrawCreate", None);
+        assert!(plain.unwrap().is_some());
+        // Builds that cannot draw leave these to the guest's own modules.
+        let factory = session.win64_import("dxgi.dll", "CreateDXGIFactory1", None);
+        assert_eq!(factory.unwrap().is_some(), cfg!(feature = "gpu"));
+        front_addresses_are_kept(&mut session);
+        let m = &mut session.machine;
+        write_words(m, description, &[136, 0x1007, 4, 8]);
+        let format = [32, 0x40, 0, 32, 0xff_0000, 0xff00, 0xff, 0];
+        write_words(m, description + 80, &format);
+        write_words(m, description + 112, &[0x840]);
+        write_words(m, primary, &[136, 1]);
+        write_words(m, primary + 112, &[0x200]);
+        let guid = adv_abi::com::parse_guid("{15e65ec0-3b9c-11d2-b92f-00609797ea5b}").unwrap();
+        m.vm.memory.write(iid, &guid).unwrap();
+        m.vm.memory.write(unknown, &methods.to_le_bytes()).unwrap();
+        for (slot, at) in [(1, 16), (2, 32)] {
+            let code = CALLBACKS + at;
+            m.vm.memory
+                .write(methods + slot * 8, &code.to_le_bytes())
+                .unwrap();
+        }
+        m.set_execution_budget(Some(Duration::from_secs(3)));
+        for frame in 1..=2 {
+            let stop = session.run_ui();
+            assert!(matches!(stop, Stop::Paused), "{stop:?}");
+            assert_eq!(session.frames_presented(), frame);
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let shown = session.capture(|frame| frame.bgra[..4].to_vec()).unwrap();
+            assert_eq!(shown[..3], [0x20, 0x40, 0x60]);
+        }
+        let stop = session.run_ui();
+        assert!(matches!(stop, Stop::Exited(45)), "{stop:?}");
+        let m = &session.machine;
+        for at in (codes..next).step_by(4) {
+            assert_eq!(word(m, at) as u32, 0, "call {}", (at - codes) / 4);
+        }
+        assert!(INTERFACES.contains(&word(m, dd)) && INTERFACES.contains(&word(m, surface)));
+        assert!(word(m, read + 8) > u64::from(u32::MAX));
+        assert_eq!(word(m, read) as u32, 0x1234_5678);
+        // One AddRef and one Release, which left nothing.
+        assert_eq!(word(m, counts), 2 << 32);
+        assert_ne!(word(m, counts + 8), 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: A64-CALL-6, WINE-SES-1, WINE-THR-5
+    #[cfg(feature = "gpu")]
+    fn native_vblank(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        const WORKER: u64 = PREFERRED + 0x1c00;
+        let (create, factory, adapter, output) = (DATA, DATA + 8, DATA + 16, DATA + 24);
+        let (iid, thread, turns, codes) = (DATA + 32, DATA + 48, DATA + 56, DATA + 64);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let mut next = codes;
+        let mut call = |a: &mut CodeAssembler, target, args: &[u64]| {
+            call_front(a, target, args, &[], next);
+            next += 4;
+        };
+        call(&mut a, Target::Import(create), &[iid, factory]);
+        call(&mut a, Target::Method(factory, 7), &[0, adapter]); // EnumAdapters
+        call(&mut a, Target::Method(adapter, 7), &[0, output]); // EnumOutputs
+        // The worker waits as well, and is ended in the middle of one wait.
+        invoke(
+            &mut a,
+            "NtCreateThreadEx",
+            &[thread, 0x1fffff, 0, u64::MAX, WORKER, 0, 0, 0, 0, 0, 0],
+            &[],
+        );
+        for _ in 0..3 {
+            call(&mut a, Target::Method(output, 10), &[]); // WaitForVBlank
+        }
+        invoke(&mut a, "NtTerminateThread", &[thread, 0], &[0]);
+        for this in [output, adapter, factory] {
+            call(&mut a, Target::Method(this, 2), &[]);
+        }
+        a.mov(eax, 46).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let mut again = a.create_label();
+        a.set_label(&mut again).unwrap();
+        a.mov(rax, turns).unwrap();
+        a.inc(qword_ptr(rax)).unwrap();
+        call_front(&mut a, Target::Method(output, 10), &[], &[], turns + 0x80);
+        a.jmp(again).unwrap();
+        let bytes = a.assemble(WORKER).unwrap();
+        file[0x1200..][..bytes.len()].copy_from_slice(&bytes);
+        fs::write(config.exe.unwrap(), file).unwrap();
+
+        // Threads wait for the display's grid, which the host keeps.
+        let vsync = std::sync::Arc::new(adv_sync::vsync::Vsync::default());
+        let period = Duration::from_micros(16_667);
+        vsync.publish(Instant::now(), period);
+        for finishes in [true, false] {
+            let mut options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+            let grid = vsync.clone();
+            options.configure = Some(Box::new(move |services| {
+                services.ext.insert(grid);
+                Ok(())
+            }));
+            let mut session = host
+                .start_amd64_with_options(config, options, |_, _| Ok(()))
+                .unwrap();
+            import_fronts(&mut session, &[(create, "dxgi.dll", "CreateDXGIFactory1")]);
+            let guid = adv_abi::com::parse_guid("{770aae78-f26f-4dba-a829-253c83d1b387}").unwrap();
+            session.machine.vm.memory.write(iid, &guid).unwrap();
+            // Every slice ends while the threads wait.
+            let slice = Duration::from_millis(3);
+            session.machine.set_execution_budget(Some(slice));
+            let start = Instant::now();
+            let mut pauses = 0;
+            let stop = loop {
+                match session.run() {
+                    Stop::Paused if start.elapsed() < Duration::from_secs(3) => pauses += 1,
+                    stop => break stop,
+                }
+                if !finishes && word(&session.machine, turns) != 0 {
+                    break Stop::Paused;
+                }
+            };
+            assert_ne!(pauses, 0, "{stop:?}");
+            assert_eq!(session.interpreter_fallbacks(), 0);
+            if !finishes {
+                // Both calls end with the process, in the middle of a wait.
+                assert!(matches!(stop, Stop::Paused), "{stop:?}");
+                assert_eq!(session.thread_count(), 2);
+                continue;
+            }
+            assert!(matches!(stop, Stop::Exited(46)), "{stop:?}");
+            assert!(start.elapsed() > 2 * period);
+            let m = &session.machine;
+            for at in (codes..next).step_by(4) {
+                assert_eq!(word(m, at) as u32, 0, "call {}", (at - codes) / 4);
+            }
+            assert!(word(m, turns) >= 2);
+        }
+    }
+
+    // spec: A64-CALL-6, WINE-SES-1
+    #[cfg(feature = "gpu")]
+    fn native_buffers(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let (create, device, context) = (DATA, DATA + 8, DATA + 16);
+        let (source, target) = (DATA + 24, DATA + 32);
+        let (mapped, read, codes) = (DATA + 40, DATA + 56, DATA + 72);
+        let (dynamic, staging) = (DATA + 0x100, DATA + 0x120);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let mut next = codes;
+        let mut call = |a: &mut CodeAssembler, target, args: &[u64], slots: &[usize]| {
+            call_front(a, target, args, slots, next);
+            next += 4;
+        };
+        let arguments = [0, 1, 0, 0, 0, 0, 7, device, 0, context];
+        call(&mut a, Target::Import(create), &arguments, &[]);
+        let on_device = |slot| Target::Method(device, slot);
+        let on_context = |slot| Target::Method(context, slot);
+        for (description, out) in [(dynamic, source), (staging, target)] {
+            call(&mut a, on_device(3), &[description, 0, out], &[]); // CreateBuffer
+        }
+        let first = [source, 0, 4, 0, mapped]; // Map(D3D11_MAP_WRITE_DISCARD)
+        call(&mut a, on_context(14), &first, &[0]);
+        a.mov(rdx, mapped).unwrap();
+        a.mov(rdx, qword_ptr(rdx)).unwrap();
+        a.mov(rax, 0x1122_3344_5566_7788u64).unwrap();
+        a.mov(qword_ptr(rdx + 248), rax).unwrap();
+        // Unmap and CopyResource answer nothing.
+        let ignored = DATA + 0xf0;
+        call_front(&mut a, on_context(15), &[source, 0], &[0], ignored);
+        call_front(&mut a, on_context(47), &[target, source], &[0, 1], ignored);
+        // Map(D3D11_MAP_READ) waits for the copy.
+        call(&mut a, on_context(14), &[target, 0, 1, 0, mapped], &[0]);
+        a.mov(rdx, mapped).unwrap();
+        a.mov(rdx, qword_ptr(rdx)).unwrap();
+        a.mov(rax, qword_ptr(rdx + 248)).unwrap();
+        a.mov(rcx, read).unwrap();
+        a.mov(qword_ptr(rcx), rax).unwrap();
+        call_front(&mut a, on_context(15), &[target, 0], &[0], ignored);
+        for this in [target, source, context, device] {
+            call_front(&mut a, Target::Method(this, 2), &[], &[], ignored);
+        }
+        a.mov(eax, 47).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+        options.gpu = Some(adv_device::gpu::Gpu::request(false).unwrap());
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        import_fronts(&mut session, &[(create, "d3d11.dll", "D3D11CreateDevice")]);
+        let m = &mut session.machine;
+        write_words(m, dynamic, &[256, 2, 4, 0x1_0000, 0, 0]);
+        write_words(m, staging, &[256, 3, 0, 0x2_0000, 0, 0]);
+        m.set_execution_budget(Some(Duration::from_secs(3)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(47)), "{stop:?}");
+        let m = &session.machine;
+        for at in (codes..next).step_by(4) {
+            assert_eq!(word(m, at) as u32, 0, "call {}", (at - codes) / 4);
+        }
+        for at in [device, context, source, target] {
+            assert!(INTERFACES.contains(&word(m, at)));
+        }
+        assert!(word(m, mapped) > u64::from(u32::MAX));
+        assert_eq!(word(m, read), 0x1122_3344_5566_7788);
+        assert_eq!(word(m, ignored) as u32, 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: A64-CALL-6, NAT-BODY-6
+    #[cfg(feature = "gpu")]
+    fn native_render_state(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let (create, set, factory, codes) = (DATA, DATA + 8, DATA + 16, DATA + 32);
+        let get = DATA + 24;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        // The process enters its first front through a method whose faster form
+        // declines, GetTransform(D3DTS_VIEW) on no device. Stubs lead there.
+        call_front(&mut a, Target::Import(get), &[0, 2, 0], &[], codes + 12);
+        call_front(&mut a, Target::Import(create), &[32], &[], codes);
+        a.mov(r11, factory).unwrap();
+        a.mov(qword_ptr(r11), rax).unwrap();
+        // SetRenderState(D3DRS_CULLMODE) on what is no device, twice, so that
+        // the second finds what the first left.
+        for i in 0..2 {
+            call_front(
+                &mut a,
+                Target::Import(set),
+                &[factory, 22, 3],
+                &[0],
+                codes + 4 * i,
+            );
+        }
+        // GetAdapterCount and Release, which ignore the rest of the registers. That
+        // faster form would refuse RDX as no transform, whatever the object.
+        for (slot, at) in [(4, 16), (2, 8)] {
+            let ignored = [0xdead, 0];
+            let target = Target::Method(factory, slot);
+            call_front(&mut a, target, &ignored, &[], codes + at);
+        }
+        a.mov(eax, 49).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        // Methods with a faster form have traps of their own before any vtable
+        // lists them, two bytes apart and all from one reservation, even for a
+        // process that asks for one of them first.
+        let before = session.machine.vm.reservation_count();
+        import_fronts(
+            &mut session,
+            &[(set, "d3d9.dll", "IDirect3DDevice9::SetRenderState")],
+        );
+        let count = session.machine.vm.reservation_count();
+        assert_eq!(count, before + 1);
+        import_fronts(
+            &mut session,
+            &[(get, "d3d9.dll", "IDirect3DDevice9::GetTransform")],
+        );
+        let other = "IDirect3DDevice9::GetRenderState";
+        let other = session.win64_import("d3d9.dll", other, None).unwrap();
+        assert_ne!(other.unwrap().0, word(&session.machine, set));
+        assert_eq!(session.machine.vm.reservation_count(), count);
+        import_fronts(&mut session, &[(create, "d3d9.dll", "Direct3DCreate9")]);
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(49)), "{stop:?}");
+        let m = &session.machine;
+        assert!(INTERFACES.contains(&word(m, factory)));
+        // D3DERR_INVALIDCALL
+        assert_eq!(word(m, codes), 0x8876_086c_8876_086c);
+        assert_eq!(word(m, codes + 8), 0x8876_086c_0000_0000);
+        assert_eq!(word(m, codes + 16) as u32, 1);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: A64-CALL-6, WINE-SES-1, WINE-THR-5
+    /// What the host waits for can happen as a DirectX call wakes: the run ends
+    /// before the thread that made the call goes on.
+    fn native_wake_pauses(host: &mut Host, config: &Config<'_>) {
+        use adv_device::surface::SurfaceStore;
+        use adv_machine::{Outcome, Wait};
+        use iced_x86::code_asm::*;
+        struct Woken(adv_sync::WakeEvent, u32);
+        let (create, dd, iid, codes) = (DATA, DATA + 8, DATA + 16, DATA + 32);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        call_front(&mut a, Target::Import(create), &[0, dd, iid, 0], &[], codes);
+        // SetCooperativeLevel(DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)
+        call_front(&mut a, Target::Method(dd, 20), &[7, 0x11], &[], codes + 4);
+        for (width, height, at) in [(640, 480, 8), (800, 600, 12)] {
+            let mode = [width, height, 32, 0, 0];
+            call_front(&mut a, Target::Method(dd, 21), &mode, &[], codes + at);
+        }
+        a.mov(eax, 50).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        let woken = Woken(wake.clone(), 0);
+        let mut options = adv_runtime::wine::session::SessionOptions::default().with_graphics();
+        options.wake = Some(wake.clone());
+        options.configure = Some(Box::new(move |services| {
+            services.ext.insert(woken);
+            // Placing the window of a display mode waits. The first wait ends
+            // with a frame, the second as the front end has an event.
+            let ddraw = services.ext.get_mut::<adv_dx::ddraw::front::State>();
+            ddraw.set_window_rect_provider(|env, _, _, _| {
+                let until = env.sys.clock.now_us() + 2000;
+                Outcome::block(Wait::Until(until), |env, _| {
+                    let woken = env.ext.get_mut::<Woken>();
+                    woken.1 += 1;
+                    if woken.1 == 1 {
+                        let surfaces = env.ext.get_mut::<SurfaceStore>();
+                        surfaces.stats.presentations += 1;
+                    } else {
+                        woken.0.signal_frontend();
+                    }
+                    Outcome::Return(0)
+                })
+            });
+            Ok(())
+        }));
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        import_fronts(&mut session, &[(create, "ddraw.dll", "DirectDrawCreateEx")]);
+        let guid = adv_abi::com::parse_guid("{15e65ec0-3b9c-11d2-b92f-00609797ea5b}").unwrap();
+        session.machine.vm.memory.write(iid, &guid).unwrap();
+        write_words(&mut session.machine, codes, &[u32::MAX; 4]);
+        wake.clear_frontend();
+        let stop = session.run_ui();
+        assert!(matches!(stop, Stop::Paused), "{stop:?}");
+        assert_eq!(session.frames_presented(), 1);
+        assert_eq!(word(&session.machine, codes), 0);
+        assert_eq!(word(&session.machine, codes + 8), u64::MAX);
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Paused), "{stop:?}");
+        assert!(wake.frontend_pending());
+        assert_eq!(word(&session.machine, codes + 8), 0xffff_ffff_0000_0000);
+        wake.clear_frontend();
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(50)), "{stop:?}");
+        assert_eq!(word(&session.machine, codes + 8), 0);
+        assert_eq!(session.interpreter_fallbacks(), 0);
+    }
+
+    // spec: NAT-BODY-6, A64-CALL-6
+    fn shared_exports(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        const GUEST: u64 = PREFERRED + 0x1c00;
+        let (imports, lock, codes) = (DATA, DATA + 0x80, DATA + 0x90);
+        let (left, right) = (DATA + 0x100, DATA + 0x120);
+        let compared = [
+            ("ucrtbase.dll", "strcmp"),
+            ("ucrtbase.dll", "strncmp"),
+            ("ucrtbase.dll", "wcscmp"),
+            ("ntdll.dll", "strcmp"),
+            ("ntdll.dll", "strncmp"),
+            ("ntdll.dll", "wcscmp"),
+        ];
+        let locks = [
+            ("kernel32.dll", "AcquireSRWLockShared"),
+            ("kernel32.dll", "TryAcquireSRWLockShared"),
+            ("kernel32.dll", "TryAcquireSRWLockExclusive"),
+            ("ntdll.dll", "RtlReleaseSRWLockShared"),
+            ("kernel32.dll", "ReleaseSRWLockShared"),
+            ("kernel32.dll", "TryAcquireSRWLockExclusive"),
+            ("kernelbase.dll", "ReleaseSRWLockExclusive"),
+        ];
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        for i in 0..compared.len() as u64 {
+            let import = Target::Import(imports + 8 * i);
+            call_front(&mut a, import, &[left, right, 2], &[], codes + 4 * i);
+        }
+        for i in 0..locks.len() as u64 {
+            let i = compared.len() as u64 + i;
+            let import = Target::Import(imports + 8 * i);
+            call_front(&mut a, import, &[lock], &[], codes + 4 * i);
+        }
+        a.mov(eax, 48).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        let mut file = program(a);
+        file[0x1200..0x1206].copy_from_slice(&[0xb8, 0xfe, 0xff, 0xff, 0xff, 0xc3]);
+        fs::write(config.exe.unwrap(), file).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        let guest = GuestVa(GUEST);
+        for (i, &(module, name)) in compared.iter().chain(&locks).enumerate() {
+            let entry = session.win64_import(module, name, Some(guest)).unwrap();
+            let entry = entry.unwrap();
+            // Wine 11's ntdll answers with the difference of the characters.
+            let own = module == "ntdll.dll" && matches!(name, "strncmp" | "wcscmp");
+            assert_eq!(entry == guest, own, "{module}!{name}");
+            let memory = &mut session.machine.vm.memory;
+            memory
+                .write(imports + 8 * i as u64, &entry.0.to_le_bytes())
+                .unwrap();
+        }
+        let memory = &mut session.machine.vm.memory;
+        memory.write(left, b"a\0\0\0").unwrap();
+        memory.write(right, b"c\0\0\0").unwrap();
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(48)), "{stop:?}");
+        let code = |i: u64| word(&session.machine, codes + 4 * i) as i32;
+        assert_eq!([0, 1, 2, 3, 4, 5].map(code), [-1, -1, -1, -1, -2, -2]);
+        // Shared twice: an exclusive try is the guest's until both are back.
+        assert_eq!([7, 8, 11].map(|i| code(i) as u8), [1, 0xfe, 1]);
+        assert_eq!(word(&session.machine, lock), 0);
         assert_eq!(session.interpreter_fallbacks(), 0);
     }
 
@@ -2480,6 +3120,15 @@ mod launch {
         automatic_fronts(&mut host, &config);
         #[cfg(feature = "gpu")]
         native_device(&mut host, &config);
+        #[cfg(feature = "gpu")]
+        native_buffers(&mut host, &config);
+        #[cfg(feature = "gpu")]
+        native_vblank(&mut host, &config);
+        #[cfg(feature = "gpu")]
+        native_render_state(&mut host, &config);
+        native_surfaces(&mut host, &config);
+        native_wake_pauses(&mut host, &config);
+        shared_exports(&mut host, &config);
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

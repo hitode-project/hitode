@@ -68,10 +68,11 @@ impl Host {
         self.start_amd64_with_options(config, SessionOptions::default(), prepare)
     }
 
-    pub fn start_amd64_with_options(
+    /// Start a native AMD64 process with the host's graphics, wake and settings.
+    pub fn start_amd64_with_options<'a>(
         &mut self,
         config: &Config<'_>,
-        options: impl Into<Win64Options>,
+        options: impl Into<Win64Options<'a>>,
         prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
     ) -> Result<Session64, String> {
         use adv_cpu::GuestVa;
@@ -133,6 +134,10 @@ impl Host {
         let shared_data =
             adv_nt::kuser::SharedData64::map(&mut machine.vm, config.locale, Time::now(&mut clock))
                 .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))?;
+        // The executable has the addresses it asked for. Nothing mapped after it
+        // may take those where the DirectX fronts map their pages later.
+        adv_dx::win64::reserve_realm(&mut machine.vm)
+            .map_err(|e| format!("DirectX address ranges: {e:?}"))?;
         let preferred = GuestVa(ntdll.preferred_image_base());
         let headers = ntdll.headers();
         let placement = if !headers.dirs[dir::BASERELOC].is_present()
@@ -155,8 +160,10 @@ impl Host {
             .map(&mut machine.vm, &ntdll, placement)
             .map_err(|e| format!("AMD64 ntdll: {e}"))?;
         let native_base = native.base;
-        let mut fronts = fronts64::Fronts::default();
-        fronts.imports = image.imports().map_err(|e| e.to_string())?;
+        let mut fronts = fronts64::Fronts {
+            imports: image.imports().map_err(|e| e.to_string())?,
+            ..Default::default()
+        };
         for export in ntdll.exports().map_err(|e| e.to_string())? {
             if let (Some(name), ExportTarget::Rva(rva)) = (export.name, export.target) {
                 fronts
@@ -241,7 +248,10 @@ impl Host {
         if reply.header.error != 0 {
             return Err(format!("init_process_done: {:#x}", reply.header.error));
         }
-        let wake = WakeEvent::new().map_err(|e| e.to_string())?;
+        let wake = native_options
+            .wake
+            .map_or_else(WakeEvent::new, Ok)
+            .map_err(|e| e.to_string())?;
         let mut services = new_machine(
             &Config {
                 jit: false,
@@ -310,6 +320,9 @@ impl Host {
             .server
             .set_waker(Box::new(move || notify.signal()));
         let workers = fronts64::Workers::start(&mut services, &wake)?;
+        if let Some(configure) = native_options.configure {
+            configure(&mut services)?;
+        }
         #[cfg(feature = "gpu")]
         let has_gpu = native_options.gpu.is_some();
         #[cfg(not(feature = "gpu"))]
@@ -331,6 +344,7 @@ impl Host {
             journal,
             context,
             checkpoint: RefCell::default(),
+            cloned: Cell::default(),
         });
         let mut session = Session64 {
             fronts,
@@ -352,9 +366,10 @@ impl Host {
             failed: None,
             callbacks: callbacks.clone(),
             reschedule: false,
+            interruptible: false,
+            pause_at: None,
             services: Rc::new(RefCell::new(services)),
             _lease: lease,
-            clock,
         };
         if native_options.graphics || native_options.frames.is_some() || has_gpu {
             session.install_win64_fronts(native_options.frames)?;
@@ -376,6 +391,7 @@ impl Host {
                 }
             }
         }
+        session.interruptible = true;
         Ok(session)
     }
 
