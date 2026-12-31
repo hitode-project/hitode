@@ -783,15 +783,15 @@ impl Session64 {
                 .guest_deadline
                 .map(|ticks| ticks.div_ceil(10));
             let until = next.into_iter().chain(server).min();
-            if self.family_slice {
-                self.idle_until = Some(until);
-                return Ok(false);
-            }
             if let Some(at) = until
                 && at > now
                 && self.skip_idle(at, next)
             {
                 continue;
+            }
+            if self.family_slice {
+                self.idle_until = Some(until);
+                return Ok(false);
             }
             let delay = until.map(|t| Duration::from_micros(t.saturating_sub(now)));
             let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
@@ -810,12 +810,13 @@ impl Session64 {
         };
         let mut services = self.services.borrow_mut();
         if self.suspended
-            || self.family_slice
             || self.workers.files.busy()
             || self.wake.frontend_pending()
             || services.sys.frame_pacer_input_held()
-            || adv_drv::user::input::held(&services.ext)
-            || self.held_input.as_ref().is_some_and(|held| held())
+            || self
+                .held_input
+                .as_ref()
+                .map_or_else(|| adv_drv::user::input::held(&services.ext), |held| held())
         {
             return false;
         }

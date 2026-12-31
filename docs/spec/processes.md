@@ -124,9 +124,11 @@ Before the first completed frame, automatic time skip MAY advance time only when
 Held or executing computations MUST prevent idle and time skip.
 **Verification**: Test
 
-### PROC-CLOCK-2 No time skip in a family
+### PROC-CLOCK-2 Time skip in a family
 
-**Rule**: Once a child process exists, the family MUST disable Ctrl time skip. A waiting process MUST NOT skip the runnable time of another process.
+**Rule**: A waiting process MUST NOT skip the runnable time or deadline of another process.
+In a family with an AMD64 process, only the foreground process MAY advance the clock under PROC-CLOCK-1. Every other live process MUST be idle without a deadline. The foreground MUST inherit the host's time skip and held input policy.
+An i386-only family MUST disable Ctrl time skip once a child process exists.
 **Verification**: Test
 
 ### PROC-CLOCK-3 Clock polling

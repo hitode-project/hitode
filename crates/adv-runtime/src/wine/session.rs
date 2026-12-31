@@ -521,6 +521,8 @@ impl Drop for Session {
 }
 
 struct Settings {
+    time_skip: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    held_input: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The started image on the host, when it has one.
     exe: Option<PathBuf>,
     dist: PathBuf,
@@ -1528,6 +1530,8 @@ impl Session {
             finished: None,
             idle: BTreeMap::new(),
             settings: Settings {
+                time_skip: None,
+                held_input: None,
                 exe: prepared.host_image,
                 dist: config.dist.to_owned(),
                 prefix: prefix.clone(),

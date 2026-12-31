@@ -498,17 +498,15 @@ impl Options {
         Some(CodeCacheKey::current(arch, image_hash))
     }
 
-    /// Host execution policy, shared by both personalities before guest execution.
-    fn configure_machine(
+    fn time_skip_source(
         &self,
-        machine: &mut adv_machine::Machine<adv_runtime::Cpu>,
         wake: &adv_sync::WakeEvent,
         keys: &std::sync::Arc<adv_sync::input::KeyState>,
-    ) -> Result<(), String> {
-        if self.time_skip {
+    ) -> Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>> {
+        self.time_skip.then(|| {
             let skip_keys = keys.clone();
             let pending_input = wake.interrupt_flag();
-            machine.set_time_skip_source(Some(std::sync::Arc::new(move |startup_poll| {
+            std::sync::Arc::new(move |startup_poll: bool| {
                 // Pending input/audio notifications must be drained before jumping.
                 pending_input.load(std::sync::atomic::Ordering::Acquire)
                     & adv_sync::pending::INTERRUPT
@@ -517,8 +515,15 @@ impl Options {
                         || [0x11, 0xa2, 0xa3]
                             .iter()
                             .any(|key| skip_keys.get(*key) & 0x80 != 0))
-            })));
-        }
+            }) as _
+        })
+    }
+
+    /// Host execution policy, shared by both personalities before guest execution.
+    fn configure_machine(
+        &self,
+        machine: &mut adv_machine::Machine<adv_runtime::Cpu>,
+    ) -> Result<(), String> {
         machine.cpu.configure(&EngineOptions {
             compile_strategy: self.compile_strategy,
             tiered_compilation: self.tiered_compilation,

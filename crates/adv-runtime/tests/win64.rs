@@ -901,6 +901,58 @@ mod launch {
         assert!(matches!(stop, Stop::Exited(0)), "time skip: {stop:?}");
         assert_eq!(session.interpreter_fallbacks(), 0);
         drop(session);
+        // Hand off to the only remaining process. Its 30-second delay must
+        // use the same live host intent regardless of which loader it used.
+        for (parent, child) in [(64, 32), (32, 64), (64, 64)] {
+            let exe = game.join(format!("probe{parent}.exe"));
+            let config = Config {
+                exe: Some(&exe),
+                ..config
+            };
+            let options = SessionOptions {
+                main_arguments: format!("delay{child}"),
+                ..Default::default()
+            };
+            let budget = Duration::from_secs(8);
+            held.store(true, Ordering::Release);
+            let state = held.clone();
+            let input = Arc::new(move || state.load(Ordering::Acquire));
+            let stop = if parent == 64 {
+                let mut options = adv_runtime::wine::session::Win64Options::from(options);
+                options.time_skip = Some(Arc::new(|_| true));
+                options.held_input = Some(input);
+                let mut session = host
+                    .start_amd64_with_options(&config, options, |_, _| Ok(()))
+                    .unwrap();
+                session
+                    .machine
+                    .set_execution_budget(Some(Duration::from_secs(2)));
+                assert!(matches!(session.run(), Stop::Paused));
+                held.store(false, Ordering::Release);
+                session.machine.set_execution_budget(Some(budget));
+                session.run()
+            } else {
+                let mut session = host
+                    .start(
+                        &config,
+                        adv_sync::WakeEvent::new().unwrap(),
+                        &options,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                session.set_time_skip_source(Some(Arc::new(|_| true)), Some(input));
+                assert!(matches!(
+                    session.run(Instant::now() + Duration::from_secs(2)),
+                    Stop::Paused
+                ));
+                held.store(false, Ordering::Release);
+                session.run(Instant::now() + budget)
+            };
+            assert!(
+                matches!(stop, Stop::Exited(0)),
+                "{parent} -> {child}: {stop:?}"
+            );
+        }
         drop(host);
         fs::remove_dir_all(root).unwrap();
     }

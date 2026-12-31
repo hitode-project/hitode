@@ -123,6 +123,15 @@ int main(int argc, char **argv)
         return GetTickCount64() - start >= 29990 ? 0 : 25;
     }
     if (argc < 2) return 10;
+    if (!strcmp(argv[1], "delay32") || !strcmp(argv[1], "delay64")) {
+        STARTUPINFOW si = { .cb = sizeof(si) };
+        PROCESS_INFORMATION pi;
+        WCHAR command[] = L"probe delay";
+        if (!CreateProcessW(argv[1][5] == '3' ? L"probe32.exe" : L"probe64.exe",
+                            command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+            return 1000 + GetLastError();
+        return 26;
+    }
     if (!strcmp(argv[1], "siblings")) {
         char *first[] = { argv[0], "sync64" };
         char *second[] = { argv[0], "sync32" };

@@ -183,6 +183,18 @@ impl Factory<'_> {
 }
 
 impl Session {
+    /// Keep the live host policy when a native child moves the family
+    /// to the mixed scheduler.
+    pub fn set_time_skip_source(
+        &mut self,
+        source: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+        held: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.machine.set_time_skip_source(source.clone());
+        self.settings.time_skip = source;
+        self.settings.held_input = held;
+    }
+
     pub(super) fn spawn_children(&mut self) -> Result<(), String> {
         let pending = &mut self.machine.ext.get_mut::<process::Children>().pending;
         if pending.is_empty()
@@ -524,10 +536,7 @@ impl Mixed {
         let root = shared.id.get();
         let members = std::mem::take(&mut shared.driver.borrow_mut().parked)
             .into_iter()
-            .map(|(pid, mut machine)| {
-                machine.set_time_skip_source(None);
-                (pid, Member::I386(Box::new(machine)))
-            })
+            .map(|(pid, machine)| (pid, Member::I386(Box::new(machine))))
             .collect();
         Self {
             root,
@@ -667,6 +676,15 @@ impl Mixed {
         self.spawn(&mut root, factory)?;
         let mut clock = root.services(|m| m.sys.clock.clone());
         let mut idle = BTreeMap::new();
+        let settings = factory.settings;
+        let skip = match (&settings.time_skip, &settings.held_input) {
+            (Some(source), Some(held)) => {
+                let (source, held) = (source.clone(), held.clone());
+                Some(std::sync::Arc::new(move |poll| !held() && source(poll))
+                    as std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>)
+            }
+            _ => settings.time_skip.clone(),
+        };
         loop {
             factory.wake.take_interrupt();
             let now = Instant::now();
@@ -680,6 +698,15 @@ impl Mixed {
                 .chain(self.root_live.then_some(self.root));
             let id = ids.min_by_key(|id| (*id <= self.cursor, *id)).unwrap();
             self.cursor = id;
+            // Only the foreground can advance the shared clock. Peers must
+            // have returned their leases with no deadline to overtake.
+            let can_skip = id == self.foreground.id()
+                && self
+                    .members
+                    .keys()
+                    .copied()
+                    .chain(self.root_live.then_some(self.root))
+                    .all(|peer| peer == id || idle.get(&peer) == Some(&None));
             let mut child = self.members.remove(&id);
             let (mut run, parked_root) = match &mut child {
                 Some(member) => (
@@ -688,6 +715,17 @@ impl Mixed {
                 ),
                 None => (root.reborrow(), None),
             };
+            match &mut run {
+                Task::I386(m) => m.set_time_skip_source(if can_skip { skip.clone() } else { None }),
+                Task::Native(s) => {
+                    s.time_skip = if can_skip {
+                        settings.time_skip.clone()
+                    } else {
+                        None
+                    };
+                    s.held_input = settings.held_input.clone();
+                }
+            }
             let (pid, before, visible) = run.services(|m| {
                 m.sys.clock = clock.clone();
                 (
@@ -813,7 +851,6 @@ impl Mixed {
 
 impl Session {
     pub(super) fn run_mixed(&mut self, until: Instant, ui: bool) -> Stop {
-        self.machine.set_time_skip_source(None);
         let mixed = self.mixed.get_or_insert_with(|| {
             Mixed::new(&self.shared, self.foreground, self.processes_spawned)
         });
@@ -843,7 +880,6 @@ impl Session64 {
             )
         });
         self.family_slice = true;
-        self.services.borrow_mut().set_time_skip_source(None);
         let wake = self.wake.clone();
         let ui = self.pause_at.is_some();
         let mut factory = Factory {

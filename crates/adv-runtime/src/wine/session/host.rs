@@ -178,6 +178,8 @@ impl Host {
         services.ext.insert(milestones.clone());
         services.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
         let settings = Settings {
+            time_skip: native_options.time_skip.clone(),
+            held_input: native_options.held_input.clone(),
             exe: prepared.host_image,
             dist: config.dist.to_owned(),
             prefix: prefix.clone(),
