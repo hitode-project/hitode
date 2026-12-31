@@ -19,7 +19,7 @@ const TABLE: usize = 8;
 const ALL_OBJECTS: [u8; 16] = [
     0xe5, 0x4d, 0x11, 0xaa, 0x62, 0xc2, 0x69, 0x41, 0xa1, 0xc8, 0x23, 0xd6, 0x98, 0xcc, 0x73, 0xb5,
 ];
-const NULL_POINTER: u32 = 0x8000_4003;
+pub(super) const NULL_POINTER: u32 = 0x8000_4003;
 /// S_FALSE, for parameters taken with a frequency lowered.
 const ADJUSTED: u32 = 1;
 /// The DSFXR results of single effects.
@@ -292,44 +292,54 @@ pub(super) fn parameter_words(e: &Env<'_>, pointer: u32) -> Option<u64> {
     Some(object.effect.as_ref()?.words.len() as u64)
 }
 
-/// Set or get all parameters of the effect object at `pointer`.
-pub(super) fn method(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, CallError> {
-    let data = e.arg(1);
-    if data == 0 {
-        return Ok(NULL_POINTER);
-    }
+pub(super) fn get_parameters(e: &Env<'_>, pointer: u32) -> Option<Vec<u32>> {
+    let com = e.ext.get::<Sound>().com;
+    let object = com.get::<Object>(&e.sys.objects, pointer)?;
+    Some(object.effect.as_ref()?.words.clone())
+}
+
+pub(super) fn set_parameters(e: &mut Env<'_>, pointer: u32, words: Vec<u32>) -> u32 {
     let s = e.ext.get::<Sound>();
-    let parameters = s
+    let Some(parameters) = s
         .com
         .get_mut::<Object>(&mut e.sys.objects, pointer.into())
         .and_then(|object| object.effect.as_mut())
-        .expect("an effect object has parameters");
-    if name == "GetAllParameters" {
-        let bytes: Vec<u8> = parameters
-            .words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        e.cpu.write(data, &bytes)?;
-        return Ok(0);
-    }
+    else {
+        return INVALID;
+    };
     let fields = parameters.class.fields();
-    let words = (0..fields.len() as u32)
-        .map(|index| e.cpu.read_u32(data + index * 4))
-        .collect::<Result<Vec<_>, _>>()?;
     let valid = fields.iter().zip(&words).all(|(field, &word)| match field {
         Float(_, limits) | Frequency(_, limits) => limits.contains(&f32::from_bits(word)),
         Whole(_, limits) => limits.contains(&word),
     });
     if !valid {
-        return Ok(INVALID);
+        return INVALID;
     }
     parameters.words = words;
     let lowered = parameters.limit();
     if let Some((voice, index)) = parameters.place {
         s.audio.set_effect(voice, index, parameters.effect());
     }
-    Ok(if lowered { ADJUSTED } else { 0 })
+    if lowered { ADJUSTED } else { 0 }
+}
+
+/// Set or get all parameters of the effect object at `pointer`.
+pub(super) fn method(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, CallError> {
+    let data = e.arg(1);
+    if data == 0 {
+        return Ok(NULL_POINTER);
+    }
+    if name == "GetAllParameters" {
+        let words = get_parameters(e, pointer).expect("an effect object has parameters");
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        e.cpu.write(data, &bytes)?;
+        return Ok(0);
+    }
+    let count = parameter_words(e, pointer).expect("an effect object has parameters") as u32;
+    let words = (0..count)
+        .map(|index| e.cpu.read_u32(data + index * 4))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(set_parameters(e, pointer, words))
 }
 
 /// A new object for `class`, which its buffer keeps alive at zero references.
@@ -401,17 +411,69 @@ fn replace(e: &mut Env<'_>, pointer: u32, effects: Vec<u32>) {
     detach(e, old);
 }
 
-pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
-    let [class, index, iid, output] = std::array::from_fn(|i| e.arg(i as u32 + 1));
+pub(super) fn check_fx_buffer(e: &Env<'_>, pointer: u32) -> Result<(), u32> {
     let com = e.ext.get::<Sound>().com;
-    let Some(buffer) = com
+    let buffer = com
         .get::<Object>(&e.sys.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())
-    else {
-        return Ok(INVALID);
-    };
+        .ok_or(INVALID)?;
     if buffer.flags & CTRL_FX == 0 {
-        return Ok(CONTROL_UNAVAILABLE);
+        return Err(CONTROL_UNAVAILABLE);
+    }
+    Ok(())
+}
+
+pub(super) fn lookup_object_in_path(
+    e: &Env<'_>,
+    pointer: u32,
+    class: [u8; 16],
+    index: u32,
+) -> Option<u32> {
+    let com = e.ext.get::<Sound>().com;
+    let buffer = com
+        .get::<Object>(&e.sys.objects, pointer.into())
+        .and_then(|object| object.buffer.as_ref())?;
+    buffer
+        .effects
+        .iter()
+        .filter(|&&effect| {
+            class == ALL_OBJECTS
+                || com
+                    .get::<Object>(&e.sys.objects, effect.into())
+                    .and_then(|object| object.effect.as_ref())
+                    .is_some_and(|parameters| parameters.class.guids().0 == class)
+        })
+        .nth(index as usize)
+        .copied()
+}
+
+pub(super) fn query_object_in_path(
+    e: &mut Env<'_>,
+    effect: u32,
+    iid: [u8; 16],
+) -> Result<u32, u32> {
+    let com = e.ext.get::<Sound>().com;
+    match com.query::<Object>(&mut e.sys.objects, effect.into(), iid) {
+        Ok(object) => Ok(object as u32),
+        Err(QueryError::ReferenceLimit) => Err(OUT_OF_MEMORY),
+        Err(_) => {
+            // Windows's effects are media objects too.
+            if CLASSES.iter().all(|&(.., known)| known != iid) {
+                adv_abi::warn_unavailable(
+                    e,
+                    "dsound.dll!IDirectSoundBuffer8::GetObjectInPath",
+                    "effects have only their DirectSound interface",
+                );
+            }
+            Err(NO_INTERFACE)
+        }
+    }
+}
+
+pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
+    let [class, index, iid, output] = std::array::from_fn(|i| e.arg(i as u32 + 1));
+    if let Err(hr) = check_fx_buffer(e, pointer) {
+        return Ok(hr);
     }
     if class == 0 || iid == 0 || output == 0 {
         return Ok(INVALID);
@@ -424,96 +486,52 @@ pub(super) fn get_object_in_path(e: &mut Env<'_>, pointer: u32) -> Result<u32, C
     };
     let (class, iid) = (read(class)?, read(iid)?);
     check_range(e.cpu, output, 4, Prot::WRITE)?;
-    let found = buffer
-        .effects
-        .iter()
-        .filter(|&&effect| {
-            class == ALL_OBJECTS
-                || com
-                    .get::<Object>(&e.sys.objects, effect.into())
-                    .and_then(|object| object.effect.as_ref())
-                    .is_some_and(|parameters| parameters.class.guids().0 == class)
-        })
-        .nth(index as usize)
-        .copied();
+    let found = lookup_object_in_path(e, pointer, class, index);
     // A missing effect keeps the caller's output.
     let Some(effect) = found else {
         return Ok(OBJECT_NOT_FOUND);
     };
     e.cpu.write_u32(output, 0)?;
-    match com.query::<Object>(&mut e.sys.objects, effect.into(), iid) {
+    match query_object_in_path(e, effect, iid) {
         Ok(object) => {
-            e.cpu.write_u32(output, object as u32)?;
+            e.cpu.write_u32(output, object)?;
             Ok(0)
         }
-        Err(QueryError::ReferenceLimit) => Ok(OUT_OF_MEMORY),
-        Err(_) => {
-            // Windows's effects are media objects too.
-            if CLASSES.iter().all(|&(.., known)| known != iid) {
-                adv_abi::warn_unavailable(
-                    e,
-                    "dsound.dll!IDirectSoundBuffer8::GetObjectInPath",
-                    "effects have only their DirectSound interface",
-                );
-            }
-            Ok(NO_INTERFACE)
-        }
+        Err(hr) => Ok(hr),
     }
 }
 
-pub(super) fn set_fx(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
-    let [count, descriptions, results] = std::array::from_fn(|i| e.arg(i as u32 + 1));
+pub(super) fn check_set_fx(e: &Env<'_>, pointer: u32) -> Result<(u32, bool), u32> {
     let com = e.ext.get::<Sound>().com;
-    let Some(buffer) = com
+    let buffer = com
         .get::<Object>(&e.sys.objects, pointer.into())
         .and_then(|object| object.buffer.as_ref())
-    else {
-        return Ok(INVALID);
-    };
+        .ok_or(INVALID)?;
     if buffer.flags & CTRL_FX == 0 {
-        return Ok(CONTROL_UNAVAILABLE);
+        return Err(CONTROL_UNAVAILABLE);
     }
     let rate = buffer.format.rate;
     let deferred = buffer.flags & LOC_DEFER != 0;
     let playing =
         buffer.playing && !buffer.finished(buffer.playback_clock.now_us(e.sys.clock.now_us()));
     if playing || !buffer.locks.is_empty() {
-        return Ok(INVALID_CALL);
+        return Err(INVALID_CALL);
     }
-    // Like Windows, a count and its arrays come together or not at all.
-    if (count == 0) != (descriptions == 0) || (count == 0 && results != 0) {
-        return Ok(INVALID);
-    }
+    Ok((rate, deferred))
+}
+
+pub(super) fn apply_fx(
+    e: &mut Env<'_>,
+    pointer: u32,
+    rate: u32,
+    deferred: bool,
+    wanted: &[([u8; 16], u32)],
+) -> Result<(u32, Vec<u32>), CallError> {
     let api = "dsound.dll!IDirectSoundBuffer8::SetFX";
-    if count > MAX_FX_DESCRIPTORS {
-        adv_abi::warn_unavailable(
-            e,
-            api,
-            "effect descriptor count exceeds the bounded 64-effect profile; no chain was changed",
-        );
-        return Ok(UNSUPPORTED);
-    }
-    if count != 0 {
-        check_range(e.cpu, descriptions, count * 32, Prot::READ)?;
-        if results != 0 {
-            check_range(e.cpu, results, count * 4, Prot::WRITE)?;
-        }
-    }
-    let mut wanted = Vec::new();
-    for index in 0..count {
-        let mut description = [0; 32];
-        e.cpu.read(descriptions + index * 32, &mut description)?;
-        let word = |offset| u32::from_le_bytes(description[offset..offset + 4].try_into().unwrap());
-        if word(0) != 32 || word(4) & !3 != 0 || word(24) != 0 || word(28) != 0 {
-            return Ok(INVALID);
-        }
-        let class: [u8; 16] = description[8..24].try_into().unwrap();
-        wanted.push((class, word(4)));
-    }
     let mut hr = 0;
     let mut effects = Vec::new();
     let mut codes = Vec::new();
-    for &(guid, place) in &wanted {
+    for &(guid, place) in wanted {
         let (failure, code) = match Class::of(guid) {
             // Windows has no hardware effects, which a deferred buffer finds
             // out later.
@@ -563,6 +581,46 @@ pub(super) fn set_fx(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
         }
     }
     replace(e, pointer, effects);
+    Ok((hr, codes))
+}
+
+pub(super) fn set_fx(e: &mut Env<'_>, pointer: u32) -> Result<u32, CallError> {
+    let [count, descriptions, results] = std::array::from_fn(|i| e.arg(i as u32 + 1));
+    let (rate, deferred) = match check_set_fx(e, pointer) {
+        Ok(state) => state,
+        Err(hr) => return Ok(hr),
+    };
+    // Like Windows, a count and its arrays come together or not at all.
+    if (count == 0) != (descriptions == 0) || (count == 0 && results != 0) {
+        return Ok(INVALID);
+    }
+    let api = "dsound.dll!IDirectSoundBuffer8::SetFX";
+    if count > MAX_FX_DESCRIPTORS {
+        adv_abi::warn_unavailable(
+            e,
+            api,
+            "effect descriptor count exceeds the bounded 64-effect profile; no chain was changed",
+        );
+        return Ok(UNSUPPORTED);
+    }
+    if count != 0 {
+        check_range(e.cpu, descriptions, count * 32, Prot::READ)?;
+        if results != 0 {
+            check_range(e.cpu, results, count * 4, Prot::WRITE)?;
+        }
+    }
+    let mut wanted = Vec::new();
+    for index in 0..count {
+        let mut description = [0; 32];
+        e.cpu.read(descriptions + index * 32, &mut description)?;
+        let word = |offset| u32::from_le_bytes(description[offset..offset + 4].try_into().unwrap());
+        if word(0) != 32 || word(4) & !3 != 0 || word(24) != 0 || word(28) != 0 {
+            return Ok(INVALID);
+        }
+        let class: [u8; 16] = description[8..24].try_into().unwrap();
+        wanted.push((class, word(4)));
+    }
+    let (hr, codes) = apply_fx(e, pointer, rate, deferred, &wanted)?;
     if results != 0 {
         for (index, code) in codes.into_iter().enumerate() {
             e.cpu.write_u32(results + index as u32 * 4, code)?;

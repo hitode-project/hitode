@@ -43,6 +43,7 @@ pub(crate) struct Storage {
 
 impl Storage {
     /// Of a method that maps none.
+    #[allow(dead_code)]
     pub fn none(_: &str, _: &str) -> Self {
         Self::default()
     }

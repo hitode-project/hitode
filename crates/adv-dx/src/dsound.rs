@@ -17,7 +17,7 @@ mod enumeration;
 mod spatial;
 mod win64;
 use spatial::{Deferred, Listener, Source, Vector};
-pub(crate) use win64::{WIN64, lookup as win64};
+pub(crate) use win64::lookup as win64;
 
 const INVALID: u32 = 0x80070057;
 /// The largest secondary buffer Windows accepts.

@@ -84,7 +84,6 @@ fn fronts() -> impl Iterator<Item = &'static bridge::Front> {
         #[cfg(feature = "gpu")]
         &crate::d3d9::WIN64,
         &crate::ddraw::WIN64,
-        &crate::dsound::WIN64,
     ]
     .into_iter()
 }

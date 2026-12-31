@@ -19,8 +19,8 @@ pub(super) const CLSID_DUPLEX: [u8; 16] = [
     0x0c, 0x30, 0xa4, 0xfe, 0x59, 0x79, 0x47, 0x41, 0xb2, 0x6a, 0x23, 0x77, 0xb9, 0xe7, 0xa9, 0x1d,
 ];
 /// CLASS_E_NOAGGREGATION, which DirectSound names DSERR_NOAGGREGATION.
-const NO_AGGREGATION: u32 = 0x8004_0110;
-const UNINITIALIZED: u32 = 0x8878_00aa;
+pub(super) const NO_AGGREGATION: u32 = 0x8004_0110;
+pub(super) const UNINITIALIZED: u32 = 0x8878_00aa;
 
 pub(super) const CAPTURE: &[(&str, u8)] = &[
     ("QueryInterface", 3),

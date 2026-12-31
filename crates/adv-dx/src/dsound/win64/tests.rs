@@ -96,10 +96,21 @@ fn records_and_methods_match_the_windows_headers() {
     assert_eq!(offset_of!(BufferDesc64, format), 16);
     assert_eq!(size_of::<PositionNotify64>(), 16);
     assert_eq!(offset_of!(PositionNotify64, event), 8);
+    assert_eq!(size_of::<EffectDesc64>(), 40);
     let mut registry = Registry::default();
     register(&mut registry);
     check_registered(&registry, "dsound.dll", METHODS);
-    let creators = ["#1", "DirectSoundCreate", "DirectSoundCreate8"];
+    let creators = [
+        "#1",
+        "DirectSoundCreate",
+        "DirectSoundCreate8",
+        "DirectSoundCaptureCreate",
+        "DirectSoundCaptureCreate8",
+        "DirectSoundFullDuplexCreate",
+        "DirectSoundEnumerateA",
+        "DirectSoundEnumerateW",
+        "GetDeviceID",
+    ];
     check_registered(&registry, "dsound.dll", &creators);
 }
 
@@ -692,4 +703,94 @@ fn a_duplicate_keeps_its_lock_of_the_samples_it_shares() {
     let unlock = args![at, 64u32, 0u64, 0u32];
     assert_eq!(f.buffer_call(duplicate, "Unlock", unlock), 0);
     assert_eq!(f.guest.m.cpu.read_u32(own).unwrap(), 0x090a_0b0c);
+}
+
+// spec: DEV-AUDIO-7
+#[test]
+fn native_device_id_capture_duplex_and_property_set_match_win32() {
+    let mut f = Fixture::new();
+
+    // GetDeviceID resolves default playback aliases to the fixed device GUID.
+    f.guest.put(IID, enumeration::DEFAULT_PLAYBACK[0]);
+    f.guest.put(OUT, [0u8; 16]);
+    assert_eq!(
+        f.guest.call("dsound.dll", "GetDeviceID", args![IID, OUT]),
+        0
+    );
+    assert_eq!(f.guest.get::<[u8; 16]>(OUT), enumeration::PLAYBACK_DEVICE);
+    f.guest.put(IID, [0u8; 16]);
+    assert_eq!(
+        f.guest.call("dsound.dll", "GetDeviceID", args![IID, OUT]),
+        NO_DRIVER
+    );
+    assert_eq!(
+        f.guest.call("dsound.dll", "GetDeviceID", args![0u64, OUT]),
+        INVALID
+    );
+
+    // DirectSoundCaptureCreate/8 and DirectSoundFullDuplexCreate clear outputs and return NO_DRIVER.
+    for name in ["DirectSoundCaptureCreate", "DirectSoundCaptureCreate8"] {
+        f.guest.put(OUT, JUNK);
+        assert_eq!(
+            f.guest.call("dsound.dll", name, args![0u64, OUT, 0u64]),
+            NO_DRIVER
+        );
+        assert_eq!(f.guest.get::<u64>(OUT), 0);
+        assert_eq!(
+            f.guest.call("dsound.dll", name, args![0u64, OUT, DATA]),
+            capture::NO_AGGREGATION
+        );
+    }
+    f.guest.put(OUT, [JUNK; 3]);
+    assert_eq!(
+        f.guest.call(
+            "dsound.dll",
+            "DirectSoundFullDuplexCreate",
+            args![
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                2u32,
+                OUT,
+                OUT + 8,
+                OUT + 16,
+                0u64
+            ]
+        ),
+        NO_DRIVER
+    );
+    assert_eq!(f.guest.get::<[u64; 3]>(OUT), [0, 0, 0]);
+
+    // IKsPropertySet returns E_PROP_ID_UNSUPPORTED on valid property-set interfaces.
+    let buffer = f.buffer(CONTROLS, BYTES, FORMAT);
+    let props = f.query(buffer, IID_PROPERTIES);
+    assert_eq!(
+        f.call(
+            "IKsPropertySet",
+            props,
+            "QuerySupport",
+            args![IID, 0u32, OUT]
+        ),
+        PROPERTY_UNSUPPORTED
+    );
+    assert_eq!(
+        f.call(
+            "IKsPropertySet",
+            props,
+            "Get",
+            args![IID, 0u32, 0u64, 0u32, 0u64, 0u32, OUT]
+        ),
+        PROPERTY_UNSUPPORTED
+    );
+    assert_eq!(
+        f.call(
+            "IKsPropertySet",
+            props,
+            "Set",
+            args![IID, 0u32, 0u64, 0u32, 0u64, 0u32]
+        ),
+        PROPERTY_UNSUPPORTED
+    );
 }

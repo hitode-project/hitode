@@ -74,7 +74,7 @@ fn start(env: &mut Env<'_>, callback: u32, context: u32, wide: bool, installed: 
     )
 }
 
-fn string(text: &str, wide: bool) -> Vec<u8> {
+pub(super) fn string(text: &str, wide: bool) -> Vec<u8> {
     if wide {
         text.encode_utf16()
             .chain([0])
@@ -90,7 +90,7 @@ fn string(text: &str, wide: bool) -> Vec<u8> {
 }
 
 /// The device entry's module: Windows names an endpoint by its id.
-const MODULE: &str = "{0.0.0.00000000}.{2270eaf5-ed98-4c2d-ae2b-97007ff345c1}";
+pub(super) const MODULE: &str = "{0.0.0.00000000}.{2270eaf5-ed98-4c2d-ae2b-97007ff345c1}";
 
 fn next(env: &mut Env<'_>, mut enumeration: Enumeration, keep_going: u32) -> Outcome {
     if keep_going == 0 || enumeration.delivered == 2 {
