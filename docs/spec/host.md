@@ -893,11 +893,11 @@ Unlocking a backup locally keeps it unlocked. After the local original is remove
 
 ### HOST-SAVE-13 Native save locations
 
-**Rule**: Windows MUST map user folders to their local locations. Registry access MUST stay within approved game-specific user keys. Remote hints MUST NOT authorize new Windows save destinations.
+**Rule**: For matched games and confirmed imports, Windows MUST automatically track validated save locations after mapping user folders locally. Windows MUST reject ignored, unmappable or unsafe destinations, including executables, game assets, system folders, reparse points and registry keys outside game-specific `HKCU\Software` subtrees. Windows MUST back up overwritten files and registry data before applying saves.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-When synchronization requires local approval before launch, the launcher MUST display proposed locations and retry after explicit approval. Resolved paths MUST stay in the local preview and never enter portable profiles. Only player-selected items MAY be approved. The launcher MUST flag new suggestions after play when no location is tracked.
+Launch MUST NOT require confirmation of validated locations from a matched game. Resolved paths MUST stay in the local preview and never enter portable profiles. The launcher MUST flag new suggestions after play when no location is tracked.
 
 ### HOST-SAVE-17 Windows observer consent
 
@@ -919,7 +919,7 @@ Try existing permissions and observers first. After access denial, request Windo
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-A remote layout can suggest grouping a directory only if all its files were independently observed. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. Registry keys require local approval.
+During local discovery, a layout can suggest grouping a directory only if all its files were independently observed. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. The observer MUST leave newly discovered registry keys for local review.
 
 A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 

@@ -1538,6 +1538,12 @@ fn resolve_package_group_target(
     }) {
         return Ok((exact.anchor, exact.path.clone(), exact.kind));
     }
+    // A native package must pass validation at its own mapped location.
+    // Guessing a different folder could bypass a local ignore rule.
+    #[cfg(windows)]
+    if crate::saves::windows::native(ctx.drive_c) {
+        return Ok((group.hint.anchor, clean_hint, group.hint.kind));
+    }
     // 2. Cross-edition redirect detection (e.g. JP UserProfile -> CN GameDir/savedata).
     let enabled_dirs: Vec<_> = ctx
         .profile

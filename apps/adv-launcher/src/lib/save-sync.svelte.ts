@@ -547,12 +547,8 @@ export async function discoverLanPeers(timeoutMs = 1200): Promise<DiscoveredPeer
   return call<DiscoveredPeer[]>("save_sync_lan_discover", { timeoutMs }, []);
 }
 
-/** Approval belongs to the Windows installation, never to the remote profile. */
 export function saveSetupProblem(error: unknown): string | null {
   const code = String(error);
-  if (code.includes("save_location_confirmation_required")) {
-    return t("其他设备提供的位置需要本机确认。只追踪本作专用的目录和注册表项，确认后请重试同步。");
-  }
   if (code.includes("save_location_unavailable")) {
     return t("此电脑无法写入同步存档。请检查存档位置或导出 ZIP。");
   }

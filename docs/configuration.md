@@ -70,7 +70,9 @@ a manual override. Batch import previews each package separately. An exact
 work key or a unique normalized title suggests a game for confirmation.
 Choose ZIP or Hitode format in the save set header or batch toolbar.
 In a batch preview, choose a local game or skip each file.
-Each confirmed package creates an inactive save set. Switch sets to use it.
+The first confirmed package for a game without local saves applies directly.
+Existing saves stay in place unless you choose to back them up and overwrite
+them. Other packages for the same game become inactive save sets.
 
 Sync uses a linked VNDB, Bangumi or NextMoe ID, an executable fingerprint
 or a manual work key. Existing fingerprint pairs keep working after linking.
@@ -243,17 +245,15 @@ in the same folder. Launching from Hitode minimizes the visible manager.
 It restores that window when the last tracked game process exits, unless
 you closed it. Games started outside Hitode leave the window as it is.
 
-Use the game's Saves page to review detected save folders and add a location
-manually. Windows resolves relocated user folders on this PC. Only approve
-specific game folders and game keys under HKCU Software. The launcher keeps
-these permissions on this computer. A save profile from another device can
-suggest locations, but cannot grant access to them. If sync needs permission
-before launch, all suggestions start unchecked. A local preview shows existing
-file counts and sizes, or a lower bound when the scan stops early. These counts
-stay on this PC. Select only the locations belonging to this game. Confirm to
-retry sync and launch, or open Saves for further review. **Skip sync and launch**
-starts the game locally without approving any proposed locations. Game details show
-outstanding locations. After play, a notification flags new suggestions when
+On Windows, sync and confirmed imports automatically track valid locations for
+the matched game. Hitode maps user folders on this PC and accepts only
+game-specific registry keys under `HKCU\Software`. It rejects unsafe or
+unmappable destinations and backs up data before replacing it. If both
+devices made independent progress, choose which saves to keep.
+
+Open the game's Saves page to inspect tracked locations, add a folder, file
+or registry key, ignore a path or turn off a key.
+After play, a notification flags new suggestions when
 no locations are tracked.
 
 In **Background activity and save tracking**, closing the window keeps the tray icon by default.
@@ -285,10 +285,9 @@ Files location. A standard account may need an administrator to approve the
 request. Declining it leaves directory observation and known backups usable.
 An attributed write and a file changed by an unknown writer are labeled
 separately. With a complete trace, Hitode automatically includes recognized
-save slots written by the main game. A paired device can suggest a folder,
-but Hitode checks every file against this game's local writes before adopting
-that folder. Mixed folders, ambiguous writes and new registry keys can still
-need review. Removing an automatically tracked location keeps it ignored
+save slots written by the main game. Mixed folders, ambiguous writes and
+new registry keys found by local observation can still need review.
+Ignoring a tracked location prevents sync from restoring it
 until you clear the rule.
 
 External detection periodically checks for the registered main executable

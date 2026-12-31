@@ -1,6 +1,6 @@
 <script lang="ts">
   import { device } from "../lib/device.svelte";
-  import { reviewItems, hasTrackedSaves } from "../lib/save-review";
+  import { pendingLocations, hasTrackedSaves } from "../lib/save-review";
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -51,7 +51,7 @@
     void library.get(id)?.lastPlayed;
     let active = true;
     void getSaveProfile(id).then((profile) => {
-      const count = reviewItems(profile).length;
+      const count = pendingLocations(profile);
       if (active && count) review = hasTrackedSaves(profile) ? t("待确认 {0} 项", count) : t("尚未追踪 · 待确认 {0} 项", count);
     }).catch(() => {});
     return () => { active = false; };

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { collectSaveSources } from "./save-sync-pass.ts";
-import { hasTrackedSaves, reviewItems } from "./save-review.ts";
+import { hasTrackedSaves, pendingLocations } from "./save-review.ts";
 
 const info = { lanEnabled: true, hasPendingInbox: true, cloudEnabled: true, cloudAutoSyncOnLaunch: true };
 const clean = { workKey: "work", outcomes: [] };
@@ -27,11 +27,20 @@ test("sync gathers LAN before repositories and preserves incomplete conflicts", 
   }
 });
 
+// spec: HOST-SAVE-13
+test("materialized LAN and cloud saves continue launch without setup", async () => {
+  const pulled = { ...clean, outcomes: [{ action: "pulled", materialized: true }] };
+  const pass = await collectSaveSources(info, true, active, async () => ({ report: pulled }), async () => pulled);
+  assert.equal(pass.cloud, pulled);
+  assert.equal(pass.setup, undefined);
+  assert.equal(pass.choice, undefined);
+});
+
 // spec: HOST-SAVE-13, HOST-SAVE-22
 test("setup, cancellation and incompatible LAN saves stop the next transfer", async () => {
   let calls = 0;
   const cloud = async () => { calls++; return clean; };
-  const reason = "save_location_confirmation_required";
+  const reason = "save_variant_mismatch";
   const skipped = { ...clean, outcomes: [{ action: "skipped", reason }] };
   const pass = await collectSaveSources(info, true, active, async () => ({ report: skipped }), cloud);
   assert.equal(pass.setup, reason);
@@ -46,7 +55,7 @@ test("setup, cancellation and incompatible LAN saves stop the next transfer", as
   await collectSaveSources(manual, false, active, lan, cloud);
   assert.equal(calls, 1);
   const remote = await collectSaveSources(info, true, active, lan, async () => { throw Error(reason); });
-  assert.match(remote.setup, /save_location_confirmation_required/);
+  assert.match(remote.setup, /save_variant_mismatch/);
 });
 
 // spec: HOST-SAVE-13
@@ -58,13 +67,13 @@ test("unavailable Windows destinations lead to recovery even for skipped remote 
 });
 
 // spec: HOST-SAVE-13
-test("review lists candidates and unapproved keys without granting access", () => {
+test("Saves counts local suggestions separately from tracked saves", () => {
   const profile = { locations: [{ enabled: false }], candidates: [{ path: "slots" }],
     registryKeys: [{ enabled: false, path: "pending" }] };
   assert.equal(hasTrackedSaves(profile), false);
-  assert.deepEqual(reviewItems(profile).map(({ item }) => item.path), ["slots", "pending"]);
+  assert.equal(pendingLocations(profile), 2);
   assert.equal(profile.registryKeys[0].enabled, false);
   profile.registryKeys[0].enabled = true;
   assert.equal(hasTrackedSaves(profile), true);
-  assert.deepEqual(reviewItems(profile).map(({ item }) => item.path), ["slots"]);
+  assert.equal(pendingLocations(profile), 1);
 });

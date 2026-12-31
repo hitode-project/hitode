@@ -53,7 +53,7 @@ fn child(parent: &RegKey, name: &str) -> io::Result<Option<RegKey>> {
     Ok(Some(key))
 }
 
-fn read_tree(root: &str) -> io::Result<Option<PortableRegTree>> {
+fn open_root(root: &str) -> io::Result<Option<RegKey>> {
     let mut key = RegKey::predef(HKEY_CURRENT_USER);
     for name in root.split('\\') {
         let Some(next) = child(&key, name)? else {
@@ -61,6 +61,13 @@ fn read_tree(root: &str) -> io::Result<Option<PortableRegTree>> {
         };
         key = next;
     }
+    Ok(Some(key))
+}
+
+fn read_tree(root: &str) -> io::Result<Option<PortableRegTree>> {
+    let Some(key) = open_root(root)? else {
+        return Ok(None);
+    };
     let mut tree = PortableRegTree::new();
     let mut work = vec![(String::new(), key)];
     let mut count = 0;
@@ -133,6 +140,15 @@ pub(super) fn validate_tree(tree: &PortableRegTree) -> Reply<()> {
     Ok(())
 }
 
+/// Check for existing progress before a batch overwrite decision, without
+/// granting access. Traversal also rejects links and unreadable keys.
+pub(crate) fn registry_exists(key: &str) -> Reply<bool> {
+    let key = logical_key(key)?;
+    open_root(&key[5..])
+        .map(|root| root.is_some())
+        .map_err(|e| e.to_string())
+}
+
 impl NativeRegistry<'_> {
     pub(super) fn approved(&self, key: &str) -> Reply<String> {
         let key = logical_key(key)?;
@@ -144,7 +160,7 @@ impl NativeRegistry<'_> {
             local.registry_hints.push(key.clone());
             local.write(self.data, self.game)?;
         }
-        Err(super::NEEDS_CONFIRMATION.into())
+        Err("save_location_unavailable: Windows registry key is not tracked".into())
     }
 }
 

@@ -734,7 +734,7 @@ fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> 
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn canon_missing(path: &Path) -> PathBuf {
+pub(crate) fn canon_missing(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
@@ -2232,27 +2232,14 @@ where
         if !opts.extra_reg_imports.is_empty() {
             return Err("Use a portable Hitode registry snapshot on Windows".into());
         }
-        for group in &target_rev.groups {
-            if group.files.iter().any(|f| {
-                is_ignored_in(
-                    &occupant_meta.profile.ignored,
-                    group.hint.anchor,
-                    &group_file_rel(group, f),
-                )
-            }) {
-                return Err("This save would replace an ignored Windows location".into());
-            }
-        }
-        windows::authorize_revision(roots, game_id, target_rev)
-            .and_then(|()| windows::authorize_removals(roots, game_id, opts.removed))
+        // The active game's mirror also protects ignored paths when a disjoint
+        // set switch uses the target itself as the occupant.
+        let active = saves::load_profile(roots.data_dir, game_id);
+        let profiles = [&occupant_meta.profile, &target_meta.profile, &active];
+        windows::authorize_removals(roots, game_id, opts.removed)
             .and_then(|()| native::preflight(roots, target_rev))
-            .map_err(|error| {
-                if error == windows::NEEDS_CONFIRMATION {
-                    error
-                } else {
-                    format!("save_location_unavailable: {error}")
-                }
-            })?;
+            .and_then(|()| windows::authorize_revision(roots, game_id, target_rev, &profiles))
+            .map_err(|error| format!("save_location_unavailable: {error}"))?;
     }
 
     // Pre-check disk space on app_data_dir and target volumes.
@@ -2993,9 +2980,9 @@ pub fn recover_pending_tx_core(
     #[cfg(windows)]
     if windows::native(roots.drive_c) {
         native::require_idle(roots)?;
-        windows::authorize_revision(roots, game_id, &rollback_rev)?;
+        windows::authorize_revision(roots, game_id, &rollback_rev, &[])?;
         if let Some(revision) = &target_rev {
-            windows::authorize_revision(roots, game_id, revision)?;
+            windows::authorize_revision(roots, game_id, revision, &[])?;
         }
         windows::authorize_removals(roots, game_id, &tx.removed)?;
         check_disk_space(roots.data_dir, apply_rev.total_bytes)?;

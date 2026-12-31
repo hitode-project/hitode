@@ -12,7 +12,7 @@
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { call, inTauri, onHostEvent } from "../lib/bridge";
-  import { reviewItems } from "../lib/save-review";
+  import { pendingLocations } from "../lib/save-review";
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
@@ -158,10 +158,6 @@
     } catch (e) {
       error = String(e);
     }
-  }
-
-  function pendingLocations(view: SaveProfileView) {
-    return reviewItems(view).length;
   }
 
   $effect(() => {
@@ -945,7 +941,7 @@
                 {:else if profile.discovery === "limited"}
                   <p class="meta">{t("上次仅观察到文件变化，新增位置需确认。")}</p>
                 {:else if profile.discovery === "process"}
-                  <p class="meta">{t("已使用 ETW 追踪游戏进程。已识别的存档会自动备份，未确认的位置不会写入。")}</p>
+                  <p class="meta">{t("已使用 ETW 追踪游戏进程。已识别的存档会自动备份。")}</p>
                 {/if}
                 {#if device.windowsNative && profile.discovery !== "process"}
                   <WindowsObserver disabled={busy || syncing} />
@@ -1038,9 +1034,9 @@
                               <button
                                 class="quiet sm danger-text"
                                 disabled={busy}
-                                onclick={() => void run(() => removeSaveLocation(gameId, loc.anchor, loc.path))}
+                                onclick={() => void run(() => (device.windowsNative ? ignoreSaveLocation : removeSaveLocation)(gameId, loc.anchor, loc.path))}
                               >
-                                {t("移除")}
+                                {t(device.windowsNative ? "忽略" : "移除")}
                               </button>
                             </div>
                           </div>
@@ -1073,11 +1069,19 @@
                             <div class="row-text">
                               <div class="mono save-path muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
                               <div class="meta">{formatCandidateReason(cand.reason)}</div>
+                              {#if device.windowsNative}
+                                <div class="mono save-path">{cand.resolvedPath ?? t("此电脑无法定位此路径。")}</div>
+                                {#if cand.existingFiles}
+                                  <div class="meta tabular">
+                                    {cand.existingTruncated ? "≥ " : ""}{t("{0} 个文件", cand.existingFiles)} · {storageSize(cand.existingBytes ?? 0)}
+                                  </div>
+                                {/if}
+                              {/if}
                             </div>
                             <div class="row-acts">
                               <button
                                 class="quiet sm accent-text"
-                                disabled={busy}
+                                disabled={busy || (device.windowsNative && !cand.resolvedPath)}
                                 onclick={() => void run(() => adoptSaveCandidate(gameId, cand.anchor, cand.path, cand.kind))}
                               >
                                 {t("追踪")}

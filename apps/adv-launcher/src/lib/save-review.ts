@@ -1,10 +1,7 @@
 import type { SaveProfileView } from "./saves.svelte";
 
-export function reviewItems(profile: SaveProfileView) {
-  return [
-    ...profile.candidates.map((item) => ({ type: "location" as const, item })),
-    ...profile.registryKeys.filter((key) => !key.enabled).map((item) => ({ type: "registry" as const, item })),
-  ];
+export function pendingLocations(profile: SaveProfileView): number {
+  return profile.candidates.length + profile.registryKeys.filter((key) => !key.enabled).length;
 }
 
 export function hasTrackedSaves(profile: SaveProfileView): boolean {

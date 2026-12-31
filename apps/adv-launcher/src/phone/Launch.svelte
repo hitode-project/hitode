@@ -2,7 +2,6 @@
   import { MediaQuery } from "svelte/reactivity";
   import { t } from "../lib/i18n.svelte";
   import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
-  import LaunchSaveReview from "../components/LaunchSaveReview.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { jit } from "../lib/jit.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
@@ -68,10 +67,6 @@
             <div class="hint">{t("未启用时，这次游戏会全程以解释模式运行，速度会慢很多。")}</div>
             {#if !jit.signingUnsupported && !jit.status?.externalOnly && (jit.status?.error || jit.requestError)}<div class="chip mono">{jit.note}</div>{/if}
           </div>
-        {:else if flow.view === "locations"}
-          {#key flow.profile}
-            <LaunchSaveReview {flow} {gameId} />
-          {/key}
         {:else if flow.view === "conflict"}
           <div class="state fade">
             <SyncConflictPanel
@@ -116,7 +111,7 @@
         <button class="btn quiet" onclick={() => flow.withoutJit()}>{t("仍然开始")}</button>
         <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
       </div>
-    {:else if flow.view === "conflict" || flow.view === "locations"}
+    {:else if flow.view === "conflict"}
       <div class="acts"></div>
     {:else}
       <div class="acts fade">

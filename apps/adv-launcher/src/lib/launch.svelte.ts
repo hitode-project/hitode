@@ -36,8 +36,7 @@ import { nav } from "./nav.svelte";
 import { isCancelled, network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
 import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist";
-import { reviewItems } from "./save-review";
-import { checkLaunchSaves, getSaveProfile, adoptSaveCandidate, toggleSaveRegistryKey, type SaveProfileView } from "./saves.svelte";
+import { checkLaunchSaves } from "./saves.svelte";
 import {
   cloudSync,
   saveSetupProblem,
@@ -55,7 +54,7 @@ import {
 } from "./save-sync.svelte";
 
 /** The launch page owns preparation and choices that must precede play. */
-export type LaunchState = "locations" | "prepare" | "conflict" | "unsupported" | "jit" | "jit-wait";
+export type LaunchState = "prepare" | "conflict" | "unsupported" | "jit" | "jit-wait";
 
 /** The user chose to play without JIT this session. */
 let jitDeclined = false;
@@ -336,7 +335,6 @@ export class LaunchFlow {
   view = $state<LaunchState>("prepare");
   /** Why the game stopped or cannot start. */
   reason = $state("");
-  profile = $state<SaveProfileView | null>(null);
   syncConflict = $state<SyncConflict | null>(null);
   syncCompat = $state<CompatMismatch | null>(null);
   #syncSource = $state<SyncSource | "network">("lan");
@@ -373,13 +371,7 @@ export class LaunchFlow {
     });
   }
 
-  skipLocationSync(): void {
-    if (this.#alive && this.view === "locations" && !this.recovering) {
-      void this.#start(true);
-    }
-  }
-
-  async #start(skipSync = this.#skipSync()): Promise<void> {
+  async #start(): Promise<void> {
     const id = this.#gameId();
     this.view = "prepare";
     this.reason = "";
@@ -437,7 +429,7 @@ export class LaunchFlow {
     } catch {
       // Fall through to host start_game which enforces its own pre-launch checks.
     }
-    if (device.saveSync && !skipSync) {
+    if (device.saveSync && !this.#skipSync()) {
       let info = null;
       try {
         info = await getGameSyncInfo(id);
@@ -531,54 +523,8 @@ export class LaunchFlow {
     if (!device.windowsNative) return false;
     const reason = saveSetupProblem(error);
     if (!reason) return false;
-    if (String(error).includes("save_location_confirmation_required")) {
-      this.view = "locations";
-      this.profile = null;
-      void this.#loadLocations(this.#gameId());
-      return true;
-    }
     this.#blocked(reason, "save-conflict");
     return true;
-  }
-
-  async #loadLocations(id: string): Promise<void> {
-    try {
-      const profile = await getSaveProfile(id);
-      if (this.#alive && this.view === "locations" && id === this.#gameId()) this.profile = profile;
-    } catch (e) {
-      if (this.#alive) this.syncError = String(e);
-    }
-  }
-
-  async approveLocations(selected: number[]): Promise<void> {
-    const profile = this.profile;
-    const id = this.#gameId();
-    if (!this.#alive || this.recovering || !profile || profile.gameId !== id || !selected.length) return;
-    this.recovering = true;
-    this.syncError = "";
-    const items = reviewItems(profile);
-    const active = () => this.#alive && id === this.#gameId() && this.view === "locations";
-    try {
-      for (const index of selected) {
-        if (!active()) return;
-        const choice = items[index];
-        if (!choice) return;
-        if (choice.type === "location") {
-          const { anchor, path, kind } = choice.item;
-          await adoptSaveCandidate(id, anchor, path, kind);
-        } else {
-          await toggleSaveRegistryKey(id, choice.item.path, true);
-        }
-      }
-      if (active()) this.retry();
-    } catch (error) {
-      if (active()) {
-        this.syncError = String(error);
-        await this.#loadLocations(id);
-      }
-    } finally {
-      this.recovering = false;
-    }
   }
 
   #blocked(reason: string, recovery: LaunchRecovery): void {

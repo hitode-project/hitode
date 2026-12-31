@@ -422,3 +422,82 @@ fn offline_exits_keep_the_lineage_served_to_a_returning_lan_peer() {
     .unwrap();
     assert!(manifest.recent_ancestors.iter().any(|a| a.rev_id == start));
 }
+
+// spec: HOST-SAVE-6, HOST-SAVE-7, HOST-SAVE-13
+#[test]
+fn invalid_native_revision_never_grants_partial_access() {
+    let fixture = Fixture::new();
+    let roots = fixture.roots();
+    let game = &fixture.game.id;
+    let mut profile = SaveProfile::default();
+    profile.ignored.push(IgnoredRule {
+        anchor: Anchor::GameDir,
+        path: "new/ignored.sav".into(),
+    });
+    let key = r"HKCU\Software\HitodeFixture\Disabled";
+    ensure_registry_in_profile(&mut profile, std::iter::once(key), 1);
+    profile.registry_keys[0].enabled = false;
+    let mut rev = empty_revision("fixture");
+    let group = |anchor, path: &str, file: &str| SnapshotGroup {
+        group_id: path.into(),
+        hint: crate::save_archive::GroupHint {
+            anchor,
+            path: path.into(),
+            kind: LocationKind::Directory,
+        },
+        files: vec![SnapshotFile {
+            rel: file.into(),
+            size: 1,
+            sha256: sha256_hex(b"x"),
+            mtime_ms: 0,
+        }],
+    };
+    rev.groups.push(group(Anchor::GameDir, "new", "valid.sav"));
+    let check = |rev: &SaveRevision| {
+        assert!(windows::authorize_revision(&roots, game, rev, &[&profile]).is_err());
+        let local = windows::Permissions::read(roots.data_dir, game).unwrap();
+        assert_eq!(local.private_game_paths().collect::<Vec<_>>(), ["savedata"]);
+    };
+    for (anchor, path, file) in [
+        (Anchor::GameDir, "new", "IGNORED.sav"),
+        (Anchor::GameDir, "slots", "run.exe"),
+        (Anchor::GameDir, "slots", "data.xp3"),
+        (Anchor::GameDir, "slots", "../slot.sav"),
+        (Anchor::UserProfile, "Desktop/Game", "slot.sav"),
+        (
+            Anchor::UserProfile,
+            "AppData/Roaming/Microsoft/Game",
+            "slot.sav",
+        ),
+        (Anchor::DriveCRoot, "Windows", "slot.sav"),
+    ] {
+        rev.groups.push(group(anchor, path, file));
+        check(&rev);
+        rev.groups.pop();
+    }
+    for path in [
+        key,
+        r"HKEY_CURRENT_USER\Software\HitodeFixture\Disabled",
+        r"HKLM\Software\Vendor\Title",
+        r"HKCU\Software\Vendor",
+        r"HKCU\Software\Microsoft\Title",
+    ] {
+        rev.registry_groups.push(SnapshotRegistryGroup {
+            group_id: "settings".into(),
+            hint_key: path.into(),
+            tree: Default::default(),
+        });
+        check(&rev);
+        rev.registry_groups.clear();
+    }
+    let junction = std::process::Command::new("cmd.exe")
+        .current_dir(roots.game_folder)
+        .args(["/d", "/c", "mklink", "/J", "redirect", "savedata"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    rev.groups
+        .push(group(Anchor::GameDir, "redirect", "slot.sav"));
+    check(&rev);
+    assert_eq!(fs::read(fixture.slot()).unwrap(), b"first");
+}

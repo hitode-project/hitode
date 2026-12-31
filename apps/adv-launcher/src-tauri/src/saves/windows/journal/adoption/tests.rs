@@ -16,7 +16,7 @@ fn traced(paths: &[&str]) -> Evidence {
 
 // spec: HOST-SAVE-13, HOST-SAVE-15
 #[test]
-fn peer_directory_needs_local_writes_and_cannot_absorb_siblings() {
+fn journal_directory_suggestions_need_local_writes_and_cannot_absorb_siblings() {
     let fixture = Fixture::new();
     let roots = fixture.roots();
     let anchor = Anchor::GameDir;
@@ -89,7 +89,10 @@ fn process_slots_skip_settings_ignored_files_and_other_games() {
     assert!(local.allows(anchor, "save001.dat", LocationKind::File));
     assert!(!local.allows(anchor, "config.dat", LocationKind::File));
     assert!(!local.allows(anchor, "SAVE003", LocationKind::File));
-    let occupied = Ownership(vec![physical_key(fixture.0.join("slot.sav"))]);
+    let occupied = Ownership {
+        paths: vec![physical_key(fixture.0.join("slot.sav"))],
+        ..Default::default()
+    };
     assert!(occupied.check(&fixture.0, anchor, "slot.sav").is_err());
     assert!(occupied.check(&fixture.0, anchor, "other.sav").is_ok());
     assert!(!private_parent(

@@ -1,6 +1,5 @@
-//! Native Windows save roots and device-local approval of portable locations.
-//! A synchronized profile describes a layout. Only local observations or
-//! player choices grant access to a location (HOST-SAVE-13).
+//! Windows resolves portable locations locally. Only a validated save transaction,
+//! local observations or player choices can add tracking (HOST-SAVE-13).
 
 pub(crate) mod journal;
 mod registry;
@@ -21,12 +20,12 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow, FOLDERID_ProgramData,
-    FOLDERID_RoamingAppData, FOLDERID_SavedGames, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    FOLDERID_PublicDocuments, FOLDERID_RoamingAppData, FOLDERID_SavedGames, KF_FLAG_DONT_VERIFY,
+    SHGetKnownFolderPath,
 };
 use windows_sys::core::GUID;
 
-pub(crate) use registry::{NativeRegistry, logical_key};
-pub(crate) const NEEDS_CONFIRMATION: &str = "save_location_confirmation_required";
+pub(crate) use registry::{NativeRegistry, logical_key, registry_exists};
 
 /// An empty prefix identifies a native host. Explicit Wine roots remain
 /// usable by import tools and the portable save-set tests on Windows.
@@ -79,6 +78,11 @@ const FOLDERS: &[(Anchor, &str, GUID)] = &[
         FOLDERID_LocalAppDataLow,
     ),
     (Anchor::UserProfile, "Documents", FOLDERID_Documents),
+    (
+        Anchor::UserProfile,
+        "Public/Documents",
+        FOLDERID_PublicDocuments,
+    ),
     (Anchor::UserProfile, "Saved Games", FOLDERID_SavedGames),
     (Anchor::ProgramData, "", FOLDERID_ProgramData),
 ];
@@ -385,7 +389,7 @@ impl Permissions {
             self.hints.push(hint);
             self.write(data, game)?;
         }
-        Err(NEEDS_CONFIRMATION.into())
+        Err("save_location_unavailable: Windows save path is not tracked".into())
     }
 
     /// A game copy must not contain any files which are already approved,
@@ -418,11 +422,12 @@ impl Permissions {
             });
             false
         });
+        profile
+            .candidates
+            .retain(|item| !self.allows(item.anchor, &item.path, item.kind));
         for key in &mut profile.registry_keys {
-            key.enabled &= self
-                .registry
-                .iter()
-                .any(|approved| ci_eq(approved, &key.path));
+            key.enabled &= logical_key(&key.path)
+                .is_ok_and(|path| self.registry.iter().any(|approved| ci_eq(approved, &path)));
         }
         for hint in pending.into_iter().chain(self.hints) {
             if !is_ignored(profile, hint.anchor, &hint.path)
@@ -474,56 +479,93 @@ impl Permissions {
     }
 }
 
+/// Validate the entire revision before extending access for the backup and
+/// install. Recovery can only reuse the original transaction's permissions.
 pub(crate) fn authorize_revision(
     roots: &save_sets::HostRoots<'_>,
     game: &str,
     revision: &save_sets::SaveRevision,
+    profiles: &[&SaveProfile],
 ) -> Reply<()> {
     let mut local = Permissions::read(roots.data_dir, game)?;
-    // Show all missing approvals together. The player should only need to
-    // retry once, even if the save spans several folders and the registry.
-    let mut pending = false;
-    for group in &revision.groups {
-        let hint = &group.hint;
-        match local.require(roots.data_dir, game, hint.anchor, &hint.path, hint.kind) {
-            Ok(()) => {}
-            Err(error) if error == NEEDS_CONFIRMATION => pending = true,
-            Err(error) => return Err(error),
-        }
-    }
-    let reg = NativeRegistry {
-        data: roots.data_dir,
-        game,
-    };
-    let mut keys = std::collections::HashSet::new();
-    for group in &revision.registry_groups {
-        registry::validate_tree(&group.tree)?;
-        match reg.approved(&group.hint_key) {
-            Ok(path) => {
-                if !keys.insert(path.to_lowercase()) {
-                    return Err("Multiple saves have the same Windows registry key".into());
-                }
-            }
-            Err(error) if error == NEEDS_CONFIRMATION => pending = true,
-            Err(error) => return Err(error),
-        }
-    }
-    if pending {
-        return Err(NEEDS_CONFIRMATION.into());
-    }
+    let mut changed = false;
     let mut destinations = std::collections::HashSet::new();
+    let mut keys = Vec::<String>::new();
     for group in &revision.groups {
         let hint = &group.hint;
+        let blocked = |path: &str| {
+            profiles.iter().any(|profile| {
+                is_ignored(profile, hint.anchor, path)
+                    || profile.locations.iter().any(|loc| {
+                        !loc.enabled && loc.anchor == hint.anchor && ci_is_under(path, &loc.path)
+                    })
+            })
+        };
+        if sanitize_rel_path(&hint.path)? != hint.path || blocked(&hint.path) {
+            return Err("Invalid or ignored Windows save location".into());
+        }
         save_sets::validate_save_location(hint.anchor, &hint.path, hint.kind, roots)?;
+        if !local.allows(hint.anchor, &hint.path, hint.kind) {
+            if profiles.is_empty() {
+                return Err("Missing Windows save permission during recovery".into());
+            }
+            local.set_file(hint.anchor, &hint.path, Some(hint.kind));
+            changed = true;
+        }
         for file in &group.files {
             let path = save_sets::group_file_rel(group, file);
-            local.require(roots.data_dir, game, hint.anchor, &path, LocationKind::File)?;
+            if blocked(&path) || sanitize_rel_path(&path)? != path {
+                return Err("Invalid or ignored Windows save file".into());
+            }
             let dest =
                 resolve(hint.anchor, &path, roots.game_folder).ok_or("Invalid native save path")?;
-            if !destinations.insert(dest.to_string_lossy().to_lowercase()) {
+            if dest.is_dir() {
+                return Err("Cannot replace a Windows save directory with a file".into());
+            }
+            if !destinations.insert(physical_key(dest)) {
                 return Err("Multiple saves have the same Windows destination".into());
             }
         }
+    }
+    for group in &revision.registry_groups {
+        registry::validate_tree(&group.tree)?;
+        let key = logical_key(&group.hint_key)?;
+        if keys
+            .iter()
+            .any(|other| super::reg_keys_overlap(other, &key))
+            || profiles.iter().any(|profile| {
+                profile.registry_keys.iter().any(|other| {
+                    (!other.enabled || other.shared_conflict)
+                        && logical_key(&other.path)
+                            .is_ok_and(|path| super::reg_keys_overlap(&path, &key))
+                })
+            })
+        {
+            return Err("Disabled or overlapping Windows registry save".into());
+        }
+        if !local.registry.iter().any(|k| ci_eq(k, &key)) {
+            if profiles.is_empty() {
+                return Err("Missing Windows registry permission during recovery".into());
+            }
+            registry_exists(&key)?;
+            local.set_registry(&key, true)?;
+            changed = true;
+        }
+        keys.push(key);
+    }
+    if changed {
+        let ownership = Ownership::for_transaction(roots.data_dir, game)?;
+        for group in &revision.groups {
+            ownership.check(roots.game_folder, group.hint.anchor, &group.hint.path)?;
+        }
+        if ownership
+            .registry
+            .iter()
+            .any(|k| keys.iter().any(|key| super::reg_keys_overlap(k, key)))
+        {
+            return Err("Another game already uses this registry location".into());
+        }
+        local.write(roots.data_dir, game)?;
     }
     Ok(())
 }
@@ -542,37 +584,54 @@ pub(crate) fn authorize_removals(
 
 /// Resolve the other games' permissions only once per observation, even
 /// when many individual slots are saved at exit.
-pub(crate) struct Ownership(Vec<String>);
+#[derive(Default)]
+pub(crate) struct Ownership {
+    paths: Vec<String>,
+    registry: Vec<String>,
+}
 
 fn physical_key(path: PathBuf) -> String {
-    fs::canonicalize(&path)
-        .unwrap_or(path)
+    save_sets::canon_missing(&path)
         .to_string_lossy()
         .replace('\\', "/")
         .to_lowercase()
 }
 
 impl Ownership {
+    // Read the library without initiating startup migrations under the profile lock.
+    fn for_transaction(data: &Path, game: &str) -> Reply<Self> {
+        let bytes = match fs::read(data.join("library.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let library: crate::library::Library =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        Self::others(data, game, &library.games)
+    }
+
     pub(crate) fn others(
         data: &Path,
         game: &str,
         games: &[crate::library::LibraryGame],
     ) -> Reply<Self> {
-        let mut occupied = Vec::new();
+        let mut occupied = Self::default();
         for peer in games.iter().filter(|peer| peer.id != game) {
-            for file in Permissions::read(data, &peer.id)?.files {
+            let permissions = Permissions::read(data, &peer.id)?;
+            occupied.registry.extend(permissions.registry);
+            for file in permissions.files {
                 if let Some(path) = resolve(file.anchor, &file.path, &peer.folder) {
-                    occupied.push(physical_key(path));
+                    occupied.paths.push(physical_key(path));
                 }
             }
         }
-        Ok(Self(occupied))
+        Ok(occupied)
     }
 
     pub(crate) fn check(&self, folder: &Path, anchor: Anchor, path: &str) -> Reply<()> {
         let target = physical_key(resolve(anchor, path, folder).ok_or("Unsafe save location")?);
         if self
-            .0
+            .paths
             .iter()
             .any(|other| ci_is_under(&target, other) || ci_is_under(other, &target))
         {

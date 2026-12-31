@@ -29,9 +29,9 @@ fn progress(chapter: u32) -> PortableRegTree {
     )])
 }
 
-// spec: HOST-SAVE-13, HOST-SAVE-15
+// spec: HOST-SAVE-13, HOST-SAVE-7, HOST-SAVE-8
 #[test]
-fn remote_save_requires_confirmation_before_native_files_and_registry_round_trip() {
+fn matched_save_tracks_native_files_and_registry_and_backs_up_first_overwrite() {
     let remote = MemorySyncTransport::new();
     let phone = TestDevice::new("Phone", "phone", Some("v765"), b"test edition", 932);
     let pc = TestDevice::new("Windows", "desktop", Some("v765"), b"test edition", 936);
@@ -71,49 +71,20 @@ fn remote_save_requires_confirmation_before_native_files_and_registry_round_trip
     ));
     assert!(pc.read_save("slot.sav").is_none());
     fs::write(&exe, b"test edition").unwrap();
-    let check_blocked = || {
-        let report = sync().unwrap();
-        assert!(matches!(
-            report.outcomes.as_slice(),
-            [SetSyncOutcome::Skipped { reason, .. }] if reason == "save_location_confirmation_required"
-        ));
-        assert!(pc.read_save("slot.sav").is_none());
-    };
-    check_blocked();
-    assert!(pc.read_save("slot.sav").is_none());
-    let mut hints = crate::saves::SaveProfile::default();
-    Permissions::read(native.data, native.game)
-        .unwrap()
-        .show_hints(&mut hints);
-    assert_eq!(hints.candidates[0].path, "savedata");
-    assert_eq!(hints.registry_keys[0].path, key);
-    assert!(!hints.registry_keys[0].enabled);
-    use crate::saves::windows::needs_review;
-    let empty = crate::saves::SaveProfile::default();
-    assert!(needs_review(&empty, &hints));
-    assert!(!needs_review(&hints, &hints));
-    let mut registry_only = hints.clone();
-    registry_only.candidates.clear();
-    assert!(needs_review(&empty, &registry_only));
-    assert!(needs_review(&registry_only, &hints));
-    registry_only.registry_keys[0].enabled = true;
-    assert!(!needs_review(&empty, &registry_only));
-    check_blocked();
-    let mut projected = source.profile.clone();
-    Permissions::read(native.data, native.game)
-        .unwrap()
-        .show_hints(&mut projected);
-    assert!(projected.locations.is_empty());
-    assert_eq!(projected.candidates.len(), 1);
-    assert!(!projected.registry_keys[0].enabled);
-    let mut consent = Permissions::read(native.data, native.game).unwrap();
-    consent.set_file(Anchor::GameDir, "savedata", Some(LocationKind::Directory));
-    consent.write(native.data, native.game).unwrap();
-    check_blocked();
+    pc.write_save("slot.sav", b"untracked");
     let selected = std::slice::from_ref(&key);
-    assert!(native.export_trees(selected).is_err());
-    consent.set_registry(&key, true).unwrap();
-    consent.write(native.data, native.game).unwrap();
+    // Ignoring just one file vetoes the entire install, including registry changes.
+    profile.profile.ignored.push(crate::saves::IgnoredRule {
+        anchor: Anchor::GameDir,
+        path: "savedata/slot.sav".into(),
+    });
+    crate::saves::save_profile(&pc.data_dir, &pc.game.id, &profile.profile).unwrap();
+    assert!(matches!(sync().unwrap().outcomes.as_slice(),
+        [SetSyncOutcome::Skipped { reason, .. }] if reason.contains("save_location_unavailable")));
+    assert_eq!(pc.read_save("slot.sav").unwrap(), b"untracked");
+    assert!(!crate::saves::windows::registry_exists(&key).unwrap());
+    profile.profile.ignored.clear();
+    crate::saves::save_profile(&pc.data_dir, &pc.game.id, &profile.profile).unwrap();
     let report = sync().unwrap();
     assert!(matches!(
         report.outcomes.as_slice(),
@@ -124,6 +95,23 @@ fn remote_save_requires_confirmation_before_native_files_and_registry_round_trip
     ));
     assert_eq!(pc.read_save("slot.sav").unwrap(), b"first");
     assert_eq!(native.export_trees(selected).unwrap()[&key], progress(1));
+
+    let mut projected = save_sets::load_active_profile(native.data, native.game);
+    Permissions::read(native.data, native.game)
+        .unwrap()
+        .show_hints(&mut projected);
+    assert!(projected.candidates.is_empty());
+    assert!(projected.locations[0].enabled);
+    assert!(projected.registry_keys[0].enabled);
+    assert!(
+        save_sets::list_set_revisions(native.data, &profile.set_id)
+            .iter()
+            .any(|r| r.kind == RevisionKind::PreSync
+                && r.groups
+                    .iter()
+                    .flat_map(|g| &g.files)
+                    .any(|f| f.sha256 == crate::save_archive::sha256_hex(b"untracked")))
+    );
 
     pc.write_save("slot.sav", b"second");
     native

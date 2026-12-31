@@ -1,7 +1,6 @@
 //! Batch recovery applies approved packages directly to games with no local saves, and
 //! keeps packages for games with existing saves as separate inactive sets
 //! unless the player explicitly opts into overwriting with automatic backup.
-//! On Windows, overwrite consent never approves a new external path or registry key.
 use super::*;
 use crate::{library::unlinked::normalized, save_archive::LoadedImportSource, save_sync};
 
@@ -126,22 +125,6 @@ fn preview(data: &Path, games: &[LibraryGame], paths: Vec<PathBuf>) -> Reply<Bat
     Ok(result)
 }
 
-fn approved_destinations(package: &PackageManifest, profile: &SaveProfile) -> bool {
-    package.groups.iter().all(|group| {
-        group.hint.anchor == Anchor::GameDir
-            || profile.locations.iter().any(|loc| {
-                loc.enabled
-                    && loc.anchor == group.hint.anchor
-                    && loc.path.eq_ignore_ascii_case(&group.hint.path)
-            })
-    }) && package.registry_groups.iter().all(|group| {
-        profile
-            .registry_keys
-            .iter()
-            .any(|key| key.enabled && key.path.eq_ignore_ascii_case(&group.hint_key))
-    })
-}
-
 fn can_apply_live(
     game: &LibraryGame,
     loaded: &LoadedImportSource,
@@ -151,11 +134,20 @@ fn can_apply_live(
     let meta = load_existing_active_set_meta(roots.data_dir, &game.id);
     let has_head = meta.as_ref().is_some_and(|m| m.head_rev.is_some());
     let profile = meta.map(|m| m.profile).unwrap_or_default();
-    if cfg!(windows) && !approved_destinations(loaded.package.as_ref().unwrap(), &profile) {
-        return false;
-    }
     if overwrite || has_head {
         return overwrite;
+    }
+    #[cfg(windows)]
+    if windows::native(roots.drive_c)
+        && loaded
+            .package
+            .as_ref()
+            .unwrap()
+            .registry_groups
+            .iter()
+            .any(|g| windows::registry_exists(&g.hint_key).unwrap_or(true))
+    {
+        return false;
     }
     let work_key = crate::metadata::Key::of(game).map(crate::metadata::Key::into_string);
     build_import_plan(
@@ -325,7 +317,7 @@ fn write_package(path: &Path, key: &str, title: &str, anchor: Anchor, location: 
 
 // spec: HOST-SAVE-7 HOST-SAVE-12 HOST-SAVE-13
 #[test]
-fn batch_packages_are_independent_and_stay_inactive() {
+fn batch_packages_apply_once_and_protect_live_saves() {
     let root = std::env::temp_dir().join(new_random_id("batch"));
     let data = root.join("data");
     let folder = root.join("game");
@@ -448,12 +440,9 @@ fn batch_packages_are_independent_and_stay_inactive() {
 // spec: HOST-SAVE-7 HOST-SAVE-13
 #[cfg(windows)]
 #[test]
-fn batch_overwrite_does_not_approve_external_destinations() {
+fn native_batch_tracks_a_new_mapped_folder_and_preserves_existing_data() {
     let root = std::env::temp_dir().join(new_random_id("batch"));
     let data = root.join("data");
-    let drive = root.join("drive");
-    let location = "AppData/Roaming/Studio/Title";
-    let destination = drive.join("users/player").join(location);
     let game = LibraryGame {
         id: "game".into(),
         folder: root.join("game"),
@@ -461,54 +450,37 @@ fn batch_overwrite_does_not_approve_external_destinations() {
         codepage: 932,
         ..Default::default()
     };
-    fs::create_dir_all(&destination).unwrap();
     fs::create_dir_all(&game.folder).unwrap();
-    let roots = build_roots(&data, &drive, &game);
+    fs::write(game.folder.join(&game.exe), b"fixture").unwrap();
+    let roots = build_roots(&data, Path::new(""), &game);
     let item = BatchImportItem {
         path: root.join("external.htsave"),
         game_id: game.id.clone(),
         set_name: None,
     };
+    let location = format!("AppData/Local/{}", new_random_id("HitodeFixture"));
+    let destination = windows::resolve(Anchor::UserProfile, &location, &game.folder).unwrap();
+    assert!(!destination.exists());
     write_package(
         &item.path,
         "manual:1",
         "Title",
         Anchor::UserProfile,
-        location,
+        &location,
     );
+    let import = |overwrite| import_one(&item, &game, &roots, &NoopRegistryIo, overwrite, false);
     let live = destination.join("slot.sav");
-    for overwrite in [false, true] {
-        let (result, applied) =
-            import_one(&item, &game, &roots, &NoopRegistryIo, overwrite, false).unwrap();
-        assert!(!applied && !result.switched && !live.exists());
-        let active = load_existing_active_set_meta(&data, &game.id).unwrap();
-        assert_ne!(result.set_id, active.set_id);
-        assert!(active.profile.locations.is_empty());
-    }
-
-    let mut manifest = package(&item.path, 932).unwrap().package.unwrap();
-    let (_, mut profile, _) = update_set_profile(&data, &game.id, None, None, None, |p| {
-        ensure_groups_in_profile(p, &manifest.groups, 1);
-        true
-    })
-    .unwrap();
-    let (_, applied) = import_one(&item, &game, &roots, &NoopRegistryIo, false, false).unwrap();
+    assert!(import(false).unwrap().1);
+    assert_eq!(fs::read(&live).unwrap(), b"fixture");
+    fs::write(&live, b"existing").unwrap();
+    assert!(!import(false).unwrap().1);
+    assert_eq!(fs::read(&live).unwrap(), b"existing");
+    let (result, applied) = import(true).unwrap();
     assert!(applied);
-    assert_eq!(fs::read(live).unwrap(), b"fixture");
-
-    let key = r"HKCU\Software\Studio\Title";
-    manifest.registry_groups.push(SnapshotRegistryGroup {
-        group_id: "settings".into(),
-        hint_key: key.into(),
-        tree: Default::default(),
-    });
-    assert!(!approved_destinations(&manifest, &profile));
-    ensure_registry_in_profile(&mut profile, std::iter::once(key), 1);
-    assert!(approved_destinations(&manifest, &profile));
-    profile.registry_keys[0].enabled = false;
-    assert!(!approved_destinations(&manifest, &profile));
-    profile.registry_keys[0].enabled = true;
-    profile.locations[0].enabled = false;
-    assert!(!approved_destinations(&manifest, &profile));
+    let backup = load_revision(&data, &result.set_id, &result.backup_rev_id.unwrap()).unwrap();
+    assert_eq!(backup.groups[0].files[0].sha256, sha256_hex(b"existing"));
+    assert_eq!(fs::read(&live).unwrap(), b"fixture");
+    fs::remove_file(live).unwrap();
+    fs::remove_dir(destination).unwrap();
     fs::remove_dir_all(root).unwrap();
 }

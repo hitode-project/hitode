@@ -96,6 +96,20 @@ fn native_redirected_folder_and_invalid_components() {
     ] {
         assert!(beneath(&docs, invalid).is_none(), "{invalid}");
     }
+    for (prefix, id) in [
+        ("AppData/Local", FOLDERID_LocalAppData),
+        ("AppData/Roaming", FOLDERID_RoamingAppData),
+        ("AppData/LocalLow", FOLDERID_LocalAppDataLow),
+        ("Documents", FOLDERID_Documents),
+        ("Public/Documents", FOLDERID_PublicDocuments),
+        ("Saved Games", FOLDERID_SavedGames),
+    ] {
+        let path = format!("{prefix}/HitodeFixture/slot.sav");
+        assert_eq!(
+            resolve(Anchor::UserProfile, &path, &fixture.0),
+            known_folder(&id).map(|dir| dir.join("HitodeFixture/slot.sav"))
+        );
+    }
     assert!(resolve(Anchor::DriveCRoot, "unrelated/file", &fixture.0).is_none());
     assert!(
         resolve(
@@ -109,7 +123,7 @@ fn native_redirected_folder_and_invalid_components() {
 
 // spec: HOST-SAVE-13, HOST-SAVE-8
 #[test]
-fn remote_hint_does_not_grant_access() {
+fn snapshot_reads_cannot_expand_tracking_outside_a_validated_transaction() {
     let fixture = Fixture::new();
     let data = &fixture.0;
     let anchor = Anchor::UserProfile;
