@@ -215,6 +215,14 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 
 > Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run.
 
+### WINE-SYS-20 AMD64 system calls
+
+**Rule**: AMD64 system calls MUST read arguments from and write results to the caller's own memory, at full pointer width and without an i386 machine. A store into a file view MUST reach the file's other views.
+A file call whose status block cannot be written MUST fail with `STATUS_ACCESS_VIOLATION` before it has any effect. A request still pending when its thread ends MUST NOT write to that thread's buffers.
+**Verification**: Test
+
+Most calls have one body for both architectures. It takes the caller's memory and pointer width from `adv_nt::host::Host`.
+
 ## Unix libraries
 
 ### WINE-UNIX-1 Guest ELF libraries

@@ -6,7 +6,8 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use super::*;
-use crate::object::read_u32;
+use crate::host::read_pointer;
+use crate::object::{read_i64, read_u32};
 use crate::protocol::{
     GetFileInfoRequest, GetHandleUnixNameRequest, GetObjectNameRequest, OpenFileObjectRequest,
     SetFdDispInfoRequest, SetFdEofInfoRequest, SetFdNameInfoRequest, SetNamedPipeInfoRequest,
@@ -28,6 +29,7 @@ const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_PIPE_INFORMATION: u32 = 23;
 const FILE_PIPE_LOCAL_INFORMATION: u32 = 24;
 const FILE_MAILSLOT_QUERY_INFORMATION: u32 = 26;
+const FILE_COMPLETION_INFORMATION: u32 = 30;
 const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
 const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
 const FILE_ID_INFORMATION: u32 = 59;
@@ -46,25 +48,18 @@ static START_UMASK: std::sync::LazyLock<libc::mode_t> = std::sync::LazyLock::new
 const BUFFER_OVERFLOW: u32 = 0x8000_0005;
 const INVALID_PARAMETER_3: u32 = 0xc000_00f1;
 
-pub(super) fn read_i64(env: &Env<'_>, address: u32) -> Result<i64, Error> {
-    let mut bytes = [0; 8];
-    env.cpu
-        .read(address, &mut bytes)
-        .map_err(|_| status::ACCESS_VIOLATION)?;
-    Ok(i64::from_le_bytes(bytes))
-}
-
 /// NtQueryInformationFile(handle, *io, *buffer, length, class).
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, io, buffer, length, class] = args else {
         unreachable!()
     };
+    let [handle, length, class] = [handle, length, class].map(|arg| arg as u32);
     status::finish((|| {
-        write_u32(env, io + 4, 0)?;
+        write_information(env, io, 0)?;
         let result = query_in(env, handle, buffer, length, class);
         match result {
             Ok((status, size)) => {
-                write_u32(env, io + 4, size)?;
+                write_information(env, io, size)?;
                 write_u32(env, io, status)?;
                 status::check(status)
             }
@@ -78,9 +73,9 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 fn query_server(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     handle: u32,
-    buffer: u32,
+    buffer: u64,
     length: u32,
     class: u32,
 ) -> Result<(u32, u32), Error> {
@@ -96,9 +91,9 @@ fn query_server(
 }
 
 fn query_in(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     handle: u32,
-    buffer: u32,
+    buffer: u64,
     length: u32,
     class: u32,
 ) -> Result<(u32, u32), Error> {
@@ -163,9 +158,7 @@ fn query_in(
     }
     let mut storage = [0u8; 104];
     let bytes = &mut storage[..size as usize];
-    env.cpu
-        .read(buffer, bytes)
-        .map_err(|_| status::ACCESS_VIOLATION)?;
+    env.load(buffer, bytes)?;
     if let Some(standard) = fd.state.as_ref().and_then(|file| file.immutable)
         && matches!(
             class,
@@ -349,7 +342,7 @@ fn query_in(
     Ok((status::SUCCESS, size))
 }
 
-fn volume_serial(env: &mut Env<'_>) -> Result<u64, Error> {
+fn volume_serial(env: &mut impl Caller) -> Result<u64, Error> {
     let name: Vec<u8> = r"\Device\MountPointManager"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -373,9 +366,9 @@ fn volume_serial(env: &mut Env<'_>) -> Result<u64, Error> {
 }
 
 fn name_info(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     handle: u32,
-    buffer: u32,
+    buffer: u64,
     length: u32,
 ) -> Result<(u32, u32), Error> {
     let mut capacity = 1024;
@@ -432,7 +425,7 @@ fn name_info(
     ))
 }
 
-pub(crate) fn unix_name(env: &mut Env<'_>, handle: u32) -> Result<PathBuf, Error> {
+pub(crate) fn unix_name(env: &mut impl Caller, handle: u32) -> Result<PathBuf, Error> {
     let mut capacity = 1024;
     loop {
         let mut request = GetHandleUnixNameRequest {
@@ -467,7 +460,7 @@ fn mode_with(metadata: &std::fs::Metadata, attr: u32) -> u32 {
 
 /// Whether FILE_BASIC_INFORMATION at `buffer` changes the host file's time or
 /// mode.
-fn changes_attributes(env: &mut Env<'_>, handle: u32, buffer: u32) -> bool {
+fn changes_attributes(env: &mut impl Host, handle: u32, buffer: u64) -> bool {
     let (Ok(written), Ok(attr)) = (read_i64(env, buffer + 16), read_u32(env, buffer + 32)) else {
         return false;
     };
@@ -483,10 +476,11 @@ fn changes_attributes(env: &mut Env<'_>, handle: u32, buffer: u32) -> bool {
 }
 
 /// NtSetInformationFile(handle, *io, *buffer, length, class).
-pub fn set(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, io, buffer, length, class] = args else {
         unreachable!()
     };
+    let [handle, length, class] = [handle, length, class].map(|arg| arg as u32);
     // Cutting a file to nothing needs none of its bytes; any other size does.
     // A renamed file, or one with another time or mode, is the player's own from
     // then on.
@@ -500,7 +494,8 @@ pub fn set(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     if changes
         && let Ok(fd) = server::handle_fd(env, handle)
-        && let Some(outcome) = network::guest::before_change(env, fd.fd, args, set)
+        && let Some(outcome) =
+            network::guest::before_change(env, fd.fd, args, |env, args| set(env, args))
     {
         return outcome;
     }
@@ -512,23 +507,25 @@ pub fn set(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             Err(Error::Unsupported(_)) => return result,
         };
         write_u32(env, io, status)?;
-        write_u32(env, io + 4, 0)?;
+        write_information(env, io, 0)?;
         result
     })())
 }
 
 fn set_in(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     handle: u32,
-    buffer: u32,
+    buffer: u64,
     length: u32,
     class: u32,
 ) -> Result<(), Error> {
     let size = match class {
         FILE_BASIC_INFORMATION => 40,
-        FILE_POSITION_INFORMATION | FILE_END_OF_FILE_INFORMATION | FILE_PIPE_INFORMATION | 30 => 8,
+        FILE_POSITION_INFORMATION | FILE_END_OF_FILE_INFORMATION | FILE_PIPE_INFORMATION => 8,
+        FILE_COMPLETION_INFORMATION => 2 * env.pointer() as u32,
         FILE_DISPOSITION_INFORMATION => 1,
         FILE_DISPOSITION_INFORMATION_EX => 4,
+        FILE_RENAME_INFORMATION if env.is_64() => 24,
         FILE_RENAME_INFORMATION => 16,
         _ => {
             return Err(Error::Unsupported(format!(
@@ -537,11 +534,14 @@ fn set_in(
         }
     };
     if length < size {
+        if class == FILE_RENAME_INFORMATION && env.is_64() {
+            return Err(status::INFO_LENGTH_MISMATCH.into());
+        }
         return Err(INVALID_PARAMETER_3.into());
     }
     if !matches!(
         class,
-        FILE_POSITION_INFORMATION | FILE_PIPE_INFORMATION | 30
+        FILE_POSITION_INFORMATION | FILE_PIPE_INFORMATION | FILE_COMPLETION_INFORMATION
     ) {
         let fd = server::handle_fd(env, handle)?;
         if volume::mounts(env).info(fd.fd).is_some() {
@@ -563,11 +563,11 @@ fn set_in(
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
             status::check(reply.header.error)?;
         }
-        30 => {
+        FILE_COMPLETION_INFORMATION => {
             let mut request = crate::protocol::SetCompletionInfoRequest {
                 handle,
                 chandle: read_u32(env, buffer)?,
-                ckey: u64::from(read_u32(env, buffer + 4)?),
+                ckey: read_pointer(env, buffer + env.pointer())?,
                 ..Default::default()
             };
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
@@ -623,9 +623,7 @@ fn set_in(
         FILE_DISPOSITION_INFORMATION | FILE_DISPOSITION_INFORMATION_EX => {
             let flags = if class == FILE_DISPOSITION_INFORMATION {
                 let mut byte = [0];
-                env.cpu
-                    .read(buffer, &mut byte)
-                    .map_err(|_| status::ACCESS_VIOLATION)?;
+                env.load(buffer, &mut byte)?;
                 u32::from(byte[0] != 0)
             } else {
                 read_u32(env, buffer)?
@@ -694,12 +692,20 @@ fn set_in(
         }
         FILE_RENAME_INFORMATION => {
             let flags = read_u32(env, buffer)? & 0xff;
-            let rootdir = read_u32(env, buffer + 4)?;
-            let name_len = read_u32(env, buffer + 8)?;
+            // The root handle is aligned, then the length and the name follow.
+            let root = buffer + env.pointer();
+            let rootdir = read_u32(env, root)?;
+            let name_len = read_u32(env, root + env.pointer())?;
+            let name_at = root + env.pointer() + 4;
+            if env.is_64()
+                && (name_len == 0
+                    || !name_len.is_multiple_of(2)
+                    || name_len > length - (name_at - buffer) as u32)
+            {
+                return Err(status::INVALID_PARAMETER.into());
+            }
             let mut name = vec![0; name_len as usize];
-            env.cpu
-                .read(buffer + 12, &mut name)
-                .map_err(|_| status::ACCESS_VIOLATION)?;
+            env.load(name_at, &mut name)?;
             let units: Vec<_> = name
                 .as_chunks::<2>()
                 .0
@@ -748,7 +754,7 @@ fn set_in(
     Ok(())
 }
 
-fn lookup_rename(env: &mut Env<'_>, name: &[u16]) -> Result<PathBuf, Error> {
+fn lookup_rename(env: &mut impl Caller, name: &[u16]) -> Result<PathBuf, Error> {
     let lookup = super::lookup_name(env, name)?;
     if let Lookup::Found(host) | Lookup::Missing(host) = &lookup
         && volume::mounts(env).read_only(host)

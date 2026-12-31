@@ -11,6 +11,7 @@
 use adv_cpu::backend::GuestExt;
 use adv_machine::{CtxId, Env, Outcome};
 
+use crate::host::{Caller, Reply};
 use crate::object::{Attributes, read_u32, write_bytes, write_u32};
 use crate::process;
 use crate::protocol::{
@@ -183,7 +184,7 @@ fn update_attribute_list(env: &mut Env<'_>, list: u32, tid: u32, teb: u32) -> Re
 }
 
 /// The context of the thread `handle` names, if it is one of ours.
-pub(crate) fn context_of(env: &mut Env<'_>, handle: u32) -> Result<Option<CtxId>, Error> {
+pub(crate) fn context_of(env: &mut impl Caller, handle: u32) -> Result<Option<CtxId>, Error> {
     let mut request = GetThreadInfoRequest {
         handle,
         ..Default::default()
@@ -297,9 +298,13 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     Outcome::ExitThread(exit_code)
 }
 
-pub(crate) fn context_target(env: &mut Env<'_>, thread: u32, access: u32) -> Result<CtxId, Error> {
+pub(crate) fn context_target(
+    env: &mut impl Caller,
+    thread: u32,
+    access: u32,
+) -> Result<CtxId, Error> {
     let target = if thread == CURRENT_THREAD {
-        Some(env.context)
+        Some(env.context())
     } else {
         let mut info = GetObjectInfoRequest {
             handle: thread,
@@ -510,16 +515,16 @@ pub fn not_implemented(_: &mut Env<'_>, _: &[u32]) -> Outcome {
 }
 
 /// The owner runs a context on its lowest allowed virtual processor.
-pub fn processor_number(env: &mut Env<'_>, _: &[u32]) -> Outcome {
+pub fn processor_number<H: Caller>(env: &mut H, _: &[u64]) -> Reply<H> {
     let mut request = GetThreadInfoRequest {
         handle: CURRENT_THREAD,
         ..Default::default()
     };
     match server::request(env, &mut request, &[], &mut []) {
         Ok((reply, _)) if reply.header.error == 0 => {
-            Outcome::Return((reply.affinity as u32 & adv_cpu::PROCESSOR_MASK).trailing_zeros())
+            status::done((reply.affinity as u32 & adv_cpu::PROCESSOR_MASK).trailing_zeros())
         }
-        Ok((reply, _)) => Outcome::Return(reply.header.error),
+        Ok((reply, _)) => status::done(reply.header.error),
         Err(error) => status::finish(Err(error)),
     }
 }

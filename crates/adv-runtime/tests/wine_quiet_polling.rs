@@ -137,7 +137,7 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
                     .visit_context(None, |env| {
                         let handle = fields[if source == 3 { 1 } else { 3 }];
                         assert!(matches!(
-                            adv_nt::sync::set_event(env, &[handle, 0]),
+                            adv_nt::sync::set_event(env, &[handle.into(), 0]),
                             Outcome::Return(0)
                         ));
                     })

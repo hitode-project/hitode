@@ -2,6 +2,7 @@
 //! only after this host call returns its execution lease.
 use crate::{
     file,
+    host::Caller,
     object::{Attributes, read_u32, write_bytes, write_u32},
     protocol, section, server,
     status::{self, Error},
@@ -112,7 +113,7 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })
 }
 
-pub(crate) fn check_startup(env: &mut Env<'_>, info: u32, code: u32) -> Result<(), Error> {
+pub(crate) fn check_startup(env: &mut impl Caller, info: u32, code: u32) -> Result<(), Error> {
     status::check(code)?;
     let mut request = protocol::GetNewProcessInfoRequest {
         info,
@@ -291,7 +292,7 @@ fn launch(
 }
 
 pub(crate) fn inspect(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     image: &mut String,
 ) -> Result<[u8; section::PE_IMAGE_INFO_SIZE], Error> {
     if !image.starts_with(r"\??\") {
@@ -313,7 +314,7 @@ pub(crate) fn inspect(
     let machine = section::ImageInfo::parse(&pe_info).machine;
     match machine {
         server::MACHINE_I386 => (),
-        section::MACHINE_AMD64 if env.ext.get::<Children>().amd64 => (),
+        section::MACHINE_AMD64 if env.ext().get::<Children>().amd64 => (),
         section::MACHINE_AMD64 => return Err(status::INVALID_IMAGE_WIN_64.into()),
         _ => return Err(status::INVALID_IMAGE_FORMAT.into()),
     }
@@ -334,7 +335,7 @@ pub(crate) struct Launch {
 }
 
 pub(crate) fn start(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     image: String,
     pe_info: [u8; section::PE_IMAGE_INFO_SIZE],
     request: &Launch,
@@ -398,7 +399,7 @@ pub(crate) fn start(
                 }
             }
         })?;
-    let children = env.ext.get_mut::<Children>();
+    let children = env.ext_mut().get_mut::<Children>();
     children.live.set(children.live.get() + 1);
     children.total.set(children.total.get() + 1);
     children.pending.push(Child {

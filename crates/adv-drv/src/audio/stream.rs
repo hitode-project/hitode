@@ -361,8 +361,7 @@ pub(super) fn timer(env: &mut ServiceEnv<'_>, id: u32, next: Option<u64>) -> Ser
         let event = stream.event;
         env.ext.get_mut::<Streams>().streams.insert(id, stream);
         if event != 0 {
-            adv_nt::sync::set_event_service(env, event)
-                .map_err(|_| "timer event failed".to_string())?;
+            adv_nt::sync::signal(env, event, 1).map_err(|_| "timer event failed".to_string())?;
         }
         let now = env.services.clock.now_us();
         let target = next.unwrap_or(now).max(now.saturating_sub(period / 2));
@@ -399,7 +398,7 @@ pub(super) fn release(env: &mut ServiceEnv<'_>, args: u64) -> ServiceOutcome {
     let finish = move |env: &mut ServiceEnv<'_>, id: u32, thread: u32| -> ServiceOutcome {
         let result = (|| {
             if thread != 0 {
-                adv_nt::server::close_service(env, thread).map_err(|e| format!("{e:?}"))?;
+                adv_nt::server::close(env, thread).map_err(|e| format!("{e:?}"))?;
             }
             let stream = env
                 .ext

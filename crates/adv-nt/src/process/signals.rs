@@ -1,4 +1,5 @@
 //! Wine's wait_suspend and abort_thread at machine scheduling boundaries.
+use crate::host::Caller;
 use crate::{
     context, protocol, server,
     status::{self, Error},
@@ -27,9 +28,9 @@ pub(crate) fn queue(env: &mut Env<'_>, id: CtxId) {
     env.sys.suspend_context(id);
 }
 
-pub(crate) fn forget(env: &mut Env<'_>, id: CtxId) {
-    env.ext.get_or_default::<Signals>().0.remove(&id);
-    env.ext
+pub(crate) fn forget(env: &mut impl Caller, id: CtxId) {
+    env.ext_mut().get_or_default::<Signals>().0.remove(&id);
+    env.ext_mut()
         .get_or_default::<Pending>()
         .0
         .retain(|&context| context != id);
@@ -172,7 +173,7 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
         let (reply, size) = server::request(env, &mut request, &[&result, data], &mut reply_data)?;
         suspended.sent = true;
         if reply.header.error == 0x100 {
-            result = crate::apc::invoke(env, &reply_data[..64], false)?;
+            result = crate::apc::serve(env, reply_data[..64].try_into().unwrap())?;
             previous = reply.apc_handle;
             continue;
         }

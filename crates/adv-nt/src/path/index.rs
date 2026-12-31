@@ -418,7 +418,13 @@ mod tests {
                 assert!(matches!(
                     file::set(
                         env,
-                        &[handle, 0x10800, 0x10000, (12 + units.len() * 2) as u32, 10]
+                        &[
+                            handle.into(),
+                            0x10800,
+                            0x10000,
+                            (12 + units.len() * 2) as u64,
+                            10
+                        ]
                     ),
                     Outcome::Return(0)
                 ));

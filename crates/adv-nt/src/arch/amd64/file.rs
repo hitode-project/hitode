@@ -21,21 +21,6 @@ pub(crate) struct FileWrite {
     pub bytes: Vec<u8>,
 }
 
-pub(super) fn sync_write(
-    env: &mut Env<'_>,
-    process: &mut Process64,
-    mem: &mut SparseMemory,
-) -> Result<(), Status> {
-    if let Some(write) = env
-        .ext
-        .try_get_mut::<Option<FileWrite>>()
-        .and_then(Option::take)
-    {
-        process.update_views(mem, write.id, write.offset, &write.bytes)?;
-    }
-    Ok(())
-}
-
 pub struct Request {
     descriptor: File,
     offset: Option<i64>,
@@ -142,7 +127,7 @@ impl Completion {
 }
 
 pub(super) fn prepare(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     machine: &mut Machine64,
     process: &mut Process64,
     name: &str,
@@ -263,7 +248,7 @@ pub(super) fn prepare(
     }))))
 }
 
-fn retain(env: &mut Env<'_>, handle: u32) -> Result<u32, Error> {
+fn retain(env: &mut NtCtx<'_>, handle: u32) -> Result<u32, Error> {
     let reply = env.request(&mut crate::protocol::DupHandleRequest {
         src_process: u32::MAX,
         src_handle: handle,
@@ -336,16 +321,16 @@ impl Request {
 }
 
 impl Target {
-    fn close(&mut self, env: &mut Env<'_>) {
+    fn close(&mut self, env: &mut NtCtx<'_>) {
         for handle in [&mut self.handle, &mut self.event] {
             if *handle != 0 {
-                let _ = crate::object::close(env, &[std::mem::take(handle)]);
+                let _ = crate::object::close_handle(env, std::mem::take(handle));
             }
         }
     }
     pub fn finish(
         mut self,
-        env: &mut Env<'_>,
+        env: &mut NtCtx<'_>,
         mem: &mut SparseMemory,
         process: &mut Process64,
         result: Completion,
@@ -358,7 +343,7 @@ impl Target {
     // but neither the old IOSB nor its event belongs to a live request now.
     pub fn finish_detached(
         mut self,
-        env: &mut Env<'_>,
+        env: &mut NtCtx<'_>,
         mem: &mut SparseMemory,
         process: &mut Process64,
         result: Completion,
@@ -373,7 +358,7 @@ impl Target {
     }
     fn written(
         &self,
-        env: &mut Env<'_>,
+        env: &mut NtCtx<'_>,
         mem: &mut SparseMemory,
         process: &mut Process64,
         result: &Completion,
@@ -398,7 +383,7 @@ impl Target {
     }
     fn publish(
         &self,
-        env: &mut Env<'_>,
+        env: &mut NtCtx<'_>,
         mem: &mut SparseMemory,
         process: &mut Process64,
         result: Completion,

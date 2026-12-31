@@ -4,8 +4,9 @@
 use adv_cpu::PROCESSOR_MASK;
 use adv_machine::{Env, Outcome};
 
+use crate::host::{Caller, Host, Reply};
 use crate::memory::CURRENT_PROCESS;
-use crate::object::{read_u32, write_bytes, write_u32};
+use crate::object::{read_u32, write_bytes, write_handle, write_u32};
 use crate::protocol::{GetNextThreadRequest, GetProcessInfoRequest, GetThreadInfoRequest};
 use crate::section::{IMAGE_INFORMATION_SIZE, PE_IMAGE_INFO_SIZE, image_information};
 use crate::server;
@@ -63,6 +64,12 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[process, class, info, size, result_size] = args else {
         unreachable!()
     };
+    if PLAIN_PROCESS_CLASSES.contains(&class) {
+        return query_process_plain(
+            env,
+            &[process, class, info, size, result_size].map(u64::from),
+        );
+    }
     status::finish((|| {
         if matches!(class, 27 | 43) {
             let mut bytes = vec![0; size.saturating_sub(10) as usize];
@@ -125,52 +132,11 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             return Ok(());
         }
-        if class == 18 {
-            if result_size != 0 {
-                write_u32(env, result_size, 2)?;
-            }
-            if size != 2 {
-                return Err(status::INFO_LENGTH_MISMATCH.into());
-            }
-            if info == 0 {
-                return Err(status::ACCESS_VIOLATION.into());
-            }
-            let mut request = GetProcessInfoRequest {
-                handle: process,
-                ..Default::default()
-            };
-            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-            status::check(reply.header.error)?;
-            write_bytes(env, info, &[0, reply.priority as u8])?;
-            return Ok(());
-        }
-        if class == PROCESS_SESSION_INFORMATION {
-            if result_size != 0 {
-                write_u32(env, result_size, 4)?;
-            }
-            if size != 4 {
-                return Err(status::INFO_LENGTH_MISMATCH.into());
-            }
-            let mut request = GetProcessInfoRequest {
-                handle: process,
-                ..Default::default()
-            };
-            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-            status::check(reply.header.error)?;
-            write_u32(env, info, reply.session_id)?;
-            return Ok(());
-        }
         if class == u32::MAX {
             return Err(status::INVALID_INFO_CLASS.into());
         }
-        if matches!(class, 0 | 2 | 4) {
-            let length = if class == 0 {
-                24
-            } else if class == 2 {
-                48
-            } else {
-                32
-            };
+        if matches!(class, 0 | 2) {
+            let length = if class == 0 { 24 } else { 48 };
             if result_size != 0 {
                 write_u32(env, result_size, length)?;
             }
@@ -205,9 +171,6 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 {
                     bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
                 }
-            } else if class == 4 {
-                bytes[..8].copy_from_slice(&reply.start_time.to_le_bytes());
-                bytes[8..16].copy_from_slice(&reply.end_time.to_le_bytes());
             }
             write_bytes(env, info, &bytes)?;
             if size > length {
@@ -215,7 +178,7 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             return Ok(());
         }
-        if matches!(class, 7 | 12 | 21 | 22 | 26 | 31 | 34) && size != 4 {
+        if matches!(class, 7 | 21 | 26) && size != 4 {
             return Err(status::INFO_LENGTH_MISMATCH.into());
         }
         if class != PROCESS_WOW64_INFORMATION {
@@ -279,47 +242,6 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                     .to_le_bytes()
                     .to_vec()
             }
-            34 => {
-                let value = match env.ext.try_get::<ExecuteFlags>() {
-                    Some(flags) => flags.0,
-                    None => {
-                        if env
-                            .ext
-                            .get_or_default::<crate::memory::Memory>()
-                            .execute_readable
-                        {
-                            2u32
-                        } else {
-                            1u32
-                        }
-                    }
-                };
-                value.to_le_bytes().to_vec()
-            }
-            22 => {
-                let mut request = GetProcessInfoRequest {
-                    handle: process,
-                    ..Default::default()
-                };
-                let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-                status::check(reply.header.error)?;
-                u32::from(reply.disable_boost).to_le_bytes().to_vec()
-            }
-            31 => {
-                let mut request = crate::protocol::GetProcessDebugInfoRequest {
-                    handle: process,
-                    ..Default::default()
-                };
-                let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-                if reply.header.error != 0xc000_0353 {
-                    status::check(reply.header.error)?;
-                }
-                (reply.debug_children as u32).to_le_bytes().to_vec()
-            }
-            PROCESS_DEFAULT_HARD_ERROR_MODE => {
-                let mode = env.ext.try_get::<ErrorMode>().map_or(0, |mode| mode.0);
-                mode.to_le_bytes().to_vec()
-            }
             PROCESS_IMAGE_INFORMATION => {
                 if size as usize != IMAGE_INFORMATION_SIZE {
                     return Err(status::INFO_LENGTH_MISMATCH.into());
@@ -350,6 +272,133 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })())
 }
 
+/// The process classes whose layout both architectures share.
+const PLAIN_PROCESS_CLASSES: [u32; 7] = [4, PROCESS_DEFAULT_HARD_ERROR_MODE, 18, 22, 24, 31, 34];
+
+/// NtQueryInformationProcess for [`PLAIN_PROCESS_CLASSES`].
+pub(crate) fn query_process_plain<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let &[process, class, info, size, result_size] = args else {
+        unreachable!()
+    };
+    let [process, class, size] = [process, class, size].map(|arg| arg as u32);
+    status::finish((|| {
+        if class == 18 {
+            if result_size != 0 {
+                write_u32(env, result_size, 2)?;
+            }
+            if size != 2 {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            if info == 0 {
+                return Err(status::ACCESS_VIOLATION.into());
+            }
+            let mut request = GetProcessInfoRequest {
+                handle: process,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)?;
+            write_bytes(env, info, &[0, reply.priority as u8])?;
+            return Ok(());
+        }
+        if class == PROCESS_SESSION_INFORMATION {
+            if result_size != 0 {
+                write_u32(env, result_size, 4)?;
+            }
+            if size != 4 {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            let mut request = GetProcessInfoRequest {
+                handle: process,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)?;
+            write_u32(env, info, reply.session_id)?;
+            return Ok(());
+        }
+        if class == 4 {
+            const LENGTH: u32 = 32;
+            if result_size != 0 {
+                write_u32(env, result_size, LENGTH)?;
+            }
+            if size < LENGTH {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            if info == 0 {
+                return Err(status::ACCESS_VIOLATION.into());
+            }
+            let mut request = GetProcessInfoRequest {
+                handle: process,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            let result = status::check(reply.header.error);
+            if result.is_err() && size > LENGTH {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            result?;
+            let mut bytes = [0; LENGTH as usize];
+            bytes[..8].copy_from_slice(&reply.start_time.to_le_bytes());
+            bytes[8..16].copy_from_slice(&reply.end_time.to_le_bytes());
+            write_bytes(env, info, &bytes)?;
+            if size > LENGTH {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            return Ok(());
+        }
+        if size != 4 {
+            return Err(status::INFO_LENGTH_MISMATCH.into());
+        }
+        current_process(env, process)?;
+        let value = match class {
+            34 => match env.ext().try_get::<ExecuteFlags>() {
+                Some(flags) => flags.0,
+                None => {
+                    if env
+                        .ext_mut()
+                        .get_or_default::<crate::memory::Memory>()
+                        .execute_readable
+                    {
+                        2u32
+                    } else {
+                        1u32
+                    }
+                }
+            },
+            22 => {
+                let mut request = GetProcessInfoRequest {
+                    handle: process,
+                    ..Default::default()
+                };
+                let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+                status::check(reply.header.error)?;
+                u32::from(reply.disable_boost)
+            }
+            31 => {
+                let mut request = crate::protocol::GetProcessDebugInfoRequest {
+                    handle: process,
+                    ..Default::default()
+                };
+                let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+                if reply.header.error != 0xc000_0353 {
+                    status::check(reply.header.error)?;
+                }
+                reply.debug_children as u32
+            }
+            PROCESS_DEFAULT_HARD_ERROR_MODE => {
+                env.ext().try_get::<ErrorMode>().map_or(0, |mode| mode.0)
+            }
+            _ => return Err(status::INVALID_INFO_CLASS.into()),
+        };
+        write_u32(env, info, value)?;
+        if result_size != 0 {
+            write_u32(env, result_size, 4)?;
+        }
+        Ok(())
+    })())
+}
+
 /// The process's hard error mode, which Wine's ntdll.so keeps in a global.
 struct ErrorMode(u32);
 
@@ -358,6 +407,9 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[process, class, info, size] = args else {
         unreachable!()
     };
+    if matches!(class, 12 | 18 | 22) {
+        return set_process_plain(env, &[process, class, info, size].map(u64::from));
+    }
     status::finish((|| match class {
         PROCESS_ACCESS_TOKEN => {
             if size != 8 {
@@ -369,23 +421,6 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 handle: process,
                 token,
                 mask: 0x10,
-                ..Default::default()
-            };
-            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-            status::check(reply.header.error)
-        }
-        18 => {
-            if size != 2 {
-                return Err(status::INVALID_PARAMETER.into());
-            }
-            let mut bytes = [0; 2];
-            env.cpu
-                .read(info, &mut bytes)
-                .map_err(|_| status::ACCESS_VIOLATION)?;
-            let mut request = crate::protocol::SetProcessInfoRequest {
-                handle: process,
-                priority: i32::from(bytes[1]),
-                mask: 1,
                 ..Default::default()
             };
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
@@ -408,27 +443,6 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             crate::memory::set_execute(env, flags & 2 != 0)?;
             env.ext.insert(ExecuteFlags(flags));
-            Ok(())
-        }
-        22 => {
-            if size != 4 {
-                return Err(status::INVALID_PARAMETER.into());
-            }
-            let mut request = crate::protocol::SetProcessInfoRequest {
-                handle: process,
-                disable_boost: crate::object::read_u32(env, info)? as i32,
-                mask: 4,
-                ..Default::default()
-            };
-            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-            status::check(reply.header.error)
-        }
-        PROCESS_DEFAULT_HARD_ERROR_MODE => {
-            if size != 4 {
-                return Err(status::INVALID_PARAMETER.into());
-            }
-            let mode = crate::object::read_u32(env, info)?;
-            env.ext.insert(ErrorMode(mode));
             Ok(())
         }
         PROCESS_TLS_INFORMATION => set_process_tls(env, process, info, size),
@@ -471,6 +485,53 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         class => Err(Error::Unsupported(format!(
             "setting process information class {class}"
         ))),
+    })())
+}
+
+/// NtSetInformationProcess for the classes both architectures share.
+pub(crate) fn set_process_plain<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let &[process, class, info, size] = args else {
+        unreachable!()
+    };
+    let [process, class, size] = [process, class, size].map(|arg| arg as u32);
+    status::finish((|| match class {
+        18 => {
+            if size != 2 {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            let mut bytes = [0; 2];
+            env.load(info, &mut bytes)?;
+            let mut request = crate::protocol::SetProcessInfoRequest {
+                handle: process,
+                priority: i32::from(bytes[1]),
+                mask: 1,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)
+        }
+        22 => {
+            if size != 4 {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            let mut request = crate::protocol::SetProcessInfoRequest {
+                handle: process,
+                disable_boost: crate::object::read_u32(env, info)? as i32,
+                mask: 4,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)
+        }
+        PROCESS_DEFAULT_HARD_ERROR_MODE => {
+            if size != 4 {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            let mode = crate::object::read_u32(env, info)?;
+            env.ext_mut().insert(ErrorMode(mode));
+            Ok(())
+        }
+        _ => Err(status::INVALID_INFO_CLASS.into()),
     })())
 }
 
@@ -576,6 +637,12 @@ pub fn query_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, class, info, size, result_size] = args else {
         unreachable!()
     };
+    if matches!(class, 1 | 12 | 14 | 16 | 17) {
+        return query_thread_plain(
+            env,
+            &[thread, class, info, size, result_size].map(u64::from),
+        );
+    }
     status::finish((|| {
         if class == 30 {
             let mut request = GetThreadInfoRequest {
@@ -659,7 +726,93 @@ pub fn query_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             return Ok(());
         }
-        if matches!(class, 9 | 14 | 16 | 17) {
+        if class == 9 {
+            let mut request = GetThreadInfoRequest {
+                handle: thread,
+                access: 0x40,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)?;
+            let count = size.min(4);
+            if info != 0 {
+                let entry = (reply.entry_point as u32).to_le_bytes();
+                write_bytes(env, info, &entry[..count as usize])?;
+            }
+            if result_size != 0 {
+                write_u32(env, result_size, count)?;
+            }
+            return Ok(());
+        }
+        match class {
+            7 | 8 | 10 | 11 | 15 => return Err(status::NOT_IMPLEMENTED.into()),
+            13 => return Err(status::INVALID_INFO_CLASS.into()),
+            THREAD_PRIORITY | THREAD_BASE_PRIORITY | THREAD_IMPERSONATION_TOKEN => {
+                return Err(status::NOT_IMPLEMENTED.into());
+            }
+            THREAD_BASIC_INFORMATION | THREAD_AFFINITY_MASK => {}
+            class => {
+                return Err(Error::Unsupported(format!(
+                    "thread information class {class}"
+                )));
+            }
+        }
+        let mut request = GetThreadInfoRequest {
+            handle: thread,
+            access: if class == THREAD_AFFINITY_MASK {
+                0x40
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+        status::check(reply.header.error)?;
+        if class == THREAD_AFFINITY_MASK {
+            let affinity = reply.affinity as u32 & PROCESSOR_MASK;
+            let count = size.min(4);
+            if info != 0 {
+                write_bytes(env, info, &affinity.to_le_bytes()[..count as usize])?;
+            }
+            if result_size != 0 {
+                write_u32(env, result_size, count)?;
+            }
+            return Ok(());
+        }
+        // ExitStatus, TebBaseAddress, ClientId, AffinityMask, Priority and
+        // BasePriority.
+        let fields = [
+            reply.exit_code as u32,
+            reply.teb as u32,
+            reply.pid,
+            reply.tid,
+            reply.affinity as u32 & PROCESSOR_MASK,
+            reply.priority as u32,
+            reply.base_priority as u32,
+        ];
+        let bytes: Vec<u8> = fields
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        let count = (size as usize).min(THREAD_BASIC_INFORMATION_SIZE);
+        if info != 0 {
+            write_bytes(env, info, &bytes[..count])?;
+        }
+        if result_size != 0 {
+            write_u32(env, result_size, count as u32)?;
+        }
+        Ok(())
+    })())
+}
+
+/// NtQueryInformationThread for the classes both architectures share.
+pub(crate) fn query_thread_plain<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let &[thread, class, info, size, result_size] = args else {
+        unreachable!()
+    };
+    let [thread, class, size] = [thread, class, size].map(|arg| arg as u32);
+    status::finish((|| {
+        if matches!(class, 14 | 16 | 17) {
             if class == 14 && size != 4 || class == 16 && size != 4 || class == 17 && size != 1 {
                 return Err(status::INFO_LENGTH_MISMATCH.into());
             }
@@ -671,13 +824,12 @@ pub fn query_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             } else {
                 let mut request = GetThreadInfoRequest {
                     handle: thread,
-                    access: if class == 9 || class == 17 { 0x40 } else { 0 },
+                    access: if class == 17 { 0x40 } else { 0 },
                     ..Default::default()
                 };
                 let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
                 status::check(reply.header.error)?;
                 let value = match class {
-                    9 => reply.entry_point as u32,
                     14 => u32::from(reply.flags & 8 != 0),
                     _ => u32::from(reply.flags & 1 != 0),
                 };
@@ -711,83 +863,34 @@ pub fn query_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             return Ok(());
         }
-        match class {
-            7 | 8 | 10 | 11 | 15 => return Err(status::NOT_IMPLEMENTED.into()),
-            13 => return Err(status::INVALID_INFO_CLASS.into()),
-            THREAD_PRIORITY | THREAD_BASE_PRIORITY | THREAD_IMPERSONATION_TOKEN => {
-                return Err(status::NOT_IMPLEMENTED.into());
-            }
-            THREAD_BASIC_INFORMATION | THREAD_AFFINITY_MASK | THREAD_AM_I_LAST_THREAD => {}
-            class => {
-                return Err(Error::Unsupported(format!(
-                    "thread information class {class}"
-                )));
-            }
+        if class != THREAD_AM_I_LAST_THREAD {
+            return Err(status::INVALID_INFO_CLASS.into());
         }
         let mut request = GetThreadInfoRequest {
             handle: thread,
-            access: if class == THREAD_AFFINITY_MASK {
-                0x40
-            } else {
-                0
-            },
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)?;
-        if class == THREAD_AFFINITY_MASK {
-            let affinity = reply.affinity as u32 & PROCESSOR_MASK;
-            let count = size.min(4);
-            if info != 0 {
-                write_bytes(env, info, &affinity.to_le_bytes()[..count as usize])?;
-            }
-            if result_size != 0 {
-                write_u32(env, result_size, count)?;
-            }
-            return Ok(());
+        if size != 4 {
+            return Err(status::INFO_LENGTH_MISMATCH.into());
         }
-        if class == THREAD_AM_I_LAST_THREAD {
-            if size != 4 {
-                return Err(status::INFO_LENGTH_MISMATCH.into());
-            }
-            let last = u32::from(reply.flags & GET_THREAD_INFO_FLAG_LAST != 0);
-            write_u32(env, info, last)?;
-            if result_size != 0 {
-                write_u32(env, result_size, 4)?;
-            }
-            return Ok(());
-        }
-        // ExitStatus, TebBaseAddress, ClientId, AffinityMask, Priority and
-        // BasePriority.
-        let fields = [
-            reply.exit_code as u32,
-            reply.teb as u32,
-            reply.pid,
-            reply.tid,
-            reply.affinity as u32 & PROCESSOR_MASK,
-            reply.priority as u32,
-            reply.base_priority as u32,
-        ];
-        let bytes: Vec<u8> = fields
-            .iter()
-            .flat_map(|field| field.to_le_bytes())
-            .collect();
-        let count = (size as usize).min(THREAD_BASIC_INFORMATION_SIZE);
-        if info != 0 {
-            write_bytes(env, info, &bytes[..count])?;
-        }
+        let last = u32::from(reply.flags & GET_THREAD_INFO_FLAG_LAST != 0);
+        write_u32(env, info, last)?;
         if result_size != 0 {
-            write_u32(env, result_size, count as u32)?;
+            write_u32(env, result_size, 4)?;
         }
         Ok(())
     })())
 }
 
 /// NtGetNextThread(process, thread, access, attributes, flags, *handle)
-pub fn next_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn next_thread<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[process, last, access, attributes, flags, handle] = args else {
         unreachable!()
     };
+    let [process, last, access, attributes, flags] =
+        [process, last, access, attributes, flags].map(|arg| arg as u32);
     status::finish((|| {
         let mut request = GetNextThreadRequest {
             process,
@@ -803,83 +906,77 @@ pub fn next_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         } else {
             0
         };
-        write_u32(env, handle, next)?;
+        write_handle(env, handle, next)?;
         status::check(reply.header.error)
     })())
 }
 
+/// The flags of the OBJECT_ATTRIBUTES at `attributes`, which opening by a
+/// client ID takes nothing else from.
+fn object_flags(env: &impl Host, attributes: u64) -> Result<u32, status::Status> {
+    if attributes == 0 {
+        return Ok(0);
+    }
+    read_u32(env, attributes + 3 * env.pointer())
+}
+
 /// NtOpenProcess(*handle, access, *attributes, *client_id)
-pub fn open_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_process<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, id] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
+        write_handle(env, handle, 0)?;
+        let attributes = object_flags(env, attributes)?;
         let mut request = crate::protocol::OpenProcessRequest {
             pid: crate::object::read_u32(env, id)?,
-            access,
-            attributes: if attributes == 0 {
-                0
-            } else {
-                crate::object::read_u32(env, attributes + 12)?
-            },
+            access: access as u32,
+            attributes,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         Ok(())
     })())
 }
 
 /// NtOpenThread(*handle, access, *attributes, *client_id)
-pub fn open_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_thread<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[handle, access, attributes, id] = args else {
         unreachable!()
     };
     status::finish((|| {
-        write_u32(env, handle, 0)?;
+        write_handle(env, handle, 0)?;
+        let attributes = object_flags(env, attributes)?;
         let mut request = crate::protocol::OpenThreadRequest {
-            tid: crate::object::read_u32(env, id + 4)?,
-            access,
-            attributes: if attributes == 0 {
-                0
-            } else {
-                crate::object::read_u32(env, attributes + 12)?
-            },
+            tid: crate::object::read_u32(env, id + env.pointer())?,
+            access: access as u32,
+            attributes,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-        write_u32(env, handle, reply.handle)?;
+        write_handle(env, handle, reply.handle)?;
         status::check(reply.header.error)
     })())
 }
 
 /// Resolve a real handle for this machine's process, preserving invalid-handle failures.
-pub fn current_process(env: &mut Env<'_>, handle: u32) -> Result<(), Error> {
-    let pid = env.sys.pid;
+pub fn current_process(env: &mut impl Caller, handle: u32) -> Result<(), Error> {
+    let pid = env.services().pid;
     resolve_process(env, pid, handle)
 }
 
-/// The Win32 thread link and a native session's standalone connection use
-/// the same handle lookup, including the limited-query duplicate.
-pub(crate) trait ProcessRequests {
-    fn request<R: crate::protocol::Request>(&mut self, request: &mut R) -> Result<R::Reply, Error>;
-    fn close(&mut self, handle: u32) -> Result<(), Error>;
-}
-
-impl ProcessRequests for Env<'_> {
-    fn request<R: crate::protocol::Request>(&mut self, request: &mut R) -> Result<R::Reply, Error> {
-        server::request(self, request, &[], &mut []).map(|(reply, _)| reply)
-    }
-
-    fn close(&mut self, handle: u32) -> Result<(), Error> {
-        server::close(self, handle)
-    }
+/// Makes a request with no data either way.
+pub(crate) fn ask<R: crate::protocol::Request>(
+    env: &mut impl Caller,
+    request: &mut R,
+) -> Result<R::Reply, Error> {
+    server::request(env, request, &[], &mut []).map(|(reply, _)| reply)
 }
 
 pub(crate) fn resolve_process(
-    client: &mut impl ProcessRequests,
+    client: &mut impl Caller,
     pid: u32,
     handle: u32,
 ) -> Result<(), Error> {
@@ -890,7 +987,7 @@ pub(crate) fn resolve_process(
 }
 
 pub(crate) fn process_id(
-    client: &mut impl ProcessRequests,
+    client: &mut impl Caller,
     pid: u32,
     handle: u32,
     require_query: bool,
@@ -902,7 +999,7 @@ pub(crate) fn process_id(
         handle,
         ..Default::default()
     };
-    let mut reply = client.request(&mut request)?;
+    let mut reply = ask(client, &mut request)?;
     if !require_query && reply.header.error == 0xc000_0022 {
         // Operation rights need not include query rights.
         let mut duplicate = crate::protocol::DupHandleRequest {
@@ -912,11 +1009,11 @@ pub(crate) fn process_id(
             access: 0x1000,
             ..Default::default()
         };
-        let duplicate = client.request(&mut duplicate)?;
+        let duplicate = ask(client, &mut duplicate)?;
         status::check(duplicate.header.error)?;
         request.handle = duplicate.handle;
-        let result = client.request(&mut request);
-        client.close(duplicate.handle)?;
+        let result = ask(client, &mut request);
+        server::close(client, duplicate.handle)?;
         reply = result?;
     }
     status::check(reply.header.error)?;
@@ -928,6 +1025,9 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, class, info, size] = args else {
         unreachable!()
     };
+    if matches!(class, 2 | 3 | 13 | 14 | 17) {
+        return set_thread_plain(env, &[thread, class, info, size].map(u64::from));
+    }
     status::finish((|| {
         let mut request = crate::protocol::SetThreadInfoRequest {
             handle: thread,
@@ -936,20 +1036,12 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let mut description = Vec::new();
         match class {
             0 | 1 | 6 | 7 | 8 | 11 | 12 | 15 => return Err(status::NOT_IMPLEMENTED.into()),
-            2 | 3 | 4 | 5 | 9 | 14 => {
+            4 | 5 | 9 => {
                 if size != 4 {
                     return Err(status::INVALID_PARAMETER.into());
                 }
                 let value = crate::object::read_u32(env, info)?;
                 match class {
-                    2 => {
-                        request.priority = value as i32;
-                        request.mask = 1;
-                    }
-                    3 => {
-                        request.base_priority = value as i32;
-                        request.mask = 2;
-                    }
                     4 => {
                         request.affinity = u64::from(value & PROCESSOR_MASK);
                         request.mask = 4;
@@ -965,27 +1057,8 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                         request.entry_point = u64::from(value);
                         request.mask = 0x10;
                     }
-                    14 => {
-                        request.disable_boost = value as i32;
-                        request.mask = 0x80;
-                    }
                     _ => unreachable!(),
                 }
-            }
-            17 => {
-                if size != 0 {
-                    return Err(status::INFO_LENGTH_MISMATCH.into());
-                }
-                request.mask = 0x40;
-            }
-            13 => {
-                if size != 4 {
-                    return Err(status::INFO_LENGTH_MISMATCH.into());
-                }
-                if crate::object::read_u32(env, info)? > 32 {
-                    return Err(status::INVALID_PARAMETER.into());
-                }
-                return Ok(());
             }
             THREAD_ZERO_TLS_CELL => {
                 if thread != crate::thread::CURRENT_THREAD {
@@ -1088,6 +1161,60 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
         }
         let (reply, _) = server::request(env, &mut request, &[&description], &mut [])?;
+        status::check(reply.header.error)
+    })())
+}
+
+/// NtSetInformationThread for the classes both architectures share.
+pub(crate) fn set_thread_plain<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let &[thread, class, info, size] = args else {
+        unreachable!()
+    };
+    let [thread, class, size] = [thread, class, size].map(|arg| arg as u32);
+    status::finish((|| {
+        let mut request = crate::protocol::SetThreadInfoRequest {
+            handle: thread,
+            ..Default::default()
+        };
+        match class {
+            2 | 3 | 14 => {
+                if size != 4 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                let value = read_u32(env, info)? as i32;
+                match class {
+                    2 => {
+                        request.priority = value;
+                        request.mask = 1;
+                    }
+                    3 => {
+                        request.base_priority = value;
+                        request.mask = 2;
+                    }
+                    _ => {
+                        request.disable_boost = value;
+                        request.mask = 0x80;
+                    }
+                }
+            }
+            17 => {
+                if size != 0 {
+                    return Err(status::INFO_LENGTH_MISMATCH.into());
+                }
+                request.mask = 0x40;
+            }
+            13 => {
+                if size != 4 {
+                    return Err(status::INFO_LENGTH_MISMATCH.into());
+                }
+                if crate::object::read_u32(env, info)? > 32 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                return Ok(());
+            }
+            _ => return Err(status::INVALID_INFO_CLASS.into()),
+        }
+        let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)
     })())
 }

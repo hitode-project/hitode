@@ -2,7 +2,8 @@
 
 use adv_machine::{Env, Outcome};
 
-use crate::object::{read_bytes, read_u32, write_bytes, write_u32};
+use crate::host::{Host, Reply};
+use crate::object::{read_bytes, read_u32, write_bytes, write_handle, write_u32};
 use crate::protocol::{
     AllocateLocallyUniqueIdRequest, CreateLinkedTokenRequest, GetTokenGroupsRequest,
     GetTokenInfoRequest, GetTokenPrivilegesRequest, GetTokenSidRequest,
@@ -54,7 +55,13 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         return status::finish(groups(env, token, class, info, length, result_length));
     }
     if class == TOKEN_PRIVILEGES {
-        return status::finish(privileges(env, token, info, length, result_length));
+        return status::finish(privileges(
+            env,
+            token,
+            info.into(),
+            length,
+            result_length.into(),
+        ));
     }
     if class == TOKEN_LINKED_TOKEN {
         return status::finish(linked_token(env, token, info, length, result_length));
@@ -70,7 +77,14 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             | TOKEN_ELEVATION_TYPE
             | TOKEN_ELEVATION
     ) {
-        return status::finish(info_word(env, token, class, info, length, result_length));
+        return status::finish(info_word(
+            env,
+            token,
+            class,
+            info.into(),
+            length,
+            result_length.into(),
+        ));
     }
     status::finish((|| {
         if class != TOKEN_USER && class != 4 {
@@ -105,6 +119,24 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         Ok(())
     })())
+}
+
+/// The classes whose results hold no pointer or handle, so both
+/// architectures share their layout.
+pub(crate) fn query_plain<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let &[token, class, info, length, result_length] = args else {
+        unreachable!()
+    };
+    let [token, class, length] = [token, class, length].map(|arg| arg as u32);
+    status::finish(match class {
+        TOKEN_PRIVILEGES => privileges(env, token, info, length, result_length),
+        TOKEN_TYPE
+        | TOKEN_IMPERSONATION_LEVEL
+        | TOKEN_SESSION_ID
+        | TOKEN_ELEVATION_TYPE
+        | TOKEN_ELEVATION => info_word(env, token, class, info, length, result_length),
+        _ => Err(status::INVALID_INFO_CLASS.into()),
+    })
 }
 
 /// Wine 11 reports the high mandatory label (S-1-16-12288).
@@ -184,11 +216,11 @@ fn groups(
 
 /// TOKEN_PRIVILEGES: the count followed by `LUID_AND_ATTRIBUTES` entries.
 fn privileges(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     token: u32,
-    info: u32,
+    info: u64,
     length: u32,
-    result_length: u32,
+    result_length: u64,
 ) -> Result<(), Error> {
     let mut request = GetTokenPrivilegesRequest {
         handle: token,
@@ -242,12 +274,12 @@ fn linked_token(
 
 /// Fixed 4-byte token queries answered by `get_token_info`.
 fn info_word(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     token: u32,
     class: u32,
-    info: u32,
+    info: u64,
     length: u32,
-    result_length: u32,
+    result_length: u64,
 ) -> Result<(), Error> {
     if result_length != 0 {
         write_u32(env, result_length, 4)?;
@@ -284,9 +316,9 @@ fn info_word(
 }
 
 /// NtAllocateLocallyUniqueId(*luid)
-pub fn allocate_locally_unique_id(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn allocate_locally_unique_id<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     if args[0] == 0 {
-        return Outcome::Return(status::ACCESS_VIOLATION);
+        return status::done(status::ACCESS_VIOLATION);
     }
     status::finish((|| {
         let mut request = AllocateLocallyUniqueIdRequest::default();
@@ -297,42 +329,49 @@ pub fn allocate_locally_unique_id(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtOpenProcessToken(process, access, *handle)
-pub fn open_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_process<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     open_process_ex(env, &[args[0], args[1], 0, args[2]])
 }
 
 /// NtOpenProcessTokenEx(process, access, attributes, *handle)
-pub fn open_process_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    open_token(env, args[0], args[1], args[2], 0, args[3])
+pub fn open_process_ex<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    open_token(
+        env,
+        args[0] as u32,
+        args[1] as u32,
+        args[2] as u32,
+        0,
+        args[3],
+    )
 }
 
 /// NtOpenThreadToken(thread, access, self, *handle)
-pub fn open_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_thread<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     open_thread_ex(env, &[args[0], args[1], args[2], 0, args[3]])
 }
 
 /// NtOpenThreadTokenEx(thread, access, self, attributes, *handle)
-pub fn open_thread_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn open_thread_ex<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     open_token(
         env,
-        args[0],
-        args[1],
-        args[3],
+        args[0] as u32,
+        args[1] as u32,
+        args[3] as u32,
         1 | if args[2] as u8 != 0 { 2 } else { 0 },
         args[4],
     )
 }
 
-fn open_token(
-    env: &mut Env<'_>,
+fn open_token<H: Host>(
+    env: &mut H,
     handle: u32,
     access: u32,
     attributes: u32,
     flags: u32,
-    output: u32,
-) -> Outcome {
+    output: u64,
+) -> Reply<H> {
     status::finish((|| {
-        write_u32(env, output, 0)?;
+        write_handle(env, output, 0)?;
         let mut request = crate::protocol::OpenTokenRequest {
             handle,
             access,
@@ -342,7 +381,7 @@ fn open_token(
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)?;
-        Ok(write_u32(env, output, reply.token)?)
+        Ok(write_handle(env, output, reply.token)?)
     })())
 }
 
@@ -494,24 +533,27 @@ pub fn adjust_groups(_: &mut Env<'_>, _: &[u32]) -> Outcome {
 }
 
 /// NtAdjustPrivilegesToken(token, disable, privileges, length, previous, retlen)
-pub fn adjust_privileges(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn adjust_privileges<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         let disable = args[1] as u8;
         let data = if disable != 0 {
             Vec::new()
         } else {
-            read_bytes(env, args[2] + 4, read_u32(env, args[2])? * 12)?
+            let size = read_u32(env, args[2])?
+                .checked_mul(12)
+                .ok_or(status::INVALID_PARAMETER)?;
+            read_bytes(env, args[2] + 4, size)?
         };
         let mut previous = vec![
             0;
             if args[4] != 0 {
-                args[3].saturating_sub(4) as usize
+                (args[3] as u32).saturating_sub(4) as usize
             } else {
                 0
             }
         ];
         let mut request = crate::protocol::AdjustTokenPrivilegesRequest {
-            handle: args[0],
+            handle: args[0] as u32,
             disable_all: i32::from(disable),
             get_modified_state: i32::from(args[4] != 0),
             ..Default::default()

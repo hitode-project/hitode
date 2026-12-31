@@ -842,8 +842,8 @@ impl Mounts {
 }
 
 pub const WRITE_PROTECTED: u32 = 0xc000_00a2;
-pub fn mounts(env: &adv_machine::Env<'_>) -> Mounts {
-    env.ext.try_get::<Mounts>().cloned().unwrap_or_default()
+pub fn mounts(env: &impl crate::host::Caller) -> Mounts {
+    env.ext().try_get::<Mounts>().cloned().unwrap_or_default()
 }
 
 /// FILE_FS_* information from the same immutable volume identity as its files.

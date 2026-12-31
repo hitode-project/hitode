@@ -3,8 +3,8 @@
 //! even after the caller duplicates or closes a file handle.
 
 use super::nsi;
-use adv_machine::Env;
 
+use crate::host::Caller;
 use crate::protocol::{
     CreateDeviceManagerRequest, CreateDeviceRequest, GetNextDeviceRequestRequest,
     SetHandleInfoRequest, SetIrpResultRequest,
@@ -82,7 +82,7 @@ struct Devices {
     notifications: Vec<u32>,
 }
 
-pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<Option<Vec<u16>>, Error> {
+pub(super) fn attach(env: &mut impl Caller, name: &[u16]) -> Result<Option<Vec<u16>>, Error> {
     let Some(driver) = Driver::lookup(&String::from_utf16_lossy(name)) else {
         return Ok(None);
     };
@@ -91,11 +91,11 @@ pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<Option<Vec<u16>>
         Driver::Mouse => "Mouse",
         Driver::Keyboard => "Keyboard",
     };
-    let device: Vec<u16> = format!(r"\Device\{kind}-{:x}", env.sys.pid)
+    let device: Vec<u16> = format!(r"\Device\{kind}-{:x}", env.services().pid)
         .encode_utf16()
         .collect();
     if env
-        .ext
+        .ext_mut()
         .get_or_default::<Devices>()
         .managers
         .iter()
@@ -127,7 +127,7 @@ pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<Option<Vec<u16>>
     };
     let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
     status::check(reply.header.error)?;
-    env.ext
+    env.ext_mut()
         .get_mut::<Devices>()
         .managers
         .push((driver, manager));
@@ -139,18 +139,18 @@ pub(super) enum Answer {
     Pending,
 }
 
-pub(crate) fn serve(env: &mut Env<'_>) -> Result<(), Error> {
-    let Some(devices) = env.ext.try_get::<Devices>() else {
+pub(crate) fn serve(env: &mut impl Caller) -> Result<(), Error> {
+    let Some(devices) = env.ext().try_get::<Devices>() else {
         return Ok(());
     };
     for index in 0..devices.managers.len() {
-        let (driver, manager) = env.ext.get::<Devices>().managers[index];
+        let (driver, manager) = env.ext().get::<Devices>().managers[index];
         serve_manager(env, driver, manager)?;
     }
     Ok(())
 }
 
-fn serve_manager(env: &mut Env<'_>, driver: Driver, manager: u32) -> Result<(), Error> {
+fn serve_manager(env: &mut impl Caller, driver: Driver, manager: u32) -> Result<(), Error> {
     let mut answer = GetNextDeviceRequestRequest::default();
     let mut output = Vec::new();
     let mut input = vec![0; 256];
@@ -173,7 +173,10 @@ fn serve_manager(env: &mut Env<'_>, driver: Driver, manager: u32) -> Result<(), 
             6 => match driver.control(param(4), &input[..size], param(8)) {
                 Answer::Complete(status, information, data) => (status, information, data),
                 Answer::Pending => {
-                    env.ext.get_mut::<Devices>().notifications.push(reply.next);
+                    env.ext_mut()
+                        .get_mut::<Devices>()
+                        .notifications
+                        .push(reply.next);
                     answer.status = PENDING;
                     answer.user_ptr = reply.next.into();
                     answer.pending = 1;
@@ -184,7 +187,7 @@ fn serve_manager(env: &mut Env<'_>, driver: Driver, manager: u32) -> Result<(), 
             9 => {
                 // IRP_CALL_CANCEL
                 let irp = param(8);
-                let waiting = &mut env.ext.get_mut::<Devices>().notifications;
+                let waiting = &mut env.ext_mut().get_mut::<Devices>().notifications;
                 if let Some(index) = waiting.iter().position(|&handle| handle == irp) {
                     waiting.swap_remove(index);
                     let mut request = SetIrpResultRequest {

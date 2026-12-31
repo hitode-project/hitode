@@ -315,7 +315,7 @@ impl Session64 {
         let index = m.state.regs[2] as u32;
         if table == u64::from(adv_nt::dispatch::NTDLL_UNIXLIB) {
             m.state.regs[0] = match adv_nt::unix::call64(
-                &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                 &mut m.vm.memory,
                 index,
                 m.state.regs[8],

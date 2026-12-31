@@ -53,7 +53,7 @@ fn metric(index: u32, (width, height): (u32, u32)) -> u32 {
 fn dispatch(
     process: &mut Process64,
     m: &mut Machine64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     number: u32,
 ) -> Result<u64, Error> {
     let a = arguments(m, 4)?;
@@ -219,7 +219,7 @@ const POST_QUIT_MESSAGE: u32 = 0x14d1;
 const POST_THREAD_MESSAGE: u32 = 0x14d2;
 const WAIT_MESSAGE: u32 = 0x15fb;
 
-pub(crate) fn window_owner(env: &mut Env<'_>, hwnd: u32, created: bool) {
+pub(crate) fn window_owner(env: &mut NtCtx<'_>, hwnd: u32, created: bool) {
     let user = env.ext.get_or_default::<User>();
     if created {
         user.owners.insert(hwnd, env.context);
@@ -228,7 +228,7 @@ pub(crate) fn window_owner(env: &mut Env<'_>, hwnd: u32, created: bool) {
     }
 }
 
-pub fn retire(env: &mut Env<'_>) {
+pub fn retire(env: &mut NtCtx<'_>) {
     if let Some(user) = env.ext.try_get_mut::<User>() {
         user.owners.retain(|_, owner| *owner != env.context);
     }
@@ -238,14 +238,14 @@ pub fn retire(env: &mut Env<'_>) {
         .and_then(|u| u.queues.remove(&env.context))
         && let Some(handle) = queue.wake
     {
-        env.sys.objects.close(handle);
+        env.services.objects.close(handle);
     }
 }
 
 fn message(
     process: &mut Process64,
     m: &mut Machine64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     number: u32,
 ) -> Result<Action, Error> {
     let a = arguments(m, if number == PEEK_MESSAGE { 5 } else { 4 })?;
@@ -280,7 +280,8 @@ fn message(
     if let Some(msg) = post {
         queue.posted.push_back((msg, true));
         if let Some(wake) = queue.wake {
-            env.sys.set_event(wake);
+            env.services
+                .set_event_object(wake, adv_machine::WakePriority::Normal, None);
         }
         m.state.regs[0] = 1;
         return Ok(Action::Resume);
@@ -306,7 +307,7 @@ fn message(
         let msg = queue.posted[index].0;
         let mut bytes = [0; 48];
         bytes[..32].copy_from_slice(msg.map(u64::to_le_bytes).as_flattened());
-        bytes[32..36].copy_from_slice(&env.sys.clock.now_ms().to_le_bytes());
+        bytes[32..36].copy_from_slice(&env.services.clock.now_ms().to_le_bytes());
         bytes[36..44].copy_from_slice(
             user.cursor
                 .unwrap_or_default()
@@ -327,7 +328,7 @@ fn message(
         return Ok(Action::Resume);
     }
     let handle = *queue.wake.get_or_insert_with(|| {
-        env.sys.objects.insert(Object::Event {
+        env.services.objects.insert(Object::Event {
             manual_reset: false,
             signaled: false,
         })
@@ -342,13 +343,13 @@ fn message(
             m.state.regs[0] = 1;
             return Ok(Action::Resume);
         }
-        deadline = Some(env.sys.clock.now_us() + 16_000);
+        deadline = Some(env.services.clock.now_us() + 16_000);
     }
     // Re-enter with the original arguments and test the filter after a post.
     m.state.rip = m.state.rip.wrapping_sub(2);
     Ok(Action::Wait(
         Wait::Object { handle, deadline },
-        Box::new(move |_, _| Outcome::Return(number)),
+        Box::new(move |_, _| ServiceOutcome::Return(number)),
         false,
     ))
 }
@@ -507,7 +508,7 @@ impl Callback {
 pub(super) fn syscall(
     process: &mut Process64,
     m: &mut Machine64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     number: u32,
 ) -> Result<Action, String> {
     let table = env.ext.get_or_default::<User>().tables[((number >> 12) & 3) as usize];

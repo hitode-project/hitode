@@ -16,7 +16,13 @@ impl Spawn {
     pub fn notify(&self) -> bool {
         self.args[6] & 0x22 == 0
     }
-    pub(super) fn new(env: &mut Env<'_>, mem: &mut SparseMemory, a: Args) -> Result<Self, Error> {
+    pub(super) fn new(
+        env: &mut NtCtx<'_>,
+        process: &mut Process64,
+        vm: &mut Vm64,
+        a: Args,
+    ) -> Result<Self, Error> {
+        let mem = &vm.memory;
         crate::information::current_process(env, a[3] as u32)?;
         output(mem, a[0], 8)?;
         if a[6] as u32 & !0x67 != 0 {
@@ -71,7 +77,9 @@ impl Spawn {
             ceiling,
             outputs,
             affinity,
-            attributes: bridge::attributes(env, mem, &a)?,
+            attributes: env.within(process, vm, |env| {
+                crate::object::Attributes::wire_at(env, a[2])
+            })?,
             args: a,
         })
     }
@@ -102,7 +110,7 @@ impl Spawn {
     pub fn register(
         self,
         process: &mut Process64,
-        env: &mut Env<'_>,
+        env: &mut NtCtx<'_>,
         mem: &mut SparseMemory,
         id: u32,
         thread: &mut Thread64,
@@ -146,7 +154,7 @@ impl Spawn {
                     .error,
                 )?;
             }
-            let client = [u64::from(env.sys.pid), u64::from(r.tid)].map(u64::to_le_bytes);
+            let client = [u64::from(env.services.pid), u64::from(r.tid)].map(u64::to_le_bytes);
             let teb = thread.teb.0.to_le_bytes();
             for (kind, ptr, size, returned) in self.outputs {
                 let bytes = if kind == 0x10003 {
@@ -171,7 +179,7 @@ impl Spawn {
 }
 
 /// Stack a native suspend select above any outstanding object wait.
-pub fn suspend_signal(env: &mut Env<'_>) -> Result<bool, Error> {
+pub fn suspend_signal(env: &mut NtCtx<'_>) -> Result<bool, Error> {
     let mut request = SelectRequest {
         flags: 2,
         cookie: crate::process::signals::COOKIE,
@@ -201,7 +209,7 @@ impl Suspension {
 
 pub(super) fn control(
     process: &mut Process64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     mem: &mut SparseMemory,
     name: &str,
     a: &Args,
@@ -269,7 +277,7 @@ pub(super) fn control(
     Ok(action)
 }
 
-pub fn terminate(env: &mut Env<'_>, handle: u32, code: u32) -> Result<(), Error> {
+pub fn terminate(env: &mut NtCtx<'_>, handle: u32, code: u32) -> Result<(), Error> {
     let r = env.request(&mut TerminateThreadRequest {
         handle,
         exit_code: code as i32,
@@ -405,7 +413,7 @@ impl Thread64 {
     }
 }
 
-pub(super) fn queue_apc(env: &mut Env<'_>, a: &[u64]) -> Result<(), Error> {
+pub(super) fn queue_apc(env: &mut NtCtx<'_>, a: &[u64]) -> Result<(), Error> {
     let i = a.len() - 4;
     let mut call = [0; 64];
     if a[i] != 0 {
@@ -436,9 +444,9 @@ pub(super) fn queue_apc(env: &mut Env<'_>, a: &[u64]) -> Result<(), Error> {
     )
 }
 
-pub fn take_apc(env: &mut Env<'_>) -> Option<crate::sync::UserApc> {
+pub fn take_apc(env: &mut NtCtx<'_>) -> Option<crate::sync::UserApc> {
     env.ext
-        .try_get_mut::<crate::sync::NativeApcs>()?
+        .try_get_mut::<crate::host::UserApcs>()?
         .0
         .remove(&env.context)
 }

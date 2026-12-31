@@ -421,7 +421,7 @@ impl Session64 {
                     _ => {
                         let env = &mut *self.services.borrow_mut();
                         let result = sysv64::file_name(
-                            &service_env(env, self.current as u32),
+                            &nt(env, self.current as u32),
                             m,
                             name == "ntdll_get_unix_file_name",
                         );
@@ -517,7 +517,7 @@ impl Session64 {
                 .file(
                     name,
                     m,
-                    &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                    &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                 )
                 .map_err(err)?,
             "__errno_location" => self
@@ -542,7 +542,7 @@ impl Session64 {
                 .libc
                 .data_dir(
                     &mut m.vm,
-                    &service_env(&mut self.services.borrow_mut(), self.current as u32),
+                    &nt(&mut self.services.borrow_mut(), self.current as u32),
                     &self.fronts.modules,
                 )
                 .map_err(err)?,
@@ -557,7 +557,7 @@ impl Session64 {
             "NtCurrentTeb" => m.state.gs_base,
             "ntdll_add_syscall_debug_info" | "ntdll_get_build_dir" => 0,
             "wine_server_call" => adv_nt::unix::call64(
-                &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                 &mut m.vm.memory,
                 3,
                 r[7],

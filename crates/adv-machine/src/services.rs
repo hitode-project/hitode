@@ -150,8 +150,9 @@ pub struct Services {
     pub(crate) released_waits: u64,
     /// Standalone Win64 flag: the next timed wait keeps its exact deadline.
     pub keep_exact_deadline: bool,
-    /// Standalone Win64 vsync deadline recorded by a submitted frame.
-    pub submitted_vsync: Option<u64>,
+    /// Vsync a yield of the context that submitted a frame waits for, read by
+    /// runners without a [`Sys`] (PROC-CLOCK-8).
+    submitted_vsync: Option<(CtxId, u64)>,
     /// Set by `note_poll_work` inside `ServiceEnv`; drained by Win32 `Sys`.
     pub(crate) service_poll_work: bool,
     /// Recorded when `set_event_object` signals an event; drained by Win32 `Sys`.
@@ -313,19 +314,17 @@ impl Services {
         std::mem::take(&mut self.keep_exact_deadline)
     }
 
-    /// Record a submitted frame's vsync target for standalone pacing.
-    pub fn submit_frame(&mut self) {
+    /// Record the vsync target of a frame `context` submitted.
+    pub fn submit_frame(&mut self, context: CtxId) {
         if self.paces_frames {
-            self.submitted_vsync = self.next_vsync();
+            self.submitted_vsync = self.next_vsync().map(|vsync| (context, vsync));
         }
     }
 
-    /// Take the submitted frame's vsync deadline if input is not held and it is still ahead.
-    pub fn take_submitted_vsync(&mut self) -> Option<u64> {
-        if !self.paces_frames {
-            return None;
-        }
-        let vsync = self.submitted_vsync.take()?;
+    /// Take the vsync deadline of the frame `context` submitted if input is not
+    /// held and it is still ahead.
+    pub fn take_submitted_vsync(&mut self, context: CtxId) -> Option<u64> {
+        let (_, vsync) = self.submitted_vsync.take_if(|&mut (by, _)| by == context)?;
         let held = self.frame_pacer.as_ref().is_none_or(|p| p.input_held());
         (!held && vsync > self.clock.now_us()).then_some(vsync)
     }

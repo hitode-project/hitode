@@ -61,10 +61,20 @@ pub fn check(status: Status) -> Result<(), Error> {
 }
 
 /// The outcome of a system call body.
-pub fn finish(result: Result<(), Error>) -> adv_machine::Outcome {
+pub fn finish<R: crate::host::Answer>(result: Result<(), Error>) -> R {
     match result {
-        Ok(()) => adv_machine::Outcome::Return(SUCCESS),
-        Err(Error::Status(status)) => adv_machine::Outcome::Return(status),
-        Err(Error::Unsupported(what)) => adv_machine::Outcome::Fail(what),
+        Ok(()) => R::status(SUCCESS),
+        Err(Error::Status(status)) => R::status(status),
+        Err(Error::Unsupported(what)) => R::fail(what),
     }
+}
+
+/// The outcome of a system call that ends with `code`.
+pub fn done<R: crate::host::Answer>(code: Status) -> R {
+    R::status(code)
+}
+
+/// The outcome of a system call the platform does not handle.
+pub fn fail<R: crate::host::Answer>(reason: String) -> R {
+    R::fail(reason)
 }

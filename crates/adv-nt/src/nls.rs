@@ -5,6 +5,7 @@
 use adv_machine::{Env, Outcome};
 
 use crate::file;
+use crate::host::{Caller, Host, Reply};
 use crate::object::{Attributes, write_u32};
 use crate::section;
 use crate::server;
@@ -61,18 +62,18 @@ pub fn initialize(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })())
 }
 
-pub(crate) fn system_locale(env: &Env<'_>) -> u32 {
-    env.ext
+pub(crate) fn system_locale(env: &impl Caller) -> u32 {
+    env.ext()
         .try_get::<DefaultLocales>()
-        .map_or(env.ext.get::<Locale>().0, |locales| locales.0[0])
+        .map_or(env.ext().get::<Locale>().0, |locales| locales.0[0])
 }
 
 /// NtQueryDefaultLocale(user, *lcid)
-pub fn default_locale(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn default_locale<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let locale = env
-        .ext
+        .ext()
         .try_get::<DefaultLocales>()
-        .map_or(env.ext.get::<Locale>().0, |locales| {
+        .map_or(env.ext().get::<Locale>().0, |locales| {
             locales.0[usize::from(args[0] as u8 != 0)]
         });
     status::finish(write_u32(env, args[1], locale).map_err(Error::from))
@@ -94,7 +95,7 @@ pub fn section(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     })())
 }
 
-pub(crate) fn open_nls(env: &mut Env<'_>, kind: u32, id: u32) -> Result<u32, Error> {
+pub(crate) fn open_nls(env: &mut impl Caller, kind: u32, id: u32) -> Result<u32, Error> {
     let mut attributes = Attributes {
         security: Vec::new(),
         root: 0,
@@ -121,7 +122,7 @@ pub(crate) fn open_nls(env: &mut Env<'_>, kind: u32, id: u32) -> Result<u32, Err
     Ok(mapping)
 }
 
-pub(crate) fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error> {
+pub(crate) fn open_data_file(env: &mut impl Caller, name: &str) -> Result<u32, Error> {
     file::open_path(
         env,
         name.encode_utf16().collect(),
@@ -132,7 +133,7 @@ pub(crate) fn open_data_file(env: &mut Env<'_>, name: &str) -> Result<u32, Error
 }
 
 pub(crate) fn create_section(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     attributes: Option<&Attributes>,
     file: u32,
 ) -> Result<(u32, Status), Error> {
@@ -174,11 +175,11 @@ fn file_name(kind: u32, id: u32) -> Option<String> {
 }
 
 /// NtQueryInstallUILanguage(*language)
-pub fn install_ui_language(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn install_ui_language<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let language = env
-        .ext
+        .ext()
         .try_get::<InstallLanguage>()
-        .map_or(env.ext.get::<Locale>().0 as u16, |language| language.0);
+        .map_or(env.ext().get::<Locale>().0 as u16, |language| language.0);
     status::finish(
         crate::object::write_bytes(env, args[0], &language.to_le_bytes()).map_err(Error::from),
     )
@@ -188,11 +189,11 @@ struct InstallLanguage(u16);
 struct UiLanguage(u16);
 
 /// NtQueryDefaultUILanguage(*language)
-pub fn default_ui_language(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn default_ui_language<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let language = env
-        .ext
+        .ext()
         .try_get::<UiLanguage>()
-        .map_or(env.ext.get::<Locale>().0 as u16, |language| language.0);
+        .map_or(env.ext().get::<Locale>().0 as u16, |language| language.0);
     status::finish(
         crate::object::write_bytes(env, args[0], &language.to_le_bytes()).map_err(Error::from),
     )

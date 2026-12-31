@@ -60,7 +60,7 @@ fn connect(world: &mut World, root: &Path) -> u32 {
     let services = &mut world.services;
     services.pid = first.pid;
     let progress = Box::new(progress);
-    let link = Link::new_in(
+    let link = Link::new(
         connection,
         progress,
         Time::default(),
@@ -82,7 +82,7 @@ fn request(world: &mut World, name: &str, words: &[u32], data: &str) -> u32 {
     }
     let data: Vec<u8> = data.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let link = world.ext.get_mut::<Link>();
-    link.call_raw_service(0, &mut fixed, &[&data], &mut [])
+    link.call_raw(0, None, &mut fixed, &[&data], &mut [])
         .unwrap();
     let word = |at: usize| u32::from_ne_bytes(fixed[at..at + 4].try_into().unwrap());
     assert_eq!(word(0), 0, "{name}");
@@ -123,15 +123,15 @@ fn a_threads_first_window_registers_its_queue(world: &mut World, tid: u32) {
         ext: &mut world.ext,
         thunk: 0,
     };
-    let handle = server::fd_to_handle_service(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap();
+    let handle = server::fd_to_handle(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap();
     let mut again = SetQueueFdRequest {
         handle,
         ..Default::default()
     };
-    let (reply, _) = server::request_service(&mut env, &mut again, &[], &mut []).unwrap();
+    let (reply, _) = server::request(&mut env, &mut again, &[], &mut []).unwrap();
     const ACCESS_DENIED: u32 = 0xc000_0022;
     assert_eq!(reply.header.error, ACCESS_DENIED);
-    server::close_service(&mut env, handle).unwrap();
+    server::close(&mut env, handle).unwrap();
     // The thread's next window needs no other.
     assert_eq!(world.driver(table, "CreateWindow", &[HWND + 2]), 1);
 }
@@ -187,7 +187,7 @@ fn a_released_stream_waits_for_its_timer_thread(world: &mut World) {
             ext: &mut world.ext,
             thunk: 0,
         };
-        server::fd_to_handle_service(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap()
+        server::fd_to_handle(&mut env, read.as_raw_fd(), 0x8010_0000).unwrap()
     };
     world.write_fields(args, &[(0, stream), (8, thread.into()), (16, 5)]);
     let rsp = world.stack.top.0 - 0x208;
@@ -233,5 +233,5 @@ fn a_released_stream_waits_for_its_timer_thread(world: &mut World) {
         ext: &mut world.ext,
         thunk: 0,
     };
-    assert!(server::close_service(&mut env, thread).is_err());
+    assert!(server::close(&mut env, thread).is_err());
 }

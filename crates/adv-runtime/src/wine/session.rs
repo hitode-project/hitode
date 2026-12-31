@@ -82,6 +82,7 @@ use adv_cpu::{Cpu, backend::Guest};
 use adv_device::surface::SurfaceStore;
 use adv_machine::amd64::{Machine64, Placement, Stop64};
 use adv_machine::{HostFn, Machine, RunResult, SliceResult, layout::PARK_ADDR};
+use adv_nt::dispatch::amd64::NtCtx;
 use adv_nt::process::amd64::{Process64, Thread64};
 use adv_nt::server::{Connection, Progress, Time};
 use adv_nt::{params::Startup, process};
@@ -261,6 +262,15 @@ fn service_env(owner: &mut Machine<Cpu>, context: u32) -> adv_machine::Env<'_> {
     }
 }
 
+/// The host services of an AMD64 thread's system calls.
+fn nt(owner: &mut Machine<Cpu>, context: u32) -> NtCtx<'_> {
+    NtCtx {
+        context,
+        services: &mut owner.sys.services,
+        ext: &mut owner.ext,
+    }
+}
+
 enum FrameExit64 {
     Returned,
     Terminated(u32),
@@ -339,7 +349,7 @@ impl Session64 {
             ..Default::default()
         };
         let mut services = self.services.borrow_mut();
-        let mut env = service_env(&mut services, self.current as u32);
+        let mut env = nt(&mut services, self.current as u32);
         adv_nt::server::set_time(&mut env);
         let (reply, _) = adv_nt::server::request(&mut env, &mut request, &[], &mut [])
             .map_err(|e| format!("terminate_process: {e:?}"))?;
@@ -1342,7 +1352,7 @@ fn run(
             .server
             .kernel_ready()
         {
-            let _ = machine.visit_context(None, adv_nt::server::run);
+            let _ = machine.visit_context(None, |env| adv_nt::server::run(env));
         }
         if let Err(error) = deliver_signals(machine) {
             return Stop::Failed(error);
@@ -1409,7 +1419,7 @@ fn run(
             metrics.idle_waits += 1;
             metrics.wait_time += waited;
         }
-        let _ = machine.visit_context(None, adv_nt::server::run);
+        let _ = machine.visit_context(None, |env| adv_nt::server::run(env));
     }
 }
 
@@ -1864,7 +1874,9 @@ impl Session {
             // ready; step the server now so ready descriptors are neither
             // delayed nor left undrained across slices (SRV-EVENT-2).
             if self.shared.driver.borrow().server.kernel_ready() {
-                let _ = self.machine.visit_context(None, adv_nt::server::run);
+                let _ = self
+                    .machine
+                    .visit_context(None, |env| adv_nt::server::run(env));
                 check_delivery = true;
             }
             if std::mem::replace(&mut check_delivery, true)
@@ -1964,10 +1976,12 @@ impl Session {
                         drop(retired);
                         self.idle.remove(&id);
                         // Closing the exited process's channels signals waiters in the server.
-                        let _ = self.machine.visit_context(None, adv_nt::server::run);
+                        let _ = self
+                            .machine
+                            .visit_context(None, |env| adv_nt::server::run(env));
                         if self
                             .machine
-                            .visit_context(None, adv_nt::server::deliver)
+                            .visit_context(None, |env| adv_nt::server::deliver(env))
                             .unwrap_or(false)
                         {
                             self.idle.remove(&next);
@@ -2040,7 +2054,7 @@ impl Session {
             for pid in &ids {
                 let mut machine = self.shared.driver.borrow_mut().parked.remove(pid).unwrap();
                 if machine
-                    .visit_context(None, adv_nt::server::deliver)
+                    .visit_context(None, |env| adv_nt::server::deliver(env))
                     .unwrap_or(false)
                 {
                     self.idle.remove(pid);
@@ -2101,7 +2115,9 @@ impl Session {
             if let Some(budget) = &mut sys.stats.frame_budget {
                 budget.wait(Some(wait), waited, !signaled);
             }
-            let _ = self.machine.visit_context(None, adv_nt::server::run);
+            let _ = self
+                .machine
+                .visit_context(None, |env| adv_nt::server::run(env));
             // Only the execution owner steps the server. A settled delivery
             // pass can carry through to the next slice.
             check_delivery = match self.deliver() {

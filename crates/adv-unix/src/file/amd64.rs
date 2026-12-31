@@ -13,7 +13,12 @@ pub struct Files {
 }
 
 impl Files {
-    pub fn call(&mut self, name: &str, m: &mut Machine64, env: &mut Env<'_>) -> Result<u64, u32> {
+    pub fn call(
+        &mut self,
+        name: &str,
+        m: &mut Machine64,
+        env: &mut impl adv_nt::host::Caller,
+    ) -> Result<u64, u32> {
         let r = m.state.regs;
         let fd = r[7] as i32;
         match name {

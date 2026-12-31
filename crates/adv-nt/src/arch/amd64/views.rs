@@ -264,7 +264,7 @@ impl FlushScope {
         }
     }
 
-    pub fn for_syscall(m: &Machine64, env: &mut Env<'_>, number: u32) -> Self {
+    pub fn for_syscall(m: &Machine64, env: &mut NtCtx<'_>, number: u32) -> Self {
         let r = &m.state.regs;
         match SYSCALLS[number as usize].0 {
             "NtFlushBuffersFile" => server::handle_fd(env, r[10] as u32)

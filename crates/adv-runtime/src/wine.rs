@@ -249,7 +249,7 @@ fn install_modern_graphics<B: Backend>(
     adv_dx::d3d11::configure_surface_dc(machine, memory_dc::<D3D11>());
     adv_dx::d3d11::configure_event_signal(machine, |env, event| {
         matches!(
-            adv_nt::sync::set_event(env, &[event, 0]),
+            adv_nt::sync::set_event(env, &[event.into(), 0]),
             Outcome::Return(0)
         )
     });

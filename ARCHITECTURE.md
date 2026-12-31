@@ -167,6 +167,7 @@ fast path must check that its binding still holds.
 | Modules | Responsible for | Not responsible for |
 |---|---|---|
 | [`dispatch`](crates/adv-nt/src/dispatch.rs), [`syscalls`](crates/adv-nt/src/syscalls.rs), [`unix`](crates/adv-nt/src/unix.rs), [`unixlib`](crates/adv-nt/src/unixlib.rs), [`win32k`](crates/adv-nt/src/win32k.rs) | Where ntdll.dll leaves the guest: system calls, Unix calls, builtin Unix libraries, win32k calls and user-mode callbacks | What `win32u.so` does with its calls |
+| [`host`](crates/adv-nt/src/host.rs) | What a system call body needs of its caller, so that one body serves i386 and AMD64 processes | Guest memory, which the caller's machine holds |
 | [`native`](crates/adv-nt/src/native.rs), [`identity`](crates/adv-nt/src/identity.rs) | Native bodies of distribution functions, and the code identity that admits them | Guest memory access inside bodies, which `adv-cpu-core::body` owns |
 | [`process`](crates/adv-nt/src/process.rs), [`thread`](crates/adv-nt/src/thread.rs), [`params`](crates/adv-nt/src/params.rs), [`environment`](crates/adv-nt/src/environment.rs), [`apc`](crates/adv-nt/src/apc.rs) | Process startup and exit, threads, the parameters block, the initial environment and system APCs |  |
 | [`memory`](crates/adv-nt/src/memory.rs), [`section`](crates/adv-nt/src/section.rs), [`image`](crates/adv-nt/src/image.rs) | Virtual memory services, sections and image views |  |

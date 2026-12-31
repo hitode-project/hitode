@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use adv_cpu::backend::GuestExt;
 use adv_machine::{Conv, CtxId, Env, Outcome};
 use adv_nt::file::{Files, volume};
+use adv_nt::host::Caller;
 use adv_nt::memory::{self, Memory};
 use adv_nt::path::{self, Lookup};
 use adv_nt::status;
@@ -142,7 +143,7 @@ fn unix_file_name(env: &mut Env<'_>) -> Outcome {
 }
 
 pub(crate) fn unix_path(
-    env: &Env<'_>,
+    env: &impl Caller,
     units: &[u16],
     disposition: u32,
 ) -> Result<(Vec<u8>, u32), u32> {
@@ -157,7 +158,7 @@ pub(crate) fn unix_path(
         return Err(OBJECT_PATH_SYNTAX_BAD);
     };
     let units: Vec<u16> = nt.encode_utf16().collect();
-    let devices = &env.ext.get::<Files>().dosdevices;
+    let devices = &env.ext().get::<Files>().dosdevices;
     let mounts = volume::mounts(env);
     let result_lookup = mounts
         .lookup(devices, &units)
@@ -200,7 +201,7 @@ fn dos_file_name(env: &mut Env<'_>) -> Outcome {
 }
 
 pub(crate) fn dos_path(
-    env: &Env<'_>,
+    env: &impl Caller,
     bytes: Vec<u8>,
     disposition: u32,
 ) -> Result<(Vec<u8>, u32), u32> {
@@ -210,7 +211,7 @@ pub(crate) fn dos_path(
         false if disposition == FILE_OPEN => return Err(status::OBJECT_NAME_NOT_FOUND),
         false => status::NO_SUCH_FILE,
     };
-    let nt = volume::mounts(env).nt_name(&env.ext.get::<Files>().dosdevices, &host);
+    let nt = volume::mounts(env).nt_name(&env.ext().get::<Files>().dosdevices, &host);
     let dos = match nt.strip_prefix(r"\??\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
         _ => format!(r"\\{}", &nt[2..]),

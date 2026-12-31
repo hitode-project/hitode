@@ -44,7 +44,7 @@ pub(crate) fn thread_id(env: &mut ServiceEnv<'_>) -> Result<u64, String> {
         // TEB.ClientId.UniqueThread.
         return read_pointer(env, teb(env) + 0x48);
     }
-    adv_nt::server::current_tid_service(env)
+    adv_nt::server::current_tid(env)
         .map(u64::from)
         .map_err(|e| format!("{e:?}"))
 }

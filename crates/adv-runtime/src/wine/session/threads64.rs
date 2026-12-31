@@ -2,7 +2,9 @@
 //! each parked slot owns both segment bases and the full architectural state.
 use super::*;
 use adv_drv::win64::{self as driver, Flow};
-use adv_machine::{Continuation, Outcome, Resume, Wait, WakeReason, amd64::Context64};
+use adv_machine::{
+    Continuation, Resume, ServiceContinuation, ServiceOutcome, Wait, WakeReason, amd64::Context64,
+};
 use adv_nt::{
     dispatch::amd64::{self, Action, file, thread::Suspension},
     server,
@@ -46,8 +48,10 @@ enum State64 {
     File,
     Boundary(Stop64, bool),
     Ready,
-    /// A wait of a system call, or of the DirectX method at an address.
-    Waiting(Wait, Continuation, Option<u64>, bool),
+    /// A wait of a system call.
+    Waiting(Wait, ServiceContinuation, bool),
+    /// A wait of the DirectX method at an address.
+    Front(Wait, Continuation, u64, bool),
     Driver(Wait, bool),
     Exited,
 }
@@ -72,11 +76,11 @@ pub(super) struct ThreadSlot64 {
 }
 
 impl ThreadSlot64 {
-    pub(super) fn wait(&mut self, wait: Wait, then: Continuation, front: Option<u64>, skip: bool) {
-        self.state = State64::Waiting(wait, then, front, skip);
+    pub(super) fn wait_front(&mut self, wait: Wait, then: Continuation, entry: u64, skip: bool) {
+        self.state = State64::Front(wait, then, entry, skip);
     }
     pub(super) fn suspend_start(&mut self, services: &mut Machine<Cpu>) -> Result<(), String> {
-        self.signal_wait = amd64::thread::suspend_signal(&mut service_env(services, 0))
+        self.signal_wait = amd64::thread::suspend_signal(&mut nt(services, 0))
             .map_err(|e| format!("suspended startup: {e:?}"))?;
         Ok(())
     }
@@ -142,7 +146,7 @@ impl Session64 {
             }
         };
         let mut services = self.services.borrow_mut();
-        let mut env = service_env(&mut services, self.current as u32);
+        let mut env = nt(&mut services, self.current as u32);
         let notify = request.notify() && !self.callbacks.is_empty();
         let suspended = match request.register(
             &mut self.process,
@@ -226,13 +230,8 @@ impl Session64 {
         super::super::dc64::abandon(&mut env);
         #[cfg(feature = "gpu")]
         adv_dx::d3d9::abandon_thread(&mut env);
-        let _ = amd64::complete_io(
-            &mut self.process,
-            &mut env,
-            &mut self.machine.vm.memory,
-            false,
-            true,
-        );
+        let mut env = nt(&mut services, id as u32);
+        adv_nt::file::abandon(&mut env, id as u32);
         amd64::win32k::retire(&mut env);
         amd64::thread::take_apc(&mut env);
         server::disconnect_thread(&mut env, id as u32);
@@ -279,7 +278,7 @@ impl Session64 {
             }
             Flow::ExitThread(code) => {
                 amd64::thread::terminate(
-                    &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                    &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                     adv_nt::thread::CURRENT_THREAD,
                     code,
                 )
@@ -372,7 +371,9 @@ impl Session64 {
                 return Ok(false);
             }
             Action::Yield => {}
-            Action::Wait(wait, then, skip) => self.threads[current].wait(wait, then, None, skip),
+            Action::Wait(wait, then, skip) => {
+                self.threads[current].state = State64::Waiting(wait, then, skip);
+            }
             Action::File(request) => {
                 let (target, run) = request.begin();
                 let recv = self.submit_file(run)?;
@@ -457,7 +458,7 @@ impl Session64 {
             };
             if let Some((owner, target, _)) = queue.active.take() {
                 let mut services = self.services.borrow_mut();
-                let mut env = service_env(&mut services, owner.unwrap_or(self.current) as u32);
+                let mut env = nt(&mut services, owner.unwrap_or(self.current) as u32);
                 let Some(id) = owner else {
                     return target
                         .finish_detached(
@@ -539,7 +540,7 @@ impl Session64 {
         let scope = match stop {
             Some(Stop64::Syscall(number)) => amd64::FlushScope::for_syscall(
                 &self.machine,
-                &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                 number,
             ),
             _ => amd64::FlushScope::Ordering,
@@ -588,7 +589,7 @@ impl Session64 {
                     }
                 } else if sig == libc::SIGUSR1 && !slot.signal_wait {
                     let mut services = self.services.borrow_mut();
-                    let mut env = service_env(&mut services, id as u32);
+                    let mut env = nt(&mut services, id as u32);
                     if amd64::thread::suspend_signal(&mut env)
                         .map_err(|e| format!("native suspend: {e:?}"))?
                     {
@@ -645,7 +646,7 @@ impl Session64 {
             let mut next = None;
             let mut services = self.services.borrow_mut();
             serve(&mut services)?;
-            server::run(&mut service_env(&mut services, self.current as u32));
+            server::run(&mut nt(&mut services, self.current as u32));
             drop(services);
             self.signals()?;
             if matches!(self.threads[self.current].state, State64::Stopping(_)) {
@@ -659,7 +660,7 @@ impl Session64 {
                     continue;
                 }
                 if slot.signal_wait {
-                    let wake = server::poll_wake(&mut service_env(&mut services, id as u32))
+                    let wake = server::poll_wake(&mut nt(&mut services, id as u32))
                         .map_err(|e| format!("native resume: {e:?}"))?;
                     let Some(wake) = wake else {
                         continue;
@@ -681,7 +682,9 @@ impl Session64 {
                     State64::Exited | State64::File | State64::Stopping(_) => continue,
                     State64::Boundary(..) if self.workers.files.busy() => continue,
                     State64::Ready | State64::Boundary(..) => None,
-                    State64::Driver(wait, _) | State64::Waiting(wait, ..) => {
+                    State64::Driver(wait, _)
+                    | State64::Waiting(wait, ..)
+                    | State64::Front(wait, ..) => {
                         let (reason, until) = match wait {
                             Wait::Yield => (Some(WakeReason::Timeout), None),
                             Wait::Until(t) | Wait::ClockPoll(t) => (None, Some(*t)),
@@ -731,59 +734,60 @@ impl Session64 {
                         }
                         return Ok(true);
                     }
-                    let State64::Waiting(_, then, front, _) =
-                        std::mem::replace(&mut slot.state, State64::Ready)
-                    else {
-                        unreachable!()
-                    };
-                    if let Some(entry) = front {
-                        // The method goes on in its caller's memory and may
-                        // call it or wait again, so its thread runs first.
-                        drop(services);
-                        self.switch_to(id)?;
-                        let mut services = self.services.borrow_mut();
-                        let mut env = service_env(&mut services, id as u32);
-                        env.thunk = self.fronts.dx[&entry].thunk;
-                        let outcome = then(&mut env, Resume::Woke(reason));
-                        drop(services);
-                        self.run_front(entry, Some(outcome))?;
-                        if matches!(self.threads[id].state, State64::Waiting(..)) {
-                            continue 'select;
+                    let then = match std::mem::replace(&mut slot.state, State64::Ready) {
+                        State64::Waiting(_, then, _) => then,
+                        State64::Front(_, then, entry, _) => {
+                            // The method goes on in its caller's memory and may
+                            // call it or wait again, so its thread runs first.
+                            drop(services);
+                            self.switch_to(id)?;
+                            let mut services = self.services.borrow_mut();
+                            let mut env = service_env(&mut services, id as u32);
+                            env.thunk = self.fronts.dx[&entry].thunk;
+                            let outcome = then(&mut env, Resume::Woke(reason));
+                            drop(services);
+                            self.run_front(entry, Some(outcome))?;
+                            if matches!(self.threads[id].state, State64::Front(..)) {
+                                continue 'select;
+                            }
+                            return Ok(true);
                         }
-                        return Ok(true);
-                    }
-                    let mut env = service_env(&mut services, id as u32);
-                    let mut outcome = then(&mut env, Resume::Woke(reason));
-                    while let Outcome::Defer { then } = outcome {
-                        outcome = then(&mut env);
-                    }
+                        _ => unreachable!(),
+                    };
+                    let outcome = nt(&mut services, id as u32).run(
+                        &mut self.process,
+                        &mut self.machine.vm,
+                        |env| {
+                            let mut outcome = then(env, Resume::Woke(reason));
+                            while let ServiceOutcome::Defer { then } = outcome {
+                                outcome = then(env);
+                            }
+                            outcome
+                        },
+                    );
                     match outcome {
-                        Outcome::Return(code) => {
-                            let code = amd64::complete_io(
-                                &mut self.process,
-                                &mut env,
-                                &mut self.machine.vm.memory,
-                                true,
-                                false,
-                            )
-                            .err()
-                            .unwrap_or(code);
+                        ServiceOutcome::Return(code) => {
                             if let Some((ctx, _)) = &mut slot.parked {
                                 ctx.state.regs[0] = code.into();
                             } else {
                                 self.machine.state.regs[0] = code.into();
                             }
                         }
-                        Outcome::Block {
+                        ServiceOutcome::Block {
                             wait,
                             then,
                             allow_time_skip,
                         } => {
-                            slot.wait(wait, then, None, allow_time_skip);
+                            slot.state = State64::Waiting(wait, then, allow_time_skip);
                             next = Some(services.sys.clock.now_us());
                             continue;
                         }
-                        Outcome::Fail(error) => return Err(error),
+                        ServiceOutcome::ExitThread(_) => {
+                            drop(services);
+                            self.killed(id)?;
+                            continue 'select;
+                        }
+                        ServiceOutcome::Fail(error) => return Err(error),
                         _ => return Err("unsupported AMD64 wait continuation".into()),
                     }
                 }
@@ -854,9 +858,9 @@ impl Session64 {
         for slot in &self.threads {
             let (wait, allowed) = match &slot.state {
                 State64::Exited => continue,
-                State64::Driver(wait, allowed) | State64::Waiting(wait, _, _, allowed) => {
-                    (wait, *allowed)
-                }
+                State64::Driver(wait, allowed)
+                | State64::Waiting(wait, _, allowed)
+                | State64::Front(wait, _, _, allowed) => (wait, *allowed),
                 _ => return None,
             };
             startup_poll &= matches!(wait, Wait::ClockPoll(_));
@@ -970,7 +974,7 @@ impl Session64 {
             {
                 self.notify(2, 0)?;
             }
-            let apc = amd64::thread::take_apc(&mut service_env(
+            let apc = amd64::thread::take_apc(&mut nt(
                 &mut self.services.borrow_mut(),
                 self.current as u32,
             ));
@@ -1076,7 +1080,7 @@ impl Session64 {
                     }
                     let code = self.machine.state.regs[0] as u32;
                     amd64::thread::terminate(
-                        &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                        &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                         adv_nt::thread::CURRENT_THREAD,
                         code,
                     )
@@ -1093,20 +1097,11 @@ impl Session64 {
                         &mut self.process,
                         &mut self.thread,
                         number,
-                        &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
+                        &mut nt(&mut self.services.borrow_mut(), self.current as u32),
                     )
                     .map_err(|error| {
                         format!("AMD64 stopped at {:#x}: {error}", self.machine.state.rip)
                     })?;
-                    if let Err(code) = amd64::complete_io(
-                        &mut self.process,
-                        &mut service_env(&mut self.services.borrow_mut(), self.current as u32),
-                        &mut self.machine.vm.memory,
-                        false,
-                        false,
-                    ) {
-                        self.machine.state.regs[0] = code.into();
-                    }
                     schedule = self.action(action)?;
                     if schedule
                         && !self
@@ -1154,7 +1149,7 @@ impl Session64 {
                 &mut services.ext,
                 running as u32,
             )?,
-            State64::Driver(..) | State64::Waiting(..) | State64::File => {
+            State64::Driver(..) | State64::Waiting(..) | State64::Front(..) | State64::File => {
                 let outcome = driver::flush_on_wait(
                     &mut self.machine.vm,
                     &mut services.sys.services,

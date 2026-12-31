@@ -1,5 +1,6 @@
 //! Native information classes containing pointers, handles or affinity masks.
 use super::*;
+use crate::object::write_bytes;
 use crate::protocol::*;
 use adv_cpu::{PROCESSOR_MASK, PROCESSORS};
 
@@ -22,7 +23,7 @@ fn result(
 
 pub(super) fn clock(
     process: &mut Process64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     machine: &mut Machine64,
     name: &str,
     a: &Args,
@@ -38,46 +39,40 @@ pub(super) fn clock(
     if frequency != 0 {
         output(mem, frequency, 8)?;
     }
-    let sample = move |env: &mut Env<'_>| {
-        if qpc {
-            crate::system::performance_counter(env)
-        } else {
-            env.sys.clock.system_time()
-        }
-    };
-    let hz = crate::system::TICKS_PER_SECOND.to_le_bytes();
-    if let Outcome::Block {
-        wait,
-        then,
-        allow_time_skip,
-    } = adv_machine::clock::poll_clock(env, |_, _| Outcome::Return(0))
-    {
-        // The caller must observe the wake time, including a skipped tick.
-        return Ok(Action::Wait(
-            wait,
-            Box::new(move |env, resume| {
-                let outcome = then(env, resume);
-                let mut writes = vec![(counter, sample(env).to_le_bytes().to_vec())];
+    // The caller must observe the wake time, including a skipped tick.
+    let outcome = env.run(process, &mut machine.vm, |env| {
+        adv_machine::clock::poll_clock_service(env, move |env, _| {
+            let sample = if qpc {
+                crate::system::performance_counter(env)
+            } else {
+                env.services.clock.system_time()
+            };
+            status::finish((|| {
+                write_bytes(env, counter, &sample.to_le_bytes())?;
                 if frequency != 0 {
-                    writes.push((frequency, hz.to_vec()));
+                    let hz = crate::system::TICKS_PER_SECOND;
+                    write_bytes(env, frequency, &hz.to_le_bytes())?;
                 }
-                bridge::defer_writes(env, writes);
-                outcome
-            }),
-            allow_time_skip,
-        ));
+                Ok(())
+            })())
+        })
+    });
+    let action = settle(env.context, outcome)?;
+    if matches!(action, Action::Resume) {
+        machine.state.regs[0] = 0;
     }
-    process.write_guest(mem, counter, &sample(env).to_le_bytes())?;
-    if frequency != 0 {
-        process.write_guest(mem, frequency, &hz)?;
-    }
-    machine.state.regs[0] = 0;
-    Ok(Action::Resume)
+    Ok(action)
 }
+
+/// System classes without a pointer, handle or mask.
+#[rustfmt::skip]
+const PLAIN_SYSTEM_CLASSES: [u32; 22] = [
+    1, 2, 8, 21, 23, 28, 35, 37, 44, 58, 63, 76, 83, 102, 103, 105, 149, 154, 175, 206, 250, 1000,
+];
 
 pub(super) fn service(
     process: &mut Process64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     vm: &mut adv_machine::amd64::Vm64,
     number: usize,
     a: &[u64],
@@ -108,16 +103,29 @@ pub(super) fn service(
         }
         return Ok(());
     }
-    let mem = &mut vm.memory;
-    let shared =
-        |process: &mut Process64, env: &mut Env<'_>, mem: &mut SparseMemory| match bridge::call(
-            process, env, mem, number, a,
-        )? {
-            Outcome::Return(code) => status::check(code),
-            Outcome::Fail(reason) => Err(Error::Unsupported(reason)),
-            _ => Err(status::NOT_SUPPORTED.into()),
-        };
     let (handle, class) = (a[0] as u32, a[1] as u32);
+    let plain = match name {
+        "NtQuerySystemInformation" => PLAIN_SYSTEM_CLASSES.contains(&handle),
+        "NtQueryInformationToken" => matches!(class, 3 | 8 | 9 | 12 | 18 | 20),
+        "NtQueryObject" => matches!(class, 0 | 1 | 2 | 4),
+        "NtQueryInformationThread" => matches!(class, 1 | 12 | 14 | 16 | 17),
+        "NtQueryInformationProcess" => matches!(class, 4 | 12 | 18 | 22 | 24 | 31 | 34),
+        "NtSetInformationProcess" => matches!(class, 12 | 18 | 22),
+        "NtSetInformationThread" => matches!(class, 2 | 3 | 13 | 14 | 17),
+        _ => false,
+    };
+    if plain {
+        // These hold no pointer, handle or mask, or follow the caller's width.
+        let outcome = shared(env, process, vm, number, a)?;
+        settle(env.context, outcome)?;
+        if name == "NtQuerySystemInformation" && matches!(handle, 1 | 63) {
+            const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
+            let architecture = PROCESSOR_ARCHITECTURE_AMD64.to_le_bytes();
+            process.write_guest(&mut vm.memory, a[1], &architecture)?;
+        }
+        return Ok(());
+    }
+    let mem = &mut vm.memory;
     if name == "NtQuerySystemInformation" {
         let mut data = [0u8; 64];
         let size = match handle {
@@ -131,12 +139,8 @@ pub(super) fn service(
                 data[56] = PROCESSORS as u8;
                 64
             }
-            1 | 63 => {
-                shared(process, env, mem)?;
-                return Ok(process.write_guest(mem, a[1], &9u16.to_le_bytes())?);
-            }
             3 => {
-                let now = env.sys.clock.system_time();
+                let now = env.services.clock.system_time();
                 let boot = now.saturating_sub(crate::system::performance_counter(env));
                 data[..8].copy_from_slice(&boot.to_le_bytes());
                 data[8..16].copy_from_slice(&now.to_le_bytes());
@@ -162,8 +166,6 @@ pub(super) fn service(
                 let bytes = crate::system::logical_processors(false, true, u32::MAX);
                 return result(process, mem, a[1], a[2] as u32, a[3], &bytes);
             }
-            2 | 8 | 21 | 23 | 28 | 35 | 37 | 44 | 58 | 76 | 83 | 102 | 103 | 105 | 149 | 154
-            | 175 | 206 | 250 | 1000 => return shared(process, env, mem),
             _ => return Err(status::INVALID_INFO_CLASS.into()),
         };
         return result(process, mem, a[1], a[2] as u32, a[3], &data[..size]);
@@ -434,57 +436,8 @@ pub(super) fn service(
                 _ => return Ok(process.write_guest(mem, at, &r.suspend_count.to_le_bytes())?),
             }
         }
-        "NtQueryObject" if class == 1 => {
-            let mut bytes = vec![0; len.saturating_sub(18).min(65536) as usize];
-            let (r, n) = server::request(
-                env,
-                &mut GetObjectNameRequest {
-                    handle,
-                    ..Default::default()
-                },
-                &[],
-                &mut bytes,
-            )?;
-            return counted(process, mem, a, r.total, &bytes[..n], r.header.error, true);
-        }
-        "NtQueryObject" if class == 2 => {
-            let mut wire = [0; 108];
-            let (r, _) = server::request(
-                env,
-                &mut GetObjectTypeRequest {
-                    handle,
-                    ..Default::default()
-                },
-                &[],
-                &mut wire,
-            )?;
-            status::check(r.header.error)?;
-            let mut narrow = [0; 164];
-            let used = crate::object::write_object_type_entry(&wire, 0, &mut narrow) as usize;
-            let mut bytes = vec![0; used + 8];
-            bytes[..4].copy_from_slice(&narrow[..4]);
-            bytes[8..16].copy_from_slice(&at.wrapping_add(104).to_le_bytes());
-            bytes[16..].copy_from_slice(&narrow[8..used]);
-            return result(process, mem, at, len, a[4], &bytes);
-        }
         "NtQueryInformationToken" if matches!(class, 1 | 2 | 4 | 5 | 6 | 19 | 25 | 28) => {
             return token(process, env, mem, a);
-        }
-        "NtQueryInformationToken" if matches!(class, 3 | 8 | 9 | 12 | 18 | 20) => {
-            return shared(process, env, mem);
-        }
-        "NtQueryObject" if matches!(class, 0 | 4) => return shared(process, env, mem),
-        "NtQueryInformationThread" if matches!(class, 1 | 12 | 14 | 16 | 17) => {
-            return shared(process, env, mem);
-        }
-        "NtQueryInformationProcess" if matches!(class, 4 | 12 | 18 | 22 | 24 | 31 | 34) => {
-            return shared(process, env, mem);
-        }
-        "NtSetInformationProcess" if matches!(class, 12 | 18 | 22) => {
-            return shared(process, env, mem);
-        }
-        "NtSetInformationThread" if matches!(class, 2 | 3 | 13 | 14 | 17) => {
-            return shared(process, env, mem);
         }
         _ => return Err(status::INVALID_INFO_CLASS.into()),
     };
@@ -540,7 +493,7 @@ fn counted(
 
 fn token(
     process: &mut Process64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     mem: &mut SparseMemory,
     a: &[u64],
 ) -> Result<(), Error> {

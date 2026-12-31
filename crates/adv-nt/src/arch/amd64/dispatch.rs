@@ -1,9 +1,10 @@
 //! The Win64 syscall boundary. Wine's generated table counts i386 argument
 //! bytes. The common services take the same number of slots on AMD64.
 //! SYSCALL has replaced RCX with the return PC, leaving argument zero in R10.
-mod bridge;
+mod caller;
 mod creation;
-pub use bridge::complete_io;
+pub use caller::NtCtx;
+use caller::settle;
 pub mod file;
 mod info;
 pub(crate) mod section;
@@ -14,7 +15,7 @@ mod virtual_memory;
 pub mod win32k;
 
 use crate::{
-    information::{ProcessRequests, resolve_process},
+    information::resolve_process,
     process::amd64::{Process64, Thread64},
     protocol::TerminateProcessRequest,
     server,
@@ -23,8 +24,8 @@ use crate::{
 };
 use adv_cpu::{GuestVa, amd64::Access};
 use adv_machine::{
-    Env, Outcome,
-    amd64::{Machine64, SparseMemory},
+    ServiceContinuation, ServiceOutcome,
+    amd64::{Machine64, SparseMemory, Vm64},
 };
 
 pub enum Action {
@@ -55,7 +56,7 @@ pub enum Action {
         len: u32,
     },
     Yield,
-    Wait(adv_machine::Wait, adv_machine::Continuation, bool),
+    Wait(adv_machine::Wait, ServiceContinuation, bool),
     SpawnThread(Box<thread::Spawn>),
     File(Box<file::Request>),
     Suspend(u32),
@@ -132,12 +133,68 @@ pub fn observes_views(number: u32) -> bool {
     })
 }
 
+/// Runs the body both architectures share, straight on the process's memory.
+fn shared(
+    env: &mut NtCtx<'_>,
+    process: &mut Process64,
+    vm: &mut Vm64,
+    number: usize,
+    args: &[u64],
+) -> Result<ServiceOutcome, Error> {
+    let call = super::TABLE[number].ok_or(status::NOT_IMPLEMENTED)?;
+    let body = call.direct.ok_or_else(|| {
+        Error::Unsupported(format!("unsupported AMD64 syscall {}", SYSCALLS[number].0))
+    })?;
+    let io = status_block(SYSCALLS[number].0).map(|index| args[index]);
+    if let Some(io) = io {
+        // The server may finish the request before anything is written here.
+        vm.memory
+            .check(io, 16, Access::Write)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+    }
+    let outcome = env.run(process, vm, |env| body(env, args));
+    if let Some(io) = io
+        && matches!(
+            outcome,
+            ServiceOutcome::Block { .. } | ServiceOutcome::Return(status::PENDING)
+        )
+    {
+        crate::file::note_pending(env, io);
+    }
+    Ok(outcome)
+}
+
+/// The argument of a file call that points to its IO_STATUS_BLOCK.
+fn status_block(name: &str) -> Option<usize> {
+    Some(match name {
+        "NtFlushBuffersFile"
+        | "NtCancelIoFile"
+        | "NtUnlockFile"
+        | "NtQueryInformationFile"
+        | "NtQueryVolumeInformationFile"
+        | "NtSetInformationFile" => 1,
+        "NtCancelIoFileEx" | "NtCancelSynchronousIoFile" => 2,
+        "NtCreateFile" | "NtCreateNamedPipeFile" | "NtCreateMailslotFile" | "NtOpenFile" => 3,
+        "NtReadFile"
+        | "NtReadFileScatter"
+        | "NtWriteFile"
+        | "NtWriteFileGather"
+        | "NtQueryDirectoryFile"
+        | "NtDeviceIoControlFile"
+        | "NtFsControlFile"
+        | "NtFlushBuffersFileEx"
+        | "NtNotifyChangeDirectoryFile"
+        | "NtLockFile" => 4,
+        _ => return None,
+    })
+}
+
 pub fn syscall(
     machine: &mut Machine64,
     process: &mut Process64,
     thread: &mut Thread64,
     number: u32,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
 ) -> Result<Action, String> {
     if number >= 0x1000 {
         return win32k::syscall(process, machine, env, number);
@@ -151,9 +208,6 @@ pub fn syscall(
     };
     let count = bytes as usize / 4;
     server::set_time(env);
-    env.ext.insert(crate::sync::NativeStack(
-        machine.state.regs[adv_machine::amd64::RSP],
-    ));
     crate::file::invalidate_syscall(name);
     let result = (|| {
         let a = arguments(machine, count)?;
@@ -171,16 +225,10 @@ pub fn syscall(
                 };
                 thread.nt_continue(machine, GuestVa(a[0]))?;
                 if test != 0 {
-                    match crate::sync::test_alert(env, &[]) {
-                        Outcome::Return(code) => status::check(code)?,
-                        Outcome::Block {
-                            wait,
-                            then,
-                            allow_time_skip,
-                        } => return Ok(Action::Wait(wait, then, allow_time_skip)),
-                        Outcome::Fail(e) => return Err(Error::Unsupported(e)),
-                        _ => return Err(status::NOT_SUPPORTED.into()),
-                    }
+                    let outcome = env.run(process, &mut machine.vm, |env| {
+                        crate::sync::test_alert(env, &[])
+                    });
+                    return settle(env.context, outcome);
                 }
                 return Ok(Action::Resume);
             }
@@ -231,7 +279,8 @@ pub fn syscall(
             "NtCreateThreadEx" => {
                 return Ok(Action::SpawnThread(Box::new(thread::Spawn::new(
                     env,
-                    &mut machine.vm.memory,
+                    process,
+                    &mut machine.vm,
                     a,
                 )?)));
             }
@@ -250,7 +299,7 @@ pub fn syscall(
                 return Ok(Action::Yield);
             }
             "NtCreateUserProcess" => {
-                return creation::create(env, &mut machine.vm.memory, thread, &a);
+                return creation::create(env, process, &mut machine.vm, thread, &a);
             }
             "NtTerminateProcess" => {
                 let handle = a[0] as u32;
@@ -334,19 +383,10 @@ pub fn syscall(
                 info::service(process, env, &mut machine.vm, number, &a[..count])?;
             }
             _ => {
-                let outcome =
-                    bridge::call(process, env, &mut machine.vm.memory, number, &a[..count])?;
-                match outcome {
-                    Outcome::Return(code) => status::check(code)?,
-                    Outcome::Block {
-                        wait,
-                        then,
-                        allow_time_skip,
-                    } => {
-                        return Ok(Action::Wait(wait, then, allow_time_skip));
-                    }
-                    Outcome::Fail(error) => return Err(Error::Unsupported(error)),
-                    _ => return Err(Error::Unsupported("unsupported continuation".into())),
+                let outcome = shared(env, process, &mut machine.vm, number, &a[..count])?;
+                let action = settle(env.context, outcome)?;
+                if !matches!(action, Action::Resume) {
+                    return Ok(action);
                 }
             }
         }

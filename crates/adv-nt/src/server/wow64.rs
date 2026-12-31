@@ -83,7 +83,7 @@ fn native_and_wow64_clients() {
 #[test]
 #[ignore = "subprocess fixture: one Wine server per process"]
 fn native_services() {
-    use crate::dispatch::amd64::{Action, syscall};
+    use crate::dispatch::amd64::{Action, NtCtx, syscall};
     use crate::{memory, status};
     use adv_machine::amd64::{Machine64, PAGE, RSP};
 
@@ -104,48 +104,29 @@ fn native_services() {
     );
     assert_eq!(opened.header.error, 0);
     let (mut m, mut process, mut thread) = crate::process::amd64::tests::syscall_fixture(first.pid);
-    let cpu = adv_cpu::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
-    let mut owner =
-        adv_machine::Machine::new(cpu, crate::dispatch::Platform, adv_machine::Clock::real())
-            .unwrap();
-    owner.sys.set_process_identity(first.pid).unwrap();
-    owner.ext.insert(Link::new(
+    // Neither the services nor the calls need an i386 machine.
+    let mut services = adv_machine::Services::with_pid(adv_machine::Clock::real(), first.pid);
+    let mut ext = adv_machine::Ext::default();
+    ext.insert(Link::new(
         conn,
         Box::new(rt),
         Time::default(),
         0,
         first.tid,
-        &mut owner.sys,
+        &mut services,
     ));
-    native_io(
-        &root,
-        &mut Env {
-            context: 0,
-            cpu: &mut owner.cpu,
-            sys: &mut owner.sys,
-            ext: &mut owner.ext,
-            thunk: 0,
-        },
-        first.pid,
-    );
+    let mut env = NtCtx {
+        context: 0,
+        services: &mut services,
+        ext: &mut ext,
+    };
+    native_io(&root, &mut env, first.pid);
     let mut invoke = |m: &mut Machine64, name: &str| {
         let number = crate::syscalls::SYSCALLS
             .iter()
             .position(|&(n, _)| n == name)
             .unwrap();
-        syscall(
-            m,
-            &mut process,
-            &mut thread,
-            number as u32,
-            &mut Env {
-                context: 0,
-                cpu: &mut owner.cpu,
-                sys: &mut owner.sys,
-                ext: &mut owner.ext,
-                thunk: 0,
-            },
-        )
+        syscall(m, &mut process, &mut thread, number as u32, &mut env)
     };
     // The output and its nested pointers all live above the 32-bit boundary.
     let buffer = m.state.regs[RSP] + 0x800;
@@ -343,14 +324,14 @@ fn native_services() {
             Ok(Action::Terminate(73))
         ));
     }
-    drop(owner);
+    drop(ext);
     std::fs::remove_dir_all(root).unwrap();
 }
 
-// spec: NT-FILE-1, NT-FILE-6, NT-SYS-2
-fn native_io(root: &std::path::Path, env: &mut Env<'_>, pid: u32) {
+// spec: NT-FILE-1, NT-FILE-6, NT-SYS-2, WINE-SYS-20
+fn native_io(root: &std::path::Path, env: &mut crate::dispatch::amd64::NtCtx<'_>, pid: u32) {
     use crate::dispatch::amd64::{
-        Action, FlushScope, syscall,
+        Action, FlushScope, NtCtx, syscall,
         views::{Backing, View},
     };
     use crate::journal::{self, JournalEvent, SharedJournal};
@@ -380,6 +361,18 @@ fn native_io(root: &std::path::Path, env: &mut Env<'_>, pid: u32) {
     writer.write_all(b"pipe").unwrap();
     let pipe = fd_to_handle(env, reader.as_raw_fd(), 0x100001).unwrap();
     m.state.regs[10] = pipe.into();
+    // A status block that cannot be written fails the read before it takes data.
+    m.vm.memory
+        .write(
+            stack + 40,
+            [1, first, 8, 0, 0].map(u64::to_le_bytes).as_flattened(),
+        )
+        .unwrap();
+    assert!(matches!(
+        syscall(&mut m, &mut process, &mut thread, number("NtReadFile"), env),
+        Ok(Action::Resume)
+    ));
+    assert_eq!(m.state.regs[0] as u32, crate::status::ACCESS_VIOLATION);
     m.vm.memory
         .write(
             stack + 40,
@@ -435,7 +428,7 @@ fn native_io(root: &std::path::Path, env: &mut Env<'_>, pid: u32) {
     m.vm.memory.write(offset, &(-2i64).to_le_bytes()).unwrap();
     let h = fd_to_handle(env, file.as_raw_fd(), 0x100004).unwrap();
     handle_fd(env, h).unwrap();
-    let set_options = |env: &mut Env<'_>, h, value| {
+    let set_options = |env: &mut NtCtx<'_>, h, value| {
         env.ext.get_mut::<Link>().fds.get_mut(&h).unwrap().options = value
     };
     set_options(env, h, 0);
@@ -528,7 +521,7 @@ fn native_io(root: &std::path::Path, env: &mut Env<'_>, pid: u32) {
         panic!("expected queued write")
     };
     let (target, job) = req.begin();
-    let _ = crate::object::close(env, &[h]);
+    let _ = crate::object::close_handle(env, h);
     target
         .finish_detached(env, &mut m.vm.memory, &mut process, job())
         .unwrap();
@@ -540,6 +533,26 @@ fn native_io(root: &std::path::Path, env: &mut Env<'_>, pid: u32) {
     let mut iosb = [0; 16];
     m.vm.memory.read(io, &mut iosb).unwrap();
     assert_eq!(iosb, [0xcc; 16]);
+
+    // Another thread may run the completion of a request whose thread ended.
+    m.vm.memory.write(io, &[0xcc; 16]).unwrap();
+    let mut done = [0; 64];
+    done[..4].copy_from_slice(&2u32.to_le_bytes());
+    done[8..16].copy_from_slice(&io.to_le_bytes());
+    done[16..24].copy_from_slice(&io.to_le_bytes());
+    for (ended, expected) in [(true, [0xcc; 8]), (false, [0; 8])] {
+        crate::file::note_pending(env, io);
+        if ended {
+            crate::file::abandon(env, 0);
+        }
+        env.within(&mut process, &mut m.vm, |env| {
+            crate::file::complete_async(env, &done)
+        })
+        .unwrap();
+        m.vm.memory.read(io, &mut iosb).unwrap();
+        assert_eq!(iosb[..4], expected[..4]);
+        assert_eq!(iosb[8..], expected);
+    }
     close(env, event).unwrap();
 }
 

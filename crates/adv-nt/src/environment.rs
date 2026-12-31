@@ -2,8 +2,7 @@
 //! ntdll.so builds it (`dlls/ntdll/unix/env.c`): the variables it is given,
 //! the ones Wine adds for each process, then the ones the registry sets.
 
-use adv_machine::Env;
-
+use crate::host::Caller;
 use crate::protocol::{EnumKeyValueRequest, GetTokenSidRequest};
 use crate::registry;
 use crate::server;
@@ -144,7 +143,7 @@ impl Environment {
 
     /// `add_registry_environment`: the variables the registry sets, for a
     /// process whose first thread runs `env`.
-    pub fn add_registry(&mut self, env: &mut Env<'_>) -> Result<(), Error> {
+    pub fn add_registry(&mut self, env: &mut impl Caller) -> Result<(), Error> {
         let user = user_key(env)?;
         for path in [
             SYSTEM_ENVIRONMENT.to_owned(),
@@ -167,7 +166,7 @@ impl Environment {
         )?;
         // A 32-bit program on a win64 prefix has "(x86)" directories. Its ntdll
         // would choose them itself if it knew of the 64-bit side.
-        let wow64 = env.ext.try_get::<crate::process::Wow64>().is_some();
+        let wow64 = env.ext().try_get::<crate::process::Wow64>().is_some();
         self.add_values(
             env,
             CURRENT_VERSION,
@@ -195,7 +194,7 @@ impl Environment {
     }
 
     /// `add_registry_variables`: every value of `key`, `PATH` appended to.
-    fn add_variables(&mut self, env: &mut Env<'_>, key: u32) -> Result<(), Error> {
+    fn add_variables(&mut self, env: &mut impl Caller, key: u32) -> Result<(), Error> {
         let path = utf16("PATH");
         for index in 0.. {
             let mut request = EnumKeyValueRequest {
@@ -240,7 +239,7 @@ impl Environment {
     /// Each value of the key at `path` sets the variables it is listed with.
     fn add_values(
         &mut self,
-        env: &mut Env<'_>,
+        env: &mut impl Caller,
         path: &str,
         values: &[(&str, &[&str])],
     ) -> Result<(), Error> {
@@ -286,7 +285,7 @@ fn trim(units: &[u16]) -> &[u16] {
         .unwrap_or(units.len())]
 }
 
-fn open(env: &mut Env<'_>, path: &str) -> Result<Option<u32>, Error> {
+fn open(env: &mut impl Caller, path: &str) -> Result<Option<u32>, Error> {
     match registry::open_platform(env, path) {
         Ok(key) => Ok(Some(key)),
         Err(Error::Status(_)) => Ok(None),
@@ -295,7 +294,7 @@ fn open(env: &mut Env<'_>, path: &str) -> Result<Option<u32>, Error> {
 }
 
 /// `\Registry\User\<sid>` of the thread's user, as `open_hkcu_key` names it.
-pub fn user_key(env: &mut Env<'_>) -> Result<String, Error> {
+pub fn user_key(env: &mut impl Caller) -> Result<String, Error> {
     let mut request = GetTokenSidRequest {
         handle: EFFECTIVE_TOKEN,
         which_sid: TOKEN_USER,

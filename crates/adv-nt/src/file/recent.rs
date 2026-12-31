@@ -13,14 +13,14 @@ pub struct ReadSource {
 struct ReadRange {
     source: ReadSource,
     length: u32,
-    destination: u32,
+    destination: u64,
 }
 
 #[derive(Default)]
 pub struct RecentReads(VecDeque<ReadRange>);
 
 impl RecentReads {
-    pub(super) fn record(&mut self, fd: &HandleFd, destination: u32, offset: u64, length: u32) {
+    pub(super) fn record(&mut self, fd: &HandleFd, destination: u64, offset: u64, length: u32) {
         let cached = fd.file.as_ref().map(|file| &file.read_source);
         let file = cached.and_then(|file| file.borrow().upgrade()).or_else(|| {
             // SAFETY: the server descriptor is live for this call.
@@ -49,7 +49,7 @@ impl RecentReads {
 
     pub fn direct(&self, address: u32, length: u32) -> Option<ReadSource> {
         self.0.iter().rev().find_map(|read| {
-            let delta = address.checked_sub(read.destination)?;
+            let delta = u32::try_from(u64::from(address).checked_sub(read.destination)?).ok()?;
             (delta.checked_add(length)? <= read.length).then(|| ReadSource {
                 file: Arc::clone(&read.source.file),
                 offset: read.source.offset + u64::from(delta),

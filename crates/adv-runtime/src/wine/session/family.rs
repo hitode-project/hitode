@@ -388,12 +388,12 @@ impl Task<'_> {
     fn deliver(&mut self) -> Result<bool, String> {
         match self {
             Self::I386(m) => {
-                let delivered = m.visit_context(None, adv_nt::server::deliver)?;
+                let delivered = m.visit_context(None, |env| adv_nt::server::deliver(env))?;
                 Ok(deliver_signals(m)? || delivered)
             }
             Self::Native(s) => {
                 let mut services = s.services.borrow_mut();
-                let mut env = service_env(&mut services, s.current as u32);
+                let mut env = nt(&mut services, s.current as u32);
                 Ok(adv_nt::server::deliver(&mut env)
                     || adv_nt::server::suspend_pending(&env)
                     || s.shared
@@ -449,7 +449,7 @@ impl Task<'_> {
     fn detach(&mut self) -> Result<(), String> {
         match self {
             Self::I386(m) => {
-                m.visit_context(None, adv_nt::server::disconnect_process)?;
+                m.visit_context(None, |env| adv_nt::server::disconnect_process(env))?;
             }
             Self::Native(s) => {
                 if s.finished.is_none() {
@@ -469,7 +469,7 @@ impl Task<'_> {
     fn slice(&mut self, end: Instant, ui: bool) -> Result<(Stop, Option<Option<u64>>), String> {
         match self {
             Self::I386(machine) => {
-                machine.visit_context(None, adv_nt::server::run)?;
+                machine.visit_context(None, |env| adv_nt::server::run(env))?;
                 deliver_signals(machine)?;
                 probes::refresh(machine);
                 let result = if let Some(code) = machine.sys.process_identity.completion.exit_code()

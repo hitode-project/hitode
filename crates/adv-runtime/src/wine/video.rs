@@ -196,7 +196,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             if set {
                 let _ = adv_nt::sync::set_audio_event(env, handle);
             } else {
-                let _ = adv_nt::sync::reset_event(env, &[handle, 0]);
+                let _ = adv_nt::sync::reset_event(env, &[handle.into(), 0]);
             }
         },
     });

@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adv_cpu::backend::FilePage;
-use adv_machine::{Env, Outcome, Wait};
+use adv_machine::Wait;
 
 use super::{Access, Hold, RemoteFile, Store};
 use crate::file::volume::{Mounts, ReadFile, mounts};
+use crate::host::{Caller, Host, Reply, World};
 use crate::server::HandleFd;
+use crate::status;
 use crate::status::Error;
 
 /// How soon a parked read looks again: below any server's round trip at first,
@@ -25,7 +27,8 @@ const PAGE: u64 = 4096;
 const DISK_FULL: u32 = 0xc000_007f;
 const ACCESS_DENIED: u32 = 0xc000_0022;
 
-type Call = fn(&mut Env<'_>, &[u32]) -> Outcome;
+/// The call to make again, as the continuation of a parked thread.
+type Call<W> = for<'a, 'b> fn(&'b mut <W as World>::Env<'a>, &[u64]) -> <W as World>::Outcome;
 
 pub(crate) struct Files {
     store: Arc<Store>,
@@ -89,27 +92,24 @@ impl ReadFile for Reader {
 }
 
 /// Parks the calling guest thread, then makes the call again.
-fn again(env: &mut Env<'_>, waited: Duration, args: &[u32], call: Call) -> Outcome {
+fn again<H: Caller>(env: &mut H, waited: Duration, args: &[u64], call: Call<H::World>) -> Reply<H> {
     let args = args.to_vec();
     let poll = (waited.as_micros() as u64 / 16).clamp(POLL_US, POLL_MAX_US);
-    Outcome::Block {
-        wait: Wait::Until(env.sys.clock.now_us().saturating_add(poll)),
-        then: Box::new(move |env, _| call(env, &args)),
-        // The bytes take real time to arrive.
-        allow_time_skip: false,
-    }
+    let until = Wait::Until(env.services_mut().clock.now_us().saturating_add(poll));
+    // The bytes take real time to arrive.
+    H::World::block(until, false, move |env, _| call(env, &args))
 }
 
 /// Keeps the bytes of a read here until it is done, or says what to do instead
 /// while they have not arrived.
-pub(crate) fn before_read(
-    env: &mut Env<'_>,
+pub(crate) fn before_read<H: Host>(
+    env: &mut H,
     fd: &HandleFd,
-    offset: u32,
+    offset: u64,
     length: u32,
-    args: &[u32],
-    call: Call,
-) -> Result<Option<Hold>, Outcome> {
+    args: &[u64],
+    call: Call<H::World>,
+) -> Result<Option<Hold>, Reply<H>> {
     let mounts = mounts(env);
     let Some((store, file)) = mounts
         .network()
@@ -122,7 +122,7 @@ pub(crate) fn before_read(
     } else {
         // The call itself reports an unreadable offset.
         let mut bytes = [0; 8];
-        if env.cpu.read(offset, &mut bytes).is_err() {
+        if env.load(offset, &mut bytes).is_err() {
             return Ok(None);
         }
         Some(i64::from_le_bytes(bytes))
@@ -144,12 +144,12 @@ pub(crate) fn before_read(
 
 /// What to do instead of a change to a file that is still a cache. None once it
 /// is an ordinary file (HOST-NET-3).
-pub(crate) fn before_change(
-    env: &mut Env<'_>,
+pub(crate) fn before_change<H: Caller>(
+    env: &mut H,
     fd: RawFd,
-    args: &[u32],
-    call: Call,
-) -> Option<Outcome> {
+    args: &[u64],
+    call: Call<H::World>,
+) -> Option<Reply<H>> {
     let mounts = mounts(env);
     let store = mounts.network()?;
     let file = store.of_fd(fd)?;
@@ -161,18 +161,18 @@ pub(crate) fn before_change(
         Ok(()) => None,
         Err(error) => {
             log::warn!("network files: {error}");
-            Some(Outcome::Return(DISK_FULL))
+            Some(status::done(DISK_FULL))
         }
     }
 }
 
 /// Like [`before_read`] for a whole program image, which the server reads.
-pub(crate) fn before_image(
-    env: &mut Env<'_>,
+pub(crate) fn before_image<H: Caller>(
+    env: &mut H,
     fd: RawFd,
-    args: &[u32],
-    call: Call,
-) -> Result<Option<Hold>, Outcome> {
+    args: &[u64],
+    call: Call<H::World>,
+) -> Result<Option<Hold>, Reply<H>> {
     let mounts = mounts(env);
     let Some((store, file)) = mounts
         .network()

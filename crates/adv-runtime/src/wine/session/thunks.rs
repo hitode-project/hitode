@@ -224,7 +224,7 @@ impl Session64 {
                     return Err(format!("unsupported Win64 continuation in {name}"));
                 }
             };
-            self.threads[self.current].wait(wait, then, Some(entry), skip);
+            self.threads[self.current].wait_front(wait, then, entry, skip);
             return Ok(());
         }
         Ok(())

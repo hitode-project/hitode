@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use adv_cpu::backend::Prot;
 
 use super::*;
+use crate::host::read_pointer;
 use crate::object::{read_bytes, read_u32};
 use crate::protocol::{RecvSocketRequest, SendSocketRequest, SetAsyncDirectResultRequest};
 use crate::status::Status;
@@ -27,7 +28,7 @@ struct Pending(HashMap<u64, Transfer>);
 
 struct Transfer {
     handle: u32,
-    buffers: Vec<(u32, u32)>,
+    buffers: Vec<(u64, u32)>,
     length: u32,
     unix_flags: i32,
     operation: Operation,
@@ -39,9 +40,9 @@ enum Operation {
         sent: u32,
     },
     Receive {
-        address: u32,
-        length: u32,
-        flags: u32,
+        address: u64,
+        length: u64,
+        flags: u64,
     },
 }
 
@@ -72,7 +73,7 @@ fn socket_status(error: i32) -> Status {
     }
 }
 
-fn socket_fd(env: &mut Env<'_>, handle: u32) -> Result<server::HandleFd, Error> {
+fn socket_fd(env: &mut impl Caller, handle: u32) -> Result<server::HandleFd, Error> {
     let fd = server::handle_fd(env, handle)?;
     if fd.kind != FD_TYPE_SOCKET {
         return Err(INVALID_DEVICE_REQUEST.into());
@@ -144,16 +145,18 @@ fn guest_address(storage: &libc::sockaddr_storage) -> ([u8; 28], usize) {
 }
 
 impl Transfer {
-    fn read(env: &Env<'_>, args: &[u32], send: bool) -> Result<(Self, bool), Status> {
+    fn read(env: &impl Host, args: &[u64], send: bool) -> Result<(Self, bool), Status> {
         let size = if send { 32 } else { 48 };
-        if args[7] < size {
+        if (args[7] as u32) < size {
             return Err(status::BUFFER_TOO_SMALL);
         }
         let params = read_bytes(env, args[6], size)?;
         let word = |at| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
-        let pointer = |at| {
-            if word(at + 4) == 0 {
-                Ok(word(at))
+        let wide = env.is_64();
+        let pointer = |at: usize| {
+            let pointer = u64::from_le_bytes(params[at..at + 8].try_into().unwrap());
+            if wide || pointer >> 32 == 0 {
+                Ok(pointer)
             } else {
                 Err(status::ACCESS_VIOLATION)
             }
@@ -200,22 +203,24 @@ impl Transfer {
         });
         let mut length = 0u32;
         let mut buffers = Vec::new();
-        let list_len = count.checked_mul(8).ok_or(status::INVALID_PARAMETER)?;
-        if !env.cpu.accessible(list, list_len, Prot::READ) {
+        let list_len = count
+            .checked_mul(2 * env.pointer() as u32)
+            .ok_or(status::INVALID_PARAMETER)?;
+        if !env.accessible(list, list_len, Prot::READ) {
             return Err(status::ACCESS_VIOLATION);
         }
         buffers
             .try_reserve_exact(count as usize)
             .map_err(|_| status::NO_MEMORY)?;
-        for offset in (0..list_len).step_by(8) {
-            let at = list + offset;
+        for offset in (0..list_len).step_by(2 * env.pointer() as usize) {
+            let at = list + u64::from(offset);
             let len = read_u32(env, at)?;
-            buffers.push((read_u32(env, at + 4)?, len));
+            buffers.push((read_pointer(env, at + env.pointer())?, len));
             length = length.checked_add(len).ok_or(status::INVALID_PARAMETER)?;
         }
         Ok((
             Self {
-                handle: args[0],
+                handle: args[0] as u32,
                 buffers,
                 length,
                 unix_flags,
@@ -225,13 +230,13 @@ impl Transfer {
         ))
     }
 
-    fn run(&mut self, env: &mut Env<'_>, fd: &server::HandleFd) -> Result<(Status, u32), Status> {
+    fn run(&mut self, env: &mut impl Host, fd: &server::HandleFd) -> Result<(Status, u32), Status> {
         let send = matches!(self.operation, Operation::Send { .. });
         let protection = if send { Prot::READ } else { Prot::WRITE };
         if self
             .buffers
             .iter()
-            .any(|&(addr, len)| len != 0 && !env.cpu.accessible(addr, len, protection))
+            .any(|&(addr, len)| len != 0 && !env.accessible(addr, len, protection))
         {
             return Err(status::ACCESS_VIOLATION);
         }
@@ -245,9 +250,7 @@ impl Transfer {
                 for &(addr, len) in &self.buffers {
                     let end = start + len as usize;
                     if len != 0 {
-                        env.cpu
-                            .read(addr, &mut data[start..end])
-                            .map_err(|_| status::ACCESS_VIOLATION)?;
+                        env.load(addr, &mut data[start..end])?;
                     }
                     start = end;
                 }
@@ -297,10 +300,10 @@ impl Transfer {
                 } else {
                     read_u32(env, *length)?
                 };
-                if !env.cpu.accessible(*flags, 4, Prot::WRITE)
+                if !env.accessible(*flags, 4, Prot::WRITE)
                     || (*address != 0
-                        && (!env.cpu.accessible(*length, 4, Prot::WRITE)
-                            || !env.cpu.accessible(*address, capacity.min(28), Prot::WRITE)))
+                        && (!env.accessible(*length, 4, Prot::WRITE)
+                            || !env.accessible(*address, capacity.min(28), Prot::WRITE)))
                 {
                     return Err(status::ACCESS_VIOLATION);
                 }
@@ -363,11 +366,12 @@ impl Transfer {
     }
 }
 
-pub(super) fn transfer(env: &mut Env<'_>, args: &[u32], send: bool) -> Outcome {
+pub(super) fn transfer<H: Host>(env: &mut H, args: &[u64], send: bool) -> Reply<H> {
     let result = (|| {
         let [handle, event, apc, context, iosb] = args[..5].try_into().unwrap();
+        let [handle, event] = [handle, event].map(|arg: u64| arg as u32);
         let fd = socket_fd(env, handle)?;
-        if !env.cpu.accessible(iosb, 8, Prot::WRITE) {
+        if !env.accessible(iosb, 2 * env.pointer() as u32, Prot::WRITE) {
             return Err(status::ACCESS_VIOLATION.into());
         }
         let (mut transfer, force_async) = Transfer::read(env, args, send)?;
@@ -424,28 +428,28 @@ pub(super) fn transfer(env: &mut Env<'_>, args: &[u32], send: bool) -> Outcome {
             code = result;
         }
         if code == status::PENDING {
-            env.ext
+            env.ext_mut()
                 .get_or_default::<Pending>()
                 .0
-                .insert(u64::from(iosb), transfer);
+                .insert(iosb, transfer);
         }
         Ok((code, wait, options))
     })();
     match result {
-        Ok((code, 0, _)) => Outcome::Return(code),
+        Ok((code, 0, _)) => status::done(code),
         Ok((_, wait, options)) => {
-            crate::sync::wait_single(env, &[wait, u32::from(options & 0x10 != 0), 0])
+            crate::sync::wait_single(env, &[wait.into(), u64::from(options & 0x10 != 0), 0])
         }
         Err(error) => status::finish(Err(error)),
     }
 }
 
 pub(super) fn complete(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     user: u64,
     code: Status,
 ) -> Result<Option<(Status, u32)>, Error> {
-    let Some(mut transfer) = env.ext.get_or_default::<Pending>().0.remove(&user) else {
+    let Some(mut transfer) = env.ext_mut().get_or_default::<Pending>().0.remove(&user) else {
         return Ok(None);
     };
     if code != ALERTED {
@@ -461,15 +465,16 @@ pub(super) fn complete(
         Err(error) => return Err(error),
     };
     if code == DEVICE_NOT_READY {
-        env.ext.get_mut::<Pending>().0.insert(user, transfer);
+        env.ext_mut().get_mut::<Pending>().0.insert(user, transfer);
         return Ok(Some((status::PENDING, 0)));
     }
     Ok(Some((code, count)))
 }
 
-pub(super) fn available(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub(super) fn available<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         let [handle, event, apc, context, iosb, _, _, _, out, len] = args.try_into().unwrap();
+        let [handle, event, len] = [handle, event, len].map(|arg: u64| arg as u32);
         if len < 4 {
             return Err(status::BUFFER_TOO_SMALL.into());
         }
@@ -514,11 +519,7 @@ pub(super) fn available(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             io::event_op(env, event, 1)?;
         }
         if apc != 0 {
-            if let Outcome::Return(code) =
-                crate::sync::queue_apc(env, &[u32::MAX - 1, apc, context, iosb, 0])
-            {
-                status::check(code)?;
-            }
+            crate::sync::queue_user_apc(env, u32::MAX - 1, apc, [context, iosb, 0])?;
         } else if context != 0 && fd.options & FILE_SYNCHRONOUS_IO == 0 {
             io::add_completion(env, handle, context, status::SUCCESS, 0, false)?;
         }

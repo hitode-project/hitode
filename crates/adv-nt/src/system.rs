@@ -4,6 +4,7 @@ use adv_cpu::{PROCESSOR_IDENTITY, PROCESSOR_MASK, PROCESSORS};
 use adv_machine::layout::{GRANULE, PAGE};
 use adv_machine::{Env, Outcome};
 
+use crate::host::{Caller, Host, Reply};
 use crate::memory::USER_END;
 use crate::object::{write_bytes, write_u32};
 use crate::status::{self, Error};
@@ -24,12 +25,13 @@ const WINE_VERSION: &str = "11.0";
 const WINE_BUILD: &str = "wine-11.0";
 
 /// NtQuerySystemInformation(class, *info, size, *result_size)
-pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[class, info, size, result_size] = args else {
         unreachable!()
     };
+    let [class, size] = [class, size].map(|arg| arg as u32);
     status::finish((|| {
-        let write = |bytes: &[u8], exact, env: &mut Env<'_>| -> Result<(), Error> {
+        let write = |bytes: &[u8], exact, env: &mut H| -> Result<(), Error> {
             if result_size != 0 {
                 write_u32(env, result_size, bytes.len() as u32)?;
             }
@@ -48,17 +50,15 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 let mut bytes = [0u8; 48];
                 // InterruptTime, SystemTime and TimeZoneBias are adjacent KSYSTEM_TIME values.
                 let mut clocks = [0u8; 32];
-                env.cpu
-                    .read(crate::kuser::ADDRESS + 8, &mut clocks)
-                    .map_err(|_| status::ACCESS_VIOLATION)?;
+                env.load(u64::from(crate::kuser::ADDRESS) + 8, &mut clocks)?;
                 let interrupt = u64::from_le_bytes(clocks[..8].try_into().unwrap());
                 let system = u64::from_le_bytes(clocks[12..20].try_into().unwrap());
                 let bias = &clocks[24..32];
-                let boot = match env.ext.try_get::<BootTime>() {
+                let boot = match env.ext().try_get::<BootTime>() {
                     Some(boot) => boot.0,
                     None => {
                         let boot = system - interrupt;
-                        env.ext.insert(BootTime(boot));
+                        env.ext_mut().insert(BootTime(boot));
                         boot
                     }
                 };
@@ -358,8 +358,8 @@ pub fn query_performance_counter(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 pub(crate) const TICKS_PER_SECOND: u64 = 10_000_000;
 
-pub(crate) fn performance_counter(env: &Env<'_>) -> u64 {
-    env.sys.clock.now_us() * 10
+pub(crate) fn performance_counter(env: &impl Caller) -> u64 {
+    env.services().clock.now_us() * 10
 }
 
 /// NtQuerySystemTime(*time)
@@ -370,8 +370,8 @@ pub fn query_time(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// SYSTEM_CPU_INFORMATION, using the same guest identity and feature bits as KUSER.
-fn processor_information(env: &Env<'_>) -> [u8; 12] {
-    let cpuid = env.cpu.cpuid_features();
+fn processor_information(env: &impl Host) -> [u8; 12] {
+    let cpuid = env.cpuid_features();
     let mut features: u32 = 0x0080_0275;
     for (bit, mask) in [(4, 2), (23, 0x100), (26, 0x10000)] {
         if cpuid & (1 << bit) != 0 {
@@ -412,7 +412,7 @@ pub fn set_time(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtQueryTimerResolution(*minimum, *maximum, *current)
-pub fn query_timer_resolution(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn query_timer_resolution<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         for (address, value) in [(args[0], 156250), (args[1], 10000), (args[2], 10000)] {
             write_u32(env, address, value)?;
@@ -424,24 +424,24 @@ pub fn query_timer_resolution(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 struct TimerResolution(bool);
 
 /// NtSetTimerResolution(resolution, set, *current)
-pub fn set_timer_resolution(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_timer_resolution<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     status::finish((|| {
         write_u32(env, args[2], 10000)?;
         let requested = env
-            .ext
+            .ext()
             .try_get::<TimerResolution>()
             .is_some_and(|value| value.0);
         if !requested && args[1] as u8 == 0 {
             return Err(0xc000_0245.into());
         }
-        env.ext.insert(TimerResolution(args[1] as u8 != 0));
+        env.ext_mut().insert(TimerResolution(args[1] as u8 != 0));
         Ok(())
     })())
 }
 
 /// NtWow64GetNativeSystemInformation: this i386 machine is native.
 pub fn query_native(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    let mut args = args.to_vec();
+    let mut args: Vec<u64> = args.iter().map(|&arg| arg.into()).collect();
     if args[0] == 114 {
         args[0] = 0;
     }
@@ -671,7 +671,12 @@ const FIRMWARE_HEADER: u32 = 16;
 
 /// SystemFirmwareTableInformation, as Wine's `enum_firmware_info` and
 /// `get_firmware_info`.
-fn firmware_table(env: &mut Env<'_>, info: u32, size: u32, result_size: u32) -> Result<(), Error> {
+fn firmware_table(
+    env: &mut impl Host,
+    info: u64,
+    size: u32,
+    result_size: u64,
+) -> Result<(), Error> {
     if size < FIRMWARE_HEADER {
         if result_size != 0 {
             write_u32(env, result_size, 0)?;
@@ -698,14 +703,14 @@ fn firmware_table(env: &mut Env<'_>, info: u32, size: u32, result_size: u32) -> 
     if size < required {
         return Err(status::BUFFER_TOO_SMALL.into());
     }
-    write_bytes(env, info + FIRMWARE_HEADER, &table)?;
+    write_bytes(env, info + u64::from(FIRMWARE_HEADER), &table)?;
     Ok(())
 }
 
 /// The SMBIOS tables of the virtual machine, as Wine's `create_smbios_data`
 /// builds them, from fixed strings rather than the host's: no serial
 /// numbers, no UUID, and the emulated processor.
-fn smbios(env: &Env<'_>) -> Vec<u8> {
+fn smbios(env: &impl Host) -> Vec<u8> {
     let mut tables = Smbios::default();
     // BIOS: vendor, version, start segment, date, ROM size, characteristics
     // "not supported", no extensions, releases "not supported".
@@ -754,13 +759,13 @@ const PRODUCT: &str = "Hitode Virtual Machine";
 
 /// `append_smbios_processor` for one package of every processor, one thread
 /// a core.
-fn processor(env: &Env<'_>) -> Vec<u8> {
+fn processor(env: &impl Host) -> Vec<u8> {
     let cores = PROCESSORS as u8;
     // Socket, a central processor of unknown family, vendor.
     let mut processor = vec![1, 3, 2, 2];
     // The CPUID signature and feature bits.
     processor.extend_from_slice(&PROCESSOR_IDENTITY.signature.to_le_bytes());
-    processor.extend_from_slice(&env.cpu.cpuid_features().to_le_bytes());
+    processor.extend_from_slice(&env.cpuid_features().to_le_bytes());
     // Version, no voltage or clocks, enabled, unknown socket and caches.
     processor.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 0x41, 2]);
     processor.extend_from_slice(&[0xff; 6]);
@@ -803,13 +808,13 @@ impl Smbios {
 
 /// Wine's list_processes reply converted to i386 SYSTEM_PROCESS_INFORMATION.
 fn process_information(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     class: u32,
-    info: u32,
+    info: u64,
     size: u32,
-    returned: u32,
+    returned: u64,
 ) -> Result<(), Error> {
-    let (bytes, length, code) = process_list(env, class, u64::from(info), size, false)?;
+    let (bytes, length, code) = process_list(env, class, info, size, false)?;
     if !bytes.is_empty() {
         write_bytes(env, info, &bytes)?;
     }
@@ -822,7 +827,7 @@ fn process_information(
 /// Convert Wine's packed process list to the caller's SYSTEM_PROCESS_INFORMATION
 /// layout. The name buffer follows the array of thread records in each entry.
 pub(crate) fn process_list(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     class: u32,
     info: u64,
     size: u32,
@@ -938,11 +943,11 @@ pub(crate) fn process_list(
 
 /// The server's handle list, translated to either NT handle-information layout.
 fn handle_information(
-    env: &mut Env<'_>,
+    env: &mut impl Host,
     class: u32,
-    info: u32,
+    info: u64,
     size: u32,
-    returned: u32,
+    returned: u64,
 ) -> Result<(), Error> {
     let (header, entry_size) = if class == 16 { (4, 16) } else { (8, 28) };
     if size < header + entry_size {
@@ -1099,7 +1104,12 @@ pub(crate) fn logical_processors(extended: bool, wide: bool, relation: u32) -> V
     bytes
 }
 
-fn process_image_name(env: &mut Env<'_>, info: u32, size: u32, returned: u32) -> Result<(), Error> {
+fn process_image_name(
+    env: &mut impl Host,
+    info: u64,
+    size: u32,
+    returned: u64,
+) -> Result<(), Error> {
     if returned != 0 {
         write_u32(env, returned, 12)?;
     }
@@ -1131,7 +1141,7 @@ fn process_image_name(env: &mut Env<'_>, info: u32, size: u32, returned: u32) ->
     status::check(result)?;
     let output = crate::object::read_u32(env, info + 8)?;
     write_bytes(env, output, &bytes[..size])?;
-    write_bytes(env, output + size as u32, &[0; 2])?;
+    write_bytes(env, u64::from(output) + size as u64, &[0; 2])?;
     write_u32(env, info + 4, reply.len | ((reply.len + 2) << 16))?;
     Ok(())
 }
@@ -1226,10 +1236,11 @@ const USER_PRESENT: u32 = 4;
 const POWER_SIZE: u32 = 24;
 
 /// NtPowerInformation(level, *input, input_size, *output, output_size)
-pub fn power_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn power_information<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let &[level, input, _, output, size] = args else {
         unreachable!()
     };
+    let [level, size] = [level, size].map(|arg| arg as u32);
     status::finish((|| match level {
         PROCESSOR_INFORMATION => {
             if output == 0 || size == 0 {
@@ -1245,7 +1256,7 @@ pub fn power_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 for (index, field) in [number, mhz, mhz, mhz].into_iter().enumerate() {
                     bytes[4 * index..4 * index + 4].copy_from_slice(&field.to_le_bytes());
                 }
-                write_bytes(env, output + number * POWER_SIZE, &bytes)?;
+                write_bytes(env, output + u64::from(number * POWER_SIZE), &bytes)?;
             }
             Ok(())
         }
@@ -1274,10 +1285,10 @@ pub fn power_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtDisplayString writes the Unicode string to Wine's error channel.
-pub fn display_string(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn display_string<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     if args[0] == 0 {
         log::error!(target: "wine", "(null)");
-        return Outcome::Return(status::SUCCESS);
+        return status::done(status::SUCCESS);
     }
     status::finish((|| {
         let string = crate::object::read_unicode_string(env, args[0])?;
@@ -1312,8 +1323,8 @@ pub fn query_environment_ex(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
 }
 
 /// Wine 11.0's NtRaiseHardError stub.
-pub fn raise_hard_error(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
-    Outcome::Return(status::NOT_IMPLEMENTED)
+pub fn raise_hard_error<H: Host>(_env: &mut H, _args: &[u64]) -> Reply<H> {
+    status::done(status::NOT_IMPLEMENTED)
 }
 
 /// Wine 11.0's NtShutdownSystem stub.
@@ -1329,15 +1340,16 @@ pub fn debug_control(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
 struct ExecutionState(u32);
 
 /// NtSetThreadExecutionState retains Wine's process-wide, harmless state.
-pub fn set_execution_state(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+pub fn set_execution_state<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
+    let requested = args[0] as u32;
     let current = env
-        .ext
+        .ext()
         .try_get::<ExecutionState>()
         .map_or(7, |state| state.0);
     status::finish((|| {
         write_u32(env, args[1], current)?;
-        if current & 0x8000_0000 == 0 || args[0] & 0x8000_0000 != 0 {
-            env.ext.insert(ExecutionState(args[0]));
+        if current & 0x8000_0000 == 0 || requested & 0x8000_0000 != 0 {
+            env.ext_mut().insert(ExecutionState(requested));
         }
         Ok(())
     })())
@@ -1380,7 +1392,10 @@ mod tests {
                 }
 
                 let run = |env: &mut Env<'_>, size| {
-                    query(env, &[SYSTEM_TIME_OF_DAY_INFORMATION, info, size, length])
+                    query(
+                        env,
+                        &[SYSTEM_TIME_OF_DAY_INFORMATION, info, size, length].map(u64::from),
+                    )
                 };
                 assert!(matches!(run(env, 48), Outcome::Return(status::SUCCESS)));
                 let boot = (system - interrupt).to_le_bytes();

@@ -446,7 +446,7 @@ fn api_set_section<'a>(dll: &'a [u8], sections: &[adv_pe::Section]) -> Result<&'
     Ok(map)
 }
 
-fn main_section(env: &mut Env<'_>, image: &str) -> Result<u32, status::Error> {
+fn main_section(env: &mut impl crate::host::Caller, image: &str) -> Result<u32, status::Error> {
     let name: Vec<u16> = format!(r"\??\{image}").encode_utf16().collect();
     let file = file::open_path(
         env,
@@ -865,11 +865,13 @@ pub fn start_connected<B: Backend>(
         peb: u64::from(block),
         ..Default::default()
     };
-    let (reply, _) =
-        machine
-            .ext
-            .get_mut::<Link>()
-            .call(main, &mut machine.cpu, &mut done, &[], &mut [])?;
+    let (reply, _) = machine.ext.get_mut::<Link>().call(
+        main,
+        Some(&mut machine.cpu),
+        &mut done,
+        &[],
+        &mut [],
+    )?;
     if reply.header.error != 0 {
         return Err(Error::Status("init_process_done", reply.header.error));
     }

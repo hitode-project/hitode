@@ -56,7 +56,8 @@ impl Ui<'_> {
     }
 
     fn poke(&mut self) -> Result<(), String> {
-        self.machine.visit_context(None, adv_nt::server::run)?;
+        self.machine
+            .visit_context(None, |env| adv_nt::server::run(env))?;
         self.wake.signal();
         Ok(())
     }

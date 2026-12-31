@@ -311,7 +311,7 @@ fn execute(env: &mut ServiceEnv<'_>, code: u32, args: u64) -> Result<(), String>
         0 | 1 | 15 | 26 | 30 | 32 => {}
         2 => {
             let handle = read(env, args)?;
-            adv_nt::sync::set_event_service(env, handle)
+            adv_nt::sync::signal(env, handle, 1)
                 .map_err(|_| "main loop event failed".to_string())?;
             return Ok(());
         }

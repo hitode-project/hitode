@@ -4,6 +4,7 @@
 use adv_cpu::backend::GuestExt;
 use adv_machine::{Env, Outcome};
 
+use crate::host::Caller;
 use crate::protocol::{CloseHandleRequest, DupHandleRequest, FIXED_SIZE, Request};
 use crate::server::Link;
 
@@ -64,12 +65,12 @@ fn parse_wine_log_tag(line: &str) -> Option<(&'static str, &str, &str)> {
     (ok(channel, 32) && ok(func, 64)).then_some((level, channel, func))
 }
 
-fn log_debug(env: &Env<'_>, bytes: &[u8]) {
+fn log_debug(env: &impl Caller, bytes: &[u8]) {
     let line = String::from_utf8_lossy(bytes);
     let trimmed = line.trim_end();
     log::warn!(target: "wine", "{trimmed}");
     if let Some(counts) = env
-        .ext
+        .ext()
         .try_get::<std::rc::Rc<std::cell::RefCell<WineLogCounts>>>()
         && let Some((level, channel, func)) = parse_wine_log_tag(trimmed)
     {
@@ -162,7 +163,7 @@ fn server_call(env: &mut Env<'_>, request: u32) -> Outcome {
 }
 
 fn send_raw(
-    env: &mut Env<'_>,
+    env: &mut impl Caller,
     fixed: &mut [u8; FIXED_SIZE],
     data: &[Vec<u8>],
     reply: &mut [u8],
@@ -173,13 +174,11 @@ fn send_raw(
         .then(|| [word(12), word(16), word(20), word(32)]);
     let close = (word(0) as i32 == CloseHandleRequest::NUMBER).then(|| word(12));
     let parts: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-    let context = env.context;
-    let link = env
-        .ext
-        .try_get_mut::<Link>()
-        .ok_or("no server connection")?;
+    let context = env.context();
+    let (ext, guest) = env.ext_and_guest();
+    let link = ext.try_get_mut::<Link>().ok_or("no server connection")?;
     let size = link
-        .call_raw(context, env.cpu, fixed, &parts, reply)
+        .call_raw(context, guest, fixed, &parts, reply)
         .map_err(|error| format!("server call failed: {error}"))?;
     if u32::from_le_bytes(fixed[..4].try_into().unwrap()) == 0 {
         if let Some([source, handle, destination, options]) = duplicate {
@@ -194,7 +193,7 @@ fn send_raw(
         // Invalidation queues WM_PAINT. An immediate handoff here can let
         // BeginPaint validate the region before win32u sends a synchronous
         // redraw, so UpdateWindow returns while painting is still in progress.
-        env.sys.note_queued_notification();
+        env.note_queued_notification();
     }
     Ok(size)
 }
@@ -237,7 +236,7 @@ fn forward(env: &mut Env<'_>, request: u32) -> Result<u32, String> {
 /// Native __server_request_info aligns the reply pointer and uses two
 /// fields per vector (an aligned pointer and a 32-bit data size). The request and reply wire format is shared.
 pub fn call64(
-    env: &mut Env<'_>,
+    env: &mut crate::dispatch::amd64::NtCtx<'_>,
     mem: &mut adv_machine::amd64::SparseMemory,
     code: u32,
     args: u64,
@@ -330,8 +329,7 @@ pub fn call64(
             Ok(u32::from_le_bytes(fixed[..4].try_into().unwrap()))
         }
         7 => {
-            env.sys.poll_observation(adv_machine::Observation::Clock);
-            mem.write(args, &env.sys.clock.system_time().to_le_bytes())
+            mem.write(args, &env.services.clock.system_time().to_le_bytes())
                 .map_err(|_| ACCESS_VIOLATION)?;
             Ok(0)
         }

@@ -358,7 +358,7 @@ impl crate::process::amd64::Process64 {
     pub fn install_parameters(
         &mut self,
         vm: &mut adv_machine::amd64::Vm64,
-        env: &mut adv_machine::Env<'_>,
+        env: &mut crate::dispatch::amd64::NtCtx<'_>,
         startup: &Startup<'_>,
         info_size: u32,
     ) -> Result<(), crate::status::Error> {

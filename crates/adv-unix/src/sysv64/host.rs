@@ -2,11 +2,8 @@
 use super::string;
 use crate::{libc, ntdll};
 use adv_cpu::amd64::Access;
-use adv_machine::{
-    Env,
-    amd64::{Machine64, MemoryError, PAGE, Placement, RSP, Vm64},
-};
-use adv_nt::{file::Files, path};
+use adv_machine::amd64::{Machine64, MemoryError, PAGE, Placement, RSP, Vm64};
+use adv_nt::{file::Files, host::Caller, path};
 use std::path::Path;
 
 #[derive(Default)]
@@ -43,7 +40,7 @@ impl Host {
     pub fn data_dir(
         &mut self,
         vm: &mut Vm64,
-        env: &Env<'_>,
+        env: &impl Caller,
         modules: &Path,
     ) -> Result<u64, MemoryError> {
         if let Some(name) = self.data_dir {
@@ -51,7 +48,7 @@ impl Host {
         }
         // <install>/lib/wine/x86_64-windows
         let host = modules.ancestors().nth(3).unwrap().join("share/wine");
-        let name = path::nt_name(&env.ext.get::<Files>().dosdevices, &host);
+        let name = path::nt_name(&env.ext().get::<Files>().dosdevices, &host);
         let bytes = ntdll::wide(&name);
         let base = vm.allocate(Placement::ApertureTopDown, bytes.len() as u64)?;
         vm.memory.write(base.0, &bytes)?;
@@ -63,12 +60,12 @@ impl Host {
         &mut self,
         name: &str,
         m: &mut Machine64,
-        env: &mut Env<'_>,
+        env: &mut impl Caller,
     ) -> Result<u64, MemoryError> {
         match self.files.call(name, m, env) {
             Ok(value) => Ok(value),
             Err(code) => {
-                let at = self.errno(&mut m.vm, env.context as usize)?;
+                let at = self.errno(&mut m.vm, env.context() as usize)?;
                 m.vm.memory.write(at, &code.to_le_bytes())?;
                 Ok(if name == "fopen" { 0 } else { u64::MAX })
             }
@@ -165,7 +162,7 @@ pub fn stpcpy(m: &mut Machine64) -> Result<u64, String> {
 }
 
 /// Names returned by ntdll.so are allocated on the process heap by the caller.
-pub fn file_name(env: &Env<'_>, m: &Machine64, unix: bool) -> Result<(Vec<u8>, u32), u32> {
+pub fn file_name(env: &impl Caller, m: &Machine64, unix: bool) -> Result<(Vec<u8>, u32), u32> {
     use adv_nt::status::ACCESS_VIOLATION;
     let r = m.state.regs;
     let mem = &m.vm.memory;

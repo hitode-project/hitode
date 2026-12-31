@@ -1,6 +1,9 @@
 //! Native process parameters and attributes around the shared Wine startup handshake.
 use super::*;
+use crate::host::Host;
+use crate::object::Attributes;
 use crate::process::creation::{self, Children, Launch};
+use adv_machine::ServiceEnv;
 
 fn text(mem: &SparseMemory, at: u64, size: usize) -> Result<String, Status> {
     if size > u16::MAX as usize || size & 1 != 0 {
@@ -20,11 +23,13 @@ fn text(mem: &SparseMemory, at: u64, size: usize) -> Result<String, Status> {
 }
 
 pub(super) fn create(
-    env: &mut Env<'_>,
-    mem: &mut SparseMemory,
+    env: &mut NtCtx<'_>,
+    process: &mut Process64,
+    vm: &mut Vm64,
     thread: &Thread64,
     a: &Args,
 ) -> Result<Action, Error> {
+    let mem = &mut vm.memory;
     let children = env.ext.try_get::<Children>().ok_or(status::NOT_SUPPORTED)?;
     let params = a[8];
     let normalized = word(mem, params.wrapping_add(8))? & 1 != 0;
@@ -46,7 +51,7 @@ pub(super) fn create(
     if image.to_ascii_lowercase().ends_with("\\explorer.exe") && command.ends_with(" /desktop") {
         return Ok(Action::Desktop);
     }
-    if crate::process::auto_debugger(&image, &command, env.sys.pid) {
+    if crate::process::auto_debugger(&image, &command, env.services.pid) {
         env.ext.insert(crate::exception::Postmortem);
         if let Some(record) = thread.postmortem(mem) {
             env.ext.insert(record);
@@ -91,6 +96,10 @@ pub(super) fn create(
         }
     }
     let pe = creation::inspect(env, &mut image)?;
+    let mut attributes =
+        |index: usize| env.within(process, vm, |env| Attributes::wire_at(env, a[index]));
+    let (process_attr, thread_attr) = (attributes(4)?, attributes(5)?);
+    let mem = &mut vm.memory;
     let (startup, environment) = crate::params::serialize_startup64(mem, params, &image)?;
     let request = Launch {
         process_access: a[2] as u32,
@@ -99,8 +108,8 @@ pub(super) fn create(
         thread_flags: a[7] as u32,
         parent,
         token,
-        process_attr: bridge::attributes(env, mem, &a[2..])?,
-        thread_attr: bridge::attributes(env, mem, &a[3..])?,
+        process_attr,
+        thread_attr,
         startup,
         environment,
     };
@@ -125,12 +134,15 @@ pub(super) fn create(
     Ok(Action::Wait(
         adv_machine::Wait::Yield,
         Box::new(move |env, _| {
-            crate::sync::wait_then(env, created.info, move |env, code| {
-                let result = creation::check_startup(env, created.info, code);
+            crate::sync::wait_then(env, created.info, move |env: &mut ServiceEnv<'_>, code| {
+                let result = creation::check_startup(env, created.info, code).and_then(|()| {
+                    for (ptr, bytes) in &writes {
+                        env.store(*ptr, bytes)?;
+                    }
+                    Ok(())
+                });
                 let _ = server::close(env, created.info);
-                if result.is_ok() {
-                    bridge::defer_writes(env, writes);
-                } else {
+                if result.is_err() {
                     let _ = server::close(env, created.process);
                     let _ = server::close(env, created.thread);
                 }

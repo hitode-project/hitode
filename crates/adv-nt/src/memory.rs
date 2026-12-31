@@ -19,6 +19,7 @@ use adv_machine::layout::{DYN_END, GRANULE, PAGE};
 use adv_machine::vm::align_up;
 use adv_machine::{Env, Outcome, Vm};
 
+use crate::host::{Host, Reply};
 use crate::status::{self, Status};
 use crate::unixlib;
 
@@ -1704,9 +1705,9 @@ pub fn set_information(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// Guest threads share one execution owner; a fence completes Wine's barrier.
-pub fn flush_write_buffers(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
+pub fn flush_write_buffers<H: Host>(_env: &mut H, _args: &[u64]) -> Reply<H> {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    Outcome::Return(status::SUCCESS)
+    status::done(status::SUCCESS)
 }
 
 /// NtWow64AllocateVirtualMemory64(process, *base64, zero_bits64, *size64, type, protect)

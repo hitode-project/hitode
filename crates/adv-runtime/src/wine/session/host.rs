@@ -557,7 +557,7 @@ impl Host {
             Time::now(&mut clock),
             0,
             first.tid,
-            &mut services.sys,
+            &mut services.sys.services,
         ));
         adv_nt::nls::set_locales(
             &mut services.ext,
@@ -567,14 +567,14 @@ impl Host {
         process
             .install_parameters(
                 &mut machine.vm,
-                &mut service_env(&mut services, 0),
+                &mut nt(&mut services, 0),
                 startup,
                 first.info_size,
             )
             .map_err(|e| format!("process parameters: {e:?}"))?;
         if loader.is_some() {
             process
-                .register_image(&mut service_env(&mut services, 0), startup.image, &image)
+                .register_image(&mut nt(&mut services, 0), startup.image, &image)
                 .map_err(|e| format!("main image view: {e:?}"))?;
         }
         let mut done = adv_nt::protocol::InitProcessDoneRequest {
@@ -583,7 +583,7 @@ impl Host {
             ..Default::default()
         };
         let (reply, _) =
-            adv_nt::server::request(&mut service_env(&mut services, 0), &mut done, &[], &mut [])
+            adv_nt::server::request(&mut nt(&mut services, 0), &mut done, &[], &mut [])
                 .map_err(|e| format!("init_process_done: {e:?}"))?;
         if reply.header.error != 0 {
             return Err(format!("init_process_done: {:#x}", reply.header.error));

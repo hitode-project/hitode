@@ -59,7 +59,7 @@ fn map_live(
     Ok(true)
 }
 
-fn file(env: &mut Env<'_>, handle: u32) -> Result<File, Error> {
+fn file(env: &mut NtCtx<'_>, handle: u32) -> Result<File, Error> {
     let fd = server::handle_fd(env, handle)?;
     // SAFETY: fd owns the descriptor through the duplication.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd.fd) };
@@ -82,7 +82,7 @@ struct Map {
 }
 
 fn mapping(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     handle: u32,
     access: u32,
 ) -> Result<(GetMappingInfoReply, [u8; PE_IMAGE_INFO_SIZE]), Error> {
@@ -108,7 +108,12 @@ struct Mapped {
     action: Action,
 }
 
-fn map(env: &mut Env<'_>, vm: &mut Vm64, process: &mut Process64, m: Map) -> Result<Mapped, Error> {
+fn map(
+    env: &mut NtCtx<'_>,
+    vm: &mut Vm64,
+    process: &mut Process64,
+    m: Map,
+) -> Result<Mapped, Error> {
     if !m.base.is_multiple_of(GRANULE) || !m.offset.is_multiple_of(GRANULE) {
         return Err(0xc000_0220.into());
     }
@@ -126,7 +131,7 @@ fn map(env: &mut Env<'_>, vm: &mut Vm64, process: &mut Process64, m: Map) -> Res
 }
 
 fn map_data(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     vm: &mut Vm64,
     process: &mut Process64,
     m: Map,
@@ -252,7 +257,7 @@ fn map_data(
 }
 
 fn map_image(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     vm: &mut Vm64,
     process: &mut Process64,
     m: &Map,
@@ -429,7 +434,7 @@ pub(super) fn image_information(pe: &[u8]) -> [u8; 64] {
 
 fn query(
     p: &mut Process64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     mem: &mut SparseMemory,
     a: &Args,
 ) -> Result<(), Error> {
@@ -463,7 +468,7 @@ fn query(
 }
 
 pub(super) fn service(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     vm: &mut Vm64,
     p: &mut Process64,
     name: &str,
@@ -563,7 +568,7 @@ pub(super) fn service(
 }
 
 pub(super) fn map_view(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     m: &mut Machine64,
     p: &mut Process64,
     name: &str,
@@ -655,7 +660,7 @@ impl Request for AddRange {
     }
 }
 fn load_ranges(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     vm: &mut Vm64,
     view: &mut View,
     base: GuestVa,
@@ -700,7 +705,7 @@ fn load_ranges(
 }
 
 pub(super) fn commit_if_reserved(
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     vm: &mut Vm64,
     p: &mut Process64,
     name: &str,

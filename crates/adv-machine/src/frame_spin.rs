@@ -55,6 +55,8 @@ impl Sys {
         if self.paces_frames {
             let vsync = self.next_vsync();
             self.contexts[self.current as usize].spin.submitted = vsync;
+            let context = self.current;
+            self.services.submit_frame(context);
         }
     }
 

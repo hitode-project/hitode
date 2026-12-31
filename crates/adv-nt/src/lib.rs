@@ -19,6 +19,7 @@ pub mod dispatch;
 pub mod environment;
 pub mod exception;
 pub mod file;
+pub mod host;
 pub mod hotpatch;
 pub mod identity;
 pub mod image;

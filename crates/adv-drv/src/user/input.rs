@@ -454,13 +454,13 @@ pub(super) fn init(env: &mut ServiceEnv<'_>) -> Result<(), String> {
     // set_queue_display_fd: make a server handle, store it in the thread's
     // queue, and close the temporary handle. The server keeps its own fd.
     let set = |env: &mut ServiceEnv<'_>| {
-        let handle = server::fd_to_handle_service(env, read.as_raw_fd(), 0x8010_0000)?;
+        let handle = server::fd_to_handle(env, read.as_raw_fd(), 0x8010_0000)?;
         let mut request = SetQueueFdRequest {
             handle,
             ..Default::default()
         };
-        let answer = server::request_service(env, &mut request, &[], &mut []);
-        server::close_service(env, handle)?;
+        let answer = server::request(env, &mut request, &[], &mut []);
+        server::close(env, handle)?;
         adv_nt::status::check(answer?.0.header.error)
     };
     set(env).map_err(|e| format!("{MODULE}: {e:?}"))?;

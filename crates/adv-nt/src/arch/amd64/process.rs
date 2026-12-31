@@ -70,7 +70,7 @@ impl Process64 {
     /// init_process_done so the server can answer process image name queries.
     pub fn register_image(
         &self,
-        env: &mut adv_machine::Env<'_>,
+        env: &mut impl crate::host::Caller,
         path: &str,
         image: &adv_pe::Pe64Image<'_>,
     ) -> Result<(), status::Error> {

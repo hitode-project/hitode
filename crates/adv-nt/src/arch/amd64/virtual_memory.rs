@@ -63,7 +63,7 @@ fn in_out(memory: &SparseMemory, at: u64) -> Result<u64, Status> {
 /// checks process access and routes each transfer to the parked target.
 pub(super) fn remote(
     process: &mut Process64,
-    env: &mut Env<'_>,
+    env: &mut NtCtx<'_>,
     mem: &mut SparseMemory,
     target: u32,
     name: &str,
