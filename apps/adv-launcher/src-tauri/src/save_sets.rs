@@ -1773,6 +1773,15 @@ pub fn capture_live_snapshot(
             enabled_reg_keys.push(extra.clone());
         }
     }
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        let mut seen = std::collections::BTreeSet::new();
+        enabled_reg_keys.retain(|k| {
+            windows::logical_key(k)
+                .map(|key| seen.insert(key.to_lowercase()))
+                .unwrap_or(true)
+        });
+    }
     let exported_reg = reg_io.export_trees(&enabled_reg_keys)?;
     let mut registry_groups = Vec::new();
     for (idx, (root, tree)) in exported_reg.into_iter().enumerate() {
@@ -2227,7 +2236,7 @@ where
         );
     }
     #[cfg(windows)]
-    if windows::native(roots.drive_c) {
+    let permissions = if windows::native(roots.drive_c) {
         native::require_idle(roots)?;
         if !opts.extra_reg_imports.is_empty() {
             return Err("Use a portable Hitode registry snapshot on Windows".into());
@@ -2239,8 +2248,10 @@ where
         windows::authorize_removals(roots, game_id, opts.removed)
             .and_then(|()| native::preflight(roots, target_rev))
             .and_then(|()| windows::authorize_revision(roots, game_id, target_rev, &profiles))
-            .map_err(|error| format!("save_location_unavailable: {error}"))?;
-    }
+            .map_err(|error| format!("save_location_unavailable: {error}"))?
+    } else {
+        None
+    };
 
     // Pre-check disk space on app_data_dir and target volumes.
     check_disk_space(roots.data_dir, target_rev.total_bytes)?;
@@ -2480,6 +2491,11 @@ where
     if let Err(e) = save_pending_tx(roots.data_dir, tx, opts.selection.cloned()) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("persist save transaction journal: {e}"));
+    }
+
+    #[cfg(windows)]
+    if let Some(grant) = permissions {
+        grant.commit();
     }
 
     // Step 4 (Swap Files & Registry).

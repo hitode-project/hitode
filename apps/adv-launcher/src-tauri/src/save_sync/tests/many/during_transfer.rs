@@ -146,7 +146,7 @@ fn retrying_after_a_durable_fork_keeps_the_original_and_reuses_the_copy() {
         incoming.total_bytes,
         incoming.content_digest,
         incoming.compat,
-        &identity,
+        (&identity.device_id, &identity.device_name),
         library::now(),
         &choice.sync_set_id,
     )

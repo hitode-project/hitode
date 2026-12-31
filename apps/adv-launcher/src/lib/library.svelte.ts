@@ -502,21 +502,24 @@ class Library {
   /** The program the game runs and its code page. */
   async setRun(id: string, patch: { exe?: string; codepage?: Codepage }): Promise<void> {
     const game = this.get(id);
-    if (game) await this.#update(game, patch, () => Object.assign(game, patch));
+    if (!game) throw new Error("Missing game");
+    await this.#update(game, patch, () => Object.assign(game, patch), true);
   }
 
-  async #update(game: Game, patch: GamePatch, fake: () => void): Promise<void> {
+  async #update(game: Game, patch: GamePatch, fake: () => void, propagate = false): Promise<void> {
     if (!inTauri) {
       fake();
       return;
     }
     try {
       const updated = await libraryUpdate(game.id, patch);
+      if (!updated && propagate) throw new Error("Missing game");
       if (updated) {
         // The list carries offline state; an update reply does not.
         this.put({ ...updated, offline: game.offline });
       }
     } catch (error) {
+      if (propagate) throw error;
       console.error("library_update failed", error);
     }
   }

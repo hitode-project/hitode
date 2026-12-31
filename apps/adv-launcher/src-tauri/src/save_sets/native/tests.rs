@@ -501,3 +501,105 @@ fn invalid_native_revision_never_grants_partial_access() {
     check(&rev);
     assert_eq!(fs::read(fixture.slot()).unwrap(), b"first");
 }
+
+// spec: HOST-SAVE-7 HOST-SAVE-8
+#[test]
+fn registry_union_rejects_nested_grants_but_recovers_legacy_backups() {
+    let f = Fixture::new();
+    let game = &f.game.id;
+    let parent = r"HKCU\Software\Vendor\Game";
+    let child = r"HKEY_CURRENT_USER\Software\VENDOR\Game\Save";
+    let mut local = windows::Permissions::read(&f.dir, game).unwrap();
+    let file = f.dir.join("games").join(game).join("windows-saves.json");
+    let mut rev = empty_revision("fixture");
+    for (a, b) in [(parent, child), (child, parent)] {
+        local.set_registry(a, true).unwrap();
+        local.write(&f.dir, game).unwrap();
+        let before = fs::read(&file).unwrap();
+        assert!(
+            windows::authorize_removals(
+                &f.roots(),
+                game,
+                &[(Anchor::GameDir, "extra/slot.sav".into())]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        rev.registry_groups.push(SnapshotRegistryGroup {
+            group_id: "reg".into(),
+            hint_key: b.into(),
+            tree: Default::default(),
+        });
+        assert!(
+            windows::authorize_revision(&f.roots(), game, &rev, &[&SaveProfile::default()])
+                .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read(f.slot()).unwrap(), b"first");
+        local.set_registry(a, false).unwrap();
+        rev.registry_groups.clear();
+    }
+    for key in [parent, child] {
+        local.set_registry(key, true).unwrap();
+        rev.registry_groups.push(SnapshotRegistryGroup {
+            group_id: key.into(),
+            hint_key: key.into(),
+            tree: Default::default(),
+        });
+    }
+    local.write(&f.dir, game).unwrap();
+    assert!(windows::authorize_revision(&f.roots(), game, &rev, &[]).is_ok());
+}
+
+// spec: HOST-SAVE-7 HOST-SAVE-13
+#[test]
+fn failed_blob_staging_revokes_new_native_permissions() {
+    let f = Fixture::new();
+    let game = &f.game.id;
+    let file = f.dir.join("games").join(game).join("windows-saves.json");
+    let before = fs::read(&file).unwrap();
+    let target = f.active();
+    let mut rev = empty_revision(&target.set_id);
+    rev.registry_groups.push(SnapshotRegistryGroup {
+        group_id: "reg".into(),
+        hint_key: format!(r"HKCU\Software\{}\Game", new_random_id("HitodeFixture")),
+        tree: Default::default(),
+    });
+    rev.groups.push(SnapshotGroup {
+        group_id: "slots".into(),
+        hint: crate::save_archive::GroupHint {
+            anchor: Anchor::GameDir,
+            path: "extra".into(),
+            kind: LocationKind::Directory,
+        },
+        files: vec![SnapshotFile {
+            rel: "slot.sav".into(),
+            size: 1,
+            sha256: sha256_hex(b"x"),
+            mtime_ms: 0,
+        }],
+    });
+    let result = apply_revision_transactional(
+        game,
+        &mut f.active(),
+        &target,
+        &rev,
+        &f.roots(),
+        &windows::NativeRegistry { data: &f.dir, game },
+        &TxOptions {
+            op: "sync",
+            selection: None,
+            backup_kind: RevisionKind::PreSync,
+            allow_empty_overwrite: false,
+            remove_scope: RemoveScope::All,
+            removed: &[],
+            extra_reg_imports: &[],
+        },
+        || panic!("cannot commit missing blobs"),
+    );
+    let error = result.unwrap_err();
+    assert!(error.contains("blob"), "{error}");
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert_eq!(fs::read(f.slot()).unwrap(), b"first");
+    assert!(load_pending_tx(&f.dir, game).is_none());
+}

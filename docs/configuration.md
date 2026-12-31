@@ -74,6 +74,12 @@ The first confirmed package for a game without local saves applies directly.
 Existing saves stay in place unless you choose to back them up and overwrite
 them. Other packages for the same game become inactive save sets.
 
+A brief hint at launch identifies a synced save from another device, including
+one received earlier. It stops appearing after you save locally or when you
+skip sync. Creating an inactive copy alone does not trigger the hint. When
+the Windows manager minimizes, a silent notification omits the device name
+and follows the notification preference.
+
 Sync uses a linked VNDB, Bangumi or NextMoe ID, an executable fingerprint
 or a manual work key. Existing fingerprint pairs keep working after linking.
 `<app_data_dir>/saves-sync/` stays out of Android Auto Backup.
@@ -216,16 +222,21 @@ the **Encoding** row to select it once for all games.
 
 **Settings → External tools** shows the shared path and profile count.
 You can replace or remove the path there. Removing it leaves the tool
-installed and stops automatic discovery until you choose it again.
+installed and stops automatic discovery until you choose it again. If a
+configured executable disappears, Hitode checks the registration again.
+Without a valid path, the game launches directly.
 
 - When `LEProc.exe` is configured, Hitode ensures standard Japanese (932),
   Simplified Chinese (936) and Traditional Chinese (950) profiles exist in the
   adjacent `LEConfig.xml` (up to 1 MiB) without changing existing custom
-  profiles. Custom profiles (such as a timezone or admin profile) also appear
+  profiles. Hitode preserves UTF-8 and BOM-marked UTF-16 and reports invalid
+  or unwritable configurations. Custom profiles (such as a timezone or admin profile) also appear
   under **Locale Emulator** in the game card's **Encoding** menu.
 - In game settings, **Locale Emulator** defaults to **Auto (by encoding)** and
   also lets a game choose **Off**, any profile from `LEConfig.xml` or a
-  **Custom GUID…**. In **Auto (by encoding)**, an installed x86 main program
+  **Custom GUID…**. An empty or invalid draft leaves automatic selection in
+  effect. Choosing a profile, encoding, Auto or Off clears the program’s older
+  tool path override. In **Auto (by encoding)**, an installed x86 main program
   uses the matching standard profile when its encoding differs from the Windows
   system code page, and launches directly when they match. Selecting a profile
   or GUID always uses it for that x86 main program; **Off**, missing tools, x64

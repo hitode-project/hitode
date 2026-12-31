@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { validGuid } from "../lib/locale-profiles";
   import { tick } from "svelte";
   import { expand } from "../lib/transitions";
   import { displayWinPath } from "../lib/display-path";
@@ -19,14 +20,16 @@
   const profiles = $derived(form.toolState.profiles);
   const configured = $derived(companionTools.filter(tool => settings?.paths[tool]));
 
-  let customGuid = $state(false);
+  let draft = $state<{ exe: string; edit: number; value: string }>();
+  const customGuid = $derived(draft?.exe === form.exe && draft?.edit === form.localeEdit);
   let guidInput = $state<HTMLInputElement>();
   const leOverride = $derived(settings?.overrides.localeEmulator);
   const savedGuid = $derived(form.localeProfile);
-  const knownProfile = $derived(profiles.find(p => p.guid === savedGuid.toLowerCase()));
+  const inputGuid = $derived(customGuid ? draft?.value ?? "" : savedGuid);
+  const knownProfile = $derived(profiles.find(p => p.guid.toLowerCase() === inputGuid.trim().toLowerCase()));
   const leChoice = $derived.by(() => {
-    if (leOverride === false) return "off";
     if (customGuid) return "custom";
+    if (leOverride === false) return "off";
     if (knownProfile) return knownProfile.guid;
     if (savedGuid) return "custom";
     return "auto";
@@ -43,28 +46,23 @@
 
   async function pickLocale(value: string) {
     error = "";
-    if (value === "auto") {
-      customGuid = false;
-      form.setLocaleProfile("");
-      await configure({ kind: "setLaunch", tool: "localeEmulator", enabled: null });
-    } else if (value === "off") {
-      customGuid = false;
-      form.setLocaleProfile("");
-      await configure({ kind: "setLaunch", tool: "localeEmulator", enabled: false });
-    } else if (value === "custom") {
-      customGuid = true;
-      await configure({ kind: "setLaunch", tool: "localeEmulator", enabled: true });
+    if (value === "custom") {
+      draft = { exe: form.exe, edit: form.localeEdit, value: "" };
+      void form.setLocaleProfile("");
       await tick();
       guidInput?.select();
-    } else {
-      customGuid = false;
-      const profile = profiles.find(p => p.guid === value);
-      form.setLocaleProfile(value);
-      if (profile?.codepage && form.game.codepage !== profile.codepage) {
-        form.setCodepage(profile.codepage, false);
-      }
-      await configure({ kind: "setLaunch", tool: "localeEmulator", enabled: true });
+      return;
     }
+    draft = undefined;
+    const profile = profiles.find(p => p.guid === value);
+    await form.setLocaleProfile(profile?.guid ?? "", value === "off", profile?.codepage ?? undefined);
+  }
+
+  function editGuid(value: string) {
+    const clear = !!savedGuid || validGuid(inputGuid) || leOverride === true;
+    draft = { exe: form.exe, edit: form.localeEdit, value };
+    if (validGuid(value)) void form.setLocaleProfile(value.trim());
+    else if (clear) void form.setLocaleProfile("");
   }
 
   let shortcut = $state("");
@@ -148,13 +146,19 @@
         <div class="row" transition:expand>
           <label for={id + "-guid"}>{t("配置 GUID")}</label>
           <span class="field input-wrap">
-            <input bind:this={guidInput} id={id + "-guid"} dir="ltr" value={savedGuid}
+            <input bind:this={guidInput} id={id + "-guid"} dir="ltr" value={inputGuid} aria-invalid={!!inputGuid && !validGuid(inputGuid)}
               placeholder={t("留空使用默认方式")} autocomplete="off" spellcheck={false}
-              oninput={e => form.setLocaleProfile(e.currentTarget.value)} />
+              oninput={e => editGuid(e.currentTarget.value)} />
           </span>
         </div>
+        {#if inputGuid && !validGuid(inputGuid)}
+          <p role="alert">{t("GUID 格式不正确。")}</p>
+        {:else if inputGuid && !knownProfile}
+          <p role="status">{t("LEConfig.xml 中未找到此 GUID。")}</p>
+        {/if}
       {/if}
     {/if}
+    {#if form.toolState.error}<p role="alert">{form.toolState.error}</p>{/if}
     {#if configured.length}
       <div class="row compact">
         <span>{t("随游戏启动")}</span>

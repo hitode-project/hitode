@@ -367,6 +367,16 @@ impl Permissions {
         })
     }
 
+    fn checked_access(&self, anchor: Anchor, path: &str, kind: LocationKind) -> Reply<bool> {
+        if sanitize_rel_path(path)? != path
+            || is_unsafe_import_target(anchor, path)
+            || !path.split('/').all(valid_component)
+        {
+            return Err("Invalid native save path".to_owned());
+        }
+        Ok(self.allows(anchor, path, kind))
+    }
+
     pub(crate) fn require(
         &mut self,
         data: &Path,
@@ -375,13 +385,7 @@ impl Permissions {
         path: &str,
         kind: LocationKind,
     ) -> Reply<()> {
-        if sanitize_rel_path(path)? != path
-            || is_unsafe_import_target(anchor, path)
-            || !path.split('/').all(valid_component)
-        {
-            return Err("Invalid native save path".to_owned());
-        }
-        if self.allows(anchor, path, kind) {
+        if self.checked_access(anchor, path, kind)? {
             return Ok(());
         }
         let hint = GroupHint {
@@ -483,6 +487,65 @@ impl Permissions {
     }
 }
 
+// Backup reads require access before staging. Until the intent is durable,
+// undo temporary grants on any error, including a failed CAS verification.
+pub(crate) struct PendingPermissions {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    committed: bool,
+}
+
+impl PendingPermissions {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingPermissions {
+    fn drop(&mut self) {
+        if !self.committed {
+            let restored = match &self.original {
+                Some(old) => save_sets::write_atomic_fsync(&self.path, old),
+                None => fs::remove_file(&self.path),
+            };
+            if let Err(error) = restored {
+                log::error!("Cannot restore Windows save permissions: {error}");
+            }
+        }
+    }
+}
+
+fn check_registry_scope(
+    local: &Permissions,
+    profiles: &[&SaveProfile],
+    revision: &save_sets::SaveRevision,
+) -> Reply<()> {
+    let mut roots = std::collections::BTreeSet::new();
+    for raw in local
+        .registry
+        .iter()
+        .chain(
+            profiles
+                .iter()
+                .flat_map(|p| &p.registry_keys)
+                .filter(|k| k.enabled && !k.shared_conflict)
+                .map(|k| &k.path),
+        )
+        .chain(revision.registry_groups.iter().map(|g| &g.hint_key))
+    {
+        roots.insert(logical_key(raw)?.to_lowercase());
+    }
+    for root in &roots {
+        if root
+            .match_indices('\\')
+            .any(|(i, _)| roots.contains(&root[..i]))
+        {
+            return Err("Overlapping Windows registry saves".into());
+        }
+    }
+    Ok(())
+}
+
 /// Validate the entire revision before extending access for the backup and
 /// install. Recovery can only reuse the original transaction's permissions.
 pub(crate) fn authorize_revision(
@@ -490,8 +553,13 @@ pub(crate) fn authorize_revision(
     game: &str,
     revision: &save_sets::SaveRevision,
     profiles: &[&SaveProfile],
-) -> Reply<()> {
+) -> Reply<Option<PendingPermissions>> {
     let mut local = Permissions::read(roots.data_dir, game)?;
+    // A legacy rollback can contain both a subtree and its complete parent.
+    // Recovery still requires exact existing permissions on every key.
+    if !profiles.is_empty() {
+        check_registry_scope(&local, profiles, revision)?;
+    }
     let mut changed = false;
     let mut destinations = std::collections::HashSet::new();
     let mut keys = Vec::<String>::new();
@@ -534,9 +602,7 @@ pub(crate) fn authorize_revision(
     for group in &revision.registry_groups {
         registry::validate_tree(&group.tree)?;
         let key = logical_key(&group.hint_key)?;
-        if keys
-            .iter()
-            .any(|other| super::reg_keys_overlap(other, &key))
+        if keys.iter().any(|other| ci_eq(other, &key))
             || profiles.iter().any(|profile| {
                 profile.registry_keys.iter().any(|other| {
                     (!other.enabled || other.shared_conflict)
@@ -569,9 +635,20 @@ pub(crate) fn authorize_revision(
         {
             return Err("Another game already uses this registry location".into());
         }
+        let path = Permissions::path(roots.data_dir, game)?;
+        let original = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
         local.write(roots.data_dir, game)?;
+        return Ok(Some(PendingPermissions {
+            path,
+            original,
+            committed: false,
+        }));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn authorize_removals(
@@ -579,9 +656,12 @@ pub(crate) fn authorize_removals(
     game: &str,
     removed: &[(Anchor, String)],
 ) -> Reply<()> {
-    let mut local = Permissions::read(roots.data_dir, game)?;
+    // A rejected preflight must not persist discovery hints.
+    let local = Permissions::read(roots.data_dir, game)?;
     for (anchor, path) in removed {
-        local.require(roots.data_dir, game, *anchor, path, LocationKind::File)?;
+        if !local.checked_access(*anchor, path, LocationKind::File)? {
+            return Err("save_location_unavailable: Windows save path is not tracked".into());
+        }
     }
     Ok(())
 }

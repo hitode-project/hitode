@@ -23,7 +23,7 @@
   import { startPortableSync } from "./lib/portable-sync.svelte";
   import { notice } from "./lib/notice.svelte";
   import { nav } from "./lib/nav.svelte";
-  import { setGameActive } from "./lib/overlay";
+  import { setGameActive, shown } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs, savePrefs } from "./lib/prefs.svelte";
@@ -245,7 +245,14 @@
     <button type="button" class="quiet" onclick={() => { if (notice.error) notice.error = ""; else notice.status = ""; }}>{t("关闭")}</button>
   </div>
 {/if}
-{#if cloudSync.toast && route.name !== "game"}
+{#if runs.saveHint}
+  <div class="sync-toast save-hint" role="status" aria-live="polite" {@attach shown}>
+    <span class="sync-toast-dot ok" aria-hidden="true"></span>
+    <span class="sync-toast-msg ellipsis">
+      {runs.saveHint.from ? t("已载入来自「{0}」的同步存档", runs.saveHint.from) : t("已载入同步存档")}
+    </span>
+  </div>
+{:else if cloudSync.toast && route.name !== "game"}
   {@const toast = cloudSync.toast}
   <div
     class="sync-toast"
@@ -483,6 +490,14 @@
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
     font-size: 13px;
     line-height: 1.35;
+  }
+  .save-hint {
+    pointer-events: none;
+    bottom: calc(var(--safe-bottom) + var(--control-height));
+    max-width: min(28rem, calc(100vw - 2 * max(var(--safe-left), var(--safe-right), var(--control-padding))));
+    padding: var(--label-gap) var(--control-padding);
+    gap: var(--inline-gap);
+    font-size: var(--text-caption);
   }
   .sync-toast-dot {
     flex: 0 0 auto;

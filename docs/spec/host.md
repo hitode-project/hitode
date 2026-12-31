@@ -365,7 +365,7 @@ After a successful launch from Hitode, the visible manager minimizes until the t
 
 External tool paths stay on this PC. Automatic discovery MUST check only the Explorer context menu registration and validate `LEProc.exe` beside the registered handler. Removing the path MUST suppress discovery until manual selection. Without a shared path, the Windows encoding row offers that selection. Otherwise it shows the standard encoding choices plus non-preset profiles from `LEConfig.xml`. Game settings also expose per-game Locale Emulator overrides: automatic, off, a profile or a custom GUID.
 
-Hitode MAY append missing Japanese (932), Simplified Chinese (936) and Traditional Chinese (950) preset profiles to `LEConfig.xml` without modifying existing entries. An x86 main program MUST launch directly without a tool path, when turned off, or in auto mode when its code page matches `GetACP()`. Otherwise it MUST use an explicit valid profile GUID when set. Without one, it uses the matching preset profile, the first matching location or the tool default. Japanese locations map to 932, Simplified Chinese to 936 and Traditional Chinese to 950. An explicit profile, enable or per-program path forces Locale Emulator even on a matching system code page.
+Hitode MAY append missing Japanese (932), Simplified Chinese (936) and Traditional Chinese (950) preset profiles to `LEConfig.xml` without modifying existing entries. An x86 main program MUST launch directly without a tool path, when turned off, or in auto mode when its code page matches `GetACP()`. Otherwise it MUST use an explicit valid profile GUID when set. Without one, it uses the matching preset profile, the first matching location or the tool default. Japanese locations map to 932, Simplified Chinese to 936 and Traditional Chinese to 950. An explicit profile, enable or per-program path forces Locale Emulator even on a matching system code page. Preset insertion MUST preserve existing GUIDs and their case, avoid collisions and leave invalid configurations unchanged. Automatic selection MUST recheck a missing executable against the registration unless discovery was dismissed. Explicit encoding and profile choices MUST clear stale per-program tool paths.
 
 LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
 
@@ -786,6 +786,8 @@ Manual batch imports MUST validate each package separately and create inactive s
 Explicit acceptance of a remote edition MUST verify the local head and launch fingerprint. The recovery transaction MUST cover backup and binding of the active set to the local executable. Divergent progress still requires conflict resolution.
 **Verification**: Test
 
+Launch SHOULD briefly identify synced progress from another device, including earlier pulls, unless the player skips sync. The hint MUST exclude inactive copies and heads superseded by local saves.
+
 A manifest MUST match its advertised identity, kind, work, save set and digest before caching or applying it. Conflicting destinations and self-references MUST be rejected.
 
 Automatic returns, manual returns and transaction recovery MUST exclude temporary progress from device heads and uploads. Permanently selecting or advancing the set ends this exclusion.
@@ -905,6 +907,8 @@ Unlocking a backup locally keeps it unlocked. After the local original is remove
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+New transactions MUST reject nested registry roots across local, incoming and backup scopes before granting permissions. Recovery MUST handle older overlapping backups with existing permissions.
+
 Launch MUST NOT require confirmation of validated locations from a matched game. Resolved paths MUST stay in the local preview and never enter portable profiles. The launcher MUST flag new suggestions after play when no location is tracked.
 
 ### HOST-SAVE-17 Windows observer consent
@@ -929,7 +933,7 @@ Try existing permissions and observers first. After access denial, request Windo
 
 During local discovery, a layout can suggest grouping a directory only if all its files were independently observed. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. The observer MUST leave newly discovered registry keys for local review.
 
-New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. This filter does not revoke manual permissions.
+New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. Vendor names alone MUST NOT exclude saves inside the game folder. This filter does not revoke manual permissions.
 
 A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 

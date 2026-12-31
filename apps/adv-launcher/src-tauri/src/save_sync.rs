@@ -2749,6 +2749,30 @@ fn shortened(name: &str, limit: usize) -> &str {
     name[..end.unwrap_or(0)].trim_end()
 }
 
+/// Only the selected head counts. Backups and earlier remote revisions
+/// cannot establish the provenance of a newer local save.
+pub(crate) fn launch_source(
+    data: &Path,
+    game: &str,
+    selected: Option<&str>,
+    device: &str,
+) -> Option<String> {
+    let meta = match selected {
+        Some(set) if valid_id(set) => load_set_meta(data, set)?,
+        Some(_) => return None,
+        None => save_sets::load_existing_active_set_meta(data, game)?,
+    };
+    if meta.game_id != game {
+        return None;
+    }
+    let head = load_revision(data, &meta.set_id, meta.head_rev.as_deref()?)?;
+    let author = head.origin_device_id?;
+    (author != device
+        && !author.is_empty()
+        && (!head.registry_groups.is_empty() || head.groups.iter().any(|g| !g.files.is_empty())))
+    .then(|| head.origin_device_name.unwrap_or_default())
+}
+
 /// Creates (or reuses on idempotent retry) an independent forked save set.
 #[allow(clippy::too_many_arguments)]
 fn create_or_reuse_fork_set(
@@ -2761,7 +2785,7 @@ fn create_or_reuse_fork_set(
     total_bytes: u64,
     content_digest: String,
     compat: Option<LaunchFingerprint>,
-    identity: &DeviceIdentity,
+    origin: (&str, &str),
     now: u64,
     main: &str,
 ) -> Result<(SaveSetMeta, String, SaveRevision), String> {
@@ -2819,8 +2843,8 @@ fn create_or_reuse_fork_set(
         kind: RevisionKind::ActiveHead,
         pinned: false,
         label: None,
-        origin_device_id: Some(identity.device_id.clone()),
-        origin_device_name: Some(identity.device_name.clone()),
+        origin_device_id: Some(origin.0.to_owned()),
+        origin_device_name: Some(origin.1.to_owned()),
         created_at: now,
         groups,
         registry_groups,
@@ -4205,8 +4229,12 @@ mod tests {
             Some(b"chapter-1-progress".as_slice())
         );
 
+        let identity = load_or_create_device_identity(&phone.data_dir).unwrap();
+        let source = || launch_source(&phone.data_dir, &phone.game.id, None, &identity.device_id);
+        assert_eq!(source().as_deref(), Some("MacBook"));
         phone.write_save("slot01.sav", b"chapter-2-progress");
         phone.sync(&remote).unwrap();
+        assert_eq!(source(), None);
 
         let rep_mac_pull = mac.sync(&remote).unwrap();
         assert!(matches!(

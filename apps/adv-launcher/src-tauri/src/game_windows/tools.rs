@@ -95,7 +95,7 @@ impl Settings {
         codepage: u32,
         selected: Option<PathBuf>,
         guid: Option<&str>,
-    ) -> Option<(PathBuf, String)> {
+    ) -> Result<Option<(PathBuf, String)>, &'static str> {
         let tool = Tool::LocaleEmulator;
         let legacy = self
             .games
@@ -103,31 +103,42 @@ impl Settings {
             .and_then(|rules| rules.get(&tool))
             .copied();
         if legacy == Some(false) {
-            return None;
+            return Ok(None);
         }
         let explicit_guid = guid
             .map(str::trim)
             .filter(|g| valid_guid(g))
-            .map(|g| g.to_ascii_lowercase());
+            .map(str::to_owned);
         if explicit_guid.is_none()
             && system_acp == codepage
             && selected.is_none()
             && legacy != Some(true)
         {
-            return None;
+            return Ok(None);
         }
-        let exe = selected.or_else(|| self.paths.get(&tool).cloned())?;
-        let guid = explicit_guid
-            .or_else(|| {
-                ensure_preset_profiles(&exe);
-                let list = read_profiles(&exe)?;
-                list.iter()
-                    .find(|p| p.preset && p.codepage == Some(codepage))
-                    .or_else(|| list.iter().find(|p| p.codepage == Some(codepage)))
-                    .map(|p| p.guid.clone())
-            })
-            .unwrap_or_default();
-        Some((exe, guid))
+        let Some(exe) = selected.or_else(|| self.paths.get(&tool).cloned()) else {
+            return Ok(None);
+        };
+        let list = match ensure_preset_profiles(&exe) {
+            Ok(list) => list,
+            Err("invalid_tool") => return Ok(None),
+            // Read-only installations may already contain a usable profile.
+            Err(error) => read_profiles(&exe).ok_or(error)?,
+        };
+        let guid = match explicit_guid {
+            Some(value) => list
+                .iter()
+                .find(|p| p.guid.eq_ignore_ascii_case(&value))
+                .map(|p| p.guid.clone())
+                .unwrap_or(value),
+            None => list
+                .iter()
+                .find(|p| p.preset && p.codepage == Some(codepage))
+                .or_else(|| list.iter().find(|p| p.codepage == Some(codepage)))
+                .map(|p| p.guid.clone())
+                .unwrap_or_default(),
+        };
+        Ok(Some((exe, guid)))
     }
 
     fn set_launch(
@@ -191,11 +202,20 @@ pub(crate) enum Action {
 }
 
 fn load(path: &Path) -> Result<Settings, &'static str> {
-    match fs::read(path) {
+    let mut settings: Settings = match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).map_err(|_| "tool_settings"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(_) => Err("tool_settings"),
+    }?;
+    let tool = Tool::LocaleEmulator;
+    if settings
+        .paths
+        .get(&tool)
+        .is_some_and(|p| tool.checked(p).is_err())
+    {
+        settings.paths.remove(&tool);
     }
+    Ok(settings)
 }
 
 // Only probe local drive paths. A shell registration can be a file URI
@@ -264,8 +284,7 @@ fn load_with_detection(
         && !settings.dismissed.contains(&tool)
         && let Some(path) = detect()
     {
-        settings.choose(tool, path.clone());
-        ensure_preset_profiles(&path);
+        settings.choose(tool, path);
         crate::save_sets::write_json_atomic(config, &settings).map_err(|_| "tool_settings")?;
     }
     Ok(settings)
@@ -320,7 +339,8 @@ pub(super) fn locale_for_game(
     };
     // SAFETY: GetACP has no arguments or preconditions.
     let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
-    Ok(settings.resolve_auto_locale(acp, game, codepage, selected, guid))
+    let selected = selected.and_then(|p| Tool::LocaleEmulator.checked(&p).ok());
+    settings.resolve_auto_locale(acp, game, codepage, selected, guid)
 }
 
 // Start independent processes outside the game job. A missing or broken
@@ -387,7 +407,7 @@ pub(crate) async fn windows_tools(
                     return Ok(settings.view(game));
                 };
                 if tool == Tool::LocaleEmulator {
-                    ensure_preset_profiles(&path);
+                    ensure_preset_profiles(&path)?;
                 }
                 settings.choose(tool, path);
             }
@@ -457,10 +477,10 @@ fn standard_timezone(codepage: u32) -> Option<&'static str> {
         .map(|p| p.timezone)
 }
 
-fn preset_xml(preset: &Preset) -> String {
+fn preset_xml(preset: &Preset, guid: &str) -> String {
     format!(
         "    <Profile Name=\"{}\" Guid=\"{}\" MainMenu=\"false\">\r\n      <Parameter></Parameter>\r\n      <Location>{}</Location>\r\n      <Timezone>{}</Timezone>\r\n      <RunAsAdmin>false</RunAsAdmin>\r\n      <RedirectRegistry>true</RedirectRegistry>\r\n      <IsAdvancedRedirection>false</IsAdvancedRedirection>\r\n      <RunWithSuspend>false</RunWithSuspend>\r\n    </Profile>",
-        preset.name, preset.guid, preset.location, preset.timezone
+        preset.name, guid, preset.location, preset.timezone
     )
 }
 
@@ -477,264 +497,315 @@ fn locale_codepage(location: &str) -> Option<u32> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ProfileField {
-    Location,
-    Timezone,
-    Parameter,
-    RunAsAdmin,
-    IsAdvancedRedirection,
-    RunWithSuspend,
+fn boolean(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
-struct ProfileMeta {
-    timezone: String,
-    parameter: String,
-    run_as_admin: bool,
-    advanced_redirection: bool,
-    run_with_suspend: bool,
+struct ProfileFields {
+    attrs: BTreeMap<String, String>,
+    fields: BTreeMap<String, String>,
 }
 
-impl ProfileMeta {
-    fn is_preset(&self, codepage: Option<u32>) -> bool {
-        let Some(cp) = codepage else { return false };
-        let Some(expected_tz) = standard_timezone(cp) else {
-            return false;
+impl ProfileFields {
+    fn finish(mut self) -> Option<LocaleProfile> {
+        let name = self.attrs.remove("Name")?;
+        let guid = self.attrs.remove("Guid")?;
+        boolean(self.attrs.get("MainMenu")?)?;
+        let location = self.fields.remove("Location")?;
+        let timezone = self.fields.get("Timezone")?;
+        let parameter = self.fields.get("Parameter")?;
+        if name.trim().is_empty()
+            || !valid_guid(&guid)
+            || location.trim().is_empty()
+            || timezone.trim().is_empty()
+        {
+            return None;
+        }
+        // LEConfig.GetProfiles supplies defaults for older profiles.
+        let flag = |key, default| match self.fields.get(key) {
+            Some(value) => boolean(value),
+            None => Some(default),
         };
-        !self.run_as_admin
-            && !self.advanced_redirection
-            && !self.run_with_suspend
-            && self.parameter.is_empty()
-            && (self.timezone.is_empty() || self.timezone.eq_ignore_ascii_case(expected_tz))
+        let admin = flag("RunAsAdmin", false)?;
+        let redirect = flag("RedirectRegistry", true)?;
+        let advanced = flag("IsAdvancedRedirection", false)?;
+        let suspend = flag("RunWithSuspend", false)?;
+        let codepage = locale_codepage(&location);
+        let preset = !admin
+            && redirect
+            && !advanced
+            && !suspend
+            && parameter.is_empty()
+            && codepage.and_then(standard_timezone) == Some(timezone.as_str())
+            && PRESETS
+                .iter()
+                .any(|p| p.location.eq_ignore_ascii_case(&location))
+            && self.fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "Timezone"
+                        | "Parameter"
+                        | "RunAsAdmin"
+                        | "RedirectRegistry"
+                        | "IsAdvancedRedirection"
+                        | "RunWithSuspend"
+                )
+            });
+        Some(LocaleProfile {
+            name,
+            guid,
+            location: Some(location),
+            codepage,
+            preset,
+        })
     }
 }
 
-fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
+struct Config {
+    profiles: Vec<LocaleProfile>,
+    // Position of the actual closing tag, never a matching string in a comment.
+    insert: usize,
+    empty_tag: bool,
+}
+
+fn parse_config(xml: &str) -> Option<Config> {
     use quick_xml::{Reader, XmlVersion, events::Event};
     let mut reader = Reader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     let mut depth = 0usize;
-    let mut profile: Option<(usize, LocaleProfile, ProfileMeta)> = None;
-    let mut field: Option<(ProfileField, String)> = None;
     let mut root = false;
+    let mut insertion = None;
+    let mut profile = ProfileFields::default();
+    let mut text = String::new();
     loop {
+        let pos = reader.buffer_position() as usize;
         match reader.read_event().ok()? {
             Event::Start(tag) => {
-                if depth == 0 && root {
-                    return None;
-                }
-                root = true;
-                depth += 1;
-                let local = tag.local_name();
-                if let Some((level, _, _)) = &profile {
-                    if depth == level + 1 {
-                        let kind = if local.as_ref().eq_ignore_ascii_case("Location") {
-                            Some(ProfileField::Location)
-                        } else if local.as_ref().eq_ignore_ascii_case("Timezone") {
-                            Some(ProfileField::Timezone)
-                        } else if local.as_ref().eq_ignore_ascii_case("Parameter") {
-                            Some(ProfileField::Parameter)
-                        } else if local.as_ref().eq_ignore_ascii_case("RunAsAdmin") {
-                            Some(ProfileField::RunAsAdmin)
-                        } else if local.as_ref().eq_ignore_ascii_case("IsAdvancedRedirection") {
-                            Some(ProfileField::IsAdvancedRedirection)
-                        } else if local.as_ref().eq_ignore_ascii_case("RunWithSuspend") {
-                            Some(ProfileField::RunWithSuspend)
-                        } else {
-                            None
-                        };
-                        field = kind.map(|k| (k, String::new()));
-                    } else if field.is_some() {
-                        field = None;
-                    }
-                    continue;
-                }
-                if !local.as_ref().eq_ignore_ascii_case("Profile") {
-                    continue;
-                }
-                let mut name = String::new();
-                let mut guid = String::new();
+                let mut attrs = BTreeMap::new();
                 for attr in tag.attributes() {
                     let attr = attr.ok()?;
-                    let value = attr.normalized_value(XmlVersion::Implicit1_0).ok()?;
-                    if attr.key.as_ref().eq_ignore_ascii_case("Name") {
-                        name = value.trim().to_owned();
-                    } else if attr.key.as_ref().eq_ignore_ascii_case("Guid") {
-                        guid = value.trim().to_ascii_lowercase();
+                    if attr.key.as_ref() == "xmlns" {
+                        return None;
                     }
+                    attrs.insert(
+                        attr.key.as_ref().to_owned(),
+                        attr.normalized_value(XmlVersion::Implicit1_0)
+                            .ok()?
+                            .into_owned(),
+                    );
                 }
-                if !name.is_empty() && valid_guid(&guid) {
-                    profile = Some((
-                        depth,
-                        LocaleProfile {
-                            name,
-                            guid,
-                            location: None,
-                            codepage: None,
-                            preset: false,
-                        },
-                        ProfileMeta::default(),
-                    ));
+                match (depth, tag.name().as_ref()) {
+                    (0, "LEConfig") if !root => root = true,
+                    (1, "Profiles") if insertion.is_none() => (),
+                    (2, "Profile") => profile.attrs = attrs,
+                    (3, _) => text.clear(),
+                    _ => return None,
                 }
+                depth += 1;
             }
-            Event::Text(text) if field.is_some() => {
-                field.as_mut()?.1.push_str(text.as_ref());
-            }
-            Event::CData(text) if field.is_some() => {
-                field.as_mut()?.1.push_str(text.as_ref());
-            }
-            Event::GeneralRef(_) if field.is_some() => field = None,
-            Event::End(_) => {
-                if let Some((kind, text)) = field.take() {
-                    let text = text.trim();
-                    let (_, item, meta) = profile.as_mut()?;
-                    match kind {
-                        ProfileField::Location if !text.is_empty() => {
-                            item.location = Some(text.to_owned());
-                            item.codepage = locale_codepage(text);
-                        }
-                        ProfileField::Timezone => meta.timezone = text.to_owned(),
-                        ProfileField::Parameter => meta.parameter = text.to_owned(),
-                        ProfileField::RunAsAdmin => {
-                            meta.run_as_admin = text.eq_ignore_ascii_case("true");
-                        }
-                        ProfileField::IsAdvancedRedirection => {
-                            meta.advanced_redirection = text.eq_ignore_ascii_case("true");
-                        }
-                        ProfileField::RunWithSuspend => {
-                            meta.run_with_suspend = text.eq_ignore_ascii_case("true");
-                        }
-                        _ => {}
-                    }
-                }
-                if profile
-                    .as_ref()
-                    .is_some_and(|(level, _, _)| *level == depth)
-                {
-                    let (_, mut item, meta) = profile.take()?;
-                    item.preset = meta.is_preset(item.codepage);
-                    if seen.insert(item.guid.clone()) {
-                        found.push(item);
-                    }
-                }
+            Event::End(tag) => {
                 depth = depth.checked_sub(1)?;
+                match depth {
+                    3 => {
+                        if profile
+                            .fields
+                            .insert(tag.name().as_ref().to_owned(), std::mem::take(&mut text))
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    2 => {
+                        let item = std::mem::take(&mut profile).finish()?;
+                        if seen.insert(item.guid.to_ascii_lowercase()) {
+                            found.push(item);
+                        }
+                    }
+                    1 => insertion = Some((pos, reader.buffer_position() as usize == pos)),
+                    _ => (),
+                }
             }
-            Event::DocType(_) => return None,
-            Event::Text(t) if depth == 0 && !t.as_ref().trim().is_empty() => {
-                return None;
+            Event::Text(t) if depth == 4 => text.push_str(t.as_ref()),
+            Event::CData(t) if depth == 4 => text.push_str(t.as_ref()),
+            Event::GeneralRef(r) if depth == 4 => {
+                let entity = format!("&{};", r.as_ref());
+                text.push_str(&quick_xml::escape::unescape(&entity).ok()?);
             }
-            Event::Eof => return (depth == 0 && root).then_some(found),
-            _ => {}
+            Event::Text(t) if t.as_ref().trim().is_empty() => (),
+            Event::Decl(d) if pos == 0 => {
+                d.version().ok()?;
+            }
+            Event::Comment(_) | Event::PI(_) => (),
+            Event::Eof if depth == 0 => {
+                let (insert, empty_tag) = insertion?;
+                return Some(Config {
+                    profiles: found,
+                    insert,
+                    empty_tag,
+                });
+            }
+            _ => return None,
         }
     }
 }
 
-fn ensure_preset_profiles(exe: &Path) {
-    use std::io::Read;
-    const LIMIT: u64 = 1024 * 1024;
-    let Ok(checked) = Tool::LocaleEmulator.checked(exe) else {
-        return;
-    };
-    let config = checked.with_file_name("LEConfig.xml");
-    let updated = match config.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let entries: Vec<String> = PRESETS.iter().map(preset_xml).collect();
-            format!(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<LEConfig>\r\n  <Profiles>\r\n{}\r\n  </Profiles>\r\n</LEConfig>\r\n",
-                entries.join("\r\n")
-            )
+const LIMIT: u64 = 1024 * 1024;
+const INVALID: &str = "locale_config";
+static SEED: Mutex<()> = Mutex::new(());
+
+fn config_bytes(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
+    use io::Read;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_file() && !crate::saves::windows::reparse(&m) && m.len() <= LIMIT => (),
+        _ => return Err(INVALID),
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|_| INVALID)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(INVALID);
+    }
+    Ok(Some(bytes))
+}
+
+fn decode(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let word = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let (chunks, tail) = bytes[2..].as_chunks::<2>();
+        if !tail.is_empty() {
+            return None;
         }
-        Ok(meta)
-            if meta.is_file() && !crate::saves::windows::reparse(&meta) && meta.len() <= LIMIT =>
-        {
-            let mut raw = String::new();
-            let Ok(_) =
-                fs::File::open(&config).and_then(|f| f.take(LIMIT + 1).read_to_string(&mut raw))
-            else {
-                return;
-            };
-            if raw.len() as u64 > LIMIT {
-                return;
-            }
-            let Some(existing) = profiles(raw.trim_start_matches('\u{feff}')) else {
-                return;
-            };
-            let missing: Vec<&Preset> = PRESETS
+        String::from_utf16(&chunks.iter().copied().map(word).collect::<Vec<_>>()).ok()
+    } else {
+        std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
+fn encode(xml: &str, original: &[u8]) -> Vec<u8> {
+    if original.starts_with(&[0xff, 0xfe]) || original.starts_with(&[0xfe, 0xff]) {
+        let word = if original[0] == 0xff {
+            u16::to_le_bytes
+        } else {
+            u16::to_be_bytes
+        };
+        std::iter::once(0xfeff)
+            .chain(xml.encode_utf16())
+            .flat_map(word)
+            .collect()
+    } else if original.starts_with(b"\xef\xbb\xbf") {
+        format!("\u{feff}{xml}").into_bytes()
+    } else {
+        xml.as_bytes().to_vec()
+    }
+}
+
+fn ensure_preset_profiles(exe: &Path) -> Result<Vec<LocaleProfile>, &'static str> {
+    use io::Write;
+    let _guard = SEED.lock().map_err(|_| INVALID)?;
+    let path = Tool::LocaleEmulator
+        .checked(exe)?
+        .with_file_name("LEConfig.xml");
+    for _ in 0..3 {
+        let before = config_bytes(&path)?;
+        let bytes = before.as_deref().unwrap_or(
+            b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<LEConfig>\r\n  <Profiles />\r\n</LEConfig>\r\n",
+        );
+        let mut xml = decode(bytes).ok_or(INVALID)?;
+        let config = parse_config(&xml).ok_or(INVALID)?;
+        let mut used: BTreeSet<_> = config
+            .profiles
+            .iter()
+            .map(|p| p.guid.to_ascii_lowercase())
+            .collect();
+        let mut additions = String::new();
+        for preset in &PRESETS {
+            if config
+                .profiles
                 .iter()
-                .filter(|preset| {
-                    !existing
-                        .iter()
-                        .any(|p| p.preset && p.codepage == Some(preset.codepage))
-                })
-                .collect();
-            if missing.is_empty() {
-                return;
+                .any(|p| p.preset && p.codepage == Some(preset.codepage))
+            {
+                continue;
             }
-            let lower = raw.to_ascii_lowercase();
-            let Some(pos) = lower.rfind("</profiles>") else {
-                return;
-            };
-            let additions: Vec<String> = missing.into_iter().map(preset_xml).collect();
-            let mut out = String::with_capacity(raw.len() + additions.len() * 320);
-            out.push_str(&raw[..pos]);
-            if !out.ends_with('\n') {
-                out.push_str("\r\n");
+            let mut guid = preset.guid.to_owned();
+            for n in 1.. {
+                if used.insert(guid.clone()) {
+                    break;
+                }
+                guid = format!("{n:08x}{}", &preset.guid[8..]);
             }
-            out.push_str(&additions.join("\r\n"));
-            out.push_str("\r\n  ");
-            out.push_str(&raw[pos..]);
-            out
+            additions.push_str("\r\n");
+            additions.push_str(&preset_xml(preset, &guid));
         }
-        _ => return,
-    };
-    if updated.len() as u64 > LIMIT || profiles(updated.trim_start_matches('\u{feff}')).is_none() {
-        return;
+        if additions.is_empty() {
+            return Ok(config.profiles);
+        }
+        let pos = config.insert;
+        if config.empty_tag {
+            xml.replace_range(pos - 2..pos, &format!(">{additions}\r\n  </Profiles>"));
+        } else {
+            xml.insert_str(pos, &format!("{additions}\r\n  "));
+        }
+        let updated = encode(&xml, bytes);
+        if updated.len() as u64 > LIMIT {
+            return Err(INVALID);
+        }
+        let result = parse_config(&xml).ok_or(INVALID)?;
+        let tmp = path.with_file_name(format!(
+            "LEConfig.xml.{}.tmp",
+            crate::save_sets::new_random_id("le")
+        ));
+        let mut file = fs::File::create_new(&tmp).map_err(|_| INVALID)?;
+        let write = file.write_all(&updated).and_then(|()| file.sync_all());
+        drop(file);
+        let swap = write.map_err(|_| INVALID).and_then(|()| {
+            if config_bytes(&path)? != before {
+                return Ok(false);
+            }
+            fs::rename(&tmp, &path).map_err(|_| INVALID)?;
+            Ok(true)
+        });
+        if !matches!(swap, Ok(true)) {
+            let _ = fs::remove_file(&tmp);
+        }
+        if swap? {
+            return Ok(result.profiles);
+        }
     }
-    let tmp = config.with_file_name(format!(
-        "LEConfig.xml.{}.tmp",
-        crate::save_sets::new_random_id("le")
-    ));
-    if fs::write(&tmp, updated.as_bytes()).is_ok() && fs::rename(&tmp, &config).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    Err(INVALID)
 }
 
 fn read_profiles(exe: &Path) -> Option<Vec<LocaleProfile>> {
-    use std::io::Read;
-    const LIMIT: u64 = 1024 * 1024;
     let path = Tool::LocaleEmulator
         .checked(exe)
         .ok()?
         .with_file_name("LEConfig.xml");
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || crate::saves::windows::reparse(&meta) || meta.len() > LIMIT {
-        return None;
-    }
-    let mut xml = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_string(&mut xml)
-        .ok()?;
-    if xml.len() as u64 > LIMIT {
-        return None;
-    }
-    profiles(xml.trim_start_matches('\u{feff}'))
+    let bytes = config_bytes(&path).ok()??;
+    Some(parse_config(&decode(&bytes)?)?.profiles)
 }
 
 #[tauri::command]
-pub(crate) async fn windows_locale_profiles(exe: PathBuf) -> Vec<LocaleProfile> {
-    tauri::async_runtime::spawn_blocking(move || {
-        ensure_preset_profiles(&exe);
-        read_profiles(&exe)
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default()
+pub(crate) async fn windows_locale_profiles(
+    exe: PathBuf,
+) -> Result<Vec<LocaleProfile>, &'static str> {
+    tauri::async_runtime::spawn_blocking(move || ensure_preset_profiles(&exe))
+        .await
+        .map_err(|_| INVALID)?
 }
 
 #[cfg(test)]
@@ -789,6 +860,25 @@ mod tests {
             load_with_detection(&config, skip).unwrap().paths,
             settings.paths
         );
+        fs::remove_file(&exe).unwrap();
+        assert!(
+            load_with_detection(&config, || None)
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+        let moved = root.join("moved");
+        fs::create_dir(&moved).unwrap();
+        let replacement = moved.join(tool.name());
+        fs::write(&replacement, []).unwrap();
+        let detected = tool.checked(&replacement).unwrap();
+        assert_eq!(
+            load_with_detection(&config, || Some(detected.clone()))
+                .unwrap()
+                .paths[&tool],
+            detected
+        );
+        fs::write(&exe, []).unwrap();
         settings.remove(tool);
         crate::save_sets::write_json_atomic(&config, &settings).unwrap();
         let mut settings = load_with_detection(&config, skip).unwrap();
@@ -808,11 +898,17 @@ mod tests {
         fs::write(&exe, []).unwrap();
         let mut settings = Settings::default();
         assert_eq!(
-            settings.resolve_auto_locale(936, "a", 932, None, None),
+            settings
+                .resolve_auto_locale(936, "a", 932, None, None)
+                .unwrap(),
             None
         );
         settings.choose(Tool::LocaleEmulator, exe.clone());
-        let launch = |acp, cp| settings.resolve_auto_locale(acp, "a", cp, None, None);
+        let launch = |acp, cp| {
+            settings
+                .resolve_auto_locale(acp, "a", cp, None, None)
+                .unwrap()
+        };
         assert_eq!(launch(936, 936), None);
         assert_eq!(launch(932, 932), None);
         assert_eq!(
@@ -825,12 +921,12 @@ mod tests {
         let custom_tz = "44444444-1234-1234-1234-1234567890ab";
         let config = root.join("LEConfig.xml");
         let xml = format!(
-            r#"<LEConfig><Profiles>
-            <Profile Name="日文+东7区" Guid="{custom_tz}"><Location>ja-JP</Location><Timezone>SE Asia Standard Time</Timezone></Profile>
-            <Profile Name="Tokyo" Guid="{ja}"><Location>ja-JP</Location><Timezone>Tokyo Standard Time</Timezone></Profile>
-            <Profile Name="Taipei" Guid="{tw}"><Location>zh-TW</Location><Timezone>Taipei Standard Time</Timezone></Profile>
-            <Profile Name="Shanghai" Guid="{cn}"><Location>zh-CN</Location><Timezone>China Standard Time</Timezone></Profile>
-        </Profiles></LEConfig>"#
+            "<LEConfig><Profiles>{}{}{}{}</Profiles></LEConfig>",
+            preset_xml(&PRESETS[0], custom_tz)
+                .replace("Tokyo Standard Time", "SE Asia Standard Time"),
+            preset_xml(&PRESETS[0], ja),
+            preset_xml(&PRESETS[2], tw),
+            preset_xml(&PRESETS[1], cn)
         );
         fs::write(&config, &xml).unwrap();
         let loaded = read_profiles(&exe).unwrap();
@@ -847,11 +943,15 @@ mod tests {
         }
         // Explicit custom profile GUID is honored even when system_acp == codepage.
         assert_eq!(
-            settings.resolve_auto_locale(932, "a", 932, None, Some(custom_tz)),
+            settings
+                .resolve_auto_locale(932, "a", 932, None, Some(custom_tz))
+                .unwrap(),
             Some((exe.clone(), custom_tz.into()))
         );
         assert_eq!(
-            settings.resolve_auto_locale(936, "a", 932, None, Some("invalid")),
+            settings
+                .resolve_auto_locale(936, "a", 932, None, Some("invalid"))
+                .unwrap(),
             Some((exe.clone(), ja.into()))
         );
         // Missing zh-TW preset is automatically appended without modifying existing user entries.
@@ -871,102 +971,151 @@ mod tests {
     fn explicit_game_choices_override_automatic_locale_but_global_defaults_do_not() {
         let mut cfg = Settings::default();
         let le = Tool::LocaleEmulator;
-        let shared = PathBuf::from("LEProc.exe");
-        let custom = PathBuf::from("custom").join("LEProc.exe");
+        let root = std::env::temp_dir().join(crate::save_sets::new_random_id("explicit"));
+        let shared = root.join("LEProc.exe");
+        let custom = root.join("custom").join("LEProc.exe");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&shared, []).unwrap();
+        fs::write(&custom, []).unwrap();
         let guid = "12345678-1234-1234-1234-1234567890ab";
         cfg.choose(le, shared.clone());
         cfg.set_launch(None, le, Some(true)).unwrap();
-        assert_eq!(cfg.resolve_auto_locale(932, "a", 932, None, None), None);
         assert_eq!(
-            cfg.resolve_auto_locale(932, "a", 932, Some(custom.clone()), Some(guid)),
+            cfg.resolve_auto_locale(932, "a", 932, None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            cfg.resolve_auto_locale(932, "a", 932, Some(custom.clone()), Some(guid))
+                .unwrap(),
             Some((custom.clone(), guid.into()))
         );
         cfg.set_launch(Some("a"), le, Some(true)).unwrap();
         assert_eq!(
-            cfg.resolve_auto_locale(932, "a", 932, None, Some(guid)),
+            cfg.resolve_auto_locale(932, "a", 932, None, Some(guid))
+                .unwrap(),
             Some((shared, guid.into()))
         );
         cfg.set_launch(Some("a"), le, Some(false)).unwrap();
         assert_eq!(
-            cfg.resolve_auto_locale(936, "a", 932, Some(custom), Some(guid)),
+            cfg.resolve_auto_locale(936, "a", 932, Some(custom), Some(guid))
+                .unwrap(),
             None
         );
+        fs::remove_dir_all(root).unwrap();
     }
 
     // spec: HOST-LIB-14
     #[test]
-    fn profile_locations_are_optional_and_match_language_subtags() {
-        for (tag, expected) in [
-            ("ja-JP", Some(932)),
-            ("JA", Some(932)),
-            ("zh-CN", Some(936)),
-            ("zh-SG", Some(936)),
-            ("zh-Hans", Some(936)),
-            ("zh-Hans-CN", Some(936)),
-            ("zh-TW", Some(950)),
-            ("zh-HK", Some(950)),
-            ("zh-MO", Some(950)),
-            ("zh-Hant", Some(950)),
-            ("zh-Hant-TW", Some(950)),
-            ("jaunty", None),
-            ("zh-Hantish", None),
-            ("en-US", None),
-            ("", None),
-        ] {
-            let xml = format!(
-                r#"<Profile Name="A" Guid="12345678-1234-1234-1234-1234567890AB"><Location> {tag} </Location></Profile>"#
-            );
-            let list = profiles(&xml).unwrap();
-            assert_eq!(
-                list[0].location.as_deref(),
-                (!tag.is_empty()).then_some(tag)
-            );
-            assert_eq!(list[0].codepage, expected, "{tag}");
+    fn edited_presets_keep_their_guid_and_never_seed_duplicates() {
+        let root = std::env::temp_dir().join(crate::save_sets::new_random_id("locale"));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("LEProc.exe");
+        fs::write(&exe, []).unwrap();
+        let path = root.join("LEConfig.xml");
+        let guid = PRESETS[0].guid.to_uppercase();
+        let entry = preset_xml(&PRESETS[0], &guid)
+            .replace(">true</RedirectRegistry>", ">false</RedirectRegistry>");
+        let xml = format!("<LEConfig><Profiles>{entry}</Profiles></LEConfig>");
+        fs::write(&path, &xml).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..5 {
+                scope.spawn(|| assert_eq!(ensure_preset_profiles(&exe).unwrap().len(), 4));
+            }
+        });
+        let after = fs::read(&path).unwrap();
+        let items = ensure_preset_profiles(&exe).unwrap();
+        assert_eq!(items[0].guid, guid);
+        assert!(!items[0].preset);
+        assert_eq!(items.iter().filter(|p| p.preset).count(), 3);
+        assert_eq!(
+            items
+                .iter()
+                .map(|p| p.guid.to_lowercase())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            4
+        );
+        let mut cfg = Settings::default();
+        cfg.choose(Tool::LocaleEmulator, exe.clone());
+        assert_eq!(
+            cfg.resolve_auto_locale(932, "a", 932, None, Some(PRESETS[0].guid))
+                .unwrap(),
+            Some((exe.clone(), guid))
+        );
+        assert_eq!(after, fs::read(&path).unwrap());
+        for bom in [&[255, 254][..], &[254, 255], &[239, 187, 191], &[]] {
+            for tag in ["<Profiles/>", "<Profiles />"] {
+                fs::write(&path, encode(&format!("<LEConfig>{tag}</LEConfig>"), bom)).unwrap();
+                assert_eq!(ensure_preset_profiles(&exe).unwrap().len(), 3);
+                assert!(fs::read(&path).unwrap().starts_with(bom));
+                assert_eq!(read_profiles(&exe).unwrap().len(), 3);
+            }
         }
+        fs::write(&path, &xml).unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let result = ensure_preset_profiles(&exe);
+        fs::set_permissions(&path, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        for bad in [
+            xml.replace("MainMenu", "Other"),
+            xml.replace("Parameter", "Missing"),
+            xml.replace("false", "wrong"),
+            xml.replace("LEConfig", "Other"),
+            xml.replace("Profiles", "Group"),
+            xml.replace("Location", "Other"),
+            xml.replace("Timezone", "Other"),
+            xml.replace("Guid", "Other"),
+            xml.replace("Name", "Other"),
+            " ".repeat(1024 * 1024) + &xml,
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(ensure_preset_profiles(&exe).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     // spec: HOST-LIB-14
     #[test]
-    fn profile_location_is_scoped_and_duplicate_guids_keep_the_first_entry() {
-        let xml = r#"<Profiles>
-            <Profile Name="First" Guid="12345678-1234-1234-1234-1234567890AB"><Other><Location>ja-JP</Location></Other></Profile>
-            <Profile Name="Second" Guid="12345678-1234-1234-1234-1234567890ab"><Location>zh-TW</Location></Profile>
-            <Location>zh-CN</Location>
-        </Profiles>"#;
-        let list = profiles(xml).unwrap();
+    fn profile_parameters_and_language_subtags_do_not_hide_custom_entries() {
+        let first =
+            preset_xml(&PRESETS[0], PRESETS[0].guid).replace("Run in Japanese", "A &amp; B");
+        let duplicate = preset_xml(&PRESETS[1], &PRESETS[0].guid.to_uppercase());
+        let xml = format!("<LEConfig><Profiles>{first}{duplicate}</Profiles></LEConfig>");
+        let list = parse_config(&xml).unwrap().profiles;
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "First");
-        assert_eq!(list[0].location, None);
-        assert_eq!(list[0].codepage, None);
+        assert_eq!(list[0].name, "A & B");
         for invalid in [
-            format!("<!DOCTYPE Profiles>{xml}"),
+            format!("<!DOCTYPE LEConfig>{xml}"),
             format!("{xml}<Extra/>"),
             format!("{xml}junk"),
             xml.replace("</Location>", ""),
         ] {
-            assert!(profiles(&invalid).is_none());
+            assert!(parse_config(&invalid).is_none());
         }
-    }
-
-    // spec: HOST-LIB-14
-    #[test]
-    fn profile_list_is_bounded_and_rejects_partial_xml() {
-        let root = std::env::temp_dir().join(crate::save_sets::new_random_id("profiles"));
-        fs::create_dir(&root).unwrap();
-        let exe = root.join("LEProc.exe");
-        let config = root.join("LEConfig.xml");
-        fs::write(&exe, []).unwrap();
-        assert!(read_profiles(&exe).is_none());
-        let xml = r#"<Profiles><Profile Name="A &amp; B" Guid="12345678-1234-1234-1234-1234567890AB"/><Profile Name="Bad" Guid="invalid"/></Profiles>"#;
-        fs::write(&config, xml).unwrap();
-        let list = read_profiles(&exe).unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "A & B");
-        assert!(list[0].guid.ends_with("ab"));
-        assert!(profiles(xml.trim_end_matches("</Profiles>")).is_none());
-        fs::write(&config, " ".repeat(1024 * 1024) + xml).unwrap();
-        assert!(read_profiles(&exe).is_none());
-        fs::remove_dir_all(root).unwrap();
+        for entity in [
+            "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#32;", "&#x41;",
+        ] {
+            let entry = preset_xml(&PRESETS[0], PRESETS[0].guid)
+                .replace("</Parameter>", &format!("{entity}</Parameter>"));
+            let xml = format!("<LEConfig><Profiles>{entry}</Profiles></LEConfig>");
+            assert!(!parse_config(&xml).unwrap().profiles[0].preset);
+        }
+        for (tag, cp) in [
+            ("JA", Some(932)),
+            ("zh-SG", Some(936)),
+            ("zh-Hant-TW", Some(950)),
+            ("zh-Hans-CN", Some(936)),
+            ("zh-Hantish", None),
+            ("en-US", None),
+        ] {
+            assert_eq!(locale_codepage(tag), cp);
+        }
     }
 
     // spec: HOST-LIB-14

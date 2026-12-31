@@ -102,6 +102,7 @@ fn observe(app: &AppHandle, since: Instant) {
             started,
             journal: super::WriteJournal::external(&program.folder),
             minimized: None,
+            synced_save: false,
             main_program,
         },
     );

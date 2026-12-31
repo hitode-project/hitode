@@ -129,6 +129,7 @@ fn launch_paths(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_game(
     app: AppHandle,
     id: String,
@@ -137,6 +138,7 @@ pub(crate) async fn start_game(
     working_directory: Option<PathBuf>,
     locale_emulator: Option<PathBuf>,
     locale_profile: Option<String>,
+    synced_save: Option<bool>,
 ) -> Result<(), String> {
     let lease = app.state::<Activity>().acquire()?;
     let (folder, main, installed, codepage) = {
@@ -213,6 +215,7 @@ pub(crate) async fn start_game(
                 started,
                 journal,
                 minimized: tray::minimize_for_game(&app),
+                synced_save: synced_save.unwrap_or_default(),
                 main_program,
             },
         ),
@@ -235,6 +238,7 @@ struct Session {
     started: Instant,
     journal: WriteJournal,
     minimized: Option<isize>,
+    synced_save: bool,
     main_program: bool,
 }
 
@@ -251,11 +255,14 @@ fn watch(
     tray::refresh(&app);
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
+        let hint = (session.synced_save && session.minimized.is_some())
+            .then(|| tray::launch_hint(&app, &id));
         process.observe(&mut session.journal);
         if session.main_program {
             tools::accompany(&app, &id);
         }
         let result = process.wait(&folder);
+        drop(hint);
         finish(&app, &id, session, result, lease, revert);
     });
 }

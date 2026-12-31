@@ -5907,6 +5907,8 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameSyncInfoView {
+    pub synced_in: bool,
+    pub from_device_name: Option<String>,
     pub game_id: String,
     pub work_key: Option<String>,
     pub work_key_override: Option<String>,
@@ -6147,6 +6149,7 @@ pub async fn save_sync_lan_discover(
 #[tauri::command]
 pub async fn save_sync_game_info(
     app: tauri::AppHandle,
+    launch_set_id: Option<String>,
     game_id: String,
 ) -> Result<GameSyncInfoView, String> {
     use tauri::Manager;
@@ -6162,7 +6165,11 @@ pub async fn save_sync_game_info(
         let cfg = load_lan_config(&data_dir).unwrap_or_default();
         let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
         let pending = has_pending_inbox_for_work(&data_dir, &game.id, work_key.as_deref());
+        let source =
+            save_sync::launch_source(&data_dir, &game.id, launch_set_id.as_deref(), &device);
         Ok(GameSyncInfoView {
+            synced_in: source.is_some(),
+            from_device_name: source.filter(|name| !name.trim().is_empty()),
             game_id: game.id,
             work_key,
             work_key_override,
@@ -6198,7 +6205,10 @@ pub async fn save_sync_set_work_key(
         let cfg = load_lan_config(&data_dir).unwrap_or_default();
         let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
         let pending = has_pending_inbox_for_work(&data_dir, &game.id, resolved.as_deref());
+        let source = save_sync::launch_source(&data_dir, &game.id, None, &device);
         Ok(GameSyncInfoView {
+            synced_in: source.is_some(),
+            from_device_name: source.filter(|name| !name.trim().is_empty()),
             game_id: game.id,
             work_key: resolved,
             work_key_override: override_val,

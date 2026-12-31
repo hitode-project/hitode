@@ -43,7 +43,11 @@ impl Context {
         // directory notifications. An ancestor may itself be named "Temp".
         let lower = path.to_lowercase();
         let relative = lower.strip_prefix(&self.folder).unwrap_or(&lower);
-        if !interesting(&relative.replace('\\', "/"), true) {
+        if !interesting(
+            lower.starts_with(&self.folder),
+            &relative.replace('\\', "/"),
+            true,
+        ) {
             return;
         }
         if self.changes.files.len() >= LIMIT {

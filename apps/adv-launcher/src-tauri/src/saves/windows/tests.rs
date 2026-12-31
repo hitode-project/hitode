@@ -225,6 +225,17 @@ fn registry_is_scoped_to_one_approved_user_game() {
         ]),
     )]);
     assert_eq!(io.restore_trees(selected, &trees).unwrap(), 2);
+    // Legacy rollback and retry journals can manage both nested keys.
+    let child = format!(r"{path}\Flags");
+    local.set_registry(&child, true).unwrap();
+    local.write(io.data, io.game).unwrap();
+    let nested = [path.clone(), child];
+    let backup = io.export_trees(&nested).unwrap();
+    io.restore_trees(&nested, &backup).unwrap();
+    assert_eq!(backup, io.export_trees(&nested).unwrap());
+    io.restore_trees(&nested, &BTreeMap::new()).unwrap();
+    assert!(io.export_trees(&nested).unwrap().is_empty());
+    io.restore_trees(&nested, &backup).unwrap();
     let result = io.export_trees(selected).unwrap();
     let mut invalid = trees.clone();
     invalid.get_mut(&path).unwrap().insert("..".into(), vec![]);

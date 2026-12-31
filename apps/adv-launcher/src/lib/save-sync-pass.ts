@@ -1,6 +1,6 @@
 import { isCloudReportConfirmed } from "./save-sync-health.ts";
 import type {
-  CompatMismatch, GameSyncInfoView, GameSyncReport, LanSyncSummary, SyncConflict, SyncSource,
+  CompatMismatch, ConflictResolution, GameSyncInfoView, GameSyncReport, LanSyncSummary, SyncConflict, SyncSource,
 } from "./save-sync.svelte";
 
 /** Extracts the first conflict from a sync report, if any. */
@@ -94,4 +94,29 @@ export async function collectSaveSources(
   }
   if (pending) result.choice = { source: "lan", conflict: pending, compat: null };
   return result;
+}
+
+// null means local. An empty string is a remote save without a display name.
+export function launchSaveSource(
+  skip: boolean, info: Pick<GameSyncInfoView, "syncedIn" | "fromDeviceName">,
+  pass: SyncPass, setId?: string, resolved: string | null = null,
+): string | null {
+  if (skip) return null;
+  for (const report of [pass.cloud, pass.lan?.report]) {
+    for (const item of report?.outcomes ?? []) {
+      if (item.action !== "pulled" && item.action !== "createdLocalSet") continue;
+      if (setId && setId !== item.localSetId) continue;
+      if (item.action === "pulled" && !item.materialized) continue;
+      return item.fromDeviceName.trim();
+    }
+  }
+  return resolved ?? (info.syncedIn ? info.fromDeviceName?.trim() ?? "" : null);
+}
+
+export function remoteChoice(conflict: SyncConflict, resolution: ConflictResolution): string | null {
+  if (resolution.choice === "keepLocal" ||
+    (resolution.choice === "keepBoth" && resolution.launchSide === "local")) return null;
+  const rev = resolution.choice === "keepAllRemote" ? resolution.launchRevId
+    : resolution.choice === "keepBoth" ? resolution.remoteRevId : resolution.revId;
+  return conflict.remoteBranches.find(branch => !rev || branch.revId === rev)?.deviceName.trim() ?? "";
 }

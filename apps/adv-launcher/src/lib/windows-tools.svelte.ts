@@ -1,8 +1,11 @@
+import { loadGameSetup, saveGameSetup } from "./fake-settings";
+import type { Codepage } from "./host";
+import { library } from "./library.svelte";
 import { on } from "svelte/events";
 import { call } from "./bridge";
 import { device } from "./device.svelte";
 import { t } from "./i18n.svelte";
-import type { LocaleProfile } from "./locale-profiles";
+import { persistLocale, queueLaunchEdit, sharedLocale, validGuid, type LocaleProfile } from "./locale-profiles";
 import { notice } from "./notice.svelte";
 import { windowsTools, type ToolAction, type ToolSettings } from "./windows-tools";
 
@@ -26,7 +29,8 @@ export class WindowsToolsState {
     return view && view.id === this.id() ? view.settings : undefined;
   }
   error = $state("");
-  busy = $state(false);
+  #pending = $state(0);
+  get busy() { return this.#pending > 0; }
 
   get canSetEncoding() {
     return !device.windowsNative || !!this.settings?.paths.localeEmulator;
@@ -36,7 +40,8 @@ export class WindowsToolsState {
     try {
       await this.run({ kind: "choose", tool: "localeEmulator" });
     } catch (reason) {
-      notice.error = reason === "invalid_tool" ? t("请选择已安装的 {0}。", "LEProc.exe")
+      notice.error = reason === "locale_config" ? t("无法读取或更新 LEConfig.xml。")
+        : reason === "invalid_tool" ? t("请选择已安装的 {0}。", "LEProc.exe")
         : t("无法读取设置或启动工具，请检查本机路径。");
     }
   }
@@ -67,8 +72,18 @@ export class WindowsToolsState {
       let request = 0;
       const refresh = async () => {
         const current = ++request;
-        const list = await call<LocaleProfile[]>("windows_locale_profiles", { exe }, []).catch(() => []);
-        if (current === request) this.profiles = list;
+        try {
+          const list = await call<LocaleProfile[]>("windows_locale_profiles", { exe }, []);
+          if (current === request) {
+            this.profiles = list;
+            this.error = "";
+          }
+        } catch (reason) {
+          if (current !== request) return;
+          this.profiles = [];
+          if (reason === "invalid_tool") revision++;
+          else this.error = t("无法读取或更新 LEConfig.xml。");
+        }
       };
       void refresh();
       const stop = on(window, "focus", refresh);
@@ -76,10 +91,32 @@ export class WindowsToolsState {
     });
   }
 
-  async run(action: ToolAction) {
-    const id = this.id();
-    if (this.busy) return;
-    this.busy = true;
+  run(action: ToolAction, id = this.id()) {
+    return queueLaunchEdit(id ?? "", () => this.#execute(action, id));
+  }
+
+  async setLocale(id: string, exe: string, page: number, guid: string, off: boolean, codepage?: Codepage) {
+    try {
+      await queueLaunchEdit(id, async () => {
+        const previous = (await windowsTools({ kind: "list" }, id)).overrides.localeEmulator ?? null;
+        const oldPage = (library.get(id)?.codepage ?? page) as Codepage;
+        await persistLocale(off ? false : validGuid(guid) ? true : null, previous, codepage, oldPage,
+          enabled => this.#execute({ kind: "setLaunch", tool: "localeEmulator", enabled }, id),
+          value => library.setRun(id, { codepage: value }),
+          () => {
+            const setup = loadGameSetup(id, page);
+            (setup.nativeLaunch ??= {})[exe] = sharedLocale(setup.nativeLaunch[exe], guid);
+            saveGameSetup(id, setup);
+            bumpNativeLaunch();
+          });
+      });
+    } catch {
+      notice.error = t("无法保存启动设置。");
+    }
+  }
+
+  async #execute(action: ToolAction, id: string | undefined) {
+    this.#pending++;
     this.error = "";
     try {
       // File choices are global. Only a game-scoped view includes its overrides.
@@ -91,7 +128,7 @@ export class WindowsToolsState {
       }
       if (action.kind !== "start" && action.kind !== "list") revision++;
     } finally {
-      this.busy = false;
+      this.#pending--;
     }
   }
 }

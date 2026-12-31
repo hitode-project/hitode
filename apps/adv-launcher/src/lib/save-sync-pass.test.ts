@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { collectSaveSources } from "./save-sync-pass.ts";
+import { collectSaveSources, launchSaveSource, remoteChoice } from "./save-sync-pass.ts";
 import { hasTrackedSaves, pendingLocations } from "./save-review.ts";
 
 const info = { lanEnabled: true, hasPendingInbox: true, cloudEnabled: true, cloudAutoSyncOnLaunch: true };
@@ -76,4 +76,32 @@ test("Saves counts local suggestions separately from tracked saves", () => {
   profile.registryKeys[0].enabled = true;
   assert.equal(hasTrackedSaves(profile), true);
   assert.equal(pendingLocations(profile), 1);
+});
+
+// spec: HOST-SAVE-8 HOST-SAVE-11
+test("launch hints follow the selected synced head and skip local or inactive copies", () => {
+  const remote = { syncedIn: true, fromDeviceName: "Phone" };
+  const local = { syncedIn: false, fromDeviceName: "stale" };
+  const item = { action: "pulled", materialized: true, localSetId: "main", fromDeviceName: "PC" };
+  const pass = { lan: { report: { outcomes: [item] } } };
+  assert.equal(launchSaveSource(false, local, pass, "main"), "PC");
+  assert.equal(launchSaveSource(true, remote, pass, "main", "PC"), null);
+  assert.equal(launchSaveSource(false, remote, {}, "main"), "Phone");
+  assert.equal(launchSaveSource(false, { syncedIn: true }, {}), "");
+  assert.equal(launchSaveSource(false, local, {}), null);
+  item.materialized = false;
+  assert.equal(launchSaveSource(false, local, pass), null);
+  item.action = "createdLocalSet";
+  assert.equal(launchSaveSource(false, local, pass, "other"), null);
+  assert.equal(launchSaveSource(false, local, { cloud: pass.lan.report }, "main"), "PC");
+});
+
+// spec: HOST-SAVE-11
+test("conflict hints name the branch actually selected for launch", () => {
+  const conflict = { remoteBranches: [{ revId: "a", deviceName: "PC" }, { revId: "b", deviceName: "Pad" }] };
+  const chosen = remoteChoice(conflict, { choice: "useRemote", revId: "b" });
+  assert.equal(launchSaveSource(false, {}, {}, "main", chosen), "Pad");
+  assert.equal(remoteChoice(conflict, { choice: "keepBoth", launchSide: "remote", remoteRevId: "a" }), "PC");
+  assert.equal(remoteChoice(conflict, { choice: "keepBoth", launchSide: "local" }), null);
+  assert.equal(remoteChoice(conflict, { choice: "keepLocal" }), null);
 });

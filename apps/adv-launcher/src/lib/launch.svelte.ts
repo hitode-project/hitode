@@ -1,3 +1,5 @@
+import { waitForLaunchEdits } from "./locale-profiles";
+import { launchSaveSource, remoteChoice } from "./save-sync-pass";
 import { t } from "./i18n.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { androidStorage } from "./android-access.svelte";
@@ -49,6 +51,8 @@ import {
   type CompatMismatch,
   type CompatResolution,
   type ConflictResolution,
+  type GameSyncInfoView,
+  type SetSyncOutcome,
   type SyncConflict,
   type SyncSource,
 } from "./save-sync.svelte";
@@ -117,6 +121,15 @@ export const pauser = new Pauser();
 
 /** The running game and the summary of each game's most recent run. */
 class Runs {
+  saveHint = $state<{ id: string; from: string } | null>(null);
+  #hintTimer: ReturnType<typeof setTimeout> | undefined;
+
+  hint(id: string, from: string | null) {
+    clearTimeout(this.#hintTimer);
+    this.saveHint = from === null ? null : { id, from };
+    if (from !== null) this.#hintTimer = setTimeout(() => this.saveHint = null, 3500);
+  }
+
   summaries = $state<Record<string, RunSummary | null>>({});
   /** The pause menu to restore when returning from an in-game report. */
   pauseAfterReport: string | null = null;
@@ -172,9 +185,9 @@ class Runs {
   }
 
   /** Starts `gameId` through the host. */
-  start(gameId: string, exe?: string): Promise<void> {
+  start(gameId: string, exe?: string, syncedSave = false): Promise<void> {
     const request = device.nativeLaunch
-      ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe)
+      ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe, syncedSave)
       : startGame(gameId, exe);
     const started = request.then(() => {
       if (this.#starting[gameId] !== started) return;
@@ -229,6 +242,7 @@ class Runs {
 
   #finished(event: GameFinished | NativeFinished): void {
     const id = event.gameId;
+    if (this.saveHint?.id === id) this.hint(id, null);
     delete this.#starting[id];
     if ("missingFonts" in event) saveMissingFonts(id, event.missingFonts ?? []);
     const here = nav.route.name === "game" || nav.route.name === "launch";
@@ -345,6 +359,8 @@ export class LaunchFlow {
   #exe: () => string | undefined;
   #alive = true;
   #submitted = false;
+  #selectedSet: string | undefined;
+  #resolved: string | null = null;
 
   /** The conflict is with the server that the game's files come from. */
   get networkSaves(): boolean {
@@ -392,6 +408,15 @@ export class LaunchFlow {
       }
       this.view = "prepare";
     }
+    if (device.windowsNative) {
+      try {
+        await waitForLaunchEdits(id);
+      } catch {
+        this.#blocked(t("无法保存启动设置。"), "native");
+        return;
+      }
+      if (!this.#alive || this.view !== "prepare") return;
+    }
     const game = library.get(id);
     const discs = loadGameSetup(id, game?.codepage ?? 932).discs;
     const discBlocked = discs.some((disc) => androidStorage.blocked(disc, null));
@@ -419,9 +444,13 @@ export class LaunchFlow {
       this.#unsupported();
       return;
     }
+    let source: string | null = null;
+    this.#selectedSet = undefined;
     if (device.saveSets) try {
       const check = await checkLaunchSaves(id);
       if (!this.#alive || this.view !== "prepare") return;
+      this.#selectedSet = check.kind === "ready" ? check.setId
+        : check.kind === "newLaunchVariant" ? check.currentSetId : undefined;
       if (check.kind === "pendingTxBlocked") {
         this.#blocked(t("上次存档切换未完成"), "save-tx");
         return;
@@ -430,13 +459,14 @@ export class LaunchFlow {
       // Fall through to host start_game which enforces its own pre-launch checks.
     }
     if (device.saveSync && !this.#skipSync()) {
-      let info = null;
+      let info: GameSyncInfoView | null = null;
       try {
-        info = await getGameSyncInfo(id);
+        info = await getGameSyncInfo(id, this.#selectedSet);
       } catch {
         // Unable to inspect sync state: fall through to local launch.
       }
       if (!this.#alive || this.view !== "prepare") return;
+      source = this.#resolved;
       if (info) {
         const active = () => this.#alive && this.view === "prepare" && id === this.#gameId();
         const pass = await syncGameSources(id, info, true, active);
@@ -452,11 +482,17 @@ export class LaunchFlow {
           this.#blocked(t("云同步失败"), "sync-error");
           return;
         }
+        // A sync pass can also capture new local progress. Discard stale provenance.
+        if (pass.lan || pass.cloud || pass.lanError || pass.cloudError) {
+          info = await getGameSyncInfo(id, this.#selectedSet).catch(() => info);
+        }
+        source = launchSaveSource(this.#skipSync(), info ?? {}, pass, this.#selectedSet, this.#resolved);
       }
     }
     if (!this.#alive || this.view !== "prepare") return;
     this.#submitted = true;
-    runs.start(id, this.#exe()).then(
+    if (source !== null) runs.hint(id, source);
+    runs.start(id, this.#exe(), source !== null).then(
       () => {
         // The game may already have ended or been cancelled, which leaves
         // this screen or fails it.
@@ -466,6 +502,7 @@ export class LaunchFlow {
         }
       },
       (error: unknown) => {
+        runs.hint(id, null);
         this.#submitted = false;
         if (!this.#alive || this.view !== "prepare") return;
         if (runs.stopping[id]) return;
@@ -475,7 +512,8 @@ export class LaunchFlow {
         }
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
-        if (/start_game.*not found/i.test(message)) this.#unsupported();
+        if (message === "locale_config") this.#blocked(t("无法读取或更新 LEConfig.xml。"), "native");
+        else if (/start_game.*not found/i.test(message)) this.#unsupported();
         else if (this.#needsSaveSetup(message)) return;
         else if (message === "save_tx_pending") {
           this.#blocked(t("上次存档切换未完成"), "save-tx");
@@ -544,7 +582,10 @@ export class LaunchFlow {
     if (!this.#alive) return;
     const id = this.#gameId();
     this.#alive = false;
-    if (this.#submitted) void runs.stop(id, true);
+    if (this.#submitted) {
+      runs.hint(id, null);
+      void runs.stop(id, true);
+    }
     if (back) nav.back();
     else {
       library.focus = id;
@@ -570,6 +611,9 @@ export class LaunchFlow {
         await cloudSync.afterChoice(this.#gameId(), result);
       } else {
         await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
+      }
+      if (this.#syncSource === "network" || this.syncConflict.localSetId === this.#selectedSet) {
+        this.#resolved = remoteChoice(this.syncConflict, resolution);
       }
       if (this.#alive) this.retry();
     } catch (error) {
@@ -599,12 +643,17 @@ export class LaunchFlow {
     this.recovering = true;
     this.syncError = "";
     try {
+      const id = this.#gameId();
+      let result: SetSyncOutcome;
       if (this.#syncSource === "cloud") {
-        const result = await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
-        await cloudSync.afterChoice(this.#gameId(), result);
+        const cloud = await resolveSyncCompatCloudApi(id, this.syncCompat, resolution);
+        await cloudSync.afterChoice(id, cloud);
+        result = cloud;
       } else {
-        await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
+        result = await resolveSyncCompatApi(id, this.syncCompat, resolution);
       }
+      if ((result.action === "pulled" && result.materialized || result.action === "createdLocalSet")
+          && result.localSetId === this.#selectedSet) this.#resolved = result.fromDeviceName;
       if (this.#alive) this.retry();
     } catch (error) {
       if (this.#alive) this.syncError = String(error);

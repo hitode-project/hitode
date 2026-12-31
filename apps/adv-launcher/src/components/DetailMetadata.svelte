@@ -1,14 +1,15 @@
 <script lang="ts">
   import { device } from "../lib/device.svelte";
-  import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
+  import { loadGameSetup } from "../lib/fake-settings";
   import { codepageLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import type { Codepage } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
+  import { notice } from "../lib/notice.svelte";
   import { library } from "../lib/library.svelte";
   import { activeCustomProfile, customLocaleProfiles } from "../lib/locale-profiles";
   import { SOURCES, workKey } from "../lib/metadata";
   import type { Game } from "../lib/types";
-  import { bumpNativeLaunch, nativeLaunchVersion, WindowsToolsState } from "../lib/windows-tools.svelte";
+  import { nativeLaunchVersion, WindowsToolsState } from "../lib/windows-tools.svelte";
   import DetailSaveRow from "./DetailSaveRow.svelte";
   import Icon from "./Icon.svelte";
   import VndbLink from "./VndbLink.svelte";
@@ -26,33 +27,16 @@
   const displayLabel = $derived(activeCustom ? activeCustom.name : codepageLabel(game.codepage));
   const selectValue = $derived(activeCustom ? `profile:${activeCustom.guid}` : String(game.codepage));
 
-  function saveLocaleGuid(guid: string) {
-    const setup = loadGameSetup(game.id, game.codepage);
-    if (guid) ((setup.nativeLaunch ??= {})[game.exe] ??= {}).localeProfile = guid;
-    else delete setup.nativeLaunch?.[game.exe]?.localeProfile;
-    saveGameSetup(game.id, setup);
-    bumpNativeLaunch();
-  }
-
   async function onPick(raw: string) {
-    if (raw.startsWith("profile:")) {
-      const guid = raw.slice("profile:".length);
-      const profile = customProfiles.find(p => p.guid === guid);
-      saveLocaleGuid(guid);
-      await toolState.run({ kind: "setLaunch", tool: "localeEmulator", enabled: true });
-      if (profile?.codepage && game.codepage !== profile.codepage) {
-        await library.setRun(game.id, { codepage: profile.codepage });
-      }
-      return;
+    const { id, exe, codepage, setup } = game;
+    const profile = customProfiles.find(p => raw === `profile:${p.guid}`);
+    const next = profile ? profile.codepage ?? undefined : Number(raw) as Codepage;
+    if (device.windowsNative && !setup) {
+      await toolState.setLocale(id, exe, codepage, profile?.guid ?? "", false, next);
+    } else if (next) {
+      try { await library.setRun(id, { codepage: next }); }
+      catch { notice.error = t("无法保存启动设置。"); }
     }
-    const codepage = Number(raw) as Codepage;
-    if (device.windowsNative && !game.setup) {
-      saveLocaleGuid("");
-      if (toolState.settings?.overrides.localeEmulator === true) {
-        await toolState.run({ kind: "setLaunch", tool: "localeEmulator", enabled: null });
-      }
-    }
-    await library.setRun(game.id, { codepage });
   }
 </script>
 
@@ -90,6 +74,7 @@
         {t("配置 Locale Emulator…")}
       </button>
     {/if}
+    {#if toolState.error}<span role="alert">{toolState.error}</span>{/if}
   </dd>
 </dl>
 

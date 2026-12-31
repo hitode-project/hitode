@@ -291,8 +291,11 @@ impl MergePlan<'_> {
         rev.pinned = false;
         rev.label = None;
         rev.created_at = now;
-        rev.origin_device_id = Some(self.identity.device_id.clone());
-        rev.origin_device_name = Some(self.identity.device_name.clone());
+        // Keep the winning bytes' origin across manual and background sync.
+        if local_wins {
+            rev.origin_device_id = Some(self.identity.device_id.clone());
+            rev.origin_device_name = Some(self.identity.device_name.clone());
+        }
         Ok(rev)
     }
 
@@ -330,7 +333,7 @@ impl MergePlan<'_> {
                         local.total_bytes,
                         local.content_digest.clone(),
                         meta.compat.clone(),
-                        self.identity,
+                        (&self.identity.device_id, &self.identity.device_name),
                         now,
                         &self.conflict.sync_set_id,
                     )?);
@@ -368,7 +371,7 @@ impl MergePlan<'_> {
                 r.total_bytes,
                 r.content_digest.clone(),
                 r.compat.clone(),
-                self.identity,
+                (&r.origin_device_id, &r.origin_device_name),
                 now,
                 &self.conflict.sync_set_id,
             )?);

@@ -25,6 +25,7 @@
       if (action.kind === "start") status = t("已启动 {0}", tools[action.tool].name);
     } catch (reason) {
       if (reason === "tool_running" && action.kind === "start") status = t("{0} 已在运行", tools[action.tool].name);
+      else if (reason === "locale_config") error = t("无法读取或更新 LEConfig.xml。");
       else if (reason === "invalid_tool" && action.kind !== "list") error = t("请选择已安装的 {0}。", tools[action.tool].file);
       else error = t("无法读取设置或启动工具，请检查本机路径。");
     }

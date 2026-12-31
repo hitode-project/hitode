@@ -1,4 +1,5 @@
-import { bumpNativeLaunch, WindowsToolsState } from "./windows-tools.svelte";
+import { queueLaunchEdit } from "./locale-profiles";
+import { nativeLaunchVersion, WindowsToolsState } from "./windows-tools.svelte";
 import { device } from "./device.svelte";
 import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
@@ -179,6 +180,11 @@ export class GameForm {
     });
     this.toolState = new WindowsToolsState(() => this.game.setup ? undefined : this.game.id);
     $effect(() => {
+      if (!device.windowsNative) return;
+      nativeLaunchVersion();
+      this.setup.nativeLaunch = loadGameSetup(game.id, game.codepage).nativeLaunch ?? {};
+    });
+    $effect(() => {
       saveGameSetup(game.id, $state.snapshot(this.setup));
     });
     $effect(() => {
@@ -241,7 +247,9 @@ export class GameForm {
       return;
     }
     const codepage = this.#candidates.find((e) => e.path === exe)?.codepage;
-    void library.setRun(this.game.id, codepage ? { exe, codepage } : { exe });
+    const id = this.game.id;
+    void queueLaunchEdit(id, () => library.setRun(id, codepage ? { exe, codepage } : { exe }))
+      .catch(() => this.error = t("无法保存启动设置。"));
   }
 
   get workingDirectory() {
@@ -266,20 +274,20 @@ export class GameForm {
     return this.setup.nativeLaunch?.[this.exe]?.localeProfile ?? "";
   }
 
-  setLocaleProfile(value: string): void {
-    const clean = value.trim();
-    if (clean === "") delete this.setup.nativeLaunch?.[this.exe]?.localeProfile;
-    else ((this.setup.nativeLaunch ??= {})[this.exe] ??= {}).localeProfile = clean;
-    bumpNativeLaunch();
+  localeEdit = $state(0);
+
+  setLocaleProfile(guid: string, off = false, codepage?: Codepage) {
+    return this.toolState.setLocale(this.game.id, this.exe, this.game.codepage, guid, off, codepage);
   }
 
-  setCodepage(codepage: Codepage, resetLocale = true): void {
-    if (!inTauri) this.game.codepage = codepage;
-    else if (this.game.codepage !== codepage) void library.setRun(this.game.id, { codepage });
-    if (resetLocale && device.windowsNative) {
-      const override = this.toolState.settings?.overrides.localeEmulator;
-      if (this.localeProfile) this.setLocaleProfile("");
-      if (override === true) void this.toolState.run({ kind: "setLaunch", tool: "localeEmulator", enabled: null });
+  setCodepage(codepage: Codepage): void {
+    if (device.windowsNative && !this.game.setup) {
+      this.localeEdit++;
+      void this.setLocaleProfile("", false, codepage);
+    } else {
+      const id = this.game.id;
+      void queueLaunchEdit(id, () => library.setRun(id, { codepage }))
+        .catch(() => this.error = t("无法保存启动设置。"));
     }
   }
 

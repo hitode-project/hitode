@@ -201,14 +201,18 @@ impl RegistryIo for NativeRegistry<'_> {
         }
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let mut written = 0;
-        for (path, exists, tree) in targets.into_values() {
-            if exists {
+        // Older journals may manage a parent and a child. Delete deepest
+        // first, then rebuild in parent-first order, including on retries.
+        for (path, exists, _) in targets.values().rev() {
+            if *exists {
                 let (parent, name) = path.rsplit_once('\\').ok_or("Missing registry parent")?;
                 let parent = hkcu
                     .open_subkey_with_flags(parent, KEY_READ | KEY_WRITE | DELETE | VIEW)
                     .map_err(|e| e.to_string())?;
                 parent.delete_subkey_all(name).map_err(|e| e.to_string())?;
             }
+        }
+        for (path, _, tree) in targets.into_values() {
             if let Some(tree) = tree {
                 for (sub, values) in tree {
                     let subkey = if sub.is_empty() {

@@ -153,12 +153,12 @@ export function libraryDeleteRecord(id: string): Promise<void> {
 export function scriptInput(line: string): Promise<void> {
   return call("script_input", { line }, undefined);
 }
-export async function startNativeGame(id: string, main: string, exe?: string): Promise<void> {
+export async function startNativeGame(id: string, main: string, exe?: string, syncedSave = false): Promise<void> {
   const setup = loadGameSetup(id, 932);
   const file = exe ?? main;
   const options = setup.nativeLaunch?.[file];
   return call("start_game", {
-    id, exe,
+    id, exe, syncedSave,
     launchArguments: setup.launchArguments?.[file],
     workingDirectory: options?.workingDirectory || undefined,
     localeEmulator: options?.localeEmulator || (options?.useGlobalLocale ? await globalLocaleEmulator() : undefined),

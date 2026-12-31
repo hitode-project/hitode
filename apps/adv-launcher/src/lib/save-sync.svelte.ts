@@ -108,6 +108,8 @@ export type DiscoveredPeer = {
 };
 
 export type GameSyncInfoView = {
+  syncedIn?: boolean;
+  fromDeviceName?: string | null;
   gameId: string;
   workKey: string | null;
   workKeyOverride: string | null;
@@ -560,7 +562,7 @@ export function saveSetupProblem(error: unknown): string | null {
   return null;
 }
 
-export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView> {
+export async function getGameSyncInfo(gameId: string, launchSetId?: string): Promise<GameSyncInfoView> {
   if (!inTauri) {
     const override = mockWorkKeyOverrides[gameId] ?? null;
     const kind = mockCloudStatus.backend.kind;
@@ -578,7 +580,7 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
       cloudAutoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
     };
   }
-  return call<GameSyncInfoView>("save_sync_game_info", { gameId }, {
+  return call<GameSyncInfoView>("save_sync_game_info", { gameId, launchSetId }, {
     gameId,
     workKey: null,
     workKeyOverride: null,

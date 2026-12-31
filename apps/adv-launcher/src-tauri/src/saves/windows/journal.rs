@@ -42,10 +42,25 @@ pub(crate) struct Evidence {
 
 const LIMIT: usize = 512;
 
-fn interesting(name: &str, attributed: bool) -> bool {
+fn interesting(game_local: bool, name: &str, attributed: bool) -> bool {
     let lower = name.to_ascii_lowercase();
     // Drivers and overlays can write from the game's process.
+    let mut prefix = "";
     if lower.split('/').any(|part| {
+        let system_root = !game_local
+            && matches!(
+                prefix,
+                "" | "local"
+                    | "locallow"
+                    | "roaming"
+                    | "programdata"
+                    | "temp"
+                    | "tmp"
+                    | "program files"
+                    | "program files (x86)"
+                    | "windows"
+            );
+        prefix = part;
         matches!(
             part,
             "windows"
@@ -59,60 +74,62 @@ fn interesting(name: &str, attributed: bool) -> bool {
                 | "crashes"
                 | "crashdumps"
                 | "gpucache"
-                | "nvidia"
-                | "nvidia corporation"
-                | "nv_cache"
-                | "glcache"
-                | "dxcache"
-                | "d3dscache"
-                | "amd"
-                | "radeon"
-                | "intel"
-                | "shadercache"
-                | "shader_cache"
-                | "khronos"
-                | "vulkan"
-                | "mesa"
-                | "directx"
-                | "dxvk"
-                | "rtss"
-                | "rivatuner"
-                | "afterburner"
-                | "discord"
-                | "obs-studio"
-                | "reshade"
-                | "specialk"
-                | "nahimic"
-                | "realtek"
-                | "dolby"
-                | "razer"
-                | "logitech"
-                | "corsair"
-                | "steelseries"
-                | "steam"
-                | "magpie"
-                | "lunatranslator"
-                | "hitode"
-                | "org.hitode.launcher"
-                | "fontconfig"
-                | "cef"
-                | "package cache"
-                | "squirreltemp"
-                | "connecteddevicesplatform"
-                | "comms"
-                | "deployment"
-                | "assembly"
-                | "webview2"
                 | "ebwebview"
-                | "packages"
+                | "webview2"
                 | "history"
-                | "cookies"
-                | "mozilla"
-                | "google"
                 | "node_modules"
-                | "credentials"
-                | "passwords"
-        )
+                | "cookies"
+                | "package cache"
+                | "shader_cache"
+                | "shadercache"
+                | "d3dscache"
+                | "dxcache"
+                | "glcache"
+                | "nv_cache"
+        ) || (system_root
+            && matches!(
+                part,
+                "nvidia"
+                    | "nvidia corporation"
+                    | "amd"
+                    | "radeon"
+                    | "intel"
+                    | "khronos"
+                    | "vulkan"
+                    | "mesa"
+                    | "directx"
+                    | "dxvk"
+                    | "rtss"
+                    | "rivatuner"
+                    | "afterburner"
+                    | "discord"
+                    | "obs-studio"
+                    | "reshade"
+                    | "specialk"
+                    | "nahimic"
+                    | "realtek"
+                    | "dolby"
+                    | "razer"
+                    | "logitech"
+                    | "corsair"
+                    | "steelseries"
+                    | "steam"
+                    | "magpie"
+                    | "lunatranslator"
+                    | "hitode"
+                    | "org.hitode.launcher"
+                    | "fontconfig"
+                    | "cef"
+                    | "squirreltemp"
+                    | "connecteddevicesplatform"
+                    | "comms"
+                    | "deployment"
+                    | "assembly"
+                    | "packages"
+                    | "mozilla"
+                    | "google"
+            ))
+            || matches!(part, "credentials" | "passwords")
     }) {
         return false;
     }
@@ -157,6 +174,7 @@ impl Permissions {
         self.journal.retain(|candidate| {
             // Directories were grouped from observed files, not observed as files.
             interesting(
+                candidate.anchor == Anchor::GameDir,
                 &candidate.path,
                 candidate.kind == LocationKind::Directory
                     || candidate.reason == CandidateReason::GameWrite,
@@ -170,7 +188,7 @@ impl Evidence {
         // The game folder is already a narrow scope. Other watches start at
         // shared roots, where a bare file name cannot identify a game's save.
         if (!attributed && anchor != Anchor::GameDir && !path.contains('/'))
-            || !interesting(&path, attributed)
+            || !interesting(anchor == Anchor::GameDir, &path, attributed)
             || is_unsafe_import_target(anchor, &path)
             || sanitize_rel_path(&path).as_deref() != Ok(path.as_str())
         {
@@ -452,6 +470,8 @@ mod tests {
             (Anchor::UserProfile, "AppData/Local/Intel/ShaderCache/1"),
             (Anchor::UserProfile, "AppData/Local/Discord/slot.dat"),
             (Anchor::ProgramData, "Studio/Game/save01.sav"),
+            (Anchor::GameDir, "Engine/ShaderCache/slot.bin"),
+            (Anchor::GameDir, "Steam/Save/slot.sav"),
             (Anchor::GameDir, "savedata/data01.sav"),
         ] {
             observed.add(anchor, path.into(), true);
@@ -465,6 +485,7 @@ mod tests {
         }
         let expected = BTreeSet::from([
             (Anchor::ProgramData, "Studio/Game/save01.sav".to_owned()),
+            (Anchor::GameDir, "Steam/Save/slot.sav".to_owned()),
             (Anchor::GameDir, "savedata/data01.sav".to_owned()),
         ]);
         assert_eq!(observed.writes, expected);

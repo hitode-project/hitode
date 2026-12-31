@@ -78,7 +78,7 @@ fn locale_command(le: &Path, exe: &Path, guid: &str, args: &str) -> io::Result<C
         || !le
             .file_name()
             .is_some_and(|s| s.eq_ignore_ascii_case("LEProc.exe"))
-        || !le.symlink_metadata()?.is_file()
+        || !le.symlink_metadata().is_ok_and(|m| m.is_file())
     {
         return Err(io::Error::other(
             "Check the launcher path in External tools",
@@ -399,7 +399,7 @@ mod tests {
                 [OsStr::new(expected)]
             );
         }
-        let guid = "12345678-1234-1234-1234-1234567890ab";
+        let guid = "12345678-1234-1234-1234-1234567890Ab";
         let args = r#"--test "text with spaces""#;
         let default = locale_command(&le, &game, "", "").unwrap();
         assert_eq!(default.get_program(), le);

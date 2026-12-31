@@ -138,7 +138,7 @@ impl Choice<'_> {
             remote.total_bytes,
             remote.content_digest.clone(),
             remote.compat.clone(),
-            &self.identity,
+            (&remote.origin_device_id, &remote.origin_device_name),
             now,
             &self.mismatch.sync_set_id,
         )
