@@ -116,8 +116,23 @@ impl Dir {
     }
 
     pub(super) fn lock(&self, name: &str) -> io::Result<File> {
-        let file = regular(self.at(name, libc::O_RDWR | libc::O_CREAT)?)?;
-        for _ in 0..100 {
+        // Concurrent openat(..., O_CREAT | O_NOFOLLOW) on macOS APFS can
+        // spuriously return ENOENT when two writers race to create the lock file.
+        let mut opened = None;
+        for attempt in 0..8 {
+            match self.at(name, libc::O_RDWR | libc::O_CREAT) {
+                Ok(file) => {
+                    opened = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && attempt < 7 => {
+                    std::thread::yield_now();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let file = regular(opened.unwrap())?;
+        for _ in 0..500 {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(TryLockError::WouldBlock) => {
