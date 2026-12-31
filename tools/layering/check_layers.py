@@ -16,6 +16,7 @@ import sys
 RULES: dict[str, set[str]] = {
     "adv-sync": set(),
     "adv-pe": set(),
+    "adv-saves": set(),
     "adv-codepage": {"adv-pe"},
     # Reports read executable headers through adv-pe; no runtime knowledge.
     "adv-report": {"adv-pe"},
@@ -44,7 +45,7 @@ RULES: dict[str, set[str]] = {
     "adv-drv": {"adv-unix", "adv-device"},
     # The assembly wires the Wine userland over the NT platform, and its
     # sessions connect the server to the NT platform.
-    "adv-runtime": {"adv-codepage", "adv-dx", "adv-drv", "adv-wineserver"},
+    "adv-runtime": {"adv-codepage", "adv-dx", "adv-drv", "adv-saves", "adv-wineserver"},
     "adv-shell": {"adv-runtime", "adv-device", "adv-display", "adv-sync", "adv-report"},
     "adv-run": {"adv-shell"},
     "adv-jit-helper": set(),

@@ -222,6 +222,7 @@ dependencies = [
  "adv-gpu",
  "adv-pe",
  "adv-report",
+ "adv-saves",
  "adv-shell",
  "argon2",
  "aws-lc-rs",
@@ -367,6 +368,7 @@ dependencies = [
  "adv-os",
  "adv-pe",
  "adv-samples",
+ "adv-saves",
  "adv-sync",
  "adv-unicorn",
  "adv-unix",
@@ -385,6 +387,10 @@ version = "0.3.6"
 dependencies = [
  "adv-pe",
 ]
+
+[[package]]
+name = "adv-saves"
+version = "0.3.6"
 
 [[package]]
 name = "adv-shell"

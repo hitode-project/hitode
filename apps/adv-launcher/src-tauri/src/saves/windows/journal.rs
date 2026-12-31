@@ -136,35 +136,24 @@ fn interesting(game_local: bool, name: &str, attributed: bool) -> bool {
     }
     let (parent, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
-    if matches!(
-        ext,
-        "log"
-            | "tmp"
-            | "dmp"
-            | "etl"
-            | "lock"
-            | "part"
-            | "db"
-            | "sqlite"
-            | "js"
-            | "html"
-            | "txt"
-            | "xml"
-            | "reg"
-            | "lnk"
-            | "url"
-            | "exe"
-            | "dll"
-            | "ocx"
-            | "msi"
-            | "sys"
-            | "bat"
-            | "cmd"
-            | "ps1"
-            | "vbs"
-            | "com"
-            | "scr"
-    ) || file == "nvapptimestamps"
+    if adv_saves::is_os_junk_filename(file)
+        || adv_saves::is_transient_noise_ext(ext)
+        || adv_saves::is_executable_or_system_ext(ext)
+        || matches!(
+            ext,
+            "etl"
+                | "part"
+                | "db"
+                | "sqlite"
+                | "js"
+                | "html"
+                | "txt"
+                | "xml"
+                | "reg"
+                | "lnk"
+                | "url"
+        )
+        || file == "nvapptimestamps"
         || file.starts_with('.')
     {
         return false;

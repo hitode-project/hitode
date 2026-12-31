@@ -23,6 +23,7 @@ adv-os = { path = "../adv-os" }
 adv-device = { path = "../adv-device" }
 adv-dx = { path = "../adv-dx" }
 adv-pe = { path = "../adv-pe" }
+adv-saves.workspace = true
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
 
 [target.'cfg(unix)'.dependencies]

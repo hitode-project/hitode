@@ -26,6 +26,7 @@ adv-codepage.workspace = true
 adv-display = { path = "../../../crates/adv-display" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
+adv-saves.workspace = true
 getrandom = "0.3"
 zeroize = { version = "1.9", features = ["serde"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls", "socks"] }

@@ -19,6 +19,7 @@ members = [
     "crates/adv-report",
     "crates/adv-runtime",
     "crates/adv-samples",
+    "crates/adv-saves",
     "crates/adv-shell",
     "crates/adv-sync",
     "crates/adv-unicorn",
@@ -45,6 +46,7 @@ adv-pe = { path = "crates/adv-pe" }
 adv-machine = { path = "crates/adv-machine" }
 adv-os = { path = "crates/adv-os" }
 adv-samples = { path = "crates/adv-samples" }
+adv-saves = { path = "crates/adv-saves" }
 
 unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_x86"] }
 thiserror = "2"
