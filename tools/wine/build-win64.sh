@@ -193,7 +193,7 @@ fi
 # and avoid whitespace splitting inside Wine's unquoted $(DESTDIR) recipes.
 cd "$root/build"
 "../source/$source_dir/configure" --enable-win64 --enable-archs="$archs" \
-    --with-mingw --with-freetype \
+    --disable-tests --with-mingw --with-freetype \
     --without-x --without-wayland --without-pulse --without-alsa --without-oss \
     --without-gstreamer --without-ffmpeg --without-cups --without-dbus \
     --without-sane --without-gphoto --without-v4l2 --without-pcap --without-usb \
@@ -224,7 +224,7 @@ if [ "$win64_only" -eq 0 ]; then
     "../source/$source_dir/configure" --host=i686-linux-gnu CC='gcc -m32' \
         CFLAGS='-g -O2 -msse2 -mfpmath=sse -fno-tree-vectorize' \
         CROSSCFLAGS='-g -O2 -msse2 -mfpmath=sse -fno-tree-vectorize' \
-        --enable-archs=i386 --with-freetype --with-mingw \
+        --enable-archs=i386 --disable-tests --with-freetype --with-mingw \
         --without-x --without-wayland --without-pulse --without-alsa --without-oss \
         --without-gstreamer --without-ffmpeg --without-cups --without-dbus \
         --without-sane --without-gphoto --without-v4l2 --without-pcap --without-usb \
