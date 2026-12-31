@@ -2593,6 +2593,62 @@ mod launch {
         assert!(session.take_save_journal().is_none());
     }
 
+    // spec: NT-PROC-1
+    fn system_info_ex(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let (sys_q, sys_ret) = (DATA + 0x100, DATA + 0x110);
+        let (sys_buf73, sys_buf107, sys_buf175, sys_buf181) =
+            (DATA + 0x120, DATA + 0x320, DATA + 0x620, DATA + 0x720);
+        invoke(
+            &mut a,
+            "NtQuerySystemInformation",
+            &[73, sys_buf73, 512, sys_ret],
+            &[],
+        );
+        invoke(
+            &mut a,
+            "NtQuerySystemInformationEx",
+            &[107, sys_q, 4, sys_buf107, 768, sys_ret + 4],
+            &[],
+        );
+        invoke(
+            &mut a,
+            "NtQuerySystemInformationEx",
+            &[175, sys_q + 8, 8, sys_buf175, 256, sys_ret + 8],
+            &[],
+        );
+        invoke(
+            &mut a,
+            "NtQuerySystemInformationEx",
+            &[181, sys_q + 8, 8, sys_buf181, 32, sys_ret + 12],
+            &[],
+        );
+        a.mov(eax, 78).unwrap();
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut session = host.start_amd64(config, |_, _| Ok(())).unwrap();
+        let m = &mut session.machine;
+        m.vm.memory.write(sys_q, &0xffffu32.to_le_bytes()).unwrap();
+        m.vm.memory
+            .write(sys_q + 8, &u64::MAX.to_le_bytes())
+            .unwrap();
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(78)), "{stop:?}");
+        let m = &session.machine;
+        assert_eq!(word(m, sys_ret) as u32 % 32, 0);
+        assert_eq!(word(m, sys_buf73), 1);
+        assert_eq!(word(m, sys_buf73 + 8) as u32, 0);
+        assert_eq!(word(m, sys_buf107), 48u64 << 32);
+        assert_eq!(word(m, sys_buf107 + 32), 1);
+        assert_eq!(word(m, sys_ret + 8) as u32, adv_cpu::PROCESSORS * 32);
+        assert_eq!(word(m, sys_buf175) as u32, 32);
+        assert_eq!(word(m, sys_ret + 12) as u32, 12);
+        assert_eq!(word(m, sys_buf181) as u32 & 0xffff, 0x8664);
+    }
+
     // spec: NT-FILE-1, NT-SYS-2, WINE-THR-1
     fn concurrent_writeback(host: &mut Host, config: &Config<'_>) {
         use iced_x86::code_asm::*;
@@ -4417,6 +4473,7 @@ mod launch {
         terminate_suspended(&mut host, &config);
         short_slices(&mut host, &config);
         storage(&mut host, &config);
+        system_info_ex(&mut host, &config);
         concurrent_writeback(&mut host, &config);
         worker_event(&mut host, &config);
         paused_wait(&mut host, &config);

@@ -159,22 +159,109 @@ pub(super) fn service(
                 return status::check(code);
             }
             73 => {
-                // SYSTEM_LOGICAL_PROCESSOR_INFORMATION widens the affinity
-                // mask and aligns the relation-specific union to offset 16.
-                let records = crate::system::logical_processors(false, u32::MAX);
-                let records = records.as_chunks::<24>().0;
-                let mut native = vec![[0; 32]; records.len()];
-                for (src, dst) in records.iter().zip(&mut native) {
-                    dst[..4].copy_from_slice(&src[..4]);
-                    dst[8..12].copy_from_slice(&src[4..8]);
-                    dst[16..].copy_from_slice(&src[8..]);
-                }
-                return result(process, mem, a[1], a[2] as u32, a[3], native.as_flattened());
+                let bytes = crate::system::logical_processors(false, true, u32::MAX);
+                return result(process, mem, a[1], a[2] as u32, a[3], &bytes);
             }
-            2 | 8 | 23 | 28 | 35 | 44 | 58 | 102 | 103 | 1000 => return shared(process, env, mem),
+            2 | 8 | 21 | 23 | 28 | 35 | 37 | 44 | 58 | 76 | 83 | 102 | 103 | 105 | 149 | 154
+            | 175 | 206 | 250 | 1000 => return shared(process, env, mem),
             _ => return Err(status::INVALID_INFO_CLASS.into()),
         };
         return result(process, mem, a[1], a[2] as u32, a[3], &data[..size]);
+    }
+    if name == "NtQuerySystemInformationEx" {
+        let (query, query_len, info, info_len, returned) =
+            (a[1], a[2] as u32, a[3], a[4] as u32, a[5]);
+        return match handle {
+            107 => {
+                if query == 0 || query_len < 4 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                let relation = word(mem, query)?;
+                let bytes = crate::system::logical_processors(true, true, relation);
+                result(process, mem, info, info_len, returned, &bytes)
+            }
+            175 => {
+                if query == 0 || query_len < 8 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                let target = wide(mem, query)? as u32;
+                if target != 0 {
+                    crate::information::current_process(env, target)?;
+                }
+                let length = PROCESSORS * 32;
+                if info_len >= length && info == 0 {
+                    return Err(ACCESS_VIOLATION.into());
+                }
+                if returned != 0 {
+                    process.write_guest(mem, returned, &length.to_le_bytes())?;
+                }
+                if info_len < length {
+                    return Err(status::BUFFER_TOO_SMALL.into());
+                }
+                let mut bytes = vec![0; length as usize];
+                for index in 0..PROCESSORS {
+                    let entry = &mut bytes[index as usize * 32..];
+                    entry[..4].copy_from_slice(&32u32.to_le_bytes());
+                    entry[8..12].copy_from_slice(&(0x100 + index).to_le_bytes());
+                    entry[14] = index as u8;
+                    entry[15] = index as u8;
+                }
+                Ok(process.write_guest(mem, info, &bytes)?)
+            }
+            83 => {
+                if query == 0 || query_len < 2 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                if u16::from_le_bytes(read::<2>(mem, query)?) != 0 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                let length = PROCESSORS * 8;
+                if returned != 0 {
+                    process.write_guest(mem, returned, &length.to_le_bytes())?;
+                }
+                if info_len < length {
+                    return Err(status::BUFFER_TOO_SMALL.into());
+                }
+                Ok(process.write_guest(mem, info, &vec![0; length as usize])?)
+            }
+            181 => {
+                if query == 0 || query_len < 8 {
+                    return Err(status::INVALID_PARAMETER.into());
+                }
+                let target = wide(mem, query)? as u32;
+                let mut machine = 0;
+                if target != 0 {
+                    let r = env.request(&mut GetProcessInfoRequest {
+                        handle: target,
+                        ..Default::default()
+                    })?;
+                    status::check(r.header.error)?;
+                    machine = r.machine;
+                }
+                let machines = [crate::section::MACHINE_AMD64, server::MACHINE_I386];
+                let mut bytes = vec![0u8; 4 * (machines.len() + 1)];
+                for (index, &supported) in machines.iter().enumerate() {
+                    let mut entry = u32::from(supported) | (1 << 17);
+                    if index == 0 {
+                        entry |= (1 << 16) | (1 << 18);
+                    }
+                    if supported == machine {
+                        entry |= 1 << 19;
+                    }
+                    bytes[4 * index..4 * index + 4].copy_from_slice(&entry.to_le_bytes());
+                }
+                if returned != 0 {
+                    process.write_guest(mem, returned, &(bytes.len() as u32).to_le_bytes())?;
+                }
+                if (info_len as usize) < bytes.len() {
+                    return Err(status::BUFFER_TOO_SMALL.into());
+                }
+                Ok(process.write_guest(mem, info, &bytes)?)
+            }
+            _ => Err(Error::Unsupported(format!(
+                "extended system information class {handle}"
+            ))),
+        };
     }
     let (at, len) = (a[2], a[3] as u32);
     if name == "NtSetInformationThread" && matches!(class, 4 | 5 | 9 | 38) {

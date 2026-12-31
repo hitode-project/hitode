@@ -324,6 +324,7 @@ pub fn syscall(
                 return info::clock(process, env, machine, name, &a);
             }
             "NtQuerySystemInformation"
+            | "NtQuerySystemInformationEx"
             | "NtQueryInformationThread"
             | "NtQueryInformationProcess"
             | "NtQueryInformationToken"

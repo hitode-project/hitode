@@ -91,7 +91,7 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 write(bytes, false, env)
             }
             88 => process_image_name(env, info, size, result_size),
-            73 => write(&logical_processors(false, u32::MAX), false, env),
+            73 => write(&logical_processors(false, false, u32::MAX), false, env),
             175 => Err(status::INVALID_PARAMETER.into()),
             103 => {
                 if size < 8 {
@@ -598,7 +598,7 @@ pub fn query_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 return Err(status::INVALID_PARAMETER.into());
             }
             let relation = crate::object::read_u32(env, args[1])?;
-            let bytes = logical_processors(true, relation);
+            let bytes = logical_processors(true, false, relation);
             if args[5] != 0 {
                 write_u32(env, args[5], bytes.len() as u32)?;
             }
@@ -990,11 +990,18 @@ fn handle_information(
 }
 
 /// The guest has one processor group; each processor is a separate core.
-pub(crate) fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
+pub(crate) fn logical_processors(extended: bool, wide: bool, relation: u32) -> Vec<u8> {
     let relation = if relation == 0xffff {
         u32::MAX
     } else {
         relation
+    };
+    let write_mask = |dst: &mut [u8], mask: u32| {
+        if wide {
+            dst[..8].copy_from_slice(&u64::from(mask).to_le_bytes());
+        } else {
+            dst[..4].copy_from_slice(&mask.to_le_bytes());
+        }
     };
     let mut bytes = Vec::new();
     for kind in [0u32, 1, 3, 4] {
@@ -1007,16 +1014,19 @@ pub(crate) fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
         for core in 0..if kind == 0 { PROCESSORS } else { 1 } {
             let mask = if kind == 0 { 1 << core } else { PROCESSOR_MASK };
             let length = if !extended {
-                24
+                if wide { 32 } else { 24 }
             } else if kind == 4 {
-                76
+                if wide { 80 } else { 76 }
+            } else if wide {
+                48
             } else {
                 44
             };
-            let mut entry = [0u8; 76];
+            let mut entry = [0u8; 80];
             if !extended {
-                entry[..4].copy_from_slice(&mask.to_le_bytes());
-                entry[4..8].copy_from_slice(&kind.to_le_bytes());
+                write_mask(&mut entry[..], mask);
+                let rel_off = if wide { 8 } else { 4 };
+                entry[rel_off..rel_off + 4].copy_from_slice(&kind.to_le_bytes());
             } else {
                 entry[..4].copy_from_slice(&kind.to_le_bytes());
                 entry[4..8].copy_from_slice(&(length as u32).to_le_bytes());
@@ -1025,10 +1035,10 @@ pub(crate) fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
                     entry[10..12].copy_from_slice(&1u16.to_le_bytes());
                     entry[32] = PROCESSORS as u8;
                     entry[33] = PROCESSORS as u8;
-                    entry[72..76].copy_from_slice(&mask.to_le_bytes());
+                    write_mask(&mut entry[72..], mask);
                 } else {
                     entry[30..32].copy_from_slice(&1u16.to_le_bytes());
-                    entry[32..36].copy_from_slice(&mask.to_le_bytes());
+                    write_mask(&mut entry[32..], mask);
                 }
             }
             bytes.extend_from_slice(&entry[..length]);
@@ -1058,21 +1068,31 @@ pub(crate) fn logical_processors(extended: bool, relation: u32) -> Vec<u8> {
             {
                 continue;
             }
-            let mut entry = vec![0; if extended { 52 } else { 24 }];
-            if extended {
-                entry[..4].copy_from_slice(&2u32.to_le_bytes());
-                entry[4..8].copy_from_slice(&52u32.to_le_bytes());
-                entry[38..40].copy_from_slice(&1u16.to_le_bytes());
-                entry[40..44].copy_from_slice(&PROCESSOR_MASK.to_le_bytes());
+            let entry_len = if extended {
+                if wide { 56 } else { 52 }
+            } else if wide {
+                32
             } else {
-                entry[..4].copy_from_slice(&PROCESSOR_MASK.to_le_bytes());
-                entry[4..8].copy_from_slice(&2u32.to_le_bytes());
-            }
-            entry[8] = level;
-            entry[9] = if level == 3 { 12 } else { 8 };
-            entry[10..12].copy_from_slice(&64u16.to_le_bytes());
-            entry[12..16].copy_from_slice(&(size as u32).to_le_bytes());
-            entry[16..20].copy_from_slice(&kind.to_le_bytes());
+                24
+            };
+            let mut entry = vec![0; entry_len];
+            let cache_off = if extended {
+                entry[..4].copy_from_slice(&2u32.to_le_bytes());
+                entry[4..8].copy_from_slice(&(entry_len as u32).to_le_bytes());
+                entry[38..40].copy_from_slice(&1u16.to_le_bytes());
+                write_mask(&mut entry[40..], PROCESSOR_MASK);
+                8
+            } else {
+                write_mask(&mut entry[..], PROCESSOR_MASK);
+                let rel_off = if wide { 8 } else { 4 };
+                entry[rel_off..rel_off + 4].copy_from_slice(&2u32.to_le_bytes());
+                if wide { 16 } else { 8 }
+            };
+            entry[cache_off] = level;
+            entry[cache_off + 1] = if level == 3 { 12 } else { 8 };
+            entry[cache_off + 2..cache_off + 4].copy_from_slice(&64u16.to_le_bytes());
+            entry[cache_off + 4..cache_off + 8].copy_from_slice(&(size as u32).to_le_bytes());
+            entry[cache_off + 8..cache_off + 12].copy_from_slice(&kind.to_le_bytes());
             bytes.extend(entry);
         }
     }
