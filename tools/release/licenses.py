@@ -86,7 +86,10 @@ for target in ['aarch64-apple-darwin', 'aarch64-linux-android', 'aarch64-apple-i
                                       '--manifest-path', 'apps/adv-launcher/src-tauri/Cargo.toml', '--locked'))
     packages = {p['id']: p for p in metadata['packages']}
     nodes = {n['id']: n for n in metadata['resolve']['nodes']}
-    todo = [p['id'] for p in packages.values() if p['name'] == 'adv-launcher']
+    roots = {'adv-launcher'}
+    if target == 'aarch64-apple-ios':
+        roots.add('adv-jit-helper')
+    todo = [p['id'] for p in packages.values() if p['name'] in roots]
     visited = set()
     while todo:
         pid = todo.pop()

@@ -820,6 +820,19 @@ fn a_whole_server_can_be_one_game() {
     fs::remove_dir_all(&home.0).unwrap();
 }
 
+// spec: HOST-LIB-14
+#[test]
+fn only_copies_from_a_server_are_backed_by_one() {
+    let home = home("backs");
+    let copy = home.imports().join(add(&home, "vn/a"));
+    assert!(backs(&home.0, &copy.join("a")));
+    let local = home.imports().join("0123456789abcdef/Novel");
+    fs::create_dir_all(&local).unwrap();
+    assert!(!backs(&home.0, &local));
+    assert!(!backs(&home.0, &copy.join("gone")));
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
 // spec: HOST-NET-6
 #[test]
 fn an_addition_that_never_reached_the_library_goes_away() {

@@ -15,6 +15,7 @@
     route.name === "diagnostics" ||
     route.name === "reports" ||
     route.name === "appearance" ||
+    route.name === "cards" ||
     route.name === "covers" ||
       route.name === "game-storage" ||
       route.name === "screenshot-storage" ||

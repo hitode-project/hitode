@@ -12,6 +12,54 @@ const SAMPLE_SOURCE: u32 = 24;
 const SAMPLE_DESTINATION: u32 = 40;
 const POINT_FILTER: i32 = 1;
 
+// DXVA2_VideoProcProgressiveDevice, in Windows GUID byte order.
+const PROGRESSIVE: [u8; 16] = [
+    0xc9, 0xa0, 0x54, 0x5a, 0xec, 0xc7, 0xd9, 0x4b, 0x8e, 0xde, 0xf3, 0xc7, 0x5d, 0xc4, 0x39, 0x3b,
+];
+
+/// The first four DWORDs of DXVA2_VideoDesc end in the input D3DFORMAT.
+fn supports_input(env: &Env<'_>, desc: u32) -> Option<()> {
+    let [width, height, _, format] = GuestPtr::<[u32; 4]>::new(desc).read(env.cpu).ok()?;
+    let gpu = env.ext.get::<State>().gpu.as_ref()?;
+    (format::planar_420(format)
+        && format::length(format, width, height).is_some()
+        && format::storage(gpu, format, format::Usage::Plain).is_some())
+    .then_some(())
+}
+
+fn return_list(env: &mut Env<'_>, count: u32, output: u32, bytes: Vec<u8>) -> Outcome {
+    crate::dshow::task::copy(env, bytes, move |env, block| {
+        if env.cpu.write_u32(count, u32::from(block != 0)).is_err() {
+            return crate::dshow::task::free(env, block, |_| Outcome::Return(E_INVALIDARG));
+        }
+        crate::dshow::task::hand_over(env, block, output, |_, hr| Outcome::Return(hr))
+    })
+}
+
+pub fn video_processor_guids(env: &mut Env<'_>) -> Option<Outcome> {
+    supports_input(env, env.arg(1))?;
+    Some(return_list(
+        env,
+        env.arg(2),
+        env.arg(3),
+        PROGRESSIVE.to_vec(),
+    ))
+}
+
+pub fn video_processor_targets(env: &mut Env<'_>) -> Option<Outcome> {
+    supports_input(env, env.arg(2))?;
+    let guid = GuestPtr::<[u8; 16]>::new(env.arg(1)).read(env.cpu).ok()?;
+    if guid != PROGRESSIVE {
+        return None;
+    }
+    Some(return_list(
+        env,
+        env.arg(3),
+        env.arg(4),
+        22u32.to_le_bytes().to_vec(),
+    ))
+}
+
 /// A blit in progress. Each step may wait for the GPU.
 struct Blit {
     device: GuestPtr<()>,

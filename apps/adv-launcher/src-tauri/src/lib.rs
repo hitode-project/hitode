@@ -35,6 +35,8 @@ mod gamepad_apple;
 mod haptics;
 #[cfg(target_os = "ios")]
 mod jit_ios;
+#[cfg(any(target_os = "ios", all(test, not(windows))))]
+mod jit_wireguard;
 mod library;
 #[cfg(desktop)]
 mod menu;
@@ -1182,6 +1184,7 @@ pub fn run() {
         jit_ios::jit_status,
         jit_ios::request_jit,
         jit_ios::import_pairing_file,
+        jit_ios::export_wireguard_config,
         jit_ios::check_ddi,
         jit_ios::download_ddi,
         game::set_launcher_back,

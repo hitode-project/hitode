@@ -1,4 +1,4 @@
-//! Windows shortcuts select a library entry (HOST-LIB-14). The manager's
+//! Windows shortcuts select a library entry (HOST-LIB-16). The manager's
 //! ordinary launch flow still owns save preflight, prompts and launch options.
 use super::win32_path;
 use crate::library::{Library, LibraryGame};
@@ -202,7 +202,7 @@ pub(crate) async fn windows_create_shortcut(app: AppHandle, id: String) -> Resul
 mod tests {
     use super::*;
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn shell_icon_paths_and_missing_resources() {
         for (verbatim, ordinary) in [
@@ -221,7 +221,7 @@ mod tests {
         );
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn shortcut_names_stay_on_the_desktop() {
         assert_eq!(shortcut_stem("../A:B?* ."), "_A_B__");
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(shortcut_stem(&"試".repeat(300)).chars().count(), 96);
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn shell_link_can_be_saved_to_a_reserved_file() {
         let path =
@@ -243,7 +243,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn shortcuts_only_select_registered_games() {
         let id = "0011223344556677";
@@ -291,7 +291,7 @@ mod tests {
         assert!(command(Path::new("bad\"name.exe"), id, &games).is_err());
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn even_a_malformed_library_entry_cannot_supply_a_path_or_command() {
         for bad in [

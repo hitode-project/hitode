@@ -17,6 +17,7 @@ enum Layout {
     Nv12,
     P010,
     Yv12,
+    I420,
 }
 
 /// Layouts named by their subtype alone. RGB layouts follow the bitmap depth.
@@ -51,7 +52,7 @@ impl Layout {
     fn subsampled(self) -> (bool, bool) {
         match self {
             Layout::Uyvy | Layout::Yuy2 => (true, false),
-            Layout::Nv12 | Layout::P010 | Layout::Yv12 => (true, true),
+            Layout::Nv12 | Layout::P010 | Layout::Yv12 | Layout::I420 => (true, true),
             _ => (false, false),
         }
     }
@@ -62,7 +63,7 @@ impl Layout {
             Layout::Rgb32 | Layout::Argb32 | Layout::Ayuv => 4,
             Layout::Rgb24 => 3,
             Layout::Rgb565 | Layout::Rgb555 | Layout::Uyvy | Layout::Yuy2 | Layout::P010 => 2,
-            Layout::Nv12 | Layout::Yv12 => 1,
+            Layout::Nv12 | Layout::Yv12 | Layout::I420 => 1,
         }
     }
 }
@@ -75,6 +76,32 @@ pub(super) struct PixelFormat {
     top_down: bool,
     matrix: Matrix,
     pub frame_100ns: i64,
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn yuv420_to_bgra(
+    format: u32,
+    width: u32,
+    height: u32,
+    src: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let layout = match &format.to_le_bytes() {
+        b"NV12" => Layout::Nv12,
+        b"YV12" => Layout::Yv12,
+        b"I420" | b"IYUV" => Layout::I420,
+        _ => return Err(E_INVALIDARG),
+    };
+    let mut pixels = Vec::new();
+    PixelFormat {
+        layout,
+        width,
+        height,
+        top_down: true,
+        matrix: Matrix::of(layout, height, 0),
+        frame_100ns: 0,
+    }
+    .to_bgra_into(src, &mut pixels)?;
+    Ok(pixels)
 }
 
 impl PixelFormat {
@@ -122,7 +149,7 @@ impl PixelFormat {
     fn stride(self) -> usize {
         let row = self.width as usize * self.layout.bytes();
         match self.layout {
-            Layout::Nv12 | Layout::P010 | Layout::Yv12 => row,
+            Layout::Nv12 | Layout::P010 | Layout::Yv12 | Layout::I420 => row,
             _ => (row + 3) & !3,
         }
     }
@@ -205,10 +232,15 @@ impl PixelFormat {
                         *d = matrix.bgra(row[x * 2 + 1], chroma[at + 1], chroma[at + 3]);
                     }
                 }
-                Layout::Yv12 => {
+                Layout::Yv12 | Layout::I420 => {
                     let half = width / 2;
                     let v = &planes[y / 2 * half..][..half];
                     let u = &planes[(height / 2 + y / 2) * half..][..half];
+                    let (u, v) = if self.layout == Layout::I420 {
+                        (v, u)
+                    } else {
+                        (u, v)
+                    };
                     for (x, d) in out.iter_mut().enumerate() {
                         *d = matrix.bgra(row[x], u[x / 2], v[x / 2]);
                     }

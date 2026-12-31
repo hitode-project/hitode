@@ -56,7 +56,7 @@
 />
 
 <div class="report">
-  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} dim />
+  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1 scene3"} dim />
 
   <div class="stage" bind:this={stage}>
     {#if game && !problem && form.loadError}
@@ -83,7 +83,7 @@
             <h2 id="rp-title">{crash ? t("提交崩溃报告") : t("报告问题")}</h2>
             <div class="game">
               <div class="th" aria-hidden="true">
-                <div class="art {game?.cover ?? "cv1"}" style:background-size="cover" style:background-position="center" style:background-image={game?.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game?.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div>
+                <div class="art {game?.cover ?? "cv1 scene3"}" style:background-size="cover" style:background-position="center" style:background-image={game?.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game?.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div>
               </div>
               <div class="names">
                 <span lang={textLang(title)} class="title">{title}</span>

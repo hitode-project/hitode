@@ -5,7 +5,7 @@
 //!   [`naga::Module`] directly, or SPIR-V that naga's SPIR-V front end reads
 //!   into one before it reaches this crate.
 //! - Host shaders (fixed function, ingest, composition, upscalers) are WGSL,
-//!   precompiled at build time through [`precompile`] into both outputs and loaded as
+//!   precompiled at build time through `precompile` into both outputs. Only the target format is loaded as
 //!   [`Source::Precompiled`], so a launch never pays for their translation.
 
 #[cfg(feature = "backend")]
@@ -13,9 +13,9 @@ use crate::Result;
 
 #[cfg(all(feature = "backend", any(not(target_vendor = "apple"), test)))]
 pub(crate) mod blend;
-#[cfg(feature = "precompile")]
+#[cfg(any(feature = "backend", feature = "precompile"))]
 pub(crate) mod compile;
-#[cfg(feature = "precompile")]
+#[cfg(any(feature = "precompile", all(test, feature = "backend")))]
 pub use compile::{PrecompileOptions, Precompiled, precompile, precompile_with};
 
 #[non_exhaustive]
@@ -36,7 +36,7 @@ pub enum Source<'a> {
     Precompiled {
         spirv: &'a [u32],
         metal: &'a [u8],
-        /// [`Precompiled::entries`]; Metal loads exactly these.
+        /// Metal loads exactly the entry points in `Precompiled::entries`.
         entries: &'a [PrecompiledEntry<'a>],
     },
 }

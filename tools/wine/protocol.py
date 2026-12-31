@@ -37,6 +37,7 @@ REQUESTS = [
     "set_fd_disp_info",
     "set_fd_name_info",
     "create_named_pipe",
+    "set_named_pipe_info",
     "read",
     "ioctl",
     "recv_socket",

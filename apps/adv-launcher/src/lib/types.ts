@@ -30,6 +30,8 @@ export interface Game {
   favorite: boolean;
   nsfw: boolean;
   offline: Offline | null;
+  /** The files are on a removable volume, a network share or a server. */
+  external: boolean;
   /** Minutes played on each of the last 30 days, oldest first. */
   daily: number[];
   /** Seconds played per local day ("YYYY-MM-DD"), all of it; empty in the browser preview. */

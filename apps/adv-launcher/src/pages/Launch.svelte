@@ -39,7 +39,7 @@
   {#if tinted && game}
     <LaunchBackdrop {game} />
   {:else}
-    <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} bloom />
+    <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1 scene3"} bloom />
   {/if}
 
   <div class="body scroll">

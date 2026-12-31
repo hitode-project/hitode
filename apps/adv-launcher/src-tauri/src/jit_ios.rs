@@ -1,4 +1,5 @@
 //! On-device JIT extension (IOS-JIT-2).
+use crate::jit_wireguard::{HelperConfig, Keys, Usage, failed_port};
 use objc2::{
     msg_send,
     rc::Retained,
@@ -240,12 +241,13 @@ fn run_helper(app: AppHandle, task: Task, pairing: Vec<u8>) -> Result<(), String
     if state.waiting {
         return Ok(());
     }
-    *state = RequestState {
-        waiting: true,
-        task: Some(task.name()),
-        stage: Some("starting".into()),
-        error: None,
-    };
+    state.waiting = true;
+    state.task = Some(task.name());
+    state.stage = Some("starting".into());
+    // The automatic DDI check must not hide instructions to re-export.
+    if task != Task::DdiStatus || state.error.as_deref().and_then(failed_port).is_none() {
+        state.error = None;
+    }
     drop(state);
     let handle = app.clone();
     let result = app
@@ -257,6 +259,29 @@ fn run_helper(app: AppHandle, task: Task, pairing: Vec<u8>) -> Result<(), String
         .map_err(|e| e.to_string());
     if let Err(error) = &result {
         finish(&app, Err(error.clone()));
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn export_wireguard_config(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_storage::StorageExt;
+    require_embedded_helper()?;
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    static EXPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_guard) = EXPORT.try_lock() else {
+        return Ok(());
+    };
+    let path = std::env::temp_dir().join("Hitode.conf");
+    let config = Keys::load(&dir, Usage::Export)
+        .map_err(|e| e.to_string())?
+        .export();
+    crate::credentials::replace(&path, config.as_bytes()).map_err(|e| e.to_string())?;
+    drop(config);
+    let result = app.storage().share_temporary_file(&path).await;
+    if result.is_err() {
+        // The plugin may have been unreachable before presentation.
+        let _ = std::fs::remove_file(&path);
     }
     result
 }
@@ -334,12 +359,11 @@ fn finish(app: &AppHandle, result: Result<(), String>) {
                 }
             }
         });
-        *REQUEST.lock().unwrap() = RequestState {
-            waiting: false,
-            task: None,
-            stage: None,
-            error,
-        };
+        let mut state = REQUEST.lock().unwrap();
+        state.waiting = false;
+        state.task = None;
+        state.stage = None;
+        state.error = error.or_else(|| state.error.take());
     });
 }
 
@@ -390,14 +414,15 @@ fn start_helper(app: &AppHandle, task: Task, pairing: Vec<u8>) -> Result<(), Str
         (extension, request)
     };
     EXTENSION.with(|slot| *slot.borrow_mut() = Some((extension, request)));
-    let last_port = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("remote-pairing-port");
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let app = app.clone();
     std::thread::spawn(move || {
-        let result = listen(listener, &token, task, pairing, &last_port);
+        let result = listen(listener, &token, task, pairing, &dir);
+        if task == Task::Enable
+            && let Err(error) = Keys::record_enable(&dir, &result)
+        {
+            log::warn!("Cannot save WireGuard port status: {error}");
+        }
         finish(&app, result);
     });
     Ok(())
@@ -436,7 +461,7 @@ fn listen(
     token: &str,
     task: Task,
     pairing: Vec<u8>,
-    last_port: &Path,
+    dir: &Path,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let (stream, _) = loop {
@@ -470,17 +495,42 @@ fn listen(
     if line.trim_end() != token {
         return Err("JIT extension authentication failed".into());
     }
-    let mut request = serde_json::json!({
-        "mode": task.name(),
-        "pid": std::process::id(),
-        "pairing": pairing,
-    });
-    if task == Task::Enable {
-        let ports = remote_pairing_ports(last_port);
-        log::info!("JIT helper: RemotePairing ports {ports:?}");
-        request["remotePairingPorts"] = ports.into();
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request<'a> {
+        mode: &'static str,
+        pid: u32,
+        pairing: &'a [u8],
+        remote_pairing_ports: Vec<u16>,
+        wireguard: Option<HelperConfig<'a>>,
     }
-    writeln!(reader.get_mut(), "{request}").map_err(|e| e.to_string())?;
+    let last_port = dir.join("remote-pairing-port");
+    {
+        let (ports, keys) = if task == Task::Enable {
+            let ports = remote_pairing_ports(&last_port);
+            log::info!("JIT helper: RemotePairing ports {ports:?}");
+            let keys = Keys::load(dir, Usage::Enable)
+                .inspect_err(|e| log::warn!("WireGuard loopback unavailable: {e}"))
+                .ok();
+            (ports, keys)
+        } else {
+            (Vec::new(), None)
+        };
+        let request = Request {
+            mode: task.name(),
+            pid: std::process::id(),
+            pairing: &pairing,
+            remote_pairing_ports: ports,
+            wireguard: keys.as_ref().map(Keys::helper),
+        };
+        let mut bytes =
+            zeroize::Zeroizing::new(serde_json::to_vec(&request).map_err(|e| e.to_string())?);
+        bytes.push(b'\n');
+        reader
+            .get_mut()
+            .write_all(&bytes)
+            .map_err(|e| e.to_string())?;
+    }
     reader
         .get_ref()
         // Above the helper's 240 s enable limit and its 300 s per-file download.
@@ -502,8 +552,8 @@ fn listen(
                     }
                     if let Some(port) = progress.port {
                         // Only a cache: a stale port costs one refused connection.
-                        let _ = std::fs::create_dir_all(last_port.parent().unwrap_or(last_port));
-                        let _ = std::fs::write(last_port, port.to_string());
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::write(&last_port, port.to_string());
                     }
                     return progress.error.map_or(Ok(()), Err);
                 }

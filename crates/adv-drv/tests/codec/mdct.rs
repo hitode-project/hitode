@@ -37,6 +37,16 @@ const INPUT: u32 = DATA + 0x3000;
 const OUTPUT: u32 = DATA + 0x4000;
 const RESULT: u32 = 0xabcd_1234;
 
+const ABIS: [Abi; 3] = [Abi::Cdecl, Abi::Register, Abi::Eax];
+
+fn kernel(abi: Abi) -> &'static str {
+    match abi {
+        Abi::Cdecl => KERNEL,
+        Abi::Register => REGISTER_KERNEL,
+        Abi::Eax => EAX_KERNEL,
+    }
+}
+
 const FIXTURE_LAYOUT: [(&str, u32); 6] = [
     ("lookup_bytes", 20),
     ("n_offset", 0),
@@ -49,14 +59,14 @@ const FIXTURE_LAYOUT: [(&str, u32); 6] = [
 /// An authored ABI fixture, not a codec fingerprint. It writes one sample,
 /// raises a masked x87 divide-by-zero, and returns a diagnostic EAX value.
 fn fixture(mode: Mode) -> Machine<JitCpu> {
-    fixture_abi(mode, false)
+    fixture_abi(mode, Abi::Cdecl)
 }
 
-fn fixture_abi(mode: Mode, registers: bool) -> Machine<JitCpu> {
-    fixture_cpu(mode, registers, false)
+fn fixture_abi(mode: Mode, abi: Abi) -> Machine<JitCpu> {
+    fixture_cpu(mode, abi, false)
 }
 
-fn fixture_cpu(mode: Mode, registers: bool, jit: bool) -> Machine<JitCpu> {
+fn fixture_cpu(mode: Mode, abi: Abi, jit: bool) -> Machine<JitCpu> {
     let mut m = Machine::new(
         JitCpu::new(PARK_ADDR, jit).unwrap(),
         Platform,
@@ -84,11 +94,14 @@ fn fixture_cpu(mode: Mode, registers: bool, jit: bool) -> Machine<JitCpu> {
     body.bytes.extend_from_slice(&RESULT.to_le_bytes());
     body.bytes.push(0x5b); // pop ebx
     body.add_esp(32).ret();
-    if registers {
-        // Authored register ABI: output = lookup.n + input[0] bits.
+    if abi != Abi::Cdecl {
+        // Authored register ABIs: output = lookup.n + input[0] bits.
         body.bytes.truncate(8);
-        body.bytes
-            .extend_from_slice(&[0x8b, 0x01, 0x03, 0x02, 0x89, 0x03]);
+        body.bytes.extend_from_slice(match abi {
+            Abi::Register => &[0x8b, 0x01, 0x03, 0x02, 0x89, 0x03][..],
+            // mov ecx,[esp+44]; mov edx,[eax]; add edx,[ebx]; mov [ecx],edx
+            _ => &[0x8b, 0x4c, 0x24, 0x2c, 0x8b, 0x10, 0x03, 0x13, 0x89, 0x11],
+        });
         body.bytes.push(0xb8);
         body.bytes.extend_from_slice(&RESULT.to_le_bytes());
         body.bytes.push(0x5b);
@@ -103,7 +116,7 @@ fn fixture_cpu(mode: Mode, registers: bool, jit: bool) -> Machine<JitCpu> {
             .map(|(name, value)| (name.into(), value))
             .collect(),
         profile: Profile {
-            kernel: if registers { REGISTER_KERNEL } else { KERNEL }.into(),
+            kernel: kernel(abi).into(),
             properties: BTreeMap::from([("table_pi_bits".into(), TABLE_PI_BITS)]),
         },
         functions: vec![FunctionSnapshot {
@@ -122,7 +135,7 @@ fn fixture_cpu(mode: Mode, registers: bool, jit: bool) -> Machine<JitCpu> {
     } else {
         thunk_addr(m.ext.get::<Provider>().bindings[0].entry.thunk)
     };
-    let tables = StandardTables::new(64, registers);
+    let tables = StandardTables::new(64, abi.sse());
     let trig: Vec<_> = tables.trig.iter().flat_map(|f| f.to_le_bytes()).collect();
     let bitrev: Vec<_> = tables.bitrev.iter().flat_map(|i| i.to_le_bytes()).collect();
     m.cpu.write(TRIG, &trig).unwrap();
@@ -140,16 +153,24 @@ fn fixture_cpu(mode: Mode, registers: bool, jit: bool) -> Machine<JitCpu> {
     let mut caller = Asm::new(CODE);
     for _ in 0..if jit { 8 } else { 1 } {
         caller.push_imm(OUTPUT);
-        if registers {
-            caller.mov_ecx_imm(LOOKUP);
-            caller.bytes.push(0xba); // mov edx,INPUT
-            caller.bytes.extend_from_slice(&INPUT.to_le_bytes());
-        } else {
-            caller.push_imm(INPUT).push_imm(LOOKUP);
+        match abi {
+            Abi::Cdecl => {
+                caller.push_imm(INPUT).push_imm(LOOKUP);
+            }
+            Abi::Register => {
+                caller.mov_ecx_imm(LOOKUP);
+                caller.bytes.push(0xba); // mov edx,INPUT
+                caller.bytes.extend_from_slice(&INPUT.to_le_bytes());
+            }
+            Abi::Eax => {
+                caller.push_imm(LOOKUP);
+                caller.bytes.push(0xb8); // mov eax,INPUT
+                caller.bytes.extend_from_slice(&INPUT.to_le_bytes());
+            }
         }
         caller
             .call(target)
-            .add_esp(if registers { 4 } else { 12 })
+            .add_esp(4 * abi.stack_arguments())
             .mov_mem_eax(DATA);
     }
     caller.call(done);
@@ -161,37 +182,53 @@ fn fixture_cpu(mode: Mode, registers: bool, jit: bool) -> Machine<JitCpu> {
 // spec: DEV-AUDIO-4
 // spec: CODEC-CALL-1
 #[test]
-fn register_abi_preserves_verify_and_fallback_arguments() {
-    for (mode, bad_tables) in [
-        (Mode::Native, false),
-        (Mode::Verify, false),
-        (Mode::Native, true),
-    ] {
-        let mut m = fixture_abi(mode, true);
-        if bad_tables {
-            m.cpu.write_u32(BITREV, 29).unwrap();
-        }
-        assert!(matches!(m.run_virtual(1_000_000), RunResult::Exited(0)));
-        assert_eq!(
-            m.cpu.read_u32(DATA).unwrap(),
-            if mode == Mode::Native && !bad_tables {
-                0
-            } else {
-                RESULT
+fn register_abis_preserve_verify_and_fallback_arguments() {
+    for abi in [Abi::Register, Abi::Eax] {
+        for (mode, bad_tables) in [
+            (Mode::Native, false),
+            (Mode::Verify, false),
+            (Mode::Native, true),
+        ] {
+            let mut m = fixture_abi(mode, abi);
+            if bad_tables {
+                m.cpu.write_u32(BITREV, 29).unwrap();
             }
-        );
-        let stats = stats(&m.ext).unwrap();
-        if mode == Mode::Verify {
-            assert_eq!(m.cpu.read_u32(OUTPUT).unwrap(), 64);
-            assert_eq!(stats.verify_calls, 1);
-            assert_eq!(stats.compared_floats, 64);
-        } else if bad_tables {
-            assert_eq!(m.cpu.read_u32(OUTPUT).unwrap(), 64);
-            assert_eq!(stats.fallback_calls, 1);
-        } else {
-            assert_eq!(f32::from_bits(m.cpu.read_u32(OUTPUT).unwrap()), 0.0);
-            assert_eq!(stats.native_calls, 1);
+            assert!(matches!(m.run_virtual(1_000_000), RunResult::Exited(0)));
+            assert_eq!(
+                m.cpu.read_u32(DATA).unwrap(),
+                if mode == Mode::Native && !bad_tables {
+                    // The kernel returns nothing, so EAX passes through.
+                    if abi == Abi::Eax { INPUT } else { 0 }
+                } else {
+                    RESULT
+                }
+            );
+            let stats = stats(&m.ext).unwrap();
+            if mode == Mode::Verify {
+                assert_eq!(m.cpu.read_u32(OUTPUT).unwrap(), 64);
+                assert_eq!(stats.verify_calls, 1);
+                assert_eq!(stats.compared_floats, 64);
+            } else if bad_tables {
+                assert_eq!(m.cpu.read_u32(OUTPUT).unwrap(), 64);
+                assert_eq!(stats.fallback_calls, 1);
+            } else {
+                assert_eq!(f32::from_bits(m.cpu.read_u32(OUTPUT).unwrap()), 0.0);
+                assert_eq!(stats.native_calls, 1);
+            }
         }
+    }
+}
+
+// spec: CODEC-CALL-1
+#[test]
+fn output_without_dep_is_admitted() {
+    for abi in ABIS {
+        let mut m = fixture_abi(Mode::Native, abi);
+        // An image that does not opt in to DEP makes every readable page executable.
+        m.cpu.protect(DATA, PAGE * 8, Prot::RWX).unwrap();
+        assert!(matches!(m.run_virtual(1_000_000), RunResult::Exited(0)));
+        let stats = stats(&m.ext).unwrap();
+        assert_eq!((stats.native_calls, stats.fallback_calls), (1, 0));
     }
 }
 
@@ -366,9 +403,9 @@ fn native_transform_matches_guest_dot_products() {
 // spec: CODEC-MAP-1, CODEC-CALL-1
 #[test]
 fn signature_admission_rejects_a_near_miss_without_patching_code() {
-    for registers in [false, true] {
+    for abi in ABIS {
         for changed in [false, true] {
-            let mut m = fixture_abi(Mode::Native, registers);
+            let mut m = fixture_abi(Mode::Native, abi);
             let original = m.ext.get::<Provider>().bindings[0].matched.functions[0]
                 .bytes
                 .clone();
@@ -377,20 +414,23 @@ fn signature_admission_rejects_a_near_miss_without_patching_code() {
             if changed {
                 m.cpu.write_u32(ENTRY + 15, 0x12345678).unwrap();
             }
-            let (length, hash) = if registers {
-                (
-                    24,
-                    "f88352705623aed7bc3eb21f9b44a7675dc7fb7663355ccd88fe9609c305c139",
-                )
-            } else {
-                (
+            let (length, hash) = match abi {
+                Abi::Cdecl => (
                     36,
                     "5ed43c3cfe7b12ea48365a1bbccf79b0862337f033ed0b74d22f2501d7b6596c",
-                )
+                ),
+                Abi::Register => (
+                    24,
+                    "f88352705623aed7bc3eb21f9b44a7675dc7fb7663355ccd88fe9609c305c139",
+                ),
+                Abi::Eax => (
+                    28,
+                    "1f6a694c16c25ad33d5441f1d07ff4969289ef400a29b879314040d265b5f06f",
+                ),
             };
             let mut text = format!(
                 "format 1\nid authored-mdct-abi\nsource authored ABI fixture\nlicense CC0 fixture\nprofile {}\ncandidate cdecl-stack32\nentry main\nfunction main {length} {hash} 8\n",
-                if registers { REGISTER_KERNEL } else { KERNEL }
+                kernel(abi)
             );
             for (key, value) in FIXTURE_LAYOUT {
                 text.push_str(&format!("field {key} {value}\n"));
@@ -429,8 +469,8 @@ fn signature_admission_rejects_a_near_miss_without_patching_code() {
 // spec: CODEC-CALL-1
 #[test]
 fn decline_preserves_memory_and_architecture_before_guest_fallback() {
-    for registers in [false, true] {
-        let mut m = fixture_abi(Mode::Native, registers);
+    for abi in ABIS {
+        let mut m = fixture_abi(Mode::Native, abi);
         let context = 0;
         // Materialize this context, then call the leaf directly with its ABI frame.
         m.visit_context(Some(context), |e| {
@@ -438,12 +478,18 @@ fn decline_preserves_memory_and_architecture_before_guest_fallback() {
             e.cpu.set_reg(Reg::Esp, stack);
             e.cpu.write_u32(stack, CODE).unwrap();
             e.cpu
-                .write_u32(stack + 4, if registers { OUTPUT } else { LOOKUP })
+                .write_u32(
+                    stack + 4,
+                    if abi == Abi::Register { OUTPUT } else { LOOKUP },
+                )
                 .unwrap();
-            e.cpu.write_u32(stack + 8, INPUT).unwrap();
+            e.cpu
+                .write_u32(stack + 8, if abi == Abi::Eax { OUTPUT } else { INPUT })
+                .unwrap();
             e.cpu.write_u32(stack + 12, OUTPUT).unwrap();
             e.cpu.set_reg(Reg::Ecx, LOOKUP);
             e.cpu.set_reg(Reg::Edx, INPUT);
+            e.cpu.set_reg(Reg::Eax, INPUT);
             e.thunk = e.ext.get::<Provider>().bindings[0].entry.thunk;
             e.cpu.write_u32(BITREV, 29).unwrap();
             let before = e.cpu.capture_architecture().unwrap();
@@ -488,13 +534,13 @@ fn changed_closure_revokes_native_admission() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn translated_entries_use_redirects_and_declined_calls_use_trampolines() {
-    for registers in [false, true] {
+    for abi in ABIS {
         for (mode, bad_tables) in [
             (Mode::Native, false),
             (Mode::Verify, false),
             (Mode::Native, true),
         ] {
-            let mut m = fixture_cpu(mode, registers, true);
+            let mut m = fixture_cpu(mode, abi, true);
             if bad_tables {
                 m.cpu.write_u32(BITREV, 29).unwrap();
             }
@@ -510,14 +556,22 @@ fn translated_entries_use_redirects_and_declined_calls_use_trampolines() {
                 assert!(stats.fallback_calls > 0);
                 assert_eq!(
                     m.cpu.read_u32(OUTPUT).unwrap(),
-                    if registers { 64 } else { 42.0f32.to_bits() }
+                    if abi == Abi::Cdecl {
+                        42.0f32.to_bits()
+                    } else {
+                        64
+                    }
                 );
             } else if mode == Mode::Verify {
                 assert!(stats.verify_calls > 0);
                 assert_eq!(stats.native_calls, 0);
                 assert_eq!(
                     m.cpu.read_u32(OUTPUT).unwrap(),
-                    if registers { 64 } else { 42.0f32.to_bits() }
+                    if abi == Abi::Cdecl {
+                        42.0f32.to_bits()
+                    } else {
+                        64
+                    }
                 );
             } else {
                 assert!(stats.native_calls > 0);

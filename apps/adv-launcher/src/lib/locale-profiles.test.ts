@@ -21,7 +21,7 @@ test("active custom profile resolves unless LE is explicitly disabled", () => {
   assert.equal(activeCustomProfile(profiles, profiles[0]!.guid, true), undefined);
 });
 
-// spec: HOST-LIB-14
+// spec: HOST-LIB-16
 test("GUID drafts preserve case and shared choices retire only legacy locale options", () => {
   const guid = profiles[3]!.guid.toUpperCase();
   const legacy = { workingDirectory: "bin", localeEmulator: "old", useGlobalLocale: true, localeProfile: "bad" };
@@ -33,7 +33,7 @@ test("GUID drafts preserve case and shared choices retire only legacy locale opt
   assert.deepEqual(sharedLocale(legacy, guid), { workingDirectory: "bin", localeProfile: guid });
 });
 
-// spec: HOST-LIB-14
+// spec: HOST-LIB-16
 test("queued edits stay with their game, compensate rejected writes and continue", async () => {
   let game = "a";
   const events: string[] = [];

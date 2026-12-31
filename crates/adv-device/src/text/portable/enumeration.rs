@@ -31,6 +31,23 @@ pub(super) fn declares(codepages: u32, encoding: Encoding) -> bool {
         .any(|&(bit, known, _)| known == encoding && codepages & (1 << bit) != 0)
 }
 
+/// Declared repertoires in callback order, with the guest ANSI charset first.
+pub(super) fn declared(
+    codepages: u32,
+    ansi: Encoding,
+) -> impl Iterator<Item = (u32, Encoding, &'static str)> {
+    REPERTOIRES
+        .iter()
+        .filter(move |&&(_, encoding, _)| encoding == ansi)
+        .chain(
+            REPERTOIRES
+                .iter()
+                .filter(move |&&(_, encoding, _)| encoding != ansi),
+        )
+        .copied()
+        .filter(move |&(bit, _, _)| codepages & (1 << bit) != 0)
+}
+
 /// The charsets a face enumerates for `query`; DEFAULT_CHARSET lists the
 /// ANSI code page's charset first, as Windows does. When `fallback` is true
 /// (a substitute for a missing family), an explicit query whose OS/2 code page
@@ -42,20 +59,9 @@ pub(super) fn repertoires(
     fallback: bool,
 ) -> Vec<EnumeratedFont> {
     let signature = font.signature.unwrap_or_default();
-    let repertoires = REPERTOIRES
-        .iter()
-        .filter(|&&(_, encoding, _)| encoding == ansi)
-        .chain(
-            REPERTOIRES
-                .iter()
-                .filter(|&&(_, encoding, _)| encoding != ansi),
-        )
-        .copied();
     let mut output = Vec::new();
-    for (bit, encoding, script) in repertoires {
-        if signature.codepages[0] & (1 << bit) == 0
-            || (query != Encoding::Automatic && query != encoding)
-        {
+    for (_, encoding, script) in declared(signature.codepages[0], ansi) {
+        if query != Encoding::Automatic && query != encoding {
             continue;
         }
         let mut entry = font.clone();

@@ -85,7 +85,7 @@
 
 {#snippet subtitles()}
   <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
-    {device.windowsNative ? t("词典与词表") : t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
+    <span class="t">{device.windowsNative ? t("词典与词表") : t("字幕与翻译")}</span><Icon name="chevron-right" />
   </button>
 {/snippet}
 
@@ -98,20 +98,22 @@
     <GamepadSettingRow />
     <RadialSettingRow />
     {@render subtitles()}
-    <div class="row">
-      <span class="t">{t("缩放")}</span>
-      <SettingsSeg
-        variant={phone ? "phone" : "page"}
-        label={t("缩放")}
-        value={prefs.scale}
-        onpick={(v) => set("scale", v)}
-        options={[
-          { value: "fit", label: t("适应") },
-          { value: "int", label: t("整数倍") },
-        ]}
-      />
-    </div>
-    <SettingsDisclosure label={t("画面效果")} value={pictureSummary(prefs.filter, prefs)}>
+    {#if device.gameView || preview}
+      <div class="row">
+        <span class="t">{t("缩放")}</span>
+        <SettingsSeg
+          variant={phone ? "phone" : "page"}
+          label={t("缩放")}
+          value={prefs.scale}
+          onpick={(v) => set("scale", v)}
+          options={[
+            { value: "fit", label: t("适应") },
+            { value: "int", label: t("整数倍") },
+          ]}
+        />
+      </div>
+    {/if}
+    <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(prefs.filter, prefs)}>
       <div class="row upscaling">
         <span class="t">{t("超分辨率")}</span>
         <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
@@ -164,6 +166,9 @@
         <span class="swatch"></span>{t("界面风格")}
         <span class="style-name">{t(appearance.skin.label)}</span><Icon name="chevron-right" />
       </button>
+      <button class="look" onclick={() => nav.go({ name: "cards" })}>
+        <span class="t">{t("卡片与角标")}</span><Icon name="chevron-right" />
+      </button>
     </section>
 
     {#if device.embedded}{@render playback()}{/if}
@@ -171,7 +176,7 @@
       <h2 id="g-lib">{t("游戏库")}</h2>
       {#if !device.embedded}{@render subtitles()}{/if}
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
-        {t("封面刮削")}<span class="style-name"><Icon name="chevron-right" /></span>
+        <span class="t">{t("封面刮削")}</span><Icon name="chevron-right" />
       </button>
       <SettingsDisclosure label={t("资料源与账号")} value={t("自动获取 {0}/{1}", enabledSources, DEFAULT_SOURCE_ORDER.length)}>
         <SourceSettings {touch} standalone />

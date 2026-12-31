@@ -108,7 +108,10 @@ D3DX checks an admitted CRT entry against the exact relocated bytes saved at bin
 ### NAT-BODY-11 DEFLATE fast batches
 
 **Rule**: Native DEFLATE batches MUST preserve Wine's output, consumed input, bit reservoir, stream pointers and block-end state. They MUST cover every stream the function accepts, including output overlapping its inputs. Stream and window layouts MUST match the pinned module's DWARF.
+Batches of zlib's statically linked assembly version MUST leave its state at a block's end, at the output's end and at an error. Near the input's end they MAY stop at another code boundary, from which `inflate` continues with the same output. Spans it cannot check MUST only shorten the batch or return it to guest code.
 **Verification**: Test
+
+Games claim more input than they mapped and rely on the stream's own end.
 
 ### NAT-BODY-12 Queue key state
 
@@ -157,9 +160,13 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 **Rule**: `VideoProcessBlt` of `dxva2.dll` MUST fill the target rectangle with the background color, then scale each sample into its destination and clip the result (GFX-COPY-5). It MUST apply in interpreted and translated execution. A blit with a surface the host's Direct3D 9 does not own MUST run Wine's function.
 **Verification**: Test
 
+For supported planar 4:2:0 inputs (GFX-COPY-4), the processor service advertises the progressive device and an X8R8G8B8 output. Other device and format queries stay with Wine.
+
+The Media Foundation front associates resolved sources with their streams through the byte-stream handler's BeginCreateObject and EndCreateObject calls (MEDIA-MF-1). Shutdown and final release retire these associations.
+
 ## Static codec kernels
 
-Static Vorbis, Theora, and Ogg bindings run on the Wine stack.
+Static Vorbis, Theora, Ogg, and zlib bindings run on the Wine stack.
 Device decoding follows [device.md](device.md).
 
 ### CODEC-MAP-1 Image binding
@@ -189,6 +196,11 @@ Workers MUST stage results in host storage without changing committed decoder st
 The owner MUST match packet bytes, metadata, and decoding controls before committing a staged result.
 Seeks, resets, callable controls, and clear MUST invalidate staged results.
 Verify mode MUST compare staged output and state with synchronous decoding.
+**Verification**: Test
+
+### CODEC-CALL-4 Statically linked zlib
+
+**Rule**: Native mode MUST bind `inflate_fast` in a game image only after its complete code, error messages and bit masks match a reviewed fingerprint. Guest and verify modes MUST leave it to guest code. Batches follow NAT-BODY-11.
 **Verification**: Test
 
 ### CODEC-MODULE-1 Shipped Vorbisfile modules

@@ -41,7 +41,7 @@ pub(crate) fn inner(env: &Env<'_>, filter: u32) -> Option<u32> {
 
 /// Query `object` for `iid` and hand the interface, or the failure, to `then`,
 /// which owns the reference.
-fn query(
+pub(in crate::dshow) fn query(
     env: &mut Env<'_>,
     object: u32,
     iid: Iid,
@@ -84,7 +84,12 @@ fn holding(
 }
 
 /// Call `slot` of `interface`, drop the reference to it, and return the result.
-fn call_and_release(env: &mut Env<'_>, interface: u32, slot: u32, args: Vec<u32>) -> Outcome {
+pub(in crate::dshow) fn call_and_release(
+    env: &mut Env<'_>,
+    interface: u32,
+    slot: u32,
+    args: Vec<u32>,
+) -> Outcome {
     guest_call(env, interface, slot, args, move |env, value| {
         guest_call(env, interface, 2, vec![], move |_, _| {
             Outcome::Return(value)

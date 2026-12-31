@@ -4,6 +4,8 @@
 //! are normalized and their graph is checked separately, including shared
 //! targets and jump-table addends. Slots identify mutable CRT state and imports;
 //! their addresses participate in graph identity, their values do not.
+//! `root NAME PROLOGUE_LEN [ENTRY_HEX]` starts the scan at the public entry idiom
+//! ENTRY_HEX, by default PUSH EBP; MOV EBP,ESP.
 //! Layout fields use `field NAME VALUE` or `field NAME ROLE OFFSET OPERAND`.
 use crate::code_signature::{ExecutableRange, Field};
 use sha2::{Digest, Sha256};
@@ -22,7 +24,8 @@ struct Node {
     links: Vec<Link>,
 }
 pub struct Family {
-    roots: Vec<(String, usize)>,
+    /// Each scanned function and the bytes its entry starts with.
+    roots: Vec<(String, Vec<u8>)>,
     hooks: BTreeMap<String, usize>,
     nodes: BTreeMap<String, Node>,
     fields: BTreeMap<String, Field>,
@@ -55,14 +58,25 @@ impl Family {
                     .map_err(|_| "bad integer")
             };
             match fields.as_slice() {
-                [kind @ ("root" | "hook"), name, _] => {
+                [kind @ ("root" | "hook"), name, _, entry @ ..]
+                    if entry.len() <= usize::from(*kind == "root") =>
+                {
                     let prefix = integer(2)?;
                     if !(5..=32).contains(&prefix) {
                         return Err("bad prologue size".into());
                     }
                     result.hooks.insert((*name).into(), prefix);
                     if *kind == "root" {
-                        result.roots.push(((*name).into(), prefix));
+                        let idiom = match entry {
+                            [hex] => (0..hex.len())
+                                .step_by(2)
+                                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                                .collect::<Option<Vec<_>>>()
+                                .filter(|idiom| (3..=prefix).contains(&idiom.len()))
+                                .ok_or("bad entry idiom")?,
+                            _ => vec![0x55, 0x8b, 0xec],
+                        };
+                        result.roots.push(((*name).into(), idiom));
                     }
                 }
                 [kind @ ("code" | "data"), name, _, hash] => {
@@ -146,14 +160,14 @@ impl Family {
         read: &mut impl FnMut(u32, usize) -> Option<Vec<u8>>,
     ) -> Option<Library> {
         let mut resolved = BTreeMap::new();
-        for (root, _) in &self.roots {
+        for (root, idiom) in &self.roots {
             let node = &self.nodes[root];
             let mut found = None;
             for range in ranges {
                 let bytes = read(range.start, range.len as usize)?;
-                for (offset, prefix) in bytes.windows(3).enumerate() {
-                    // Standard frame-pointer entry, decoded again before detouring.
-                    if prefix != [0x55, 0x8b, 0xec] {
+                for (offset, prefix) in bytes.windows(idiom.len()).enumerate() {
+                    // The prologue is decoded again before detouring.
+                    if prefix != idiom.as_slice() {
                         continue;
                     }
                     let Some(body) = bytes.get(offset..offset.checked_add(node.len)?) else {
@@ -310,6 +324,29 @@ mod tests {
             Field::parse(&["entry", "1", "0"]).unwrap(),
         );
         assert!(!admit(&family, &memory, 0x10000));
+    }
+
+    // spec: CODEC-MAP-1
+    #[test]
+    fn a_root_scans_for_its_declared_entry_idiom() {
+        // PUSH EDI; PUSH ESI; SUB ESP,16; NOP; RET.
+        let code = [0x57, 0x56, 0x83, 0xec, 0x10, 0x90, 0xc3];
+        let mut memory = vec![0u8; 64];
+        memory[9..16].copy_from_slice(&code);
+        let digest = format!("{:x}", Sha256::digest(code));
+        let text = |root: &str| format!("{root}\ncode entry {} {digest}\n", code.len());
+        let scan = |root: &str| admit(&Family::parse(&text(root)).unwrap(), &memory, 0x10000);
+        assert!(scan("root entry 5 575683ec10"));
+        assert!(!scan("root entry 5"));
+        for bad in [
+            "root entry 5 5756",
+            "root entry 5 575683ec1090",
+            "root entry 5 5756zz",
+            "root entry 5 57568",
+        ] {
+            assert!(Family::parse(&text(bad)).is_err(), "{bad}");
+        }
+        assert!(Family::parse(&text("root entry 5 575683\nhook entry 5 575683")).is_err());
     }
 
     // spec: DEV-VIDEO-1

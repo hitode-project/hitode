@@ -237,8 +237,17 @@ De-dithering expands source damage by two pixels before model and output damage 
 
 ### HOST-SES-12 Player execution lifetime
 
-**Rule**: The player MUST run at most one Wine session on its persistent execution owner. Idle execution MUST block without polling. Bundled Wine files MUST be prepared off the UI thread before game startup, without selecting the built-in stack when unavailable.
-Preparation MUST validate the compressed stream completely before publishing the installation's ready marker.
+**Rule**: The player MUST run at most one Wine session on its persistent execution owner and block without polling while idle. Off the UI thread before startup, it MUST prepare all Wine names, startup files and identity tables without falling back to the built-in stack. Preparation MUST validate every compressed stream completely before publishing the installation's ready marker.
+**Verification**: Test
+
+### HOST-SES-15 Deferred Wine files
+
+**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while the installation is in use.
+**Verification**: Test
+
+### HOST-SES-16 Wine module history
+
+**Rule**: The player MUST record the finished session's module usage in memory before the next launch. Background saves MUST NOT change active tracking or overwrite newer history with older observations.
 **Verification**: Test
 
 ### HOST-SES-13 Interactive scheduling
@@ -349,25 +358,15 @@ Windows native imports, scans, linking and launches MUST leave architecture supp
 
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
 
-### HOST-LIB-14 Windows native sessions
+### HOST-LIB-16 Windows native sessions
 
 **Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. Only an installed x86 main program MAY launch through Locale Emulator.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-Use ordinary Win32 paths for native commands, working directories and shortcut targets when the path fits below MAX_PATH and all components retain their meaning. Keep canonical paths for containment and process tracking.
+Use ordinary Win32 paths for native commands, working directories and shortcut targets when the path fits below MAX_PATH and all components retain their meaning. Keep canonical paths for containment and process tracking. Desktop shortcuts MUST pass only --launch and a registered, installed game ID to Hitode. Profile discovery reads only the selected tool’s adjacent configuration and never starts it. An auxiliary program MUST retain the registered main program's save identity. A launch tracked by a Windows job MUST wait for game-folder descendants even when their intermediate launcher exits first. After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.
 
-Desktop shortcuts MUST pass only --launch and a registered, installed game ID to Hitode. Profile discovery reads only the selected tool’s adjacent configuration and never starts it.
-
-An auxiliary program MUST retain the registered main program's save identity. A launch tracked by a Windows job MUST wait for game-folder descendants even when their intermediate launcher exits first.
-
-After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.
-
-External tool paths stay on this PC. Automatic discovery MUST check only the Explorer context menu registration and validate `LEProc.exe` beside the registered handler. Removing the path MUST suppress discovery until manual selection. Without a shared path, the Windows encoding row offers that selection. Otherwise it shows the standard encoding choices plus non-preset profiles from `LEConfig.xml`. Game settings also expose per-game Locale Emulator overrides: automatic, off, a profile or a custom GUID.
-
-Hitode MAY append missing Japanese (932), Simplified Chinese (936) and Traditional Chinese (950) preset profiles to `LEConfig.xml` without modifying existing entries. An x86 main program MUST launch directly without a tool path, when turned off, or in auto mode when its code page matches `GetACP()`. Otherwise it MUST use an explicit valid profile GUID when set. Without one, it uses the matching preset profile, the first matching location or the tool default. Japanese locations map to 932, Simplified Chinese to 936 and Traditional Chinese to 950. An explicit profile, enable or per-program path forces Locale Emulator even on a matching system code page. Preset insertion MUST preserve existing GUIDs and their case, avoid collisions and leave invalid configurations unchanged. Automatic selection MUST recheck a missing executable against the registration unless discovery was dismissed. Explicit encoding and profile choices MUST clear stale per-program tool paths.
-
-LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
+External tool paths stay on this PC. Automatic discovery MUST check only the Explorer context menu registration and validate `LEProc.exe` beside the registered handler. Removing the path MUST suppress discovery until manual selection. Without a shared path, the Windows encoding row offers that selection. Otherwise it shows the standard encoding choices plus non-preset profiles from `LEConfig.xml`. Game settings also expose per-game Locale Emulator overrides: automatic, off, a profile or a custom GUID. Hitode MAY append missing Japanese (932), Simplified Chinese (936) and Traditional Chinese (950) preset profiles to `LEConfig.xml` without modifying existing entries. An x86 main program MUST launch directly without a tool path, when turned off, or in auto mode when its code page matches `GetACP()`. Otherwise it MUST use an explicit valid profile GUID when set. Without one, it uses the matching preset profile, the first matching location or the tool default. Japanese locations map to 932, Simplified Chinese to 936 and Traditional Chinese to 950. An explicit profile, enable or per-program path forces Locale Emulator even on a matching system code page. Preset insertion MUST preserve existing GUIDs and their case, avoid collisions and leave invalid configurations unchanged. Automatic selection MUST recheck a missing executable against the registration unless discovery was dismissed. Explicit encoding and profile choices MUST clear stale per-program tool paths. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
 
 ### HOST-LIB-15 Windows companion
 
@@ -375,11 +374,7 @@ LunaTranslator and Magpie run on request or after a main game starts, including 
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-The launcher MUST treat a running native session as active even while the library is visible.
-
-The tray MUST show read-only sync status and report manual sync results when notifications are enabled. Recent games MUST offer at most three played, installed games without adult flags, newest first, using shortcut launch checks.
-
-The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path. Toast text MUST also omit titles and paths. Activation opens the affected game’s Saves page, falling back to Saves & sync if the game is gone.
+The launcher MUST treat a running native session as active even while the library is visible. The tray MUST show read-only sync status and report manual sync results when notifications are enabled. Recent games MUST offer at most three played, installed games without adult flags, newest first, using shortcut launch checks. The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path. Toast text MUST also omit titles and paths. Activation opens the affected game’s Saves page, falling back to Saves & sync if the game is gone.
 
 ### HOST-LIB-3 Launch and play sessions
 
@@ -409,9 +404,11 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-LIB-6 Playtime tracking
 
-**Rule**: With playtime tracking enabled, completion MUST accumulate `playSeconds`, retain 30-day sessions and split `daily` at local midnights. Disabled tracking MUST preserve existing statistics without adding sessions, duration or daily totals. Tracking preferences MUST persist across launcher restarts.
-**Applies to**: Launcher, macOS
+**Rule**: With playtime tracking enabled, active play MUST accumulate `playSeconds`, retain 30-day sessions and split `daily` at local midnights across incremental checkpoints and completion. Disabled tracking MUST preserve existing statistics without adding sessions, duration or daily totals. Tracking preferences MUST persist across launcher restarts.
+**Applies to**: Launcher
 **Verification**: Test
+
+Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update one `sessions` entry per run without double-counting. Active play MUST count toward its own local date. Paused and sleeping intervals MUST NOT accrue duration.
 
 ### HOST-LIB-7 Managed game copies
 
@@ -430,6 +427,14 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Rule**: Cover cleanup MUST preserve originals referenced by games or archived records and MUST NOT follow symbolic links. Smart cleanup MUST retain upscales needed by any owner under its effective filter and resolution threshold. Single-game cleanup MUST keep shared upscales.
 **Applies to**: Launcher
 **Verification**: Test
+
+### HOST-LIB-14 External storage
+
+**Rule**: `library_list` MUST mark games on removable volumes and mounted network shares as external. It MUST also mark managed copies that a server backs. Other folders MUST count as local, and `library.json` MUST NOT hold the mark.
+**Applies to**: Launcher
+**Verification**: Test
+
+A disconnected volume and a network game downloaded in full stay external. Android's built-in shared storage is local. iOS mounts the drives and SMB shares of the Files app below `Library/LiveFiles`. It gives no way to tell third-party file providers from local storage, so their folders count as local.
 
 ### HOST-LIB-12 Wine environment maintenance
 
@@ -907,9 +912,7 @@ Unlocking a backup locally keeps it unlocked. After the local original is remove
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-New transactions MUST reject nested registry roots across local, incoming and backup scopes before granting permissions. Recovery MUST handle older overlapping backups with existing permissions.
-
-Launch MUST NOT require confirmation of validated locations from a matched game. Resolved paths MUST stay in the local preview and never enter portable profiles. The launcher MUST flag new suggestions after play when no location is tracked.
+New transactions MUST reject nested registry roots across local, incoming and backup scopes before granting permissions. Recovery MUST handle older overlapping backups with existing permissions. Launch MUST NOT require confirmation of validated locations from a matched game. Resolved paths MUST stay in the local preview and never enter portable profiles. The launcher MUST flag new suggestions after play when no location is tracked.
 
 ### HOST-SAVE-17 Windows observer consent
 
@@ -931,11 +934,7 @@ Try existing permissions and observers first. After access denial, request Windo
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-Dedicated save folders with only safe save-like siblings and game-specific `HKCU\Software` registry keys MAY be adopted from complete game-process traces. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. Complete process traces MUST NOT lose coverage to background directory watches or non-volume device writes.
-
-New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. Vendor names alone MUST NOT exclude saves inside the game folder. Static probes and name-based grouping MUST skip reference, full-CG, clear and backup save folders by default. This filter does not revoke manual permissions.
-
-A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
+Dedicated save folders with only safe save-like siblings and game-specific `HKCU\Software` registry keys MAY be adopted from complete game-process traces. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. Complete process traces MUST NOT lose coverage to background directory watches or non-volume device writes. New and stored journal suggestions MUST exclude driver, shader cache, overlay and system runtime paths even when attributed to the game process. Vendor names alone MUST NOT exclude saves inside the game folder. Static probes and name-based grouping MUST skip reference, full-CG, clear and backup save folders by default. This filter does not revoke manual permissions. A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 
 ### HOST-SAVE-14 Native save revisions
 
@@ -982,7 +981,7 @@ A failure to store new suggestions MUST NOT skip the independent backup of previ
 
 ### HOST-PKG-7 Complete package inputs
 
-**Rule**: A local launcher package build MUST bundle a complete Wine installation: the one `ADV_WINE_DIST` names, otherwise the pinned build. It MUST stop before compiling when that installation, or a platform toolchain it needs, is missing. The Cargo wrapper it runs through MUST carry that Wine installation.
+**Rule**: A local launcher package build MUST bundle a complete Wine installation: the one `ADV_WINE_DIST` names, otherwise the pinned build. It MUST stop before compiling when that installation, or a platform toolchain it needs, is missing. The Cargo wrapper MUST carry that Wine installation and preserve explicit release strip and debug settings through Xcode.
 **Applies to**: macOS, iOS, Android
 **Verification**: Test
 

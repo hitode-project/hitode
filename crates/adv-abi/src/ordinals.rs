@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 fn aliases() -> &'static BTreeMap<(&'static str, u16), &'static str> {
     static ALIASES: OnceLock<BTreeMap<(&'static str, u16), &'static str>> = OnceLock::new();
     ALIASES.get_or_init(|| {
-        include_str!("../../../data/abi/import-ordinals.tsv")
+        abi_table!("import-ordinals")
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| {

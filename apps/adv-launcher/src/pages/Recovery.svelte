@@ -17,7 +17,7 @@
 }} />
 
 <div class="screen">
-  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} dim />
+  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1 scene3"} dim />
   <main class="scroll">
     <section aria-labelledby="recovery-title">
       <h1 id="recovery-title" lang={textLang(title)}>{title}</h1>

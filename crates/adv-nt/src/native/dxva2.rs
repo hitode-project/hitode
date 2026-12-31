@@ -9,27 +9,41 @@ use adv_machine::{Conv, Env, Outcome};
 
 use super::Body;
 
-pub(super) const NAME: &str = "dxva2.dll!video_processor_VideoProcessBlt";
+const NAME: &str = "dxva2.dll!video_processor_VideoProcessBlt";
+const GUIDS: &str = "dxva2.dll!device_manager_processor_service_GetVideoProcessorDeviceGuids";
+const TARGETS: &str = "dxva2.dll!device_manager_processor_service_GetVideoProcessorRenderTargets";
 
-/// The graphics front's `IDirectXVideoProcessor::VideoProcessBlt`, or `None`
-/// to run Wine's.
-pub struct VideoProcessor(pub fn(&mut Env<'_>) -> Option<Outcome>);
-
-pub(super) fn body() -> Body {
-    Body {
-        name: NAME.into(),
-        conv: Conv::Stdcall { argc: 6 },
-        body: None,
-        handler: video_process_blt,
-        direct: None,
-    }
+pub(super) fn is_required_wrap(name: &str) -> bool {
+    matches!(name, NAME | GUIDS | TARGETS)
 }
 
-fn video_process_blt(env: &mut Env<'_>) -> Outcome {
-    let process = env
-        .ext
-        .try_get::<VideoProcessor>()
-        .map(|processor| processor.0);
+type ProcessorFn = fn(&mut Env<'_>) -> Option<Outcome>;
+
+/// The host graphics front handles supported video formats and surfaces.
+/// Returning None leaves the call to Wine.
+pub struct VideoProcessor {
+    pub blit: ProcessorFn,
+    pub guids: ProcessorFn,
+    pub targets: ProcessorFn,
+}
+
+pub(super) fn bodies() -> [Body; 3] {
+    let body = |name: &'static str, argc, handler| Body {
+        name: name.into(),
+        conv: Conv::Stdcall { argc },
+        body: None,
+        handler,
+        direct: None,
+    };
+    [
+        body(NAME, 6, |env| process(env, |p| p.blit)),
+        body(GUIDS, 4, |env| process(env, |p| p.guids)),
+        body(TARGETS, 5, |env| process(env, |p| p.targets)),
+    ]
+}
+
+fn process(env: &mut Env<'_>, select: fn(&VideoProcessor) -> ProcessorFn) -> Outcome {
+    let process = env.ext.try_get::<VideoProcessor>().map(select);
     process
         .and_then(|process| process(env))
         .unwrap_or_else(|| super::resume_original(env))
@@ -71,11 +85,15 @@ mod tests {
                 // mov eax, 5; ret 24
                 let wine = [0xb8, 5, 0, 0, 0, 0xc2, 24, 0];
                 machine.cpu.write(ENTRY, &wine).unwrap();
-                machine.ext.insert(VideoProcessor(if accepts {
-                    |_| Some(Outcome::Return(7))
-                } else {
-                    |_| None
-                }));
+                machine.ext.insert(VideoProcessor {
+                    guids: |_| None,
+                    targets: |_| None,
+                    blit: if accepts {
+                        |_| Some(Outcome::Return(7))
+                    } else {
+                        |_| None
+                    },
+                });
                 super::super::bind_one(
                     &mut machine.cpu,
                     &mut machine.sys,

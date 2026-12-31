@@ -1188,3 +1188,220 @@ fn create_key_guard_stops_only_identical_self_recursion() {
     );
     assert_eq!(cpu.read_u32(retkey).unwrap(), 0xcafe_babe);
 }
+
+/// A DEFLATE block of fixed codes for `(length, distance)` matches, or
+/// literals where the distance is zero, then its end.
+fn fixed_block(tokens: &[(u32, u32)]) -> Vec<u8> {
+    let mut bits = Vec::new();
+    let mut emit = |value: u32, len: u32| bits.extend((0..len).map(|n| (value >> n) as u8 & 1));
+    let code = |value: u32, len: u32| value.reverse_bits() >> (32 - len);
+    for &(value, distance) in tokens {
+        if distance == 0 {
+            emit(code(0x30 + value, 8), 8);
+        } else {
+            assert!((3..=10).contains(&value), "lengths without extra bits");
+            emit(code(value - 2, 7), 7);
+            // Codes 0 to 3 have no extra bits; code 18 covers 513 to 768.
+            if distance <= 4 {
+                emit(code(distance - 1, 5), 5);
+            } else {
+                emit(code(18, 5), 5);
+                emit(distance - 513, 8);
+            }
+        }
+    }
+    emit(0, 7);
+    let mut bytes: Vec<u8> = bits
+        .chunks(8)
+        .map(|byte| {
+            byte.iter()
+                .enumerate()
+                .fold(0, |all, (n, bit)| all | bit << n)
+        })
+        .collect();
+    bytes.extend([0; 12]);
+    bytes
+}
+
+/// zlib's root tables for the fixed codes: operation, bits and value.
+fn fixed_tables() -> (Vec<u8>, Vec<u8>) {
+    let entry = |op: u8, bits: u8, value: u16| {
+        let value = value.to_le_bytes();
+        [op, bits, value[0], value[1]]
+    };
+    let mut literals = vec![[0; 4]; 512];
+    let mut fill = |code: u32, bits: u32, entry: [u8; 4]| {
+        let first = (code.reverse_bits() >> (32 - bits)) as usize;
+        for at in (first..512).step_by(1 << bits) {
+            literals[at] = entry;
+        }
+    };
+    for value in 0..144 {
+        fill(0x30 + value, 8, entry(0, 8, value as u16));
+    }
+    fill(0, 7, entry(96, 7, 0));
+    for value in 1..=8 {
+        fill(value, 7, entry(16, 7, value as u16 + 2));
+    }
+    let mut distances = [entry(64, 5, 0); 32];
+    for value in 0..4u32 {
+        distances[(value.reverse_bits() >> 27) as usize] = entry(16, 5, value as u16 + 1);
+    }
+    distances[(18u32.reverse_bits() >> 27) as usize] = entry(16 + 8, 5, 513);
+    (literals.concat(), distances.concat())
+}
+
+const STREAM: u32 = 0x2100;
+const STATE: u32 = 0x3000;
+const LITERALS: u32 = 0x1000;
+const OUTPUT: u32 = 0x5000;
+const WINDOW: u32 = 0x7000;
+/// The page after this one is inaccessible, so nothing past the 128 bytes of
+/// a fixed distance table can be read.
+const DISTANCES: u32 = 0x5f80;
+
+/// Runs one batch with the state layout of `body` and returns the output, the
+/// consumed input, the space left, the mode, the message, and hold and bits.
+fn deflate_batch(
+    body: adv_cpu::body::Body,
+    shift: u32,
+    input: (u32, &[u8]),
+    avail: [u32; 2],
+    window: [u32; 3],
+    mode: u32,
+) -> Result<(TestGuest, [u32; 6]), adv_cpu::body::Stop> {
+    let mut cpu = guest();
+    let (literals, distances) = fixed_tables();
+    for (at, bytes) in [
+        (LITERALS, literals.as_slice()),
+        (DISTANCES, &distances),
+        // The pinned layout checks the longest dynamic table.
+        (0x2200, &distances),
+        (input.0, input.1),
+        (
+            WINDOW,
+            &std::array::from_fn::<u8, 4096, _>(|i| i as u8 ^ 0x5a),
+        ),
+    ] {
+        cpu.bytes[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+    }
+    for (at, value) in [
+        (STREAM, input.0),
+        (STREAM + 4, avail[0]),
+        (STREAM + 12, OUTPUT),
+        (STREAM + 16, avail[1]),
+        (STREAM + 28, STATE),
+        (STATE + 4 - shift, mode),
+        (STATE + 44 - shift, window[0]),
+        (STATE + 48 - shift, window[1]),
+        (STATE + 52 - shift, window[2]),
+        (STATE + 56 - shift, WINDOW),
+        (STATE + 80 - shift, LITERALS),
+        (
+            STATE + 84 - shift,
+            if shift == 0 { 0x2200 } else { DISTANCES },
+        ),
+        (STATE + 88 - shift, 9),
+        (STATE + 92 - shift, 5),
+        (STATE + 7108, 1),
+    ] {
+        cpu.bytes[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut scratch = adv_cpu::body::Scratch::default();
+    (body.full)(
+        &mut adv_cpu::body::GuestMem::new(&mut cpu, &mut scratch),
+        [STREAM, avail[1], 0x1111, 0x2222, 0x3333, 0, 0],
+    )?;
+    let word =
+        |at: u32| u32::from_le_bytes(cpu.bytes[at as usize..at as usize + 4].try_into().unwrap());
+    let result = [
+        word(STREAM).wrapping_sub(input.0),
+        word(STREAM + 16),
+        word(STATE + 4 - shift),
+        word(STREAM + 24),
+        word(STATE + 60 - shift),
+        word(STATE + 64 - shift),
+    ];
+    assert_eq!(word(STREAM + 4), avail[0].wrapping_sub(result[0]));
+    assert_eq!(word(STREAM + 12), OUTPUT + avail[1] - result[1]);
+    Ok((cpu, result))
+}
+
+fn deflate_body(name: &str) -> adv_cpu::body::Body {
+    let body = BODIES.iter().find(|body| body.name == name).unwrap();
+    body.direct.unwrap()
+}
+
+// spec: NAT-BODY-11
+#[test]
+fn static_deflate_batches_match_the_pinned_layout() {
+    let pinned = deflate_body("windowscodecs.dll!inflate_fast");
+    let masm = deflate_body(zlib::STATIC_INFLATE_FAST);
+    let mut tokens: Vec<_> = (1..90).map(|value| (value, 0)).collect();
+    tokens.extend([(10, 1), (9, 4), (3, 2), (10, 600), (10, 513), (7, 3)]);
+    tokens.extend((0..600).map(|value| (value % 144, 0)));
+    let block = fixed_block(&tokens);
+    assert!(block.len() < 0xb00, "clear of the pinned state's tail");
+    for avail_out in [258, 300, 0xc00] {
+        for window in [[4096, 4096, 0], [4096, 4096, 100], [4096, 700, 700]] {
+            let avail = [block.len() as u32, avail_out];
+            let (expected, mut a) =
+                deflate_batch(pinned, 0, (0x4000, &block), avail, window, 16200).unwrap();
+            let (actual, b) = deflate_batch(masm, 4, (0x4000, &block), avail, window, 18).unwrap();
+            // TYPE, or still LEN.
+            a[2] = if a[2] == 16191 { 11 } else { 18 };
+            assert_eq!(a, b, "{avail_out} {window:?}");
+            let output = OUTPUT as usize..OUTPUT as usize + 0xc00;
+            assert!(expected.bytes[output.clone()] == actual.bytes[output.clone()]);
+            assert!(expected.bytes[output].iter().any(|&byte| byte != 0));
+        }
+    }
+}
+
+// spec: NAT-BODY-1, NAT-BODY-11
+#[test]
+fn static_deflate_batches_stop_where_the_guest_would_not_read() {
+    use adv_cpu::body::Stop;
+    let body = deflate_body(zlib::STATIC_INFLATE_FAST);
+    let block = fixed_block(&(0..40).map(|value| (value, 0)).collect::<Vec<_>>());
+    // The claimed input runs through the inaccessible page after the stream.
+    let at = DISTANCES - block.len() as u32;
+    let claimed = [0x0010_0000, 0x400];
+    let (cpu, result) = deflate_batch(body, 4, (at, &block), claimed, [0; 3], 18).unwrap();
+    assert_eq!(result[2], 11);
+    assert_eq!(
+        cpu.bytes[OUTPUT as usize..OUTPUT as usize + 40],
+        std::array::from_fn::<u8, 40, _>(|i| i as u8)
+    );
+    // The claimed output does too, but the block ends before it.
+    let long = [block.len() as u32, 0x0010_0000];
+    let (_, result) = deflate_batch(body, 4, (0x4000, &block), long, [0; 3], 18).unwrap();
+    assert_eq!((result[1], result[2]), (long[1] - 40, 11));
+    // Too little checked input or output leaves the whole batch to the guest.
+    let tail = 0x6000 - 5;
+    for (input, avail) in [
+        ((tail, &[0; 5][..]), [64, 0x400]),
+        ((0x4000, &block), [64, 257]),
+    ] {
+        assert!(matches!(
+            deflate_batch(body, 4, input, avail, [0; 3], 18),
+            Err(Stop::Guest)
+        ));
+    }
+}
+
+// spec: NAT-BODY-11
+#[test]
+fn static_deflate_batches_report_bad_distances() {
+    let body = deflate_body(zlib::STATIC_INFLATE_FAST);
+    let block = fixed_block(&[(1, 0), (10, 600), (2, 0)]);
+    let avail = [block.len() as u32, 0x400];
+    let run = |window| {
+        deflate_batch(body, 4, (0x4000, &block), avail, window, 18)
+            .unwrap()
+            .1
+    };
+    let result = run([0; 3]);
+    assert_eq!((result[1], result[2], result[3]), (0x400 - 1, 26, 0x3333));
+    assert_eq!(run([4096, 4096, 0])[2], 11);
+}

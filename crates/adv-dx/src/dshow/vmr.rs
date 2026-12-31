@@ -10,6 +10,8 @@ use super::*;
 
 mod pixels;
 use pixels::PixelFormat;
+#[cfg(feature = "gpu")]
+pub(crate) use pixels::yuv420_to_bgra;
 pub(crate) use pixels::{accepts_input, connects_input};
 
 pub(crate) const CLSID_VIDEO_MIXING_RENDERER: Iid = guid(

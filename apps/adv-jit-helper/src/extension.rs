@@ -35,6 +35,7 @@ struct Request {
     /// Ports where RemotePairing may listen, most likely first.
     #[serde(default)]
     remote_pairing_ports: Vec<u16>,
+    wireguard: Option<crate::wireguard::Config>,
 }
 
 define_class!(
@@ -74,11 +75,12 @@ fn run(endpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     writeln!(stream, "{token}")?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
+    let mut line = zeroize::Zeroizing::new(String::new());
     reader.read_line(&mut line)?;
     let request: Request = serde_json::from_str(&line)?;
+    drop(line);
     // Application Support, not Caches: the system may purge caches, and a
-    // fresh download may be impossible while LocalDevVPN holds the VPN slot.
+    // fresh download may be impossible while the loopback VPN holds the VPN slot.
     let cache = PathBuf::from(std::env::var("HOME")?).join("Library/Application Support/HitodeJIT");
     let _ = std::fs::create_dir_all(&cache);
     exclude_from_backup(&cache);
@@ -107,31 +109,34 @@ fn run(endpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
                 .map(|_| None)
                 .map_err(|error| crate::describe(&*error))
         }),
-        Mode::Enable => runtime.block_on(async {
-            // The banner shows only the error, so it names the stage that failed.
-            let last = std::cell::RefCell::new("connecting".to_owned());
-            let result = tokio::time::timeout(
-                Duration::from_secs(240),
-                crate::device::enable(
-                    request.pid,
-                    &request.pairing,
-                    &request.remote_pairing_ports,
-                    &cache,
-                    &|stage| {
-                        stage.clone_into(&mut last.borrow_mut());
-                        send(stage, None, None);
-                    },
-                ),
-            )
-            .await;
-            let stage = last.borrow();
-            match result {
-                Err(_) => Err(format!("JIT helper timed out ({stage})")),
-                Ok(result) => result
-                    .map(Some)
-                    .map_err(|error| format!("{} ({stage})", crate::describe(&*error))),
-            }
-        }),
+        Mode::Enable => {
+            runtime.block_on(crate::wireguard::with_loopback(request.wireguard, async {
+                // The banner shows only the error, so it names the stage that failed.
+                let last = std::cell::RefCell::new("connecting".to_owned());
+                let progress = |stage: &str| {
+                    stage.clone_into(&mut last.borrow_mut());
+                    send(stage, None, None);
+                };
+                let result = tokio::time::timeout(
+                    Duration::from_secs(240),
+                    crate::device::enable(
+                        request.pid,
+                        &request.pairing,
+                        &request.remote_pairing_ports,
+                        &cache,
+                        &progress,
+                    ),
+                )
+                .await;
+                let stage = last.borrow();
+                match result {
+                    Err(_) => Err(format!("JIT helper timed out ({stage})")),
+                    Ok(result) => result
+                        .map(Some)
+                        .map_err(|error| format!("{} ({stage})", crate::describe(&*error))),
+                }
+            }))
+        }
     };
     match result {
         Ok(port) => send("finished", None, port),

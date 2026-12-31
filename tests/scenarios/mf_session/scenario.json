@@ -1,0 +1,7 @@
+{
+  "gpu": true,
+  "spec": ["MEDIA-MF-1", "MEDIA-MF-2", "MEDIA-MF-3"],
+  "exe": "mf_session.exe",
+  "args": ["--headless-gpu"],
+  "seconds": 30
+}

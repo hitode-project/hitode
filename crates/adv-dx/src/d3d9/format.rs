@@ -10,6 +10,9 @@ use xxhash_rust::xxh3::Xxh3;
 // D3DFORMAT names run from the most significant channel to the least:
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dformat
 
+pub(super) fn planar_420(format: u32) -> bool {
+    matches!(&format.to_le_bytes(), b"I420" | b"IYUV" | b"YV12" | b"NV12")
+}
 pub(super) const L8: u32 = 50;
 pub(super) const DXT1: u32 = u32::from_le_bytes(*b"DXT1");
 pub(super) const DXT2: u32 = u32::from_le_bytes(*b"DXT2");
@@ -88,7 +91,8 @@ fn target_encoding(format: u32) -> Option<TexelFormat> {
 }
 
 pub(super) fn convertible(source: u32, destination: u32) -> bool {
-    target_encoding(source).is_some_and(|s| Some(s) == target_encoding(destination))
+    (planar_420(source) && matches!(destination, 21 | 22))
+        || target_encoding(source).is_some_and(|s| Some(s) == target_encoding(destination))
 }
 
 pub(super) fn is_supported_texture(format: u32) -> bool {
@@ -135,7 +139,7 @@ pub(super) fn storage(gpu: &Gpu, format: u32, usage: Usage) -> Option<Storage> {
         Usage::RenderTarget => target_encoding(format).filter(|&t| gpu.supports_color_target(t))?,
         Usage::Plain => {
             // Plain surfaces expose packed lock bytes over an expanded image.
-            if texel(format)? == A8 || !gpu.supports_color_target(Bgra8) {
+            if (!planar_420(format) && texel(format)? == A8) || !gpu.supports_color_target(Bgra8) {
                 return None;
             }
             Bgra8
@@ -264,6 +268,13 @@ pub(super) fn plane(
 }
 
 pub(super) fn length(format: u32, width: u32, height: u32) -> Option<u32> {
+    if planar_420(format) {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return None;
+        }
+        let luma = width.checked_mul(height)?;
+        return (luma > 0 && luma <= 16 * 1024 * 1024).then(|| luma + luma / 2);
+    }
     pitch(format, width)?
         .checked_mul(row_count(format, height))
         .filter(|&n| n > 0 && n <= 64 * 1024 * 1024)

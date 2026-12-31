@@ -19,6 +19,15 @@ use adv_machine::{Env, Ext, Machine, Outcome, Wait};
 use adv_nt::process::{module_base, module_export};
 use adv_pe::{ImportModule, ImportName};
 
+mod byte_stream;
+const MF: &str = "mf.dll";
+// MF combines native entries and forwarders using the installed PE ordinals.
+const FROM_IMAGE: u16 = 0;
+const MF_EXPORTS: &[ExportSpec] = &[
+    ("MFCreateAudioRendererActivate", FROM_IMAGE, 1),
+    ("MFCreateMediaSession", FROM_IMAGE, 2),
+    ("MFCreateVideoRendererActivate", FROM_IMAGE, 2),
+];
 const QUARTZ: &str = "quartz.dll";
 const WMVCORE: &str = "wmvcore.dll";
 const QASF: &str = "qasf.dll";
@@ -123,10 +132,18 @@ const MODULES: &[(&str, &str, &[ExportSpec])] = &[
     (WMVCORE, ORIGINAL_WMVCORE, WMVCORE_EXPORTS),
     (QASF, ORIGINAL_QASF, QASF_EXPORTS),
     (EVR, ORIGINAL_EVR, EVR_EXPORTS),
+    (MF, "winemf.dll", MF_EXPORTS),
 ];
 
 pub(super) fn register(registry: &mut Registry) {
     adv_dx::dshow::register(registry);
+    registry.add(
+        QUARTZ,
+        byte_stream::THREAD,
+        Conv::Stdcall { argc: 1 },
+        byte_stream::thread,
+    );
+    adv_dx::dshow::mf::register(registry);
     adv_dx::wmvcore::register(registry);
     registry.add(QUARTZ, READ_THREAD, Conv::Stdcall { argc: 1 }, read_thread);
     for (module_index, &(module, _, exports)) in MODULES.iter().enumerate() {
@@ -164,11 +181,39 @@ fn forward(env: &mut Env<'_>) -> Outcome {
         return Outcome::Fail(format!("{module}: missing import {name}"));
     };
     let args: Vec<_> = (0..u32::from(argc)).map(|i| env.arg(i)).collect();
+    if module == MF {
+        if name == "MFCreateMediaSession" {
+            return adv_dx::dshow::mf::create(env, args[0], args[1]);
+        }
+        let out = *args.last().unwrap();
+        let window = (name == "MFCreateVideoRendererActivate").then_some(args[0]);
+        return import.call(env, args, move |env, result| {
+            let hr = result.value();
+            if hr == 0
+                && let Ok(activate) = env.cpu.read_u32(out)
+            {
+                adv_dx::dshow::mf::renderer(env, activate, window);
+            }
+            Outcome::Return(hr)
+        });
+    }
     import.call(env, args, |_, result| Outcome::Return(result.value()))
 }
 
 pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Result<(), String> {
     adv_dx::dshow::install(machine);
+    machine.ext.insert(adv_nt::native::MediaSources {
+        resolved: adv_dx::dshow::mf::resolved,
+        released: adv_dx::dshow::mf::released,
+    });
+    machine.ext.insert(adv_dx::dshow::mf::Host {
+        open: byte_stream::open,
+        thread: |env, id| {
+            guest_thread(env, adv_dx::dshow::mf::THREAD, id, |_, hr| {
+                Outcome::Return(hr)
+            })
+        },
+    });
     machine.ext.get_mut::<adv_os::Heaps>().process_heap = machine.ext.get::<super::Heap>().0;
     machine.ext.insert(adv_dx::dshow::Host {
         allocator: super::allocator(),
@@ -232,7 +277,13 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         let retained = directory.join(original);
         // Prefix setup links the distribution DLL before the first machine
         // replaces it with the host image. Later machines use the retained DLL.
-        let wine = if path.is_symlink() {
+        let wine = if module == MF && path.is_symlink() {
+            // A link keeps mf.dll as the canonical source for adv-nt's
+            // identity check when binding activate_object_Release.
+            let source = path.canonicalize().map_err(|e| e.to_string())?;
+            super::session::link(&source, &retained)?;
+            fs::read(source).map_err(|e| e.to_string())?
+        } else if path.is_symlink() {
             let wine = fs::read(&path).map_err(|e| e.to_string())?;
             if !fs::read(&retained).is_ok_and(|existing| existing == wine) {
                 fs::write(&retained, &wine).map_err(|e| e.to_string())?;
@@ -255,11 +306,42 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
                 })
                 .collect(),
         }];
-        let exports: Vec<_> = exports
+        let mut exports: Vec<_> = exports
             .iter()
             .map(|&(name, ordinal, _)| Export { name, ordinal })
             .collect();
-        let image = ModuleImage::build_replacing(machine, module, &exports, &imports, &wine)?;
+        let image = if module == MF {
+            let original = adv_pe::Pe::parse(&wine).map_err(|e| e.to_string())?;
+            let names = original.exports().map_err(|e| e.to_string())?;
+            for export in &mut exports {
+                export.ordinal = names
+                    .iter()
+                    .find(|entry| entry.name.as_deref() == Some(export.name))
+                    .ok_or_else(|| format!("{module}: missing export {}", export.name))?
+                    .ordinal;
+            }
+            let targets: Vec<_> = names
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.name.as_deref()?;
+                    (!exports.iter().any(|e| e.name == name))
+                        .then(|| (name, entry.ordinal, format!("winemf.{name}")))
+                })
+                .collect();
+            let forwards: Vec<_> = targets
+                .iter()
+                .map(|(name, ordinal, target)| adv_abi::dll::Forwarder {
+                    name,
+                    ordinal: *ordinal,
+                    target,
+                })
+                .collect();
+            ModuleImage::build_replacing_with_forwarders(
+                machine, module, &exports, &forwards, &imports, &wine,
+            )?
+        } else {
+            ModuleImage::build_replacing(machine, module, &exports, &imports, &wine)?
+        };
         adv_unix::builtin::install(drive, &image).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -506,6 +588,7 @@ impl Drop for GuestWriter {
 
 #[derive(Default)]
 struct GuestReads {
+    streams: HashMap<u32, byte_stream::Stream>,
     pending: HashMap<adv_machine::Handle, GuestWriter>,
     active: HashMap<adv_machine::Handle, Weak<SharedRead>>,
     worker_waits: HashMap<adv_machine::Handle, Arc<AtomicBool>>,
@@ -782,40 +865,50 @@ fn read_on_worker<T: Send + 'static>(
                 Ok(value) => value,
                 Err(hr) => return then(env, Err(hr)),
             };
-            let (send, receive) = std::sync::mpsc::channel();
-            let done = Arc::new(AtomicBool::new(false));
-            let worker_done = Arc::clone(&done);
-            let poll_wake = env.sys.poll_wake.clone();
-            let wake = env.sys.objects.insert(adv_machine::Object::Event {
-                manual_reset: true,
-                signaled: false,
-            });
-            env.ext
-                .get_or_default::<GuestReads>()
-                .worker_waits
-                .insert(wake, Arc::clone(&done));
-            if std::thread::Builder::new()
-                .name("media-open".into())
-                .spawn(move || {
-                    let _ = send.send(work(file));
-                    worker_done.store(true, Ordering::Release);
-                    if let Some(poll_wake) = poll_wake {
-                        poll_wake.signal();
-                    }
-                })
-                .is_err()
-            {
-                env.ext
-                    .get_or_default::<GuestReads>()
-                    .worker_waits
-                    .remove(&wake);
-                env.sys.objects.close(wake);
-                release(env, handle);
-                return then(env, Err(E_FAIL));
-            }
-            read_result(env, handle, wake, done, receive, then)
+            on_worker(env, file, handle, work, then)
         }),
     )
+}
+
+fn on_worker<T: Send + 'static>(
+    env: &mut Env<'_>,
+    file: Contents,
+    handle: Option<u32>,
+    work: impl FnOnce(Contents) -> Result<T, u32> + Send + 'static,
+    then: ReadDone<T>,
+) -> Outcome {
+    let (send, receive) = std::sync::mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = Arc::clone(&done);
+    let poll_wake = env.sys.poll_wake.clone();
+    let wake = env.sys.objects.insert(adv_machine::Object::Event {
+        manual_reset: true,
+        signaled: false,
+    });
+    env.ext
+        .get_or_default::<GuestReads>()
+        .worker_waits
+        .insert(wake, Arc::clone(&done));
+    if std::thread::Builder::new()
+        .name("media-open".into())
+        .spawn(move || {
+            let _ = send.send(work(file));
+            worker_done.store(true, Ordering::Release);
+            if let Some(poll_wake) = poll_wake {
+                poll_wake.signal();
+            }
+        })
+        .is_err()
+    {
+        env.ext
+            .get_or_default::<GuestReads>()
+            .worker_waits
+            .remove(&wake);
+        env.sys.objects.close(wake);
+        release(env, handle);
+        return then(env, Err(E_FAIL));
+    }
+    read_result(env, handle, wake, done, receive, then)
 }
 
 fn read_result<T: 'static>(

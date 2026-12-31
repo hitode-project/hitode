@@ -16,6 +16,9 @@ __pycache__/
 /tools/windows/launch-trial.ps1
 /tools/windows/trial-readme.txt
 .DS_Store
+# Local editor and assistant settings
+/.claude/
+/.vscode/
 # Launcher app icons are source assets (apps/adv-launcher/scripts/icons.py);
 # the iOS set stays ignored and is regenerated with the iOS project.
 !/apps/adv-launcher/src-tauri/icons/*.png

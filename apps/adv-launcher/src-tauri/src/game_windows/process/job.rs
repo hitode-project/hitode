@@ -177,7 +177,7 @@ impl Job {
     }
 }
 
-// spec: HOST-LIB-14
+// spec: HOST-LIB-16
 #[test]
 fn locale_tail_is_one_argument_even_with_quotes_and_trailing_slashes() {
     use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};

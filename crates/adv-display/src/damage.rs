@@ -19,7 +19,7 @@ use adv_gpu::{
         Stages, Topology,
     },
     resource::{BufferDesc, BufferUsage, Memory},
-    shader::{ShaderDesc, Source as ShaderSource, Stage},
+    shader::Stage,
 };
 
 pub(crate) struct Damage {
@@ -55,15 +55,7 @@ impl Damage {
                 unit /= 2;
             }
         }
-        let shader = device.create_shader(ShaderDesc {
-            source: ShaderSource::Precompiled {
-                spirv: &include!(concat!(env!("OUT_DIR"), "/damage.spv.rs")),
-                metal: include_bytes!(concat!(env!("OUT_DIR"), "/damage.msl")),
-                entries: &include!(concat!(env!("OUT_DIR"), "/damage.entries.rs")),
-            },
-            identity: include!(concat!(env!("OUT_DIR"), "/damage.identity.rs")),
-            label: "damage overlay",
-        })?;
+        let shader = device.create_shader(compiled_shader!("damage").desc("damage overlay"))?;
         let compute = |entry| {
             device.create_compute_pipeline(
                 &ComputePipelineDesc {

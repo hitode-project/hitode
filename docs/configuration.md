@@ -55,6 +55,7 @@ The runtime also loads game fonts and shared fonts in the prefix's `windows\Font
 | Covers | Pinch to resize on | Grid and Collage retain separate sizes (65–155%). |
 | Cards | Centered text, unavailable games dimmed | Left-align or hide text. Dimming does not affect launch restrictions. |
 | Playability (`libraryPlayability`) | `all` | Filter the library by `all`, `playable` or `unplayable`, and refresh local folder, disk, permission and shared-game availability from the library toolbar (or the phone Arrange sheet in Collage). On Windows, disconnected drive letters and unreachable UNC shares appear as **Disconnected** instead of **Not found**. |
+| Cover badges (`coverBadges`) | All corners empty | Each corner of a Grid or Collage cover can show storage (local or [external](spec/host.md#host-lib-14-external-storage)), last played, playtime or favorite. A badge has one place. |
 | Recently played | Less than seven days ago | The sort keeps the current category. |
 | Updates | `autoCheckUpdates` on | Check GitHub in the foreground library at most once per 24 hours. Manual checks remain available. |
 | Diagnostics | Off | GPU redraw highlighting and the local debugger take effect next launch and reset on launcher exit. The debugger allows inspection and control on macOS and Android. |
@@ -529,6 +530,19 @@ Play account tokens under `<app_data_dir>/play-accounts/` require device
 protection (DPAPI on Windows). Otherwise connections last only for the session.
 Save sync excludes credentials.
 
+On iOS, the first JIT enable request or WireGuard export saves both private
+keys and the local UDP port in `<app_data_dir>/wireguard-loopback.json`
+using the same device protection and private-file fallback. The file is
+excluded from backup.
+The port defaults to `51821`. The file also records a failed port until JIT
+succeeds or the next export changes ports. Export keeps both keys and
+changes the port only for a recorded conflict or a busy port. Delete the
+old Hitode tunnel in WireGuard before importing the replacement.
+
+The temporary `Hitode.conf` contains the private key for the WireGuard app
+and the public key for the helper. The launcher deletes its temporary copy
+when the share sheet closes or presentation fails. Import it only on this device.
+
 ## Android display probe
 
 `debug.adv.probe.rotation` selects 0 (default), 90, 180 or 270 degrees at
@@ -679,8 +693,8 @@ Launcher defaults are [separate](#runtime).
 
 | Feature | Default and purpose |
 |---|---|
-| `adv-gpu/backend` | On. Runtime GPU access. |
-| `adv-gpu/precompile` | Build scripts disable default features and select this for host shader compilation without drivers. |
+| `adv-gpu/backend` | On. The player uses Metal on Apple platforms and SPIR-V on other targets. Display embeds only the target format. |
+| `adv-gpu/precompile` | Build scripts disable default features and select this for host shader compilation without drivers. The compiler validates both outputs and hashes them together. |
 | `adv-shell/gpu`, `adv-shell/media` | Off in the shell by default. [Runner builds](building.md#command-line-runner) can enable GPU and FFmpeg support. |
 | `adv-dx/d3d9-counters` | Off. D3D9 recording, state changes and eliminated frames or passes. |
 | `adv-shell/graphics-counters` | Off. Build `adv-run` with `--features adv-shell/gpu,adv-shell/graphics-counters` for the `graphics_parity` report. |

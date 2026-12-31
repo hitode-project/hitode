@@ -54,7 +54,7 @@ targets:
           - CFBundleURLSchemes: [hitode-pair]
         NSCameraUsageDescription: Scan a pairing QR code on another Hitode device to sync saves over your local network.
         NSFaceIDUsageDescription: Verify your identity before revealing, copying or exporting saved API keys.
-        NSLocalNetworkUsageDescription: Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.
+        NSLocalNetworkUsageDescription: Use the local network for JIT through a local loopback VPN, game save sync, games on your own server and translation services you configure.
         # A mouse reports its buttons and wheel instead of posing as a finger.
         UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarHidden: true
@@ -92,6 +92,8 @@ targets:
       groups: [app]
       configs:
         release:
+          DEAD_CODE_STRIPPING: YES
+          UNEXPORTED_SYMBOLS_FILE: $(SRCROOT)/rust-private.exp
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: debugging
@@ -142,7 +144,7 @@ targets:
         CFBundleDisplayName: Hitode JIT
         CFBundleShortVersionString: 0.3.6
         CFBundleVersion: "0.3.6"
-        NSLocalNetworkUsageDescription: Connect to this device through LocalDevVPN to enable JIT.
+        NSLocalNetworkUsageDescription: Connect to this device through a local loopback VPN to enable JIT.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.ar.viewer
           NSExtensionPrincipalClass: HitodeJitRequestHandler
@@ -162,6 +164,8 @@ targets:
         OTHER_LDFLAGS: $(inherited) -ladv_jit_helper -liconv -lresolv
       configs:
         release:
+          DEAD_CODE_STRIPPING: YES
+          UNEXPORTED_SYMBOLS_FILE: $(SRCROOT)/rust-private.exp
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: debugging

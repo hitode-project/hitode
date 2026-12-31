@@ -23,3 +23,13 @@ test("curves come from the motion tokens", () => {
     .filter((path) => /\.(svelte|css)$/.test(path) && !own.has(path) && read(path).includes("cubic-bezier("));
   assert.deepEqual(stray, []);
 });
+
+// spec: IOS-APP-8
+test("empty covers deal once and stay settled during page transitions", () => {
+  const stack = read("components/EmptyStack.svelte");
+  assert.match(stack, /<script [^>]*module[^>]*>\s*let dealt = false;/);
+  assert.match(stack, /const animate = !dealt && document.documentElement.dataset.motion === undefined;/);
+  assert.match(stack, /onMount\(\(\) => \{ dealt = true; \}\)/);
+  assert.match(stack, /class:animate/);
+  assert.match(stack, /\.scenes\.animate \.ghost-card \{ animation: deal /);
+});

@@ -12,7 +12,7 @@ pub struct Constant {
 pub fn constants() -> &'static [Constant] {
     static TABLE: OnceLock<Vec<Constant>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        include_str!("../../../data/abi/constants.tsv")
+        abi_table!("constants")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
             .map(|line| {

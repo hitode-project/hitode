@@ -17,6 +17,7 @@ name = "adv-launcher"
 path = "src/main.rs"
 
 [build-dependencies]
+adv-pe.workspace = true
 tauri-build = { version = "=2.7.2", features = [] }
 lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "encoder", "optimization"] }
 sha2 = "0.10.9"
@@ -45,6 +46,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Opens the VNDB and release links on every platform.
 tauri-plugin-opener = "=2.7.1"
+adv-pe.workspace = true
 
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
@@ -57,6 +59,7 @@ hmac = "0.12.1"
 log.workspace = true
 quick-xml = "0.42"
 [target.'cfg(not(windows))'.dependencies]
+adv-nt = { path = "../../../crates/adv-nt" }
 adv-shell = { path = "../../../crates/adv-shell" }
 smb2 = { version = "=0.44.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }

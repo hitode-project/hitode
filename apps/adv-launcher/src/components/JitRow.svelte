@@ -8,6 +8,10 @@
   const status = $derived(jit.status);
 </script>
 
+{#snippet exportWireGuard()}
+  <button class="link" disabled={jit.busy || jit.exporting} onclick={() => jit.exportWireGuard()}>{t("导出 WireGuard 配置")}</button>
+{/snippet}
+
 {#if status}
   <div class="jit">
     {#if jit.memoryMissing}
@@ -55,7 +59,8 @@
           </li>
           <li>
             <span class="mark" aria-hidden="true">3</span>
-            <span class="what">{t("打开 LocalDevVPN 并确认已连接")}</span>
+            <span class="what">{t("打开本地回环 VPN（如 WireGuard）")}</span>
+            {@render exportWireGuard()}
           </li>
         </ol>
         {#if status.liveContainer}
@@ -64,6 +69,13 @@
       {/if}
     {/if}
 
+    {#if status.ready && status.debuggable && !status.externalOnly}
+      <div class="row">
+        <span class="t">{t("本地回环 VPN")}</span>
+        {@render exportWireGuard()}
+      </div>
+      {#if jit.requestError}<p class="advice" role="status">{jit.requestError}</p>{/if}
+    {/if}
     {#if status.debuggable && status.pairingFile && !status.externalOnly}
       <div class="row">
         <span class="t">{t("打开启动器时自动启用 JIT")}</span>
@@ -154,6 +166,8 @@
   }
   .link {
     flex: 0 0 auto;
+    max-width: 48%;
+    white-space: normal;
     background: none;
     border: none;
     padding: 4px 0;

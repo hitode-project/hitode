@@ -1,4 +1,4 @@
-//! Native Windows sessions (HOST-LIB-14). The library owns the executable
+//! Native Windows sessions (HOST-LIB-16). The library owns the executable
 //! and play history. A process handle, not the webview, owns the wait.
 mod external;
 mod process;
@@ -382,7 +382,7 @@ mod tests {
         );
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn native_launch() {
         // Launch two copies of this exact test under different filenames.
@@ -467,7 +467,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn rejects_non_library_entries_and_duplicate_sessions() {
         for arg in [

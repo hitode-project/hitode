@@ -415,7 +415,7 @@ fn main_image_layout(
         .lookup(&devices, &name)
         .unwrap_or_else(|| crate::path::lookup(&devices, &name));
     let pe = match lookup {
-        Ok(crate::path::Lookup::Found(host)) => std::fs::File::open(host)
+        Ok(crate::path::Lookup::Found(host)) => file::bundled::open(&host)
             .ok()
             .and_then(|file| file::volume::read_all(&mounts, file.as_raw_fd()).ok())
             .and_then(|bytes| Pe::parse(&bytes).ok()),

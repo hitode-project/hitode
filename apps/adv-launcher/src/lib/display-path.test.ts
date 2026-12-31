@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { displayWinPath } from "./display-path.ts";
 
-// spec: HOST-LIB-14
+// spec: HOST-LIB-16
 test("display Windows drive and UNC paths without verbatim prefixes", () => {
   const drive = ["D:", "Games", "Title"].join("\\");
   assert.equal(displayWinPath("\\\\?\\" + drive), drive);

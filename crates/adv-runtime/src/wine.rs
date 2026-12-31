@@ -182,9 +182,11 @@ pub fn install<B: Backend>(
     #[cfg(feature = "gpu")]
     {
         adv_dx::d3d9::install(machine, d3d9_provider())?;
-        machine.ext.insert(adv_nt::native::VideoProcessor(
-            adv_dx::d3d9::video_process_blt,
-        ));
+        machine.ext.insert(adv_nt::native::VideoProcessor {
+            blit: adv_dx::d3d9::video_process_blt,
+            guids: adv_dx::d3d9::video_processor_guids,
+            targets: adv_dx::d3d9::video_processor_targets,
+        });
         install_image(machine, drive, D3D9, &D3D9_EXPORTS)?;
         install_module(machine, drive, "d3d8.dll", &D3D8_EXPORTS, &[])?;
         install_modern_graphics(machine, drive)?;

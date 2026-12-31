@@ -812,7 +812,7 @@ pub(crate) async fn windows_locale_profiles(
 mod tests {
     use super::*;
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn shell_registration_resolves_only_a_local_handler_sibling() {
         for value in [
@@ -836,7 +836,7 @@ mod tests {
         }
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn discovery_is_persisted_and_removal_blocks_rediscovery_until_chosen() {
         let root = std::env::temp_dir().join(crate::save_sets::new_random_id("discovery"));
@@ -889,7 +889,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn automatic_locale_uses_the_first_matching_profile_in_file_order() {
         let root = std::env::temp_dir().join(crate::save_sets::new_random_id("locale"));
@@ -966,7 +966,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn explicit_game_choices_override_automatic_locale_but_global_defaults_do_not() {
         let mut cfg = Settings::default();
@@ -1004,7 +1004,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn edited_presets_keep_their_guid_and_never_seed_duplicates() {
         let root = std::env::temp_dir().join(crate::save_sets::new_random_id("locale"));
@@ -1080,7 +1080,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn profile_parameters_and_language_subtags_do_not_hide_custom_entries() {
         let first =
@@ -1118,7 +1118,7 @@ mod tests {
         }
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn only_selected_local_tools_can_start_standalone() {
         let root = std::env::temp_dir().join(crate::save_sets::new_random_id("tools"));
@@ -1141,7 +1141,7 @@ mod tests {
         assert!(start(&tools, Tool::Magpie).is_err());
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn tool_defaults_overrides_and_removal_are_independent() {
         let mut cfg: Settings = serde_json::from_str(r#"{"magpie":"Magpie.exe","lunaTranslator":"LunaTranslator.exe","localeEmulator":"LEProc.exe"}"#).unwrap();

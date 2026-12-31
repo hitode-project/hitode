@@ -1,0 +1,36 @@
+# Exact reviewed SSE2 library closure whose arithmetic runs in binary64 between
+# binary32 loads and stores; fingerprints only, no executable bytes.
+# Source algorithm: Xiph libvorbis lib/mdct.c (BSD-3-Clause).
+# Exact upstream release/compiler version remains unknown.
+# Arguments: EAX input, stack lookup then output; caller pops both arguments.
+# https://github.com/xiph/vorbis/blob/master/lib/mdct.c
+# https://github.com/xiph/vorbis/blob/master/COPYING
+format 1
+id libvorbis-mdct-sse-f64-eax32
+source verified libvorbis SSE2 f64-intermediate compiled variant; exact upstream release unknown
+license source algorithm BSD-3-Clause; metadata contains fingerprints only
+profile vorbis-mdct-backward-f32-eax32
+candidate push-ecx-sse32
+entry main
+# The inverse transform never reads the aggregate size or the forward scale.
+field lookup_bytes 20
+field scale_offset 16
+field n_offset main 0x17 1
+field log2n_offset butterflies 0x11 1
+field trig_offset butterflies 0x3 1
+field bitrev_offset bitreverse 0xe 1
+property min_n 64
+property max_n 8192
+property table_pi_bits 0x40490fdb
+property table_angle_f32 1
+function main 0x4d5 e1e4aa85345a5fdfb4a6225c3bf5a1edae307c2fb192ad65fd9b16c397effa9e 9
+function butterflies 0x14ec 4faaff4f42b7d4ef114819e770c2092626a99cea3699b13051891153a3eab898 0
+function bitreverse 0x25e 449d6c62430f5a82773893c4deeda2ebf435b9f1559c30f2275d8f7507371e46 0
+call main 0x230 butterflies
+call main 0x23c bitreverse
+constant main 80000000 0x5 0x435
+constant main 8000000000000000 0x24c
+constant butterflies 3fed906bc0000000 0x6a3
+constant butterflies 3fd87de2a0000000 0x6ab
+constant butterflies 3fe6a09e60000000 0x6b3
+constant bitreverse 3fe0000000000000 0x7

@@ -160,6 +160,9 @@ pub(crate) fn note_image(ext: &mut Ext, base: u32, size: u32, dll: Option<&Path>
         || (String::new(), None),
         |(name, table)| (name, Some(table)),
     );
+    if table.is_some() {
+        crate::file::bundled::mapped(&name);
+    }
     images.0.insert(
         base,
         Module {

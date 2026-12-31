@@ -63,8 +63,10 @@ struct Host {
     save_mode: crate::saves::MergeMode,
     save_set_id: Option<String>,
     session_gen: u64,
+    playtime: Option<crate::play::PlaytimeSession>,
     playback: Option<Playback>,
     paused: bool,
+    sleeping: bool,
     /// The exit code the application quits with once the game has closed.
     exit: Option<i32>,
     /// When the close button or Quit last asked the game to close.
@@ -170,12 +172,16 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             let block = block2::RcBlock::new(
                 move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
                     HOST.with_borrow(|host| {
-                        if let Some(session) = host.as_ref().and_then(|host| host.session.as_ref())
+                        if let Some(host) = host.as_ref()
+                            && let Some(session) = host.session.as_ref()
                         {
-                            session.set_active(
-                                name == unsafe { NSApplicationDidBecomeActiveNotification },
-                            );
-                            host.as_ref().unwrap().apply_pause();
+                            let active =
+                                name == unsafe { NSApplicationDidBecomeActiveNotification };
+                            session.set_active(active);
+                            host.apply_pause();
+                            if !active {
+                                host.checkpoint_playtime();
+                            }
                         }
                     });
                 },
@@ -203,20 +209,30 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                     if name == unsafe { NSWorkspaceDidWakeNotification } {
                         crate::sync_lan::on_wake(&wake_app);
                     }
-                    HOST.with_borrow(|host| {
-                        if let Some(host) = host.as_ref()
-                            && let Some(session) = host.session.as_ref()
+                    HOST.with_borrow_mut(|host| {
+                        if let Some(host) = host.as_mut()
+                            && host.session.is_some()
                         {
                             if name == unsafe { NSWorkspaceWillPowerOffNotification } {
                                 host.checkpoint_saves();
+                                host.checkpoint_playtime();
                                 // Workspace does not distinguish logout, restart and power-off.
-                                session.power_off();
+                                if let Some(session) = host.session.as_ref() {
+                                    session.power_off();
+                                }
                             } else {
                                 let sleeping = name == unsafe { NSWorkspaceWillSleepNotification };
                                 if sleeping {
                                     host.checkpoint_saves();
                                 }
-                                session.sleep(sleeping);
+                                host.sleeping = sleeping;
+                                host.apply_pause();
+                                if sleeping {
+                                    host.checkpoint_playtime();
+                                }
+                                if let Some(session) = host.session.as_ref() {
+                                    session.sleep(sleeping);
+                                }
                             }
                         }
                     });
@@ -242,8 +258,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 save_mode: crate::saves::MergeMode::Disabled,
                 save_set_id: None,
                 session_gen: 0,
+                playtime: None,
                 playback: None,
                 paused: false,
+                sleeping: false,
                 exit: None,
                 asked: None,
                 quit,
@@ -323,8 +341,9 @@ pub async fn start_game(
                 host.container.set_game(Some(&view), !script);
                 let damage_id = id.clone();
                 let finished_window = host_window.clone();
-                let started_at = Instant::now();
                 let session_gen = crate::play::next_session_gen();
+                let playtime = crate::play::PlaytimeSession::new(id.clone(), session_gen, script);
+                let finished_playtime = playtime.clone();
                 let save_set_for_host = save_set_id.clone();
                 let session = Session::new_with_execution(
                     view,
@@ -333,6 +352,8 @@ pub async fn start_game(
                         let exit = HOST.with_borrow_mut(|host| {
                             let host = host.as_mut().unwrap();
                             host.session.take();
+                            host.playtime.take();
+                            host.sleeping = false;
                             host.game_id = None;
                             host.save_mode = crate::saves::MergeMode::Disabled;
                             host.save_set_id = None;
@@ -349,7 +370,7 @@ pub async fn start_game(
                             &finished_window,
                             id,
                             result,
-                            started_at,
+                            finished_playtime,
                             save_mode,
                             save_set_id,
                             revert_to_set_id,
@@ -395,14 +416,16 @@ pub async fn start_game(
                                 });
                             });
                         }
-                        crate::play::started(console);
+                        crate::play::started(console, &playtime);
                         host.session = Some(session);
                         host.game_id = Some(damage_id_for_host);
                         host.save_mode = save_mode;
                         host.save_set_id = save_set_for_host;
                         host.session_gen = session_gen;
+                        host.playtime = Some(playtime);
                         host.playback = Some(playback);
                         host.paused = false;
+                        host.sleeping = false;
                         host.apply_pause();
                         // AppKit installs its own quit handler while the app
                         // finishes launching; replace it once a game starts.
@@ -509,6 +532,9 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
                 }
                 host.paused = paused;
                 host.apply_pause();
+                if paused {
+                    host.checkpoint_playtime();
+                }
                 Ok(())
             });
             if paused {
@@ -736,6 +762,12 @@ impl Host {
         }
     }
 
+    fn checkpoint_playtime(&self) {
+        if let Some(playtime) = &self.playtime {
+            playtime.checkpoint(self.app.clone(), None);
+        }
+    }
+
     fn end_game(&mut self) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -757,14 +789,16 @@ impl Host {
         if let Some(session) = &self.session {
             let background =
                 !NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
-            session.set_paused(
-                self.paused
-                    || (background
-                        && self
-                            .playback
-                            .as_ref()
-                            .is_some_and(|p| p.pause_in_background)),
-            );
+            let guest_paused = self.paused
+                || (background
+                    && self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|p| p.pause_in_background));
+            session.set_paused(guest_paused);
+            if let Some(playtime) = &self.playtime {
+                playtime.set_paused(guest_paused || self.sleeping);
+            }
         }
     }
 }

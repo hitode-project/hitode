@@ -328,7 +328,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn launch_commands_use_ordinary_drive_and_share_paths() {
         for (verbatim, ordinary) in [
@@ -343,7 +343,7 @@ mod tests {
         }
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn launch_preserves_paths_requiring_verbatim_syntax() {
         for raw in [
@@ -377,7 +377,7 @@ mod tests {
         }
     }
 
-    // spec: HOST-LIB-14
+    // spec: HOST-LIB-16
     #[test]
     fn locale_emulator_takes_a_path_and_optional_profile() {
         let root = std::env::temp_dir().join(format!("hitode-le-{}", std::process::id()));

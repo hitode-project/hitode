@@ -15,6 +15,7 @@ mod delegate;
 pub(super) mod mapper;
 mod order;
 mod render;
+pub(super) use render::media_source;
 mod seeking;
 pub(super) mod source;
 mod state;
@@ -101,6 +102,7 @@ pub(crate) struct Graph {
     clock_provider: u32,
     pub state: u32,
     stopping: bool,
+    pub(super) media_session: Option<u32>,
     events: VecDeque<(u32, u32, u32)>,
     event: Handle,
     /// Signaled while no stream thread of the graph is running.
@@ -372,6 +374,7 @@ pub(crate) fn create(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Ou
             site: 0,
             state: STOPPED,
             stopping: false,
+            media_session: None,
             events: VecDeque::new(),
             event,
             idle,
@@ -1925,6 +1928,10 @@ fn signal_events(env: &mut Env<'_>, graph: u32, set: bool) {
 fn queue_event(env: &mut Env<'_>, graph: u32, code: u32, p1: u32, p2: u32) {
     log::info!("DirectShow: graph {graph:#x} event {code:#x}");
     let graph_state = g(env, graph);
+    if let Some(session) = graph_state.media_session {
+        mf::graph_event(env, session, code, p1);
+        return;
+    }
     graph_state.events.push_back((code, p1, p2));
     let notify = graph_state.notify;
     if matches!(code, EC_USERABORT | EC_ERRORABORT) && graph_state.completion.is_none() {
@@ -2168,7 +2175,12 @@ pub(crate) fn stream_position(env: &Env<'_>, graph: u32) -> i64 {
 }
 
 /// Seek every stream; flushing and new segments happen on the stream threads.
-fn seek(env: &mut Env<'_>, graph: u32, position: Option<i64>, stop_position: Option<i64>) {
+pub(super) fn seek(
+    env: &mut Env<'_>,
+    graph: u32,
+    position: Option<i64>,
+    stop_position: Option<i64>,
+) {
     let now = clock_sample(env);
     let graph_state = g(env, graph);
     if let Some(stop_position) = stop_position {
