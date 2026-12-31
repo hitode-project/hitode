@@ -74,7 +74,7 @@ pub(super) fn reserved(env: &Env<'_>, resource: &Resource) -> bool {
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::UpdateTexture", level = implement)]
-fn update(
+pub(super) fn update(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,

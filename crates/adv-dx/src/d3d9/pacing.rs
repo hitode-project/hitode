@@ -155,10 +155,35 @@ fn raster_display(env: &Env<'_>, owner: Option<Id>) -> (u32, u32) {
     (height, hz)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RasterOutput {
+    Win32(GuestPtr<[u32; 2]>),
+    Win64(adv_abi::guest::GuestPtr64<[u32; 2]>),
+}
+
+impl RasterOutput {
+    fn write(self, env: &mut Env<'_>, value: [u32; 2]) -> Result<(), ()> {
+        match self {
+            Self::Win32(out) => out.write(env.cpu, value).map_err(drop),
+            Self::Win64(out) => crate::win64::caller_memory(env.ext)
+                .ok_or(())
+                .and_then(|space| out.write(&mut space.borrow_mut(), value).map_err(drop)),
+        }
+    }
+}
+
 pub(super) fn raster_status(
     env: &mut Env<'_>,
     owner: Option<Id>,
     output: GuestPtr<[u32; 2]>,
+) -> Outcome {
+    raster_status_op(env, owner, RasterOutput::Win32(output))
+}
+
+pub(super) fn raster_status_op(
+    env: &mut Env<'_>,
+    owner: Option<Id>,
+    output: RasterOutput,
 ) -> Outcome {
     let provider = env.ext.get::<State>().provider;
     let (height, hz) = raster_display(env, owner);
@@ -167,9 +192,9 @@ pub(super) fn raster_status(
     let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
     if blank {
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     }
-    if output.write(env.cpu, [0, line]).is_err() {
+    if output.write(env, [0, line]).is_err() {
         return Outcome::Return(INVALID);
     }
     let ctx = env.context;
@@ -179,24 +204,15 @@ pub(super) fn raster_status(
     }
     if (provider.fast_forward)(env.ext) {
         if streak == RASTER_POLL_STREAK && height > 0 {
-            // Deliver a near-bottom visible scanline once before vblank so both
-            // scanline-threshold loops and vblank loops exit cleanly in fast-forward.
-            return Outcome::Return(
-                output
-                    .write(env.cpu, [0, height - 1])
-                    .map_or(INVALID, |()| 0),
-            );
+            return Outcome::Return(output.write(env, [0, height - 1]).map_or(INVALID, |()| 0));
         }
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     }
     let Some(vblank_us) = crate::pacing::next_vblank_us(height, hz, now, vsync) else {
         env.ext.get_mut::<State>().raster_poll.reset();
-        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
     };
-    // When jumping across the last visible band toward vblank, pause once just
-    // before vblank so scanline-threshold waiters observe a near-bottom line
-    // before the blanking row delivers [1, 0].
     let pre_vblank_us = vblank_us.saturating_sub(200);
     let wake_us = if now.saturating_add(RASTER_POLL_STEP_US) >= vblank_us
         && vblank_us.saturating_sub(now) > 300
@@ -210,7 +226,7 @@ pub(super) fn raster_status(
         let now = env.sys.clock.now_us();
         if now >= vblank_us {
             env.ext.get_mut::<State>().raster_poll.reset();
-            return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+            return Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0));
         }
         let provider = env.ext.get::<State>().provider;
         let (height, hz) = raster_display(env, owner);
@@ -218,10 +234,10 @@ pub(super) fn raster_status(
         let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
         if blank {
             env.ext.get_mut::<State>().raster_poll.reset();
-            Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0))
+            Outcome::Return(output.write(env, [1, 0]).map_or(INVALID, |()| 0))
         } else {
             env.ext.get_mut::<State>().raster_poll.last_us = now;
-            Outcome::Return(output.write(env.cpu, [0, line]).map_or(INVALID, |()| 0))
+            Outcome::Return(output.write(env, [0, line]).map_or(INVALID, |()| 0))
         }
     })
 }

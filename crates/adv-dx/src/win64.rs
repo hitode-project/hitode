@@ -79,12 +79,7 @@ pub fn lookup(module: &str, name: &str) -> Option<Entry> {
 
 /// What the Win32 handlers of each front answer for 64-bit callers.
 fn fronts() -> impl Iterator<Item = &'static bridge::Front> {
-    [
-        #[cfg(feature = "gpu")]
-        &crate::d3d9::WIN64,
-        &crate::ddraw::WIN64,
-    ]
-    .into_iter()
+    [&crate::ddraw::WIN64].into_iter()
 }
 
 /// The host body for a hot method, which answers without an environment or
@@ -230,10 +225,12 @@ struct NativeCalls {
     pending: Vec<PendingNative>,
     entering: Option<NativeGuestCall>,
     continuations: Vec<(u32, ResumeCall)>,
+    #[allow(dead_code)]
     next_continuation: u32,
 }
 
 /// Continue a waiting Win64 entry with full access to its caller's memory.
+#[allow(dead_code)]
 pub(crate) fn with_call(
     env: &mut Env<'_>,
     body: impl FnOnce(&mut Call<'_>) -> Outcome + 'static,
@@ -245,6 +242,56 @@ pub(crate) fn with_call(
     Outcome::call(CONTINUE_CALL, [index], |_, _| {
         Outcome::Fail("a Win64 continuation was not settled".into())
     })
+}
+
+/// Run `body` inside [`bridge::with_storage`] and re-enter storage across any
+/// guest callback, wait, or deferral its outcome starts.
+#[cfg(feature = "gpu")]
+pub(crate) fn in_storage(
+    call: &mut Call<'_>,
+    body: impl FnOnce(&mut Env<'_>) -> Outcome,
+) -> Outcome {
+    keep_storage(bridge::with_storage(call, body))
+}
+
+#[cfg(feature = "gpu")]
+fn keep_storage(outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Call {
+            target,
+            args,
+            then,
+            stack,
+            unwindable,
+        } if target != CONTINUE_CALL && target != NATIVE_GUEST_CALL => Outcome::Call {
+            target,
+            args,
+            stack,
+            unwindable,
+            then: Box::new(move |env, resume| {
+                with_call(env, move |call| {
+                    in_storage(call, move |env| then(env, resume))
+                })
+            }),
+        },
+        Outcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| {
+                with_call(env, move |call| {
+                    in_storage(call, move |env| then(env, resume))
+                })
+            }),
+        },
+        Outcome::Defer { then } => {
+            Outcome::defer(move |env| with_call(env, move |call| in_storage(call, then)))
+        }
+        other => other,
+    }
 }
 
 fn abandon_native(host: &mut dyn Host) {

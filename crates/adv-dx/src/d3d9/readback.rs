@@ -12,6 +12,110 @@ use adv_sync::background::{Priority, Task};
 use resources::{Kind, Lock, Resource};
 use std::sync::mpsc::TrySendError;
 
+#[derive(Clone, Copy)]
+pub(super) enum LockOutput {
+    Win32(GuestPtr<D3DLOCKED_RECT>),
+    Win64(adv_abi::guest::GuestPtr64<u8>),
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LockedRect64 {
+    Pitch: i32,
+    _pad0: u32,
+    pBits: u64,
+}
+
+impl LockOutput {
+    pub(super) fn writable(self, env: &Env<'_>) -> bool {
+        match self {
+            Self::Win32(out) => {
+                adv_abi::guest::check_range(env.cpu, out.addr(), 8, Prot::WRITE).is_ok()
+            }
+            Self::Win64(out) => crate::win64::caller_memory(env.ext).is_some_and(|space| {
+                space
+                    .borrow()
+                    .check(out.addr(), 16, adv_cpu::amd64::Access::Write)
+                    .is_ok()
+            }),
+        }
+    }
+
+    pub(super) fn publish(
+        self,
+        env: &mut Env<'_>,
+        this: u32,
+        level: Option<u32>,
+        value: D3DLOCKED_RECT,
+    ) -> Result<(), u32> {
+        match self {
+            Self::Win32(out) => out.write(env.cpu, value).map_err(|_| INVALID),
+            Self::Win64(out) => {
+                let Some(loan) = surface_loan(env, this, level) else {
+                    return Err(INVALID);
+                };
+                if crate::win64::lend(env, loan).is_err() {
+                    if let Some(space) = crate::win64::caller_memory(env.ext) {
+                        let _ = space.borrow_mut().write(out.addr(), &[0u8; 16]);
+                    }
+                    return Err(OUT_OF_MEMORY);
+                }
+                let record = LockedRect64 {
+                    Pitch: value.Pitch,
+                    _pad0: 0,
+                    pBits: crate::win64::mapped(env, value.pBits),
+                };
+                let written = crate::win64::caller_memory(env.ext).is_some_and(|space| {
+                    space
+                        .borrow_mut()
+                        .write(out.addr(), bytemuck::bytes_of(&record))
+                        .is_ok()
+                });
+                if !written {
+                    let _ = crate::win64::reclaim(env, loan.at, loan.length);
+                    return Err(INVALID);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(super) fn surface_loan(
+    env: &Env<'_>,
+    this: u32,
+    level: Option<u32>,
+) -> Option<crate::win64::Loan> {
+    let (resource, level) = match resources::container_level(env, this) {
+        Some((container, level)) => (resources::resource(env, container)?, Some(level)),
+        None => (resources::resource(env, this)?, level),
+    };
+    if dc::leased(env, resource) {
+        return None;
+    }
+    let texture = resource.kind == Kind::Texture;
+    let (lock, desc, offset) = match level {
+        Some(level) if texture => {
+            let level = resource.public_levels().get(level as usize)?;
+            (level.lock, level.desc, level.offset)
+        }
+        None if !texture => (resource.lock, resource.desc, 0),
+        _ => return None,
+    };
+    let lock = lock.filter(|lock| lock.ready)?;
+    let area = lock.rectangle;
+    let pitch = format::pitch(desc.Format, desc.Width)?;
+    let start = format::offset(desc.Format, pitch, area.x, area.y)?;
+    Some(crate::win64::Loan {
+        owner: resource.storage,
+        at: resource.storage + offset + start,
+        length: format::span(desc.Format, pitch, area.w, area.h)?,
+        read: lock.flags & 0x2000 == 0,
+        written: lock.flags & 0x10 == 0,
+    })
+}
+
 pub(super) struct PendingTransfer {
     context: u32,
     event: u32,
@@ -26,7 +130,7 @@ pub(super) struct PendingTransfer {
     ticket: Option<Readback>,
     job: Option<Task>,
     result: Option<u32>,
-    lock_output: Option<GuestPtr<D3DLOCKED_RECT>>,
+    lock_output: Option<LockOutput>,
     /// GetRenderTargetData into a plain surface returned before the copy
     /// finished. CPU readers of the destination settle it first.
     detached: bool,
@@ -49,24 +153,19 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-#[win32(d3d9,name="IDirect3DDevice9::CreateOffscreenPlainSurface",level=implement)]
-pub(super) fn create_offscreen(
+pub(super) fn create_offscreen_op(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
+    this: u32,
     width: u32,
     height: u32,
     format: u32,
     pool: i32,
-    output: GuestPtr<u32>,
-    shared: GuestPtr<u32>,
-) -> Outcome {
-    if output.write(env.cpu, 0).is_err() {
-        return Outcome::Return(INVALID);
+    shared: bool,
+) -> Result<(u32, Id, Option<Target>), u32> {
+    if device(env, this).is_none() {
+        return Err(INVALID);
     }
-    if device(env, this.addr()).is_none() {
-        return Outcome::Return(INVALID);
-    }
-    if !matches!(pool, 0 | 2 | 3) || !format::cpu_surface(format) || !shared.is_null() {
+    if !matches!(pool, 0 | 2 | 3) || !format::cpu_surface(format) || shared {
         let reason = if !format::cpu_surface(format) {
             "pixel format is unsupported (supported: 21/22/23/26/28; DEFAULT: 21/22/23/26)"
         } else {
@@ -77,15 +176,11 @@ pub(super) fn create_offscreen(
             "IDirect3DDevice9::CreateOffscreenPlainSurface",
             &format!("{reason}: format={format}, pool={pool}"),
         );
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     }
     let Some(length) = format::length(format, width, height) else {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     };
-    // DEFAULT plain surfaces have one BGRA8 GPU image owned by this Resource.
-    // Its guest storage is a reusable lock mapping in the declared format,
-    // converted at lock/unlock.
-    // SYSTEMMEM/SCRATCH remain CPU storage without a parallel GPU copy.
     let (surface, initial_target) = if pool == 0 {
         let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
             adv_abi::warn_unavailable(
@@ -93,7 +188,7 @@ pub(super) fn create_offscreen(
                 "IDirect3DDevice9::CreateOffscreenPlainSurface",
                 "DEFAULT offscreen surface requires the shared GPU backend",
             );
-            return Outcome::Return(UNAVAILABLE);
+            return Err(UNAVAILABLE);
         };
         let Some(storage) = format::storage(gpu, format, format::Usage::Plain) else {
             adv_abi::warn_unavailable(
@@ -101,16 +196,21 @@ pub(super) fn create_offscreen(
                 "IDirect3DDevice9::CreateOffscreenPlainSurface",
                 &format!("DEFAULT offscreen GPU surface format={format} is unavailable"),
             );
-            return Outcome::Return(UNAVAILABLE);
+            return Err(UNAVAILABLE);
         };
         let target = match storage.allocate(gpu, width, height, 1) {
             Ok(target) => target,
-            Err(error) => return gpu_error(error),
+            Err(error) => {
+                return Err(match gpu_error(error) {
+                    Outcome::Return(code) => code,
+                    _ => DEVICE_LOST,
+                });
+            }
         };
         let provider = env.ext.get::<State>().provider;
         match (provider.insert)(env.ext, target.clone()) {
             Ok(surface) => (Some(surface), Some(target)),
-            Err(_) => return Outcome::Return(OUT_OF_MEMORY),
+            Err(_) => return Err(OUT_OF_MEMORY),
         }
     } else {
         (None, None)
@@ -120,10 +220,10 @@ pub(super) fn create_offscreen(
             let provider = env.ext.get::<State>().provider;
             let _ = (provider.remove)(env.ext, env.cpu, surface);
         }
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.sys.objects, this.into())
         .unwrap();
     let Some((pointer, _)) = resources::make(
         env,
@@ -157,7 +257,35 @@ pub(super) fn create_offscreen(
             auto_filter: 2,
         },
     ) else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
+    };
+    Ok((pointer, owner, initial_target))
+}
+#[win32(d3d9,name="IDirect3DDevice9::CreateOffscreenPlainSurface",level=implement)]
+pub(super) fn create_offscreen(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    width: u32,
+    height: u32,
+    format: u32,
+    pool: i32,
+    output: GuestPtr<u32>,
+    shared: GuestPtr<u32>,
+) -> Outcome {
+    if output.write(env.cpu, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let (pointer, owner, initial_target) = match create_offscreen_op(
+        env,
+        this.addr(),
+        width,
+        height,
+        format,
+        pool,
+        !shared.is_null(),
+    ) {
+        Ok(created) => created,
+        Err(code) => return Outcome::Return(code),
     };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
@@ -185,31 +313,53 @@ pub(super) fn lock_internal(
     rect: GuestPtr<RECT>,
     flags: u32,
 ) -> Outcome {
-    if let Some(outcome) = settle(env, this.addr(), move |env| {
-        lock_internal(env, this, output, rect, flags)
+    let rect = if rect.is_null() {
+        None
+    } else {
+        match rect.read(env.cpu) {
+            Ok(rect) => Some(rect),
+            Err(_) => return Outcome::Return(INVALID),
+        }
+    };
+    lock_op(
+        env,
+        this.addr(),
+        LockOutput::Win32(output),
+        rect,
+        flags,
+        true,
+    )
+}
+pub(super) fn lock_op(
+    env: &mut Env<'_>,
+    this: u32,
+    output: LockOutput,
+    rect: Option<RECT>,
+    flags: u32,
+    internal: bool,
+) -> Outcome {
+    if !internal && resources::resource(env, this).is_some_and(|r| dc::leased(env, r)) {
+        return Outcome::Return(INVALID);
+    }
+    if let Some(outcome) = settle(env, this, move |env| {
+        lock_op(env, this, output, rect, flags, internal)
     }) {
         return outcome;
     }
-    if let Some((container, level)) = resources::container_level(env, this.addr()) {
-        return resources::texture_lock(env, GuestPtr::new(container), level, output, rect, flags);
+    if let Some((container, level)) = resources::container_level(env, this) {
+        return resources::texture_lock_op(env, container, level, output, rect, flags);
     }
-    let Some(r) = resources::resource(env, this.addr()) else {
+    let Some(r) = resources::resource(env, this) else {
         return Outcome::Return(INVALID);
     };
-    let back_buffer = lockable_back_buffer(env, this.addr(), r);
+    let back_buffer = lockable_back_buffer(env, this, r);
     let offscreen_synced = default_offscreen(r) && r.storage != 0 && r.offscreen_shadow.is_some();
     let gpu_lock = back_buffer || r.lockable || (default_offscreen(r) && !offscreen_synced);
-    // D3DLOCK_DISCARD is ignored on non-dynamic surfaces, matching Texture::LockRect.
     let flags = if r.desc.Usage & 0x200 == 0 {
         flags & !0x2000
     } else {
         flags
     };
-    // DONOTWAIT needs a genuinely nonblocking readiness protocol. Until that
-    // exists it is rejected, never silently turned into a Machine wait.
-    // D3DLOCK_READONLY (0x10), D3DLOCK_NOSYSLOCK (0x800), and
-    // D3DLOCK_NO_DIRTY_UPDATE (0x8000) are valid on all lockable surfaces,
-    // matching IDirect3DTexture9::LockRect.
     let allowed_flags = 0x10 | 0x800 | 0x8000;
     if r.kind != Kind::Surface || r.lock.is_some() || flags & !allowed_flags != 0 {
         return Outcome::Return(INVALID);
@@ -217,15 +367,15 @@ pub(super) fn lock_internal(
     if !gpu_lock && !offscreen_synced && (r.desc.Pool < 2 || r.storage == 0) {
         return Outcome::Return(INVALID);
     }
-    let rectangle = match lock_rectangle(env, r.desc.Width, r.desc.Height, rect) {
+    let rectangle = match lock_rectangle_value(r.desc.Width, r.desc.Height, rect) {
         Ok(rectangle) => rectangle,
         Err(error) => return Outcome::Return(error),
     };
-    if adv_abi::guest::check_range(env.cpu, output.addr(), 8, Prot::WRITE).is_err() {
+    if !output.writable(env) {
         return Outcome::Return(INVALID);
     }
     let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.sys.objects, this.into())
         .unwrap();
     let selected = Lock {
         rectangle,
@@ -236,10 +386,11 @@ pub(super) fn lock_internal(
         let owner = r.device;
         let storage = r.storage;
         let value = locked_rect(r, rectangle);
-        if output.write(env.cpu, value).is_err() {
-            return Outcome::Return(INVALID);
-        }
         set_lock(env, id, Some(selected));
+        if let Err(code) = output.publish(env, this, None, value) {
+            set_lock(env, id, None);
+            return Outcome::Return(code);
+        }
         if flags & 0x10 == 0 {
             recording::invalidate_readback_destination(env, owner, storage);
         }
@@ -261,7 +412,7 @@ pub(super) fn lock_internal(
     let storage = r.storage;
     if recording::has_work(env, owner) {
         return recording::barrier(env, owner, recording::Reason::Lock, move |env| {
-            lock_internal(env, this, output, rect, flags)
+            lock_op(env, this, output, rect, flags, internal)
         });
     }
     let Some(CpuReadback { image, regions }) =
@@ -269,8 +420,6 @@ pub(super) fn lock_internal(
     else {
         return Outcome::Return(INVALID);
     };
-    // This is explicit guest staging owned by the same Resource, allocated on
-    // the first CPU lock and reused. Creation/Present never read GPU pixels.
     let storage = if storage == 0 {
         let Some(storage) = alloc(env, length) else {
             return Outcome::Return(OUT_OF_MEMORY);
@@ -669,21 +818,15 @@ pub(super) fn lockable_back_buffer(env: &Env<'_>, pointer: u32, r: &Resource) ->
         None => false,
     }
 }
-fn lock_rectangle(
-    env: &Env<'_>,
-    width: u32,
-    height: u32,
-    rect: GuestPtr<RECT>,
-) -> Result<Rect, u32> {
-    if rect.is_null() {
+fn lock_rectangle_value(width: u32, height: u32, rect: Option<RECT>) -> Result<Rect, u32> {
+    let Some(rect) = rect else {
         return Ok(Rect {
             x: 0,
             y: 0,
             w: width,
             h: height,
         });
-    }
-    let rect = rect.read(env.cpu).map_err(|_| INVALID)?;
+    };
     if rect.left < 0
         || rect.top < 0
         || rect.right <= rect.left
@@ -723,7 +866,7 @@ fn set_lock(env: &mut Env<'_>, resource: Id, lock: Option<Lock>) {
     }
 }
 #[win32(d3d9,name="IDirect3DSurface9::UnlockRect",level=implement)]
-fn unlock(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
+pub(super) fn unlock(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
     if resources::resource(env, this.addr()).is_some_and(|r| dc::leased(env, r)) {
         return Outcome::Return(INVALID);
     }
@@ -1281,12 +1424,7 @@ fn start(env: &mut Env<'_>, mut transfer: PendingTransfer, detach: bool) -> Outc
         },
     )
 }
-fn publish_lock(
-    env: &mut Env<'_>,
-    resource: Id,
-    output: GuestPtr<D3DLOCKED_RECT>,
-    result: u32,
-) -> u32 {
+fn publish_lock(env: &mut Env<'_>, resource: Id, output: LockOutput, result: u32) -> u32 {
     if result != 0 {
         return result;
     }
@@ -1296,10 +1434,8 @@ fn publish_lock(
     let Some(lock) = r.lock else {
         return INVALID;
     };
+    let pointer = r.pointer;
     let value = locked_rect(r, lock.rectangle);
-    if output.write(env.cpu, value).is_err() {
-        return INVALID;
-    }
     set_lock(
         env,
         resource,
@@ -1308,6 +1444,10 @@ fn publish_lock(
             ..lock
         }),
     );
+    if let Err(code) = output.publish(env, pointer, None, value) {
+        set_lock(env, resource, None);
+        return code;
+    }
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(false);
     0

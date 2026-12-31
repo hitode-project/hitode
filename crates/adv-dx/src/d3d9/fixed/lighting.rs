@@ -12,16 +12,12 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-#[win32(d3d9,name="IDirect3DDevice9::SetLight",level=implement)]
-pub(super) fn set_light(
+pub(in crate::d3d9) fn set_light_val(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
+    this: u32,
     index: u32,
-    light: GuestPtr<[u32; 26]>,
+    value: [u32; 26],
 ) -> u32 {
-    let Ok(value) = light.read(env.cpu) else {
-        return INVALID;
-    };
     let value = match state_map::light(value) {
         Ok(value) => value,
         Err(code) => {
@@ -35,7 +31,19 @@ pub(super) fn set_light(
             return code;
         }
     };
-    super::update_fixed(env, this.addr(), Ok(Setting::Light(index, value)))
+    super::update_fixed(env, this, Ok(Setting::Light(index, value)))
+}
+#[win32(d3d9,name="IDirect3DDevice9::SetLight",level=implement)]
+pub(super) fn set_light(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    index: u32,
+    light: GuestPtr<[u32; 26]>,
+) -> u32 {
+    let Ok(value) = light.read(env.cpu) else {
+        return INVALID;
+    };
+    set_light_val(env, this.addr(), index, value)
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetLight",level=implement)]
 pub(super) fn get_light(
@@ -52,7 +60,12 @@ pub(super) fn get_light(
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9,name="IDirect3DDevice9::LightEnable",level=implement)]
-pub(super) fn light_enable(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, enable: i32) -> u32 {
+pub(in crate::d3d9) fn light_enable(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    index: u32,
+    enable: i32,
+) -> u32 {
     super::update_fixed(
         env,
         this.addr(),
@@ -75,6 +88,9 @@ pub(super) fn get_light_enable(
     let value = if enabled { 128 } else { 0 };
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
+pub(in crate::d3d9) fn set_material_val(env: &mut Env<'_>, this: u32, value: [f32; 17]) -> u32 {
+    super::update_fixed(env, this, Ok(Setting::Material(state_map::material(value))))
+}
 #[win32(d3d9,name="IDirect3DDevice9::SetMaterial",level=implement)]
 pub(super) fn set_material(
     env: &mut Env<'_>,
@@ -84,11 +100,7 @@ pub(super) fn set_material(
     let Ok(value) = material.read(env.cpu) else {
         return INVALID;
     };
-    super::update_fixed(
-        env,
-        this.addr(),
-        Ok(Setting::Material(state_map::material(value))),
-    )
+    set_material_val(env, this.addr(), value)
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetMaterial",level=implement)]
 pub(super) fn get_material(

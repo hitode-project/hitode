@@ -383,7 +383,7 @@ pub(in crate::d3d9) fn transform_slot(kind: i32) -> Option<Transform> {
 pub(super) use core_fixed::defaults::default_light;
 pub(super) use core_fixed::material;
 
-pub(super) fn material_words(material: Material) -> [f32; 17] {
+pub(in crate::d3d9) fn material_words(material: Material) -> [f32; 17] {
     let mut words = [material.power; 17];
     words[..16].copy_from_slice(material.colors.as_flattened());
     words

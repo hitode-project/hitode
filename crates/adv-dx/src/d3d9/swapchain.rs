@@ -254,23 +254,30 @@ pub(super) fn ensure_implicit(env: &mut Env<'_>, owner: Id) -> Option<u32> {
     }
     Some(pointer)
 }
+pub(super) fn get_op(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, u32> {
+    if device(env, this).is_none() || index != 0 {
+        return Err(INVALID);
+    }
+    let owner = com(env)
+        .identity::<Payload>(&env.sys.objects, this.into())
+        .unwrap();
+    let Some(pointer) = ensure_implicit(env, owner) else {
+        return Err(OUT_OF_MEMORY);
+    };
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 #[win32(d3d9, name = "IDirect3DDevice9::GetSwapChain", level = implement)]
 fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    if device(env, this.addr()).is_none() || index != 0 {
-        return INVALID;
-    }
-    let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
-        .unwrap();
-    let Some(pointer) = ensure_implicit(env, owner) else {
-        return OUT_OF_MEMORY;
+    let pointer = match get_op(env, this.addr(), index) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -286,17 +293,13 @@ pub(super) fn additional(
 ) -> u32 {
     additional_from(env, this, d3d8::Presentation::Nine(parameters), output)
 }
-pub(super) fn additional_from(
+pub(super) fn additional_core(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    parameters: d3d8::Presentation,
-    output: GuestPtr<u32>,
-) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some((device_id, d)) = device_with_id(env, this.addr()) else {
-        return INVALID;
+    this: u32,
+    input: D3DPRESENT_PARAMETERS,
+) -> Result<(u32, D3DPRESENT_PARAMETERS), u32> {
+    let Some((device_id, d)) = device_with_id(env, this) else {
+        return Err(INVALID);
     };
     let extended = d.extended;
     let focus = if d.creation.focus() != 0 {
@@ -304,11 +307,8 @@ pub(super) fn additional_from(
     } else {
         d.chain.parameters.hDeviceWindow
     };
-    let Ok(input) = parameters.read(env.cpu) else {
-        return INVALID;
-    };
-    if !parameters.writable(env.cpu) || input.Windowed == 0 {
-        return INVALID;
+    if input.Windowed == 0 {
+        return Err(INVALID);
     }
     let normalized = match normalize(env, input, focus, None, extended) {
         Ok(p) => p,
@@ -322,7 +322,6 @@ pub(super) fn additional_from(
                     &reason,
                 );
             }
-            // A window without a client area cannot supply the missing size.
             let window = match input.hDeviceWindow {
                 0 => focus,
                 window => window,
@@ -333,9 +332,9 @@ pub(super) fn additional_from(
                 && (provider.window)(env.ext, &env.sys.objects, window, None)
                     .is_some_and(|(width, height)| width == 0 || height == 0)
             {
-                return E_INVALIDARG;
+                return Err(E_INVALIDARG);
             }
-            return e;
+            return Err(e);
         }
     };
     let target = match env.ext.get::<State>().gpu.as_ref() {
@@ -350,13 +349,13 @@ pub(super) fn additional_from(
                 "IDirect3DDevice9::CreateAdditionalSwapChain",
                 "GPU backend is not installed",
             );
-            return UNAVAILABLE;
+            return Err(UNAVAILABLE);
         }
     };
     let target = match target {
         Ok(t) => t,
-        Err(Error::Invalid(_)) => return INVALID,
-        Err(_) => return DEVICE_LOST,
+        Err(Error::Invalid(_)) => return Err(INVALID),
+        Err(_) => return Err(DEVICE_LOST),
     };
     let provider = env.ext.get::<State>().provider;
     let surface = match (provider.insert)(
@@ -364,14 +363,14 @@ pub(super) fn additional_from(
         target.with_alpha_mode(format::alpha_mode(normalized.BackBufferFormat)),
     ) {
         Ok(s) => s,
-        Err(_) => return OUT_OF_MEMORY,
+        Err(_) => return Err(OUT_OF_MEMORY),
     };
     if com(env)
         .add_ref_identity(&mut env.sys.objects, device_id)
         .is_none()
     {
         let _ = (provider.remove)(env.ext, env.cpu, surface);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
     let chain = AdditionalSwapChain {
         device: device_id,
@@ -393,7 +392,7 @@ pub(super) fn additional_from(
             super::destroy(env, dead);
         }
         let _ = (provider.remove)(env.ext, env.cpu, surface);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     if extended {
         assert!(register_base(env, chain_id, IID_SWAP_CHAIN_EX, pointer));
@@ -408,7 +407,7 @@ pub(super) fn additional_from(
     ) else {
         let _ = (provider.remove)(env.ext, env.cpu, surface);
         release(env, pointer);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     let extra_back_buffers = match resources::extra_swap_chain_back_buffers(
         env,
@@ -422,7 +421,7 @@ pub(super) fn additional_from(
                 super::destroy(env, dead);
             }
             release(env, pointer);
-            return error;
+            return Err(error);
         }
     };
     if let Some(chain) = chain_mut(env, device_id, SwapTarget::Additional(chain_id)) {
@@ -432,6 +431,30 @@ pub(super) fn additional_from(
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
         d.additional.push(chain_id);
     }
+    Ok((pointer, normalized))
+}
+pub(super) fn additional_from(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    parameters: d3d8::Presentation,
+    output: GuestPtr<u32>,
+) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    if device_with_id(env, this.addr()).is_none() {
+        return INVALID;
+    }
+    let Ok(input) = parameters.read(env.cpu) else {
+        return INVALID;
+    };
+    if !parameters.writable(env.cpu) {
+        return INVALID;
+    }
+    let (pointer, normalized) = match additional_core(env, this.addr(), input) {
+        Ok(created) => created,
+        Err(code) => return code,
+    };
     if parameters.write(env.cpu, normalized).is_err() || output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;

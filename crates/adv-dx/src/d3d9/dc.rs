@@ -14,6 +14,38 @@ enum Phase {
     Releasing,
 }
 #[derive(Clone, Copy)]
+pub(super) enum DcOutput {
+    Win32(GuestPtr<u32>),
+    Win64(adv_abi::guest::GuestPtr64<adv_abi::guest::Handle64>),
+}
+
+impl DcOutput {
+    fn writable(self, env: &Env<'_>) -> bool {
+        match self {
+            Self::Win32(out) => {
+                adv_abi::guest::check_range(env.cpu, out.addr(), 4, Prot::WRITE).is_ok()
+            }
+            Self::Win64(out) => crate::win64::caller_memory(env.ext).is_some_and(|space| {
+                space
+                    .borrow()
+                    .check(out.addr(), 8, adv_cpu::amd64::Access::Write)
+                    .is_ok()
+            }),
+        }
+    }
+
+    fn write(self, env: &mut Env<'_>, dc: u32) -> bool {
+        match self {
+            Self::Win32(out) => out.write(env.cpu, dc).is_ok(),
+            Self::Win64(out) => crate::win64::caller_memory(env.ext).is_some_and(|space| {
+                out.write(&mut space.borrow_mut(), crate::win64::wide_handle(dc))
+                    .is_ok()
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Lease {
     context: u32,
     pointer: u32,
@@ -23,7 +55,7 @@ pub(super) struct Lease {
     width: u32,
     height: u32,
     scratch: u32,
-    output: GuestPtr<u32>,
+    output: DcOutput,
     dc: u32,
     phase: Phase,
 }
@@ -40,15 +72,18 @@ pub(super) fn leased(env: &Env<'_>, r: &Resource) -> bool {
 
 #[win32(d3d9, name = "IDirect3DSurface9::GetDC", level = implement)]
 fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> Outcome {
+    get_op(env, this, DcOutput::Win32(output))
+}
+pub(super) fn get_op(env: &mut Env<'_>, this: GuestPtr<()>, output: DcOutput) -> Outcome {
     if let Some(r) = resources::resource(env, this.addr()) {
         let owner = r.device;
         if recording::has_work(env, owner) {
             return recording::barrier(env, owner, recording::Reason::Dc, move |env| {
-                get(env, this, output)
+                get_op(env, this, output)
             });
         }
     }
-    if adv_abi::guest::check_range(env.cpu, output.addr(), 4, Prot::WRITE).is_err() {
+    if !output.writable(env) {
         return Outcome::Return(INVALID);
     }
     let Some(r) = resources::resource(env, this.addr()).filter(|r| r.kind == Kind::Surface) else {
@@ -141,7 +176,7 @@ fn acquired(env: &mut Env<'_>, owner: Id, outcome: Outcome) -> Outcome {
     }
 }
 fn publish(env: &mut Env<'_>, lease: Lease) -> Outcome {
-    if adv_abi::guest::check_range(env.cpu, lease.output.addr(), 4, Prot::WRITE).is_err() {
+    if !lease.output.writable(env) {
         return failed_acquire(env, lease.owner, INVALID);
     }
     let Ok(locked) = GuestPtr::<D3DLOCKED_RECT>::new(lease.scratch).read(env.cpu) else {
@@ -179,18 +214,23 @@ fn publish(env: &mut Env<'_>, lease: Lease) -> Outcome {
                     return failed_acquire(env, lease.owner, OUT_OF_MEMORY);
                 }
             };
-            let selected = env
-                .ext
+            env.ext
                 .get_mut::<State>()
                 .dcs
                 .iter_mut()
                 .find(|l| l.owner == lease.owner)
-                .unwrap();
-            selected.dc = dc;
-            if lease.output.write(env.cpu, dc).is_err() {
+                .unwrap()
+                .dc = dc;
+            if !lease.output.write(env, dc) {
                 return failed_acquire(env, lease.owner, INVALID);
             }
-            selected.phase = Phase::Active;
+            env.ext
+                .get_mut::<State>()
+                .dcs
+                .iter_mut()
+                .find(|l| l.owner == lease.owner)
+                .unwrap()
+                .phase = Phase::Active;
             Outcome::Return(0)
         }),
     )
@@ -200,7 +240,7 @@ fn failed_acquire(env: &mut Env<'_>, owner: Id, error: u32) -> Outcome {
 }
 
 #[win32(d3d9, name = "IDirect3DSurface9::ReleaseDC", level = implement)]
-fn release(env: &mut Env<'_>, this: GuestPtr<()>, dc: Handle) -> Outcome {
+pub(super) fn release(env: &mut Env<'_>, this: GuestPtr<()>, dc: Handle) -> Outcome {
     let Some(lease) = env
         .ext
         .get::<State>()

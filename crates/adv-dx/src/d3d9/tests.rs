@@ -81,6 +81,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         provider,
         pending: Vec::new(),
         private_releases: Vec::new(),
+        private_releases64: Vec::new(),
         transfers: Vec::new(),
         dcs: Vec::new(),
         sender: None,

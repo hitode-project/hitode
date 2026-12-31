@@ -1,18 +1,117 @@
-//! Microsoft x64 entries for drawing, presenting and device state.
+//! Microsoft x64 entries for Direct3D 9 exports and COM interfaces.
 //!
 //! They run the full handlers the Win32 entries run, or what those do once they
-//! have read their arguments. [`direct::win64`] answers most calls first, and
-//! whatever it stops for finishes here, so every body there has an entry.
+//! have read their arguments. [`direct::win64`] answers hot device and state-block
+//! calls first, and whatever it stops for finishes here, so every body there has
+//! an entry.
 use super::presentation::{Argument, region_length};
 use super::shaders::{ConstantKind, stateblocks};
 use super::*;
 use crate::fixed::Setting;
 use crate::shader::Stage;
-use crate::win64::{Call, Interface, bridge, entries, handle};
+use crate::win64::{Call, Entry, Interface, bridge, entries, handle, in_storage, wide_handle};
 use adv_abi::GuestReturn;
+use adv_abi::com::Iid;
 use adv_abi::guest::{GuestPtr64, Handle64};
-use adv_abi::types::{D3DSURFACE_DESC, D3DVIEWPORT9};
+use adv_abi::types::{
+    D3DDEVICE_CREATION_PARAMETERS, D3DDISPLAYMODE, D3DDISPLAYMODEEX, D3DPRESENT_PARAMETERS,
+    D3DSURFACE_DESC, D3DVIEWPORT9,
+};
 use adv_cpu::amd64::Access as Reach;
+
+mod device;
+mod objects;
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+struct PresentParameters64 {
+    BackBufferWidth: u32,
+    BackBufferHeight: u32,
+    BackBufferFormat: u32,
+    BackBufferCount: u32,
+    MultiSampleType: i32,
+    MultiSampleQuality: u32,
+    SwapEffect: i32,
+    _pad0: u32,
+    hDeviceWindow: Handle64,
+    Windowed: i32,
+    EnableAutoDepthStencil: i32,
+    AutoDepthStencilFormat: u32,
+    Flags: u32,
+    FullScreen_RefreshRateInHz: u32,
+    PresentationInterval: u32,
+}
+const _: () = assert!(size_of::<PresentParameters64>() == 64);
+const _: () = assert!(std::mem::offset_of!(PresentParameters64, hDeviceWindow) == 32);
+const _: () = assert!(std::mem::offset_of!(PresentParameters64, Windowed) == 40);
+
+impl PresentParameters64 {
+    fn into_nine(self) -> D3DPRESENT_PARAMETERS {
+        D3DPRESENT_PARAMETERS {
+            BackBufferWidth: self.BackBufferWidth,
+            BackBufferHeight: self.BackBufferHeight,
+            BackBufferFormat: self.BackBufferFormat,
+            BackBufferCount: self.BackBufferCount,
+            MultiSampleType: self.MultiSampleType,
+            MultiSampleQuality: self.MultiSampleQuality,
+            SwapEffect: self.SwapEffect,
+            hDeviceWindow: handle(self.hDeviceWindow),
+            Windowed: self.Windowed,
+            EnableAutoDepthStencil: self.EnableAutoDepthStencil,
+            AutoDepthStencilFormat: self.AutoDepthStencilFormat,
+            Flags: self.Flags,
+            FullScreen_RefreshRateInHz: self.FullScreen_RefreshRateInHz,
+            PresentationInterval: self.PresentationInterval,
+        }
+    }
+
+    fn from_nine(nine: D3DPRESENT_PARAMETERS) -> Self {
+        Self {
+            BackBufferWidth: nine.BackBufferWidth,
+            BackBufferHeight: nine.BackBufferHeight,
+            BackBufferFormat: nine.BackBufferFormat,
+            BackBufferCount: nine.BackBufferCount,
+            MultiSampleType: nine.MultiSampleType,
+            MultiSampleQuality: nine.MultiSampleQuality,
+            SwapEffect: nine.SwapEffect,
+            _pad0: 0,
+            hDeviceWindow: wide_handle(nine.hDeviceWindow),
+            Windowed: nine.Windowed,
+            EnableAutoDepthStencil: nine.EnableAutoDepthStencil,
+            AutoDepthStencilFormat: nine.AutoDepthStencilFormat,
+            Flags: nine.Flags,
+            FullScreen_RefreshRateInHz: nine.FullScreen_RefreshRateInHz,
+            PresentationInterval: nine.PresentationInterval,
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+struct CreationParameters64 {
+    AdapterOrdinal: u32,
+    DeviceType: i32,
+    hFocusWindow: Handle64,
+    BehaviorFlags: u32,
+    _pad0: u32,
+}
+const _: () = assert!(size_of::<CreationParameters64>() == 24);
+const _: () = assert!(std::mem::offset_of!(CreationParameters64, hFocusWindow) == 8);
+const _: () = assert!(std::mem::offset_of!(CreationParameters64, BehaviorFlags) == 16);
+
+impl CreationParameters64 {
+    fn from_nine(nine: D3DDEVICE_CREATION_PARAMETERS) -> Self {
+        Self {
+            AdapterOrdinal: nine.AdapterOrdinal,
+            DeviceType: nine.DeviceType,
+            hFocusWindow: wide_handle(nine.hFocusWindow),
+            BehaviorFlags: nine.BehaviorFlags,
+            _pad0: 0,
+        }
+    }
+}
 
 /// An entry that passes its values to a full handler.
 macro_rules! forward {
@@ -22,11 +121,144 @@ macro_rules! forward {
             (this, $($argument,)*): (Interface, $($type,)*),
         ) -> Outcome {
             // Draws and flushes may read buffers and levels the caller has locked.
-            bridge::beside_storage(call, |env| {
+            let outcome = bridge::beside_storage(call, |env| {
                 $handler(env, key(this), $($argument.value()),*).into_outcome()
-            })
+            });
+            finish_private_releases64(call, outcome)
         }
     )+};
+}
+
+fn finish_private_releases64(call: &mut Call<'_>, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Call {
+            target,
+            args,
+            then,
+            stack,
+            unwindable,
+        } => Outcome::Call {
+            target,
+            args,
+            stack,
+            unwindable,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                crate::win64::with_call(env, move |call| finish_private_releases64(call, outcome))
+            }),
+        },
+        Outcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                crate::win64::with_call(env, move |call| finish_private_releases64(call, outcome))
+            }),
+        },
+        Outcome::Defer { then } => Outcome::defer(move |env| {
+            let outcome = then(env);
+            crate::win64::with_call(env, move |call| finish_private_releases64(call, outcome))
+        }),
+        outcome => {
+            while let Some(pointer) = call.env().ext.get_mut::<State>().private_releases64.pop() {
+                if let Ok(header) = call.read(GuestPtr64::<adv_abi::com::Header64>::new(pointer))
+                    && let Some(slot) = header.vtable.offset(2)
+                    && let Ok(code) = call.read(slot)
+                {
+                    return call.enter_guest_at(code, None, &[pointer], move |call, _| {
+                        finish_private_releases64(call, outcome)
+                    });
+                }
+            }
+            outcome
+        }
+    }
+}
+
+fn write_interface(call: &mut Call<'_>, out: GuestPtr64<u64>, pointer: u32) -> Outcome {
+    if call.write(out, u64::from(pointer)).is_err() {
+        release(&mut call.env(), pointer);
+        return Outcome::Return(INVALID);
+    }
+    Outcome::Return(0)
+}
+
+fn write_display_mode_ex(
+    call: &mut Call<'_>,
+    out: GuestPtr64<D3DDISPLAYMODEEX>,
+    rotation: GuestPtr64<u32>,
+    display: D3DDISPLAYMODE,
+) -> Outcome {
+    if out.is_null() {
+        return if rotation.is_null() {
+            Outcome::Return(INVALID)
+        } else {
+            Outcome::Return(call.write(rotation, 1u32).map_or(INVALID, |()| 0))
+        };
+    }
+    let size = size_of::<D3DDISPLAYMODEEX>() as u32;
+    if call.read(out.cast::<u32>()).ok() != Some(size)
+        || (!rotation.is_null() && call.check(rotation, Reach::Write).is_err())
+    {
+        return Outcome::Return(INVALID);
+    }
+    let mode = D3DDISPLAYMODEEX {
+        Size: size,
+        Width: display.Width,
+        Height: display.Height,
+        RefreshRate: display.RefreshRate,
+        Format: display.Format,
+        ScanLineOrdering: 1,
+    };
+    if call.write(out, mode).is_err()
+        || (!rotation.is_null() && call.write(rotation, 1u32).is_err())
+    {
+        return Outcome::Return(INVALID);
+    }
+    Outcome::Return(0)
+}
+
+fn query_interface(
+    call: &mut Call<'_>,
+    (this, iid, out): (Interface, GuestPtr64<Iid>, GuestPtr64<u64>),
+) -> Outcome {
+    if call.write(out, 0u64).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let Ok(iid) = call.read(iid) else {
+        return Outcome::Return(INVALID);
+    };
+    let pointer = match query_iid(&mut call.env(), this.0, iid) {
+        Ok(pointer) => pointer,
+        Err(code) => return Outcome::Return(code),
+    };
+    write_interface(call, out, pointer)
+}
+
+fn add_ref_entry(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+    Outcome::Return(add_ref(&mut call.env(), this.0).unwrap_or(0))
+}
+
+fn release_entry(call: &mut Call<'_>, (this,): (Interface,)) -> Outcome {
+    let outcome = in_storage(call, |env| release_op(env, this.0));
+    finish_private_releases64(call, outcome)
+}
+
+pub(crate) fn lookup(name: &str) -> Option<Entry> {
+    hot_table::lookup(name)
+        .or_else(|| device::lookup(name))
+        .or_else(|| objects::lookup(name))
+}
+
+#[cfg(test)]
+pub(super) fn all_method_tables() -> Vec<&'static [&'static str]> {
+    let mut tables = vec![hot_table::METHODS, device::METHODS, device::EXTRA_METHODS];
+    tables.extend(objects::method_tables());
+    tables
 }
 
 fn key(interface: Interface) -> GuestPtr<()> {
@@ -56,68 +288,71 @@ macro_rules! plain {
 }
 plain!(i32 u32 f32);
 
-entries!(pub(crate) fn lookup {
-    "IDirect3DDevice9" {
-        SetRenderState => set_render,
-        SetTextureStageState => set_stage,
-        SetSamplerState => set_sampler,
-        SetFVF => set_fvf,
-        SetVertexShader => set_vertex_shader,
-        SetPixelShader => set_pixel_shader,
-        SetVertexDeclaration => set_declaration,
-        SetStreamSource => set_stream,
-        SetStreamSourceFreq => set_stream_freq,
-        SetIndices => set_indices,
-        SetTexture => set_texture,
-        SetNPatchMode => set_npatch,
-        SetRenderTarget => set_target,
-        SetDepthStencilSurface => set_depth,
-        BeginScene => begin_scene,
-        EndScene => end_scene,
-        DrawPrimitive => draw,
-        DrawIndexedPrimitive => draw_indexed,
-        Present => present,
-        GetRenderState => get_render,
-        GetTextureStageState => get_stage,
-        GetSamplerState => get_sampler,
-        GetFVF => get_fvf,
-        GetStreamSourceFreq => get_stream_freq,
-        SetViewport => set_viewport,
-        GetViewport => get_viewport,
-        SetScissorRect => set_scissor,
-        GetScissorRect => get_scissor,
-        SetTransform => set_transform,
-        GetTransform => get_transform,
-        MultiplyTransform => multiply_transform,
-        SetClipPlane => set_clip_plane,
-        GetClipPlane => get_clip_plane,
-        SetVertexShaderConstantF => set_constants(Stage::Vertex, ConstantKind::Float),
-        GetVertexShaderConstantF => get_constants(Stage::Vertex, ConstantKind::Float),
-        SetVertexShaderConstantI => set_constants(Stage::Vertex, ConstantKind::Integer),
-        GetVertexShaderConstantI => get_constants(Stage::Vertex, ConstantKind::Integer),
-        SetVertexShaderConstantB => set_constants(Stage::Vertex, ConstantKind::Boolean),
-        GetVertexShaderConstantB => get_constants(Stage::Vertex, ConstantKind::Boolean),
-        SetPixelShaderConstantF => set_constants(Stage::Pixel, ConstantKind::Float),
-        GetPixelShaderConstantF => get_constants(Stage::Pixel, ConstantKind::Float),
-        SetPixelShaderConstantI => set_constants(Stage::Pixel, ConstantKind::Integer),
-        GetPixelShaderConstantI => get_constants(Stage::Pixel, ConstantKind::Integer),
-        SetPixelShaderConstantB => set_constants(Stage::Pixel, ConstantKind::Boolean),
-        GetPixelShaderConstantB => get_constants(Stage::Pixel, ConstantKind::Boolean),
-    }
-    "IDirect3DStateBlock9" {
-        Capture => capture,
-        Apply => apply,
-    }
-    "IDirect3DTexture9" {
-        GetLevelDesc => get_level_desc,
-    }
-    "IDirect3DDevice9Ex" {
-        PresentEx => present_ex,
-    }
-    "IDirect3DSwapChain9" {
-        Present => present_chain,
-    }
-});
+mod hot_table {
+    use super::*;
+    entries!(pub(super) fn lookup {
+        "IDirect3DDevice9" {
+            SetRenderState => set_render,
+            SetTextureStageState => set_stage,
+            SetSamplerState => set_sampler,
+            SetFVF => set_fvf,
+            SetVertexShader => set_vertex_shader,
+            SetPixelShader => set_pixel_shader,
+            SetVertexDeclaration => set_declaration,
+            SetStreamSource => set_stream,
+            SetStreamSourceFreq => set_stream_freq,
+            SetIndices => set_indices,
+            SetTexture => set_texture,
+            SetNPatchMode => set_npatch,
+            SetRenderTarget => set_target,
+            SetDepthStencilSurface => set_depth,
+            BeginScene => begin_scene,
+            EndScene => end_scene,
+            DrawPrimitive => draw,
+            DrawIndexedPrimitive => draw_indexed,
+            Present => present,
+            GetRenderState => get_render,
+            GetTextureStageState => get_stage,
+            GetSamplerState => get_sampler,
+            GetFVF => get_fvf,
+            GetStreamSourceFreq => get_stream_freq,
+            SetViewport => set_viewport,
+            GetViewport => get_viewport,
+            SetScissorRect => set_scissor,
+            GetScissorRect => get_scissor,
+            SetTransform => set_transform,
+            GetTransform => get_transform,
+            MultiplyTransform => multiply_transform,
+            SetClipPlane => set_clip_plane,
+            GetClipPlane => get_clip_plane,
+            SetVertexShaderConstantF => set_constants(Stage::Vertex, ConstantKind::Float),
+            GetVertexShaderConstantF => get_constants(Stage::Vertex, ConstantKind::Float),
+            SetVertexShaderConstantI => set_constants(Stage::Vertex, ConstantKind::Integer),
+            GetVertexShaderConstantI => get_constants(Stage::Vertex, ConstantKind::Integer),
+            SetVertexShaderConstantB => set_constants(Stage::Vertex, ConstantKind::Boolean),
+            GetVertexShaderConstantB => get_constants(Stage::Vertex, ConstantKind::Boolean),
+            SetPixelShaderConstantF => set_constants(Stage::Pixel, ConstantKind::Float),
+            GetPixelShaderConstantF => get_constants(Stage::Pixel, ConstantKind::Float),
+            SetPixelShaderConstantI => set_constants(Stage::Pixel, ConstantKind::Integer),
+            GetPixelShaderConstantI => get_constants(Stage::Pixel, ConstantKind::Integer),
+            SetPixelShaderConstantB => set_constants(Stage::Pixel, ConstantKind::Boolean),
+            GetPixelShaderConstantB => get_constants(Stage::Pixel, ConstantKind::Boolean),
+        }
+        "IDirect3DStateBlock9" {
+            Capture => capture,
+            Apply => apply,
+        }
+        "IDirect3DTexture9" {
+            GetLevelDesc => get_level_desc,
+        }
+        "IDirect3DDevice9Ex" {
+            PresentEx => present_ex,
+        }
+        "IDirect3DSwapChain9" {
+            Present => present_chain,
+        }
+    });
+}
 
 forward! {
     set_render = fixed::set_render, (state: i32, value: u32);
@@ -394,7 +629,7 @@ fn present_device(
         Ok(regions) => {
             let window = Handle(handle(window));
             // Showing the window may take pixels GDI drew in the caller's memory.
-            bridge::with_storage(call, |env| {
+            in_storage(call, |env| {
                 present_with_flags(env, key(this), regions, window, flags)
             })
         }
@@ -449,16 +684,13 @@ fn present_chain(
     match regions(call, (source, destination, dirty)) {
         Ok(regions) => {
             let window = Handle(handle(window));
-            bridge::with_storage(call, |env| {
+            in_storage(call, |env| {
                 swapchain::present_regions(env, key(this), regions, window, flags)
             })
         }
         Err(code) => Outcome::Return(code),
     }
 }
-
-mod bridged;
-pub(crate) use bridged::WIN64;
 
 #[cfg(test)]
 mod tests;

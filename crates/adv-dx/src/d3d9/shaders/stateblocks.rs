@@ -539,13 +539,12 @@ fn mask(env: &Env<'_>, device: Id, kind: i32) -> Option<(Mask, Members)> {
         },
     ))
 }
-fn make(
+fn make_op(
     env: &mut Env<'_>,
     device: Id,
     snapshot: Snapshot,
-    output: GuestPtr<u32>,
     fingerprints: [u128; 15],
-) -> u32 {
+) -> Result<u32, u32> {
     let Some(hot_device) = com(env)
         .get_identity(&env.sys.objects, device)
         .and_then(|p| match p {
@@ -554,14 +553,14 @@ fn make(
         })
     else {
         release_snapshot(env, snapshot);
-        return INVALID;
+        return Err(INVALID);
     };
     if com(env)
         .add_ref_identity(&mut env.sys.objects, device)
         .is_none()
     {
         release_snapshot(env, snapshot);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
     let retained = snapshot.identities();
     let hot = Rc::new(std::cell::RefCell::new(HotStateBlock {
@@ -585,7 +584,7 @@ fn make(
             release_binding(env, Some(id));
         }
         let _ = com(env).release_identity(&mut env.sys.objects, device);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     if let Some(Payload::StateBlock(b)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         b.pointer = pointer;
@@ -595,11 +594,24 @@ fn make(
         .shared
         .borrow_mut()
         .register_state_block(pointer, hot);
-    if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
-        return INVALID;
+    Ok(pointer)
+}
+pub(in crate::d3d9) fn create_op(env: &mut Env<'_>, this: u32, kind: i32) -> Result<u32, u32> {
+    let Some(id) = device_id(env, this) else {
+        return Err(INVALID);
+    };
+    if device(env, this).unwrap().recording.is_some() {
+        return Err(INVALID);
     }
-    0
+    let Some(mask) = mask(env, id, kind) else {
+        return Err(INVALID);
+    };
+    let snapshot = Snapshot::current(env, id, mask).unwrap();
+    if !retain_snapshot(env, &snapshot) {
+        return Err(OUT_OF_MEMORY);
+    }
+    let fingerprints = device(env, this).unwrap().hot.borrow().fingerprints();
+    make_op(env, id, snapshot, fingerprints)
 }
 #[win32(d3d9,name="IDirect3DDevice9::CreateStateBlock",level=implement)]
 pub(in crate::d3d9) fn create(
@@ -611,25 +623,15 @@ pub(in crate::d3d9) fn create(
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(id) = device_id(env, this.addr()) else {
-        return INVALID;
+    let pointer = match create_op(env, this.addr(), kind) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    if device(env, this.addr()).unwrap().recording.is_some() {
+    if output.write(env.cpu, pointer).is_err() {
+        release(env, pointer);
         return INVALID;
     }
-    let Some(mask) = mask(env, id, kind) else {
-        return INVALID;
-    };
-    let snapshot = Snapshot::current(env, id, mask).unwrap();
-    if !retain_snapshot(env, &snapshot) {
-        return OUT_OF_MEMORY;
-    }
-    let fingerprints = device(env, this.addr())
-        .unwrap()
-        .hot
-        .borrow()
-        .fingerprints();
-    make(env, id, snapshot, output, fingerprints)
+    0
 }
 #[win32(d3d9,name="IDirect3DDevice9::BeginStateBlock",level=state)]
 pub(in crate::d3d9) fn begin(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
@@ -647,38 +649,56 @@ pub(in crate::d3d9) fn begin(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     d.hot.borrow_mut().recording = true;
     0
 }
+pub(in crate::d3d9) fn end_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(id) = device_id(env, this) else {
+        return Err(INVALID);
+    };
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+        return Err(INVALID);
+    };
+    let Some(snapshot) = d.recording.take() else {
+        return Err(INVALID);
+    };
+    d.hot.borrow_mut().recording = false;
+    make_op(env, id, snapshot, [u128::MAX; 15])
+}
 #[win32(d3d9,name="IDirect3DDevice9::EndStateBlock",level=implement)]
 pub(in crate::d3d9) fn end(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(id) = device_id(env, this.addr()) else {
-        return INVALID;
+    let pointer = match end_op(env, this.addr()) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+    if output.write(env.cpu, pointer).is_err() {
+        release(env, pointer);
         return INVALID;
+    }
+    0
+}
+pub(in crate::d3d9) fn block_device_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(b) = block(env, this) else {
+        return Err(INVALID);
     };
-    let Some(snapshot) = d.recording.take() else {
-        return INVALID;
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, b.device) else {
+        return Err(INVALID);
     };
-    d.hot.borrow_mut().recording = false;
-    make(env, id, snapshot, output, [u128::MAX; 15])
+    let pointer = d.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
 }
 #[win32(d3d9,name="IDirect3DStateBlock9::GetDevice",level=implement)]
 fn block_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(b) = block(env, this.addr()) else {
-        return INVALID;
+    let pointer = match block_device_op(env, this.addr()) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, b.device) else {
-        return INVALID;
-    };
-    let pointer = d.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;

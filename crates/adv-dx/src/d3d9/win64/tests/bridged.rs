@@ -550,3 +550,253 @@ fn vertices_too_far_apart_never_lead_to_interfaces() {
     assert_eq!(drawn, 0);
     assert_eq!(device_call(&mut guest, device, "EndScene", args![]), 0);
 }
+
+// spec: GFX-CAP-1, GFX-RES-1
+#[test]
+fn native_d3d9_exports_factory_device_and_query_entries_match_win32() {
+    use adv_abi::types::{
+        D3DADAPTER_IDENTIFIER9, D3DCAPS9, D3DDISPLAYMODE, D3DDISPLAYMODEEX, D3DDISPLAYMODEFILTER,
+    };
+
+    let f = fixture();
+    let device = u64::from(f.device);
+    let mut guest = Guest::new(f.m);
+
+    assert_eq!(guest.call(DLL, "DebugSetMute", args![]), 0);
+
+    // Direct3DCreate9 & IDirect3D9 queries.
+    assert_eq!(guest.call64(DLL, "Direct3DCreate9", args![1u32]), 0);
+    let factory = guest.call64(DLL, "Direct3DCreate9", args![32u32]);
+    assert_ne!(factory, 0);
+    guest.check_interface(factory);
+    let fc = |guest: &mut Guest, name: &str, arguments: &[Arg]| {
+        guest.method(factory, slot("IDirect3D9", name), arguments)
+    };
+    assert_eq!(fc(&mut guest, "GetAdapterCount", args![]), 1);
+    assert_eq!(
+        fc(&mut guest, "GetAdapterIdentifier", args![0u32, 0u32, OUT]),
+        0
+    );
+    let ident = guest.get::<D3DADAPTER_IDENTIFIER9>(OUT);
+    assert_eq!({ ident.DriverVersion }, 1);
+    let count = fc(&mut guest, "GetAdapterModeCount", args![0u32, 22u32]);
+    assert!(count >= 1);
+    assert_eq!(
+        fc(
+            &mut guest,
+            "EnumAdapterModes",
+            args![0u32, 22u32, 0u32, OUT]
+        ),
+        0
+    );
+    let mode = guest.get::<D3DDISPLAYMODE>(OUT);
+    assert_eq!(mode.Format, 22);
+    assert_eq!(fc(&mut guest, "GetAdapterDisplayMode", args![0u32, OUT]), 0);
+    assert_eq!(
+        fc(
+            &mut guest,
+            "CheckDeviceType",
+            args![0u32, 1i32, 22u32, 21u32, 1i32]
+        ),
+        0
+    );
+    assert_eq!(
+        fc(
+            &mut guest,
+            "CheckDeviceFormat",
+            args![0u32, 1i32, 22u32, 0u32, 3i32, 21u32]
+        ),
+        0
+    );
+    guest.put(OUT, 0u32);
+    assert_eq!(
+        fc(
+            &mut guest,
+            "CheckDeviceMultiSampleType",
+            args![0u32, 1i32, 21u32, 1i32, 0i32, OUT]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u32>(OUT), 1);
+    assert_eq!(
+        fc(
+            &mut guest,
+            "CheckDepthStencilMatch",
+            args![0u32, 1i32, 22u32, 21u32, 75u32]
+        ),
+        0
+    );
+    assert_eq!(
+        fc(
+            &mut guest,
+            "CheckDeviceFormatConversion",
+            args![0u32, 1i32, 21u32, 21u32]
+        ),
+        0
+    );
+    assert_eq!(fc(&mut guest, "GetDeviceCaps", args![0u32, 1i32, OUT]), 0);
+    assert_eq!(guest.get::<D3DCAPS9>(OUT).DeviceType, 1);
+    assert_eq!(
+        guest.call64(DLL, "IDirect3D9::GetAdapterMonitor", args![factory, 0u32]),
+        0x0001_0001
+    );
+    assert_eq!(guest.method(factory, 2, args![]), 0);
+
+    // Direct3DCreate9Ex & IDirect3D9Ex methods.
+    guest.put(OUT, JUNK);
+    assert_eq!(guest.call(DLL, "Direct3DCreate9Ex", args![32u32, OUT]), 0);
+    let factory_ex = guest.get::<u64>(OUT);
+    guest.check_interface(factory_ex);
+    let filter = D3DDISPLAYMODEFILTER {
+        Size: size_of::<D3DDISPLAYMODEFILTER>() as u32,
+        Format: 22,
+        ScanLineOrdering: 1,
+    };
+    guest.put(RECORD, filter);
+    assert!(
+        guest.method(
+            factory_ex,
+            slot("IDirect3D9Ex", "GetAdapterModeCountEx"),
+            args![0u32, RECORD]
+        ) >= 1
+    );
+    guest.put(
+        OUT,
+        D3DDISPLAYMODEEX {
+            Size: size_of::<D3DDISPLAYMODEEX>() as u32,
+            ..D3DDISPLAYMODEEX::default()
+        },
+    );
+    assert_eq!(
+        guest.method(
+            factory_ex,
+            slot("IDirect3D9Ex", "GetAdapterDisplayModeEx"),
+            args![0u32, OUT, DATA]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u32>(DATA), 1);
+    assert_eq!(
+        guest.method(
+            factory_ex,
+            slot("IDirect3D9Ex", "GetAdapterLUID"),
+            args![0u32, OUT]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u64>(OUT), 1);
+    assert_eq!(guest.method(factory_ex, 2, args![]), 0);
+
+    // Device Clear, lighting/material, clip status, palette, query, and Ex stubs.
+    assert_eq!(
+        device_call(
+            &mut guest,
+            device,
+            "Clear",
+            args![0u32, 0u64, 1u32, 0xff11_2233u32, 1.0f32, 0u32]
+        ),
+        0
+    );
+    guest.put(RECORD, [1.0f32; 17]);
+    assert_eq!(
+        device_call(&mut guest, device, "SetMaterial", args![RECORD]),
+        0
+    );
+    assert_eq!(
+        device_call(&mut guest, device, "GetMaterial", args![OUT]),
+        0
+    );
+    assert_eq!(guest.get::<[f32; 17]>(OUT), [1.0; 17]);
+    let mut light = [0u32; 26];
+    light[0] = 3; // directional
+    guest.put(RECORD, light);
+    assert_eq!(
+        device_call(&mut guest, device, "SetLight", args![0u32, RECORD]),
+        0
+    );
+    assert_eq!(
+        device_call(&mut guest, device, "LightEnable", args![0u32, 1i32]),
+        0
+    );
+    assert_eq!(
+        device_call(&mut guest, device, "GetLightEnable", args![0u32, OUT]),
+        0
+    );
+    assert_eq!(guest.get::<i32>(OUT), 128);
+    guest.put(RECORD, [7u32, 9]);
+    assert_eq!(
+        device_call(&mut guest, device, "SetClipStatus", args![RECORD]),
+        0
+    );
+    assert_eq!(
+        device_call(&mut guest, device, "GetClipStatus", args![OUT]),
+        0
+    );
+    assert_eq!(guest.get::<[u32; 2]>(OUT), [7, 9]);
+
+    // Query roundtrip (event query).
+    assert_eq!(
+        device_call(&mut guest, device, "CreateQuery", args![8i32, OUT]),
+        0
+    );
+    let query = guest.get::<u64>(OUT);
+    assert_eq!(
+        guest.method(query, slot("IDirect3DQuery9", "GetType"), args![]),
+        8
+    );
+    assert_eq!(
+        guest.method(query, slot("IDirect3DQuery9", "GetDataSize"), args![]),
+        4
+    );
+    assert_eq!(
+        guest.method(query, slot("IDirect3DQuery9", "Issue"), args![1u32]),
+        0
+    );
+    guest.put(OUT, 0u32);
+    assert_eq!(
+        guest.method(
+            query,
+            slot("IDirect3DQuery9", "GetData"),
+            args![OUT, 4u32, 1u32]
+        ),
+        0
+    );
+    assert_eq!(guest.get::<u32>(OUT), 1);
+    assert_eq!(guest.method(query, 2, args![]), 0);
+
+    // Unimplemented Ex stubs return UNAVAILABLE cleanly.
+    for stub in [
+        "IDirect3DDevice9Ex::SetConvolutionMonoKernel",
+        "IDirect3DDevice9Ex::ComposeRects",
+        "IDirect3DDevice9Ex::GetGPUThreadPriority",
+        "IDirect3DDevice9Ex::SetGPUThreadPriority",
+        "IDirect3DDevice9Ex::CheckResourceResidency",
+        "IDirect3DSwapChain9Ex::GetPresentStats",
+    ] {
+        assert_eq!(guest.call(DLL, stub, args![device]), UNAVAILABLE, "{stub}");
+    }
+
+    // Releasing a resource with 64-bit IUnknown private data releases the private interface.
+    let s = surface(&mut guest, device);
+    let interface = REGION;
+    let vtable = GuestPtr64::new(interface + 0x20);
+    let counter = GuestPtr64::default();
+    guest.put(interface, Header64 { vtable, counter });
+    guest.put(interface + 0x20, [CALLBACK, CALLBACK + 1, CALLBACK + 2]);
+    let set = args![s, DATA, interface, 8u32, 1u32];
+    assert!(
+        guest
+            .outcome(DLL, "IDirect3DSurface9::SetPrivateData", set)
+            .is_none()
+    );
+    assert_eq!(guest.entered_code().0, CALLBACK + 1);
+    assert_eq!(guest.answer(2), Some(0));
+    assert!(
+        guest
+            .outcome(DLL, "IDirect3DSurface9::Release", args![s])
+            .is_none()
+    );
+    let (code, given) = guest.entered_code();
+    assert_eq!((code, given[0]), (CALLBACK + 2, interface));
+    assert_eq!(guest.answer(1), Some(0));
+}

@@ -44,10 +44,6 @@ fn read_rect(env: &Env<'_>, pointer: GuestPtr<RECT>) -> Result<Option<RECT>, u32
     pointer.read(env.cpu).map(Some).map_err(|_| INVALID)
 }
 
-fn rectangle(env: &Env<'_>, pointer: GuestPtr<RECT>, width: u32, height: u32) -> Result<Rect, u32> {
-    bounded(read_rect(env, pointer)?, width, height)
-}
-
 /// The rectangle inside a surface of this size, or the whole surface.
 fn bounded(value: Option<RECT>, width: u32, height: u32) -> Result<Rect, u32> {
     let value = value.unwrap_or(RECT {
@@ -276,6 +272,28 @@ pub(super) fn update_surface(
     destination: GuestPtr<()>,
     destination_point: GuestPtr<POINT>,
 ) -> Outcome {
+    let from = match read_rect(env, source_rect) {
+        Ok(rect) => rect,
+        Err(code) => return Outcome::Return(code),
+    };
+    let point = if destination_point.is_null() {
+        None
+    } else {
+        match destination_point.read(env.cpu) {
+            Ok(point) => Some(point),
+            Err(_) => return Outcome::Return(INVALID),
+        }
+    };
+    update_surface_values(env, this, source, from, destination, point)
+}
+pub(super) fn update_surface_values(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    source: GuestPtr<()>,
+    source_rect: Option<RECT>,
+    destination: GuestPtr<()>,
+    destination_point: Option<POINT>,
+) -> Outcome {
     dirty::flush_if_container(env, destination.addr(), move |env| {
         update_surface_body(
             env,
@@ -291,9 +309,9 @@ fn update_surface_body(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,
-    source_rect: GuestPtr<RECT>,
+    source_rect: Option<RECT>,
     destination: GuestPtr<()>,
-    destination_point: GuestPtr<POINT>,
+    destination_point: Option<POINT>,
 ) -> Outcome {
     let prepared = (|| {
         let owner = com(env)
@@ -318,12 +336,8 @@ fn update_surface_body(
         {
             return Err(INVALID);
         }
-        let from = rectangle(env, source_rect, src.desc.Width, src.desc.Height)?;
-        let point = if destination_point.is_null() {
-            POINT { x: 0, y: 0 }
-        } else {
-            destination_point.read(env.cpu).map_err(|_| INVALID)?
-        };
+        let from = bounded(source_rect, src.desc.Width, src.desc.Height)?;
+        let point = destination_point.unwrap_or(POINT { x: 0, y: 0 });
         if point.x < 0
             || point.y < 0
             || (point.x as u32)

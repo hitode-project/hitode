@@ -393,7 +393,7 @@ fn readonly_rect_publication_uses_full_pitch_and_unlock_retains_one_staging_allo
     };
     for _ in 0..3 {
         set_lock(&mut env, id, Some(pending(rectangle, 0x10)));
-        assert_eq!(publish_lock(&mut env, id, output, 0), 0);
+        assert_eq!(publish_lock(&mut env, id, LockOutput::Win32(output), 0), 0);
         let value = output.read(env.cpu).unwrap();
         assert_eq!((value.Pitch, value.pBits), (32, storage + 40));
         assert!(
@@ -452,7 +452,10 @@ fn delayed_output_protection_and_cancel_clear_lock_without_changing_public_count
     );
     assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
     env.cpu.protect(page + 4096, 4096, Prot::READ).unwrap();
-    assert_eq!(publish_lock(&mut env, id, output, 0), INVALID);
+    assert_eq!(
+        publish_lock(&mut env, id, LockOutput::Win32(output), 0),
+        INVALID
+    );
     assert_eq!(env.cpu.read_u32(output.addr()).unwrap(), 123);
     release_transfer(&mut env, event, id, owner, true);
     assert!(resources::resource(&env, pointer).unwrap().lock.is_none());

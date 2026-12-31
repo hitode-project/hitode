@@ -58,7 +58,7 @@ pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Opti
 pub(super) fn end(element: &[u8; 8]) -> bool {
     element[..2] == [0xff, 0]
 }
-fn valid(element: &[u8; 8]) -> bool {
+pub(super) fn valid(element: &[u8; 8]) -> bool {
     let stream = u16::from_le_bytes([element[0], element[1]]);
     let offset = u16::from_le_bytes([element[2], element[3]]);
     // Stream, offset alignment, D3DDECLTYPE, D3DDECLMETHOD and D3DDECLUSAGE.
@@ -178,6 +178,43 @@ pub(super) fn describe(env: &Env<'_>, id: Id) -> String {
         .collect();
     format!("[{}]", elements.join(" "))
 }
+pub(super) fn create_elements(
+    env: &mut Env<'_>,
+    this: u32,
+    elements: Vec<[u8; 8]>,
+) -> Result<u32, u32> {
+    let Some(device) = com(env)
+        .identity::<Payload>(&env.sys.objects, this.into())
+        .filter(|_| super::device(env, this).is_some())
+    else {
+        return Err(INVALID);
+    };
+    if com(env)
+        .add_ref_identity(&mut env.sys.objects, device)
+        .is_none()
+    {
+        return Err(OUT_OF_MEMORY);
+    }
+    super::programmable::warmup::declaration(env, this, &elements);
+    let payload = Declaration {
+        pointer: 0,
+        device,
+        elements,
+    };
+    let Some((pointer, id)) = object(
+        env,
+        "IDirect3DVertexDeclaration9",
+        IID_DECLARATION,
+        Payload::Declaration(payload),
+    ) else {
+        let _ = com(env).release_identity(&mut env.sys.objects, device);
+        return Err(OUT_OF_MEMORY);
+    };
+    if let Some(Payload::Declaration(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+        d.pointer = pointer;
+    }
+    Ok(pointer)
+}
 #[win32(d3d9,name="IDirect3DDevice9::CreateVertexDeclaration",level=implement)]
 pub(super) fn create(
     env: &mut Env<'_>,
@@ -188,13 +225,7 @@ pub(super) fn create(
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(device) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
-        .filter(|_| super::device(env, this.addr()).is_some())
-    else {
-        return INVALID;
-    };
-    if input.is_null() {
+    if super::device(env, this.addr()).is_none() || input.is_null() {
         return INVALID;
     }
     let mut elements = Vec::new();
@@ -215,51 +246,38 @@ pub(super) fn create(
             return INVALID;
         }
     }
-    if com(env)
-        .add_ref_identity(&mut env.sys.objects, device)
-        .is_none()
-    {
-        return OUT_OF_MEMORY;
-    }
-    super::programmable::warmup::declaration(env, this.addr(), &elements);
-    let payload = Declaration {
-        pointer: 0,
-        device,
-        elements,
+    let pointer = match create_elements(env, this.addr(), elements) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some((pointer, id)) = object(
-        env,
-        "IDirect3DVertexDeclaration9",
-        IID_DECLARATION,
-        Payload::Declaration(payload),
-    ) else {
-        let _ = com(env).release_identity(&mut env.sys.objects, device);
-        return OUT_OF_MEMORY;
-    };
-    if let Some(Payload::Declaration(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
-        d.pointer = pointer;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
     }
     0
 }
+pub(super) fn declaration_device_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(d) = declaration(env, this) else {
+        return Err(INVALID);
+    };
+    let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, d.device) else {
+        return Err(INVALID);
+    };
+    let pointer = device.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 #[win32(d3d9,name="IDirect3DVertexDeclaration9::GetDevice",level=implement)]
 fn declaration_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(d) = declaration(env, this.addr()) else {
-        return INVALID;
+    let pointer = match declaration_device_op(env, this.addr()) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, d.device) else {
-        return INVALID;
-    };
-    let pointer = device.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -478,14 +496,9 @@ fn implicit(env: &mut Env<'_>, device: Id, fvf: u32) -> Option<u32> {
     }
     Some(pointer)
 }
-/// The bound declaration, or after SetFVF the device's declaration for it.
-#[win32(d3d9,name="IDirect3DDevice9::GetVertexDeclaration",level=implement)]
-pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some(d) = super::device(env, this.addr()) else {
-        return INVALID;
+pub(super) fn get_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(d) = super::device(env, this) else {
+        return Err(INVALID);
     };
     let (bound, fvf) = {
         let hot = d.hot.borrow();
@@ -496,25 +509,37 @@ pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) 
             let Some(Payload::Declaration(declaration)) =
                 com(env).get_identity(&env.sys.objects, id)
             else {
-                return INVALID;
+                return Err(INVALID);
             };
             declaration.pointer
         }
-        None if fvf == 0 => return 0,
+        None if fvf == 0 => return Ok(0),
         None => {
-            let Some(device) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
-            else {
-                return INVALID;
+            let Some(device) = com(env).identity::<Payload>(&env.sys.objects, this.into()) else {
+                return Err(INVALID);
             };
             let Some(pointer) = implicit(env, device, fvf) else {
-                return OUT_OF_MEMORY;
+                return Err(OUT_OF_MEMORY);
             };
             pointer
         }
     };
     if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+/// The bound declaration, or after SetFVF the device's declaration for it.
+#[win32(d3d9,name="IDirect3DDevice9::GetVertexDeclaration",level=implement)]
+pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match get_op(env, this.addr()) {
+        Ok(0) => return 0,
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;

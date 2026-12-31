@@ -118,6 +118,24 @@ fn ascii<const N: usize>(bytes: &[u8]) -> [i8; N] {
     }
     result
 }
+pub(super) fn identifier_value(
+    env: &Env<'_>,
+    this: u32,
+    adapter: u32,
+    flags: u32,
+) -> Result<D3DADAPTER_IDENTIFIER9, u32> {
+    if !factory(env, this, adapter) || flags & !2 != 0 {
+        return Err(INVALID);
+    }
+    Ok(D3DADAPTER_IDENTIFIER9 {
+        Driver: ascii(b"adv-d3d9"),
+        Description: ascii(b"ADV virtual D3D9 adapter"),
+        DeviceName: ascii(b"\\\\.\\DISPLAY1"),
+        DriverVersion: 1,
+        DeviceIdentifier: [0x66445641, 0x4e87461b, 0x219a38aa, 0x015eda1e],
+        ..D3DADAPTER_IDENTIFIER9::default()
+    })
+}
 #[win32(d3d9,name="IDirect3D9::GetAdapterIdentifier",level=implement)]
 pub(super) fn identifier(
     env: &mut Env<'_>,
@@ -126,26 +144,10 @@ pub(super) fn identifier(
     flags: u32,
     output: GuestPtr<D3DADAPTER_IDENTIFIER9>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) {
-        return INVALID;
+    match identifier_value(env, this.addr(), adapter, flags) {
+        Ok(value) => put(env, output, value),
+        Err(code) => code,
     }
-    if flags & !2 != 0 {
-        return INVALID;
-    }
-    // A stable virtual adapter identity. No host driver credentials or invented
-    // WHQL certification; this implementation is what the guest is querying.
-    put(
-        env,
-        output,
-        D3DADAPTER_IDENTIFIER9 {
-            Driver: ascii(b"adv-d3d9"),
-            Description: ascii(b"ADV virtual D3D9 adapter"),
-            DeviceName: ascii(b"\\\\.\\DISPLAY1"),
-            DriverVersion: 1,
-            DeviceIdentifier: [0x66445641, 0x4e87461b, 0x219a38aa, 0x015eda1e],
-            ..D3DADAPTER_IDENTIFIER9::default()
-        },
-    )
 }
 #[win32(d3d9,name="IDirect3D9::GetAdapterDisplayMode",level=implement)]
 fn display(
@@ -184,11 +186,32 @@ pub(super) fn mode(
     put(env, output, mode)
 }
 #[win32(d3d9, name = "IDirect3D9::GetAdapterMonitor", level = implement)]
-fn adapter_monitor(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32) -> adv_abi::Handle {
+pub(super) fn adapter_monitor(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+) -> adv_abi::Handle {
     if !factory(env, this.addr(), adapter) {
         return adv_abi::Handle(0);
     }
     adv_abi::Handle(env.ext.get::<State>().provider.monitor)
+}
+pub(super) fn device_display_value(
+    env: &Env<'_>,
+    this: u32,
+    swap: u32,
+) -> Result<D3DDISPLAYMODE, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    if swap != 0 {
+        return Err(INVALID);
+    }
+    Ok(if d.extended {
+        mode_value(env)
+    } else {
+        device_mode(env, d.chain.parameters)
+    })
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetDisplayMode",level=implement)]
 pub(super) fn device_display(
@@ -197,21 +220,13 @@ pub(super) fn device_display(
     swap: u32,
     output: GuestPtr<D3DDISPLAYMODE>,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
-    };
-    if swap != 0 {
-        return INVALID;
+    match device_display_value(env, this.addr(), swap) {
+        Ok(mode) => put(env, output, mode),
+        Err(code) => code,
     }
-    let mode = if d.extended {
-        mode_value(env)
-    } else {
-        device_mode(env, d.chain.parameters)
-    };
-    put(env, output, mode)
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
-fn check_type(
+pub(super) fn check_type(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -232,7 +247,7 @@ fn check_type(
 /// D3DOK_NOAUTOGEN: creation succeeds, but the texture gets no sublevels.
 pub(super) const NO_AUTOGEN: u32 = 0x0876_086f;
 #[win32(d3d9,name="IDirect3D9::CheckDeviceFormat",level=implement)]
-fn check_format(
+pub(super) fn check_format(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -296,6 +311,33 @@ fn check_format(
         UNAVAILABLE
     }
 }
+pub(super) fn check_multisample_op(
+    env: &mut Env<'_>,
+    this: u32,
+    adapter: u32,
+    kind: i32,
+    format: u32,
+    samples: i32,
+) -> Result<u32, u32> {
+    if !factory(env, this, adapter) || !(0..=16).contains(&samples) {
+        return Err(INVALID);
+    }
+    if kind != 1 {
+        return Err(0x8876086b);
+    }
+    if !available(env)
+        || !(supports(env, format, format::Usage::RenderTarget) || depth::format(format).is_some())
+        || samples != 0
+    {
+        adv_abi::record_probe_rejection(
+            env,
+            "d3d9.dll!IDirect3D9::CheckDeviceMultiSampleType",
+            &format!("fmt={format} samples={samples}"),
+        );
+        return Err(UNAVAILABLE);
+    }
+    Ok(1)
+}
 #[win32(d3d9,name="IDirect3D9::CheckDeviceMultiSampleType",level=implement)]
 pub(super) fn check_multisample(
     env: &mut Env<'_>,
@@ -307,31 +349,19 @@ pub(super) fn check_multisample(
     samples: i32,
     quality: GuestPtr<u32>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || !(0..=16).contains(&samples) {
-        return INVALID;
-    }
-    if kind != 1 {
-        return 0x8876086b;
-    } // D3DERR_INVALIDDEVICE
-    if !available(env)
-        || !(supports(env, format, format::Usage::RenderTarget) || depth::format(format).is_some())
-        || samples != 0
-    {
-        adv_abi::record_probe_rejection(
-            env,
-            "d3d9.dll!IDirect3D9::CheckDeviceMultiSampleType",
-            &format!("fmt={format} samples={samples}"),
-        );
-        return UNAVAILABLE;
-    }
-    if quality.is_null() {
-        0
-    } else {
-        put(env, quality, 1)
+    match check_multisample_op(env, this.addr(), adapter, kind, format, samples) {
+        Ok(levels) => {
+            if quality.is_null() {
+                0
+            } else {
+                put(env, quality, levels)
+            }
+        }
+        Err(code) => code,
     }
 }
 #[win32(d3d9,name="IDirect3D9::CheckDepthStencilMatch",level=implement)]
-fn check_depth(
+pub(super) fn check_depth(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -353,7 +383,7 @@ fn check_depth(
     }
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceFormatConversion",level=implement)]
-fn check_conversion(
+pub(super) fn check_conversion(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -469,30 +499,28 @@ pub(super) fn factory_caps(
         Err(e) => e,
     }
 }
+pub(super) fn device_caps_value(env: &Env<'_>, this: u32) -> Result<D3DCAPS9, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    let mut c = caps(env)?;
+    if d.creation.software() && c.VertexShaderVersion == 0xfffe_0300 {
+        c.VertexShaderVersion = 0xfffe_0200;
+        c.MaxVertexShader30InstructionSlots = 0;
+        c.VertexTextureFilterCaps = 0;
+        c.VS20Caps.Caps = 0;
+        c.VS20Caps.DynamicFlowControlDepth = 0;
+    }
+    Ok(c)
+}
 #[win32(d3d9,name="IDirect3DDevice9::GetDeviceCaps",level=implement)]
 pub(super) fn device_caps(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     output: GuestPtr<D3DCAPS9>,
 ) -> u32 {
-    if device(env, this.addr()).is_none() {
-        return INVALID;
-    }
-    match caps(env) {
-        Ok(mut c) => {
-            // Software VP has the same bounded 256-register file here. Its
-            // larger SM3 constant space is intentionally not advertised.
-            if device(env, this.addr()).is_some_and(|d| d.creation.software())
-                && c.VertexShaderVersion == 0xfffe_0300
-            {
-                c.VertexShaderVersion = 0xfffe_0200;
-                c.MaxVertexShader30InstructionSlots = 0;
-                c.VertexTextureFilterCaps = 0;
-                c.VS20Caps.Caps = 0;
-                c.VS20Caps.DynamicFlowControlDepth = 0;
-            }
-            put(env, output, c)
-        }
+    match device_caps_value(env, this.addr()) {
+        Ok(c) => put(env, output, c),
         Err(e) => e,
     }
 }

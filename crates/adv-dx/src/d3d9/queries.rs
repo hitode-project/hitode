@@ -56,13 +56,14 @@ unknown!(
     "IDirect3DQuery9::AddRef",
     "IDirect3DQuery9::Release"
 );
-#[win32(d3d9, name = "IDirect3DDevice9::CreateQuery", level = implement)]
-fn create(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, output: GuestPtr<u32>) -> u32 {
-    if !output.is_null() && output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    if device(env, this.addr()).is_none() {
-        return INVALID;
+pub(super) fn create_op(
+    env: &mut Env<'_>,
+    this: u32,
+    kind: i32,
+    want_object: bool,
+) -> Result<u32, u32> {
+    if device(env, this).is_none() {
+        return Err(INVALID);
     }
     if !matches!(kind, 8..=12) {
         adv_abi::warn_unavailable(
@@ -70,19 +71,19 @@ fn create(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, output: GuestPtr<u32
             "IDirect3DDevice9::CreateQuery",
             &format!("unsupported query type {kind}"),
         );
-        return UNAVAILABLE;
+        return Err(UNAVAILABLE);
     }
-    if output.is_null() {
-        return 0;
+    if !want_object {
+        return Ok(0);
     }
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.sys.objects, this.into())
         .unwrap();
     if com(env)
         .add_ref_identity(&mut env.sys.objects, owner)
         .is_none()
     {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
     let Some((pointer, _)) = object(
         env,
@@ -97,13 +98,31 @@ fn create(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, output: GuestPtr<u32
         }),
     ) else {
         let _ = com(env).release_identity(&mut env.sys.objects, owner);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
+    };
+    Ok(pointer)
+}
+#[win32(d3d9, name = "IDirect3DDevice9::CreateQuery", level = implement)]
+fn create(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, output: GuestPtr<u32>) -> u32 {
+    if !output.is_null() && output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match create_op(env, this.addr(), kind, !output.is_null()) {
+        Ok(0) => return 0,
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
     }
     0
+}
+pub(super) fn get_device_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(q) = query_object(env, this) else {
+        return Err(INVALID);
+    };
+    child_device_op(env, q.device)
 }
 #[win32(d3d9, name = "IDirect3DQuery9::GetDevice", level = implement)]
 fn get_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
@@ -113,15 +132,15 @@ fn get_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u
     child_device(env, q.device, output)
 }
 #[win32(d3d9, name = "IDirect3DQuery9::GetType", level = implement)]
-fn get_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
+pub(super) fn get_type(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
     query_object(env, this.addr()).map_or(0, |q| q.kind)
 }
 #[win32(d3d9, name = "IDirect3DQuery9::GetDataSize", level = implement)]
-fn data_size(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+pub(super) fn data_size(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     query_object(env, this.addr()).map_or(0, |q| size(q.kind))
 }
 #[win32(d3d9, name = "IDirect3DQuery9::Issue", level = implement)]
-fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
+pub(super) fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
     let Some(q) = query_object(env, this.addr()) else {
         return INVALID;
     };
@@ -175,6 +194,71 @@ pub(super) fn destroy(env: &mut Env<'_>, q: Query) {
         d.queries.active -= 1;
     }
 }
+pub(super) fn get_data_op(
+    env: &mut Env<'_>,
+    this: u32,
+    bytes: u32,
+    has_output: bool,
+    flags: u32,
+) -> Result<Option<u64>, u32> {
+    let Some(q) = query_object(env, this) else {
+        return Err(INVALID);
+    };
+    let (owner, kind, submission, value, building) =
+        (q.device, q.kind, q.submission, q.value, q.begin.is_some());
+    if flags & !1 != 0 || (bytes != 0 && (bytes != size(kind) || !has_output)) {
+        return Err(INVALID);
+    }
+    if building {
+        return Err(1);
+    }
+    if let Some(submission) = submission {
+        let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+            return Err(INVALID);
+        };
+        if d.gpu_lost || d.needs_reset {
+            return Err(DEVICE_LOST);
+        }
+        if d.queries.submitted < submission {
+            if flags == 0 {
+                return Err(1);
+            }
+            match recording::query_flush(env, owner) {
+                Ok(()) => {}
+                Err(Error::Busy) => return Err(1),
+                Err(error) => {
+                    return Err(match gpu_error(error) {
+                        Outcome::Return(code) => code,
+                        _ => unreachable!(),
+                    });
+                }
+            }
+            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+                unreachable!()
+            };
+            if d.queries.submitted < submission {
+                return Err(1);
+            }
+            if d.gpu_lost {
+                return Err(DEVICE_LOST);
+            }
+        }
+        let Some(gpu) = env.ext.get_mut::<State>().gpu.as_mut() else {
+            return Err(UNAVAILABLE);
+        };
+        match gpu.flush() {
+            Ok(()) => {}
+            Err(Error::Busy) => return Err(1),
+            Err(_) => return Err(DEVICE_LOST),
+        }
+        if let Some(Payload::Query(q)) =
+            com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+        {
+            q.submission = None;
+        }
+    }
+    Ok((bytes != 0).then_some(value))
+}
 #[win32(d3d9, name = "IDirect3DQuery9::GetData", level = implement)]
 fn get_data(
     env: &mut Env<'_>,
@@ -183,72 +267,17 @@ fn get_data(
     bytes: u32,
     flags: u32,
 ) -> u32 {
-    let Some(q) = query_object(env, this.addr()) else {
-        return INVALID;
-    };
-    let (owner, kind, submission, value, building) =
-        (q.device, q.kind, q.submission, q.value, q.begin.is_some());
-    if flags & !1 != 0 || (bytes != 0 && (bytes != size(kind) || output.is_null())) {
-        return INVALID;
-    }
     if bytes != 0
         && adv_abi::guest::check_range(env.cpu, output.addr(), bytes, Prot::WRITE).is_err()
     {
         return INVALID;
     }
-    if building {
-        return 1;
+    match get_data_op(env, this.addr(), bytes, !output.is_null(), flags) {
+        Ok(Some(value)) => env
+            .cpu
+            .write(output.addr(), &value.to_le_bytes()[..bytes as usize])
+            .map_or(INVALID, |()| 0),
+        Ok(None) => 0,
+        Err(code) => code,
     }
-    if let Some(submission) = submission {
-        let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-            return INVALID;
-        };
-        if d.gpu_lost || d.needs_reset {
-            return DEVICE_LOST;
-        }
-        if d.queries.submitted < submission {
-            if flags == 0 {
-                return 1;
-            }
-            match recording::query_flush(env, owner) {
-                Ok(()) => {}
-                Err(Error::Busy) => return 1,
-                Err(error) => {
-                    return match gpu_error(error) {
-                        Outcome::Return(code) => code,
-                        _ => unreachable!(),
-                    };
-                }
-            }
-            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-                unreachable!()
-            };
-            if d.queries.submitted < submission {
-                return 1;
-            }
-            if d.gpu_lost {
-                return DEVICE_LOST;
-            }
-        }
-        // Submit the backend's pending batches without a completion wait.
-        let Some(gpu) = env.ext.get_mut::<State>().gpu.as_mut() else {
-            return UNAVAILABLE;
-        };
-        match gpu.flush() {
-            Ok(()) => {}
-            Err(Error::Busy) => return 1,
-            Err(_) => return DEVICE_LOST,
-        }
-        if let Some(Payload::Query(q)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
-        {
-            q.submission = None;
-        }
-    }
-    if bytes == 0 {
-        return 0;
-    }
-    env.cpu
-        .write(output.addr(), &value.to_le_bytes()[..bytes as usize])
-        .map_or(INVALID, |()| 0)
 }

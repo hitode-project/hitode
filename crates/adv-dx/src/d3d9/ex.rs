@@ -42,19 +42,31 @@ pub(super) fn register(registry: &mut Registry) {
     }
 }
 
+pub(super) fn modes_for(
+    env: &Env<'_>,
+    this: u32,
+    adapter: u32,
+    filter: D3DDISPLAYMODEFILTER,
+) -> Vec<D3DDISPLAYMODE> {
+    if capabilities::factory(env, this, adapter)
+        && filter.Size == size_of::<D3DDISPLAYMODEFILTER>() as u32
+        && filter.Format == 22
+        && matches!(filter.ScanLineOrdering, 0 | 1)
+    {
+        capabilities::adapter_modes(env)
+    } else {
+        Vec::new()
+    }
+}
+
 fn modes(
     env: &Env<'_>,
     this: u32,
     adapter: u32,
     filter: GuestPtr<D3DDISPLAYMODEFILTER>,
 ) -> Vec<D3DDISPLAYMODE> {
-    if capabilities::factory(env, this, adapter)
-        && let Ok(filter) = filter.read(env.cpu)
-        && filter.Size == size_of::<D3DDISPLAYMODEFILTER>() as u32
-        && filter.Format == 22
-        && matches!(filter.ScanLineOrdering, 0 | 1)
-    {
-        capabilities::adapter_modes(env)
+    if let Ok(filter) = filter.read(env.cpu) {
+        modes_for(env, this, adapter, filter)
     } else {
         Vec::new()
     }
@@ -161,18 +173,15 @@ pub(super) fn device_display(
     write_mode(env, output, rotation, capabilities::mode_value(env))
 }
 
-fn valid_mode(
+pub(super) fn valid_mode_values(
     env: &Env<'_>,
-    parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
-    mode: GuestPtr<D3DDISPLAYMODEEX>,
+    p: D3DPRESENT_PARAMETERS,
+    mode: Option<D3DDISPLAYMODEEX>,
 ) -> bool {
-    let Ok(p) = parameters.read(env.cpu) else {
-        return false;
-    };
     if p.Windowed != 0 {
-        return mode.is_null();
+        return mode.is_none();
     }
-    let Ok(display) = mode.read(env.cpu) else {
+    let Some(display) = mode else {
         return false;
     };
     display.Size == size_of::<D3DDISPLAYMODEEX>() as u32
@@ -188,6 +197,25 @@ fn valid_mode(
                     .iter()
                     .all(|&hz| hz == 0 || hz == candidate.RefreshRate)
         })
+}
+
+fn valid_mode(
+    env: &Env<'_>,
+    parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
+    mode: GuestPtr<D3DDISPLAYMODEEX>,
+) -> bool {
+    let Ok(p) = parameters.read(env.cpu) else {
+        return false;
+    };
+    let display = if mode.is_null() {
+        None
+    } else {
+        match mode.read(env.cpu) {
+            Ok(display) => Some(display),
+            Err(_) => return false,
+        }
+    };
+    valid_mode_values(env, p, display)
 }
 
 #[win32(d3d9, name = "IDirect3D9Ex::CreateDeviceEx", level = implement)]
@@ -229,7 +257,7 @@ fn reset_ex(
 }
 
 #[win32(d3d9,name="IDirect3DDevice9Ex::CheckDeviceState",level=implement)]
-fn check_state(env: &mut Env<'_>, this: GuestPtr<()>, window: Handle) -> u32 {
+pub(super) fn check_state(env: &mut Env<'_>, this: GuestPtr<()>, window: Handle) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
@@ -276,7 +304,7 @@ pub(super) fn present_ex(
 }
 
 #[win32(d3d9,name="IDirect3DDevice9Ex::WaitForVBlank",level=implement)]
-fn wait_vblank(env: &mut Env<'_>, this: GuestPtr<()>, swap: u32) -> Outcome {
+pub(super) fn wait_vblank(env: &mut Env<'_>, this: GuestPtr<()>, swap: u32) -> Outcome {
     let Some(d) = device(env, this.addr()).filter(|_| swap == 0) else {
         return Outcome::Return(INVALID);
     };
@@ -296,7 +324,7 @@ fn get_latency(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> 
     capabilities::put(env, output, d.max_latency)
 }
 #[win32(d3d9,name="IDirect3DDevice9Ex::SetMaximumFrameLatency",level=state)]
-fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -> u32 {
+pub(super) fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -> u32 {
     let Some(Payload::Device(d)) = com(env).get_mut(&mut env.sys.objects, this.addr().into())
     else {
         return INVALID;
@@ -309,13 +337,20 @@ fn set_latency(env: &mut Env<'_>, this: GuestPtr<()>, latency: u32) -> u32 {
     0
 }
 
-fn surface_error(env: &mut Env<'_>, output: GuestPtr<u32>, format: u32, usage: u32) -> u32 {
-    // Only the Ex content, sharing and text flags describe extra surface usage.
+pub(super) fn surface_error_code(format: u32, usage: u32) -> u32 {
     const EXTENDED_USAGE: u32 = 0x3800 | 0x0080_0000 | 0x1000_0000;
-    if output.write(env.cpu, 0).is_err() || format == 0 || usage & !EXTENDED_USAGE != 0 {
+    if format == 0 || usage & !EXTENDED_USAGE != 0 {
         INVALID
     } else {
         UNAVAILABLE
+    }
+}
+
+fn surface_error(env: &mut Env<'_>, output: GuestPtr<u32>, format: u32, usage: u32) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        INVALID
+    } else {
+        surface_error_code(format, usage)
     }
 }
 

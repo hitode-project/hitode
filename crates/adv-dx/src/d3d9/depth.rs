@@ -114,6 +114,27 @@ pub(super) fn has_stencil(env: &Env<'_>, this: u32) -> bool {
         .is_some_and(|p| matches!(p, Payload::Resource(r) if r.desc.Format == 75))
 }
 
+pub(super) fn create_op(
+    env: &mut Env<'_>,
+    this: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    samples: i32,
+    quality: u32,
+    shared: bool,
+) -> Result<u32, u32> {
+    if device(env, this).is_none() {
+        return Err(INVALID);
+    }
+    if samples != 0 || quality != 0 || shared {
+        return Err(UNAVAILABLE);
+    }
+    let device = com(env)
+        .identity::<Payload>(&env.sys.objects, this.into())
+        .unwrap();
+    make(env, device, width, height, format, Kind::Surface).map(|(pointer, _)| pointer)
+}
 #[win32(d3d9,name="IDirect3DDevice9::CreateDepthStencilSurface",level=implement)]
 pub(super) fn create(
     env: &mut Env<'_>,
@@ -127,18 +148,21 @@ pub(super) fn create(
     output: GuestPtr<u32>,
     shared: GuestPtr<u32>,
 ) -> u32 {
-    if output.write(env.cpu, 0).is_err() || device(env, this.addr()).is_none() {
+    if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    if samples != 0 || quality != 0 || !shared.is_null() {
-        return UNAVAILABLE;
-    }
-    let device = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
-        .unwrap();
-    let (pointer, _) = match make(env, device, width, height, format, Kind::Surface) {
-        Ok(value) => value,
-        Err(error) => return error,
+    let pointer = match create_op(
+        env,
+        this.addr(),
+        width,
+        height,
+        format,
+        samples,
+        quality,
+        !shared.is_null(),
+    ) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
@@ -201,24 +225,31 @@ pub(super) fn refresh_zbias(env: &Env<'_>, device: Id) {
     };
     d.hot.borrow_mut().zbias_scale = scale;
 }
+pub(super) fn get_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    let Some(id) = d.depth_stencil else {
+        return Err(0x88760866);
+    };
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+        return Err(INVALID);
+    };
+    let pointer = r.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 #[win32(d3d9,name="IDirect3DDevice9::GetDepthStencilSurface",level=implement)]
 pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
+    let pointer = match get_op(env, this.addr()) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(id) = d.depth_stencil else {
-        return 0x88760866;
-    }; // D3DERR_NOTFOUND
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return INVALID;
-    };
-    let pointer = r.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;

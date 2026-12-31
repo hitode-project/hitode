@@ -133,21 +133,19 @@ pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>
     }
 }
 
-#[win32(d3d9,name="IDirect3DDevice9::CreateRenderTarget",level=implement)]
-pub(super) fn create(
+pub(super) fn create_op(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
+    this: u32,
     width: u32,
     height: u32,
     format: u32,
     samples: i32,
     quality: u32,
     lockable: i32,
-    output: GuestPtr<u32>,
-    shared: GuestPtr<u32>,
-) -> Outcome {
-    if output.write(env.cpu, 0).is_err() || device(env, this.addr()).is_none() {
-        return Outcome::Return(INVALID);
+    shared: bool,
+) -> Result<(u32, Id, Target), u32> {
+    if device(env, this).is_none() {
+        return Err(INVALID);
     }
     if width == 0
         || height == 0
@@ -155,28 +153,33 @@ pub(super) fn create(
             .checked_mul(height)
             .is_none_or(|n| n > 16 * 1024 * 1024)
     {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     }
-    if samples != 0 || quality != 0 || !shared.is_null() {
-        return Outcome::Return(UNAVAILABLE);
+    if samples != 0 || quality != 0 || shared {
+        return Err(UNAVAILABLE);
     }
     let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     };
     let Some(storage) = format::storage(gpu, format, format::Usage::RenderTarget) else {
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     };
     let target = match storage.allocate(gpu, width, height, 1) {
         Ok(target) => target,
-        Err(error) => return gpu_error(error),
+        Err(error) => {
+            return Err(match gpu_error(error) {
+                Outcome::Return(code) => code,
+                _ => DEVICE_LOST,
+            });
+        }
     };
     let provider = env.ext.get::<State>().provider;
     let surface = match (provider.insert)(env.ext, target.clone()) {
         Ok(surface) => surface,
-        Err(_) => return Outcome::Return(OUT_OF_MEMORY),
+        Err(_) => return Err(OUT_OF_MEMORY),
     };
     let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.sys.objects, this.into())
         .unwrap();
     let Some((pointer, _)) = resources::make(
         env,
@@ -210,7 +213,40 @@ pub(super) fn create(
             auto_filter: 2,
         },
     ) else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
+    };
+    Ok((pointer, owner, target))
+}
+
+#[win32(d3d9,name="IDirect3DDevice9::CreateRenderTarget",level=implement)]
+pub(super) fn create(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    width: u32,
+    height: u32,
+    format: u32,
+    samples: i32,
+    quality: u32,
+    lockable: i32,
+    output: GuestPtr<u32>,
+    shared: GuestPtr<u32>,
+) -> Outcome {
+    if output.write(env.cpu, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let (pointer, owner, target) = match create_op(
+        env,
+        this.addr(),
+        width,
+        height,
+        format,
+        samples,
+        quality,
+        lockable,
+        !shared.is_null(),
+    ) {
+        Ok(created) => created,
+        Err(code) => return Outcome::Return(code),
     };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
@@ -303,32 +339,40 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     0
 }
 
-#[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
-pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() || index >= 4 {
-        return INVALID;
+pub(super) fn get_op(env: &mut Env<'_>, this: u32, index: u32) -> Result<u32, u32> {
+    if index >= 4 {
+        return Err(INVALID);
     }
     let id = if index == 0 {
-        match current(env, this.addr()) {
-            Ok(id) => id,
-            Err(error) => return error,
-        }
+        current(env, this)?
     } else {
-        let Some(d) = device(env, this.addr()) else {
-            return INVALID;
+        let Some(d) = device(env, this) else {
+            return Err(INVALID);
         };
         match (index, d.secondary_render_target) {
             (1, Some(id)) => id,
-            _ => return resources::NOT_FOUND,
+            _ => return Err(resources::NOT_FOUND),
         }
     };
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return INVALID;
+        return Err(INVALID);
     };
     let pointer = r.pointer;
     if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+
+#[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
+pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match get_op(env, this.addr(), index) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;

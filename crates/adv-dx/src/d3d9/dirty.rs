@@ -61,55 +61,64 @@ fn has_pending(env: &Env<'_>, device: Id) -> bool {
         .is_some_and(|(_, list)| !list.is_empty())
 }
 
-#[win32(d3d9, name = "IDirect3DTexture9::AddDirtyRect", level = implement)]
-fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outcome {
-    let Some(r) = resources::resource(env, this.addr())
+pub(super) fn add_rect(env: &mut Env<'_>, this: u32, rectangle: Option<RECT>) -> u32 {
+    let Some(r) = resources::resource(env, this)
         .filter(|r| r.kind == Kind::Texture && matches!(r.desc.Pool, 1 | 2))
     else {
-        return Outcome::Return(INVALID);
+        return INVALID;
     };
-    let mut region = None;
-    if !rectangle.is_null() {
-        let Ok(rectangle) = rectangle.read(env.cpu) else {
-            return Outcome::Return(INVALID);
-        };
-        if rectangle.left < 0
-            || rectangle.top < 0
-            || rectangle.right <= rectangle.left
-            || rectangle.bottom <= rectangle.top
-            || rectangle.right as u32 > r.desc.Width
-            || rectangle.bottom as u32 > r.desc.Height
-        {
-            return Outcome::Return(INVALID);
+    let region = match rectangle {
+        Some(rectangle) => {
+            if rectangle.left < 0
+                || rectangle.top < 0
+                || rectangle.right <= rectangle.left
+                || rectangle.bottom <= rectangle.top
+                || rectangle.right as u32 > r.desc.Width
+                || rectangle.bottom as u32 > r.desc.Height
+            {
+                return INVALID;
+            }
+            Some(Rect {
+                x: rectangle.left as u32,
+                y: rectangle.top as u32,
+                w: (rectangle.right - rectangle.left) as u32,
+                h: (rectangle.bottom - rectangle.top) as u32,
+            })
         }
-        region = Some(Rect {
-            x: rectangle.left as u32,
-            y: rectangle.top as u32,
-            w: (rectangle.right - rectangle.left) as u32,
-            h: (rectangle.bottom - rectangle.top) as u32,
-        });
-    }
+        None => None,
+    };
     let pool = r.desc.Pool;
     let owner = r.device;
-    let Some(Payload::Resource(r)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr().into())
+    let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
     else {
-        return Outcome::Return(INVALID);
+        return INVALID;
     };
-    // AddDirtyRect names a level-zero region; D3D9 scales it to every level.
     for (index, level) in r.public_levels_mut().iter_mut().enumerate() {
         match region {
             Some(rect) => level.mark_scaled(rect, index as u32),
             None => level.mark_all(),
         }
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.into()) {
         resources::invalidate_hot_texture(env, id);
         if pool < 2 {
             mark_pending(env, owner, id);
         }
     }
-    Outcome::Return(0)
+    0
+}
+
+#[win32(d3d9, name = "IDirect3DTexture9::AddDirtyRect", level = implement)]
+fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outcome {
+    let rect = if rectangle.is_null() {
+        None
+    } else {
+        match rectangle.read(env.cpu) {
+            Ok(rect) => Some(rect),
+            Err(_) => return Outcome::Return(INVALID),
+        }
+    };
+    Outcome::Return(add_rect(env, this.addr(), rect))
 }
 
 pub(super) fn flush(env: &mut Env<'_>, pointer: u32) -> Outcome {

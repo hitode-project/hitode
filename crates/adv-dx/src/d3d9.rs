@@ -61,7 +61,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 pub use video::process as video_process_blt;
-pub(crate) use win64::{WIN64, lookup as win64};
+pub(crate) use win64::lookup as win64;
 
 const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;
@@ -204,6 +204,7 @@ pub struct State {
     provider: SurfaceProvider,
     pending: Vec<Pending>,
     private_releases: Vec<u32>,
+    private_releases64: Vec<u64>,
     transfers: Vec<readback::PendingTransfer>,
     dcs: Vec<dc::Lease>,
     sender: Option<adv_sync::background::LocalSender>,
@@ -498,6 +499,7 @@ pub fn install<B: Backend>(
         provider,
         pending: Vec::new(),
         private_releases: Vec::new(),
+        private_releases64: Vec::new(),
         transfers: Vec::new(),
         dcs: Vec::new(),
         sender: None,
@@ -822,19 +824,26 @@ fn child_parent(env: &Env<'_>, pointer: u32, references: u32) -> Option<Id> {
     (com(env).references(&env.sys.objects, id)? == references)
         .then(|| child_owner(payload).unwrap())
 }
-fn child_device(env: &mut Env<'_>, owner: Id, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
+fn child_device_op(env: &mut Env<'_>, owner: Id) -> Result<u32, u32> {
     let Some(pointer) = com(env)
         .canonical(&env.sys.objects, owner)
         .map(|p| p as u32)
     else {
-        return INVALID;
+        return Err(INVALID);
     };
     if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+fn child_device(env: &mut Env<'_>, owner: Id, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match child_device_op(env, owner) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -888,6 +897,44 @@ fn add_ref(env: &mut Env<'_>, pointer: u32) -> Option<u32> {
     }
     references
 }
+fn query_iid(env: &mut Env<'_>, this: u32, iid: Iid) -> Result<u32, u32> {
+    if resources::container_pointer(env, this).is_some() {
+        let pointer =
+            match com(env).resolve_interface::<Payload>(&mut env.sys.objects, this.into(), iid) {
+                Ok(pointer) => pointer as u32,
+                Err(QueryError::NoInterface) => return Err(NO_INTERFACE),
+                Err(_) => return Err(INVALID),
+            };
+        if add_ref(env, pointer).is_none() {
+            return Err(OUT_OF_MEMORY);
+        }
+        return Ok(pointer);
+    }
+    let parent = resources::parent_on_first_public_retain(env, this)
+        .or_else(|| buffers::parent_on_first_public_retain(env, this))
+        .or_else(|| declaration::parent_on_first_public_retain(env, this))
+        .or_else(|| shaders::parent_on_first_public_retain(env, this))
+        .or_else(|| child_parent(env, this, 0));
+    if let Some(parent) = parent
+        && com(env)
+            .add_ref_identity(&mut env.sys.objects, parent)
+            .is_none()
+    {
+        return Err(OUT_OF_MEMORY);
+    }
+    let query = com(env).query::<Payload>(&mut env.sys.objects, this.into(), iid);
+    if query.is_err()
+        && let Some(parent) = parent
+    {
+        let _ = com(env).release_identity(&mut env.sys.objects, parent);
+    }
+    match query {
+        Ok(pointer) => Ok(pointer as u32),
+        Err(QueryError::NoInterface) => Err(NO_INTERFACE),
+        Err(QueryError::ReferenceLimit) => Err(OUT_OF_MEMORY),
+        Err(QueryError::InvalidObject) => Err(INVALID),
+    }
+}
 fn query(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
@@ -900,58 +947,36 @@ fn query(
     let Ok(iid) = iid.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    if resources::container_pointer(env, this.addr()).is_some() {
-        let pointer = match com(env).resolve_interface::<Payload>(
-            &mut env.sys.objects,
-            this.addr().into(),
-            iid,
-        ) {
-            Ok(pointer) => pointer as u32,
-            Err(QueryError::NoInterface) => return Outcome::Return(NO_INTERFACE),
-            Err(_) => return Outcome::Return(INVALID),
-        };
-        if add_ref(env, pointer).is_none() {
-            return Outcome::Return(OUT_OF_MEMORY);
-        }
-        if output.write(env.cpu, pointer).is_err() {
-            release(env, pointer);
-            return Outcome::Return(INVALID);
-        }
-        return Outcome::Return(0);
-    }
-    let parent = resources::parent_on_first_public_retain(env, this.addr())
-        .or_else(|| buffers::parent_on_first_public_retain(env, this.addr()))
-        .or_else(|| declaration::parent_on_first_public_retain(env, this.addr()))
-        .or_else(|| shaders::parent_on_first_public_retain(env, this.addr()))
-        .or_else(|| child_parent(env, this.addr(), 0));
-    if let Some(parent) = parent
-        && com(env)
-            .add_ref_identity(&mut env.sys.objects, parent)
-            .is_none()
-    {
-        return Outcome::Return(OUT_OF_MEMORY);
-    }
-    let query = com(env).query::<Payload>(&mut env.sys.objects, this.addr().into(), iid);
-    if query.is_err()
-        && let Some(parent) = parent
-    {
-        let _ = com(env).release_identity(&mut env.sys.objects, parent);
-    }
-    match query {
-        Ok(pointer) => {
-            let pointer = pointer as u32;
-            match output.write(env.cpu, pointer) {
-                Ok(()) => Outcome::Return(0),
-                Err(_) => {
-                    release(env, pointer);
-                    Outcome::Return(INVALID)
-                }
+    match query_iid(env, this.addr(), iid) {
+        Ok(pointer) => match output.write(env.cpu, pointer) {
+            Ok(()) => Outcome::Return(0),
+            Err(_) => {
+                release(env, pointer);
+                Outcome::Return(INVALID)
             }
-        }
-        Err(QueryError::NoInterface) => Outcome::Return(NO_INTERFACE),
-        Err(QueryError::ReferenceLimit) => Outcome::Return(OUT_OF_MEMORY),
-        Err(QueryError::InvalidObject) => Outcome::Return(INVALID),
+        },
+        Err(code) => Outcome::Return(code),
     }
+}
+fn release_op(env: &mut Env<'_>, this: u32) -> Outcome {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.into()) else {
+        return Outcome::Return(0);
+    };
+    let owner = recording::owner(env, id);
+    let refs = com(env).references(&env.sys.objects, owner);
+    let stateblock_last = matches!(
+        com(env).get_identity(&env.sys.objects, id),
+        Some(Payload::StateBlock(_))
+    ) && com(env).references(&env.sys.objects, id) == Some(1);
+    if owner != id
+        && refs != Some(0)
+        && !(refs == Some(1) && (stateblock_last || release_parent(env, this) == Some(owner)))
+    {
+        return Outcome::Return(release(env, this));
+    }
+    recording::barrier(env, owner, recording::Reason::Release, move |env| {
+        Outcome::Return(release(env, this))
+    })
 }
 macro_rules! unknown {
     ($query:ident, $add:ident, $release:ident, $q:tt, $a:tt, $r:tt) => {
@@ -1021,13 +1046,9 @@ unknown!(
     "IDirect3DDevice9::Release"
 );
 
-#[win32(d3d9, name = "Direct3DCreate9Ex", level = implement)]
-fn create_ex(env: &mut Env<'_>, version: u32, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
+fn create_factory_ex(env: &mut Env<'_>, version: u32) -> Result<u32, u32> {
     if !matches!(version & !0x8000_0000, 31 | 32) {
-        return UNAVAILABLE;
+        return Err(UNAVAILABLE);
     }
     let Some((pointer, id)) = object(
         env,
@@ -1035,26 +1056,39 @@ fn create_ex(env: &mut Env<'_>, version: u32, output: GuestPtr<u32>) -> u32 {
         IID_FACTORY_EX,
         Payload::Factory(Dialect::D3D9),
     ) else {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     assert!(register_base(env, id, IID_FACTORY, pointer));
-    capabilities::put(env, output, pointer)
+    Ok(pointer)
+}
+
+#[win32(d3d9, name = "Direct3DCreate9Ex", level = implement)]
+fn create_ex(env: &mut Env<'_>, version: u32, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    match create_factory_ex(env, version) {
+        Ok(pointer) => capabilities::put(env, output, pointer),
+        Err(code) => code,
+    }
+}
+
+fn create_factory(env: &mut Env<'_>, version: u32) -> u32 {
+    if !matches!(version & !0x8000_0000, 31 | 32) {
+        return 0;
+    }
+    object(
+        env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .map_or(0, |v| v.0)
 }
 
 #[win32(d3d9, name = "Direct3DCreate9", level = implement)]
 fn create(env: &mut Env<'_>, version: u32) -> GuestPtr<()> {
-    if !matches!(version & !0x8000_0000, 31 | 32) {
-        return GuestPtr::new(0);
-    }
-    GuestPtr::new(
-        object(
-            env,
-            "IDirect3D9",
-            IID_FACTORY,
-            Payload::Factory(Dialect::D3D9),
-        )
-        .map_or(0, |v| v.0),
-    )
+    GuestPtr::new(create_factory(env, version))
 }
 #[win32(d3d9, name = "IDirect3D9::GetAdapterCount", level = implement)]
 fn adapter_count(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
@@ -1063,32 +1097,39 @@ fn adapter_count(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
         Some(Payload::Factory(_))
     ))
 }
-#[win32(d3d9, name = "IDirect3DDevice9::GetDirect3D", level = implement)]
-fn get_direct3d(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some(factory) = device(env, this.addr()).map(|d| d.factory) else {
-        return INVALID;
+fn get_direct3d_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(factory) = device(env, this).map(|d| d.factory) else {
+        return Err(INVALID);
     };
     if !matches!(
         com(env).get_identity(&env.sys.objects, factory),
         Some(Payload::Factory(_))
     ) {
-        return INVALID;
+        return Err(INVALID);
     }
     let Some(pointer) = com(env)
         .canonical(&env.sys.objects, factory)
         .map(|p| p as u32)
     else {
-        return INVALID;
+        return Err(INVALID);
     };
     if com(env)
         .add_ref_identity(&mut env.sys.objects, factory)
         .is_none()
     {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+#[win32(d3d9, name = "IDirect3DDevice9::GetDirect3D", level = implement)]
+fn get_direct3d(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match get_direct3d_op(env, this.addr()) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -1239,21 +1280,17 @@ fn create_device(
     let parameters = d3d8::Presentation::Nine(parameters);
     create_device_from(env, this, adapter, kind, focus, flags, parameters, output)
 }
-fn create_device_from(
+fn create_device_core(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
+    this: u32,
     adapter: u32,
     kind: i32,
-    focus: Handle,
+    focus: u32,
     flags: u32,
-    parameters: d3d8::Presentation,
-    output: GuestPtr<u32>,
-) -> Outcome {
-    if output.write(env.cpu, 0).is_err() {
-        return Outcome::Return(INVALID);
-    }
-    let Some(factory) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) else {
-        return Outcome::Return(INVALID);
+    input: D3DPRESENT_PARAMETERS,
+) -> Result<(u32, D3DPRESENT_PARAMETERS), u32> {
+    let Some(factory) = com(env).identity::<Payload>(&env.sys.objects, this.into()) else {
+        return Err(INVALID);
     };
     if !matches!(
         com(env).get_identity(&env.sys.objects, factory),
@@ -1261,9 +1298,9 @@ fn create_device_from(
     ) || adapter != 0
         || kind != 1
     {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     }
-    let creation = match creation::State::new(adapter, kind, focus.0, flags) {
+    let creation = match creation::State::new(adapter, kind, focus, flags) {
         Ok(creation) => creation,
         Err(error) => {
             if error == UNAVAILABLE {
@@ -1271,35 +1308,29 @@ fn create_device_from(
                     env,
                     adapter,
                     kind,
-                    focus.0,
+                    focus,
                     flags,
                     None,
                     "requested device creation behavior policy is unavailable",
                 );
             }
-            return Outcome::Return(error);
+            return Err(error);
         }
     };
-    let Ok(input) = parameters.read(env.cpu) else {
-        return Outcome::Return(INVALID);
-    };
     let extended = com(env)
-        .resolve_interface::<Payload>(&mut env.sys.objects, this.addr().into(), IID_FACTORY_EX)
+        .resolve_interface::<Payload>(&mut env.sys.objects, this.into(), IID_FACTORY_EX)
         .is_ok();
-    let normalized = match normalize(env, input, focus.0, None, extended) {
+    let normalized = match normalize(env, input, focus, None, extended) {
         Ok(p) => p,
         Err(e) => {
             if e == UNAVAILABLE {
                 let copy = env.ext.get::<State>().copy;
                 let reason = presentation_unavailable(input, copy, extended).unwrap();
-                warn_create_unavailable(env, adapter, kind, focus.0, flags, Some(input), &reason);
+                warn_create_unavailable(env, adapter, kind, focus, flags, Some(input), &reason);
             }
-            return Outcome::Return(e);
+            return Err(e);
         }
     };
-    if !parameters.writable(env.cpu) {
-        return Outcome::Return(INVALID);
-    }
     let environment = match creation_environment(env.cpu, flags & 2 != 0) {
         Ok(environment) => environment,
         Err(error) => {
@@ -1307,12 +1338,12 @@ fn create_device_from(
                 env,
                 adapter,
                 kind,
-                focus.0,
+                focus,
                 flags,
                 Some(input),
                 &format!("CPU floating-point creation environment is unavailable: {error}"),
             );
-            return Outcome::Return(UNAVAILABLE);
+            return Err(UNAVAILABLE);
         }
     };
     let target = match env.ext.get::<State>().gpu.as_ref() {
@@ -1326,24 +1357,24 @@ fn create_device_from(
                 env,
                 adapter,
                 kind,
-                focus.0,
+                focus,
                 flags,
                 Some(input),
                 "GPU backend is not installed",
             );
-            return Outcome::Return(UNAVAILABLE);
+            return Err(UNAVAILABLE);
         }
     };
     let target = match target {
         Ok(t) => t,
-        Err(Error::Invalid(_)) => return Outcome::Return(INVALID),
-        Err(_) => return Outcome::Return(DEVICE_LOST),
+        Err(Error::Invalid(_)) => return Err(INVALID),
+        Err(_) => return Err(DEVICE_LOST),
     };
     if com(env)
         .add_ref_identity(&mut env.sys.objects, factory)
         .is_none()
     {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     }
     let provider = env.ext.get::<State>().provider;
     let surface = match (provider.insert)(
@@ -1353,7 +1384,7 @@ fn create_device_from(
         Ok(s) => s,
         Err(_) => {
             let _ = com(env).release_identity(&mut env.sys.objects, factory);
-            return Outcome::Return(OUT_OF_MEMORY);
+            return Err(OUT_OF_MEMORY);
         }
     };
     let dialect = match com(env).get_identity(&env.sys.objects, factory) {
@@ -1405,7 +1436,7 @@ fn create_device_from(
     ) else {
         let _ = (provider.remove)(env.ext, env.cpu, surface);
         let _ = com(env).release_identity(&mut env.sys.objects, factory);
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
     if extended {
         assert!(register_base(env, id, IID_DEVICE_EX, pointer));
@@ -1422,7 +1453,7 @@ fn create_device_from(
     let back_buffer = resources::implicit_back_buffer(env, id, normalized, surface, false);
     let Some(back_buffer) = back_buffer else {
         release(env, pointer);
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
     let extra_back_buffers = match resources::extra_back_buffers(env, id, normalized) {
         Ok(buffers) => buffers,
@@ -1431,7 +1462,7 @@ fn create_device_from(
                 destroy(env, dead);
             }
             release(env, pointer);
-            return Outcome::Return(error);
+            return Err(error);
         }
     };
     if let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
@@ -1448,13 +1479,13 @@ fn create_device_from(
                     env,
                     adapter,
                     kind,
-                    focus.0,
+                    focus,
                     flags,
                     Some(input),
                     "automatic depth-stencil backend is unavailable",
                 );
             }
-            return Outcome::Return(error);
+            return Err(error);
         }
     };
     if let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
@@ -1469,13 +1500,64 @@ fn create_device_from(
             env,
             adapter,
             kind,
-            focus.0,
+            focus,
             flags,
             Some(input),
             &format!("CPU floating-point creation environment could not be applied: {error}"),
         );
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     }
+    Ok((pointer, normalized))
+}
+fn create_device_from(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    focus: Handle,
+    flags: u32,
+    parameters: d3d8::Presentation,
+    output: GuestPtr<u32>,
+) -> Outcome {
+    if output.write(env.cpu, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let Some(factory) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into()) else {
+        return Outcome::Return(INVALID);
+    };
+    if !matches!(
+        com(env).get_identity(&env.sys.objects, factory),
+        Some(Payload::Factory(_))
+    ) || adapter != 0
+        || kind != 1
+    {
+        return Outcome::Return(INVALID);
+    }
+    if let Err(error) = creation::State::new(adapter, kind, focus.0, flags) {
+        if error == UNAVAILABLE {
+            warn_create_unavailable(
+                env,
+                adapter,
+                kind,
+                focus.0,
+                flags,
+                None,
+                "requested device creation behavior policy is unavailable",
+            );
+        }
+        return Outcome::Return(error);
+    }
+    let Ok(input) = parameters.read(env.cpu) else {
+        return Outcome::Return(INVALID);
+    };
+    if !parameters.writable(env.cpu) {
+        return Outcome::Return(INVALID);
+    }
+    let (pointer, normalized) =
+        match create_device_core(env, this.addr(), adapter, kind, focus.0, flags, input) {
+            Ok(created) => created,
+            Err(code) => return Outcome::Return(code),
+        };
     if parameters.write(env.cpu, normalized).is_err() || output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return Outcome::Return(INVALID);
@@ -1550,20 +1632,52 @@ fn reset(
 ) -> Outcome {
     reset_from(env, this, d3d8::Presentation::Nine(parameters))
 }
-fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentation) -> Outcome {
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
-        && recording::has_work(env, id)
-    {
-        return recording::barrier(env, id, recording::Reason::Reset, move |env| {
-            reset_from(env, this, parameters)
-        });
-    }
-    let Some(d) = device(env, this.addr()) else {
-        return Outcome::Return(INVALID);
+fn reset_preflight(env: &mut Env<'_>, this: u32) -> Result<(), u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
     };
     if d.creator != env.context || d.hot.borrow().scene {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     }
+    let extended = d.extended;
+    let device_id = com(env)
+        .identity::<Payload>(&env.sys.objects, this.into())
+        .unwrap();
+    let com = com(env);
+    if !extended {
+        let outstanding_default = d.hot.borrow().children.values().any(|&id| {
+            com.references(&env.sys.objects, id).is_some_and(|n| n != 0)
+                && match com.get_identity(&env.sys.objects, id) {
+                    Some(Payload::Resource(r)) => r.desc.Pool == 0,
+                    Some(Payload::SwapChain(swapchain::SwapChain::Additional(_))) => true,
+                    _ => false,
+                }
+        });
+        let dialect = d.dialect;
+        if outstanding_default
+            || buffers::has_outstanding_default(env, device_id)
+            || dialect == Dialect::D3D9 && shaders::stateblocks::has_outstanding(env, device_id)
+        {
+            if let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, device_id)
+            {
+                d.needs_reset = true;
+            }
+            return Err(match dialect {
+                Dialect::D3D9 => INVALID,
+                Dialect::D3D8 => DEVICE_LOST,
+            });
+        }
+    }
+    Ok(())
+}
+fn reset_apply(
+    env: &mut Env<'_>,
+    this: u32,
+    input: D3DPRESENT_PARAMETERS,
+) -> Result<D3DPRESENT_PARAMETERS, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
     let focus = d.chain.parameters.hDeviceWindow;
     let preserve_fpu = d.preserve_fpu;
     let surface = d.chain.surface;
@@ -1579,50 +1693,12 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     let old_front = d.chain.front;
     let old_flip_front = d.chain.flip_front;
     let device_id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr().into())
+        .identity::<Payload>(&env.sys.objects, this.into())
         .unwrap();
     let com = com(env);
-    if !extended {
-        let outstanding_default = d.hot.borrow().children.values().any(|&id| {
-            com.references(&env.sys.objects, id).is_some_and(|n| n != 0)
-                && match com.get_identity(&env.sys.objects, id) {
-                    Some(Payload::Resource(r)) => r.desc.Pool == 0,
-                    Some(Payload::SwapChain(swapchain::SwapChain::Additional(_))) => true,
-                    _ => false,
-                }
-        });
-        // Direct3D 8 state blocks are handles that survive Reset; a Direct3D 8
-        // Reset that cannot proceed reports the device lost, not an invalid call.
-        let dialect = d.dialect;
-        if outstanding_default
-            || buffers::has_outstanding_default(env, device_id)
-            || dialect == Dialect::D3D9 && shaders::stateblocks::has_outstanding(env, device_id)
-        {
-            if let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, device_id)
-            {
-                d.needs_reset = true;
-            }
-            return Outcome::Return(match dialect {
-                Dialect::D3D9 => INVALID,
-                Dialect::D3D8 => DEVICE_LOST,
-            });
-        }
-    }
-    let Ok(input) = parameters.read(env.cpu) else {
-        return Outcome::Return(INVALID);
-    };
-    if !parameters.writable(env.cpu) {
-        return Outcome::Return(INVALID);
-    }
-    let windowed_reset = (input.Windowed != 0).then_some(this.addr());
-    let normalized = match normalize(env, input, focus, windowed_reset, extended) {
-        Ok(p) => p,
-        Err(e) => return Outcome::Return(e),
-    };
-    let environment = match creation_environment(env.cpu, preserve_fpu) {
-        Ok(environment) => environment,
-        Err(_) => return Outcome::Return(UNAVAILABLE),
-    };
+    let windowed_reset = (input.Windowed != 0).then_some(this);
+    let normalized = normalize(env, input, focus, windowed_reset, extended)?;
+    let environment = creation_environment(env.cpu, preserve_fpu).map_err(|_| UNAVAILABLE)?;
     let target = match env.ext.get::<State>().gpu.as_ref() {
         Some(g) => {
             g.clear_worker_failure();
@@ -1632,16 +1708,21 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
                 false,
             )
         }
-        None => return Outcome::Return(UNAVAILABLE),
+        None => return Err(UNAVAILABLE),
     };
     let target = match target {
         Ok(t) => t,
-        Err(e) => return gpu_error(e),
+        Err(e) => {
+            return Err(match gpu_error(e) {
+                Outcome::Return(code) => code,
+                _ => DEVICE_LOST,
+            });
+        }
     };
     let Some(new_buffer) =
         resources::implicit_back_buffer(env, device_id, normalized, surface, false)
     else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
     let new_extra_buffers = match resources::extra_back_buffers(env, device_id, normalized) {
         Ok(buffers) => buffers,
@@ -1649,7 +1730,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
             if let Some(Some(dead)) = com.release_internal(&mut env.sys.objects, new_buffer) {
                 destroy(env, dead);
             }
-            return Outcome::Return(error);
+            return Err(error);
         }
     };
     let new_depth = match depth::implicit(env, device_id, normalized) {
@@ -1659,7 +1740,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
             if let Some(Some(dead)) = com.release_internal(&mut env.sys.objects, new_buffer) {
                 destroy(env, dead);
             }
-            return Outcome::Return(error);
+            return Err(error);
         }
     };
     let provider = env.ext.get::<State>().provider;
@@ -1671,11 +1752,9 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
         if let Some(Some(dead)) = com.release_internal(&mut env.sys.objects, new_buffer) {
             destroy(env, dead);
         }
-        return Outcome::Return(UNAVAILABLE);
+        return Err(UNAVAILABLE);
     }
     let target = target.with_alpha_mode(format::alpha_mode(normalized.BackBufferFormat));
-    // Public references and internal owners such as a DC can outlive ResetEx.
-    // The device itself holds one internal reference until the swap below.
     let retained = old_buffer.filter(|&id| {
         extended
             && (com.references(&env.sys.objects, id) != Some(0)
@@ -1692,7 +1771,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
         if let Some(Some(dead)) = com.release_internal(&mut env.sys.objects, new_buffer) {
             destroy(env, dead);
         }
-        return Outcome::Return(if retained.is_some() {
+        return Err(if retained.is_some() {
             OUT_OF_MEMORY
         } else {
             INVALID
@@ -1765,6 +1844,29 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
             destroy(env, dead);
         }
     }
+    Ok(normalized)
+}
+fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentation) -> Outcome {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr().into())
+        && recording::has_work(env, id)
+    {
+        return recording::barrier(env, id, recording::Reason::Reset, move |env| {
+            reset_from(env, this, parameters)
+        });
+    }
+    if let Err(code) = reset_preflight(env, this.addr()) {
+        return Outcome::Return(code);
+    }
+    let Ok(input) = parameters.read(env.cpu) else {
+        return Outcome::Return(INVALID);
+    };
+    if !parameters.writable(env.cpu) {
+        return Outcome::Return(INVALID);
+    }
+    let normalized = match reset_apply(env, this.addr(), input) {
+        Ok(normalized) => normalized,
+        Err(code) => return Outcome::Return(code),
+    };
     if parameters.write(env.cpu, normalized).is_err() {
         return Outcome::Return(INVALID);
     }
@@ -2161,32 +2263,30 @@ pub fn cancel_pending<B: Backend>(machine: &mut Machine<B>) {
     dc::cancel_all(&mut env);
     update_texture::cancel_all(&mut env);
 }
-#[win32(d3d9, name = "IDirect3DDevice9::Clear", level = implement)]
-fn clear(
+fn clear_rects(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    count: u32,
-    rectangles: GuestPtr<()>,
+    this: u32,
+    rects: Option<&[RECT]>,
     flags: u32,
     color: u32,
     z: f32,
     stencil: u32,
 ) -> Outcome {
-    if (count == 0) != rectangles.is_null() || flags == 0 || flags & !7 != 0 {
+    if flags == 0 || flags & !7 != 0 {
         return Outcome::Return(INVALID);
     }
-    let target = match targets::draw_target(env, this.addr()) {
+    let target = match targets::draw_target(env, this) {
         Ok(target) => target,
         Err(error) => return Outcome::Return(error),
     };
     let target = if flags & 6 != 0 {
         if (flags & 2 != 0 && !(0.0..=1.0).contains(&z))
-            || device(env, this.addr()).is_none_or(|d| d.depth_stencil.is_none())
-            || (flags & 4 != 0 && !depth::has_stencil(env, this.addr()))
+            || device(env, this).is_none_or(|d| d.depth_stencil.is_none())
+            || (flags & 4 != 0 && !depth::has_stencil(env, this))
         {
             return Outcome::Return(INVALID);
         }
-        match depth::attach(env, this.addr(), target) {
+        match depth::attach(env, this, target) {
             Ok(target) => target,
             Err(error) => return Outcome::Return(error),
         }
@@ -2194,13 +2294,11 @@ fn clear(
         target
     };
     let color = format::clear_color(&target, color);
-    let (id, d) = device_with_id(env, this.addr()).unwrap();
+    let (id, d) = device_with_id(env, this).unwrap();
     let rectangle = d.hot.borrow().fixed.clear_rect();
-    if count == 0 && rectangle.empty() {
+    if rects.is_none() && rectangle.empty() {
         return Outcome::Return(0);
     }
-    // The physical attachments and their logical identities must survive
-    // the same suspension, even if another thread changes the bindings.
     let outputs = recording::outputs(env, d);
     let clear = move |target, rectangle| Operation::Clear {
         target,
@@ -2210,17 +2308,11 @@ fn clear(
         depth: (flags & 2 != 0).then_some(z),
         stencil: (flags & 4 != 0).then_some(stencil),
     };
-    if count == 0 {
+    let Some(rects) = rects else {
         return dispatch(env, id, clear(target, rectangle));
-    }
-    // Capture the entire list before dispatch. A recording limit can suspend
-    // the caller between rectangles, while other guest threads keep running.
-    let list = GuestPtr::<RECT>::new(rectangles.addr());
+    };
     let mut regions = Vec::new();
-    for index in 0..count {
-        let Ok(r) = list.offset(index).and_then(|p| p.read(env.cpu)) else {
-            return Outcome::Return(INVALID);
-        };
+    for r in rects {
         let left = r.left.max(0) as u32;
         let top = r.top.max(0) as u32;
         let area = Rect {
@@ -2241,6 +2333,36 @@ fn clear(
             .into_iter()
             .map(move |area| clear(target.clone(), area)),
     )
+}
+#[win32(d3d9, name = "IDirect3DDevice9::Clear", level = implement)]
+fn clear(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    count: u32,
+    rectangles: GuestPtr<()>,
+    flags: u32,
+    color: u32,
+    z: f32,
+    stencil: u32,
+) -> Outcome {
+    if (count == 0) != rectangles.is_null() || flags == 0 || flags & !7 != 0 {
+        return Outcome::Return(INVALID);
+    }
+    if count == 0 {
+        return clear_rects(env, this.addr(), None, flags, color, z, stencil);
+    }
+    if targets::draw_target(env, this.addr()).is_err() {
+        return clear_rects(env, this.addr(), None, flags, color, z, stencil);
+    }
+    let list = GuestPtr::<RECT>::new(rectangles.addr());
+    let mut rects = Vec::with_capacity(count.min(4096) as usize);
+    for index in 0..count {
+        let Ok(r) = list.offset(index).and_then(|p| p.read(env.cpu)) else {
+            return Outcome::Return(INVALID);
+        };
+        rects.push(r);
+    }
+    clear_rects(env, this.addr(), Some(&rects), flags, color, z, stencil)
 }
 
 fn clear_regions(
@@ -2518,18 +2640,24 @@ pub(super) fn raster_status(
     let owner = com(env).identity::<Payload>(&env.sys.objects, this.addr().into());
     pacing::raster_status(env, owner, output)
 }
-#[win32(d3d9, name = "IDirect3DDevice9::ValidateDevice", level = implement)]
-fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
+fn validate_device_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
     };
     let validation = d.hot.borrow().stages().validate();
     if let Err(error) = validation {
         let error = fixed::Rejected::from(error);
         adv_abi::warn_unavailable(env, "IDirect3DDevice9::ValidateDevice", error.reason);
-        return error.code;
+        return Err(error.code);
     }
-    passes.write(env.cpu, 1).map_or(INVALID, |()| 0)
+    Ok(1)
+}
+#[win32(d3d9, name = "IDirect3DDevice9::ValidateDevice", level = implement)]
+fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>) -> u32 {
+    match validate_device_op(env, this.addr()) {
+        Ok(value) => passes.write(env.cpu, value).map_or(INVALID, |()| 0),
+        Err(code) => code,
+    }
 }
 #[win32(d3d9, name = "IDirect3DDevice9::SetGammaRamp", level = implement)]
 pub(super) fn set_gamma(

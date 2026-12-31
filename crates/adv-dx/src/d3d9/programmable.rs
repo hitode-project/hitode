@@ -9,7 +9,7 @@ use adv_device::gpu::{
 };
 use std::rc::Rc;
 mod streams;
-pub(super) use streams::VertexLayout;
+pub(super) use streams::{UpSource, VertexLayout};
 pub(super) mod warmup;
 pub(super) use warmup::warm;
 #[cfg(test)]
@@ -425,6 +425,44 @@ pub(super) fn prepare(
     indices: Option<&buffers::Indices>,
     start: u32,
 ) -> Result<fixed::Draw, u32> {
+    prepare_source(
+        env,
+        pointer,
+        kind,
+        count,
+        up.map(|(data, stride)| UpSource::Win32(data, stride)),
+        indices,
+        start,
+    )
+}
+pub(super) fn prepare_up64(
+    env: &mut Env<'_>,
+    pointer: u32,
+    kind: i32,
+    count: u32,
+    data: adv_abi::guest::GuestPtr64<u8>,
+    stride: u32,
+    indices: Option<&buffers::Indices>,
+) -> Result<fixed::Draw, u32> {
+    prepare_source(
+        env,
+        pointer,
+        kind,
+        count,
+        Some(UpSource::Win64(data, stride)),
+        indices,
+        0,
+    )
+}
+fn prepare_source(
+    env: &mut Env<'_>,
+    pointer: u32,
+    kind: i32,
+    count: u32,
+    up: Option<UpSource>,
+    indices: Option<&buffers::Indices>,
+    start: u32,
+) -> Result<fixed::Draw, u32> {
     let result = prepare_checked(env, pointer, kind, count, up, indices, start);
     if let Err(code) = result
         && code == UNAVAILABLE
@@ -526,7 +564,7 @@ fn prepare_checked(
     pointer: u32,
     kind: i32,
     count: u32,
-    up: Option<(GuestPtr<u8>, u32)>,
+    up: Option<UpSource>,
     indices: Option<&buffers::Indices>,
     start: u32,
 ) -> Result<fixed::Draw, u32> {
@@ -561,9 +599,10 @@ fn prepare_checked(
     };
     let fixed_layout = if vs.is_none() {
         let mut layout = fixed::layout(env, pointer).map_err(|e| e.code)?;
-        if let Some((_, stride)) = up
+        if let Some(up) = up
             && hot.buffers.declaration.is_none()
         {
+            let stride = up.stride();
             // A trailing FVF input outside the UP record has the default
             // components. A partial input is still an invalid stride.
             for coordinate in &mut layout.texcoords {
@@ -673,7 +712,7 @@ fn prepare_checked(
     }
     let expand_points = kind == 1 && !simple_fixed;
     if vs.is_some() {
-        env.ext.get_mut::<State>().programs.last_draw = Some((kind, up.map(|(_, stride)| stride)));
+        env.ext.get_mut::<State>().programs.last_draw = Some((kind, up.map(UpSource::stride)));
     }
     if kind == 6 {
         let original = output_indices

@@ -514,36 +514,25 @@ fn read_tokens(env: &Env<'_>, input: GuestPtr<u32>) -> Result<Vec<u32>, u32> {
     crate::shader::read_bytecode(|offset| input.offset(offset as u32)?.read(env.cpu))
         .map_err(|_| INVALID)
 }
-fn create_shader(
+pub(super) fn create_shader_tokens(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    input: GuestPtr<u32>,
-    output: GuestPtr<u32>,
+    this: u32,
+    tokens: &[u32],
     stage: Stage,
-) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
-    let Some(device) = device_id(env, this.addr()) else {
-        return INVALID;
+) -> Result<u32, u32> {
+    let Some(device) = device_id(env, this) else {
+        return Err(INVALID);
     };
-    let tokens = match read_tokens(env, input) {
-        Ok(v) => v,
-        Err(e) => {
-            env.ext.get_mut::<State>().shader_stats.malformed += 1;
-            return e;
-        }
-    };
-    let parsed = match crate::shader::Shader::parse(&tokens) {
+    let parsed = match crate::shader::Shader::parse(tokens) {
         Ok(s) if s.stage == stage => s,
         Ok(_) => {
             env.ext.get_mut::<State>().shader_stats.malformed += 1;
-            return INVALID;
+            return Err(INVALID);
         }
         Err(error) => {
             env.ext.get_mut::<State>().shader_stats.malformed += 1;
             log::warn!("D3D9 rejected {:?} shader bytecode: {error}", stage);
-            return INVALID;
+            return Err(INVALID);
         }
     };
     let state = env.ext.get_mut::<State>();
@@ -554,7 +543,7 @@ fn create_shader(
         (1, minor) => minor as usize - 1,
         (2, minor) => 4 + minor as usize,
         (3, 0) => 6,
-        _ => return INVALID,
+        _ => return Err(INVALID),
     };
     log::debug!(
         "D3D9 created {:?} shader {}.{} ({} tokens)",
@@ -567,7 +556,7 @@ fn create_shader(
         .add_ref_identity(&mut env.sys.objects, device)
         .is_none()
     {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
     let (interface, iid) = match stage {
         Stage::Vertex => ("IDirect3DVertexShader9", IID_VERTEX),
@@ -586,22 +575,48 @@ fn create_shader(
         }),
     ) else {
         let _ = com(env).release_identity(&mut env.sys.objects, device);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     if let Some(Payload::Shader(s)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         s.pointer = pointer;
     }
     direct::register_binding(env, device, id, pointer, direct::BindingKind::Shader(stage));
-    if output.write(env.cpu, pointer).is_err() {
-        release(env, pointer);
-        return INVALID;
-    }
     let stats = &mut env.ext.get_mut::<State>().shader_stats;
     match stage {
         Stage::Vertex => stats.vertex[model] += 1,
         Stage::Pixel => stats.pixel[model] += 1,
     };
-    super::programmable::warm(env, this.addr(), Some((stage, id)));
+    super::programmable::warm(env, this, Some((stage, id)));
+    Ok(pointer)
+}
+fn create_shader(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    input: GuestPtr<u32>,
+    output: GuestPtr<u32>,
+    stage: Stage,
+) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    if device_id(env, this.addr()).is_none() {
+        return INVALID;
+    }
+    let tokens = match read_tokens(env, input) {
+        Ok(v) => v,
+        Err(e) => {
+            env.ext.get_mut::<State>().shader_stats.malformed += 1;
+            return e;
+        }
+    };
+    let pointer = match create_shader_tokens(env, this.addr(), &tokens, stage) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
+    if output.write(env.cpu, pointer).is_err() {
+        release(env, pointer);
+        return INVALID;
+    }
     0
 }
 #[win32(d3d9,name="IDirect3DDevice9::CreateVertexShader",level=implement)]
@@ -622,20 +637,27 @@ pub(super) fn create_pixel(
 ) -> u32 {
     create_shader(env, this, input, output, Stage::Pixel)
 }
+pub(super) fn get_device_op(env: &mut Env<'_>, this: u32, stage: Stage) -> Result<u32, u32> {
+    let Some(s) = shader(env, this).filter(|s| s.parsed.stage == stage) else {
+        return Err(INVALID);
+    };
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, s.device) else {
+        return Err(INVALID);
+    };
+    let pointer = d.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 fn get_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>, stage: Stage) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(s) = shader(env, this.addr()).filter(|s| s.parsed.stage == stage) else {
-        return INVALID;
+    let pointer = match get_device_op(env, this.addr(), stage) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, s.device) else {
-        return INVALID;
-    };
-    let pointer = d.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -745,23 +767,31 @@ fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stag
     }
     0
 }
+pub(super) fn get_shader_op(env: &mut Env<'_>, this: u32, stage: Stage) -> Result<u32, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    let Some(id) = d.hot.borrow().shaders.binding(stage) else {
+        return Ok(0);
+    };
+    let Some(s) = bound(env, id) else {
+        return Err(INVALID);
+    };
+    let pointer = s.pointer;
+    if add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
 fn get_shader(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>, stage: Stage) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
+    let pointer = match get_shader_op(env, this.addr(), stage) {
+        Ok(0) => return 0,
+        Ok(pointer) => pointer,
+        Err(code) => return code,
     };
-    let Some(id) = d.hot.borrow().shaders.binding(stage) else {
-        return 0;
-    };
-    let Some(s) = bound(env, id) else {
-        return INVALID;
-    };
-    let pointer = s.pointer;
-    if add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;

@@ -23,6 +23,7 @@ mod plan;
 pub(super) mod shape;
 
 #[cfg(feature = "gpu")]
+#[allow(unused_imports)]
 pub(crate) use plan::bytes;
 #[allow(unused_imports)]
 pub(crate) use plan::{Count, Front, Parameter, Passed, Rule, Storage, private_data};
@@ -1085,7 +1086,7 @@ fn pass(
 /// Continue a call after the guest it asked for answered `value`.
 fn proceed(host: &mut dyn Host, frame: Option<Frame>, then: Continuation, value: u32) -> Outcome {
     let Some(frame) = frame else {
-        return then(&mut host.env(), Resume::Returned(value));
+        return with_storage(&mut Call { host }, |env| then(env, Resume::Returned(value)));
     };
     let outcome = on_frame(host, &frame, |env| then(env, Resume::Returned(value)));
     conclude(host, frame, outcome)

@@ -61,6 +61,9 @@ impl State {
     pub(super) fn software(&self) -> bool {
         self.software
     }
+    pub(super) fn parameters(&self) -> D3DDEVICE_CREATION_PARAMETERS {
+        self.parameters
+    }
 }
 
 pub(super) fn register(registry: &mut Registry) {
@@ -82,7 +85,7 @@ pub(super) fn register(registry: &mut Registry) {
     }
 }
 #[win32(d3d9, name = "IDirect3DDevice9::SetDialogBoxMode", level = implement)]
-fn set_dialogs(env: &mut Env<'_>, this: GuestPtr<()>, enable_dialogs: i32) -> u32 {
+pub(super) fn set_dialogs(env: &mut Env<'_>, this: GuestPtr<()>, enable_dialogs: i32) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
@@ -133,7 +136,7 @@ pub(super) fn set_software(env: &mut Env<'_>, this: GuestPtr<()>, software: i32)
         .map_or_else(|error| error, |()| 0)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::GetSoftwareVertexProcessing", level = implement)]
-fn get_software(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
+pub(super) fn get_software(env: &mut Env<'_>, this: GuestPtr<()>) -> i32 {
     i32::from(device(env, this.addr()).is_some_and(|d| d.creation.software))
 }
 
@@ -236,7 +239,7 @@ pub(super) fn process_vertices(
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::DrawRectPatch", level = implement)]
-fn draw_rect_patch(
+pub(super) fn draw_rect_patch(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     _handle: u32,
@@ -255,7 +258,7 @@ fn draw_rect_patch(
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::DrawTriPatch", level = implement)]
-fn draw_tri_patch(
+pub(super) fn draw_tri_patch(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     _handle: u32,
@@ -274,7 +277,7 @@ fn draw_tri_patch(
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::DeletePatch", level = implement)]
-fn delete_patch(env: &mut Env<'_>, this: GuestPtr<()>, _handle: u32) -> u32 {
+pub(super) fn delete_patch(env: &mut Env<'_>, this: GuestPtr<()>, _handle: u32) -> u32 {
     let _ = device(env, this.addr());
     INVALID
 }

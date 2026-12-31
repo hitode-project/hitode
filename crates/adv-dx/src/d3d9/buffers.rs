@@ -156,7 +156,7 @@ pub(super) fn release_bindings(env: &mut Env<'_>, bindings: Bindings) {
     }
 }
 
-fn create(
+pub(super) fn create_op(
     env: &mut Env<'_>,
     this: u32,
     len: u32,
@@ -165,43 +165,39 @@ fn create(
     format: i32,
     fvf: u32,
     kind: Kind,
-    output: GuestPtr<u32>,
-    shared: GuestPtr<u32>,
-) -> u32 {
-    if output.write(env.cpu, 0).is_err() {
-        return INVALID;
-    }
+    shared: bool,
+) -> Result<u32, u32> {
     let Some(device) = com(env)
         .identity::<Payload>(&env.sys.objects, this.into())
         .filter(|_| super::device(env, this).is_some())
     else {
-        return INVALID;
+        return Err(INVALID);
     };
     if len == 0 || len > MAX_BUFFER || !matches!(pool, 0..=2) || usage & 0x200 != 0 && pool == 1 {
-        return INVALID;
+        return Err(INVALID);
     }
     if !super::device(env, this)
         .unwrap()
         .creation
         .allows_buffer_usage(usage)
     {
-        return INVALID;
+        return Err(INVALID);
     }
-    if !shared.is_null() || usage & !(8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200) != 0 {
-        return UNAVAILABLE;
+    if shared || usage & !(8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200) != 0 {
+        return Err(UNAVAILABLE);
     }
     if kind == Kind::Index && !matches!(format, 101 | 102) {
-        return INVALID;
+        return Err(INVALID);
     }
     let Some(storage) = alloc(env, len) else {
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     if com(env)
         .add_ref_identity(&mut env.sys.objects, device)
         .is_none()
     {
         free(env, storage);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
     let (interface, iid) = if kind == Kind::Vertex {
         ("IDirect3DVertexBuffer9", IID_VERTEX)
@@ -224,15 +220,47 @@ fn create(
     let Some((pointer, id)) = object(env, interface, iid, Payload::Buffer(payload)) else {
         free(env, storage);
         let _ = com(env).release_identity(&mut env.sys.objects, device);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     };
     if let Some(Payload::Buffer(buffer)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         buffer.pointer = pointer;
     }
     if !register_base(env, id, resources::IID_RESOURCE, pointer) {
         release(env, pointer);
-        return OUT_OF_MEMORY;
+        return Err(OUT_OF_MEMORY);
     }
+    Ok(pointer)
+}
+
+fn create(
+    env: &mut Env<'_>,
+    this: u32,
+    len: u32,
+    usage: u32,
+    pool: i32,
+    format: i32,
+    fvf: u32,
+    kind: Kind,
+    output: GuestPtr<u32>,
+    shared: GuestPtr<u32>,
+) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    let pointer = match create_op(
+        env,
+        this,
+        len,
+        usage,
+        pool,
+        format,
+        fvf,
+        kind,
+        !shared.is_null(),
+    ) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -287,40 +315,84 @@ pub(super) fn create_index(
         shared,
     )
 }
-#[win32(d3d9,name="IDirect3DVertexBuffer9::GetDesc",level=implement)]
-fn vertex_desc(
-    env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    output: GuestPtr<D3DVERTEXBUFFER_DESC>,
-) -> u32 {
-    let Some(b) = buffer(env, this.addr()).filter(|b| b.kind == Kind::Vertex) else {
-        return INVALID;
-    };
-    let desc = D3DVERTEXBUFFER_DESC {
+pub(super) fn vertex_desc_value(env: &Env<'_>, this: u32) -> Option<D3DVERTEXBUFFER_DESC> {
+    let b = buffer(env, this).filter(|b| b.kind == Kind::Vertex)?;
+    Some(D3DVERTEXBUFFER_DESC {
         Format: b.format as u32,
         Type: 6,
         Usage: b.usage,
         Pool: b.pool,
         Size: b.len,
         FVF: b.fvf,
-    };
-    output.write(env.cpu, desc).map_or(INVALID, |()| 0)
+    })
 }
-#[win32(d3d9,name="IDirect3DIndexBuffer9::GetDesc",level=implement)]
-fn index_desc(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DINDEXBUFFER_DESC>) -> u32 {
-    let Some(b) = buffer(env, this.addr()).filter(|b| b.kind == Kind::Index) else {
-        return INVALID;
-    };
-    let desc = D3DINDEXBUFFER_DESC {
+pub(super) fn index_desc_value(env: &Env<'_>, this: u32) -> Option<D3DINDEXBUFFER_DESC> {
+    let b = buffer(env, this).filter(|b| b.kind == Kind::Index)?;
+    Some(D3DINDEXBUFFER_DESC {
         Format: b.format as u32,
         Type: 7,
         Usage: b.usage,
         Pool: b.pool,
         Size: b.len,
+    })
+}
+#[win32(d3d9,name="IDirect3DVertexBuffer9::GetDesc",level=implement)]
+fn vertex_desc(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    output: GuestPtr<D3DVERTEXBUFFER_DESC>,
+) -> u32 {
+    let Some(desc) = vertex_desc_value(env, this.addr()) else {
+        return INVALID;
+    };
+    output.write(env.cpu, desc).map_or(INVALID, |()| 0)
+}
+#[win32(d3d9,name="IDirect3DIndexBuffer9::GetDesc",level=implement)]
+fn index_desc(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DINDEXBUFFER_DESC>) -> u32 {
+    let Some(desc) = index_desc_value(env, this.addr()) else {
+        return INVALID;
     };
     output.write(env.cpu, desc).map_or(INVALID, |()| 0)
 }
 
+pub(super) fn lock_op(
+    env: &mut Env<'_>,
+    this: u32,
+    kind: Kind,
+    offset: u32,
+    size: u32,
+    flags: u32,
+) -> Result<(u32, u32, u32), u32> {
+    let Some(b) = buffer(env, this).filter(|b| b.kind == kind) else {
+        return Err(INVALID);
+    };
+    let span = if size == 0 {
+        b.len.checked_sub(offset)
+    } else {
+        Some(size)
+    };
+    if offset > b.len
+        || span.is_none_or(|n| offset.checked_add(n).is_none_or(|end| end > b.len))
+        || flags & !(0x10 | 0x800 | 0x1000 | 0x2000 | 0x8000) != 0
+    {
+        return Err(INVALID);
+    }
+    let Some(locks) = b.locks.checked_add(1) else {
+        return Err(OUT_OF_MEMORY);
+    };
+    let storage = b.storage;
+    let Some(pointer) = storage.checked_add(offset) else {
+        return Err(INVALID);
+    };
+    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
+    else {
+        return Err(INVALID);
+    };
+    b.locks = locks;
+    #[cfg(feature = "d3d9-counters")]
+    env.ext.get_mut::<State>().frames.mapped(true);
+    Ok((storage, pointer, span.unwrap()))
+}
 fn lock(
     env: &mut Env<'_>,
     this: u32,
@@ -330,43 +402,20 @@ fn lock(
     output: GuestPtr<u32>,
     flags: u32,
 ) -> u32 {
-    let Some(b) = buffer(env, this).filter(|b| b.kind == kind) else {
-        return INVALID;
-    };
-    // Native optimized drivers may omit this validation. Never expose a Lock
-    // range outside the resource's real allocation or silently wrap arithmetic.
-    let size = if size == 0 {
-        b.len.checked_sub(offset)
-    } else {
-        Some(size)
-    };
-    if offset > b.len
-        || size.is_none_or(|n| offset.checked_add(n).is_none_or(|end| end > b.len))
-        || flags & !(0x10 | 0x800 | 0x1000 | 0x2000 | 0x8000) != 0
-    {
+    if adv_abi::guest::check_range(env.cpu, output.addr(), 4, Prot::WRITE).is_err() {
         return INVALID;
     }
-    let Some(locks) = b.locks.checked_add(1) else {
-        return OUT_OF_MEMORY;
-    };
-    let Some(pointer) = b.storage.checked_add(offset) else {
-        return INVALID;
+    let (_, pointer, _) = match lock_op(env, this, kind, offset, size, flags) {
+        Ok(locked) => locked,
+        Err(code) => return code,
     };
     if output.write(env.cpu, pointer).is_err() {
+        drop_lock(env, this);
         return INVALID;
     }
-    // Storage is guest memory, not a host slice. Draw snapshots have already
-    // consumed earlier data, so DISCARD/NOOVERWRITE never race the GPU reader.
-    let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
-    else {
-        return INVALID;
-    };
-    b.locks = locks;
-    #[cfg(feature = "d3d9-counters")]
-    env.ext.get_mut::<State>().frames.mapped(true);
     0
 }
-fn unlock(env: &mut Env<'_>, this: u32, kind: Kind) -> u32 {
+pub(super) fn unlock(env: &mut Env<'_>, this: u32, kind: Kind) -> u32 {
     let Some(Payload::Buffer(b)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.into())
     else {
         return INVALID;
@@ -488,6 +537,32 @@ pub(super) fn set_stream(
     }
     0
 }
+pub(super) fn get_stream_op(
+    env: &mut Env<'_>,
+    this: u32,
+    stream: u32,
+) -> Result<(u32, u32, u32), u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
+    };
+    if d.needs_reset {
+        return Err(INVALID);
+    }
+    let Some(s) = d.hot.borrow().buffers.streams.get(stream as usize).copied() else {
+        return Err(INVALID);
+    };
+    let pointer = match s.buffer {
+        Some(id) => match com(env).get_identity(&env.sys.objects, id) {
+            Some(Payload::Buffer(b)) => b.pointer,
+            _ => return Err(INVALID),
+        },
+        None => 0,
+    };
+    if pointer != 0 && add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok((pointer, s.offset, s.stride))
+}
 #[win32(d3d9,name="IDirect3DDevice9::GetStreamSource",level=implement)]
 pub(super) fn get_stream(
     env: &mut Env<'_>,
@@ -497,35 +572,20 @@ pub(super) fn get_stream(
     offset: GuestPtr<u32>,
     stride: GuestPtr<u32>,
 ) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
-    };
-    if d.needs_reset {
-        return INVALID;
-    }
-    let Some(s) = d.hot.borrow().buffers.streams.get(stream as usize).copied() else {
-        return INVALID;
-    };
     if [output, offset, stride]
         .iter()
         .any(|p| adv_abi::guest::check_range(env.cpu, p.addr(), 4, Prot::WRITE).is_err())
     {
         return INVALID;
     }
-    let pointer = match s.buffer {
-        Some(id) => match com(env).get_identity(&env.sys.objects, id) {
-            Some(Payload::Buffer(b)) => b.pointer,
-            _ => return INVALID,
-        },
-        None => 0,
+    let (pointer, off, strd) = match get_stream_op(env, this.addr(), stream) {
+        Ok(values) => values,
+        Err(code) => return code,
     };
-    if pointer != 0 && add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
     if output
         .write(env.cpu, pointer)
-        .and_then(|()| offset.write(env.cpu, s.offset))
-        .and_then(|()| stride.write(env.cpu, s.stride))
+        .and_then(|()| offset.write(env.cpu, off))
+        .and_then(|()| stride.write(env.cpu, strd))
         .is_err()
     {
         if pointer != 0 {
@@ -662,24 +722,31 @@ pub(super) fn set_indices_from(
     }
     0
 }
-#[win32(d3d9,name="IDirect3DDevice9::GetIndices",level=implement)]
-pub(super) fn get_indices(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
-    let Some(d) = device(env, this.addr()) else {
-        return INVALID;
+pub(super) fn get_indices_op(env: &mut Env<'_>, this: u32) -> Result<u32, u32> {
+    let Some(d) = device(env, this) else {
+        return Err(INVALID);
     };
     let pointer = match d.hot.borrow().buffers.indices {
         Some(id) => match com(env).get_identity(&env.sys.objects, id) {
             Some(Payload::Buffer(b)) => b.pointer,
-            _ => return INVALID,
+            _ => return Err(INVALID),
         },
         None => 0,
     };
+    if pointer != 0 && add_ref(env, pointer).is_none() {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(pointer)
+}
+#[win32(d3d9,name="IDirect3DDevice9::GetIndices",level=implement)]
+pub(super) fn get_indices(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     if adv_abi::guest::check_range(env.cpu, output.addr(), 4, Prot::WRITE).is_err() {
         return INVALID;
     }
-    if pointer != 0 && add_ref(env, pointer).is_none() {
-        return OUT_OF_MEMORY;
-    }
+    let pointer = match get_indices_op(env, this.addr()) {
+        Ok(pointer) => pointer,
+        Err(code) => return code,
+    };
     if output.write(env.cpu, pointer).is_err() {
         if pointer != 0 {
             release(env, pointer);
@@ -799,6 +866,35 @@ impl Indices {
     }
 }
 
+pub(super) fn decode_indices_slice(
+    state: &mut State,
+    raw: &[u8],
+    width: usize,
+    minimum: u32,
+    vertices: u32,
+    base: i32,
+) -> Result<Indices, u32> {
+    let end = minimum
+        .checked_add(vertices)
+        .filter(|_| vertices > 0)
+        .ok_or(INVALID)?;
+    let cache = &mut state.indices;
+    let mut indices = cache.capture(raw, width, || {
+        let values = raw.chunks_exact(width).map(|word| match *word {
+            [a, b] => u32::from(u16::from_le_bytes([a, b])),
+            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+            _ => unreachable!("index widths are two or four bytes"),
+        });
+        Indices::new(values)
+    });
+    let last = indices.first + indices.bytes.maximum().ok_or(INVALID)?;
+    if indices.first < minimum || last >= end || last > 0x000f_ffff {
+        return Err(INVALID);
+    }
+    indices.first = indices.first.checked_add_signed(base).ok_or(INVALID)?;
+    Ok(indices)
+}
+
 fn decode_indices(
     env: &mut Env<'_>,
     data: u32,
@@ -815,10 +911,6 @@ fn decode_indices(
     };
     let bytes = count.checked_mul(width).ok_or(INVALID)?;
     adv_abi::guest::check_range(env.cpu, data, bytes, Prot::READ).map_err(|_| INVALID)?;
-    let end = minimum
-        .checked_add(vertices)
-        .filter(|_| vertices > 0)
-        .ok_or(INVALID)?;
     let mut owned;
     let raw = if let Some(raw) = env.cpu.shared_bytes(data, bytes as usize) {
         raw
@@ -827,21 +919,14 @@ fn decode_indices(
         env.cpu.read(data, &mut owned).map_err(|_| INVALID)?;
         &owned
     };
-    let cache = &mut env.ext.get_mut::<State>().indices;
-    let mut indices = cache.capture(raw, width as usize, || {
-        let values = raw.chunks_exact(width as usize).map(|word| match *word {
-            [a, b] => u32::from(u16::from_le_bytes([a, b])),
-            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
-            _ => unreachable!("index widths are two or four bytes"),
-        });
-        Indices::new(values)
-    });
-    let last = indices.first + indices.bytes.maximum().ok_or(INVALID)?;
-    if indices.first < minimum || last >= end || last > 0x000f_ffff {
-        return Err(INVALID);
-    }
-    indices.first = indices.first.checked_add_signed(base).ok_or(INVALID)?;
-    Ok(indices)
+    decode_indices_slice(
+        env.ext.get_mut::<State>(),
+        raw,
+        width as usize,
+        minimum,
+        vertices,
+        base,
+    )
 }
 #[win32(d3d9,name="IDirect3DDevice9::DrawIndexedPrimitive",level=implement)]
 pub(super) fn draw_indexed(

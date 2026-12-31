@@ -267,5 +267,7 @@ fn receivers_and_objects_are_named_by_their_whole_address() {
 fn every_full_entry_is_a_registered_method() {
     let mut registry = Registry::default();
     crate::d3d9::register(&mut registry);
-    check_registered(&registry, "d3d9.dll", crate::d3d9::win64::METHODS);
+    for methods in crate::d3d9::win64::all_method_tables() {
+        check_registered(&registry, "d3d9.dll", methods);
+    }
 }

@@ -310,6 +310,7 @@ fn parameter(
 
 /// `count` elements of `size` bytes.
 #[cfg(feature = "gpu")]
+#[allow(dead_code)]
 pub(crate) fn bytes(count: u64, size: u64) -> Option<u64> {
     count.checked_mul(size)
 }

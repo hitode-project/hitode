@@ -6,7 +6,7 @@ pub(super) fn register(registry: &mut Registry) {
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::GetAvailableTextureMem",level=safe_fail)]
-fn available(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+pub(super) fn available(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     let valid = env.ext.try_get::<State>().is_some() && device(env, this.addr()).is_some();
     adv_abi::warn_unavailable(
         env,
