@@ -786,7 +786,7 @@ Manual batch imports MUST validate each package separately and create inactive s
 Explicit acceptance of a remote edition MUST verify the local head and launch fingerprint. The recovery transaction MUST cover backup and binding of the active set to the local executable. Divergent progress still requires conflict resolution.
 **Verification**: Test
 
-Launch SHOULD briefly identify synced progress from another device, including earlier pulls, unless the player skips sync. The hint MUST exclude inactive copies and heads superseded by local saves.
+The detail card and in-app launches SHOULD identify synced progress from another device until superseded by local saves. Fresh remote pulls on native Windows launches MAY pause briefly on the launch screen instead of posting a system notification. Skipped syncs and inactive copies MUST NOT trigger these hints.
 
 A manifest MUST match its advertised identity, kind, work, save set and digest before caching or applying it. Conflicting destinations and self-references MUST be rejected.
 

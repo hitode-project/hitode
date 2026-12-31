@@ -9,6 +9,8 @@ export const messages: Record<string, [string, string]> = {
   "LEConfig.xml 中未找到此 GUID。": ["GUID not found in LEConfig.xml.", "LEConfig.xml にこの GUID がありません。"],
   "已载入来自「{0}」的同步存档": ["Loaded synced save from “{0}”", "「{0}」の同期セーブを読み込みました"],
   "已载入同步存档": ["Loaded synced save", "同期セーブを読み込みました"],
+  "来自「{0}」": ["From {0}", "同期：{0}"],
+  "已同步存档": ["Synced save", "同期済みセーブ"],
   "配置 GUID": ["Profile GUID", "プロファイル GUID"],
   "「{0}」版本过旧，更新后可同步游戏库": ["Update Hitode on “{0}” to sync the library", "「{0}」の Hitode を更新するとライブラリを同期できます"],
   "已是最新": ["Up to date", "最新の状態です"],

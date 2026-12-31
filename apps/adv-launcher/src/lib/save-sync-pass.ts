@@ -96,21 +96,38 @@ export async function collectSaveSources(
   return result;
 }
 
-// null means local. An empty string is a remote save without a display name.
-export function launchSaveSource(
+export type LaunchSaveHint = {
+  /** null means local. An empty string is a remote save without a display name. */
+  source: string | null;
+  /** True only when this launch pass itself pulled or chose the remote save. */
+  fresh: boolean;
+};
+
+export function launchSaveHint(
   skip: boolean, info: Pick<GameSyncInfoView, "syncedIn" | "fromDeviceName">,
   pass: SyncPass, setId?: string, resolved: string | null = null,
-): string | null {
-  if (skip) return null;
+): LaunchSaveHint {
+  if (skip) return { source: null, fresh: false };
   for (const report of [pass.cloud, pass.lan?.report]) {
     for (const item of report?.outcomes ?? []) {
       if (item.action !== "pulled" && item.action !== "createdLocalSet") continue;
       if (setId && setId !== item.localSetId) continue;
       if (item.action === "pulled" && !item.materialized) continue;
-      return item.fromDeviceName.trim();
+      return { source: item.fromDeviceName.trim(), fresh: true };
     }
   }
-  return resolved ?? (info.syncedIn ? info.fromDeviceName?.trim() ?? "" : null);
+  if (resolved !== null) return { source: resolved, fresh: true };
+  return info.syncedIn
+    ? { source: info.fromDeviceName?.trim() ?? "", fresh: false }
+    : { source: null, fresh: false };
+}
+
+// null means local. An empty string is a remote save without a display name.
+export function launchSaveSource(
+  skip: boolean, info: Pick<GameSyncInfoView, "syncedIn" | "fromDeviceName">,
+  pass: SyncPass, setId?: string, resolved: string | null = null,
+): string | null {
+  return launchSaveHint(skip, info, pass, setId, resolved).source;
 }
 
 export function remoteChoice(conflict: SyncConflict, resolution: ConflictResolution): string | null {

@@ -543,12 +543,7 @@ pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-fn toast(
-    app: &AppHandle,
-    text: &str,
-    target: SyncTarget,
-    tag: &str,
-) -> windows::core::Result<ToastNotification> {
+fn toast(app: &AppHandle, text: &str, target: SyncTarget) -> windows::core::Result<()> {
     let xml = ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
     let fields = xml.GetElementsByTagName(&HSTRING::from("text"))?;
     for (i, value) in ["Hitode", text].iter().enumerate() {
@@ -556,13 +551,8 @@ fn toast(
             .Item(i as u32)?
             .AppendChild(&xml.CreateTextNode(&HSTRING::from(*value))?)?;
     }
-    if tag == "launch-save" {
-        let audio = xml.CreateElement(&HSTRING::from("audio"))?;
-        audio.SetAttribute(&HSTRING::from("silent"), &HSTRING::from("true"))?;
-        xml.DocumentElement()?.AppendChild(&audio)?;
-    }
     let notification = ToastNotification::CreateToastNotification(&xml)?;
-    notification.SetTag(&HSTRING::from(tag))?;
+    notification.SetTag(&HSTRING::from("save-sync"))?;
     let handle = app.clone();
     notification.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, _| {
@@ -573,51 +563,7 @@ fn toast(
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
         app.config().identifier.as_str(),
     ))?
-    .Show(&notification)?;
-    Ok(notification)
-}
-
-// A minimized manager cannot display the in-app pill. The system notification
-// uses fixed text only. Dropping the sender on early exit dismisses it too.
-pub(super) fn launch_hint(app: &AppHandle, id: &str) -> std::sync::mpsc::Sender<()> {
-    let (end, finished) = std::sync::mpsc::channel();
-    if !app.state::<Companion>().prefs().notifications {
-        return end;
-    }
-    let text = localized(
-        app,
-        [
-            "已载入同步存档",
-            "同期セーブを読み込みました",
-            "Loaded synced save",
-        ],
-    );
-    let target = SyncTarget::game(id);
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if matches!(
-            finished.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        ) {
-            return;
-        }
-        let Ok(notification) = toast(&handle, text, target, "launch-save") else {
-            return;
-        };
-        let app = handle.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let _ = finished.recv_timeout(std::time::Duration::from_millis(3500));
-            let identifier = HSTRING::from(app.config().identifier.as_str());
-            let _ = app.run_on_main_thread(move || {
-                if let Ok(notifier) =
-                    ToastNotificationManager::CreateToastNotifierWithId(&identifier)
-                {
-                    let _ = notifier.Hide(&notification);
-                }
-            });
-        });
-    });
-    end
+    .Show(&notification)
 }
 
 /// Use the same Chinese, Japanese, English order as menu.rs.
@@ -638,7 +584,7 @@ pub(crate) fn notify(app: &AppHandle, target: SyncTarget, text: [&'static str; 3
     let text = localized(app, text).to_owned();
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Err(error) = toast(&handle, &text, target, "save-sync") {
+        if let Err(error) = toast(&handle, &text, target) {
             log::warn!("Could not show the sync notification: {error}");
         }
     });

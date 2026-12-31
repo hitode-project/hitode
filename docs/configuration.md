@@ -74,11 +74,12 @@ The first confirmed package for a game without local saves applies directly.
 Existing saves stay in place unless you choose to back them up and overwrite
 them. Other packages for the same game become inactive save sets.
 
-A brief hint at launch identifies a synced save from another device, including
-one received earlier. It stops appearing after you save locally or when you
-skip sync. Creating an inactive copy alone does not trigger the hint. When
-the Windows manager minimizes, a silent notification omits the device name
-and follows the notification preference.
+The game card’s **Saves** row marks an active synced save from another device
+until you save locally. On platforms that run games inside Hitode, a brief
+floating hint also appears at launch unless you skip sync. On Windows, a fresh
+pull or remote conflict choice pauses briefly on the launch screen to show the
+same notice, without showing a system notification. Creating an inactive copy
+alone does not trigger either indicator.
 
 Sync uses a linked VNDB, Bangumi or NextMoe ID, an executable fingerprint
 or a manual work key. Existing fingerprint pairs keep working after linking.

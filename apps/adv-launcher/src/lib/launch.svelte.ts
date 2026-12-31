@@ -1,5 +1,5 @@
 import { waitForLaunchEdits } from "./locale-profiles";
-import { launchSaveSource, remoteChoice } from "./save-sync-pass";
+import { launchSaveHint, remoteChoice } from "./save-sync-pass";
 import { t } from "./i18n.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { androidStorage } from "./android-access.svelte";
@@ -127,7 +127,7 @@ class Runs {
   hint(id: string, from: string | null) {
     clearTimeout(this.#hintTimer);
     this.saveHint = from === null ? null : { id, from };
-    if (from !== null) this.#hintTimer = setTimeout(() => this.saveHint = null, 3500);
+    if (from !== null) this.#hintTimer = setTimeout(() => this.saveHint = null, 2500);
   }
 
   summaries = $state<Record<string, RunSummary | null>>({});
@@ -185,9 +185,9 @@ class Runs {
   }
 
   /** Starts `gameId` through the host. */
-  start(gameId: string, exe?: string, syncedSave = false): Promise<void> {
+  start(gameId: string, exe?: string): Promise<void> {
     const request = device.nativeLaunch
-      ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe, syncedSave)
+      ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe)
       : startGame(gameId, exe);
     const started = request.then(() => {
       if (this.#starting[gameId] !== started) return;
@@ -351,6 +351,8 @@ export class LaunchFlow {
   reason = $state("");
   syncConflict = $state<SyncConflict | null>(null);
   syncCompat = $state<CompatMismatch | null>(null);
+  /** Brief on-screen notice when a native Windows launch just pulled a synced save. */
+  syncedNotice = $state<string | null>(null);
   #syncSource = $state<SyncSource | "network">("lan");
   syncError = $state("");
   recovering = $state(false);
@@ -359,6 +361,7 @@ export class LaunchFlow {
   #exe: () => string | undefined;
   #alive = true;
   #submitted = false;
+  #cancelPause: (() => void) | null = null;
   #selectedSet: string | undefined;
   #resolved: string | null = null;
 
@@ -384,6 +387,19 @@ export class LaunchFlow {
     });
     $effect(() => () => {
       this.#alive = false;
+      this.#cancelPause?.();
+    });
+  }
+
+  #pause(ms: number): Promise<void> {
+    return new Promise((done) => {
+      const finish = () => {
+        clearTimeout(timer);
+        if (this.#cancelPause === finish) this.#cancelPause = null;
+        done();
+      };
+      const timer = setTimeout(finish, ms);
+      this.#cancelPause = finish;
     });
   }
 
@@ -393,6 +409,7 @@ export class LaunchFlow {
     this.reason = "";
     this.syncConflict = null;
     this.syncCompat = null;
+    this.syncedNotice = null;
     this.syncError = "";
     if (jit.active && !playback(id).tuning?.interpreter && !jitDeclined) {
       if (!jit.status) await jit.refresh();
@@ -444,7 +461,7 @@ export class LaunchFlow {
       this.#unsupported();
       return;
     }
-    let source: string | null = null;
+    let hint: { source: string | null; fresh: boolean } = { source: null, fresh: false };
     this.#selectedSet = undefined;
     if (device.saveSets) try {
       const check = await checkLaunchSaves(id);
@@ -466,7 +483,7 @@ export class LaunchFlow {
         // Unable to inspect sync state: fall through to local launch.
       }
       if (!this.#alive || this.view !== "prepare") return;
-      source = this.#resolved;
+      hint = this.#resolved !== null ? { source: this.#resolved, fresh: true } : { source: null, fresh: false };
       if (info) {
         const active = () => this.#alive && this.view === "prepare" && id === this.#gameId();
         const pass = await syncGameSources(id, info, true, active);
@@ -486,13 +503,23 @@ export class LaunchFlow {
         if (pass.lan || pass.cloud || pass.lanError || pass.cloudError) {
           info = await getGameSyncInfo(id, this.#selectedSet).catch(() => info);
         }
-        source = launchSaveSource(this.#skipSync(), info ?? {}, pass, this.#selectedSet, this.#resolved);
+        hint = launchSaveHint(this.#skipSync(), info ?? {}, pass, this.#selectedSet, this.#resolved);
       }
     }
     if (!this.#alive || this.view !== "prepare") return;
+    if (hint.source !== null) {
+      if (device.windowsNative) {
+        if (hint.fresh) {
+          this.syncedNotice = hint.source;
+          await this.#pause(900);
+          if (!this.#alive || this.view !== "prepare") return;
+        }
+      } else {
+        runs.hint(id, hint.source);
+      }
+    }
     this.#submitted = true;
-    if (source !== null) runs.hint(id, source);
-    runs.start(id, this.#exe(), source !== null).then(
+    runs.start(id, this.#exe()).then(
       () => {
         // The game may already have ended or been cancelled, which leaves
         // this screen or fails it.
@@ -582,6 +609,8 @@ export class LaunchFlow {
     if (!this.#alive) return;
     const id = this.#gameId();
     this.#alive = false;
+    this.#cancelPause?.();
+    this.syncedNotice = null;
     if (this.#submitted) {
       runs.hint(id, null);
       void runs.stop(id, true);
