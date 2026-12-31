@@ -29,7 +29,7 @@ pub fn read<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         unreachable!()
     };
     let [handle, event, length] = [handle, event, length].map(|arg| arg as u32);
-    if env.is_64() && (apc != 0 || context != 0) {
+    if env.is_64() && apc != 0 {
         return status::done(status::NOT_SUPPORTED);
     }
     if io == 0 {
@@ -762,7 +762,7 @@ pub(super) fn async_data(handle: u32, event: u32, apc: u64, context: u64, io: u6
 /// NtDeviceIoControlFile: disk-family requests first try Wine's CD-ROM path.
 pub fn device_control<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
     let (handle, code) = (args[0] as u32, args[5] as u32);
-    if env.is_64() && (args[2] != 0 || args[3] != 0) {
+    if env.is_64() && args[2] != 0 {
         return status::done(status::NOT_SUPPORTED);
     }
     if handle == u32::MAX {
@@ -909,7 +909,7 @@ pub fn unlock<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
 /// NtNotifyChangeDirectoryFile(handle, event, apc, context, *io, buffer,
 /// size, filter, subtree).
 pub fn notify_change<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
-    if env.is_64() && (args[2] != 0 || args[3] != 0) {
+    if env.is_64() && args[2] != 0 {
         return status::done(status::NOT_SUPPORTED);
     }
     if args[4] == 0 {

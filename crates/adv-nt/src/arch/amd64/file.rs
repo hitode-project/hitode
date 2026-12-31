@@ -136,7 +136,9 @@ pub(super) fn prepare(
     let mem = &mut machine.vm.memory;
     let handle = a[0] as u32;
     let flush = name == "NtFlushBuffersFile";
-    if !flush && (a[2] != 0 || a[3] != 0) {
+    // A synchronous handle posts no completion packet, so the context that
+    // ReadFile and WriteFile pass with an OVERLAPPED does not matter.
+    if !flush && a[2] != 0 {
         return Ok(None);
     }
     let fd = match server::handle_fd(env, handle) {

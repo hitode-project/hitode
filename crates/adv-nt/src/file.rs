@@ -90,7 +90,7 @@ pub fn write<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         unreachable!()
     };
     let [handle, event, length] = [handle, event, length].map(|arg| arg as u32);
-    if env.is_64() && (apc != 0 || apc_context != 0) {
+    if env.is_64() && apc != 0 {
         return status::done(status::NOT_SUPPORTED);
     }
     let fd = match server::handle_fd(env, handle) {
@@ -861,7 +861,7 @@ pub fn control<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         unreachable!()
     };
     let [handle, code, out_size] = [handle, code, out_size].map(|arg| arg as u32);
-    if env.is_64() && (args[2] != 0 || args[3] != 0) {
+    if env.is_64() && args[2] != 0 {
         return status::done(status::NOT_SUPPORTED);
     }
     if io == 0 {

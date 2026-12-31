@@ -44,6 +44,8 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 
 For sequential buffered reads on a synchronous read-only handle, the AMD64 file worker can read ahead by up to 128 KiB. The extra bytes do not advance the file position. A later read can consume them only at the expected offset on the same open file with unchanged size, timestamps and file revision. A live writable view of the file suspends read-ahead, because its stores do not change the revision.
 
+A context without a user APC names a completion packet, which only an asynchronous handle posts. `ReadFile` and `WriteFile` pass their `OVERLAPPED` there, so a synchronous handle accepts and ignores it.
+
 ### NT-FILE-2 File waits and cancellation
 
 **Rule**: File locks, directory notifications, and I/O cancellation MUST follow Wine 11. Their waits MUST use the machine's scheduler.

@@ -250,7 +250,7 @@ pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         handle,
         event,
         apc,
-        context,
+        _context,
         io,
         buffer,
         length,
@@ -263,7 +263,7 @@ pub fn query<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         unreachable!()
     };
     let [handle, event, length, class] = [handle, event, length, class].map(|arg| arg as u32);
-    if env.is_64() && (apc != 0 || context != 0) {
+    if env.is_64() && apc != 0 {
         return status::done(status::NOT_SUPPORTED);
     }
     // NT BOOLEAN arguments occupy a stack word, but only its low byte is defined.

@@ -534,6 +534,43 @@ fn native_io(root: &std::path::Path, env: &mut crate::dispatch::amd64::NtCtx<'_>
     m.vm.memory.read(io, &mut iosb).unwrap();
     assert_eq!(iosb, [0xcc; 16]);
 
+    // ReadFile passes its OVERLAPPED as the context. On a synchronous handle
+    // that posts nothing, and the read starts at the given offset.
+    let h = fd_to_handle(
+        env,
+        std::fs::File::open(&path).unwrap().as_raw_fd(),
+        0x100001,
+    )
+    .unwrap();
+    handle_fd(env, h).unwrap();
+    set_options(env, h, 0x20);
+    m.state.regs[10] = h.into();
+    m.state.regs[2] = 0;
+    m.state.regs[9] = io;
+    m.vm.memory.write(offset, &1u64.to_le_bytes()).unwrap();
+    m.vm.memory
+        .write(
+            stack + 40,
+            [io, data, 3, offset, 0]
+                .map(u64::to_le_bytes)
+                .as_flattened(),
+        )
+        .unwrap();
+    let Action::File(req) =
+        syscall(&mut m, &mut process, &mut thread, number("NtReadFile"), env).unwrap()
+    else {
+        panic!("expected queued read")
+    };
+    let (target, job) = req.begin();
+    let code = target.finish(env, &mut m.vm.memory, &mut process, job());
+    assert_eq!(code.unwrap(), 0);
+    m.vm.memory.read(data, &mut bytes).unwrap();
+    assert_eq!(&bytes[..4], b"avee");
+    m.vm.memory.read(io, &mut iosb).unwrap();
+    assert_eq!(iosb[..4], [0; 4]);
+    assert_eq!(iosb[8..], 3u64.to_le_bytes());
+    close(env, h).unwrap();
+
     // Another thread may run the completion of a request whose thread ended.
     m.vm.memory.write(io, &[0xcc; 16]).unwrap();
     let mut done = [0; 64];
