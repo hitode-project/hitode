@@ -862,17 +862,32 @@ mod launch {
             }
         }
 
-        // A timed delay can skip only after the host releases its input.
+        // A timed delay can skip only after the host releases its input, and
+        // single-process Session64 must clear INTERRUPT before consulting the
+        // real WakeEvent + KeyState skip predicate.
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
         let held = Arc::new(AtomicBool::new(true));
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        let keys = Arc::new(adv_sync::input::KeyState::default());
+        keys.set(0x11, true);
+        wake.signal();
         let mut options = adv_runtime::wine::session::Win64Options::from(SessionOptions {
             main_arguments: "delay".into(),
             ..Default::default()
         });
-        options.time_skip = Some(Arc::new(|_| true));
+        let pending_input = wake.interrupt_flag();
+        let skip_keys = keys.clone();
+        options.wake = Some(wake);
+        options.time_skip = Some(Arc::new(move |startup_poll| {
+            pending_input.load(Ordering::Acquire) & adv_sync::pending::INTERRUPT == 0
+                && (startup_poll
+                    || [0x11, 0xa2, 0xa3]
+                        .iter()
+                        .any(|key| skip_keys.get(*key) & 0x80 != 0))
+        }));
         let state = held.clone();
         options.held_input = Some(Arc::new(move || state.load(Ordering::Acquire)));
         let config = Config {

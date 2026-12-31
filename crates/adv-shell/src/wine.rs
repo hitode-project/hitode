@@ -1792,6 +1792,7 @@ fn run_amd64_session(
     let mut suspension = super::Suspension::default();
     let mut frames = Frames64::default();
     let mut slices: u64 = 0;
+    let mut close_at: Option<Instant> = None;
     let keys = &host.keys;
     let mut control = options
         .control_stdin
@@ -1821,8 +1822,15 @@ fn run_amd64_session(
                 match event {
                     window::Event::Close => {
                         user_closed = true;
-                        outcome.reason = "host_window_closed";
-                        break 'run;
+                        suspension.apply(&mut audio, None, Some(false), |paused| {
+                            session.set_suspended(paused);
+                        });
+                        if session.close() {
+                            close_at.get_or_insert_with(Instant::now);
+                        } else {
+                            outcome.reason = "host_window_closed";
+                            break 'run;
+                        }
                     }
                     window::Event::ForceClose => {
                         user_force_closed = true;
@@ -1895,6 +1903,11 @@ fn run_amd64_session(
                         session
                             .release_mouse_buttons(window, pressed)
                             .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+                        for key in [1, 2, 4] {
+                            if pressed & key == 0 && keys.get(key) != 0 {
+                                keys.set(key, false);
+                            }
+                        }
                     }
                     window::Event::Disc(_, _, reply) => {
                         let _ = reply.send(Err(
@@ -1938,8 +1951,18 @@ fn run_amd64_session(
                 control::acknowledge(result);
                 if close {
                     user_closed = true;
-                    outcome.reason = "host_window_closed";
-                    break 'run;
+                    suspension.apply(&mut audio, None, Some(false), |paused| {
+                        session.set_suspended(paused);
+                    });
+                    if session.input_view().top != 0 {
+                        close_at.get_or_insert_with(Instant::now);
+                        if let Some(worker) = worker.as_mut() {
+                            worker.hide();
+                        }
+                    } else {
+                        outcome.reason = "host_window_closed";
+                        break 'run;
+                    }
                 }
             }
         }
@@ -1957,6 +1980,10 @@ fn run_amd64_session(
             .is_some_and(|limit| frames.presented >= limit)
         {
             outcome.reason = "frame_limit";
+            break 'run;
+        }
+        if close_at.is_some_and(|at| at.elapsed() >= CLOSE_GRACE) {
+            outcome.reason = "host_window_closed";
             break 'run;
         }
 

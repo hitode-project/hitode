@@ -355,6 +355,7 @@ impl Session64 {
         if let Some(code) = self.finished {
             return Stop::Exited(code);
         }
+        self.wake.take_interrupt();
         let result = self.run_frame(deadline);
         let code = match result {
             Ok(FrameExit64::Returned) => self.machine.state.regs[0] as u32,

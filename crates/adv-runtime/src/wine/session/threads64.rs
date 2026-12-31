@@ -614,6 +614,9 @@ impl Session64 {
     /// waiting slot runs its continuation. Relative timeouts stay absolute.
     fn select(&mut self, deadline: Option<Instant>) -> Result<bool, String> {
         'select: loop {
+            if !self.family_slice {
+                self.wake.take_interrupt();
+            }
             if self.pauses(deadline) {
                 return Ok(false);
             }
@@ -783,7 +786,8 @@ impl Session64 {
                 .guest_deadline
                 .map(|ticks| ticks.div_ceil(10));
             let until = next.into_iter().chain(server).min();
-            if let Some(at) = until
+            if !self.family_slice
+                && let Some(at) = until
                 && at > now
                 && self.skip_idle(at, next)
             {
@@ -803,26 +807,34 @@ impl Session64 {
         }
     }
 
-    /// Called only after every thread has been polled and none can run.
-    fn skip_idle(&self, at: u64, next: Option<u64>) -> bool {
-        let Some(source) = &self.time_skip else {
-            return false;
-        };
-        let mut services = self.services.borrow_mut();
+    /// Whether this native process has runnable threads, is suspended, or has
+    /// in-flight async file I/O that forbids advancing the shared family clock.
+    pub(super) fn blocks_skip(&self) -> bool {
+        self.suspended
+            || self.workers.files.busy()
+            || self.threads.iter().any(|slot| {
+                matches!(
+                    slot.state,
+                    State64::Ready | State64::File | State64::Boundary(..) | State64::Stopping(_)
+                )
+            })
+    }
+
+    /// If an active timed wait allows advancing the shared clock to `at`,
+    /// return whether every active thread is in a pre-first-frame clock poll.
+    pub(super) fn skip_authorization(&self, at: u64, exact: Option<u64>) -> Option<bool> {
+        let services = self.services.borrow();
         if self.suspended
             || self.workers.files.busy()
-            || self.wake.frontend_pending()
             || services.sys.frame_pacer_input_held()
             || self
                 .held_input
                 .as_ref()
                 .map_or_else(|| adv_drv::user::input::held(&services.ext), |held| held())
         {
-            return false;
+            return None;
         }
         let mut startup_poll = services.sys.completed_frames == 0;
-        // A nearer server timer (for example the display tick) shortens
-        // the jump without changing which guest wait authorizes it.
         let mut eligible = false;
         for slot in &self.threads {
             let (wait, allowed) = match &slot.state {
@@ -830,7 +842,7 @@ impl Session64 {
                 State64::Driver(wait, allowed) | State64::Waiting(wait, _, _, allowed) => {
                     (wait, *allowed)
                 }
-                _ => return false,
+                _ => return None,
             };
             startup_poll &= matches!(wait, Wait::ClockPoll(_));
             let deadline = match wait {
@@ -838,23 +850,38 @@ impl Session64 {
                 Wait::Object { deadline, .. } | Wait::Objects { deadline, .. } => *deadline,
                 Wait::Yield => None,
             };
-            eligible |= allowed
-                && deadline.is_some()
-                && deadline == next
-                && slot.suspended.is_none()
-                && !slot.signal_wait;
+            let matches_target = match exact {
+                Some(next) => deadline == Some(next),
+                None => deadline.is_some_and(|d| d >= at),
+            };
+            eligible |= allowed && matches_target && slot.suspended.is_none() && !slot.signal_wait;
         }
-        if !eligible || !source(startup_poll) {
+        eligible.then_some(startup_poll)
+    }
+
+    /// Called only after every thread has been polled and none can run.
+    fn skip_idle(&self, at: u64, next: Option<u64>) -> bool {
+        let Some(source) = &self.time_skip else {
+            return false;
+        };
+        if self.wake.frontend_pending() {
             return false;
         }
-        let sys = &mut services.sys;
-        let delta = at.saturating_sub(sys.clock.now_us());
-        if delta == 0 || !source(startup_poll) {
+        let Some(startup_poll) = self.skip_authorization(at, next) else {
+            return false;
+        };
+        if !source(startup_poll) {
             return false;
         }
-        sys.clock.epoch_us += delta;
-        sys.scheduling.active_time_skips += 1;
-        sys.scheduling.active_time_skip_us += delta;
+        let mut services = self.services.borrow_mut();
+        if at <= services.sys.clock.now_us() || !source(startup_poll) {
+            return false;
+        }
+        let delta = services.sys.clock.skip_to(at);
+        if delta == 0 {
+            return false;
+        }
+        services.record_time_skip(delta);
         true
     }
 

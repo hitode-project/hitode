@@ -677,14 +677,6 @@ impl Mixed {
         let mut clock = root.services(|m| m.sys.clock.clone());
         let mut idle = BTreeMap::new();
         let settings = factory.settings;
-        let skip = match (&settings.time_skip, &settings.held_input) {
-            (Some(source), Some(held)) => {
-                let (source, held) = (source.clone(), held.clone());
-                Some(std::sync::Arc::new(move |poll| !held() && source(poll))
-                    as std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>)
-            }
-            _ => settings.time_skip.clone(),
-        };
         loop {
             factory.wake.take_interrupt();
             let now = Instant::now();
@@ -698,15 +690,6 @@ impl Mixed {
                 .chain(self.root_live.then_some(self.root));
             let id = ids.min_by_key(|id| (*id <= self.cursor, *id)).unwrap();
             self.cursor = id;
-            // Only the foreground can advance the shared clock. Peers must
-            // have returned their leases with no deadline to overtake.
-            let can_skip = id == self.foreground.id()
-                && self
-                    .members
-                    .keys()
-                    .copied()
-                    .chain(self.root_live.then_some(self.root))
-                    .all(|peer| peer == id || idle.get(&peer) == Some(&None));
             let mut child = self.members.remove(&id);
             let (mut run, parked_root) = match &mut child {
                 Some(member) => (
@@ -715,14 +698,12 @@ impl Mixed {
                 ),
                 None => (root.reborrow(), None),
             };
+            // Never let a single slice advance the shared clock while peers may
+            // be runnable, woken during the slice, or waiting on async I/O.
             match &mut run {
-                Task::I386(m) => m.set_time_skip_source(if can_skip { skip.clone() } else { None }),
+                Task::I386(m) => m.set_time_skip_source(None),
                 Task::Native(s) => {
-                    s.time_skip = if can_skip {
-                        settings.time_skip.clone()
-                    } else {
-                        None
-                    };
+                    s.time_skip = None;
                     s.held_input = settings.held_input.clone();
                 }
             }
@@ -829,6 +810,11 @@ impl Mixed {
                 if idle.len() != self.members.len() + usize::from(self.root_live) {
                     continue;
                 }
+                if self.skip_idle(&mut root, &idle, &mut clock, factory) {
+                    root.services(|m| m.sys.clock = clock.clone());
+                    idle.clear();
+                    continue;
+                }
                 let guest = idle.values().flatten().min().map(|&deadline| {
                     Duration::from_micros(deadline.saturating_sub(clock.now_us()))
                 });
@@ -846,6 +832,105 @@ impl Mixed {
                 idle.clear();
             }
         }
+    }
+
+    /// Advance the shared clock only after every live member is idle, `deliver()`
+    /// saw no pending wakeups, and no member has runnable threads or in-flight
+    /// async file I/O (PROC-CLOCK-2).
+    fn skip_idle(
+        &mut self,
+        root: &mut Task<'_>,
+        idle: &BTreeMap<i32, Option<u64>>,
+        clock: &mut adv_machine::clock::Clock,
+        factory: &Factory<'_>,
+    ) -> bool {
+        let Some(source) = &factory.settings.time_skip else {
+            return false;
+        };
+        if factory.wake.frontend_pending()
+            || factory
+                .settings
+                .held_input
+                .as_ref()
+                .is_some_and(|held| held())
+        {
+            return false;
+        }
+        let root_blocks = self.root_live
+            && match root {
+                Task::I386(m) => m.has_ready_context(),
+                Task::Native(s) => s.blocks_skip(),
+            };
+        if root_blocks
+            || self.members.values().any(|member| match member {
+                Member::I386(m) => m.has_ready_context(),
+                Member::Native(s) => s.blocks_skip(),
+            })
+        {
+            return false;
+        }
+        let guest = idle.values().flatten().copied().min();
+        let server = root.services(|m| {
+            m.ext
+                .get::<Shared>()
+                .driver
+                .borrow()
+                .guest_deadline
+                .map(|ticks| ticks.div_ceil(10))
+        });
+        let Some(at) = guest.into_iter().chain(server).min() else {
+            return false;
+        };
+        if at <= clock.now_us() {
+            return false;
+        }
+        let fg_id = self.foreground.id();
+        let held_input = factory.settings.held_input.as_ref();
+        let authorize_i386 = |m: &Machine<Cpu>| -> Option<bool> {
+            if m.sys.frame_pacer_input_held()
+                || held_input.is_none() && adv_drv::user::input::held(&m.ext)
+            {
+                return None;
+            }
+            m.skip_authorization(at)
+        };
+        let startup_poll = if fg_id == self.root && self.root_live {
+            match root {
+                Task::I386(m) => authorize_i386(m),
+                Task::Native(s) => s.skip_authorization(at, None),
+            }
+        } else if let Some(member) = self.members.get(&fg_id) {
+            match member {
+                Member::I386(m) => authorize_i386(m),
+                Member::Native(s) => s.skip_authorization(at, None),
+            }
+        } else {
+            None
+        };
+        let Some(startup_poll) = startup_poll else {
+            return false;
+        };
+        if !source(startup_poll) {
+            return false;
+        }
+        // Re-check live intent right at commit.
+        if !source(startup_poll) {
+            return false;
+        }
+        let advanced = clock.skip_to(at);
+        if advanced == 0 {
+            return false;
+        }
+        let record = |m: &mut Machine<Cpu>| {
+            m.sys.clock = clock.clone();
+            m.record_time_skip(advanced);
+        };
+        if fg_id == self.root && self.root_live {
+            root.services(record);
+        } else if let Some(member) = self.members.get_mut(&fg_id) {
+            member.services(record);
+        }
+        true
     }
 }
 

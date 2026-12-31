@@ -2820,6 +2820,47 @@ impl<B: Backend> Machine<B> {
         if advanced == 0 {
             return false;
         }
+        self.record_time_skip(advanced);
+        true
+    }
+
+    /// Whether any active guest context is currently ready to run.
+    pub fn has_ready_context(&self) -> bool {
+        self.sys.active_contexts().any(|context| context.is_ready())
+    }
+
+    /// If an active wait allows advancing the shared clock to `at`, return
+    /// whether every active context is in a pre-first-frame clock poll.
+    pub fn skip_authorization(&self, at: u64) -> Option<bool> {
+        if self.has_ready_context() {
+            return None;
+        }
+        let startup_poll = self.sys.completed_frames == 0
+            && self.sys.active_contexts().all(|context| {
+                matches!(
+                    context.state,
+                    State::Blocked {
+                        wait: Wait::ClockPoll(_),
+                        ..
+                    }
+                )
+            });
+        let eligible = self.sys.active_contexts().any(|context| {
+            let State::Blocked {
+                wait,
+                allow_time_skip: true,
+                ..
+            } = &context.state
+            else {
+                return false;
+            };
+            wait.deadline().is_some_and(|deadline| deadline >= at)
+        });
+        eligible.then_some(startup_poll)
+    }
+
+    /// Record an explicit clock jump performed by an external family scheduler.
+    pub fn record_time_skip(&mut self, advanced: u64) {
         self.sys.scheduling.active_time_skips += 1;
         if let Some(diagnostics) = &mut self.sys.stats.wait_diagnostics {
             diagnostics.skip(advanced);
@@ -2829,7 +2870,6 @@ impl<B: Backend> Machine<B> {
             .scheduling
             .active_time_skip_us
             .saturating_add(advanced);
-        true
     }
 
     /// Limit one `run` invocation using host wall time, independently of `Clock`.

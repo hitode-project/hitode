@@ -428,7 +428,7 @@ impl Clock {
     /// Explicit user-requested time skipping. The scheduler must first prove
     /// there are no runnable contexts and select an eligible timed deadline.
     /// This never changes a device clock or compensates a passive host stall.
-    pub(crate) fn skip_to(&mut self, deadline: u64) -> u64 {
+    pub fn skip_to(&mut self, deadline: u64) -> u64 {
         if matches!(
             self.state.mode.get(),
             ClockMode::Real {
