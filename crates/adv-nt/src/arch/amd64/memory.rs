@@ -287,7 +287,7 @@ impl Process64 {
             let placement = if base != 0 {
                 Placement::Fixed(GuestVa(start))
             } else if kind & MEM_TOP_DOWN != 0 {
-                Placement::TopDown
+                Placement::ApertureTopDown
             } else {
                 Placement::BottomUp
             };
@@ -730,6 +730,106 @@ mod tests {
                 .unwrap()
                 .start,
             2 * GRANULE
+        );
+    }
+
+    // spec: A64-AMD64-2, NT-SYS-2
+    #[cfg(unix)]
+    #[test]
+    fn mem_top_down_prefers_active_aperture_then_falls_back_above() {
+        use adv_machine::amd64::Machine64;
+        use adv_pe::{Pe64Image, scn};
+
+        let mut exe = vec![0u8; 0x600];
+        exe[0..2].copy_from_slice(b"MZ");
+        exe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        exe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        exe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        exe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        exe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        exe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+        exe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        exe[0x98 + 16..0x98 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        exe[0x98 + 24..0x98 + 32].copy_from_slice(&GRANULE.to_le_bytes());
+        exe[0x98 + 32..0x98 + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        exe[0x98 + 36..0x98 + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        exe[0x98 + 56..0x98 + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        exe[0x98 + 60..0x98 + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        exe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sh = 0x188;
+        exe[sh..sh + 5].copy_from_slice(b".text");
+        exe[sh + 8..sh + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        exe[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        exe[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        exe[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        exe[sh + 36..sh + 40].copy_from_slice(&(scn::MEM_READ | scn::MEM_EXECUTE).to_le_bytes());
+
+        let ap_width = 8 * GRANULE;
+        let mut m = Machine64::with_aperture(64, GuestVa(0), ap_width as usize).unwrap();
+        let mut images = crate::image64::Images64::default();
+        let image = Pe64Image::parse(&exe).unwrap();
+        images
+            .map(&mut m.vm, &image, Placement::Fixed(GuestVa(GRANULE)))
+            .unwrap();
+        let mut process =
+            Process64::new(&mut m.vm, images, GuestVa(GRANULE), 0x1000, false).unwrap();
+
+        let top_down = MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN;
+        // Normal MEM_TOP_DOWN lands inside the aperture first.
+        let inside = process
+            .nt_allocate_virtual_memory(&mut m.vm, 0, GRANULE, 0, top_down, PAGE_READWRITE)
+            .unwrap();
+        assert!(
+            inside.end <= ap_width,
+            "expected inside aperture ({ap_width:#x}), got {inside:#x?}"
+        );
+
+        // Request larger than the aperture falls back cleanly above the aperture.
+        let spill = process
+            .nt_allocate_virtual_memory(
+                &mut m.vm,
+                0,
+                ap_width + GRANULE,
+                0,
+                MEM_RESERVE | MEM_TOP_DOWN,
+                PAGE_READWRITE,
+            )
+            .unwrap();
+        assert!(
+            spill.start >= ap_width && spill.end == USER_END,
+            "expected top-down spill above aperture, got {spill:#x?}"
+        );
+
+        // Fixed base and PAGE_GUARD invariants remain intact.
+        let fixed_at = ap_width + 2 * GRANULE;
+        let fixed = process
+            .nt_allocate_virtual_memory(
+                &mut m.vm,
+                fixed_at,
+                PAGE,
+                0,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_GUARD,
+            )
+            .unwrap();
+        assert_eq!(fixed, fixed_at..fixed_at + PAGE);
+        assert!(m.vm.is_guard(GuestVa(fixed_at)));
+
+        // Low-ceiling bounds stay strictly below their limit.
+        let low_limit = 4 * GRANULE;
+        let low = process
+            .allocate_in(
+                &mut m.vm,
+                0,
+                GRANULE,
+                top_down,
+                PAGE_READWRITE,
+                (GRANULE..low_limit, GRANULE),
+            )
+            .unwrap();
+        assert!(
+            low.end <= low_limit,
+            "expected below {low_limit:#x}, got {low:#x?}"
         );
     }
 }

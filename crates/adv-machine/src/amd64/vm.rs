@@ -149,18 +149,32 @@ impl Vm64 {
                     (at >= floor).then_some(at)
                 };
                 #[cfg(unix)]
-                let split = self
+                let aperture = self
                     .memory
                     .aperture()
-                    .filter(|w| {
-                        matches!(placement, Placement::ApertureTopDown) && w.guest_base().0 == 0
-                    })
-                    .map(|w| w.width() as u64)
-                    .filter(|&end| lower < end && end < upper);
+                    .filter(|_| matches!(placement, Placement::ApertureTopDown))
+                    .map(|w| {
+                        let start = w.guest_base().0;
+                        (start, start.saturating_add(w.width() as u64))
+                    });
                 #[cfg(not(unix))]
-                let split = None;
-                match split {
-                    Some(end) => top(lower, end).or_else(|| top(end, upper)),
+                let aperture = None;
+                match aperture {
+                    Some((ap_start, ap_end)) => {
+                        let in_lo = lower.max(ap_start);
+                        let in_hi = upper.min(ap_end);
+                        let inside = (in_lo < in_hi).then(|| top(in_lo, in_hi)).flatten();
+                        inside
+                            .or_else(|| {
+                                let above_lo = lower.max(ap_end);
+                                (above_lo < upper).then(|| top(above_lo, upper)).flatten()
+                            })
+                            .or_else(|| {
+                                let below_hi = upper.min(ap_start);
+                                (lower < below_hi).then(|| top(lower, below_hi)).flatten()
+                            })
+                            .or_else(|| top(lower, upper))
+                    }
                     None => top(lower, upper),
                 }
                 .ok_or(MemoryError::PageLimit)?
@@ -578,5 +592,47 @@ mod tests {
         m.vm.take_guard(middle).unwrap();
         m.state.rip = middle.0;
         assert_eq!(m.run(1), Stop64::HostCall(7));
+    }
+
+    // spec: A64-AMD64-2, NT-SYS-2
+    #[cfg(unix)]
+    #[test]
+    fn aperture_top_down_prefers_any_aperture_base_then_falls_back_outside() {
+        let ap_base = 8 * GRANULE;
+        let ap_width = 4 * GRANULE;
+        let ap_end = ap_base + ap_width;
+        let mut vm =
+            Vm64::new(SparseMemory::with_aperture(1, GuestVa(ap_base), ap_width as usize).unwrap());
+        // Fits inside the aperture first, top-down from ap_end.
+        assert_eq!(
+            vm.reserve(Placement::ApertureTopDown, 2 * GRANULE),
+            Ok(GuestVa(ap_end - 2 * GRANULE))
+        );
+        assert_eq!(
+            vm.reserve(Placement::ApertureTopDown, 2 * GRANULE),
+            Ok(GuestVa(ap_base))
+        );
+        // Aperture is now full; next allocation falls back cleanly above the aperture.
+        assert_eq!(
+            vm.reserve(Placement::ApertureTopDown, 2 * GRANULE),
+            Ok(GuestVa(END - 2 * GRANULE))
+        );
+        // With upper bound capped at ap_end, falls back below the aperture.
+        assert_eq!(
+            vm.reserve_below(Placement::ApertureTopDown, 2 * GRANULE, ap_end, GRANULE),
+            Ok(GuestVa(ap_base - 2 * GRANULE))
+        );
+        // A span larger than any single side still finds contiguous space across the boundary.
+        let mut spanning =
+            Vm64::new(SparseMemory::with_aperture(1, GuestVa(ap_base), ap_width as usize).unwrap());
+        assert_eq!(
+            spanning.reserve_in(
+                Placement::ApertureTopDown,
+                6 * GRANULE,
+                ap_base - 2 * GRANULE..ap_end + 2 * GRANULE,
+                GRANULE,
+            ),
+            Ok(GuestVa(ap_end - 4 * GRANULE))
+        );
     }
 }

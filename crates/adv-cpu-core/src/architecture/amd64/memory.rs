@@ -459,6 +459,11 @@ pub struct GuestAddressSpace {
     pub lease_page_checks: usize,
 }
 
+/// Unified Unix adaptive aperture probe ladder (32 GiB down to 256 MiB).
+/// Only committed pages consume backing storage.
+#[cfg(unix)]
+const ADAPTIVE_APERTURE_WIDTHS: &[u32] = &[35, 34, 33, 32, 31, 30, 28];
+
 fn slot(address: u64) -> usize {
     (address & CHUNK_MASK) as usize / PAGE_SIZE
 }
@@ -503,15 +508,10 @@ impl GuestAddressSpace {
     }
 
     /// Prefer a zero-based direct view large enough for Win64 images.
-    /// iOS has a smaller virtual address budget. Only commits need backing.
+    /// Only commits need backing, so all Unix hosts share the same probe ladder.
     #[cfg(unix)]
     pub fn with_adaptive_aperture(max_pages: usize) -> Result<Self, MemoryError> {
-        let widths: &[u32] = if cfg!(target_os = "ios") {
-            &[33, 32, 31, 30, 28]
-        } else {
-            &[35, 34, 33, 32, 30, 28]
-        };
-        widths
+        ADAPTIVE_APERTURE_WIDTHS
             .iter()
             .filter_map(|&bits| 1usize.checked_shl(bits))
             .find_map(|width| Self::with_aperture(max_pages, GuestVa(0), width).ok())
@@ -2377,5 +2377,26 @@ mod tests {
         let before = m2.code_generation();
         m2.clear_code_watches();
         assert_eq!(m2.single_code_change(before), None);
+    }
+
+    // spec: A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_aperture_uses_unified_32_gib_probe_ladder() {
+        assert_eq!(ADAPTIVE_APERTURE_WIDTHS[0], 35);
+        assert!(
+            ADAPTIVE_APERTURE_WIDTHS
+                .windows(2)
+                .all(|pair| pair[0] > pair[1])
+        );
+        let space = GuestAddressSpace::with_adaptive_aperture(16).unwrap();
+        let aperture = space.aperture().expect("adaptive aperture reserved");
+        assert_eq!(aperture.guest_base(), GuestVa(0));
+        assert!(
+            ADAPTIVE_APERTURE_WIDTHS
+                .iter()
+                .filter_map(|&bits| 1usize.checked_shl(bits))
+                .any(|width| width == aperture.width())
+        );
     }
 }

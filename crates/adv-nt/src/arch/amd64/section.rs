@@ -157,7 +157,7 @@ fn map_data(
     let placement = if m.base != 0 {
         Placement::Fixed(GuestVa(m.base))
     } else if m.kind & memory::MEM_TOP_DOWN != 0 {
-        Placement::TopDown
+        Placement::ApertureTopDown
     } else {
         Placement::BottomUp
     };
@@ -298,15 +298,7 @@ fn map_image(
     if preferred == 0 {
         preferred = image.preferred_image_base();
     }
-    let placement = if m.base != 0 {
-        Placement::Fixed(GuestVa(m.base))
-    } else {
-        if m.kind & memory::MEM_TOP_DOWN != 0 {
-            Placement::TopDown
-        } else {
-            Placement::Hint(GuestVa(preferred))
-        }
-    };
+    let placement = image_placement(vm, &image, m.base, preferred, m.kind);
     let mut section_view = View::new(
         memory::PAGE_EXECUTE_WRITECOPY,
         SEC_IMAGE,
@@ -419,6 +411,40 @@ fn map_image(
         code,
         action,
     })
+}
+
+/// Choose VM placement for a PE32+ image section view.
+/// Relocatable DLLs whose preferred base lies outside an active aperture prefer
+/// space inside the aperture first, falling back cleanly outside it when full.
+fn image_placement(
+    vm: &Vm64,
+    image: &adv_pe::Pe64Image<'_>,
+    requested_base: u64,
+    preferred: u64,
+    kind: u32,
+) -> Placement {
+    if requested_base != 0 {
+        return Placement::Fixed(GuestVa(requested_base));
+    }
+    if kind & memory::MEM_TOP_DOWN != 0 {
+        return Placement::ApertureTopDown;
+    }
+    let headers = image.headers();
+    let relocatable_dll = image.is_dll()
+        && headers.dirs[adv_pe::dir::BASERELOC].is_present()
+        && headers.characteristics & adv_pe::file_flags::RELOCS_STRIPPED == 0;
+    #[cfg(unix)]
+    if relocatable_dll
+        && let Some(aperture) = vm.memory.aperture()
+        && aperture
+            .offset(GuestVa(preferred), image.mapped_size() as usize)
+            .is_none()
+    {
+        return Placement::ApertureTopDown;
+    }
+    #[cfg(not(unix))]
+    let _ = (vm, relocatable_dll);
+    Placement::Hint(GuestVa(preferred))
 }
 
 pub(super) fn image_information(pe: &[u8]) -> [u8; 64] {
@@ -813,4 +839,100 @@ fn live_views_share_file_pages_and_suspend_read_ahead() {
     assert!(written_directly(fd));
     drop(second);
     assert!(!written_directly(fd));
+}
+
+// spec: A64-AMD64-2, NT-PROC-2
+#[cfg(all(test, unix))]
+#[test]
+fn relocatable_dll_prefers_aperture_then_falls_back_above_while_preserving_fixed_and_stripped() {
+    use adv_machine::amd64::Machine64;
+    use adv_pe::{Pe64Image, dir, file_flags, scn};
+
+    fn synthetic_pe64_dll(image_base: u64, size_of_image: u32, relocatable: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF header at 0x84: AMD64, 1 section, OptionalHeader size 0xf0.
+        buf[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        let mut chars = file_flags::DLL | 0x0002; // EXECUTABLE_IMAGE
+        if !relocatable {
+            chars |= file_flags::RELOCS_STRIPPED;
+        }
+        buf[0x96..0x98].copy_from_slice(&chars.to_le_bytes());
+        // Optional header PE32+ at 0x98.
+        buf[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        buf[0x98 + 16..0x98 + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // EntryPoint
+        buf[0x98 + 24..0x98 + 32].copy_from_slice(&image_base.to_le_bytes()); // ImageBase
+        buf[0x98 + 32..0x98 + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        buf[0x98 + 36..0x98 + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        buf[0x98 + 56..0x98 + 60].copy_from_slice(&size_of_image.to_le_bytes()); // SizeOfImage
+        buf[0x98 + 60..0x98 + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        buf[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        if relocatable {
+            let reloc_dir = 0x98 + 112 + dir::BASERELOC * 8;
+            // Empty valid reloc block at RVA 0x1000, size 8.
+            buf[reloc_dir..reloc_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[reloc_dir + 4..reloc_dir + 8].copy_from_slice(&8u32.to_le_bytes());
+            buf[0x200..0x204].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[0x204..0x208].copy_from_slice(&8u32.to_le_bytes());
+        }
+        // Section header at 0x98 + 0xf0 = 0x188.
+        let sh = 0x188;
+        buf[sh..sh + 5].copy_from_slice(b".text");
+        buf[sh + 8..sh + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        buf[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        buf[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        buf[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        buf[sh + 36..sh + 40].copy_from_slice(&(scn::MEM_READ | scn::MEM_EXECUTE).to_le_bytes());
+        buf
+    }
+
+    let ap_width = 8 * GRANULE;
+    let mut m = Machine64::with_aperture(64, GuestVa(0), ap_width as usize).unwrap();
+    let mut images = crate::image64::Images64::default();
+
+    // Relocatable DLL with preferred base above aperture prefers the aperture first.
+    let high_base = 0x1_8000_0000;
+    let reloc_bytes = synthetic_pe64_dll(high_base, (2 * GRANULE) as u32, true);
+    let reloc_dll = Pe64Image::parse(&reloc_bytes).unwrap();
+    let placement = image_placement(&m.vm, &reloc_dll, 0, high_base, 0);
+    assert!(matches!(placement, Placement::ApertureTopDown));
+    let mapped = images
+        .map_bounded(&mut m.vm, &reloc_dll, placement, GRANULE..USER_END, None)
+        .unwrap();
+    assert_eq!(mapped.base.0 + 2 * GRANULE, ap_width);
+
+    // A relocatable DLL larger than the remaining aperture falls back cleanly above it.
+    let big_bytes = synthetic_pe64_dll(high_base, (6 * GRANULE) as u32, true);
+    let big_dll = Pe64Image::parse(&big_bytes).unwrap();
+    let big_placement = image_placement(&m.vm, &big_dll, 0, high_base, 0);
+    assert!(matches!(big_placement, Placement::ApertureTopDown));
+    let spilled = images
+        .map_bounded(&mut m.vm, &big_dll, big_placement, GRANULE..USER_END, None)
+        .unwrap();
+    assert!(spilled.base.0 >= ap_width);
+
+    // Relocatable DLL whose preferred base is already inside the aperture keeps Hint.
+    let in_aperture_base = GRANULE;
+    assert!(matches!(
+        image_placement(&m.vm, &reloc_dll, 0, in_aperture_base, 0),
+        Placement::Hint(GuestVa(b)) if b == in_aperture_base
+    ));
+
+    // Non-relocatable DLL keeps Hint at its preferred base even outside the aperture.
+    let stripped_bytes = synthetic_pe64_dll(high_base, (2 * GRANULE) as u32, false);
+    let stripped_dll = Pe64Image::parse(&stripped_bytes).unwrap();
+    assert!(matches!(
+        image_placement(&m.vm, &stripped_dll, 0, high_base, 0),
+        Placement::Hint(GuestVa(b)) if b == high_base
+    ));
+
+    // Explicit caller base always stays Fixed.
+    assert!(matches!(
+        image_placement(&m.vm, &reloc_dll, high_base, high_base, 0),
+        Placement::Fixed(GuestVa(b)) if b == high_base
+    ));
 }
