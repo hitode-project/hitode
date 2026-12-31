@@ -132,11 +132,6 @@ const trackOverrides = createSubscriber(update => {
   return () => { notifyOverrides = () => {}; };
 });
 
-export function gameNativeLaunch(id: string) {
-  trackOverrides();
-  return setups.get(id)?.nativeLaunch;
-}
-
 export function gameOverrides(id: string) {
   trackOverrides();
   return setups.get(id)?.overrides ?? {};
@@ -177,8 +172,7 @@ export function saveGameSetup(gameId: string, setup: GameSetup): void {
   localStorage.setItem(SETUP_KEY, JSON.stringify(saved));
   const previous = setups.get(gameId);
   setups.set(gameId, value);
-  if (JSON.stringify(previous?.overrides ?? {}) !== JSON.stringify(value.overrides)
-    || JSON.stringify(previous?.nativeLaunch) !== JSON.stringify(value.nativeLaunch)) notifyOverrides();
+  if (JSON.stringify(previous?.overrides ?? {}) !== JSON.stringify(value.overrides)) notifyOverrides();
   if (prefs.syncSubtitles && changed(previous, value)) publishSubtitles();
 }
 

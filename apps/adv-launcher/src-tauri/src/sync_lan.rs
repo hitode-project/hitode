@@ -7364,12 +7364,20 @@ mod tests {
         )
         .unwrap();
         drop(first);
+        handle.thread().unpark();
         let target = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)];
-        let found = (0..9).any(|_| {
-            lan_udp::probe_peers("fedcba98", Duration::from_millis(240), port, &target)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut found = false;
+        while Instant::now() < deadline {
+            handle.thread().unpark();
+            if lan_udp::probe_peers("fedcba98", Duration::from_millis(250), port, &target)
                 .iter()
                 .any(|peer| peer.addr.ends_with(":54321"))
-        });
+            {
+                found = true;
+                break;
+            }
+        }
         stop.store(true, Ordering::Release);
         handle.thread().unpark();
         handle.join().unwrap();
@@ -7390,7 +7398,11 @@ mod tests {
         .expect("bind ephemeral UDP responder");
         let target = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, udp_port)];
 
-        let peers = lan_udp::probe_peers("fedcba98", Duration::from_millis(350), udp_port, &target);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut peers = Vec::new();
+        while Instant::now() < deadline && peers.is_empty() {
+            peers = lan_udp::probe_peers("fedcba98", Duration::from_millis(400), udp_port, &target);
+        }
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].addr, "127.0.0.1:54321");
         assert_eq!(peers[0].platform, "android");

@@ -351,7 +351,7 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 
 ### HOST-LIB-14 Windows native sessions
 
-**Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. A selected Locale Emulator profile MUST use the chosen local LEProc executable regardless of game architecture.
+**Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. Only an installed x86 main program MAY launch through Locale Emulator.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
@@ -363,7 +363,11 @@ An auxiliary program MUST retain the registered main program's save identity. A 
 
 After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.
 
-External tool paths stay on this PC. Locale Emulator may use a per-program path. The game’s direct or emulated launch choice overrides any legacy global locale default. A named profile with a recognized location sets the game’s code page. The Windows game card and game settings offer a single locale control and no separate encoding control. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
+External tool paths stay on this PC. Automatic discovery MUST check only the Explorer context menu registration and validate `LEProc.exe` beside the registered handler. Removing the path MUST suppress discovery until manual selection. Without a shared path, the Windows encoding row offers that selection. Otherwise it shows the standard encoding choices plus non-preset profiles from `LEConfig.xml`. Game settings also expose per-game Locale Emulator overrides: automatic, off, a profile or a custom GUID.
+
+Hitode MAY append missing Japanese (932), Simplified Chinese (936) and Traditional Chinese (950) preset profiles to `LEConfig.xml` without modifying existing entries. An x86 main program MUST launch directly without a tool path, when turned off, or in auto mode when its code page matches `GetACP()`. Otherwise it MUST use an explicit valid profile GUID when set. Without one, it uses the matching preset profile, the first matching location or the tool default. Japanese locations map to 932, Simplified Chinese to 936 and Traditional Chinese to 950. An explicit profile, enable or per-program path forces Locale Emulator even on a matching system code page.
+
+LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Each of these two tools has an independent automatic start switch, initially off, and a per-game override. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
 
 ### HOST-LIB-15 Windows companion
 

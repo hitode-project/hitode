@@ -1,7 +1,7 @@
-//! Explicit Windows tool choices. The webview sends an ID, never a command.
+//! Windows tool discovery and launch choices. The webview sends an ID, never a command.
 //! Paths are local to the installation, outside portable game settings.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{fs, io};
@@ -58,6 +58,8 @@ const STANDALONE: [Tool; 2] = [Tool::LunaTranslator, Tool::Magpie];
 struct Settings {
     #[serde(flatten)]
     paths: Tools,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dismissed: BTreeSet<Tool>,
     defaults: Choices,
     games: BTreeMap<String, Choices>,
 }
@@ -81,19 +83,51 @@ impl Settings {
                 .unwrap_or(false)
     }
 
-    // Existing per-program selections predate automatic tool settings.
-    // An explicit off suppresses them without losing the player's path.
-    fn locale(&self, game: &str, selected: Option<PathBuf>) -> Option<PathBuf> {
+    fn choose(&mut self, tool: Tool, path: PathBuf) {
+        self.dismissed.remove(&tool);
+        self.paths.insert(tool, path);
+    }
+
+    fn resolve_auto_locale(
+        &self,
+        system_acp: u32,
+        game: &str,
+        codepage: u32,
+        selected: Option<PathBuf>,
+        guid: Option<&str>,
+    ) -> Option<(PathBuf, String)> {
         let tool = Tool::LocaleEmulator;
-        if self.games.get(game).and_then(|rules| rules.get(&tool)) == Some(&false) {
+        let legacy = self
+            .games
+            .get(game)
+            .and_then(|rules| rules.get(&tool))
+            .copied();
+        if legacy == Some(false) {
             return None;
         }
-        selected.or_else(|| {
-            self.paths
-                .get(&tool)
-                .filter(|_| self.enabled(game, tool))
-                .cloned()
-        })
+        let explicit_guid = guid
+            .map(str::trim)
+            .filter(|g| valid_guid(g))
+            .map(|g| g.to_ascii_lowercase());
+        if explicit_guid.is_none()
+            && system_acp == codepage
+            && selected.is_none()
+            && legacy != Some(true)
+        {
+            return None;
+        }
+        let exe = selected.or_else(|| self.paths.get(&tool).cloned())?;
+        let guid = explicit_guid
+            .or_else(|| {
+                ensure_preset_profiles(&exe);
+                let list = read_profiles(&exe)?;
+                list.iter()
+                    .find(|p| p.preset && p.codepage == Some(codepage))
+                    .or_else(|| list.iter().find(|p| p.codepage == Some(codepage)))
+                    .map(|p| p.guid.clone())
+            })
+            .unwrap_or_default();
+        Some((exe, guid))
     }
 
     fn set_launch(
@@ -124,6 +158,9 @@ impl Settings {
     }
 
     fn remove(&mut self, tool: Tool) {
+        if tool == Tool::LocaleEmulator {
+            self.dismissed.insert(tool);
+        }
         self.paths.remove(&tool);
         self.defaults.remove(&tool);
         self.games.retain(|_, choices| {
@@ -159,6 +196,79 @@ fn load(path: &Path) -> Result<Settings, &'static str> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(_) => Err("tool_settings"),
     }
+}
+
+// Only probe local drive paths. A shell registration can be a file URI
+// or a plain path. Never load the registered DLL.
+fn local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+fn codebase_to_leproc(value: &str) -> Option<PathBuf> {
+    let value = value.trim().trim_matches('"');
+    let dll = if value
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    {
+        let url = tauri::Url::parse(value).ok()?;
+        if url.host().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return None;
+        }
+        url.to_file_path().ok()?
+    } else {
+        PathBuf::from(value)
+    };
+    if !local_drive(&dll)
+        || !dll
+            .file_name()?
+            .eq_ignore_ascii_case("LEContextMenuHandler.dll")
+    {
+        return None;
+    }
+    Some(dll.with_file_name(Tool::LocaleEmulator.name()))
+}
+
+fn detect_locale_emulator() -> Option<PathBuf> {
+    use winreg::{RegKey, enums::*};
+    const KEY: &str =
+        r"Software\Classes\CLSID\{C52B9871-E5E9-41FD-B84D-C5ACADBEC7AE}\InprocServer32";
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(KEY, KEY_QUERY_VALUE | view)
+            else {
+                continue;
+            };
+            for name in ["CodeBase", ""] {
+                if let Ok(value) = key.get_value::<String, _>(name)
+                    && let Some(candidate) = codebase_to_leproc(&value)
+                    && let Ok(path) = Tool::LocaleEmulator.checked(&candidate)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+// Call under ACCESS so a concurrent removal cannot be undone by discovery.
+fn load_with_detection(
+    config: &Path,
+    detect: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Settings, &'static str> {
+    let mut settings = load(config)?;
+    let tool = Tool::LocaleEmulator;
+    if !settings.paths.contains_key(&tool)
+        && !settings.dismissed.contains(&tool)
+        && let Some(path) = detect()
+    {
+        settings.choose(tool, path.clone());
+        ensure_preset_profiles(&path);
+        crate::save_sets::write_json_atomic(config, &settings).map_err(|_| "tool_settings")?;
+    }
+    Ok(settings)
 }
 
 fn start(tools: &Tools, tool: Tool) -> Result<(), &'static str> {
@@ -200,10 +310,17 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
 pub(super) fn locale_for_game(
     app: &AppHandle,
     game: &str,
+    codepage: u32,
     selected: Option<PathBuf>,
-) -> Result<Option<PathBuf>, &'static str> {
-    let _guard = ACCESS.lock().map_err(|_| "tool_settings")?;
-    Ok(load(&config_path(app)?)?.locale(game, selected))
+    guid: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, &'static str> {
+    let settings = {
+        let _guard = ACCESS.lock().map_err(|_| "tool_settings")?;
+        load_with_detection(&config_path(app)?, detect_locale_emulator)?
+    };
+    // SAFETY: GetACP has no arguments or preconditions.
+    let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
+    Ok(settings.resolve_auto_locale(acp, game, codepage, selected, guid))
 }
 
 // Start independent processes outside the game job. A missing or broken
@@ -253,7 +370,11 @@ pub(crate) async fn windows_tools(
             }
         }
         let _guard = ACCESS.lock().map_err(|_| "tool_settings")?;
-        let mut settings = load(&config)?;
+        let mut settings = if matches!(action, Action::List) {
+            load_with_detection(&config, detect_locale_emulator)?
+        } else {
+            load(&config)?
+        };
         let game = game_id.as_deref();
         match action {
             Action::List => return Ok(settings.view(game)),
@@ -265,7 +386,10 @@ pub(crate) async fn windows_tools(
                 let Some(path) = chosen else {
                     return Ok(settings.view(game));
                 };
-                settings.paths.insert(tool, path);
+                if tool == Tool::LocaleEmulator {
+                    ensure_preset_profiles(&path);
+                }
+                settings.choose(tool, path);
             }
             Action::Remove { tool } => settings.remove(tool),
             Action::SetLaunch { tool, enabled } => settings.set_launch(game, tool, enabled)?,
@@ -291,6 +415,53 @@ pub(crate) struct LocaleProfile {
     guid: String,
     location: Option<String>,
     codepage: Option<u32>,
+    preset: bool,
+}
+
+struct Preset {
+    codepage: u32,
+    guid: &'static str,
+    name: &'static str,
+    location: &'static str,
+    timezone: &'static str,
+}
+
+const PRESETS: [Preset; 3] = [
+    Preset {
+        codepage: 932,
+        guid: "e4d12d78-9c61-4f80-9a1e-7a5c8f1b0932",
+        name: "Run in Japanese",
+        location: "ja-JP",
+        timezone: "Tokyo Standard Time",
+    },
+    Preset {
+        codepage: 936,
+        guid: "e4d12d78-9c61-4f80-9a1e-7a5c8f1b0936",
+        name: "Run in Simplified Chinese",
+        location: "zh-CN",
+        timezone: "China Standard Time",
+    },
+    Preset {
+        codepage: 950,
+        guid: "e4d12d78-9c61-4f80-9a1e-7a5c8f1b0950",
+        name: "Run in Traditional Chinese",
+        location: "zh-TW",
+        timezone: "Taipei Standard Time",
+    },
+];
+
+fn standard_timezone(codepage: u32) -> Option<&'static str> {
+    PRESETS
+        .iter()
+        .find(|p| p.codepage == codepage)
+        .map(|p| p.timezone)
+}
+
+fn preset_xml(preset: &Preset) -> String {
+    format!(
+        "    <Profile Name=\"{}\" Guid=\"{}\" MainMenu=\"false\">\r\n      <Parameter></Parameter>\r\n      <Location>{}</Location>\r\n      <Timezone>{}</Timezone>\r\n      <RunAsAdmin>false</RunAsAdmin>\r\n      <RedirectRegistry>true</RedirectRegistry>\r\n      <IsAdvancedRedirection>false</IsAdvancedRedirection>\r\n      <RunWithSuspend>false</RunWithSuspend>\r\n    </Profile>",
+        preset.name, preset.guid, preset.location, preset.timezone
+    )
 }
 
 fn locale_codepage(location: &str) -> Option<u32> {
@@ -306,14 +477,48 @@ fn locale_codepage(location: &str) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProfileField {
+    Location,
+    Timezone,
+    Parameter,
+    RunAsAdmin,
+    IsAdvancedRedirection,
+    RunWithSuspend,
+}
+
+#[derive(Default)]
+struct ProfileMeta {
+    timezone: String,
+    parameter: String,
+    run_as_admin: bool,
+    advanced_redirection: bool,
+    run_with_suspend: bool,
+}
+
+impl ProfileMeta {
+    fn is_preset(&self, codepage: Option<u32>) -> bool {
+        let Some(cp) = codepage else { return false };
+        let Some(expected_tz) = standard_timezone(cp) else {
+            return false;
+        };
+        !self.run_as_admin
+            && !self.advanced_redirection
+            && !self.run_with_suspend
+            && self.parameter.is_empty()
+            && (self.timezone.is_empty() || self.timezone.eq_ignore_ascii_case(expected_tz))
+    }
+}
+
 fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
     use quick_xml::{Reader, XmlVersion, events::Event};
     let mut reader = Reader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
-    let mut found = BTreeMap::new();
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut depth = 0usize;
-    let mut profile = None;
-    let mut location = None;
+    let mut profile: Option<(usize, LocaleProfile, ProfileMeta)> = None;
+    let mut field: Option<(ProfileField, String)> = None;
     let mut root = false;
     loop {
         match reader.read_event().ok()? {
@@ -324,12 +529,26 @@ fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
                 root = true;
                 depth += 1;
                 let local = tag.local_name();
-                if let Some((level, _)) = &profile {
-                    if depth == level + 1 && local.as_ref().eq_ignore_ascii_case("Location") {
-                        location = Some(String::new());
-                    } else if location.is_some() {
-                        // Only plain text in a direct child can identify the locale.
-                        location = None;
+                if let Some((level, _, _)) = &profile {
+                    if depth == level + 1 {
+                        let kind = if local.as_ref().eq_ignore_ascii_case("Location") {
+                            Some(ProfileField::Location)
+                        } else if local.as_ref().eq_ignore_ascii_case("Timezone") {
+                            Some(ProfileField::Timezone)
+                        } else if local.as_ref().eq_ignore_ascii_case("Parameter") {
+                            Some(ProfileField::Parameter)
+                        } else if local.as_ref().eq_ignore_ascii_case("RunAsAdmin") {
+                            Some(ProfileField::RunAsAdmin)
+                        } else if local.as_ref().eq_ignore_ascii_case("IsAdvancedRedirection") {
+                            Some(ProfileField::IsAdvancedRedirection)
+                        } else if local.as_ref().eq_ignore_ascii_case("RunWithSuspend") {
+                            Some(ProfileField::RunWithSuspend)
+                        } else {
+                            None
+                        };
+                        field = kind.map(|k| (k, String::new()));
+                    } else if field.is_some() {
+                        field = None;
                     }
                     continue;
                 }
@@ -355,29 +574,51 @@ fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
                             guid,
                             location: None,
                             codepage: None,
+                            preset: false,
                         },
+                        ProfileMeta::default(),
                     ));
                 }
             }
-            Event::Text(text) if location.is_some() => {
-                location.as_mut()?.push_str(text.as_ref());
+            Event::Text(text) if field.is_some() => {
+                field.as_mut()?.1.push_str(text.as_ref());
             }
-            Event::CData(text) if location.is_some() => {
-                location.as_mut()?.push_str(text.as_ref());
+            Event::CData(text) if field.is_some() => {
+                field.as_mut()?.1.push_str(text.as_ref());
             }
-            Event::GeneralRef(_) if location.is_some() => location = None,
+            Event::GeneralRef(_) if field.is_some() => field = None,
             Event::End(_) => {
-                if let Some(text) = location.take() {
+                if let Some((kind, text)) = field.take() {
                     let text = text.trim();
-                    if !text.is_empty() {
-                        let (_, item) = profile.as_mut()?;
-                        item.location = Some(text.to_owned());
-                        item.codepage = locale_codepage(text);
+                    let (_, item, meta) = profile.as_mut()?;
+                    match kind {
+                        ProfileField::Location if !text.is_empty() => {
+                            item.location = Some(text.to_owned());
+                            item.codepage = locale_codepage(text);
+                        }
+                        ProfileField::Timezone => meta.timezone = text.to_owned(),
+                        ProfileField::Parameter => meta.parameter = text.to_owned(),
+                        ProfileField::RunAsAdmin => {
+                            meta.run_as_admin = text.eq_ignore_ascii_case("true");
+                        }
+                        ProfileField::IsAdvancedRedirection => {
+                            meta.advanced_redirection = text.eq_ignore_ascii_case("true");
+                        }
+                        ProfileField::RunWithSuspend => {
+                            meta.run_with_suspend = text.eq_ignore_ascii_case("true");
+                        }
+                        _ => {}
                     }
                 }
-                if profile.as_ref().is_some_and(|(level, _)| *level == depth) {
-                    let (_, item) = profile.take()?;
-                    found.entry(item.guid.clone()).or_insert(item);
+                if profile
+                    .as_ref()
+                    .is_some_and(|(level, _, _)| *level == depth)
+                {
+                    let (_, mut item, meta) = profile.take()?;
+                    item.preset = meta.is_preset(item.codepage);
+                    if seen.insert(item.guid.clone()) {
+                        found.push(item);
+                    }
                 }
                 depth = depth.checked_sub(1)?;
             }
@@ -385,9 +626,79 @@ fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
             Event::Text(t) if depth == 0 && !t.as_ref().trim().is_empty() => {
                 return None;
             }
-            Event::Eof => return (depth == 0 && root).then(|| found.into_values().collect()),
+            Event::Eof => return (depth == 0 && root).then_some(found),
             _ => {}
         }
+    }
+}
+
+fn ensure_preset_profiles(exe: &Path) {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let Ok(checked) = Tool::LocaleEmulator.checked(exe) else {
+        return;
+    };
+    let config = checked.with_file_name("LEConfig.xml");
+    let updated = match config.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let entries: Vec<String> = PRESETS.iter().map(preset_xml).collect();
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<LEConfig>\r\n  <Profiles>\r\n{}\r\n  </Profiles>\r\n</LEConfig>\r\n",
+                entries.join("\r\n")
+            )
+        }
+        Ok(meta)
+            if meta.is_file() && !crate::saves::windows::reparse(&meta) && meta.len() <= LIMIT =>
+        {
+            let mut raw = String::new();
+            let Ok(_) =
+                fs::File::open(&config).and_then(|f| f.take(LIMIT + 1).read_to_string(&mut raw))
+            else {
+                return;
+            };
+            if raw.len() as u64 > LIMIT {
+                return;
+            }
+            let Some(existing) = profiles(raw.trim_start_matches('\u{feff}')) else {
+                return;
+            };
+            let missing: Vec<&Preset> = PRESETS
+                .iter()
+                .filter(|preset| {
+                    !existing
+                        .iter()
+                        .any(|p| p.preset && p.codepage == Some(preset.codepage))
+                })
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            let lower = raw.to_ascii_lowercase();
+            let Some(pos) = lower.rfind("</profiles>") else {
+                return;
+            };
+            let additions: Vec<String> = missing.into_iter().map(preset_xml).collect();
+            let mut out = String::with_capacity(raw.len() + additions.len() * 320);
+            out.push_str(&raw[..pos]);
+            if !out.ends_with('\n') {
+                out.push_str("\r\n");
+            }
+            out.push_str(&additions.join("\r\n"));
+            out.push_str("\r\n  ");
+            out.push_str(&raw[pos..]);
+            out
+        }
+        _ => return,
+    };
+    if updated.len() as u64 > LIMIT || profiles(updated.trim_start_matches('\u{feff}')).is_none() {
+        return;
+    }
+    let tmp = config.with_file_name(format!(
+        "LEConfig.xml.{}.tmp",
+        crate::save_sets::new_random_id("le")
+    ));
+    if fs::write(&tmp, updated.as_bytes()).is_ok() && fs::rename(&tmp, &config).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -416,16 +727,171 @@ fn read_profiles(exe: &Path) -> Option<Vec<LocaleProfile>> {
 
 #[tauri::command]
 pub(crate) async fn windows_locale_profiles(exe: PathBuf) -> Vec<LocaleProfile> {
-    tauri::async_runtime::spawn_blocking(move || read_profiles(&exe))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_preset_profiles(&exe);
+        read_profiles(&exe)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn shell_registration_resolves_only_a_local_handler_sibling() {
+        for value in [
+            "file:///C:/Tools/Locale%20Emulator/LEContextMenuHandler.dll",
+            r"C:\Tools\Locale Emulator\LEContextMenuHandler.dll",
+        ] {
+            assert_eq!(
+                codebase_to_leproc(value),
+                Some(PathBuf::from(r"C:\Tools\Locale Emulator\LEProc.exe"))
+            );
+        }
+        for value in [
+            "mscoree.dll",
+            "LEContextMenuHandler.dll",
+            "file:///C:/Tools/Other.dll",
+            "file://server/share/LEContextMenuHandler.dll",
+            r"\\server\share\LEContextMenuHandler.dll",
+            "https://example.org/LEContextMenuHandler.dll",
+        ] {
+            assert_eq!(codebase_to_leproc(value), None);
+        }
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn discovery_is_persisted_and_removal_blocks_rediscovery_until_chosen() {
+        let root = std::env::temp_dir().join(crate::save_sets::new_random_id("discovery"));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("tools.json");
+        let tool = Tool::LocaleEmulator;
+        let exe = root.join(tool.name());
+        fs::write(&exe, []).unwrap();
+        let detect = || tool.checked(&exe).ok();
+        assert!(
+            load_with_detection(&config, || None)
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+        assert!(!config.exists());
+        let mut settings = load_with_detection(&config, detect).unwrap();
+        assert_eq!(settings.paths.get(&tool), detect().as_ref());
+        let skip = || panic!("unexpected discovery");
+        assert_eq!(
+            load_with_detection(&config, skip).unwrap().paths,
+            settings.paths
+        );
+        settings.remove(tool);
+        crate::save_sets::write_json_atomic(&config, &settings).unwrap();
+        let mut settings = load_with_detection(&config, skip).unwrap();
+        assert!(settings.paths.is_empty());
+        settings.choose(tool, detect().unwrap());
+        assert!(settings.dismissed.is_empty());
+        assert_eq!(settings.paths.get(&tool), detect().as_ref());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn automatic_locale_uses_the_first_matching_profile_in_file_order() {
+        let root = std::env::temp_dir().join(crate::save_sets::new_random_id("locale"));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("LEProc.exe");
+        fs::write(&exe, []).unwrap();
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.resolve_auto_locale(936, "a", 932, None, None),
+            None
+        );
+        settings.choose(Tool::LocaleEmulator, exe.clone());
+        let launch = |acp, cp| settings.resolve_auto_locale(acp, "a", cp, None, None);
+        assert_eq!(launch(936, 936), None);
+        assert_eq!(launch(932, 932), None);
+        assert_eq!(
+            launch(936, 932),
+            Some((exe.clone(), PRESETS[0].guid.into()))
+        );
+        let ja = "33333333-1234-1234-1234-1234567890ab";
+        let tw = "22222222-1234-1234-1234-1234567890ab";
+        let cn = "11111111-1234-1234-1234-1234567890ab";
+        let custom_tz = "44444444-1234-1234-1234-1234567890ab";
+        let config = root.join("LEConfig.xml");
+        let xml = format!(
+            r#"<LEConfig><Profiles>
+            <Profile Name="日文+东7区" Guid="{custom_tz}"><Location>ja-JP</Location><Timezone>SE Asia Standard Time</Timezone></Profile>
+            <Profile Name="Tokyo" Guid="{ja}"><Location>ja-JP</Location><Timezone>Tokyo Standard Time</Timezone></Profile>
+            <Profile Name="Taipei" Guid="{tw}"><Location>zh-TW</Location><Timezone>Taipei Standard Time</Timezone></Profile>
+            <Profile Name="Shanghai" Guid="{cn}"><Location>zh-CN</Location><Timezone>China Standard Time</Timezone></Profile>
+        </Profiles></LEConfig>"#
+        );
+        fs::write(&config, &xml).unwrap();
+        let loaded = read_profiles(&exe).unwrap();
+        assert!(!loaded.iter().find(|p| p.guid == custom_tz).unwrap().preset);
+        assert!(loaded.iter().find(|p| p.guid == ja).unwrap().preset);
+        // Auto mode prefers standard preset over custom timezone profile.
+        for (acp, cp, guid) in [
+            (936, 932, ja),
+            (936, 950, tw),
+            (1252, 936, cn),
+            (950, 932, ja),
+        ] {
+            assert_eq!(launch(acp, cp), Some((exe.clone(), guid.into())));
+        }
+        // Explicit custom profile GUID is honored even when system_acp == codepage.
+        assert_eq!(
+            settings.resolve_auto_locale(932, "a", 932, None, Some(custom_tz)),
+            Some((exe.clone(), custom_tz.into()))
+        );
+        assert_eq!(
+            settings.resolve_auto_locale(936, "a", 932, None, Some("invalid")),
+            Some((exe.clone(), ja.into()))
+        );
+        // Missing zh-TW preset is automatically appended without modifying existing user entries.
+        fs::write(&config, xml.replace("zh-TW", "en-US")).unwrap();
+        assert_eq!(
+            launch(936, 950),
+            Some((exe.clone(), PRESETS[2].guid.into()))
+        );
+        let after = read_profiles(&exe).unwrap();
+        assert!(after.iter().any(|p| p.guid == custom_tz && !p.preset));
+        assert!(after.iter().any(|p| p.guid == PRESETS[2].guid && p.preset));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn explicit_game_choices_override_automatic_locale_but_global_defaults_do_not() {
+        let mut cfg = Settings::default();
+        let le = Tool::LocaleEmulator;
+        let shared = PathBuf::from("LEProc.exe");
+        let custom = PathBuf::from("custom").join("LEProc.exe");
+        let guid = "12345678-1234-1234-1234-1234567890ab";
+        cfg.choose(le, shared.clone());
+        cfg.set_launch(None, le, Some(true)).unwrap();
+        assert_eq!(cfg.resolve_auto_locale(932, "a", 932, None, None), None);
+        assert_eq!(
+            cfg.resolve_auto_locale(932, "a", 932, Some(custom.clone()), Some(guid)),
+            Some((custom.clone(), guid.into()))
+        );
+        cfg.set_launch(Some("a"), le, Some(true)).unwrap();
+        assert_eq!(
+            cfg.resolve_auto_locale(932, "a", 932, None, Some(guid)),
+            Some((shared, guid.into()))
+        );
+        cfg.set_launch(Some("a"), le, Some(false)).unwrap();
+        assert_eq!(
+            cfg.resolve_auto_locale(936, "a", 932, Some(custom), Some(guid)),
+            None
+        );
+    }
 
     // spec: HOST-LIB-14
     #[test]
@@ -532,20 +998,7 @@ mod tests {
         let mut cfg: Settings = serde_json::from_str(r#"{"magpie":"Magpie.exe","lunaTranslator":"LunaTranslator.exe","localeEmulator":"LEProc.exe"}"#).unwrap();
         let [luna, magpie] = STANDALONE;
         assert!(STANDALONE.iter().all(|&tool| !cfg.enabled("a", tool)));
-        let le = Tool::LocaleEmulator;
-        assert!(cfg.locale("a", None).is_none());
-        cfg.set_launch(None, le, Some(true)).unwrap();
-        assert_eq!(cfg.locale("a", None), cfg.paths.get(&le).cloned());
-        assert!(!cfg.enabled("a", luna));
-        cfg.set_launch(Some("a"), le, Some(false)).unwrap();
-        assert_eq!(cfg.locale("a", Some("custom".into())), None);
-        assert!(cfg.locale("b", None).is_some());
-        cfg.set_launch(Some("a"), le, None).unwrap();
-        assert_eq!(
-            cfg.locale("a", Some("custom".into())),
-            Some("custom".into())
-        );
-        assert!(!STANDALONE.contains(&le));
+        assert!(!STANDALONE.contains(&Tool::LocaleEmulator));
         cfg.set_launch(None, luna, Some(true)).unwrap();
         cfg.set_launch(Some("a"), luna, Some(false)).unwrap();
         cfg.set_launch(Some("a"), magpie, Some(true)).unwrap();

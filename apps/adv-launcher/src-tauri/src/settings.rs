@@ -126,8 +126,6 @@ pub async fn glossary_file(
 pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Option<String>, String> {
     let picker = app.dialog().file();
     let picker = match kind.as_str() {
-        #[cfg(windows)]
-        "locale_emulator" => picker.add_filter("Locale Emulator (LEProc.exe)", &["exe"]),
         "disc" => picker.add_filter(
             "Disc image",
             &["iso", "cue", "bin", "img", "ccd", "mds", "mdf", "nrg"],

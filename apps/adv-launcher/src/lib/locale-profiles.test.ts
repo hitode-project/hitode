@@ -1,31 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chooseProfile, localeEnabled, type LocaleProfile } from "./locale-profiles.ts";
+import { activeCustomProfile, customLocaleProfiles, type LocaleProfile } from "./locale-profiles.ts";
 
 const profiles: LocaleProfile[] = [
-  { name: "Tokyo", guid: "aa", location: "ja-JP", codepage: 932 },
-  { name: "Shanghai", guid: "bb", location: "zh-CN", codepage: 936 },
-  { name: "Taipei", guid: "cc", location: "zh-TW", codepage: 950 },
-  { name: "Hong Kong", guid: "dd", location: "zh-HK", codepage: 950 },
-  { name: "Other", guid: "ee", location: "en-US", codepage: null },
+  { name: "Run in Japanese", guid: "e4d12d78-9c61-4f80-9a1e-7a5c8f1b0932", location: "ja-JP", codepage: 932, preset: true },
+  { name: "Run in Simplified Chinese", guid: "e4d12d78-9c61-4f80-9a1e-7a5c8f1b0936", location: "zh-CN", codepage: 936, preset: true },
+  { name: "Run in Traditional Chinese", guid: "e4d12d78-9c61-4f80-9a1e-7a5c8f1b0950", location: "zh-TW", codepage: 950, preset: true },
+  { name: "日文+东7区", guid: "44444444-1234-1234-1234-1234567890ab", location: "ja-JP", codepage: 932, preset: false },
 ];
 
-// spec: HOST-LIB-14
-test("selecting a profile stores the GUID and updates only recognized code pages", () => {
-  for (const [guid, expected] of [["AA", 932], ["bb", 936], ["cc", 950], ["ee", null], ["custom", null], ["", null]] as const) {
-    const saved: (string | number)[] = [];
-    chooseProfile(profiles, guid, value => saved.push(value), cp => saved.push(cp));
-    assert.deepEqual(saved, expected ? [guid, expected] : [guid]);
-  }
+test("only non-preset custom profiles appear in the card custom group", () => {
+  assert.deepEqual(customLocaleProfiles(profiles).map(p => p.name), ["日文+东7区"]);
 });
 
-// spec: HOST-LIB-14
-test("legacy defaults and program paths obey the explicit per-game launch choice", () => {
-  const base = { paths: { localeEmulator: "LEProc.exe" }, overrides: {}, defaults: {} };
-  assert.equal(localeEnabled(base, false), false);
-  assert.equal(localeEnabled(base, true), true);
-  const old = { ...base, defaults: { localeEmulator: true } };
-  assert.equal(localeEnabled(old, false), true);
-  assert.equal(localeEnabled({ ...old, overrides: { localeEmulator: false } }, true), false);
-  assert.equal(localeEnabled({ ...base, overrides: { localeEmulator: true } }, false), true);
+test("active custom profile resolves unless LE is explicitly disabled", () => {
+  const customGuid = "44444444-1234-1234-1234-1234567890ab";
+  assert.equal(activeCustomProfile(profiles, customGuid, true)?.name, "日文+东7区");
+  assert.equal(activeCustomProfile(profiles, customGuid, undefined)?.name, "日文+东7区");
+  assert.equal(activeCustomProfile(profiles, customGuid, false), undefined);
+  assert.equal(activeCustomProfile(profiles, profiles[0]!.guid, true), undefined);
 });

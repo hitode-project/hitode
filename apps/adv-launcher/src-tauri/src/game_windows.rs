@@ -139,7 +139,7 @@ pub(crate) async fn start_game(
     locale_profile: Option<String>,
 ) -> Result<(), String> {
     let lease = app.state::<Activity>().acquire()?;
-    let (folder, main, installed) = {
+    let (folder, main, installed, codepage) = {
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
         let game = library
@@ -147,10 +147,17 @@ pub(crate) async fn start_game(
             .iter()
             .find(|game| game.id == id)
             .ok_or("Game not found")?;
-        (game.folder.clone(), game.exe.clone(), game.setup.is_none())
+        (
+            game.folder.clone(),
+            game.exe.clone(),
+            game.setup.is_none(),
+            game.codepage,
+        )
     };
     let locale_emulator = locale_emulator.filter(|path| !path.as_os_str().is_empty());
-    let (program, exe) = game_storage::worker(move || {
+    let host = app.clone();
+    let game_id = id.clone();
+    let (program, exe, main_program, locale) = game_storage::worker(move || {
         let (program, exe) = launch_paths(&folder, &main, exe.as_deref())?;
         if Process::running(&exe)?.is_some()
             || (program != exe && Process::running(&program)?.is_some())
@@ -159,16 +166,23 @@ pub(crate) async fn start_game(
                 "A game or file operation is already running.",
             ));
         }
-        Ok((program, exe))
+        let main_program = installed && exe == program;
+        let locale = if main_program && library::machine(&exe) == "x86" {
+            tools::locale_for_game(
+                &host,
+                &game_id,
+                codepage,
+                locale_emulator,
+                locale_profile.as_deref(),
+            )
+            .map_err(io::Error::other)?
+        } else {
+            None
+        };
+        Ok((program, exe, main_program, locale))
     })
     .await?;
-    let main_program = installed && exe == program;
     let game_folder = exe.parent().unwrap().to_owned();
-    let locale_emulator = if main_program {
-        tools::locale_for_game(&app, &id, locale_emulator)?
-    } else {
-        locale_emulator
-    };
     let working_directory = working_directory
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| game_folder.clone());
@@ -178,9 +192,8 @@ pub(crate) async fn start_game(
         let journal = WriteJournal::begin(&observed_folder, main_program);
         let since = Instant::now();
         let args = launch_arguments.as_deref().unwrap_or_default();
-        let process = if let Some(le) = locale_emulator {
-            let guid = locale_profile.as_deref().unwrap_or_default().trim();
-            Process::with_locale(&exe, &le, guid, args)
+        let process = if let Some((le, guid)) = locale {
+            Process::with_locale(&exe, &le, &guid, args)
         } else {
             Process::launch(&exe, &working_directory, args)
         }?;

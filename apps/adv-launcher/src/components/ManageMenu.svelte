@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { GameLocale } from "../lib/windows-tools.svelte";
-  import LocalePicker from "./LocalePicker.svelte";
   import { call } from "../lib/bridge";
   import { notice } from "../lib/notice.svelte";
   import { device } from "../lib/device.svelte";
@@ -48,8 +46,6 @@
     onsettings,
   }: Props = $props();
 
-  const locale = new GameLocale(() => game);
-  const showLocale = $derived(locale.supported && !!locale.tools.path && !!locale.tools.settings);
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
   let deleteCopy = $state(false);
@@ -92,7 +88,6 @@
   $effect(() => {
     void confirming;
     menu?.focus();
-    void showLocale;
     if (!position || !menu) {
       placed = null;
       return;
@@ -198,12 +193,6 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
-    {#if showLocale}
-      <div class="locale">
-        <span>Locale Emulator</span>
-        <LocalePicker {locale} />
-      </div>
-    {/if}
     {#if game.offline === "unlinked"}
       <button class="mi send" role="menuitem" disabled={!!library.relocating} onclick={() => go(g => void library.relocate(g.id))}>
         <span class="ic"><Icon name="folder" /></span>
@@ -274,14 +263,6 @@
 </div>
 
 <style>
-  .locale {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--label-gap);
-    padding: var(--label-gap) var(--control-padding);
-    font-size: var(--text-caption);
-    color: var(--fg2);
-  }
   .menu {
     position: absolute;
     top: calc(100% + 6px);

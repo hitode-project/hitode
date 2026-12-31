@@ -80,12 +80,14 @@ fn locale_command(le: &Path, exe: &Path, guid: &str, args: &str) -> io::Result<C
             .is_some_and(|s| s.eq_ignore_ascii_case("LEProc.exe"))
         || !le.symlink_metadata()?.is_file()
     {
-        return Err(io::Error::other("Choose the installed LEProc.exe"));
+        return Err(io::Error::other(
+            "Check the launcher path in External tools",
+        ));
     }
     let mut command = launch_command(le, le.parent().unwrap());
     if !guid.is_empty() {
         if !super::tools::valid_guid(guid) {
-            return Err(io::Error::other("Invalid Locale Emulator profile GUID"));
+            return Err(io::Error::other("Invalid launch profile"));
         }
         command.arg("-runas").arg(guid);
     }
@@ -151,9 +153,7 @@ impl Process {
             }
             std::thread::sleep(Duration::from_millis(80));
         }
-        Err(io::Error::other(
-            "Locale Emulator did not start the selected game",
-        ))
+        Err(io::Error::other("The selected game did not start"))
     }
 
     pub(super) fn running(exe: &Path) -> io::Result<Option<Self>> {

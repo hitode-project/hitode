@@ -207,25 +207,33 @@ token at the service to invalidate it.
 The main program runs in its folder by default. Game settings remember a working
 directory and launch arguments for each program.
 
-In **Settings → External tools**, choose the shared `LEProc.exe` path for
-Locale Emulator. LunaTranslator and Magpie each have a **Start with games**
-switch, initially off. A game can follow either default or override it.
-Paths and preferences stay on this PC. Removing a shared path clears its
-automatic launch choices and leaves the installed tool intact.
+Use **Encoding** on the game card or in game settings to choose Japanese
+(932), Simplified Chinese (936) or Traditional Chinese (950). Hitode looks
+for Locale Emulator only through its Explorer context menu registration.
+If the registered handler has a valid `LEProc.exe` beside it, Hitode saves
+that path on this PC. Otherwise, choose **Configure Locale Emulator…** in
+the **Encoding** row to select it once for all games.
 
-- For an installed game, choose `LEProc.exe` from **Locale** on the
-  game card or in game settings. Both menus offer direct launch, the tool
-  default and profiles from the adjacent `LEConfig.xml` (up to 1 MiB).
-  A Japanese profile sets code page 932, Simplified Chinese 936 and Traditional
-  Chinese 950. Direct launch and profiles without a recognized location leave
-  the encoding unchanged. Direct launch keeps the selected tool path.
-- Game settings also allow a custom profile GUID and a per-program tool
-  path while emulation is active. Windows has no separate encoding selector
-  in either view. Older shared launch defaults still apply
-  until you choose a launch mode for that game. The tool controls the working
-  directory and may supply arguments. Changes take effect on the next launch.
-  Hitode passes the selected program to the configured tool regardless of architecture.
-- Select `LunaTranslator.exe` and `Magpie.exe` to enable their **Start** buttons
+**Settings → External tools** shows the shared path and profile count.
+You can replace or remove the path there. Removing it leaves the tool
+installed and stops automatic discovery until you choose it again.
+
+- When `LEProc.exe` is configured, Hitode ensures standard Japanese (932),
+  Simplified Chinese (936) and Traditional Chinese (950) profiles exist in the
+  adjacent `LEConfig.xml` (up to 1 MiB) without changing existing custom
+  profiles. Custom profiles (such as a timezone or admin profile) also appear
+  under **Locale Emulator** in the game card's **Encoding** menu.
+- In game settings, **Locale Emulator** defaults to **Auto (by encoding)** and
+  also lets a game choose **Off**, any profile from `LEConfig.xml` or a
+  **Custom GUID…**. In **Auto (by encoding)**, an installed x86 main program
+  uses the matching standard profile when its encoding differs from the Windows
+  system code page, and launches directly when they match. Selecting a profile
+  or GUID always uses it for that x86 main program; **Off**, missing tools, x64
+  programs, installers and alternate files launch directly. Locale Emulator
+  controls the working directory when it launches a game.
+- LunaTranslator and Magpie each have a **Start with games** switch,
+  initially off. A game can follow either default or override it.
+  Select `LunaTranslator.exe` and `Magpie.exe` to enable their **Start** buttons
   and automatic launches, including for main games detected outside Hitode.
   Installers and alternate files do not start either tool. Hitode skips
   running tools and leaves them open after play.

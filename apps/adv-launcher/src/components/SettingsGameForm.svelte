@@ -88,7 +88,7 @@
             </label>
           </div>
           {#if !game.setup}<GameLaunchOptions {form} />{/if}
-          {#if !device.windowsNative}
+          {#if form.toolState.canSetEncoding}
             <div class="row">
               <span class="t" style="display: flex; flex-direction: column; gap: 3px">
                 <span>{t("编码")}</span>
@@ -105,6 +105,13 @@
                   { value: "950", label: t("繁体中文") },
                 ]}
               />
+            </div>
+          {:else if form.toolState.settings}
+            <div class="row">
+              <span class="t">{t("编码")}</span>
+              <button class="quiet" disabled={form.toolState.busy} onclick={() => form.toolState.chooseLocale()}>
+                {t("配置 Locale Emulator…")}
+              </button>
             </div>
           {/if}
           {#if device.windowsNative && !game.setup}
