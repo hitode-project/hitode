@@ -78,6 +78,8 @@ pub(crate) struct Guest {
     calling: Option<(Entry, Vec<Arg>)>,
     /// How often the call in progress asked for its registers and memory.
     lent: usize,
+    /// A method the machine has code of its own for, and where that is.
+    pub direct: Option<(&'static str, u64)>,
 }
 
 impl Host for Guest {
@@ -96,6 +98,10 @@ impl Host for Guest {
             ext: &mut self.m.ext,
             thunk: self.thunk,
         }
+    }
+    fn method(&mut self, _: &str, name: &str) -> Option<u64> {
+        let (direct, code) = self.direct?;
+        (direct == name).then_some(code)
     }
 }
 
@@ -118,6 +124,7 @@ impl Guest {
             rsp: RSP,
             calling: None,
             lent: 0,
+            direct: None,
         };
         realm::enter(&mut guest).unwrap();
         realm::publish(&mut guest).unwrap();
@@ -393,6 +400,14 @@ impl Guest {
 
     /// What a method asks for that is called through its slot.
     pub fn method_outcome(&mut self, this: u64, slot: u16, arguments: &[Arg]) -> Option<Outcome> {
+        self.arrive(this, slot, arguments);
+        self.thunk = 0;
+        self.calling = Some((WRONG, arguments.to_vec()));
+        dispatch(WRONG, self)
+    }
+
+    /// Stand where the call of a method through its slot enters the machine.
+    pub fn arrive(&mut self, this: u64, slot: u16, arguments: &[Arg]) {
         let header = GuestPtr64::<Header64>::new(this);
         let code = header.method(&self.space, slot).unwrap();
         self.enter(arguments);
@@ -404,9 +419,6 @@ impl Guest {
             self.state.step(&mut self.space).unwrap();
         }
         assert_eq!(self.state.rip, ENTRY, "slot {slot} leads nowhere");
-        self.thunk = 0;
-        self.calling = Some((WRONG, arguments.to_vec()));
-        dispatch(WRONG, self)
     }
 
     /// Run a hot method's host body, which changes nothing if it stops.

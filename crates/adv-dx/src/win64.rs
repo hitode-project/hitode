@@ -20,6 +20,7 @@ mod realm;
 
 #[cfg(feature = "gpu")]
 pub(crate) use realm::has_ended;
+pub use realm::reserve_realm;
 pub(crate) use realm::{
     Interfaces, Loan, SURFACES, describe_surface, forget, has_context, holds_surfaces, interfaces,
     keep_exact_deadline, lend, mapped, named, reclaim, retain_surfaces, submitted_frame,
@@ -31,7 +32,8 @@ use adv_abi::guest::ms_x64::{
 };
 use adv_abi::guest::{GuestPtr64, Handle, Handle64};
 use adv_abi::{Env, Outcome};
-use adv_cpu::amd64::{Access, MemoryError};
+use adv_cpu::amd64::{Access, MemoryError, ScalarState};
+use adv_machine::Ext;
 use bytemuck::Pod;
 
 /// A process stopped at a method's first instruction.
@@ -94,6 +96,14 @@ pub fn body(module: &str, name: &str) -> Option<DirectBody64> {
         ("d3d9.dll", name) => crate::d3d9::win64_body(name),
         _ => None,
     }
+}
+
+/// Whether the guest called the very method whose entry it is at, whose [`body`]
+/// may then answer. Methods without a place of their own come through the entry
+/// the process first called, and callbacks return to one: only [`dispatch`] tells
+/// what those are for.
+pub fn is_own_call(state: &ScalarState) -> bool {
+    !bridge::may_return(state) && !realm::is_through_stub(state)
 }
 
 /// Run `entry` and [`settle`] what it asks for. The guest also comes back here
@@ -159,6 +169,12 @@ pub fn settle(host: &mut dyn Host, mut outcome: Outcome) -> Option<Outcome> {
         Ok(value) => host.invocation().finish(Some(value)).err().map(fault),
         Err(unfinished) => Some(unfinished),
     }
+}
+
+/// Forget the callbacks a thread that ended was in, by the address of its TEB.
+/// Their calls end with them.
+pub fn abandon(ext: &mut Ext, teb: u64) {
+    bridge::end_thread(ext, teb);
 }
 
 fn fault(error: MemoryError) -> Outcome {

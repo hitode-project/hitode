@@ -19,8 +19,10 @@ use adv_abi::Env;
 use adv_abi::com::Header64;
 use adv_abi::guest::GuestPtr64;
 use adv_abi::guest::ms_x64::{Gpr, Invocation};
-use adv_cpu::amd64::{GuestAddressSpace, MemoryError, Permissions};
+use adv_cpu::GuestVa;
+use adv_cpu::amd64::{GuestAddressSpace, MemoryError, Permissions, ScalarState};
 use adv_cpu::backend::{GuestExt, MemFault, Prot};
+use adv_machine::amd64::{Placement, Vm64};
 use adv_machine::layout::{THUNK_BASE, THUNK_CAP, THUNK_STRIDE};
 use adv_machine::{Ext, Sys};
 use std::cell::{Cell, RefCell};
@@ -50,6 +52,9 @@ const GATE: u64 = STUBS + STUB * THUNK_CAP as u64;
 const TABLES: u64 = 0x5000_0100_0000;
 const TABLES_SIZE: u64 = 0x8_0000;
 pub(super) const MIRROR: u64 = 0x5001_0000_0000;
+/// The mirror's room: every address below [`PIXELS`], past which no front maps
+/// storage for its caller.
+const MIRROR_SIZE: u64 = PIXELS as u64;
 /// Mapped storage that stays in the caller's memory for the next time.
 const RESIDENT: u64 = 0x400_0000;
 const CHUNK: u64 = 0x1_0000;
@@ -321,6 +326,31 @@ pub(super) fn enter(host: &mut dyn Host) -> Result<Rc<Realm>, MemoryError> {
     ext.insert(realm.clone());
     crate::ddraw::use_interfaces(ext, &realm.interfaces);
     Ok(realm)
+}
+
+/// Keep the realm's addresses from everything a 64-bit process allocates, maps
+/// or asks for. Nothing is mapped there until the process calls a front, and what
+/// it has there already stays its own.
+pub fn reserve_realm(vm: &mut Vm64) -> Result<(), MemoryError> {
+    let ranges = [
+        u64::from(POOL)..u64::from(POOL_END),
+        STUBS..(GATE + 8).next_multiple_of(CHUNK),
+        TABLES..TABLES + TABLES_SIZE,
+        MIRROR..MIRROR + MIRROR_SIZE,
+    ];
+    for range in ranges {
+        let mut at = range.start;
+        while at < range.end {
+            let (taken, GuestVa(end)) = vm.region(GuestVa(at));
+            let end = end.min(range.end);
+            if taken.is_none() {
+                vm.reserve(Placement::Fixed(GuestVa(at)), end - at)?;
+            }
+            // Nothing else can have the rest of the last granule.
+            at = end.next_multiple_of(CHUNK);
+        }
+    }
+    Ok(())
 }
 
 impl Realm {
@@ -637,13 +667,18 @@ impl Host for Through<'_> {
     }
 }
 
+/// Whether a stub led to the instruction `state` is at.
+pub(super) fn is_through_stub(state: &ScalarState) -> bool {
+    state.regs[Gpr::R11 as usize] >> 32 == CALLS >> 32
+}
+
 /// The thunk and entry of the method whose stub led here, if one did.
 pub(super) fn arrived(host: &mut dyn Host) -> Option<(u32, Option<Entry>)> {
-    let register = &mut host.invocation().state.regs[Gpr::R11 as usize];
-    if *register >> 32 != CALLS >> 32 {
+    let state = host.invocation().state;
+    if !is_through_stub(state) {
         return None;
     }
-    let thunk = std::mem::take(register) as u32;
+    let thunk = std::mem::take(&mut state.regs[Gpr::R11 as usize]) as u32;
     let env = host.env();
     let realm = env.ext.try_get::<Rc<Realm>>()?;
     if let Some(&entry) = realm.entries.borrow().get(&thunk) {
@@ -687,5 +722,49 @@ pub(crate) fn has_ended(sys: &Sys, context: adv_machine::CtxId) -> bool {
     match sys.contexts.get(context as usize) {
         Some(context) => context.is_done(),
         None => !sys.contexts.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: A64-CALL-6, A64-AMD64-2
+    #[test]
+    fn reserved_addresses_are_for_the_realm_alone() {
+        let mut vm = Vm64::new(GuestAddressSpace::new(8));
+        // An image can lie where interfaces go, short of a whole granule.
+        let image = u64::from(POOL) + 2 * CHUNK;
+        vm.allocate(Placement::Fixed(GuestVa(image)), PAGE.into())
+            .unwrap();
+        reserve_realm(&mut vm).unwrap();
+        let kept = [
+            POOL.into(),
+            image + CHUNK,
+            u64::from(POOL_END) - CHUNK,
+            STUBS,
+            GATE & !(CHUNK - 1),
+            TABLES,
+            MIRROR,
+            MIRROR + MIRROR_SIZE - CHUNK,
+        ];
+        for at in kept {
+            let asked = vm.reserve(Placement::Fixed(GuestVa(at)), CHUNK);
+            assert!(asked.is_err(), "{at:#x}");
+        }
+        // What is left below 4 GiB lies on either side of the pool.
+        let below = vm
+            .reserve_below(Placement::TopDown, CHUNK, 1 << 32, CHUNK)
+            .unwrap();
+        assert_eq!(below.0, u64::from(POOL_END));
+        let below = vm
+            .reserve_below(Placement::TopDown, CHUNK, POOL_END.into(), CHUNK)
+            .unwrap();
+        assert_eq!(below.0, u64::from(POOL) - CHUNK);
+        // They take no memory, and the realm still maps pages there.
+        assert!(vm.memory.page_permissions(STUBS).is_none());
+        for at in [POOL.into(), STUBS, TABLES, MIRROR] {
+            vm.memory.map_zeroed(at, PAGE.into(), WRITABLE).unwrap();
+        }
     }
 }

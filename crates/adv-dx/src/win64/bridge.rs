@@ -33,9 +33,9 @@ use adv_abi::com::Header64;
 use adv_abi::guest::ms_x64::{Callee, Class, Gpr, Outgoing};
 use adv_abi::guest::{GuestPtr64, Handle64};
 use adv_abi::{Env, Outcome};
-use adv_cpu::amd64::{Access, GuestAddressSpace, MemoryError};
+use adv_cpu::amd64::{Access, GuestAddressSpace, MemoryError, ScalarState};
 use adv_cpu::backend::{GuestExt, MemFault, Prot, Reg};
-use adv_machine::{Continuation, Resume};
+use adv_machine::{Continuation, Ext, Resume};
 use plan::Plan;
 use shape::{Field, Shape};
 use smallvec::SmallVec;
@@ -453,6 +453,13 @@ fn abandon(host: &mut dyn Host) {
     let pending = &mut host.env().ext.get_mut::<Bridge>().pending;
     // The callee's frame lies below its return address.
     pending.retain(|call| call.stack != stack || call.returned > rsp);
+}
+
+/// Forget the guest calls in progress on the thread whose TEB is at `teb`.
+pub(super) fn end_thread(ext: &mut Ext, teb: u64) {
+    if let Some(bridge) = ext.try_get_mut::<Bridge>() {
+        bridge.pending.retain(|call| call.stack.teb != teb);
+    }
 }
 
 /// Reserve what every call needs, all of it or none.
@@ -1011,12 +1018,19 @@ fn proceed(host: &mut dyn Host, frame: Option<Frame>, then: Continuation, value:
     conclude(host, frame, outcome)
 }
 
+/// Whether `state` can be where a guest call returned. A call's first instruction
+/// finds RSP eight bytes past a multiple of 16 and a return finds it on one, so
+/// most calls are known not to be returns.
+pub(super) fn may_return(state: &ScalarState) -> bool {
+    state.regs[Gpr::Rsp as usize].is_multiple_of(16)
+}
+
 /// Continue the call whose guest call returned here, if one did, and tell its
-/// thunk. A call's first instruction finds RSP eight bytes past a multiple of 16
-/// and a return finds it on one, so most calls are known not to be returns.
+/// thunk.
 pub(super) fn resume(host: &mut dyn Host) -> Option<(u32, Outcome)> {
-    let rsp = host.invocation().state.regs[Gpr::Rsp as usize];
-    if !rsp.is_multiple_of(16) || host.env().ext.try_get::<Bridge>()?.pending.is_empty() {
+    let state = host.invocation().state;
+    let rsp = state.regs[Gpr::Rsp as usize];
+    if !may_return(state) || host.env().ext.try_get::<Bridge>()?.pending.is_empty() {
         return None;
     }
     let stack = stack(host);

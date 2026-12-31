@@ -216,6 +216,53 @@ fn callbacks_can_call_back_and_can_be_left_for_good() {
     assert!(idle(&guest.env()));
 }
 
+// spec: A64-CALL-6
+#[test]
+fn methods_with_code_of_their_own_are_entered_there() {
+    let count: Handler = |_| Outcome::Return(6);
+    let (mut guest, _) = guest(&[(DLL, STORE, 4, count), (DLL, KEEP, 3, count)]);
+    guest.direct = Some((KEEP, CALLBACK));
+    let object = guest.object(DLL, &[STORE, KEEP]);
+    let table = guest.get::<u64>(object);
+    let [store, keep] = guest.get::<[u64; 2]>(table);
+    assert_eq!(keep, CALLBACK);
+    assert_ne!(store, CALLBACK);
+    // The other goes through its stub, which names it.
+    assert_eq!(guest.method(object, 0, args![0u64, 0u32, 0u64]), 6);
+}
+
+// spec: A64-CALL-6, NAT-BODY-6
+#[test]
+fn only_a_methods_own_call_is_for_its_faster_form() {
+    use crate::win64::is_own_call;
+    let (mut guest, _) = guest(&[(SOUND, ENUMERATE, 2, enumerate)]);
+    let object = guest.object(SOUND, &[ENUMERATE]);
+    // A stub leads to the entry the process first called, for another method.
+    guest.arrive(object, 0, args![object, 0u64]);
+    assert!(!is_own_call(&guest.state));
+    // So does the return of a callback, whichever method asked for it.
+    start(&mut guest, 0);
+    let returned = guest.state.regs[Gpr::Rsp as usize] + 8;
+    let mut state = guest.state.clone();
+    state.regs[Gpr::Rsp as usize] = returned;
+    assert!(!is_own_call(&state));
+    state.regs[Gpr::Rsp as usize] = returned - 8;
+    assert!(is_own_call(&state));
+}
+
+// spec: A64-CALL-6
+#[test]
+fn a_thread_that_ends_takes_its_callbacks_along() {
+    let (mut guest, _) = guest(&[(SOUND, ENUMERATE, 2, enumerate)]);
+    start(&mut guest, 0);
+    let teb = guest.state.gs_base;
+    let ext = guest.env().ext;
+    crate::win64::abandon(ext, teb + 0x2000);
+    assert_eq!(ext.get::<Bridge>().pending.len(), 1);
+    crate::win64::abandon(ext, teb);
+    assert!(idle(&guest.env()));
+}
+
 #[test]
 fn guest_code_sees_what_was_written_and_the_handler_what_it_changed() {
     let (mut guest, _) = guest(&[(SOUND, "GetDeviceID", 2, |env| {
