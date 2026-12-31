@@ -1,7 +1,8 @@
 //! x86 calling conventions, generated signatures, typed guest values and API diagnostics.
 //! [`ms_x64`] describes the 64-bit convention, over the LLP64 values in [`guest`].
 //! COM interface identity and guest reference counters live in [`com`].
-//! [`dll`] writes host-module PE images and calls their guest imports.
+//! [`dll`] writes host-module PE images and calls their guest imports;
+//! [`dll64`] writes them for AMD64 processes.
 //! API behavior belongs to adv-dx and the Wine fronts; this crate never owns their state.
 //!
 //! Pointer parameters cannot accidentally become raw integer arguments:
@@ -45,6 +46,7 @@ pub mod code_signature;
 pub mod com;
 pub mod constants;
 pub mod dll;
+pub mod dll64;
 #[path = "../../../data/abi/gfx-iids.rs"]
 pub mod gfx_iids;
 pub mod guest;

@@ -1,6 +1,20 @@
 use super::*;
 use adv_machine::{Clock, Resume, WakeReason, layout::PARK_ADDR, sched::Wait};
 
+// The entries over an i386 guest's addresses.
+fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
+    super::execute(env, code, args.into())
+}
+fn read(env: &Env<'_>, at: u32) -> Result<u32, String> {
+    super::read(env, at.into())
+}
+fn write(env: &mut Env<'_>, at: u32, value: u32) -> Result<(), String> {
+    super::write(env, at.into(), value)
+}
+fn allocate(env: &mut Env<'_>, bytes: u32) -> Result<u32, String> {
+    super::allocate(env, bytes).map(|at| at as u32)
+}
+
 // spec: WINE-AUD-2, WINE-AUD-3, WINE-THR-1
 #[test]
 fn render_formats_wrap_and_follow_the_mixer_cursor() {
@@ -130,7 +144,10 @@ fn render_formats_wrap_and_follow_the_mixer_cursor() {
             Outcome::Return(0)
         ));
         crate::write_words(env, args, &[id, 0, 0, 0]).unwrap();
-        assert!(matches!(stream::release(env, args), Outcome::Return(0)));
+        assert!(matches!(
+            stream::release(env, args.into()),
+            Outcome::Return(0)
+        ));
         reader.read(&mut output, 0);
         assert!(output.iter().all(|&v| v == 0.0));
     }

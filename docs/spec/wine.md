@@ -324,7 +324,7 @@ Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the ho
 
 ### WINE-DLL-1 Loader-owned entries
 
-**Rule**: Installed host DLL exports MUST point inside an i386 PE32 image that Wine's loader maps. Entries MUST use their registered calling conventions and machine bindings without storing host addresses, at any load base.
+**Rule**: Installed host DLL exports MUST point inside an image that Wine's loader maps: i386 PE32, or AMD64 PE32+ in a 64-bit process. Entries MUST use their registered calling conventions and machine bindings without storing host addresses, at any load base.
 **Verification**: Test
 
 ### WINE-DLL-4 Replaced module resources

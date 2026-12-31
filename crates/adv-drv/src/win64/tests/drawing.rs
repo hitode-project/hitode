@@ -1,0 +1,160 @@
+//! Threads that draw into the windows of an AMD64 process.
+use super::*;
+use crate::user::{flush_on_wait, window_planes, window_planes64};
+
+const WHOLE: [u32; 4] = [0, 0, 4, 2];
+/// The window's own thread, and one that draws into it.
+const OWNER: CtxId = 0;
+const WORKER: CtxId = 1;
+
+struct Drawn {
+    world: World,
+    surface: u64,
+    pixels: u64,
+    frames: PresentedFrames,
+}
+
+impl Drawn {
+    /// A shown window with a clean surface.
+    fn new() -> Self {
+        let mut world = World::new();
+        let table = world.attach();
+        let (rects, whole, output) = (world.data, world.data + 0x40, world.data + 0x100);
+        world.write_words(rects, &[100, 50, 104, 52].repeat(3));
+        world.write_words(whole, &WHOLE);
+        assert_eq!(world.driver(table, "CreateWindow", &[HWND]), 1);
+        let create = [HWND, 0, whole, output];
+        assert_eq!(world.driver(table, "CreateWindowSurface", &create), 1);
+        let surface = world.u64(output);
+        let shown = [HWND, 0, 0, 0x40, rects, surface];
+        assert_eq!(world.driver(table, "WindowPosChanged", &shown), 0);
+        let pixels = world.pixels;
+        Self {
+            world,
+            surface,
+            pixels,
+            frames: PresentedFrames::new(),
+        }
+    }
+
+    /// Draw as win32u does, at tick `now`.
+    fn draw(&mut self, now: u32, color: u8) {
+        self.world.write(self.pixels, &[color; 32]);
+        if !self.dirty() || self.ticks() == 0 {
+            self.world.write_words(self.surface + 120, &[now]);
+        }
+        self.world.write_words(self.surface + 96, &WHOLE);
+    }
+    fn lock(&mut self, locked: bool) {
+        self.world
+            .write_words(self.surface + 56, &[u32::from(locked)]);
+    }
+    fn ticks(&self) -> u32 {
+        self.world.u32(self.surface + 120)
+    }
+    fn dirty(&self) -> bool {
+        self.world.u32(self.surface + 96) != EMPTY[0]
+    }
+
+    fn lose_cpu(&mut self, context: CtxId) {
+        let mut env = env(&mut self.world.services);
+        env.context = context;
+        preempted(&mut self.world.guest.vm, &mut env).unwrap();
+    }
+
+    /// Whether the wait of `context` publishes a frame, which must be `color`.
+    fn wait(&mut self, context: CtxId, color: u8) -> bool {
+        let mut env = env(&mut self.world.services);
+        env.context = context;
+        let outcome = lend(&mut self.world.guest.vm, &mut env, flush_on_wait);
+        assert!(outcome.is_none());
+        if self.dirty() {
+            return false;
+        }
+        let (size, bytes) = self.world.frame(&mut self.frames);
+        assert_eq!((size, bytes), ((4, 2), vec![color; 32]));
+        true
+    }
+}
+
+// spec: WINE-GFX-7
+#[test]
+fn a_frame_drawn_into_another_threads_window_is_published_at_once() {
+    let mut drawn = Drawn::new();
+    drawn.draw(5000, 1);
+    assert!(drawn.wait(WORKER, 1));
+
+    // The thread loses the CPU between two calls. The window's own thread
+    // does not publish the unfinished frame, and the wait of the one that
+    // draws does, whether or not it drew more.
+    drawn.draw(5001, 2);
+    drawn.lose_cpu(WORKER);
+    assert!(!drawn.wait(OWNER, 2));
+    assert!(drawn.wait(WORKER, 2));
+    drawn.draw(5002, 3);
+    drawn.lose_cpu(WORKER);
+    drawn.lose_cpu(OWNER);
+    assert!(!drawn.wait(OWNER, 3));
+    drawn.draw(5003, 4);
+    assert!(drawn.wait(WORKER, 4));
+
+    // Both threads draw. Either wait publishes what there is.
+    drawn.draw(5004, 5);
+    drawn.lose_cpu(WORKER);
+    drawn.draw(5005, 6);
+    assert!(drawn.wait(OWNER, 6));
+    drawn.draw(5006, 7);
+    drawn.lose_cpu(OWNER);
+    drawn.draw(5007, 8);
+    drawn.lose_cpu(WORKER);
+    assert!(drawn.wait(OWNER, 8));
+}
+
+// spec: WINE-GFX-7
+#[test]
+fn a_surface_locked_when_its_thread_loses_the_cpu_is_published_later() {
+    let mut drawn = Drawn::new();
+    drawn.draw(5000, 1);
+    drawn.lock(true);
+    drawn.lose_cpu(WORKER);
+    // unlock_surface still compares this with the time.
+    assert_eq!(drawn.ticks(), 5000);
+    assert!(!drawn.wait(OWNER, 1));
+    assert!(!drawn.wait(WORKER, 1));
+    drawn.lock(false);
+    assert!(drawn.wait(WORKER, 1));
+}
+
+// spec: WINE-GFX-7
+#[test]
+fn a_thread_that_never_waits_still_shows_what_it_draws() {
+    let mut drawn = Drawn::new();
+    drawn.draw(5000, 1);
+    drawn.lose_cpu(WORKER);
+    assert_eq!(drawn.ticks(), 0);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    drawn.draw(5060, 2);
+    drawn.lose_cpu(WORKER);
+    // win32u flushes the next drawing, which began "50 ms ago". Until then
+    // any thread's wait does.
+    assert_eq!(drawn.ticks(), 1);
+    assert!(drawn.wait(OWNER, 2));
+}
+
+// spec: WINE-UNIX-8
+#[test]
+fn window_planes_name_pixels_above_four_gib() {
+    let drawn = Drawn::new();
+    assert!(drawn.pixels >> 32 != 0);
+    let ext = &drawn.world.services.ext;
+    let plane = WindowPlane64 {
+        hwnd: HWND as u32,
+        pixels: drawn.pixels,
+        stride: 16,
+        size: [4, 2],
+        client: Some(WHOLE),
+    };
+    assert_eq!(window_planes64(ext), [plane]);
+    // An i386 address names none of them.
+    assert_eq!(window_planes(ext), []);
+}
