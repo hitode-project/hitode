@@ -43,6 +43,54 @@ struct Finished<'a> {
     summary: (),
 }
 
+fn reserved_device(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let port = base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"));
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+}
+
+/// Older launchers and games can mistake a device prefix for a network path.
+/// Only change the spelling at the Win32 boundary, never for identity checks.
+fn win32_path(path: &Path) -> PathBuf {
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    let Some(tail) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return path.to_owned();
+    };
+    let (ordinary, names) = if let Some(unc) = tail.strip_prefix(r"UNC\") {
+        if unc.split_terminator('\\').nth(1).is_none() {
+            return path.to_owned();
+        }
+        (format!(r"\\{unc}"), unc)
+    } else if matches!(tail.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        (tail.to_owned(), &tail[3..])
+    } else {
+        return path.to_owned();
+    };
+    if ordinary.encode_utf16().count() >= MAX_PATH as usize
+        || names.split_terminator('\\').any(|name| {
+            name.is_empty()
+                || name.ends_with([' ', '.'])
+                || name.contains([':', '/', '<', '>', '|', '?', '*', '"'])
+                || name.chars().any(char::is_control)
+                || reserved_device(name)
+        })
+    {
+        return path.to_owned();
+    }
+    ordinary.into()
+}
+
 /// Both the stored main program and the run page's alternate entry must be
 /// top-level EXEs in this game. Never pass a script, URI or command to a shell.
 fn entry(folder: &Path, file: &str) -> io::Result<PathBuf> {
@@ -332,6 +380,10 @@ mod tests {
         let args = "--exact \"game_windows::tests::native_launch\"";
         match exe.file_name().and_then(|s| s.to_str()) {
             Some(RELAY) => {
+                let argv0 = PathBuf::from(std::env::args_os().next().unwrap());
+                assert_eq!(argv0, win32_path(&exe.canonicalize().unwrap()));
+                let cwd = std::env::current_dir().unwrap();
+                assert_eq!(cwd, win32_path(&cwd.canonicalize().unwrap()));
                 // A waits for B, which exits while its child C is still writing.
                 // A direct-child snapshot at A's exit cannot find C.
                 let middle = exe.with_file_name(PROGRAM);
@@ -393,7 +445,7 @@ mod tests {
         assert_eq!(main, exe);
         assert_eq!(alternate, folder.join(RELAY));
         assert!(launch_paths(&folder, PROGRAM, Some("../bad.exe")).is_err());
-        let relay = Process::launch(&alternate, &working, args).unwrap();
+        let relay = Process::launch(&alternate, &working.canonicalize().unwrap(), args).unwrap();
         assert_eq!(relay.wait(&folder).unwrap(), 23);
         assert_eq!(fs::read(working.join("child-finished")).unwrap(), b"ok");
         let le = Process::launch(&emulator, &working, args).unwrap();

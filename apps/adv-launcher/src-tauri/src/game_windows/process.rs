@@ -1,5 +1,6 @@
 //! Wait on process handles so closing Hitode never terminates a game.
 mod job;
+use super::win32_path;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -63,6 +64,12 @@ fn visit(mut inspect: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn launch_command(exe: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(win32_path(exe));
+    command.current_dir(win32_path(cwd));
+    command
+}
+
 /// Locale Emulator uses the default profile when passed a bare path.
 /// Its CLI rejoins trailing arguments with spaces, so preserve the user's
 /// original quoting by supplying the entire argument tail as one value.
@@ -75,23 +82,14 @@ fn locale_command(le: &Path, exe: &Path, guid: &str, args: &str) -> io::Result<C
     {
         return Err(io::Error::other("Choose the installed LEProc.exe"));
     }
-    let mut command = Command::new(le);
-    command.current_dir(le.parent().unwrap());
+    let mut command = launch_command(le, le.parent().unwrap());
     if !guid.is_empty() {
         if !super::tools::valid_guid(guid) {
             return Err(io::Error::other("Invalid Locale Emulator profile GUID"));
         }
         command.arg("-runas").arg(guid);
     }
-    // Canonical Win32 paths use a device prefix that older .NET versions reject.
-    let path = exe
-        .to_str()
-        .ok_or_else(|| io::Error::other("Invalid game path"))?;
-    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
-        command.arg(format!(r"\\{share}"));
-    } else {
-        command.arg(path.strip_prefix(r"\\?\").unwrap_or(path));
-    }
+    command.arg(win32_path(exe));
     if !args.is_empty() {
         command.arg(args);
     }
@@ -104,11 +102,9 @@ impl Process {
     }
 
     pub(super) fn launch(exe: &Path, cwd: &Path, args: &str) -> io::Result<Self> {
-        let mut command = Command::new(exe);
-        command.current_dir(cwd);
         // The player supplies the argument tail with Windows quoting. The
         // program itself is always an absolute .exe selected by the host.
-        Self::spawn(command, args)
+        Self::spawn(launch_command(exe, cwd), args)
     }
 
     fn spawn(mut command: Command, tail: &str) -> io::Result<Self> {
@@ -334,12 +330,75 @@ mod tests {
 
     // spec: HOST-LIB-14
     #[test]
+    fn launch_commands_use_ordinary_drive_and_share_paths() {
+        for (verbatim, ordinary) in [
+            (r"\\?\C:\Games\試 験", r"C:\Games\試 験"),
+            (r"\\?\UNC\host\share\Games", r"\\host\share\Games"),
+        ] {
+            let cwd = Path::new(verbatim);
+            let expected = Path::new(ordinary);
+            let command = launch_command(&cwd.join("game.exe"), cwd);
+            assert_eq!(command.get_program(), expected.join("game.exe"));
+            assert_eq!(command.get_current_dir(), Some(expected));
+        }
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn launch_preserves_paths_requiring_verbatim_syntax() {
+        for raw in [
+            r"\\?\C:\Games.\game.exe",
+            r"\\?\C:\Games \game.exe",
+            r"\\?\C:\nUl.exe",
+            r"\\?\C:\COM1 .exe",
+            r"\\?\UNC\host\share\LPT²\game.exe",
+            r"\\?\C:\games\..\game.exe",
+            r"\\?\Volume{abc}\game.exe",
+        ] {
+            let path = Path::new(raw);
+            let command = launch_command(path, path.parent().unwrap());
+            assert_eq!(command.get_program(), raw);
+            if raw.ends_with(r"\game.exe") {
+                assert_eq!(command.get_current_dir(), path.parent());
+            }
+        }
+        // Each supplementary character takes two UTF-16 code units.
+        let dir = format!(r"\\?\C:\{}", "🎮".repeat(125));
+        for (name, len) in [("a.exe", 259), ("ab.exe", 260), ("abc.exe", 261)] {
+            let path = Path::new(&dir).join(name);
+            let ordinary = path.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+            assert_eq!(ordinary.encode_utf16().count(), len);
+            let expected = if len < 260 {
+                Path::new(ordinary)
+            } else {
+                &path
+            };
+            assert_eq!(win32_path(&path), expected);
+        }
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
     fn locale_emulator_takes_a_path_and_optional_profile() {
         let root = std::env::temp_dir().join(format!("hitode-le-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let le = root.join("LEProc.exe");
         fs::write(&le, []).unwrap();
         let game = root.join("日本 語.exe");
+        let canonical_le = le.canonicalize().unwrap();
+        for (target, expected) in [
+            (r"\\?\C:\Games\game.exe", r"C:\Games\game.exe"),
+            (r"\\?\UNC\host\share\game.exe", r"\\host\share\game.exe"),
+            (r"\\?\C:\aux.exe", r"\\?\C:\aux.exe"),
+        ] {
+            let command = locale_command(&canonical_le, Path::new(target), "", "").unwrap();
+            assert_eq!(command.get_program(), le);
+            assert_eq!(command.get_current_dir(), Some(root.as_path()));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [OsStr::new(expected)]
+            );
+        }
         let guid = "12345678-1234-1234-1234-1234567890ab";
         let args = r#"--test "text with spaces""#;
         let default = locale_command(&le, &game, "", "").unwrap();

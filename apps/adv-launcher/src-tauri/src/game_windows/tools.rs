@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::{fs, io, process::Command};
+use std::{fs, io};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
@@ -181,8 +181,7 @@ fn start(tools: &Tools, tool: Tool) -> Result<(), &'static str> {
     if running.is_some() {
         return Err("tool_running");
     }
-    Command::new(&path)
-        .current_dir(path.parent().ok_or("invalid_tool")?)
+    super::process::launch_command(&path, path.parent().ok_or("invalid_tool")?)
         .spawn()
         .map(|_| ())
         .map_err(|_| "tool_start")

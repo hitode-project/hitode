@@ -1,5 +1,6 @@
 //! Windows shortcuts select a library entry (HOST-LIB-14). The manager's
 //! ordinary launch flow still owns save preflight, prompts and launch options.
+use super::win32_path;
 use crate::library::{Library, LibraryGame};
 use std::path::Path;
 use std::sync::Mutex;
@@ -67,6 +68,7 @@ fn command(exe: &Path, id: &str, games: &[LibraryGame]) -> Result<String, String
     if !allowed(games, id) {
         return Err("Choose a game from the library".into());
     }
+    let exe = win32_path(exe);
     let exe = exe
         .to_str()
         .filter(|s| !s.contains(['"', '\n', '\r']))
@@ -94,53 +96,19 @@ fn shortcut_stem(title: &str) -> String {
         })
         .collect();
     let clean = clean.trim_matches([' ', '.']);
-    let base = clean
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let port = base
-        .strip_prefix("COM")
-        .or_else(|| base.strip_prefix("LPT"));
     if clean.is_empty() {
         "Hitode".into()
-    } else if matches!(
-        base.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || port.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-    {
+    } else if super::reserved_device(clean) {
         format!("Hitode - {clean}")
     } else {
         clean.to_owned()
     }
 }
 
-fn shell_path(path: &Path) -> std::path::PathBuf {
-    use std::path::{Component, Prefix};
-    let mut parts = path.components();
-    let Some(Component::Prefix(prefix)) = parts.next() else {
-        return path.to_owned();
-    };
-    let mut base = match prefix.kind() {
-        Prefix::VerbatimDisk(letter) => {
-            std::path::PathBuf::from(format!("{}:\\", char::from(letter)))
-        }
-        Prefix::VerbatimUNC(host, share) => Path::new(r"\\").join(host).join(share),
-        _ => return path.to_owned(),
-    };
-    for part in parts {
-        if let Component::Normal(name) = part {
-            base.push(name);
-        }
-    }
-    base
-}
-
 fn shortcut_icon(game: &Path, launcher: &Path) -> windows::core::HSTRING {
     use windows::core::HSTRING;
     use windows_sys::Win32::UI::Shell::ExtractIconExW;
-    let game = HSTRING::from(shell_path(game).as_path());
+    let game = HSTRING::from(win32_path(game).as_path());
     // SAFETY: The HSTRING stays alive for the count-only query, which writes no handles.
     let count = unsafe {
         ExtractIconExW(
@@ -152,7 +120,7 @@ fn shortcut_icon(game: &Path, launcher: &Path) -> windows::core::HSTRING {
         )
     };
     if count == 0 || count == u32::MAX {
-        HSTRING::from(shell_path(launcher).as_path())
+        HSTRING::from(win32_path(launcher).as_path())
     } else {
         game
     }
@@ -172,9 +140,9 @@ fn write_link(path: &Path, exe: &Path, id: &str, icon: &Path) -> windows::core::
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let result = (|| {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(exe))?;
+            link.SetPath(&HSTRING::from(win32_path(exe).as_path()))?;
             link.SetArguments(&HSTRING::from(format!("{LAUNCH} {id}")))?;
-            link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap()))?;
+            link.SetWorkingDirectory(&HSTRING::from(win32_path(exe.parent().unwrap()).as_path()))?;
             link.SetIconLocation(&shortcut_icon(icon, exe), 0)?;
             link.cast::<IPersistFile>()?
                 .Save(&HSTRING::from(path), true)
@@ -241,7 +209,7 @@ mod tests {
             (r"\\?\C:\Games\game.exe", r"C:\Games\game.exe"),
             (r"\\?\UNC\host\share\game.exe", r"\\host\share\game.exe"),
         ] {
-            assert_eq!(shell_path(Path::new(verbatim)), Path::new(ordinary));
+            assert_eq!(win32_path(Path::new(verbatim)), Path::new(ordinary));
         }
         assert_eq!(
             shortcut_icon(
@@ -296,6 +264,10 @@ mod tests {
         assert_eq!(
             command(exe, id, &games).unwrap(),
             "\"Hitode 試験.exe\" --launch 0011223344556677"
+        );
+        assert_eq!(
+            command(Path::new(r"\\?\C:\Apps\Hitode.exe"), id, &games).unwrap(),
+            r#""C:\Apps\Hitode.exe" --launch 0011223344556677"#
         );
         for invalid in [
             &["launcher"][..],
