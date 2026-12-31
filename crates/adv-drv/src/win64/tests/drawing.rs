@@ -141,6 +141,50 @@ fn a_thread_that_never_waits_still_shows_what_it_draws() {
     assert!(drawn.wait(OWNER, 2));
 }
 
+// spec: WINE-GFX-7
+#[test]
+fn flushing_clears_previous_frame_attribution_and_overdue_clock() {
+    let mut drawn = Drawn::new();
+    // WORKER draws and publishes frame 1.
+    drawn.draw(5000, 1);
+    drawn.lose_cpu(WORKER);
+    assert!(drawn.wait(WORKER, 1));
+    assert_eq!(drawn.ticks(), 0);
+
+    // OWNER starts frame 2 without dirty_wide running while clean; WORKER's
+    // wait must not publish OWNER's unfinished frame.
+    drawn.draw(5005, 2);
+    drawn.lose_cpu(OWNER);
+    assert!(!drawn.wait(WORKER, 2));
+    assert!(drawn.wait(OWNER, 2));
+
+    // After >50 ms idle, a freshly started frame must not inherit the prior
+    // frame's timestamp and turn immediately OVERDUE.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    drawn.draw(5070, 3);
+    drawn.lose_cpu(WORKER);
+    assert_eq!(drawn.ticks(), 0);
+    assert!(!drawn.wait(OWNER, 3));
+    assert!(drawn.wait(WORKER, 3));
+}
+
+// spec: WINE-GFX-7
+#[test]
+fn unrelated_preemption_while_surface_is_locked_does_not_claim_frame() {
+    let mut drawn = Drawn::new();
+    drawn.draw(5000, 1);
+    drawn.lock(true);
+    drawn.lose_cpu(WORKER);
+    // OWNER runs and is preempted while WORKER still holds the lock.
+    drawn.lose_cpu(OWNER);
+    // WORKER unlocks, keeps drawing the same frame, and loses the CPU again.
+    drawn.lock(false);
+    drawn.lose_cpu(WORKER);
+    // OWNER never drew and must not publish WORKER's unfinished frame.
+    assert!(!drawn.wait(OWNER, 1));
+    assert!(drawn.wait(WORKER, 1));
+}
+
 // spec: WINE-UNIX-8
 #[test]
 fn window_planes_name_pixels_above_four_gib() {

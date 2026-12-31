@@ -316,9 +316,14 @@ fn track(ext: &Ext, address: u64, present: bool) {
 }
 
 /// A tracked surface's dirt has been presented or belongs to nobody.
-fn clean(ext: &Ext, address: u64) {
-    if !guest::wide(ext)
-        && let Ok(address) = u32::try_from(address)
+fn clean(ext: &mut Ext, address: u64) {
+    if guest::wide(ext) {
+        if let Some(dirts) = ext.try_get_mut::<Dirts>() {
+            dirts.0.remove(&address);
+        }
+        return;
+    }
+    if let Ok(address) = u32::try_from(address)
         && let Some(users) = ext.try_get::<native::UserServices>()
     {
         users.mark_surface_dirty(address, None);
@@ -406,6 +411,11 @@ pub fn flush_on_wait(env: &mut Env<'_>) -> Option<Outcome> {
         if let Err(error) = guest::write_words(env, at(layout.bounds), &EMPTY_BOUNDS) {
             return Some(Outcome::Fail(format!("{MODULE}: {error}")));
         }
+        if guest::wide(env.ext)
+            && let Err(error) = guest::write_u32(env, at(DRAW_START_TICKS), NOT_DRAWN_SINCE)
+        {
+            return Some(Outcome::Fail(format!("{MODULE}: {error}")));
+        }
         clean(env.ext, address);
         env.ext
             .get_mut::<Surfaces>()
@@ -431,6 +441,8 @@ struct Dirt {
     since: Instant,
     /// The threads that lost the CPU after drawing some of it.
     drawn_by: Vec<CtxId>,
+    /// The thread first seen holding the surface mutex while dirty.
+    locked_by: Option<CtxId>,
 }
 
 /// The dirt of the AMD64 surfaces, by address.
@@ -480,10 +492,14 @@ fn dirty_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<Dirty> {
         .collect();
     dirty.sort_unstable_by_key(|surface| surface.address);
     let dirts = dirty.iter().map(|surface| {
-        let dirt = known.remove(&surface.address).unwrap_or(Dirt {
+        let mut dirt = known.remove(&surface.address).unwrap_or(Dirt {
             since: now,
             drawn_by: Vec::new(),
+            locked_by: None,
         });
+        if !surface.locked {
+            dirt.locked_by = None;
+        }
         (surface.address, dirt)
     });
     env.ext.get_mut::<Dirts>().0 = dirts.collect();
@@ -494,11 +510,19 @@ fn dirty_wide(env: &mut Env<'_>, layout: &Layout) -> Vec<Dirty> {
 pub(crate) fn preempted(env: &mut Env<'_>) -> Result<(), String> {
     let context = env.context;
     for surface in dirty_wide(env, &AMD64) {
+        let dirt = env.ext.get_mut::<Dirts>().0.get_mut(&surface.address);
+        let dirt = dirt.expect("a dirty surface is known");
+        if surface.locked {
+            let holder = *dirt.locked_by.get_or_insert(context);
+            if holder == context && surface.fresh && !dirt.drawn_by.contains(&context) {
+                dirt.drawn_by.push(context);
+            }
+            continue;
+        }
+        dirt.locked_by = None;
         if !surface.fresh {
             continue;
         }
-        let dirt = env.ext.get_mut::<Dirts>().0.get_mut(&surface.address);
-        let dirt = dirt.expect("a dirty surface is known");
         if !dirt.drawn_by.contains(&context) {
             dirt.drawn_by.push(context);
         }
@@ -507,9 +531,8 @@ pub(crate) fn preempted(env: &mut Env<'_>) -> Result<(), String> {
         } else {
             NOT_DRAWN_SINCE
         };
-        // A thread in the middle of a drawing call still needs the field, and
-        // surfaces that win32u converts are only its own to flush.
-        if !surface.locked && plain(env, &AMD64, surface.address) {
+        // Surfaces that win32u converts are only its own to flush.
+        if plain(env, &AMD64, surface.address) {
             let at = surface.address + u64::from(DRAW_START_TICKS);
             guest::write_u32(env, at, seen)?;
         }

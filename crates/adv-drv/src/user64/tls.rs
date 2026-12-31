@@ -62,8 +62,10 @@ fn template(env: &Env<'_>, entry: u64) -> Result<Option<Template>, String> {
 /// keeps the slots as they are meanwhile.
 pub(crate) fn init(env: &mut Env<'_>, caller_teb: u64, then: Started) -> Outcome {
     let teb = guest::teb(env);
-    if guest::read_pointer(env, teb + TEB_TLS_POINTER) != Ok(0) {
-        return then(env);
+    match guest::read_pointer(env, teb + TEB_TLS_POINTER) {
+        Ok(0) => {}
+        Ok(_) => return then(env),
+        Err(error) => return Outcome::Fail(format!("desktop TLS: {error}")),
     }
     let ntdll = guest::module_named(env, "ntdll.dll");
     let export = |name| ntdll.and_then(|base| guest::export_at(env, base, name));
@@ -120,7 +122,7 @@ fn vector(
     done: Started,
 ) -> Outcome {
     // RtlSizeHeap answers -1 for memory that is not the heap's.
-    let slots = if (used * 8..=MAX_SLOTS * 8).contains(&size) && size != 0 {
+    let slots = if (used * 8..=MAX_SLOTS * 8).contains(&size) && size >= 8 {
         size / 8
     } else {
         used.next_power_of_two().max(FIRST_SLOTS)
