@@ -1,9 +1,9 @@
 # Architecture
 
-Hitode runs x86-32 Windows games on AArch64 macOS, iOS/iPadOS and Android.
+Hitode runs x86-32 and AMD64 Windows games on AArch64 macOS, iOS/iPadOS and Android.
 Wine supplies Windows userland. Hitode runs guest code, provides the NT
 platform and connects devices to the host. Windows is the reference for
-compatibility. x64 guests and OpenGL are out of scope.
+compatibility. OpenGL is out of scope.
 
 ## Code map
 
@@ -16,7 +16,7 @@ Start with the layer that owns the behavior. For individual files, see
 |---|---|---|
 | Host | `adv-shell`, `adv-run`, `adv-launcher`, `adv-jit-helper` | Platform lifecycle, windows, input, audio output and reports |
 | Assembly | `adv-runtime` | Wire Wine sessions to native API fronts and devices |
-| DirectX | `adv-dx` | COM objects, parameters and API behavior |
+| Graphics and audio fronts | `adv-dx` | DirectX objects, Win64 Vulkan handles, parameters and API behavior |
 | System | `adv-os`, `adv-codepage` | Heaps, files, COM activation, NLS, code pages and key mapping |
 | ABI | `adv-abi`, `adv-abi-macros` | Signatures, stubs, COM identities, vtables and native binding contracts |
 | NT | `adv-nt` | Image mapping, startup, system calls, server client and native body admission |
@@ -64,6 +64,9 @@ across platforms. Android layers the webview over a SurfaceView. On iOS,
    [D3D9 front](crates/adv-dx/src/d3d9.rs). D3D10 and 10.1 share the
    [D3D11 core](crates/adv-dx/src/d3d11.rs) with
    [DXGI](crates/adv-dx/src/dxgi.rs) swap chains.
+   The [Win64 Vulkan front](crates/adv-dx/src/vulkan/mod.rs) exposes a PE32+
+   loader, imports SPIR-V into Naga and submits command lists through the same
+   GPU worker. Its swap chains publish native images through the surface store.
 4. **Present.** The shell maps [frames](crates/adv-device/src/frame.rs)
    to the [display planner](crates/adv-display/src/display.rs). The GPU owner
    submits through Metal on Apple and Vulkan elsewhere. Dropping a host frame

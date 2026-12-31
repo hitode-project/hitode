@@ -378,6 +378,7 @@ dependencies = [
  "iced-x86",
  "libc",
  "log",
+ "naga",
  "png 0.17.16",
  "rsa",
  "sha1 0.10.7",

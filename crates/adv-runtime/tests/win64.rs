@@ -3504,6 +3504,212 @@ mod launch {
         assert_eq!(session.interpreter_fallbacks(), 0);
     }
 
+    // spec: WINE-DLL-1, GFX-METAL-1, GFX-VK-1, A64-AMD64-1
+    #[cfg(feature = "gpu")]
+    fn native_vulkan(host: &mut Host, config: &Config<'_>) {
+        use adv_runtime::wine::session::SessionOptions;
+        use iced_x86::code_asm::*;
+        use naga::{back::spv, valid};
+        let shader = naga::front::wgsl::parse_str(
+            "
+            @vertex fn vs(@location(0) xy:vec2f)->@builtin(position) vec4f {
+                return vec4f(xy,0.5,1.0);
+            }
+            @fragment fn fs()->@location(0) vec4f {return vec4f(1.0,0.0,0.0,1.0);}
+        ",
+        )
+        .unwrap();
+        let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
+            .validate(&shader)
+            .unwrap();
+        let words = spv::write_vec(&shader, &info, &Default::default(), None).unwrap();
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.sub(rsp, 104).unwrap();
+        let mut imports = Vec::new();
+        let h = DATA + 384;
+        let p = DATA + 640;
+        let code = 0x2_8000_0000u64;
+        macro_rules! call {
+            ($name:literal, $args:expr, $slots:expr) => {{
+                let slot = DATA + imports.len() as u64 * 8;
+                imports.push((slot, "vulkan-1.dll", $name));
+                call_front(&mut a, Target::Import(slot), $args, $slots, h + 192);
+            }};
+        }
+        call!("vkGetInstanceProcAddr", &[0, p + 1280], &[]);
+        a.mov(rbx, h).unwrap();
+        a.mov(qword_ptr(rbx + 96), rax).unwrap();
+        call_front(&mut a, Target::Import(h + 96), &[p, 0, h], &[], h + 192);
+        call!("vkEnumeratePhysicalDevices", &[h, h + 8, h + 16], &[0]);
+        call!("vkCreateDevice", &[h + 16, p, 0, h + 24], &[0]);
+        call!("vkGetDeviceQueue", &[h + 24, 0, 0, h + 32], &[0]);
+        call!("vkCreateWin32SurfaceKHR", &[h, p, 0, p + 88], &[0]);
+        call!("vkCreateSwapchainKHR", &[h + 24, p + 64, 0, h + 40], &[0]);
+        call!(
+            "vkGetSwapchainImagesKHR",
+            &[h + 24, h + 40, h + 48, h + 104],
+            &[0, 1]
+        );
+        call!(
+            "vkAcquireNextImageKHR",
+            &[h + 24, h + 40, u64::MAX, 0, 0, h + 56],
+            &[0, 1]
+        );
+        a.mov(rax, qword_ptr(rbx + 104)).unwrap();
+        a.mov(qword_ptr(rbx + 440), rax).unwrap();
+        call!("vkCreateImageView", &[h + 24, p + 160, 0, p + 1040], &[0]);
+        call!("vkCreateShaderModule", &[h + 24, p + 240, 0, p + 312], &[0]);
+        a.mov(rbx, p).unwrap();
+        a.mov(rax, qword_ptr(rbx + 312)).unwrap();
+        a.mov(qword_ptr(rbx + 360), rax).unwrap();
+        call!("vkCreatePipelineLayout", &[h + 24, p, 0, p + 504], &[0]);
+        call!(
+            "vkCreateGraphicsPipelines",
+            &[h + 24, 0, 1, p + 400, 0, h + 72],
+            &[0]
+        );
+        call!("vkAllocateMemory", &[h + 24, p + 1320, 0, h + 120], &[0]);
+        call!(
+            "vkMapMemory",
+            &[h + 24, h + 120, 0, u64::MAX, 0, h + 128],
+            &[0, 1]
+        );
+        a.mov(rbx, h).unwrap();
+        a.mov(rcx, qword_ptr(rbx + 128)).unwrap();
+        for (i, value) in [-0.8f32, -0.8, 0.8, -0.8, 0., 0.8].into_iter().enumerate() {
+            a.mov(dword_ptr(rcx + i as i32 * 4), value.to_bits())
+                .unwrap();
+        }
+        for (slot, offset) in [(h + 136, 0), (h + 144, 256)] {
+            call!("vkCreateBuffer", &[h + 24, p + 1360, 0, slot], &[0]);
+            call!(
+                "vkBindBufferMemory",
+                &[h + 24, slot, h + 120, offset],
+                &[0, 1, 2]
+            );
+        }
+        call!("vkCreateFence", &[h + 24, p, 0, h + 152], &[0]);
+        call!("vkCreateCommandPool", &[h + 24, p, 0, p + 864], &[0]);
+        call!("vkAllocateCommandBuffers", &[h + 24, p + 848, h + 80], &[0]);
+        call!("vkBeginCommandBuffer", &[h + 80, p], &[0]);
+        call!(
+            "vkCmdCopyBuffer",
+            &[h + 80, h + 136, h + 144, 1, p + 1424],
+            &[0, 1, 2]
+        );
+        call!("vkCmdBindVertexBuffers", &[h + 80, 0, 1, h + 144, p], &[0]);
+        call!("vkCmdBeginRenderingKHR", &[h + 80, p + 928], &[0]);
+        call!("vkCmdBindPipeline", &[h + 80, 0, h + 72], &[0, 2]);
+        call!("vkCmdDraw", &[h + 80, 3, 1, 0, 0], &[0]);
+        call!("vkCmdEndRenderingKHR", &[h + 80], &[0]);
+        call!("vkEndCommandBuffer", &[h + 80], &[0]);
+        call!("vkQueueSubmit", &[h + 32, 1, p + 1104, h + 152], &[0, 3]);
+        call!(
+            "vkWaitForFences",
+            &[h + 24, 1, h + 152, 1, 5_000_000_000],
+            &[0]
+        );
+        a.mov(rbx, h).unwrap();
+        a.mov(qword_ptr(rbx + 160), rax).unwrap();
+        call!("vkQueuePresentKHR", &[h + 32, p + 1184], &[0]);
+        a.add(rsp, 104).unwrap();
+        a.ret().unwrap();
+        fs::write(config.exe.unwrap(), program(a)).unwrap();
+        let mut options = SessionOptions::default().with_graphics();
+        options.gpu = Some(adv_device::gpu::test_support::request(false).unwrap());
+        let mut session = host
+            .start_amd64_with_options(config, options, |_, _| Ok(()))
+            .unwrap();
+        import_fronts(&mut session, &imports);
+        let m = &mut session.machine;
+        m.vm.allocate(Placement::Fixed(GuestVa(code)), 65536)
+            .unwrap();
+        write_words(m, code, &words);
+        m.vm.memory.write(p + 1280, b"vkCreateInstance\0").unwrap();
+        write_words(m, h + 8, &[1]);
+        write_words(m, h + 48, &[2]);
+        write_words(m, p + 96, &[2, 44, 0, 32, 32, 1, 16]);
+        write_words(m, p + 192, &[1, 44]);
+        write_words(m, p + 216, &[1, 0, 1, 0, 1]);
+        for (offset, value) in [
+            (264, (words.len() * 4) as u64),
+            (272, code),
+            (320, p + 384),
+            (368, p + 392),
+            (424, p + 288),
+            (432, p + 1456),
+            (1480, p + 1504),
+            (1496, p + 1520),
+            (1336, 4096),
+            (1384, 24),
+            (1440, 24),
+            (440, p + 544),
+            (456, p + 576),
+            (464, p + 672),
+            (488, p + 736),
+            (600, p + 624),
+            (616, p + 648),
+            (768, p + 792),
+            (976, p + 1024),
+            (1152, h + 80),
+            (1224, h + 40),
+            (1232, h + 56),
+        ] {
+            m.vm.memory.write(p + offset, &value.to_le_bytes()).unwrap();
+        }
+        for (offset, value) in [
+            (1344, 1),
+            (1392, 0x83),
+            (1476, 1),
+            (1488, 1),
+            (1508, 8),
+            (1528, 103),
+            (308, 1),
+            (356, 16),
+            (420, 2),
+            (564, 3),
+            (596, 1),
+            (608, 1),
+            (764, 1),
+            (820, 15),
+            (876, 1),
+            (972, 1),
+            (1068, 1),
+            (1144, 1),
+            (1216, 1),
+        ] {
+            write_words(m, p + offset, &[value]);
+        }
+        m.vm.memory.write(p + 384, b"vs\0").unwrap();
+        m.vm.memory.write(p + 392, b"fs\0").unwrap();
+        write_words(
+            m,
+            p + 624,
+            &[0, 0, 32f32.to_bits(), 32f32.to_bits(), 0, 1f32.to_bits()],
+        );
+        write_words(m, p + 648, &[0, 0, 32, 32]);
+        write_words(m, p + 948, &[0, 0, 32, 32, 1]);
+        write_words(m, p + 1076, &[0, 0, 1f32.to_bits(), 1f32.to_bits()]);
+        m.set_execution_budget(Some(Duration::from_secs(5)));
+        let stop = session.run();
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+        assert_eq!(session.interpreter_fallbacks(), 0);
+        assert_eq!(word(&session.machine, h + 160), 0);
+        assert_eq!(
+            word(&session.machine, word(&session.machine, h + 128) + 256),
+            word(&session.machine, word(&session.machine, h + 128))
+        );
+        assert_eq!(session.frames_presented(), 1);
+        session
+            .capture(|s| {
+                assert_eq!((s.width, s.height), (32, 32));
+                assert_eq!(&s.bgra[..4], &[255, 0, 0, 255]);
+                let center = (16 * 32 + 16) * 4;
+                assert_eq!(&s.bgra[center..center + 4], &[0, 0, 255, 255]);
+            })
+            .unwrap();
+    }
+
     /// What guest code calls: the function whose address is in a slot, or a
     /// method by its place in the vtable of the interface in one.
     #[derive(Clone, Copy)]
@@ -4482,6 +4688,8 @@ mod launch {
         automatic_fronts(&mut host, &config);
         #[cfg(feature = "gpu")]
         native_device(&mut host, &config);
+        #[cfg(feature = "gpu")]
+        native_vulkan(&mut host, &config);
         #[cfg(feature = "gpu")]
         native_buffers(&mut host, &config);
         #[cfg(feature = "gpu")]

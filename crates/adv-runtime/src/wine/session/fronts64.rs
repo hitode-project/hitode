@@ -85,6 +85,8 @@ pub(super) type FastMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<U64Ha
 
 #[derive(Default)]
 pub(super) struct Fronts {
+    #[cfg(feature = "gpu")]
+    pub vulkan: adv_dx::vulkan::Loader,
     pub imports: Vec<ImportModule>,
     pub modules: PathBuf,
     pub identities: PathBuf,
@@ -482,6 +484,10 @@ impl Session64 {
         name: &str,
         guest: Option<GuestVa>,
     ) -> Result<Option<GuestVa>, String> {
+        #[cfg(feature = "gpu")]
+        if module.eq_ignore_ascii_case(adv_dx::vulkan::DLL) {
+            return Ok(self.fronts.vulkan.export(name).or(guest));
+        }
         let key = (module.to_ascii_lowercase(), name.to_owned());
         if let Some(&target) = self.fronts.bindings.get(&key) {
             return Ok(Some(target));
@@ -623,6 +629,16 @@ impl Session64 {
 
     pub(super) fn handle_thunk(&mut self, id: u32) -> Result<bool, String> {
         let entry = self.machine.state.rip - 1;
+        #[cfg(feature = "gpu")]
+        if id == adv_dx::vulkan::TRAP {
+            self.reschedule = self.fronts.vulkan.dispatch(
+                entry,
+                &mut self.machine.state,
+                &mut self.machine.vm,
+                self.services.borrow_mut().ext.get_mut::<SurfaceStore>(),
+            )?;
+            return Ok(true);
+        }
         if entry == self.fronts.register.0 {
             let r = self.machine.state.regs;
             self.machine.state.regs[0] = u64::from(adv_nt::dispatch::amd64::win32k::register(
