@@ -414,6 +414,7 @@ The Win64 file playback front MUST use the shared DirectShow interface slots and
 **Rule**: AMD64 `FNSTCW`, `FSTCW`, `FLDCW`, `FNCLEX` and `FNINIT` MUST save, load or reset the x87 control and status words. `FXSAVE` and `FXRSTOR` MUST keep MXCSR and XMM registers in the 512-byte image. `FNINIT` MUST set the control word to `0x037F`.
 
 Supported x87 arithmetic and memory forms MUST use the full AMD64 effective address and preserve the stack on a failed store. The FXSAVE image MUST preserve register values and the abridged tag word.
+Supported MMX moves, packed arithmetic, shifts and interleaves MUST alias physical x87 registers, clear TOP and mark all tags valid only on success. MMX register writes MUST set the high 16 bits to all ones. `EMMS` MUST mark all tags empty.
 **Verification**: Test
 
 ### EXEC-AMD64-63 AMD64 segment selector moves

@@ -157,6 +157,11 @@ impl ScalarState {
             self.rip = insn.next_ip();
             return Ok(ScalarStep::Advanced);
         }
+        if insn.op0_register().is_mm() || insn.op1_register().is_mm() {
+            simd::execute_mmx(self, insn, space)?;
+            self.rip = insn.next_ip();
+            return Ok(ScalarStep::Advanced);
+        }
         if insn.mnemonic() == M::Emms {
             self.x87_tag = 0xffff;
             self.rip = insn.next_ip();

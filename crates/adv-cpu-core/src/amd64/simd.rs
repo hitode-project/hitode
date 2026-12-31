@@ -1777,6 +1777,82 @@ fn compare_floats(a: u64, b: u64, width: usize) -> u8 {
     }
 }
 
+/// MMX aliases the physical x87 slots, independent of TOP. Commit the
+/// tag and TOP changes only after a possibly faulting load or store.
+pub(super) fn execute_mmx(
+    state: &mut ScalarState,
+    insn: &Instruction,
+    space: Option<&mut GuestAddressSpace>,
+) -> Result<(), ScalarStepError> {
+    use iced_x86::Mnemonic as M;
+    let m = insn.mnemonic();
+    let dest = insn.op0_register();
+    let src = insn.op1_register();
+    let width = match m {
+        M::Movd | M::Punpcklbw | M::Punpcklwd | M::Punpckldq => 4,
+        _ => 8,
+    };
+    let mut rhs = [0u8; 16];
+    if src.is_mm() {
+        rhs[..8].copy_from_slice(&state.x87_regs[src.number()].significand().to_le_bytes());
+    } else if insn.op1_kind() == OpKind::Immediate8 {
+        rhs[0] = insn.immediate8();
+    } else {
+        rhs = read(state, insn, width, false, space.as_deref())?;
+    }
+    if dest.is_mm() {
+        let mut lhs = [0u8; 16];
+        lhs[..8].copy_from_slice(&state.x87_regs[dest.number()].significand().to_le_bytes());
+        let mut out = [0u8; 16];
+        match m {
+            M::Movd | M::Movq | M::Movdq2q => out = rhs,
+            M::Pmaddubsw => out = simd_isa::madd_bytes(lhs, rhs),
+            M::Packuswb => {
+                for (byte, &word) in out.iter_mut().zip(
+                    lhs[..8]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .chain(rhs[..8].as_chunks::<2>().0.iter()),
+                ) {
+                    *byte = i16::from_le_bytes(word).clamp(0, 255) as u8;
+                }
+            }
+            M::Punpcklbw
+            | M::Punpcklwd
+            | M::Punpckldq
+            | M::Punpckhbw
+            | M::Punpckhwd
+            | M::Punpckhdq => {
+                let size = match m {
+                    M::Punpcklbw | M::Punpckhbw => 1,
+                    M::Punpcklwd | M::Punpckhwd => 2,
+                    _ => 4,
+                };
+                let start = width - 4;
+                for n in 0..4 {
+                    let dst = n + n / size * size;
+                    out[dst] = lhs[start + n];
+                    out[dst + size] = rhs[start + n];
+                }
+            }
+            _ => {
+                let kernel = crate::floating::packed::kernel(m)
+                    .ok_or(ScalarStepError::Unsupported(insn.code()))?;
+                out = kernel(lhs, rhs);
+            }
+        }
+        state.x87_regs[dest.number()] = crate::X87Register::from_parts(low_lane(&out, 8), 0xffff);
+    } else if matches!(m, M::Movd | M::Movq | M::Movq2dq) {
+        write(state, insn, width, false, true, &rhs, space)?;
+    } else {
+        return Err(ScalarStepError::Unsupported(insn.code()));
+    }
+    state.x87_status &= !(7 << 11);
+    state.x87_tag = 0;
+    Ok(())
+}
+
 pub(super) fn xmm(reg: Register) -> Option<usize> {
     (reg.is_xmm() && reg.number() < 16).then(|| reg.number())
 }
@@ -1890,6 +1966,67 @@ pub(super) fn write(
 mod tests {
     use super::*;
     use crate::amd64::{PAGE_SIZE, Permissions, ScalarStep};
+
+    // spec: EXEC-AMD64-62
+    #[test]
+    fn mmx_uses_physical_x87_slots_and_preserves_other_state() {
+        let mut s = ScalarState::new(0x1000);
+        s.x87_status = 0x2820;
+        s.regs[0] = u64::MAX;
+        s.xmm[1] = [0x7f; 16];
+        let before = s.clone();
+        s.step_scalar(&[0x0f, 0x6e, 0xc0]).unwrap(); // movd mm0,eax
+        assert_eq!(
+            s.x87_regs[0],
+            crate::X87Register::from_parts(0xffff_ffff, 0xffff)
+        );
+        assert_eq!((s.x87_tag, s.x87_status), (0, 0x20));
+        s.step_scalar(&[0xf2, 0x0f, 0xd6, 0xd1]).unwrap(); // movdq2q mm2,xmm1
+        s.step_scalar(&[0x0f, 0x38, 0x04, 0xc2]).unwrap(); // pmaddubsw mm0,mm2
+        assert_eq!(s.x87_regs[0].significand(), 0x7fff_7fff);
+        s.step_scalar(&[0x0f, 0xed, 0xc0]).unwrap(); // paddsw mm0,mm0
+        s.step_scalar(&[0x0f, 0x67, 0xc0]).unwrap(); // packuswb mm0,mm0
+        assert_eq!(s.x87_regs[0].significand(), 0x0000_ffff_0000_ffff);
+        s.step_scalar(&[0x0f, 0x77]).unwrap();
+        assert_eq!(s.x87_tag, 0xffff);
+        assert_eq!(s.xmm, before.xmm);
+        assert_eq!(s.rflags, before.rflags);
+    }
+
+    // spec: EXEC-AMD64-62
+    #[test]
+    fn mmx_transfers_check_the_exact_memory_width_before_committing() {
+        let page = PAGE_SIZE as u64;
+        let mut mem = GuestAddressSpace::new(1);
+        mem.map_zeroed(
+            page,
+            page,
+            Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let mut s = ScalarState::new(0x1000);
+        s.regs[0] = page * 2 - 4;
+        s.x87_status = 0x3800;
+        mem.write(s.regs[0], &[1, 2, 3, 4]).unwrap();
+        for code in [0x6f, 0x7f] {
+            let before = s.clone();
+            let i = super::super::decode(s.rip, &[0x0f, code, 0x00]).unwrap();
+            assert!(matches!(
+                s.execute(&i, Some(&mut mem)),
+                Err(ScalarStepError::Read(_) | ScalarStepError::Write(_))
+            ));
+            assert_eq!(s, before);
+        }
+        let i = super::super::decode(s.rip, &[0x0f, 0x60, 0x00]).unwrap(); // punpcklbw mm0,[rax]
+        s.execute(&i, Some(&mut mem)).unwrap();
+        assert_eq!(s.x87_regs[0].significand(), 0x0400_0300_0200_0100);
+        s.step_scalar(&[0x0f, 0x69, 0xc0]).unwrap(); // punpckhwd mm0,mm0
+        assert_eq!(s.x87_regs[0].significand(), 0x0400_0400_0300_0300);
+    }
 
     // spec: EXEC-AMD64-21
     #[test]
