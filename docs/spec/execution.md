@@ -76,6 +76,15 @@ This is the behavior of processors that report FDP_EXCPTN_ONLY. Translated forms
 
 A product that rounds up to the smallest normal number therefore raises underflow only when it is tiny by that measure.
 
+## AMD64 state
+
+### EXEC-AMD64-62 MMX aliases of x87 state
+
+**Rule**: AMD64 MMX registers MUST alias the physical x87 significands independent of TOP, and a register write MUST set the high 16 bits. A successful MMX instruction MUST clear TOP and mark all tags valid. `EMMS` MUST mark all tags empty.
+**Verification**: Test
+
+This covers moves, packed arithmetic, comparisons, logic, shifts, interleaves, PACKUSWB and PMADDUBSW. A pending unmasked x87 exception stops the instruction before its operand access. A faulting operand leaves the registers, TOP and tags unchanged. The interpreter and the native engine execute the same forms.
+
 ## Host calls
 
 ### EXEC-CALL-1 Host call bookkeeping

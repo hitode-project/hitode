@@ -2660,3 +2660,363 @@ fn call_first_inlines_after_both_entries_and_rechecks_the_slot_leaf_and_tail() {
         }
     }
 }
+
+/// Every register-or-memory MMX form of `0f OP /r`, by its memory width.
+const MMX_LANES: [(u8, u64); 54] = [
+    (0x60, 4), // punpcklbw
+    (0x61, 4), // punpcklwd
+    (0x62, 4), // punpckldq
+    (0x64, 8), // pcmpgtb
+    (0x65, 8), // pcmpgtw
+    (0x66, 8), // pcmpgtd
+    (0x67, 8), // packuswb
+    (0x68, 8), // punpckhbw
+    (0x69, 8), // punpckhwd
+    (0x6a, 8), // punpckhdq
+    (0x6f, 8), // movq
+    (0x74, 8), // pcmpeqb
+    (0x75, 8), // pcmpeqw
+    (0x76, 8), // pcmpeqd
+    (0xd1, 8), // psrlw
+    (0xd2, 8), // psrld
+    (0xd3, 8), // psrlq
+    (0xd4, 8), // paddq
+    (0xd5, 8), // pmullw
+    (0xd8, 8), // psubusb
+    (0xd9, 8), // psubusw
+    (0xda, 8), // pminub
+    (0xdb, 8), // pand
+    (0xdc, 8), // paddusb
+    (0xdd, 8), // paddusw
+    (0xde, 8), // pmaxub
+    (0xdf, 8), // pandn
+    (0xe0, 8), // pavgb
+    (0xe1, 8), // psraw
+    (0xe2, 8), // psrad
+    (0xe3, 8), // pavgw
+    (0xe4, 8), // pmulhuw
+    (0xe5, 8), // pmulhw
+    (0xe8, 8), // psubsb
+    (0xe9, 8), // psubsw
+    (0xea, 8), // pminsw
+    (0xeb, 8), // por
+    (0xec, 8), // paddsb
+    (0xed, 8), // paddsw
+    (0xee, 8), // pmaxsw
+    (0xef, 8), // pxor
+    (0xf1, 8), // psllw
+    (0xf2, 8), // pslld
+    (0xf3, 8), // psllq
+    (0xf8, 8), // psubb
+    (0xf9, 8), // psubw
+    (0xfa, 8), // psubd
+    (0xfb, 8), // psubq
+    (0xfc, 8), // paddb
+    (0xfd, 8), // paddw
+    (0xfe, 8), // paddd
+    (0x04, 8), // pmaddubsw, behind the 38 escape
+    (0x6e, 4), // movd from memory
+    (0x7f, 8), // movq store
+];
+
+fn mmx_code(opcode: u8, modrm: u8) -> Vec<u8> {
+    if opcode == 4 {
+        vec![0x0f, 0x38, opcode, modrm]
+    } else {
+        vec![0x0f, opcode, modrm]
+    }
+}
+
+/// Lane extremes, shift counts around every lane width, and mixed bytes.
+const MMX_VALUES: [u64; 14] = [
+    0,
+    1,
+    15,
+    16,
+    31,
+    32,
+    63,
+    64,
+    1 << 32,
+    u64::MAX,
+    0x7fff_8000_7f80_80ff,
+    0x8000_7fff_ff7f_0180,
+    0x0123_4567_89ab_cdef,
+    0xfedc_ba98_7654_3210,
+];
+
+fn seed_mmx(state: &mut adv_cpu_core::amd64::Amd64State, left: u64, right: u64) {
+    use adv_cpu_core::X87Register;
+    state.rip = G;
+    state.x87_regs = std::array::from_fn(|n| {
+        let bits = if n % 2 == 0 { left } else { right };
+        X87Register::from_parts(bits, 0x3ff0 + n as u16)
+    });
+    state.x87_status = 0x6d21; // TOP 5 with condition and masked sticky bits
+    state.x87_tag = 0x9c6e;
+}
+
+/// One native step against the reference interpreter on its own memory.
+fn check_mmx(e: &mut Amd64Executor, oracle: &mut Amd64Executor, what: &str) {
+    let steps = e.interpreter_fallbacks();
+    let expected =
+        adv_cpu_core::amd64::Tier0::default().step(&mut oracle.state, &mut oracle.memory);
+    assert_eq!(e.step(), expected, "{what}");
+    assert_eq!(e.state, oracle.state, "{what}");
+    assert_eq!(e.interpreter_fallbacks(), steps, "{what}");
+    assert_eq!(e.interpreter_fallbacks(), 0, "{what}");
+    assert_eq!(e.code.native.exact_values, 0, "{what}");
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-1
+#[test]
+fn mmx_lanes_match_the_interpreter_without_fallback() {
+    let mut cases = Vec::new();
+    for (opcode, _) in MMX_LANES.into_iter().filter(|&(op, _)| op != 0x6e) {
+        // mm0,mm1; mm0,mm0; mm6,mm3; mm0,[rdi]
+        for modrm in [0xc1, 0xc0, 0xf3, 0x07] {
+            cases.push(mmx_code(opcode, modrm));
+        }
+    }
+    for (opcode, extension) in [
+        (0x71, 2),
+        (0x71, 4),
+        (0x71, 6),
+        (0x72, 2),
+        (0x72, 4),
+        (0x72, 6),
+        (0x73, 2),
+        (0x73, 6),
+    ] {
+        for count in [0, 1, 7, 15, 16, 31, 32, 63, 64, 255] {
+            cases.push(vec![0x0f, opcode, 0xc5 | extension << 3, count]);
+        }
+    }
+    for profile in profiles() {
+        for code in &cases {
+            let mut e = executor(code);
+            let mut oracle = executor(code);
+            e.code.native.features = Some(profile);
+            for left in MMX_VALUES {
+                for right in MMX_VALUES {
+                    for cpu in [&mut e, &mut oracle] {
+                        seed_mmx(&mut cpu.state, left, right);
+                        cpu.state.regs[7] = DATA + 3;
+                        cpu.memory.write(DATA + 3, &right.to_le_bytes()).unwrap();
+                    }
+                    let what = format!("{profile} {code:x?} {left:x} {right:x}");
+                    check_mmx(&mut e, &mut oracle, &what);
+                    assert_eq!((e.state.x87_status, e.state.x87_tag), (0x4521, 0), "{what}");
+                    let mut stored = [[0; 8]; 2];
+                    e.memory.read(DATA + 3, &mut stored[0]).unwrap();
+                    oracle.memory.read(DATA + 3, &mut stored[1]).unwrap();
+                    assert_eq!(stored[0], stored[1], "{what}");
+                }
+            }
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-1
+#[test]
+fn mmx_moves_and_emms_match_the_interpreter_without_fallback() {
+    let cases: [&[u8]; 16] = [
+        &[0x0f, 0x6e, 0xd0],             // movd mm2,eax
+        &[0x41, 0x0f, 0x6e, 0xf9],       // movd mm7,r9d
+        &[0x48, 0x0f, 0x6e, 0xd0],       // movq mm2,rax
+        &[0x49, 0x0f, 0x6e, 0xf9],       // movq mm7,r9
+        &[0x0f, 0x7e, 0xd8],             // movd eax,mm3
+        &[0x41, 0x0f, 0x7e, 0xf1],       // movd r9d,mm6
+        &[0x48, 0x0f, 0x7e, 0xd8],       // movq rax,mm3
+        &[0x49, 0x0f, 0x7e, 0xf1],       // movq r9,mm6
+        &[0x0f, 0x6e, 0x17],             // movd mm2,[rdi]
+        &[0x48, 0x0f, 0x6e, 0x17],       // movq mm2,[rdi]
+        &[0x0f, 0x7e, 0x1f],             // movd [rdi],mm3
+        &[0x48, 0x0f, 0x7e, 0x1f],       // movq [rdi],mm3
+        &[0x0f, 0x7f, 0x1f],             // movq [rdi],mm3
+        &[0xf2, 0x41, 0x0f, 0xd6, 0xe1], // movdq2q mm4,xmm9
+        &[0xf3, 0x44, 0x0f, 0xd6, 0xcc], // movq2dq xmm9,mm4
+        &[0x0f, 0x77],                   // emms
+    ];
+    let sparse = G + (2 << 20);
+    for profile in profiles() {
+        for code in cases {
+            // Aligned, split across pages, and outside the aperture.
+            for at in [DATA, DATA + 4094, sparse, sparse + 4094] {
+                let mut e = executor(code);
+                let mut oracle = executor(code);
+                e.code.native.features = Some(profile);
+                for cpu in [&mut e, &mut oracle] {
+                    let pages = Prot::RW.into();
+                    cpu.memory.map_zeroed(sparse, 8192, pages).unwrap();
+                    cpu.memory.write(at, &[0x91; 16]).unwrap();
+                    cpu.state.regs[7] = at;
+                    cpu.state.regs[0] = 0xfedc_ba98_7654_3210;
+                    cpu.state.regs[9] = 0x8765_4321_8bad_f00d;
+                    cpu.state.xmm[9] = std::array::from_fn(|n| 0xf0 + n as u8);
+                    seed_mmx(&mut cpu.state, 0x0123_4567_89ab_cdef, 0xa5a5_5a5a_c3c3_3c3c);
+                }
+                let what = format!("{profile} {code:x?} {at:x}");
+                check_mmx(&mut e, &mut oracle, &what);
+                let state = if code[1] == 0x77 {
+                    (0x6d21, 0xffff)
+                } else {
+                    (0x4521, 0)
+                };
+                assert_eq!((e.state.x87_status, e.state.x87_tag), state, "{what}");
+                let mut stored = [[0; 16]; 2];
+                e.memory.read(at, &mut stored[0]).unwrap();
+                oracle.memory.read(at, &mut stored[1]).unwrap();
+                assert_eq!(stored[0], stored[1], "{what}");
+            }
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-MEM-5
+#[test]
+fn mmx_operand_faults_leave_x87_state_untouched() {
+    for profile in profiles() {
+        for (opcode, width) in MMX_LANES {
+            // Behind a committed prefix: inc rax; OP mm0,[rdi]
+            let code = [vec![0x48, 0xff, 0xc0], mmx_code(opcode, 0x07)].concat();
+            let sparse = G + (2 << 20);
+            for (at, writable) in [
+                (SP - width + 1, true),
+                (SP, true),
+                (sparse + 4097 - width, true),
+                (DATA, false),
+                (sparse, false),
+            ] {
+                if !writable && opcode != 0x7f {
+                    continue;
+                }
+                let mut e = executor(&code);
+                let mut oracle = executor(&code);
+                e.code.native.features = Some(profile);
+                for cpu in [&mut e, &mut oracle] {
+                    cpu.memory
+                        .map_zeroed(sparse, 4096, Prot::RW.into())
+                        .unwrap();
+                    if !writable {
+                        for page in [DATA, sparse] {
+                            cpu.memory.protect(page, 4096, Prot::READ.into()).unwrap();
+                        }
+                    }
+                    seed_mmx(&mut cpu.state, 0x0123_4567_89ab_cdef, 0xa5a5_5a5a_c3c3_3c3c);
+                    cpu.state.regs[7] = at;
+                }
+                let what = format!("{profile} {opcode:x} {at:x}");
+                let mut tier0 = adv_cpu_core::amd64::Tier0::default();
+                assert_eq!(tier0.step(&mut oracle.state, &mut oracle.memory), None);
+                let before = oracle.state.clone();
+                let expected = tier0.step(&mut oracle.state, &mut oracle.memory);
+                assert!(matches!(expected, Some(Exit64::Fault(_))), "{what}");
+                assert_eq!(e.dispatch(2), expected, "{what}");
+                assert_eq!(e.fault_address(), tier0.fault_address(), "{what}");
+                assert_eq!(e.state, before, "{what}");
+                assert_eq!(e.interpreter_fallbacks(), 0, "{what}");
+            }
+            // The last bytes of the page complete at the exact width.
+            let mut e = executor(&code);
+            let mut oracle = executor(&code);
+            e.code.native.features = Some(profile);
+            for cpu in [&mut e, &mut oracle] {
+                seed_mmx(&mut cpu.state, 0x0123_4567_89ab_cdef, 0xa5a5_5a5a_c3c3_3c3c);
+                cpu.state.regs[7] = SP - width;
+            }
+            let what = format!("{profile} {opcode:x} page end");
+            check_mmx(&mut e, &mut oracle, &what);
+            check_mmx(&mut e, &mut oracle, &what);
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62
+#[test]
+fn pending_x87_exception_stops_native_mmx_before_its_operand() {
+    for profile in profiles() {
+        // paddb mm0,mm1; movq mm0,[rdi]; movq [rdi],mm0; emms
+        for code in [
+            &[0x0f, 0xfc, 0xc1][..],
+            &[0x0f, 0x6f, 7],
+            &[0x0f, 0x7f, 7],
+            &[0x0f, 0x77],
+        ] {
+            let mut e = executor(code);
+            let mut oracle = executor(code);
+            e.code.native.features = Some(profile);
+            for cpu in [&mut e, &mut oracle] {
+                seed_mmx(&mut cpu.state, 1, 2);
+                cpu.state.x87_status |= 0x80;
+                cpu.state.regs[7] = SP;
+            }
+            let before = e.state.clone();
+            let expected =
+                adv_cpu_core::amd64::Tier0::default().step(&mut oracle.state, &mut oracle.memory);
+            assert!(matches!(expected, Some(Exit64::Fault(_))));
+            assert_eq!(e.step(), expected, "{profile} {code:x?}");
+            assert_eq!(e.state, before, "{profile} {code:x?}");
+            assert_eq!(e.interpreter_fallbacks(), 0);
+        }
+    }
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-3
+#[test]
+fn promoted_mmx_loop_blends_pixels_and_returns_to_x87() {
+    let code = [
+        0x0f, 0x6f, 0x06, // head: movq mm0,[rsi]
+        0x0f, 0xef, 0xff, // pxor mm7,mm7
+        0x0f, 0x6f, 0xc8, // movq mm1,mm0
+        0x0f, 0x60, 0xc7, // punpcklbw mm0,mm7
+        0x0f, 0x68, 0xcf, // punpckhbw mm1,mm7
+        0x0f, 0xd5, 0xc2, // pmullw mm0,mm2
+        0x0f, 0xd5, 0xca, // pmullw mm1,mm2
+        0x0f, 0x71, 0xd0, 0x04, // psrlw mm0,4
+        0x0f, 0x71, 0xd1, 0x04, // psrlw mm1,4
+        0x0f, 0x67, 0xc1, // packuswb mm0,mm1
+        0x0f, 0xdc, 0xc3, // paddusb mm0,mm3
+        0x0f, 0x7f, 0x07, // movq [rdi],mm0
+        0x48, 0x83, 0xc6, 0x08, // add rsi,8
+        0x48, 0x83, 0xc7, 0x08, // add rdi,8
+        0x48, 0xff, 0xc9, // dec rcx
+        0x75, 0xcd, // jnz head
+        0x0f, 0x77, // emms
+        0xd9, 0xe8, // fld1
+        0xcc,
+    ];
+    workload(
+        &code,
+        |e| {
+            e.state.regs[6] = DATA;
+            e.state.regs[7] = DATA + 0x4000;
+            e.state.regs[1] = 400;
+            seed_mmx(&mut e.state, 0x0018_0014_0010_000c, 0x0102_0408_1020_4080);
+            let input: Vec<u8> = (0..3200u32).map(|n| ((n * 73) >> 3) as u8).collect();
+            e.memory.write(DATA, &input).unwrap();
+        },
+        &[],
+    );
+}
+
+// spec: EXEC-AMD64-62, A64-AMD64-1
+#[test]
+fn mmx_store_over_the_next_instruction_commits_its_x87_state() {
+    // movq [rip],mm0 replaces `add eax,1` and five more bytes.
+    let code = [
+        0x0f, 0x7f, 0x05, 0, 0, 0, 0, 0x83, 0xc0, 0x01, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    workload(
+        &code,
+        |e| {
+            // add eax,2; nop; nop; int3
+            seed_mmx(
+                &mut e.state,
+                u64::from_le_bytes([0x83, 0xc0, 2, 0x90, 0x90, 0xcc, 0xcc, 0xcc]),
+                0,
+            );
+        },
+        &[],
+    );
+}

@@ -18,6 +18,9 @@ use crate::{
     translate::front::amd64::{Code, Instruction, K, M, gpr},
 };
 
+#[path = "mmx.rs"]
+mod mmx;
+
 const A: VReg = VReg::new(0);
 const B: VReg = VReg::new(2);
 const C: VReg = VReg::new(3);
@@ -164,6 +167,22 @@ fn packed_shift(a: &mut Asm, op: M, d: VReg, s: VReg, count: Option<u32>) {
             a::vsame(if signed { Same::Sshl } else { Same::Ushl }, arr, d, d, A),
         ]);
     }
+}
+
+fn madd_bytes(a: &mut Asm, d: VReg, s: VReg) {
+    let tmp = VReg::new(4);
+    // The even and odd bytes form unsigned and signed halfwords.
+    a.emit_all(&[
+        a::vshift(ShiftImm::Shl, H8, A, d, 8),
+        a::vshift(ShiftImm::Ushr, H8, A, A, 8),
+        a::vshift(ShiftImm::Ushr, H8, B, d, 8),
+        a::vshift(ShiftImm::Shl, H8, C, s, 8),
+        a::vshift(ShiftImm::Sshr, H8, C, C, 8),
+        a::vshift(ShiftImm::Sshr, H8, tmp, s, 8),
+        a::vsame(Same::Mul, H8, A, A, C),
+        a::vsame(Same::Mul, H8, B, B, tmp),
+        a::vsame(Same::Sqadd, H8, d, A, B),
+    ]);
 }
 
 impl Lower<'_> {
@@ -506,19 +525,7 @@ impl Lower<'_> {
             }
             M::Pmaddubsw => {
                 let s = self.vector_source(i, 16, true);
-                let tmp = VReg::new(4);
-                // The even and odd bytes form unsigned and signed halfwords.
-                self.a.emit_all(&[
-                    a::vshift(ShiftImm::Shl, H8, A, d, 8),
-                    a::vshift(ShiftImm::Ushr, H8, A, A, 8),
-                    a::vshift(ShiftImm::Ushr, H8, B, d, 8),
-                    a::vshift(ShiftImm::Shl, H8, C, s, 8),
-                    a::vshift(ShiftImm::Sshr, H8, C, C, 8),
-                    a::vshift(ShiftImm::Sshr, H8, tmp, s, 8),
-                    a::vsame(Same::Mul, H8, A, A, C),
-                    a::vsame(Same::Mul, H8, B, B, tmp),
-                    a::vsame(Same::Sqadd, H8, d, A, B),
-                ]);
+                madd_bytes(&mut self.a, d, s);
             }
             M::Pmulhw | M::Pmulhuw | M::Pmaddwd => {
                 let s = self.vector_source(i, 16, true);

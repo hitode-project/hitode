@@ -229,18 +229,7 @@ impl ExtOp {
                 let index = xmm(insn.op0_register()).ok_or(unsupported)?;
                 let lhs = state.xmm[index];
                 let rhs = read(state, insn, 16, true, space.as_deref())?;
-                let mut out = [0u8; 16];
-                for i in 0..8 {
-                    let off = i * 2;
-                    let a0 = i32::from(lhs[off]);
-                    let a1 = i32::from(lhs[off + 1]);
-                    let b0 = i32::from(rhs[off] as i8);
-                    let b1 = i32::from(rhs[off + 1] as i8);
-                    let sum = a0 * b0 + a1 * b1;
-                    let sat = sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    out[off..off + 2].copy_from_slice(&sat.to_le_bytes());
-                }
-                state.xmm[index] = out;
+                state.xmm[index] = madd_bytes(lhs, rhs);
                 Ok(())
             }
             Self::Pmulhrsw => {
@@ -781,4 +770,15 @@ fn elements_equal(
 
 fn flag(condition: bool, bit: u64) -> u64 {
     if condition { bit } else { 0 }
+}
+
+pub(super) fn madd_bytes(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for off in (0..16).step_by(2) {
+        let product = |n: usize| i32::from(lhs[n]) * i32::from(rhs[n] as i8);
+        let sum = product(off) + product(off + 1);
+        let word = sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        out[off..off + 2].copy_from_slice(&word.to_le_bytes());
+    }
+    out
 }

@@ -5,6 +5,8 @@ use crate::floating::{
 };
 use iced_x86::{Code, Instruction, OpKind, Register};
 
+#[path = "mmx.rs"]
+mod mmx;
 #[path = "simd_isa.rs"]
 mod simd_isa;
 
@@ -157,6 +159,7 @@ pub(super) enum Op {
     },
     ExtractWord,
     InsertWord,
+    Mmx(mmx::MmxOp),
     Ext(simd_isa::ExtOp),
 }
 
@@ -830,7 +833,10 @@ impl Op {
             },
             Code::Pslldq_xmm_imm8 => Self::ByteShift { left: true },
             Code::Psrldq_xmm_imm8 => Self::ByteShift { left: false },
-            other => Self::Ext(simd_isa::ExtOp::decode(other)?),
+            other => match simd_isa::ExtOp::decode(other) {
+                Some(op) => Self::Ext(op),
+                None => Self::Mmx(mmx::MmxOp::decode(other)?),
+            },
         })
     }
 
@@ -1277,6 +1283,7 @@ impl Op {
                 state.xmm[index] = out;
                 Ok(())
             }
+            Self::Mmx(op) => op.execute(state, insn, space),
             Self::Ext(op) => op.execute(state, insn, space),
         }
     }
