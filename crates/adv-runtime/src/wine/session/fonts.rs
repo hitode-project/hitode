@@ -433,11 +433,7 @@ impl Fonts {
             .files
             .iter()
             .chain(&unnamed)
-            .map(|path| {
-                mounts
-                    .nt_name(&self.dosdevices, path)
-                    .replacen(r"\??\", r"\\?\", 1)
-            })
+            .map(|path| mounts.font_path(&self.dosdevices, path))
             .collect();
         // spec: WINE-SES-5
         // DirectWrite builds its system collection from these registry values.

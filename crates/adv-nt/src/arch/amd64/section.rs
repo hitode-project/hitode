@@ -223,7 +223,13 @@ fn map_image(
         None => volume::read_all(&volume::mounts(env), fd.fd)
             .map_err(|_| status::INVALID_IMAGE_FORMAT)?,
     };
-    let image = adv_pe::Pe64Image::parse(&bytes).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let pe32 = section::ImageInfo::parse(pe).machine == server::MACHINE_I386;
+    let image = if pe32 {
+        adv_pe::Pe64Image::parse_il_only_pe32(&bytes)
+    } else {
+        adv_pe::Pe64Image::parse(&bytes)
+    }
+    .map_err(|_| status::INVALID_IMAGE_FORMAT)?;
     let size = u64::from(image.mapped_size());
     if m.offset >= size {
         return Err(status::INVALID_PARAMETER.into());
@@ -328,7 +334,11 @@ fn map_image(
             .unmap(vm, base)
             .map_err(|_| status::NOT_MAPPED_VIEW)?;
     }
-    let code = result?;
+    let mut code = result?;
+    if pe32 {
+        // Wine's load_native_dll widens the PE32 header on this success status.
+        code = section::IMAGE_MACHINE_TYPE_MISMATCH;
+    }
     if m.offset == 0 {
         section_view.image = path;
     }

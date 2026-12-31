@@ -208,6 +208,37 @@ pub(super) fn drive_c(config: &Config<'_>, prefix: &Path) -> PathBuf {
     drive.canonicalize().unwrap_or(drive)
 }
 
+fn mono_runtime(dist: &Path, drive: &Path) -> Option<PathBuf> {
+    let runtime = |root: &Path| {
+        root.join("lib/mono/4.5").is_dir()
+            && root.join("bin/libmono-2.0-x86.dll").is_file()
+            && root.join("bin/libmono-2.0-x86_64.dll").is_file()
+    };
+    let installed = drive.join("windows/mono/mono-2.0");
+    if runtime(&installed) {
+        return installed.canonicalize().ok();
+    }
+    let packages = std::fs::read_dir(dist.join("share/wine/mono")).ok()?;
+    packages
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name
+                .to_str()?
+                .strip_prefix("wine-mono-")?
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let root = entry.path();
+            runtime(&root).then_some((version, root))
+        })
+        .max()?
+        .1
+        .canonicalize()
+        .ok()
+}
+
 pub(super) fn prepare(
     config: &Config<'_>,
     options: &SessionOptions,
@@ -352,6 +383,9 @@ pub(super) fn prepare(
         Some(root.canonicalize().map_err(|e| e.to_string())?)
     };
     let mut mounts = Mounts::new(chosen, root.clone());
+    if let Some(mono) = mono_runtime(config.dist, &drive_c) {
+        mounts.attach_mono(mono);
+    }
     if let Some(network) = &options.network {
         mounts.attach_network(network.clone());
     }
@@ -434,6 +468,64 @@ mod tests {
             debug: "",
             stdout: None,
         }
+    }
+
+    // spec: WINE-SES-9
+    #[test]
+    fn both_loaders_see_the_same_optional_read_only_mono_runtime() {
+        let root = std::env::temp_dir().join(format!("adv-mono-{}", std::process::id()));
+        let prefix = root.join("prefix");
+        let drive = prefix.join("drive_c");
+        let devices = prefix.join("dosdevices");
+        let exe = drive.join("probe.exe");
+        let config = test_config(&root, &prefix, &exe);
+        std::fs::create_dir_all(&devices).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::write(&exe, []).unwrap();
+        let start = || {
+            prepare(&config, &SessionOptions::default(), &prefix)
+                .unwrap()
+                .mounts
+        };
+        let name = |arch| format!(r"\??\C:\Windows\Mono\mono-2.0\bin\libmono-2.0-{arch}.dll");
+        let lookup = |mounts: &Mounts, arch| {
+            mounts.lookup(&devices, &name(arch).encode_utf16().collect::<Vec<_>>())
+        };
+        assert!(lookup(&start(), "x86").is_none());
+        let package = root.join("share/wine/mono/wine-mono-10.4.1");
+        std::fs::create_dir_all(package.join("lib/mono/4.5")).unwrap();
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        for arch in ["x86", "x86_64"] {
+            std::fs::write(package.join(format!("bin/libmono-2.0-{arch}.dll")), []).unwrap();
+        }
+        let native = start();
+        let mut wow = native.clone();
+        wow.enable_wow64();
+        for (mounts, arch) in [(&native, "x86_64"), (&wow, "x86")] {
+            let Some(Ok(adv_nt::path::Lookup::Found(file))) = lookup(mounts, arch) else {
+                panic!("missing {arch} runtime");
+            };
+            assert!(file.starts_with(package.canonicalize().unwrap()));
+            assert!(mounts.read_only(&file));
+            assert!(
+                mounts
+                    .nt_name(&devices, &file)
+                    .eq_ignore_ascii_case(&name(arch))
+            );
+        }
+        let installed = drive.join("windows/mono/mono-2.0");
+        assert!(!installed.exists());
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::rename(&package, &installed).unwrap();
+        let mounted = start();
+        assert_eq!(
+            mounted.mono_runtime().unwrap(),
+            installed.canonicalize().unwrap()
+        );
+        assert!(mounted.read_only(mounted.mono_runtime().unwrap()));
+        std::fs::remove_dir_all(&installed).unwrap();
+        assert!(lookup(&start(), "x86").is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // spec: WINE-SES-1, WINE-SES-11, WINE-SES-12, WINE-SES-15

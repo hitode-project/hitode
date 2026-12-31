@@ -116,6 +116,9 @@ impl Host {
         )?;
         let fonts = self.fonts.prepare(config, &prefix, &drive, &options)?;
         services.ext.insert(prepared.mounts);
+        services.ext.insert(Rc::new(
+            RefCell::new(adv_nt::unix::WineLogCounts::default()),
+        ));
         let program = options.program.as_ref();
         let output = program.and_then(|p| p.output);
         let startup = Startup {
@@ -246,8 +249,8 @@ impl Host {
         let shared = services.ext.get::<Shared>().clone();
         let mut clock = services.sys.clock.clone();
         let image = Pe64Image::parse(bytes).map_err(|e| e.to_string())?;
-        if image.is_dll() || image.headers().entry_rva == 0 {
-            return Err("expected a PE32+ executable with an entry point".into());
+        if image.is_dll() {
+            return Err("expected a PE32+ executable".into());
         }
         let base = GuestVa(image.preferred_image_base());
         let mut machine = Machine64::with_adaptive_aperture(1 << 20)
@@ -256,11 +259,13 @@ impl Host {
         let view = images
             .map(&mut machine.vm, &image, Placement::Fixed(base))
             .map_err(|e| e.to_string())?;
-        if !machine
-            .vm
-            .memory
-            .page_permissions(view.entry.0)
-            .is_some_and(|p| p.execute)
+        if !view.il_only
+            && (image.headers().entry_rva == 0
+                || !machine
+                    .vm
+                    .memory
+                    .page_permissions(view.entry.0)
+                    .is_some_and(|p| p.execute))
         {
             return Err("PE32+ entry is not executable".into());
         }

@@ -219,6 +219,7 @@ pub(super) fn service(
             image[46..48].copy_from_slice(&optional[70..72]);
             image[48..50].copy_from_slice(&headers[4..6]);
             image[50] = u8::from(optional[4..8] != [0; 4]);
+            image[51] = u8::from(view.il_only) << 1; // ComPlusILOnly
             image[60..64].copy_from_slice(&optional[64..68]);
             return result(process, mem, at, len, a[4], &image);
         }

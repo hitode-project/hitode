@@ -1715,7 +1715,7 @@ fn run_amd64_session(
         &prefix,
         &debug,
         codepage,
-        "",
+        adv_runtime::wine::session::HOST_FONTS,
         worker.is_none().then_some(libc::STDOUT_FILENO),
     );
     // Support both `--exe` and `--program <host-pe64.exe>` launch paths.
@@ -1893,6 +1893,16 @@ fn run_amd64_session(
                 break 'run;
             }
         }
+    }
+
+    if !user_closed
+        && !user_force_closed
+        && frames.presented == 0
+        && outcome.failure.is_none()
+        && outcome.exit_code.is_some_and(|code| code != 0)
+        && session.missing_dotnet_runtime(outcome.exit_code)
+    {
+        outcome.failure = Some("missing_dll:mscoree.dll".into());
     }
 
     let code_index_telemetry = {
@@ -5620,7 +5630,8 @@ mod tests {
         options.codepage = Some(1252);
         options.wine_prefix = Some(prefix);
         options.report = Some(report_path.clone());
-        options.seconds = Some(if mode == "timeout" { 0.05 } else { 20.0 });
+        // The unified distribution runs Wine's loader before the helper loop.
+        options.seconds = Some(if mode == "timeout" { 0.5 } else { 20.0 });
         options.warm_code_index_observer = Some(Arc::new(move |hints| {
             observer_sink.lock().unwrap().push(hints.clone());
         }));

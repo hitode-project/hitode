@@ -259,6 +259,25 @@ enum FrameExit64 {
 }
 
 impl Session64 {
+    pub fn missing_dotnet_runtime(&self, exit_code: Option<u32>) -> bool {
+        let services = self.services.borrow();
+        let counts = services
+            .ext
+            .get::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>();
+        has_missing_dotnet_log(&counts.borrow())
+            || (matches!(exit_code, Some(u32::MAX | 0xc000_0135))
+                && self
+                    .process
+                    .images
+                    .view(self.process.image_base)
+                    .is_some_and(|v| v.il_only)
+                && !services
+                    .ext
+                    .get::<adv_nt::file::volume::Mounts>()
+                    .mono_runtime()
+                    .is_some_and(|root| root.join("bin/libmono-2.0-x86_64.dll").is_file()))
+    }
+
     pub fn observed_entries(&mut self) -> Vec<(u64, u32)> {
         self.machine.observed_entries()
     }
@@ -2071,6 +2090,12 @@ impl Session {
             return true;
         }
         exit_code == Some(u32::MAX)
+            && !self
+                .machine
+                .ext
+                .get::<adv_nt::file::volume::Mounts>()
+                .mono_runtime()
+                .is_some_and(|root| root.join("bin/libmono-2.0-x86.dll").is_file())
             && self
                 .settings
                 .exe
