@@ -272,7 +272,7 @@ pub struct Target {
 }
 
 impl Target {
-    pub(crate) fn from_parts(image: Image, depth: Option<Depth>) -> Self {
+    pub fn from_parts(image: Image, depth: Option<Depth>) -> Self {
         Self {
             image,
             extra_colors: None,

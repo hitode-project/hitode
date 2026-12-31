@@ -30,3 +30,6 @@ pub mod win64;
 extern crate self as adv_dx;
 #[cfg(test)]
 mod test_support;
+
+#[cfg(feature = "gpu")]
+pub mod vulkan;

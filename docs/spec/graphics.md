@@ -82,6 +82,11 @@ System memory to a default surface MUST upload, and default to default MUST copy
 **Rule**: Apple ARM programmable draws MUST use native Metal through `adv-gpu`, preserving shader semantics and command order. The GPU owner MUST make every submission and preserve resource completion dependencies.
 **Verification**: Test
 
+### GFX-VK-1 Win64 Vulkan
+
+**Rule**: Win64 Vulkan calls MUST retain full-width guest pointers. A submitted buffer copy MUST observe writes to coherent mapped memory made before submission and expose the result after its fence signals. Dynamic rendering MUST publish the acquired swap chain image through the shared surface store in queue order.
+**Verification**: Test
+
 ## DXGI
 
 ### GFX-DXGI-1 Factory and adapter

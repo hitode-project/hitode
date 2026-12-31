@@ -25,7 +25,7 @@ adv-gpu = { path = "../adv-gpu", default-features = false }
 adv-sync = { path = "../adv-sync" }
 bytemuck = "1"
 log.workspace = true
-naga = { version = "=30.0.1", features = ["wgsl-in"] }
+naga = { version = "=30.0.1", features = ["wgsl-in", "spv-in"] }
 sha2 = "0.10"
 rustc-hash = "2.1"
 smallvec = "1"
