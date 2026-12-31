@@ -171,6 +171,9 @@ struct Provider {
 }
 
 pub(super) fn stats(ext: &Ext) -> Stats {
+    if let Some(stats) = super::theora64::stats(ext) {
+        return stats;
+    }
     ext.try_get::<Provider>().map_or_else(Stats::default, |p| {
         let mut stats = p.stats.clone();
         stats.run_ahead.predicted += p.file_counts.predicted.load(Ordering::Relaxed);
@@ -349,14 +352,44 @@ fn read(cpu: &dyn Guest, address: u32, len: usize) -> Result<Vec<u8>, String> {
     cpu.read(address, &mut bytes).map_err(|e| e.to_string())?;
     Ok(bytes)
 }
-fn word(bytes: &[u8], at: usize) -> u32 {
+pub(super) fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Setup, String> {
-    let raw = read(cpu, address, 712)?;
+    if info_bytes != 64 {
+        return Err("unsupported Theora info size".into());
+    }
+    read_setup(u64::from(info), u64::from(address), 4, |at, len| {
+        read(
+            cpu,
+            at.try_into().map_err(|_| "Theora address overflow")?,
+            len,
+        )
+    })
+}
+
+pub(super) fn read_setup(
+    info: u64,
+    address: u64,
+    width: usize,
+    read: impl Fn(u64, usize) -> Result<Vec<u8>, String>,
+) -> Result<Setup, String> {
+    // The 80 tree pointers precede the fixed-width quantization tables.
+    // Each range has a count, pointer alignment, and two pointers.
+    let quant = 80 * width;
+    let raw = read(address, quant + 320 + 6 * 3 * width)?;
+    let pointer = |at: usize| match width {
+        4 => u64::from(word(&raw, at)),
+        _ => u64::from_le_bytes(raw[at..at + 8].try_into().unwrap()),
+    };
     let huffman = (0..80)
         .map(|i| {
-            let address = word(&raw, i * 4);
+            let address = pointer(i * width);
+            let node = |at: usize| {
+                address
+                    .checked_add(at as u64 * 2)
+                    .ok_or("Theora address overflow")
+            };
             let mut pending = vec![0usize];
             let mut visited = BTreeSet::new();
             let mut length = 0;
@@ -364,8 +397,7 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
                 if !visited.insert(at) {
                     return Err("cyclic Huffman tree".into());
                 }
-                let bits =
-                    i16::from_le_bytes(read(cpu, address + at as u32 * 2, 2)?.try_into().unwrap());
+                let bits = i16::from_le_bytes(read(node(at)?, 2)?.try_into().unwrap());
                 if !(0..=15).contains(&bits) {
                     return Err("invalid Huffman tree width".into());
                 }
@@ -375,7 +407,7 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
                     return Err("Huffman tree exceeds 16-bit indices".into());
                 }
                 length = length.max(end);
-                let children = read(cpu, address + (at as u32 + 1) * 2, count * 2)?;
+                let children = read(node(at + 1)?, count * 2)?;
                 let mut i = 0;
                 while i < count {
                     let child = i16::from_le_bytes(children[i * 2..i * 2 + 2].try_into().unwrap());
@@ -391,7 +423,7 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
                     }
                 }
             }
-            Ok(read(cpu, address, length * 2)?
+            Ok(read(address, length * 2)?
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -401,12 +433,12 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
         .collect::<Result<Vec<_>, String>>()?;
     let ranges = (0..6)
         .map(|i| {
-            let at = 640 + i * 12;
+            let at = quant + 320 + i * 3 * width;
             let count = word(&raw, at) as usize;
             if !(1..=63).contains(&count) {
                 return Err("invalid quantization ranges".into());
             }
-            let sizes = read(cpu, word(&raw, at + 4), count * 4)?
+            let sizes = read(pointer(at + width), count * 4)?
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -417,21 +449,25 @@ fn setup(cpu: &dyn Guest, info: u32, address: u32, info_bytes: u32) -> Result<Se
             {
                 return Err("invalid quantization sizes".into());
             }
-            Ok((sizes, read(cpu, word(&raw, at + 8), (count + 1) * 64)?))
+            Ok((sizes, read(pointer(at + 2 * width), (count + 1) * 64)?))
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Setup {
-        info: read(cpu, info, info_bytes as usize)?
+        info: read(info, 64)?
             .try_into()
             .map_err(|_| "unsupported Theora info size")?,
         huffman: huffman.try_into().ok().unwrap(),
         dc_scale: std::array::from_fn(|i| {
-            u16::from_le_bytes(raw[320 + i * 2..322 + i * 2].try_into().unwrap())
+            u16::from_le_bytes(raw[quant + i * 2..quant + 2 + i * 2].try_into().unwrap())
         }),
         ac_scale: std::array::from_fn(|i| {
-            u16::from_le_bytes(raw[448 + i * 2..450 + i * 2].try_into().unwrap())
+            u16::from_le_bytes(
+                raw[quant + 128 + i * 2..quant + 130 + i * 2]
+                    .try_into()
+                    .unwrap(),
+            )
         }),
-        loop_filter_limits: raw[576..640].try_into().unwrap(),
+        loop_filter_limits: raw[quant + 256..quant + 320].try_into().unwrap(),
         ranges: ranges.try_into().ok().unwrap(),
     })
 }
@@ -991,7 +1027,7 @@ fn tight_planes(output: &Output<'_>) -> Result<TightPlanes, String> {
     Ok(planes)
 }
 
-fn compare_bytes(stats: &mut Stats, actual: &[u8], expected: &[u8]) {
+pub(super) fn compare_bytes(stats: &mut Stats, actual: &[u8], expected: &[u8]) {
     stats.compared_bytes += expected.len() as u64;
     stats.different_bytes += actual.len().abs_diff(expected.len()) as u64
         + actual.iter().zip(expected).filter(|(a, b)| a != b).count() as u64;

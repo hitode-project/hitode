@@ -361,6 +361,12 @@ impl Session64 {
             self.machine.vm.memory.bind_mono_bcl(bytes);
         }
         if path.parent() != Some(&self.fronts.modules) {
+            adv_drv::codec::theora64::bind(
+                &mut self.machine,
+                base,
+                bytes,
+                &mut self.services.borrow_mut().ext,
+            );
             return Ok(());
         }
         let module = path

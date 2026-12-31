@@ -415,6 +415,7 @@ pub struct GuestAddressSpace {
     version: u64,
     dirty_code_pages: FxHashSet<u64>,
     last_code_page: Option<u64>,
+    call_sites: BTreeMap<u64, [u8; 5]>,
     mono_bcl: bool,
     mono_verified: Option<(u64, u64)>,
     tlb: Box<NativeTlb>,
@@ -440,6 +441,7 @@ impl GuestAddressSpace {
             version: 0,
             dirty_code_pages: FxHashSet::default(),
             last_code_page: None,
+            call_sites: BTreeMap::new(),
             mono_bcl: false,
             mono_verified: None,
             #[cfg(feature = "testing")]
@@ -934,6 +936,9 @@ impl GuestAddressSpace {
             if watched && !permissions.execute {
                 self.changed(base);
             }
+            if permissions.write && !self.call_sites.is_empty() {
+                self.call_sites.retain(|&at, _| at & !PAGE_MASK != base);
+            }
             self.page_mut(base).permissions = permissions;
         }
         self.mapping_generation += 1;
@@ -944,6 +949,8 @@ impl GuestAddressSpace {
         for base in self.mapped_range(address, len)? {
             self.tlb.invalidate(base >> 12);
         }
+        self.call_sites
+            .retain(|&at, _| at.wrapping_sub(address) >= len);
         let mut left = (len / PAGE_SIZE as u64) as usize;
         let mut base = address;
         while left != 0 {
@@ -1225,6 +1232,13 @@ impl GuestAddressSpace {
         }
     }
 
+    /// Replace a verified direct call only on instruction fetch. The VM
+    /// owns its handler for the lifetime of the read-only executable page.
+    pub fn bind_call(&mut self, address: u64, call: [u8; 5]) {
+        self.call_sites.insert(address, call);
+        self.invalidate_code_range(address, call.len());
+    }
+
     /// Give a bounded instruction view using the existing checked execute fetch.
     pub fn with_executable_bytes<T>(
         &self,
@@ -1256,6 +1270,15 @@ impl GuestAddressSpace {
             Ok(())
         };
         let stopped = copy().err();
+        if len >= 5
+            && buf[0] == 0xe8
+            && self
+                .call_sites
+                .get(&address)
+                .is_some_and(|expected| *expected == buf[..5])
+        {
+            buf[0] = 0xcc;
+        }
         Fetch { buf, len, stopped }
     }
 }

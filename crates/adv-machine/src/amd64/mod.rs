@@ -83,6 +83,7 @@ type Handler64 = Box<dyn FnMut(&mut Amd64State, &mut SparseMemory) -> Result<(),
 struct Thunk64 {
     id: u32,
     handler: Option<Handler64>,
+    call_site: bool,
 }
 
 /// INT3 followed by RET. Unbound calls leave the return to the guest.
@@ -102,9 +103,14 @@ impl Vm64 {
             return Err(error);
         }
         for (i, &id) in ids.iter().enumerate() {
-            self.thunks
-                .0
-                .insert(base.0 + i as u64 * 2, Thunk64 { id, handler: None });
+            self.thunks.0.insert(
+                base.0 + i as u64 * 2,
+                Thunk64 {
+                    id,
+                    handler: None,
+                    call_site: false,
+                },
+            );
         }
         Ok(base)
     }
@@ -333,6 +339,47 @@ impl<C> Machine64<C> {
         Ok(entry)
     }
 
+    /// Check a direct call site before binding a family of related functions.
+    pub fn image_call(&self, site: GuestVa, target: GuestVa) -> Option<[u8; 5]> {
+        let mut call = [0; 5];
+        let memory = &self.vm.memory;
+        if site.0 % PAGE > PAGE - 5
+            || memory.page_permissions(site.0) != Some(RX)
+            || memory.read(site.0, &mut call).is_err()
+            || call[0] != 0xe8
+            || (site.0 + 5)
+                .wrapping_add_signed(i64::from(i32::from_le_bytes(call[1..].try_into().unwrap())))
+                != target.0
+        {
+            return None;
+        }
+        Some(call)
+    }
+
+    /// Redirect a direct CALL without changing the mapped image. The caller
+    /// must establish the instruction boundary and the target's ABI.
+    pub fn register_image_call(
+        &mut self,
+        site: GuestVa,
+        target: GuestVa,
+        id: u32,
+        handler: impl FnMut(&mut Amd64State, &mut SparseMemory) -> Result<(), String> + 'static,
+    ) -> bool {
+        let Some(call) = self.image_call(site, target) else {
+            return false;
+        };
+        self.vm.memory.bind_call(site.0, call);
+        self.vm.thunks.0.insert(
+            site.0,
+            Thunk64 {
+                id,
+                handler: Some(Box::new(handler)),
+                call_site: true,
+            },
+        );
+        true
+    }
+
     /// Dispatch a HostCall at its original RIP. Bare traps belong to the caller.
     pub fn dispatch_host_call(&mut self, id: u32) -> Result<bool, String> {
         let entry = self.state.rip.wrapping_sub(1);
@@ -434,6 +481,16 @@ impl<C: Cpu64> Machine64<C> {
                 Stop64::Fault(match fault.kind {
                     Kind::Breakpoint => {
                         if let Some(thunk) = self.vm.thunks.0.get(&fault.rip.0) {
+                            if thunk.call_site {
+                                let rsp = self.state.regs[RSP].wrapping_sub(8);
+                                if let Err(error) =
+                                    self.vm.memory.write(rsp, &(fault.rip.0 + 5).to_le_bytes())
+                                {
+                                    self.state.rip = fault.rip.0;
+                                    return Stop64::Fault(Fault::Write(error));
+                                }
+                                self.state.regs[RSP] = rsp;
+                            }
                             self.state.rip = fault.rip.0 + 1;
                             return Stop64::HostCall(thunk.id);
                         }

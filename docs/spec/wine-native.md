@@ -164,6 +164,8 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 ## Static codec kernels
 
 Static Vorbis, Theora, and Ogg bindings run on the Wine stack.
+
+On AMD64 the Theora binding recognizes initialization, packet decoding and cleanup together. Only direct calls in read-only executable pages are eligible. The guest owns its allocations and controls. Native packets update padded reference planes so that guest callbacks and postprocessing can resume in the guest decoder.
 Device decoding follows [device.md](device.md).
 
 ### CODEC-MAP-1 Image binding

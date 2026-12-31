@@ -416,3 +416,36 @@ mod benchmarks {
         assert_eq!(m.state.regs[0], 10_000_000);
     }
 }
+
+// spec: CODEC-MAP-1, CODEC-CALL-2
+#[test]
+fn bound_near_call_preserves_image_bytes_return_slot_and_page_lifetime() {
+    let mut m = Machine64::new(8);
+    let base = m.vm.allocate(Placement::TopDown, PAGE).unwrap();
+    let target = GuestVa(base.0 + 6);
+    let code = [0xe8, 1, 0, 0, 0, 0xcc, 0xc3];
+    m.vm.memory.write(base.0, &code).unwrap();
+    m.vm.protect(base, PAGE, RX).unwrap();
+    m.state.rip = base.0;
+    assert!(m.register_image_call(base, target, 23, move |state, _| {
+        state.rip = target.0;
+        Ok(())
+    }));
+    assert!(matches!(m.run(1), Stop64::Fault(Fault::Write(_))));
+    assert_eq!(m.state.rip, base.0);
+    let stack = Stack64::new(&mut m.vm, GRANULE, PAGE).unwrap();
+    m.state.regs[RSP] = stack.top.0;
+    assert_eq!(m.run(1), Stop64::HostCall(23));
+    let mut returned = [0; 8];
+    m.vm.memory.read(m.state.regs[RSP], &mut returned).unwrap();
+    assert_eq!(u64::from_le_bytes(returned), base.0 + 5);
+    assert_eq!(m.dispatch_host_call(23), Ok(true));
+    assert_eq!(m.run(2), Stop64::Breakpoint);
+    let mut bytes = [0; 7];
+    m.vm.memory.read(base.0, &mut bytes).unwrap();
+    assert_eq!(bytes, code);
+    m.vm.protect(base, PAGE, RW).unwrap();
+    m.vm.protect(base, PAGE, RX).unwrap();
+    m.state.rip = base.0;
+    assert_eq!(m.run(3), Stop64::Breakpoint);
+}
