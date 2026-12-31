@@ -36,6 +36,17 @@ pub struct Record<'a> {
     pub information: &'a [u64],
 }
 
+/// Exception and dispatch context retained after Wine requests AeDebug.
+#[derive(Clone, Debug)]
+pub struct PostmortemRecord {
+    pub code: u32,
+    pub flags: u32,
+    pub nested: u64,
+    pub address: u64,
+    pub information: Vec<u64>,
+    pub context: Option<State>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Stack {
     /// Lowest usable byte, above the permanent guard.
@@ -168,6 +179,32 @@ impl UnwindBuiltinDll {
 }
 
 impl Thread64 {
+    pub(crate) fn postmortem(
+        &self,
+        mem: &adv_machine::amd64::SparseMemory,
+    ) -> Option<PostmortemRecord> {
+        let frame = self.frames.last()?;
+        let mut bytes = vec![0; FRAME_SIZE + self.xstate.len()];
+        mem.read(frame.context, &mut bytes).ok()?;
+        let mut state = State::default();
+        let context = context::decode(frame.context, &bytes, Some(&frame.x87), &mut state)
+            .ok()
+            .map(|_| state);
+        let rec = &bytes[EXCEPTION_RECORD..MACHINE_FRAME];
+        let word = |at| u32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
+        let pointer = |at| u64::from_le_bytes(rec[at..at + 8].try_into().unwrap());
+        Some(PostmortemRecord {
+            code: word(0),
+            flags: word(4),
+            nested: pointer(8),
+            address: pointer(16),
+            information: (0..word(24).min(15) as usize)
+                .map(|i| pointer(32 + 8 * i))
+                .collect(),
+            context,
+        })
+    }
+
     pub(crate) fn capture(&self, cpu: &Amd64State) -> State {
         let mut x87 = self.x87.clone();
         x87.regs = cpu.x87_regs;

@@ -483,6 +483,10 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // A mixed family's root may have disconnected before its children.
+        if self.mixed.is_some() {
+            self.system.saved.append(&mut self.fonts.saved);
+        }
         if let Err(error) = self
             .system
             .restore(&self.shared, &mut self.machine.sys.clock)
@@ -547,6 +551,7 @@ struct Driver {
     server: Server,
     clock: GuestClock,
     parked: BTreeMap<i32, Machine<Cpu>>,
+    peers: family::Peers,
     signals: Vec<(i32, i32, i32)>,
     generation: u64,
     deadline: Option<Instant>,
@@ -568,6 +573,7 @@ struct Trace<'a, 'b> {
     active: i32,
     cpu: Option<&'a mut dyn Guest>,
     parked: &'b mut BTreeMap<i32, Machine<Cpu>>,
+    peers: &'b mut family::Peers,
     signals: &'b mut Vec<(i32, i32, i32)>,
     mounts: &'b adv_nt::file::volume::Mounts,
     touched_other: bool,
@@ -588,49 +594,29 @@ impl adv_wineserver::Tracing for Trace<'_, '_> {
         true
     }
     fn read_memory(&mut self, pid: i32, address: u64, bytes: &mut [u8]) -> u32 {
-        let cpu = if pid == self.active {
-            self.cpu.as_deref_mut()
-        } else {
-            self.touched_other = true;
-            self.parked
-                .get_mut(&pid)
-                .map(|m| &mut m.cpu as &mut dyn Guest)
-        };
-        let Some(cpu) = cpu else { return 0xc000_000b };
-        if address > u32::MAX as u64 || bytes.len() > 64 * 1024 * 1024 {
-            return 0xc000_000d;
-        }
-        if cpu.read(address as u32, bytes).is_ok() {
-            0
-        } else {
-            0x8000_000d
-        }
+        self.transfer(pid, address, family::Transfer::Read(bytes))
     }
     fn write_memory(&mut self, pid: i32, address: u64, bytes: &[u8]) -> u32 {
-        let cpu = if pid == self.active {
-            self.cpu.as_deref_mut()
-        } else {
-            self.touched_other = true;
-            self.parked
-                .get_mut(&pid)
-                .map(|m| &mut m.cpu as &mut dyn Guest)
-        };
-        let Some(cpu) = cpu else { return 0xc000_000b };
-        if address > u32::MAX as u64 || bytes.len() > 64 * 1024 * 1024 {
+        self.transfer(pid, address, family::Transfer::Write(bytes))
+    }
+}
+
+impl Trace<'_, '_> {
+    fn transfer(&mut self, pid: i32, address: u64, transfer: family::Transfer<'_>) -> u32 {
+        if transfer.len() > 64 * 1024 * 1024 {
             return 0xc000_000d;
         }
-        if !cpu.accessible(
-            address as u32,
-            bytes.len() as u32,
-            adv_cpu::backend::Prot::WRITE,
-        ) {
-            return 0x8000_000d;
+        if pid == self.active {
+            return match self.cpu.as_deref_mut() {
+                Some(cpu) => transfer.i386(cpu, address),
+                None => 0xc000_000b,
+            };
         }
-        if cpu.write(address as u32, bytes).is_ok() {
-            0
-        } else {
-            0x8000_000d
+        self.touched_other = true;
+        if let Some(machine) = self.parked.get_mut(&pid) {
+            return transfer.i386(&mut machine.cpu, address);
         }
+        self.peers.transfer(pid, address, transfer)
     }
 }
 impl Shared {
@@ -657,6 +643,7 @@ impl Shared {
             server,
             clock,
             parked,
+            peers,
             signals,
             generation,
             deadline,
@@ -670,6 +657,7 @@ impl Shared {
             active: self.id.get(),
             cpu,
             parked,
+            peers,
             signals,
             mounts,
             touched_other: false,
@@ -701,6 +689,13 @@ impl Shared {
     }
 }
 impl Progress for Shared {
+    fn query_memory(
+        &mut self,
+        pid: u32,
+        address: u64,
+    ) -> Option<Result<adv_nt::memory::amd64::BasicInformation64, u32>> {
+        self.driver.borrow_mut().peers.query(pid, address)
+    }
     fn interrupt_pending(&self) -> bool {
         !self.driver.borrow().signals.is_empty()
     }
@@ -1267,6 +1262,26 @@ fn any_ready(machine: &Machine<Cpu>) -> bool {
     machine.sys.any_ready()
 }
 
+fn set_records(machine: &mut Machine<Cpu>, enabled: bool) {
+    if !enabled {
+        if super::text_records::lines_only(&machine.ext) {
+            machine.before_run = None;
+            if let Some(provider) = machine.ext.try_get_mut::<probes::Provider>() {
+                *provider = Default::default();
+            }
+        }
+        probes::set(machine, Vec::new());
+    }
+    super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
+    if !enabled {
+        machine
+            .ext
+            .get_mut::<super::fonts::Fonts>()
+            .recorded
+            .clear();
+    }
+}
+
 impl Session {
     /// Select the shell's codec mode in `prepare`, before images are mapped.
     pub fn install_codec_kernels(machine: &mut Machine<Cpu>, mode: adv_drv::codec::Mode) {
@@ -1564,7 +1579,12 @@ impl Session {
             result = self.run_mixed(until, stop_frame);
         }
         if matches!(result, Stop::Failed(_)) {
-            self.failed_process = Some(self.machine.sys.pid);
+            self.failed_process = Some(
+                self.mixed
+                    .as_ref()
+                    .and_then(Mixed::failed_pid)
+                    .unwrap_or(self.machine.sys.pid),
+            );
         }
         let current = self.shared.id.get();
         let foreground = self.foreground.id();
@@ -1997,10 +2017,24 @@ impl Session {
         (!observation.is_empty()).then_some(observation)
     }
 
+    fn text_machine(&self) -> &Machine<Cpu> {
+        match self.mixed.as_ref().and_then(Mixed::front) {
+            Some(family::Member::I386(machine)) => machine,
+            _ => &self.machine,
+        }
+    }
+
+    fn text_machine_mut(&mut self) -> &mut Machine<Cpu> {
+        match self.mixed.as_mut().and_then(Mixed::front_mut) {
+            Some(family::Member::I386(machine)) => machine,
+            _ => &mut self.machine,
+        }
+    }
+
     /// Read the presented process's guest address space.
     pub fn inspect_memory(&self, address: u32, len: u32) -> Result<Vec<u8>, String> {
         let mut bytes = vec![0; len as usize];
-        self.machine
+        self.text_machine()
             .cpu
             .read(address, &mut bytes)
             .map_err(|error| error.to_string())?;
@@ -2052,40 +2086,23 @@ impl Session {
     /// Starts or stops keeping text records (WINE-UNIX-8). Stopping discards
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
-        if !enabled {
-            if super::text_records::lines_only(&self.machine.ext) {
-                self.machine.before_run = None;
-                if let Some(provider) = self.machine.ext.try_get_mut::<probes::Provider>() {
-                    *provider = Default::default();
-                }
-            }
-            probes::set(&mut self.machine, Vec::new());
-        }
-        let machine = &mut self.machine;
-        super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
-        if !enabled {
-            machine
-                .ext
-                .get_mut::<super::fonts::Fonts>()
-                .recorded
-                .clear();
-        }
+        set_records(self.text_machine_mut(), enabled);
     }
 
     /// Collect drawn lines and probes for this session's foreground process.
     pub fn set_text_lines(&mut self, enabled: bool) {
-        if !enabled || super::text_records::lines_only(&self.machine.ext) {
+        if !enabled || super::text_records::lines_only(&self.text_machine().ext) {
             self.set_text_records(false);
         }
         if enabled {
-            super::text_records::start_lines(&mut self.machine.ext);
+            super::text_records::start_lines(&mut self.text_machine_mut().ext);
         }
     }
 
     /// The characters glyph index `glyph` stands for in a text record's
     /// font, from the font's cmap; empty for an unknown font or glyph.
     pub fn glyph_characters(&mut self, font: u32, glyph: u32) -> Vec<u32> {
-        super::fonts::glyph_characters(&mut self.machine.ext, font, glyph)
+        super::fonts::glyph_characters(&mut self.text_machine_mut().ext, font, glyph)
     }
 
     /// Installs `probes` in place of the text probes (EXEC-PROBE-1), each
@@ -2093,12 +2110,12 @@ impl Session {
     /// records, which must be on. When the mapped images change, they are
     /// bound again before the next slice runs.
     pub fn set_text_probes(&mut self, probes: Vec<TextProbe>) -> Vec<adv_machine::probes::Binding> {
-        probes::set(&mut self.machine, probes)
+        probes::set(self.text_machine_mut(), probes)
     }
 
     /// Text records kept since the last call; empty while records are off.
     pub fn take_text_records(&mut self) -> super::text_records::TextBatch {
-        super::text_records::take(&mut self.machine.ext)
+        super::text_records::take(&mut self.text_machine_mut().ext)
     }
 
     /// The window surfaces text records can land in, by their pixels' address.

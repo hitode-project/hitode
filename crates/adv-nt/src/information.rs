@@ -881,15 +881,27 @@ pub(crate) fn resolve_process(
     pid: u32,
     handle: u32,
 ) -> Result<(), Error> {
+    if process_id(client, pid, handle, false)? != pid {
+        return Err(status::NOT_SUPPORTED.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn process_id(
+    client: &mut impl ProcessRequests,
+    pid: u32,
+    handle: u32,
+    require_query: bool,
+) -> Result<u32, Error> {
     if handle == CURRENT_PROCESS {
-        return Ok(());
+        return Ok(pid);
     }
     let mut request = GetProcessInfoRequest {
         handle,
         ..Default::default()
     };
     let mut reply = client.request(&mut request)?;
-    if reply.header.error == 0xc000_0022 {
+    if !require_query && reply.header.error == 0xc000_0022 {
         // Operation rights need not include query rights.
         let mut duplicate = crate::protocol::DupHandleRequest {
             src_process: CURRENT_PROCESS,
@@ -906,10 +918,7 @@ pub(crate) fn resolve_process(
         reply = result?;
     }
     status::check(reply.header.error)?;
-    if reply.pid != pid {
-        return Err(status::NOT_SUPPORTED.into());
-    }
-    Ok(())
+    Ok(reply.pid)
 }
 
 /// NtSetInformationThread(thread, class, *info, size)

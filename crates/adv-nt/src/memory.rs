@@ -894,49 +894,67 @@ fn protect_in(env: &mut Env<'_>, args: &[u32]) -> Result<(), Status> {
 
 /// NtQueryVirtualMemory(process, address, class, *buffer, length, *returned)
 pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    if args[0] != CURRENT_PROCESS {
-        match crate::information::current_process(env, args[0]) {
-            Ok(()) => {}
-            Err(crate::status::Error::Status(status::NOT_SUPPORTED)) => {
-                return crate::apc::memory(env, args, 6);
-            }
-            Err(error) => return status::finish(Err(error)),
-        }
-        let mut args = args.to_vec();
-        args[0] = CURRENT_PROCESS;
-        return query(env, &args);
-    }
     let &[process, address, class, buffer, length, _] = args else {
         unreachable!()
     };
-    if process == CURRENT_PROCESS
-        && matches!(
+    let pid = env.sys.pid;
+    let target = match crate::information::process_id(env, pid, process, true) {
+        Ok(target) => target,
+        Err(error) => return status::finish(Err(error)),
+    };
+    let remote = if target != pid {
+        let Some(info) = env
+            .ext
+            .get_mut::<crate::server::Link>()
+            .progress
+            .query_memory(target, address.into())
+        else {
+            return crate::apc::memory(env, args, 6);
+        };
+        Some(info)
+    } else {
+        if matches!(
             class,
             unixlib::MEMORY_WINE_UNIX_FUNCS | unixlib::MEMORY_WINE_UNIX_WOW64_FUNCS
-        )
-    {
-        return unixlib::query(env, address, class, buffer, length);
-    }
-    finish(query_in(env, args))
+        ) {
+            return unixlib::query(env, address, class, buffer, length);
+        }
+        None
+    };
+    finish(query_in(env, args, remote))
 }
 
-fn query_in(env: &mut Env<'_>, args: &[u32]) -> Result<(), Status> {
-    let &[process, address, class, buffer, length, returned] = args else {
+fn query_in(
+    env: &mut Env<'_>,
+    args: &[u32],
+    remote: Option<Result<amd64::BasicInformation64, Status>>,
+) -> Result<(), Status> {
+    let &[_, address, class, buffer, length, returned] = args else {
         unreachable!()
     };
-    if process != CURRENT_PROCESS {
-        return Err(status::INVALID_HANDLE);
-    }
     if class != BASIC_INFORMATION {
         return Err(status::INVALID_INFO_CLASS);
     }
     if length < BASIC_INFORMATION_SIZE {
         return Err(status::INFO_LENGTH_MISMATCH);
     }
-    if address >= USER_END {
-        return Err(status::INVALID_PARAMETER);
-    }
-    let info = basic_information(env, address & !(PAGE - 1));
+    let info = if let Some(info) = remote {
+        let info = info?;
+        [
+            info.base.0 as u32,
+            info.allocation_base.0 as u32,
+            info.allocation_protection,
+            info.size.min(u32::MAX as u64) as u32,
+            info.state,
+            info.protection,
+            info.kind,
+        ]
+    } else {
+        if address >= USER_END {
+            return Err(status::INVALID_PARAMETER);
+        }
+        basic_information(env, address & !(PAGE - 1))
+    };
     for (index, value) in info.into_iter().enumerate() {
         write(env, buffer + 4 * index as u32, value)?;
     }
@@ -944,6 +962,34 @@ fn query_in(env: &mut Env<'_>, args: &[u32]) -> Result<(), Status> {
         write(env, returned, BASIC_INFORMATION_SIZE)?;
     }
     Ok(())
+}
+
+/// The native view of a parked i386 machine's memory region.
+pub fn basic_information64(
+    env: &mut Env<'_>,
+    address: u64,
+) -> Result<amd64::BasicInformation64, Status> {
+    if address >= u64::from(USER_END) {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let [
+        base,
+        allocation,
+        allocation_protection,
+        size,
+        state,
+        protection,
+        kind,
+    ] = basic_information(env, address as u32 & !(PAGE - 1));
+    Ok(amd64::BasicInformation64 {
+        base: adv_cpu::GuestVa(base.into()),
+        allocation_base: adv_cpu::GuestVa(allocation.into()),
+        allocation_protection,
+        size: size.into(),
+        state,
+        protection,
+        kind,
+    })
 }
 
 /// MEMORY_BASIC_INFORMATION of the run of like pages from `page`.

@@ -246,6 +246,16 @@ fn launch(
     request: &Request,
 ) -> Result<Created, Error> {
     let pe_info = inspect(env, &mut image)?;
+    // Sysnative is an alias in the WoW64 caller's namespace only. The
+    // unredirected child must open the same file that inspect just mapped.
+    const SYSNATIVE: &str = r"\??\C:\windows\sysnative\";
+    if section::ImageInfo::parse(&pe_info).machine == section::MACHINE_AMD64
+        && image
+            .get(..SYSNATIVE.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SYSNATIVE))
+    {
+        image.replace_range(..SYSNATIVE.len(), r"\??\C:\windows\system32\");
+    }
     let (startup, environment) = crate::params::serialize_startup(env, params, &image)?;
     let attributes = |address| {
         if address == 0 {

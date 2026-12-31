@@ -114,7 +114,7 @@ impl Host {
             &adv_device::AudioControl::new(true),
             first.pid,
         )?;
-        let mut fonts = self.fonts.prepare(config, &prefix, &drive, &options)?;
+        let fonts = self.fonts.prepare(config, &prefix, &drive, &options)?;
         services.ext.insert(prepared.mounts);
         let program = options.program.as_ref();
         let output = program.and_then(|p| p.output);
@@ -207,21 +207,21 @@ impl Host {
         )?;
         session.time_skip = native_options.time_skip;
         session.held_input = native_options.held_input;
-        let mut system = locale::SystemState::new(config.locale, &options.profile);
-        {
-            let mut services = session.services.borrow_mut();
-            fonts.install(&mut services)?;
-            fonts.apply(&mut services)?;
-            system.apply(&mut services)?;
-            system.apply_process(&mut services, startup.image)?;
-        }
-        session.saves = saves;
         session.root = Some(Box::new(NativeRoot {
             settings,
             fonts,
-            system,
+            system: locale::SystemState::new(config.locale, &options.profile),
             _lease: lease,
         }));
+        let root = session.root.as_mut().unwrap();
+        {
+            let mut services = session.services.borrow_mut();
+            root.fonts.install(&mut services)?;
+            root.fonts.apply(&mut services)?;
+            root.system.apply(&mut services)?;
+            root.system.apply_process(&mut services, startup.image)?;
+        }
+        session.saves = saves;
         Ok(session)
     }
 
@@ -808,6 +808,7 @@ impl Host {
                     server,
                     clock: time,
                     parked: BTreeMap::new(),
+                    peers: Default::default(),
                     signals: Vec::new(),
                     generation: 0,
                     deadline: None,

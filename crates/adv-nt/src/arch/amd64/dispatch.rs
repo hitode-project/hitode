@@ -249,12 +249,11 @@ pub fn syscall(
                 machine.state.regs[0] = 0;
                 return Ok(Action::Yield);
             }
-            "NtCreateUserProcess" => return creation::create(env, &mut machine.vm.memory, &a),
+            "NtCreateUserProcess" => {
+                return creation::create(env, &mut machine.vm.memory, thread, &a);
+            }
             "NtTerminateProcess" => {
                 let handle = a[0] as u32;
-                if handle != 0 {
-                    resolve_process(env, process.pid, handle)?;
-                }
                 let reply = env.request(&mut TerminateProcessRequest {
                     handle,
                     exit_code: a[1] as i32,
@@ -280,7 +279,17 @@ pub fn syscall(
             | "NtFlushVirtualMemory"
             | "NtFlushInstructionCache"
             | "NtAllocateVirtualMemoryEx" => {
-                resolve_process(env, process.pid, a[0] as u32)?;
+                let target = crate::information::process_id(
+                    env,
+                    process.pid,
+                    a[0] as u32,
+                    name == "NtQueryVirtualMemory",
+                )?;
+                if target != process.pid {
+                    virtual_memory::remote(process, env, &mut machine.vm.memory, target, name, &a)?;
+                    machine.state.regs[0] = 0;
+                    return Ok(Action::Resume);
+                }
                 if name == "NtQueryVirtualMemory"
                     && a[2] as u32 == crate::unixlib::MEMORY_WINE_UNIX_FUNCS
                     && a[4] == 8

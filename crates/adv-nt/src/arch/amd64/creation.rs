@@ -19,15 +19,13 @@ fn text(mem: &SparseMemory, at: u64, size: usize) -> Result<String, Status> {
     ))
 }
 
-pub(super) fn create(env: &mut Env<'_>, mem: &mut SparseMemory, a: &Args) -> Result<Action, Error> {
-    if !env
-        .ext
-        .try_get::<Children>()
-        .ok_or(status::NOT_SUPPORTED)?
-        .available()
-    {
-        return Err(status::NO_MEMORY.into());
-    }
+pub(super) fn create(
+    env: &mut Env<'_>,
+    mem: &mut SparseMemory,
+    thread: &Thread64,
+    a: &Args,
+) -> Result<Action, Error> {
+    let children = env.ext.try_get::<Children>().ok_or(status::NOT_SUPPORTED)?;
     let params = a[8];
     let normalized = word(mem, params.wrapping_add(8))? & 1 != 0;
     let string = |field| -> Result<String, Status> {
@@ -49,7 +47,14 @@ pub(super) fn create(env: &mut Env<'_>, mem: &mut SparseMemory, a: &Args) -> Res
         return Ok(Action::Desktop);
     }
     if crate::process::auto_debugger(&image, &command, env.sys.pid) {
+        env.ext.insert(crate::exception::Postmortem);
+        if let Some(record) = thread.postmortem(mem) {
+            env.ext.insert(record);
+        }
         return Err(status::NOT_SUPPORTED.into());
+    }
+    if !children.available() {
+        return Err(status::NO_MEMORY.into());
     }
     let [process_out, thread_out] = [a[0], a[1]];
     write(mem, process_out, &[0; 8])?;

@@ -43,6 +43,7 @@ fn unchanged_input_does_not_resume_server() {
             server,
             clock,
             parked: BTreeMap::new(),
+            peers: Default::default(),
             signals: vec![],
             generation: 0,
             deadline: Some(Instant::now() + Duration::from_secs(60)),

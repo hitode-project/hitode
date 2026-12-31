@@ -62,8 +62,20 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /* After launcher handoff, keep a windowless helper alive past WM_QUIT. */
+    if (argc == 3) {
+        WCHAR path[MAX_PATH], command[] = L"window.exe hidden";
+        STARTUPINFOW startup = { .cb = sizeof(startup) };
+        PROCESS_INFORMATION helper;
+        GetModuleFileNameW(NULL, path, MAX_PATH);
+        wcscpy(wcsrchr(path, L'\\') + 1, L"window.exe");
+        if (!CreateProcessW(path, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &helper))
+            return 1000 + GetLastError();
+        CloseHandle(helper.hThread);
+        CloseHandle(helper.hProcess);
+    }
     WNDCLASSW cls = { .lpfnWndProc = proc, .hInstance = GetModuleHandleW(NULL),
                       .lpszClassName = L"WindowProbe" };
     if (!RegisterClassW(&cls)) return 1;
@@ -86,6 +98,14 @@ int main(void)
     if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &size) || size.cx <= 0 || size.cy <= 0) return 9;
     if (!GetTextFaceW(dc, LF_FACESIZE, face) || !face[0]) return 10;
     if (GetGlyphIndicesW(dc, L"\x6f22\x5b57", 2, glyphs, 0) != 2) return 15;
+    SetTextCharacterExtra(dc, 3);
+    SIZE spaced;
+    if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &spaced) || spaced.cx != size.cx + 6) return 16;
+    SetTextCharacterExtra(dc, 0);
+    if (!GetTextExtentPoint32W(dc, L"A B C", 5, &size)) return 17;
+    SetTextJustification(dc, 7, 2);
+    if (!GetTextExtentPoint32W(dc, L"A B C", 5, &spaced) || spaced.cx != size.cx + 7) return 18;
+    SetTextJustification(dc, 0, 0);
     SelectObject(dc, previous);
     DeleteObject(font);
     ReleaseDC(hwnd, dc);

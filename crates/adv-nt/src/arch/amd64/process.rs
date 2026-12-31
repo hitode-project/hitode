@@ -431,7 +431,7 @@ impl Thread64 {
         ptr: u64,
         len: u32,
     ) -> Result<u64, Status> {
-        if len == 0 || ptr < self.stack.bottom.0 || ptr >= self.stack.top.0 {
+        if len == 0 {
             return Ok(ptr);
         }
         vm.memory

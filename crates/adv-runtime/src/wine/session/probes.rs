@@ -130,7 +130,8 @@ impl super::Session {
         export: Option<&str>,
         offset: u32,
     ) -> Result<(String, u32, Vec<u8>), String> {
-        let mapped = images(&self.machine.ext);
+        let machine = self.text_machine();
+        let mapped = images(&machine.ext);
         let (base, size, name) = mapped
             .iter()
             .find(|(base, size, name)| match module {
@@ -142,7 +143,7 @@ impl super::Session {
             return Err("The hook needs a unique site in a loaded image".into());
         }
         let origin = match export {
-            Some(function) => adv_nt::process::module_export(&self.machine.cpu, *base, function)
+            Some(function) => adv_nt::process::module_export(&machine.cpu, *base, function)
                 .ok_or("No matching direct export in this image")?,
             None if module.is_some() => *base,
             None => 0,
@@ -154,10 +155,10 @@ impl super::Session {
         }
         let mut bytes = [0; 15];
         let mut read = (size - rva).min(15) as usize;
-        if self.machine.cpu.read(pc, &mut bytes[..read]).is_err() {
+        if machine.cpu.read(pc, &mut bytes[..read]).is_err() {
             // A short instruction can end before an inaccessible next page.
             read = read.min(4096 - (pc as usize & 4095));
-            self.machine
+            machine
                 .cpu
                 .read(pc, &mut bytes[..read])
                 .map_err(|_| "Cannot read the instruction")?;
@@ -211,12 +212,13 @@ impl super::Session {
             );
             return;
         }
-        self.machine.ext.insert(Provider {
+        let machine = self.text_machine_mut();
+        machine.ext.insert(Provider {
             limit: limit.into(),
             ..Provider::default()
         });
-        self.machine.ext.insert(probes::Callback(on_probe));
-        self.machine.before_run = Some(Box::new(move |env| {
+        machine.ext.insert(probes::Callback(on_probe));
+        machine.before_run = Some(Box::new(move |env| {
             let Ok(checkpoint) = env.checkpoint() else {
                 return Outcome::Fail("could not capture guest context for text provider".into());
             };
@@ -283,12 +285,12 @@ impl super::Session {
 
     /// Each change pauses the process until the owner has refreshed its probes.
     pub fn take_text_registry(&mut self) -> Option<u32> {
-        let provider = self.machine.ext.try_get_mut::<Provider>()?;
+        let machine = self.text_machine_mut();
+        let provider = machine.ext.try_get_mut::<Provider>()?;
         if !std::mem::take(&mut provider.ready) {
             return None;
         }
-        provider.revision = self
-            .machine
+        provider.revision = machine
             .cpu
             .read_u32(provider.registry.checked_add(4)?)
             .ok()?;
@@ -296,17 +298,17 @@ impl super::Session {
     }
 
     pub fn take_text_sample(&mut self) -> Option<(u32, Vec<u8>)> {
-        self.machine.ext.try_get_mut::<Provider>()?.sample.take()
+        let machine = self.text_machine_mut();
+        machine.ext.try_get_mut::<Provider>()?.sample.take()
     }
 
     /// Start a direct read on the next normal slice without waking an idle guest.
     pub fn sample_text(&mut self, id: u32) -> bool {
-        if self.machine.before_run.is_some()
-            || !self.machine.ext.get::<Provider>().active.is_empty()
-        {
+        let machine = self.text_machine_mut();
+        if machine.before_run.is_some() || !machine.ext.get::<Provider>().active.is_empty() {
             return false;
         }
-        self.machine.before_run = Some(Box::new(move |env| {
+        machine.before_run = Some(Box::new(move |env| {
             read_text(env, id, true).unwrap_or_else(|| {
                 Outcome::Fail("could not capture guest context for direct reader".into())
             })

@@ -90,6 +90,15 @@ const PATIENCE: u32 = 4;
 /// timeouts that have passed by `time`.
 pub trait Progress {
     fn run_server(&mut self, time: Time);
+    /// A parked process whose address space the execution owner can query
+    /// directly, after the server has resolved the caller's process handle.
+    fn query_memory(
+        &mut self,
+        _pid: u32,
+        _address: u64,
+    ) -> Option<Result<crate::memory::amd64::BasicInformation64, u32>> {
+        None
+    }
     fn interrupt_pending(&self) -> bool {
         false
     }
@@ -454,6 +463,16 @@ pub fn deliver(env: &mut Env<'_>) -> bool {
     delivered
 }
 
+/// Suspend replies have a separate cookie and do not set the ordinary
+/// wait object. The scheduler must still poll their parked owner.
+pub fn suspend_pending(env: &Env<'_>) -> bool {
+    env.ext
+        .get::<Link>()
+        .threads
+        .values()
+        .any(|thread| thread.suspend_pending.is_some())
+}
+
 /// Run the server for host activity, and deliver the resulting wake-ups.
 pub fn run(env: &mut Env<'_>) {
     set_time(env);
@@ -674,6 +693,14 @@ pub fn disconnect_thread(env: &mut Env<'_>, context: CtxId) {
         link.progress.run_server_for(link.time, env.cpu);
     }
     deliver(env);
+}
+
+/// An exited process may outlive its threads in a session. Close their
+/// channels now so the server releases the process and wakes its waiters.
+pub fn disconnect_process(env: &mut Env<'_>) {
+    while let Some(context) = env.ext.get::<Link>().threads.keys().next().copied() {
+        disconnect_thread(env, context);
+    }
 }
 
 pub(crate) fn broken(error: Error) -> crate::status::Error {

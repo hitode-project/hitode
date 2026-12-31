@@ -59,6 +59,92 @@ fn in_out(memory: &SparseMemory, at: u64) -> Result<u64, Status> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+/// Keep output validation and publication in the caller. The Wine server
+/// checks process access and routes each transfer to the parked target.
+pub(super) fn remote(
+    process: &mut Process64,
+    env: &mut Env<'_>,
+    mem: &mut SparseMemory,
+    target: u32,
+    name: &str,
+    a: &Args,
+) -> Result<(), Error> {
+    match name {
+        "NtQueryVirtualMemory" => {
+            let [_, addr, class, buffer, length, returned, ..] = *a;
+            if class as u32 != 0 {
+                return Err(status::INVALID_INFO_CLASS.into());
+            }
+            if length < 48 {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            output(mem, buffer, 48)?;
+            if returned != 0 {
+                output(mem, returned, 8)?;
+            }
+            let info = env
+                .ext
+                .get_mut::<server::Link>()
+                .progress
+                .query_memory(target, addr)
+                .ok_or(status::NOT_SUPPORTED)??;
+            process.write_guest(mem, buffer, &info.encode())?;
+            if returned != 0 {
+                process.write_guest(mem, returned, &48u64.to_le_bytes())?;
+            }
+            return Ok(());
+        }
+        "NtFlushInstructionCache" => return Ok(()),
+        "NtReadVirtualMemory" | "NtWriteVirtualMemory" => (),
+        _ => return Err(status::NOT_SUPPORTED.into()),
+    }
+    let [handle, addr, buffer, size, returned, ..] = *a;
+    let handle = handle as u32;
+    if returned != 0 {
+        output(mem, returned, 8)?;
+    }
+    let result = (|| -> Result<u64, Error> {
+        if size > 64 * 1024 * 1024 {
+            return Err(status::INVALID_PARAMETER.into());
+        }
+        let len = size as usize;
+        if name == "NtReadVirtualMemory" {
+            output(mem, buffer, len)?;
+            let mut bytes = vec![0; len];
+            let mut request = crate::protocol::ReadProcessMemoryRequest {
+                handle,
+                addr,
+                ..Default::default()
+            };
+            let (reply, count) = server::request(env, &mut request, &[], &mut bytes)?;
+            status::check(reply.header.error)?;
+            process.write_guest(mem, buffer, &bytes[..count])?;
+            Ok(count as u64)
+        } else {
+            mem.check(buffer, len, Access::Read)
+                .map_err(|_| ACCESS_VIOLATION)?;
+            let mut bytes = vec![0; len];
+            mem.read(buffer, &mut bytes).map_err(|_| ACCESS_VIOLATION)?;
+            let mut request = crate::protocol::WriteProcessMemoryRequest {
+                handle,
+                addr,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[&bytes], &mut [])?;
+            status::check(reply.header.error)?;
+            Ok(reply.written.into())
+        }
+    })();
+    if returned != 0 {
+        process.write_guest(
+            mem,
+            returned,
+            &result.as_ref().copied().unwrap_or(0).to_le_bytes(),
+        )?;
+    }
+    result.map(|_| ())
+}
+
 pub(super) fn memory_service(
     machine: &mut Machine64,
     process: &mut Process64,

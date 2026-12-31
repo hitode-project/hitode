@@ -252,6 +252,118 @@ impl Member {
     }
 }
 
+pub(super) enum Transfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl Transfer<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Read(data) => data.len(),
+            Self::Write(data) => data.len(),
+        }
+    }
+    pub(super) fn i386(self, cpu: &mut dyn Guest, address: u64) -> u32 {
+        let Ok(at) = u32::try_from(address) else {
+            return 0xc000_000d;
+        };
+        let ok = match self {
+            Self::Read(data) => cpu.read(at, data).is_ok(),
+            Self::Write(data) => {
+                cpu.accessible(at, data.len() as u32, adv_cpu::backend::Prot::WRITE)
+                    && cpu.write(at, data).is_ok()
+            }
+        };
+        if ok { 0 } else { 0x8000_000d }
+    }
+}
+
+struct Parked<'a> {
+    root: Option<(i32, Task<'a>)>,
+    members: &'a mut BTreeMap<i32, Member>,
+}
+
+// The server calls Trace synchronously inside a slice. Only the inactive
+// machines are lent to it. The running member is already out of the map.
+#[derive(Default)]
+pub(super) struct Peers(Option<std::ptr::NonNull<Parked<'static>>>);
+
+impl Peers {
+    fn during<'a, T>(
+        driver: &RefCell<Driver>,
+        root: Option<(i32, Task<'a>)>,
+        members: &'a mut BTreeMap<i32, Member>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset<'a>(&'a RefCell<Driver>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().peers.0 = None;
+            }
+        }
+        let mut parked = Parked { root, members };
+        driver.borrow_mut().peers.0 = Some(std::ptr::NonNull::from(&mut parked).cast());
+        let _reset = Reset(driver);
+        run()
+    }
+
+    fn parked(&mut self) -> Option<&mut Parked<'_>> {
+        let mut ptr = self.0?.cast::<Parked<'_>>();
+        // SAFETY: during holds exclusive references to root and members and
+        // clears the pointer before either loan ends, including on unwind.
+        // Every access borrows this driver's slot exclusively via RefCell.
+        Some(unsafe { ptr.as_mut() })
+    }
+
+    pub(super) fn transfer(&mut self, pid: i32, address: u64, transfer: Transfer<'_>) -> u32 {
+        let Some(parked) = self.parked() else {
+            return 0xc000_000b;
+        };
+        let target = if let Some((id, root)) = &mut parked.root
+            && *id == pid
+        {
+            root.reborrow()
+        } else if let Some(member) = parked.members.get_mut(&pid) {
+            member.task()
+        } else {
+            return 0xc000_000b;
+        };
+        match target {
+            Task::I386(m) => transfer.i386(&mut m.cpu, address),
+            Task::Native(s) => {
+                let mem = &mut s.machine.vm.memory;
+                let ok = match transfer {
+                    Transfer::Read(data) => mem.read(address, data).is_ok(),
+                    Transfer::Write(data) => s.process.write_guest(mem, address, data).is_ok(),
+                };
+                if ok { 0 } else { 0x8000_000d }
+            }
+        }
+    }
+
+    pub(super) fn query(
+        &mut self,
+        pid: u32,
+        address: u64,
+    ) -> Option<Result<adv_nt::memory::amd64::BasicInformation64, u32>> {
+        let parked = self.parked()?;
+        let mut target = parked
+            .root
+            .iter_mut()
+            .map(|(_, root)| root.reborrow())
+            .chain(parked.members.values_mut().map(Member::task))
+            .find(|task| match task {
+                Task::I386(m) => m.sys.pid == pid,
+                Task::Native(s) => s.process.pid == pid,
+            })?;
+        Some(match &mut target {
+            Task::I386(m) => adv_nt::memory::basic_information64(&mut service_env(m, 0), address),
+            Task::Native(s) => s.process.nt_query_virtual_memory(&s.machine.vm, address),
+        })
+    }
+}
+
 enum Task<'a> {
     I386(&'a mut Machine<Cpu>),
     Native(&'a mut Session64),
@@ -265,8 +377,46 @@ impl Task<'_> {
         }
     }
 
-    fn transfer(&mut self, target: &mut Task<'_>) -> Result<(), String> {
+    fn reborrow(&mut self) -> Task<'_> {
+        match self {
+            Self::I386(m) => Task::I386(m),
+            Self::Native(s) => Task::Native(s),
+        }
+    }
+
+    fn deliver(&mut self) -> Result<bool, String> {
+        match self {
+            Self::I386(m) => {
+                let delivered = m.visit_context(None, adv_nt::server::deliver)?;
+                Ok(deliver_signals(m)? || delivered)
+            }
+            Self::Native(s) => {
+                let mut services = s.services.borrow_mut();
+                let mut env = service_env(&mut services, s.current as u32);
+                Ok(adv_nt::server::deliver(&mut env)
+                    || adv_nt::server::suspend_pending(&env)
+                    || s.shared
+                        .driver
+                        .borrow()
+                        .signals
+                        .iter()
+                        .any(|s1| s1.0 == s.shared.id.get()))
+            }
+        }
+    }
+
+    fn transfer(&mut self, target: &mut Task<'_>) -> Result<bool, String> {
+        let transfer_lines = self.services(|source| {
+            let enabled = super::super::text_records::lines_only(&source.ext);
+            if enabled {
+                set_records(source, false);
+            }
+            enabled
+        });
         target.services(|target| {
+            if transfer_lines {
+                super::super::text_records::start_lines(&mut target.ext);
+            }
             let target = target.ext.get_mut::<SurfaceStore>();
             match self {
                 Self::I386(machine) => {
@@ -290,8 +440,28 @@ impl Task<'_> {
                     )?;
                 }
             }
-            Ok(())
+            Ok(transfer_lines)
         })
+    }
+
+    fn detach(&mut self) -> Result<(), String> {
+        match self {
+            Self::I386(m) => {
+                m.visit_context(None, adv_nt::server::disconnect_process)?;
+            }
+            Self::Native(s) => {
+                if s.finished.is_none() {
+                    s.finish_process(0)?;
+                }
+            }
+        }
+        self.services(|m| {
+            m.ext.get::<process::Children>().exited();
+            m.ext
+                .get::<adv_device::AudioControl>()
+                .remove_owner(m.sys.pid);
+        });
+        Ok(())
     }
 
     fn slice(&mut self, end: Instant, ui: bool) -> Result<(Stop, Option<Option<u64>>), String> {
@@ -328,6 +498,13 @@ impl Task<'_> {
     }
 }
 
+fn has_window(ext: &adv_machine::Ext) -> bool {
+    project::view(ext)
+        .windows
+        .iter()
+        .any(|window| window.visible)
+}
+
 /// The root stays in its public Session or Session64. Other processes are
 /// independent machines, all scheduled between returned execution leases.
 pub(super) struct Mixed {
@@ -339,6 +516,7 @@ pub(super) struct Mixed {
     pub(super) total: u32,
     retired_fallbacks: u64,
     done: Option<u32>,
+    failure: Option<(u32, String)>,
 }
 
 impl Mixed {
@@ -360,6 +538,20 @@ impl Mixed {
             total,
             retired_fallbacks: 0,
             done: None,
+            failure: None,
+        }
+    }
+
+    pub(super) fn failed_pid(&self) -> Option<u32> {
+        self.failure.as_ref().map(|(pid, _)| *pid)
+    }
+
+    pub(super) fn visit(&self, visit: &mut impl FnMut(&Machine<Cpu>)) {
+        for member in self.members.values() {
+            match member {
+                Member::I386(machine) => visit(machine),
+                Member::Native(session) => visit(&session.services.borrow()),
+            }
         }
     }
 
@@ -393,27 +585,28 @@ impl Mixed {
         }
     }
 
-    fn handoff(&mut self, root: &mut Task<'_>, next: Foreground) -> Result<(), String> {
+    // A moved line reader must reattach before its new process runs.
+    fn handoff(&mut self, root: &mut Task<'_>, next: Foreground) -> Result<bool, String> {
         let old = self.foreground.id();
         let new = next.id();
-        if old != new {
-            if old == self.root {
-                root.transfer(&mut self.members.get_mut(&new).unwrap().task())?;
+        let reader = if old == new {
+            false
+        } else if old == self.root {
+            root.transfer(&mut self.members.get_mut(&new).unwrap().task())?
+        } else {
+            let mut source = self.members.remove(&old).unwrap();
+            let result = if new == self.root {
+                source.task().transfer(root)
             } else {
-                let mut source = self.members.remove(&old).unwrap();
-                let result = if new == self.root {
-                    source.task().transfer(root)
-                } else {
-                    source
-                        .task()
-                        .transfer(&mut self.members.get_mut(&new).unwrap().task())
-                };
-                self.members.insert(old, source);
-                result?;
-            }
-        }
+                source
+                    .task()
+                    .transfer(&mut self.members.get_mut(&new).unwrap().task())
+            };
+            self.members.insert(old, source);
+            result?
+        };
         self.foreground = next;
-        Ok(())
+        Ok(reader)
     }
 
     fn spawn(&mut self, parent: &mut Task<'_>, factory: &mut Factory<'_>) -> Result<(), String> {
@@ -428,6 +621,36 @@ impl Mixed {
         })
     }
 
+    fn run_slice(
+        &mut self,
+        run: &mut Task<'_>,
+        parked_root: Option<(i32, Task<'_>)>,
+        factory: &mut Factory<'_>,
+        end: Instant,
+        ui: bool,
+    ) -> Result<(Stop, Option<Option<u64>>), String> {
+        let driver = run.services(|m| m.ext.get::<Shared>().driver.clone());
+        let (stop, sleep) = Peers::during(&driver, parked_root, &mut self.members, || {
+            run.slice(end, ui)
+        })?;
+        if let Stop::Failed(error) = stop {
+            return Err(error);
+        }
+        self.spawn(run, factory)?;
+        if matches!(stop, Stop::Exited(_)) {
+            if let Task::I386(m) = run
+                && adv_nt::hotpatch::respawned(&m.ext)
+                && let Some(exe) = &factory.settings.exe
+                && let Err(error) =
+                    hotpatch::save(&factory.settings.prefix, exe, &factory.settings.hotpatch)
+            {
+                log::warn!("hot-patch slack: {error}");
+            }
+            run.detach()?;
+        }
+        Ok((stop, sleep))
+    }
+
     fn run(
         &mut self,
         mut root: Task<'_>,
@@ -435,6 +658,9 @@ impl Mixed {
         until: Option<Instant>,
         ui: bool,
     ) -> Result<Stop, String> {
+        if let Some((_, error)) = &self.failure {
+            return Err(error.clone());
+        }
         if let Some(code) = self.done {
             return Ok(Stop::Exited(code));
         }
@@ -447,57 +673,54 @@ impl Mixed {
             if factory.wake.frontend_pending() || until.is_some_and(|end| now >= end) {
                 return Ok(Stop::Paused);
             }
-            let mut ids = self.members.keys().copied().collect::<Vec<_>>();
-            if self.root_live {
-                ids.push(self.root);
-                ids.sort_unstable();
-            }
-            let id = ids
-                .iter()
+            let ids = self
+                .members
+                .keys()
                 .copied()
-                .find(|id| *id > self.cursor)
-                .unwrap_or(ids[0]);
+                .chain(self.root_live.then_some(self.root));
+            let id = ids.min_by_key(|id| (*id <= self.cursor, *id)).unwrap();
             self.cursor = id;
             let mut child = self.members.remove(&id);
-            let run = &mut match &mut child {
-                Some(member) => member.task(),
-                None => match &mut root {
-                    Task::Native(session) => Task::Native(session),
-                    Task::I386(machine) => Task::I386(machine),
-                },
+            let (mut run, parked_root) = match &mut child {
+                Some(member) => (
+                    member.task(),
+                    self.root_live.then(|| (self.root, root.reborrow())),
+                ),
+                None => (root.reborrow(), None),
             };
-            let (before, visible) = run.services(|m| {
+            let (pid, before, visible) = run.services(|m| {
                 m.sys.clock = clock.clone();
                 (
+                    m.sys.pid,
                     m.ext.get::<SurfaceStore>().stats.presentations,
                     project::view(&m.ext).top != 0,
                 )
             });
             let end = now + Duration::from_millis(10);
-            let (stop, sleep) = run.slice(until.map_or(end, |limit| limit.min(end)), ui)?;
-            if let Stop::Failed(error) = stop {
-                return Err(error);
-            }
-            self.spawn(run, factory)?;
-            let (presented, dialog) = run.services(|m| {
+            let end = until.map_or(end, |limit| limit.min(end));
+            let result = self.run_slice(&mut run, parked_root, factory, end, ui);
+            let (presented, dialog, shown, respawned, reader_ready) = run.services(|m| {
                 clock = m.sys.clock.clone();
-                let frame = m.ext.get::<SurfaceStore>().stats.presentations != before;
-                let visible = !visible && project::view(&m.ext).top != 0;
-                (frame || visible, project::has_activatable_dialog(&m.ext))
+                let frame = m.ext.get::<SurfaceStore>().stats.presentations != before
+                    && adv_drv::user::input::presented_window(&m.ext).is_some();
+                let shown = project::view(&m.ext).top != 0;
+                (
+                    frame || (!visible && shown),
+                    project::has_activatable_dialog(&m.ext),
+                    shown,
+                    adv_nt::hotpatch::respawned(&m.ext),
+                    m.ext.try_get::<probes::Provider>().is_some_and(|p| p.ready),
+                )
             });
-            if matches!(stop, Stop::Exited(_)) {
-                run.services(|m| {
-                    m.ext.get::<process::Children>().exited();
-                    m.ext
-                        .get::<adv_device::AudioControl>()
-                        .remove_owner(m.sys.pid);
-                    project::stopped(&mut m.ext);
-                });
+            if matches!(result, Ok((Stop::Exited(_), _))) {
+                run.services(|m| project::stopped(&mut m.ext));
             }
             if let Some(child) = child {
                 self.members.insert(id, child);
             }
             root.services(|m| m.sys.clock = clock.clone());
+            let (stop, sleep) =
+                result.inspect_err(|error| self.failure = Some((pid, error.clone())))?;
             if let Stop::Exited(code) = stop {
                 if id == self.root {
                     self.root_live = false;
@@ -508,22 +731,47 @@ impl Mixed {
                     .copied()
                     .find(|&pid| pid != id)
                     .or(self.root_live.then_some(self.root));
-                let Some(next) = next else {
+                let last_window = shown
+                    && self.foreground.id() == id
+                    && !respawned
+                    && !(self.root_live && root.services(|m| has_window(&m.ext)))
+                    && !self
+                        .members
+                        .iter()
+                        .any(|(&pid, member)| pid != id && member.with_ext(has_window));
+                if next.is_none() || last_window {
                     self.done = Some(code);
+                    if last_window {
+                        if self.root_live {
+                            root.detach()?;
+                            self.root_live = false;
+                        }
+                        for (&pid, member) in &mut self.members {
+                            if pid != id {
+                                member.task().detach()?;
+                            }
+                        }
+                        self.retired_fallbacks = self.fallbacks();
+                        self.members.clear();
+                    }
                     return Ok(Stop::Exited(code));
-                };
-                self.handoff(&mut root, self.foreground.after_exit(id, next))?;
+                }
+                let reader =
+                    self.handoff(&mut root, self.foreground.after_exit(id, next.unwrap()))?;
                 if let Some(Member::Native(session)) = self.members.remove(&id) {
                     self.retired_fallbacks += session.machine.interpreter_fallbacks();
+                }
+                if reader {
+                    return Ok(Stop::Paused);
                 }
                 idle.clear();
                 continue;
             }
-            self.handoff(
+            let reader = self.handoff(
                 &mut root,
                 self.foreground.after_slice(id, presented, dialog),
             )?;
-            if ui && presented {
+            if reader || (id == self.foreground.id() && reader_ready) || (ui && presented) {
                 return Ok(Stop::Paused);
             }
             if let Some(deadline) = sleep {
@@ -532,6 +780,17 @@ impl Mixed {
                 idle.clear();
             }
             if idle.len() == self.members.len() + usize::from(self.root_live) {
+                if self.root_live && root.deliver()? {
+                    idle.remove(&self.root);
+                }
+                for (&pid, member) in &mut self.members {
+                    if member.task().deliver()? {
+                        idle.remove(&pid);
+                    }
+                }
+                if idle.len() != self.members.len() + usize::from(self.root_live) {
+                    continue;
+                }
                 let guest = idle.values().flatten().min().map(|&deadline| {
                     Duration::from_micros(deadline.saturating_sub(clock.now_us()))
                 });

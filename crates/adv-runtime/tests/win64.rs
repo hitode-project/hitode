@@ -730,14 +730,14 @@ mod launch {
         assert!(cc.status().unwrap().success(), "compiling {name}");
     }
 
-    // spec: WINE-SYS-4, WINE-SES-12, NT-PROC-2, PROC-ISO-1, PROC-CLOCK-2, A64-AMD64-1
+    // spec: WINE-SYS-4, WINE-SES-12, NT-PROC-2, PROC-ISO-1, PROC-MEM-1, PROC-CLOCK-2, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn mixed_process_startup() {
         isolated("launch::mixed_process_startup_child");
     }
 
-    // spec: WINE-SYS-4, WINE-SES-12, NT-PROC-2, PROC-ISO-1, PROC-CLOCK-2, A64-AMD64-1
+    // spec: WINE-SYS-4, WINE-SES-12, NT-PROC-2, PROC-ISO-1, PROC-MEM-1, PROC-CLOCK-2, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     #[ignore = "Wine owns process-global server state"]
@@ -757,7 +757,19 @@ mod launch {
             (32, "64", 0),
             (64, "64", 0),
             (64, "32 handoff", 73),
+            (32, "launcher", 75),
+            (32, "sysnative", 0),
+            (32, "siblings", 0),
+            (64, "sync32", 0),
+            (64, "high", 0),
         ] {
+            if args == "sysnative" {
+                fs::copy(
+                    game.join("probe64.exe"),
+                    root.join("prefix/drive_c/windows/system32/wideprobe.exe"),
+                )
+                .unwrap();
+            }
             let exe = game.join(format!("probe{parent}.exe"));
             let config = Config {
                 dist: &dist,
@@ -806,10 +818,12 @@ mod launch {
                 matches!(stop,Stop::Exited(code) if code==expected),
                 "{parent} -> {args}: {stop:?} count {count}"
             );
-            assert_eq!(count, 2);
+            assert_eq!(count, if args == "siblings" { 3 } else { 2 });
             assert_eq!(fallbacks, 0);
-            assert_eq!(fs::read(game.join("result")).unwrap(), b"child");
-            fs::remove_file(game.join("result")).unwrap();
+            if matches!(args, "32" | "64" | "32 handoff" | "sysnative") {
+                assert_eq!(fs::read(game.join("result")).unwrap(), b"child");
+                fs::remove_file(game.join("result")).unwrap();
+            }
         }
 
         // A timed delay can skip only after the host releases its input.
@@ -1036,7 +1050,7 @@ mod launch {
             }
             assert!(Instant::now() < until, "missing child frame");
         }
-        assert_eq!(launcher.processes_spawned, 2);
+        assert_eq!(launcher.processes_spawned, 3);
         assert_ne!(launcher.input_view().top, 0);
         launcher.input(0x100, 0x11, 0x001d0001).unwrap();
         launcher.input(0x101, 0x11, 0xc01d0001).unwrap();

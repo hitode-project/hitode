@@ -110,8 +110,27 @@ impl Kind {
                     return Some(count as u32);
                 }
                 let indices = a[7] as u32 != 0;
+                // NtGdiGetDCObject validated the handle. Wine 11's native
+                // GDI entry contains the DC and its client DC_ATTR pointer.
+                let pointer = |at| {
+                    let mut bytes = [0; 8];
+                    mem.read(at, &mut bytes).ok()?;
+                    Some(u64::from_le_bytes(bytes))
+                };
+                let int = |at| {
+                    let mut bytes = [0; 4];
+                    mem.read(at, &mut bytes).ok()?;
+                    Some(i32::from_le_bytes(bytes))
+                };
+                let table = pointer(process.peb.0 + 0xf8)?;
+                let entry = table.checked_add((a[0] & 0xffff) * 24)?;
+                let dc = pointer(entry)?;
+                let attr = pointer(entry.checked_add(16)?)?;
+                let extra = int(attr.checked_add(0x40)?)?;
+                let justify = int(dc.checked_add(0x128)?)?;
+                let rem = int(dc.checked_add(0x12c)?)?;
                 let (dx, width) =
-                    driver::positions(env, &request, &units, indices, 0, 0, 0).ok()?;
+                    driver::positions(env, &request, &units, indices, extra, justify, rem).ok()?;
                 let height = if units.is_empty() {
                     0
                 } else {
