@@ -192,7 +192,7 @@ fn map_view(
     let il_only = image.is_il_only();
     // ntdll replaces the IL startup stub. Its native fixups and directories
     // may be for i386 even in an AMD64 process.
-    let (fixups, tls, functions) = if il_only {
+    let (fixups, tls, mut functions) = if il_only {
         (Vec::new(), None, Vec::new())
     } else {
         (
@@ -201,6 +201,11 @@ fn map_view(
             image.runtime_functions()?,
         )
     };
+    // MSVC /OPT:ICF emits consecutive identical [begin, end) records for folded
+    // functions. Collapse exact range duplicates, then reject partial overlaps.
+    functions.dedup_by(|later, earlier| {
+        later.begin_rva == earlier.begin_rva && later.end_rva == earlier.end_rva
+    });
     // The parser checks ordering and nonempty extents. Binary search also
     // requires a unique containing record for every instruction.
     if functions

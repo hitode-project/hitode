@@ -249,6 +249,8 @@ impl ScalarState {
                 | Code::Sfence
                 | Code::Endbr64
                 | Code::Endbr32
+                | Code::Rdsspd_r32
+                | Code::Rdsspq_r64
                 // Prefetch hints never change guest state and do not fault
                 // on their address operand.
                 | Code::Prefetcht0_m8
@@ -2760,6 +2762,8 @@ mod tests {
             &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0], // nopw with SIB and disp32
             &[0xf3, 0x0f, 0x1e, 0xfa],                            // endbr64
             &[0xf3, 0x0f, 0x1e, 0xfb],                            // endbr32
+            &[0xf3, 0x0f, 0x1e, 0xc8],                            // rdsspd eax
+            &[0xf3, 0x49, 0x0f, 0x1e, 0xca],                      // rdsspq r10
         ] {
             expected.rip += bytes.len() as u64;
             assert_eq!(s.step_scalar(bytes), Ok(ScalarStep::Advanced));

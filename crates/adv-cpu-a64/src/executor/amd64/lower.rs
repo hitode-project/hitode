@@ -246,6 +246,8 @@ impl Lower<'_> {
             M::Nop
             | M::Endbr64
             | M::Endbr32
+            | M::Rdsspd
+            | M::Rdsspq
             | M::Pause
             | M::Lfence
             | M::Prefetcht0

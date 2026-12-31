@@ -85,6 +85,8 @@ fn supported(i: &Instruction) -> bool {
         M::Nop
         | M::Endbr64
         | M::Endbr32
+        | M::Rdsspd
+        | M::Rdsspq
         | M::Pause
         | M::Lfence
         | M::Sfence

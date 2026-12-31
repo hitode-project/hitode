@@ -413,6 +413,24 @@ fn ambiguous_runtime_functions_cannot_be_registered() {
         );
         assert!(images.lookup(GuestVa(BASE + 0x1040)).is_none());
     }
+    // Identical [begin, end) records emitted by MSVC /OPT:ICF collapse cleanly.
+    let mut folded = executable();
+    let size = 0x98 + 116 + 8 * dir::EXCEPTION;
+    folded[size..size + 4].copy_from_slice(&24u32.to_le_bytes());
+    folded[0x480..0x498].copy_from_slice(
+        [0x1000u32, 0x1100, 0x3090, 0x1000, 0x1100, 0x3098]
+            .map(u32::to_le_bytes)
+            .as_flattened(),
+    );
+    let image = Pe64Image::parse(&folded).unwrap();
+    images
+        .map(&mut m.vm, &image, Placement::Fixed(GuestVa(BASE)))
+        .unwrap();
+    assert_eq!(
+        images.lookup(GuestVa(BASE + 0x1040)).unwrap().1.begin_rva,
+        0x1000
+    );
+    images.unmap(&mut m.vm, GuestVa(BASE)).unwrap();
     m.vm.reserve(Placement::Fixed(GuestVa(BASE)), 4096).unwrap();
 }
 
