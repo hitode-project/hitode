@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
-  import { onMount } from "svelte";
+  import CloudPanel from "../components/CloudPanel.svelte";
+  import { revealControl } from "../lib/reduced-motion";
+  import { onMount, tick } from "svelte";
   import Cover from "../components/Cover.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -10,6 +13,7 @@
   import { storageSize } from "../lib/storage";
   import {
     createBackup,
+    pickBatchImports, previewBatchImports, executeBatchImports, type BatchImportPreview,
     exportSavesBatch,
     getPendingTransactions,
     recoverPendingTransaction,
@@ -25,14 +29,20 @@
   let status = $state("");
   let pendingTxs = $state<PendingTransaction[]>([]);
   let selected = $state<Record<string, boolean>>({});
+  let query = $state("");
   /// A destructive action waiting for the player's explicit confirmation.
   let pendingConfirm = $state<Confirmation | null>(null);
 
+  const visibleGames = $derived.by(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return saveOverview.games;
+    return saveOverview.games.filter((g) => gameTitle(g.gameId).toLowerCase().includes(needle));
+  });
   const selectedIds = $derived(
     saveOverview.games.filter((g) => selected[g.gameId]).map((g) => g.gameId),
   );
   const allSelected = $derived(
-    saveOverview.games.length > 0 && selectedIds.length === saveOverview.games.length,
+    visibleGames.length > 0 && visibleGames.every((g) => selected[g.gameId]),
   );
 
   async function refresh() {
@@ -52,8 +62,8 @@
   });
 
   function toggleAll(checked: boolean) {
-    const next: Record<string, boolean> = {};
-    for (const g of saveOverview.games) next[g.gameId] = checked;
+    const next: Record<string, boolean> = { ...selected };
+    for (const g of visibleGames) next[g.gameId] = checked;
     selected = next;
   }
 
@@ -95,6 +105,53 @@
       }
       status = t("已为 {0} 个游戏创建备份", ids.length);
     });
+  }
+
+  let preview = $state.raw<BatchImportPreview>();
+  let targets = $state<string[]>([]);
+  let overwriteExisting = $state(false);
+  let importButton = $state<HTMLButtonElement>();
+  const localGames = $derived(library.games.filter(g => !g.setup && !g.offline));
+  const imports = $derived((preview?.items ?? []).flatMap(({ path }, index) => {
+    const gameId = targets[index];
+    return gameId && localGames.some(g => g.id === gameId) ? [{ path, gameId }] : [];
+  }));
+
+  async function pickPackages() {
+    await run(async () => {
+      const paths = await pickBatchImports();
+      if (!paths.length) return;
+      overwriteExisting = false;
+      preview = await previewBatchImports(paths);
+      targets = preview.items.map(item => localGames.find(g => g.id === item.matchedGameId)?.id ?? "");
+    });
+  }
+
+  async function closePreview() {
+    preview = undefined;
+    targets = [];
+    overwriteExisting = false;
+    await tick();
+    revealControl(importButton);
+  }
+
+  async function importPackages() {
+    if (!imports.length) return;
+    let failed: string[] = [];
+    await run(async () => {
+      const result = await executeBatchImports(imports, overwriteExisting);
+      if (result.applied > 0 && result.keptAsSet > 0) {
+        status = t("已直接应用 {0} 个，另存为新存档集 {1} 个", result.applied, result.keptAsSet);
+      } else if (result.applied > 0) {
+        status = t("已导入并应用 {0} 个存档", result.applied);
+      } else {
+        status = t("已导入 {0} 个存档集", result.imported);
+      }
+      failed = result.failed;
+      preview = undefined;
+    });
+    if (failed.length) error = failed.join("\n");
+    if (!preview) await closePreview();
   }
 
   async function batchExport(rawZip: boolean) {
@@ -179,21 +236,38 @@
     <p class="sub">{t("正在处理…")}</p>
   {:else}
     <div class="toolbar">
-      <label class="sel-all">
-        <input
-          type="checkbox"
-          checked={allSelected}
-          disabled={saveOverview.games.length === 0}
-          onchange={(e) => toggleAll(e.currentTarget.checked)}
-        />
-        <span>{selectedIds.length ? t("已选 {0} 项", selectedIds.length) : t("全选")}</span>
-      </label>
+      <div class="toolbar-lead">
+        <label class="sel-all">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            disabled={visibleGames.length === 0}
+            onchange={(e) => toggleAll(e.currentTarget.checked)}
+          />
+          <span>{selectedIds.length ? t("已选 {0} 项", selectedIds.length) : t("全选")}</span>
+        </label>
+        {#if saveOverview.games.length > 8}
+          <input
+            class="field filter-field"
+            type="search"
+            aria-label={t("搜索游戏")}
+            placeholder={t("搜索游戏")}
+            bind:value={query}
+          />
+        {/if}
+      </div>
       <div class="batch-acts">
         <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchBackup()}>
           {t("批量备份")}
         </button>
+        <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchExport(true)}>
+          {t("批量导出 ZIP")}
+        </button>
         <button class="primary sm" disabled={busy || !selectedIds.length} onclick={() => void batchExport(false)}>
-          {t("批量导出…")}
+          {t("批量导出 .htsave")}
+        </button>
+        <button class="quiet sm" disabled={busy || !!preview} bind:this={importButton} onclick={pickPackages}>
+          {t("批量导入 .htsave…")}
         </button>
         <button class="quiet sm" disabled={busy} onclick={() => pruneAll()}>
           {t("清理旧备份")}
@@ -201,9 +275,42 @@
       </div>
     </div>
 
+    {#if preview}
+      <CloudPanel title={t("批量导入 .htsave…")} focus="select, button" {busy} done={false}
+        error="" notice="" onclose={closePreview}>
+        <div class="preview-head">
+          <span>{t("本机尚无存档的游戏会直接生效；已有存档的游戏默认另存为新存档集。")}</span>
+          <span class="sub tabular">{imports.length} / {preview.items.length}</span>
+        </div>
+        <label class="overwrite-opt">
+          <input type="checkbox" disabled={busy} bind:checked={overwriteExisting} />
+          <span>{t("同时覆盖本机已有存档（覆盖前自动备份）")}</span>
+        </label>
+        <div class="package-list">
+          {#each preview.items as item, i}
+            <label class="package">
+              <bdi>{item.path.split(/[\\/]/).pop()} · {item.packageGameTitle} · {item.setName}</bdi>
+              <span>{t("{0} 个文件", item.fileCount)} · {storageSize(item.totalBytes)} ·
+                {item.confidence === "high" ? t("作品标识匹配") : item.confidence === "medium" ? t("标题匹配") : t("无匹配")}</span>
+              <select class="field" disabled={busy} bind:value={targets[i]}>
+                <option value="">{t("跳过此文件")}</option>
+                {#each localGames as game (game.id)}
+                  <option value={game.id}>{game.title} — {displayWinPath(game.path)}</option>
+                {/each}
+              </select>
+            </label>
+          {/each}
+        </div>
+        {#each preview.failed as failure}<span class="alert" role="alert">{failure}</span>{/each}
+        {#snippet actions()}
+          <button class="primary" disabled={busy || !imports.length} onclick={importPackages}>{t("导入所选项（{0}）", imports.length)}</button>
+        {/snippet}
+      </CloudPanel>
+    {/if}
+
     <section class="sec full-width">
       <div class="rows item-grid">
-        {#each saveOverview.games as row (row.gameId)}
+        {#each visibleGames as row (row.gameId)}
           {@const game = library.get(row.gameId)}
           <div class="row">
             <label class="pick">
@@ -343,6 +450,9 @@
     gap: 6px;
   }
   .toolbar {
+    position: sticky;
+    top: 8px;
+    z-index: 2;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -350,14 +460,58 @@
     gap: 10px;
     padding-bottom: 12px;
     border-bottom: 1px solid var(--line);
-    font-size: 13px;
+    font-size: var(--text-body);
+  }
+  .toolbar-lead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+  .filter-field {
+    flex: 1 1 10rem;
+    max-width: 18rem;
   }
   .sel-all {
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    white-space: nowrap;
     cursor: pointer;
   }
+  .preview-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--text-body);
+  }
+  .overwrite-opt {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: var(--text-body);
+    line-height: 1.4;
+    cursor: pointer;
+  }
+  .overwrite-opt input {
+    flex: 0 0 auto;
+    margin: 2px 0 0;
+  }
+  .package-list {
+    display: grid;
+    gap: 4px;
+    max-height: 44vh;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding-inline-end: 4px;
+  }
+  .package { display: grid; gap: 6px; font-size: var(--text-body); border-top: 1px solid var(--line); padding: 10px 0; }
+  .package:first-child { border-top: none; padding-top: 2px; }
+  .package select { min-width: 0; width: 100%; min-height: max(36px, var(--control-height)); }
   .batch-acts {
     display: flex;
     flex-wrap: wrap;
@@ -432,21 +586,28 @@
   }
   .primary.sm,
   .secondary.sm {
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 15px;
-    font-size: 12px;
-    white-space: nowrap;
+    min-height: var(--action-height-sm);
+    height: auto;
+    padding: 4px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
   .quiet.sm {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12px;
-    white-space: nowrap;
+    min-height: var(--action-height-sm);
+    height: auto;
+    padding: 4px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
   .danger-text {
     color: var(--danger);

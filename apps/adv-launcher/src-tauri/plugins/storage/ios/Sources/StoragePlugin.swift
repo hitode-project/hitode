@@ -1,4 +1,5 @@
 #sourceLocation(file: "tauri-plugin-storage/StoragePlugin.swift", line: 2)
+import AVFoundation
 import Foundation
 import LocalAuthentication
 import Tauri
@@ -48,6 +49,14 @@ struct Copied: Encodable {
   let path: String
 }
 
+private struct FileOptions: Decodable {
+  let multiple: Bool?
+}
+
+private struct PickedFiles: Encodable {
+  let paths: [String]
+}
+
 struct PickArgs: Decodable {
   /// Where a copy of the picked folder goes; without it the folder is read in place.
   let dest: String?
@@ -82,7 +91,7 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   private let lock = NSLock()
   private var picking: (invoke: Invoke, dest: URL?)?
   private var exporting: (invoke: Invoke, args: ExportArgs)?
-  /// A single-file pick, told apart from folder picks by its controller.
+  /// A file pick, told apart from folder picks by its controller.
   private var pickingFile: (picker: UIDocumentPickerViewController, invoke: Invoke)?
   private let bookmarksKey = "hitode.storage.folders"
   private var bookmarks =
@@ -94,6 +103,44 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
 
   deinit {
     for url in picked.values { url.stopAccessingSecurityScopedResource() }
+  }
+
+  @objc public func scanPairingQr(_ invoke: Invoke) {
+    guard let camera = AVCaptureDevice.default(for: .video) else {
+      invoke.resolve(["status": "unavailable"])
+      return
+    }
+    func presentScanner(_ allowed: Bool) {
+      DispatchQueue.main.async {
+        guard allowed else {
+          invoke.resolve(["status": "denied"])
+          return
+        }
+        guard var presenter = self.manager.viewController else {
+          invoke.resolve(["status": "unavailable"])
+          return
+        }
+        while let next = presenter.presentedViewController { presenter = next }
+        guard presenter.view.window != nil, !presenter.isBeingDismissed,
+              !(presenter is PairingScanner) else {
+          invoke.resolve(["status": "unavailable"])
+          return
+        }
+        let scanner = PairingScanner()
+        scanner.modalPresentationStyle = .fullScreen
+        scanner.camera = camera
+        scanner.completion = { status, uri in
+          if let uri = uri { invoke.resolve(["status": status, "uri": uri]) }
+          else { invoke.resolve(["status": status]) }
+        }
+        presenter.present(scanner, animated: true)
+      }
+    }
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized: presentScanner(true)
+    case .notDetermined: AVCaptureDevice.requestAccess(for: .video, completionHandler: presentScanner)
+    default: presentScanner(false)
+    }
   }
 
   @objc public func authorizeCredential(_ invoke: Invoke) {
@@ -128,20 +175,20 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         let url = URL(fileURLWithPath: args.path)
         let temporary = args.deleteAfterShare ?? false
         guard let presenter = self.manager.viewController,
-              !temporary || (presenter.viewIfLoaded?.window != nil && presenter.presentedViewController == nil) else {
+              presenter.viewIfLoaded?.window != nil,
+              presenter.presentedViewController == nil else {
           if temporary { try FileManager.default.removeItem(at: url) }
           throw StorageError("Cannot present the share sheet")
         }
         let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        if temporary {
-          share.completionWithItemsHandler = { _, _, _, activityError in
-            do {
-              try FileManager.default.removeItem(at: url)
-              if let activityError { throw activityError }
-              invoke.resolve()
-            } catch {
-              invoke.reject(error.localizedDescription)
-            }
+        // Wait for the share sheet to finish so callers (or temporary cleanup) can safely release staged files.
+        share.completionWithItemsHandler = { _, _, _, activityError in
+          do {
+            if temporary { try FileManager.default.removeItem(at: url) }
+            if let activityError { throw activityError }
+            invoke.resolve()
+          } catch {
+            invoke.reject(error.localizedDescription)
           }
         }
         if let popover = share.popoverPresentationController {
@@ -152,7 +199,6 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
           popover.permittedArrowDirections = []
         }
         presenter.present(share, animated: true)
-        if !temporary { invoke.resolve() }
       } catch {
         invoke.reject(error.localizedDescription)
       }
@@ -214,7 +260,7 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         } + [.propertyList, .xml, .data]
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
       picker.delegate = self
-      picker.allowsMultipleSelection = false
+      picker.allowsMultipleSelection = (try? invoke.parseArgs(FileOptions.self).multiple) ?? false
       self.pickingFile = (picker, invoke)
       presenter.present(picker, animated: true)
     }
@@ -287,7 +333,11 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   ) {
     if let file = pickingFile, file.picker === controller {
       pickingFile = nil
-      file.invoke.resolve(PickedFile(path: urls.first?.path))
+      if controller.allowsMultipleSelection {
+        file.invoke.resolve(PickedFiles(paths: urls.map(\.path)))
+      } else {
+        file.invoke.resolve(PickedFile(path: urls.first?.path))
+      }
       return
     }
     if let export = exporting {
@@ -330,7 +380,11 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
     if let file = pickingFile, file.picker === controller {
       pickingFile = nil
-      file.invoke.resolve(PickedFile(path: nil))
+      if controller.allowsMultipleSelection {
+        file.invoke.resolve(PickedFiles(paths: []))
+      } else {
+        file.invoke.resolve(PickedFile(path: nil))
+      }
       return
     }
     if let export = exporting {

@@ -10,8 +10,10 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
  */
 export const preview = !inTauri;
 
-/** The Windows development shell has real library IPC but no game runtime. */
-export const libraryOnly = inTauri && navigator.userAgent.includes("Windows");
+/** Windows delegates executable support to the native loader. */
+export function acceptsProgram(arch: string, windowsNative: boolean, single = false): boolean {
+  return windowsNative || arch === "x86" || (single && arch !== "x64");
+}
 
 export interface HostInfo {
   version: string;
@@ -19,6 +21,10 @@ export interface HostInfo {
   platform: string;
   /** A native game view is attached under the webview. */
   gameView: boolean;
+  windowsNative?: boolean;
+  nativeLaunch?: boolean;
+  saveSets?: boolean;
+  saveSync?: boolean;
   /** A Samsung device, whose Bluetooth S Pen can send air actions. */
   penAirActions?: boolean;
   pencilShortcuts?: boolean;

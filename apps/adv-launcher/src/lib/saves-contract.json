@@ -15,10 +15,12 @@
     ],
     "CandidateReason": [
       "auxProgram",
+      "gameWrite",
       "largeDirectory",
       "largeFile",
       "nonSaveDirectory",
       "overflowedDirectory",
+      "sessionChange",
       "staticProbe"
     ],
     "ImportMode": [
@@ -230,6 +232,7 @@
     ],
     "SaveProfileView": [
       "candidates",
+      "discovery",
       "gameId",
       "ignored",
       "locations",
@@ -271,10 +274,14 @@
     ],
     "TrackedCandidate": [
       "anchor",
+      "existingBytes",
+      "existingFiles",
+      "existingTruncated",
       "kind",
       "lastSeenAt",
       "path",
-      "reason"
+      "reason",
+      "resolvedPath"
     ],
     "TrackedRegistryKey": [
       "enabled",

@@ -16,6 +16,42 @@ fn read_glossary(path: &Path) -> Result<Glossary, String> {
     serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())
 }
 
+/// Player-initiated file handoff. Adapters never receive paths, credentials or dialogue.
+#[cfg(windows)]
+#[tauri::command]
+pub async fn export_vocabulary(
+    app: tauri::AppHandle,
+    text: String,
+    anki: bool,
+) -> Result<bool, String> {
+    let (extension, name) = if anki {
+        ("txt", "anki.txt")
+    } else {
+        ("json", "vocabulary.json")
+    };
+    let picker = app
+        .dialog()
+        .file()
+        .add_filter("Vocabulary", &[extension])
+        .set_file_name(name);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = picker.blocking_save_file() else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|e| e.to_string())?;
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        {
+            return Err("Unexpected file extension".into());
+        }
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn glossary_file(
     app: tauri::AppHandle,

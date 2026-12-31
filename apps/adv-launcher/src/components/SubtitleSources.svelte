@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { expand } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleReader } from "../lib/subtitle-reader.svelte";
   import { originalLang, type Cleanup } from "../lib/subtitles";
@@ -48,7 +49,7 @@
     </button>
   </div>
   {#if editing}
-    <form onsubmit={e => { e.preventDefault(); void reader.setCode(code.trim()); }}>
+    <form transition:expand onsubmit={e => { e.preventDefault(); void reader.setCode(code.trim()); }}>
       <label class="field input-wrap">
         <input aria-label="H-Code" placeholder={t("H-Code（可选）")} bind:value={code}
           autocapitalize="none" autocomplete="off" spellcheck="false" disabled={reader.busy} />

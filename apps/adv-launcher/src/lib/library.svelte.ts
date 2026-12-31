@@ -1,5 +1,8 @@
-import { inTauri, onHostEvent } from "./bridge";
+import { call, inTauri, onHostEvent } from "./bridge";
+import { androidStorage, permissionBlocked } from "./android-access.svelte";
+import { device } from "./device.svelte";
 import { forgetReplacedCover } from "./cover-upscale.svelte";
+import { network } from "./network.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
 import {
@@ -18,14 +21,18 @@ import {
   type LibraryGame,
   type PlayRecord,
 } from "./host";
-import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
+import { countPlayability, filterByPlayability, placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
 import { lastGame } from "./last-game.svelte";
 import { workFacts } from "./metadata";
 import { placeholderCover } from "./placeholder-cover";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
-import type { Game, LibraryFilter } from "./types";
+import type { Game, LibraryFilter, PlayabilityFilter } from "./types";
+
+export function isGamePlayable(game: Game): boolean {
+  return game.offline === null && !permissionBlocked(game);
+}
 
 export const LIBRARY_FILTERS = [
   { filter: "all", label: "全部游戏", short: "全部", icon: "grid" },
@@ -34,6 +41,27 @@ export const LIBRARY_FILTERS = [
   { filter: "unstarted", label: "未开始", short: "未开始", icon: "unstarted" },
 ] as const;
 
+export interface UnlinkedMatchInput {
+  gameId: string;
+  folder: string;
+  exe: string;
+  codepage: Codepage;
+}
+
+export interface UnlinkedMatch extends UnlinkedMatchInput {
+  gameTitle: string;
+  confidence: "fingerprint" | "metadata" | "title";
+}
+
+export function matchUnlinked(root: string, maxDepth = 3): Promise<UnlinkedMatch[]> {
+  return call("library_match_unlinked", { root, maxDepth }, []);
+}
+
+export async function applyUnlinkedMatches(matches: UnlinkedMatchInput[]): Promise<number> {
+  const count = await call("library_apply_unlinked_matches", { matches }, 0);
+  if (count) await library.refresh();
+  return count;
+}
 /** The page model of a library entry, including the linked work. */
 export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
   const facts = workFacts(g, prefs.sourceOrder);
@@ -149,6 +177,7 @@ class Library {
   /** Removed entries as the host returned them, for undo. */
   #removed: { entry: LibraryGame | null; game: Game; index: number } | null = null;
   loading = $state(inTauri);
+  refreshing = $state(false);
   #loaded = !inTauri;
   #seq = 0;
 
@@ -199,6 +228,20 @@ class Library {
     }
   }
 
+  async refreshAvailability(): Promise<void> {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    try {
+      await Promise.all([
+        this.refresh(),
+        inTauri && device.platform === "android" ? androidStorage.refresh().catch(() => {}) : Promise.resolve(),
+        inTauri && !device.windowsNative ? network.loadGames().catch(() => {}) : Promise.resolve(),
+      ]);
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
   /** The game to select when the library screen opens; reading it clears it. */
   takeFocus(): { id: string; afterPlay: boolean } | null {
     const next = this.focus;
@@ -223,7 +266,12 @@ class Library {
   }
 
   /** Drag previews already carry the visible order, including the current filter. */
-  visible(filter: LibraryFilter, query: string, preview: string[] | null): Game[] {
+  visible(
+    filter: LibraryFilter,
+    query: string,
+    preview: string[] | null,
+    playability: PlayabilityFilter = prefs.libraryPlayability,
+  ): Game[] {
     if (preview) {
       const result: Game[] = [];
       const games = this.#byId;
@@ -235,15 +283,20 @@ class Library {
     }
     const q = query.trim().toLowerCase();
     // Stable sorts retain library order for ties, even when filtered later.
-    if (!q && filter === "all") return this.#ordered;
+    if (!q && filter === "all" && playability === "all") return this.#ordered;
     const terms = q ? this.#terms : null;
     const recent = filter === "recent" ? this.#recentSet : null;
-    return this.#ordered.filter((g) => {
+    const base = this.#ordered.filter((g) => {
       if (recent && !recent.has(g)) return false;
       if (filter === "favorite" && !g.favorite) return false;
       if (filter === "unstarted" && g.lastPlayed !== null) return false;
       return !terms || terms.get(g)!.some((term) => term.includes(q));
     });
+    return filterByPlayability(base, playability, isGamePlayable);
+  }
+
+  playabilityCounts(filter: LibraryFilter, query = ""): { all: number; playable: number; unplayable: number } {
+    return countPlayability(this.visible(filter, query, null, "all"), isGamePlayable);
   }
 
   /**
@@ -477,21 +530,24 @@ class Library {
   /** The program the game runs and its code page. */
   async setRun(id: string, patch: { exe?: string; codepage?: Codepage }): Promise<void> {
     const game = this.get(id);
-    if (game) await this.#update(game, patch, () => Object.assign(game, patch));
+    if (!game) throw new Error("Missing game");
+    await this.#update(game, patch, () => Object.assign(game, patch), true);
   }
 
-  async #update(game: Game, patch: GamePatch, fake: () => void): Promise<void> {
+  async #update(game: Game, patch: GamePatch, fake: () => void, propagate = false): Promise<void> {
     if (!inTauri) {
       fake();
       return;
     }
     try {
       const updated = await libraryUpdate(game.id, patch);
+      if (!updated && propagate) throw new Error("Missing game");
       if (updated) {
         // The list carries offline state; an update reply does not.
         this.put({ ...updated, offline: game.offline });
       }
     } catch (error) {
+      if (propagate) throw error;
       console.error("library_update failed", error);
     }
   }

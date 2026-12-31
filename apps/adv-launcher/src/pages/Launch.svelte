@@ -9,6 +9,7 @@
   import { dissolve } from "../lib/cover-flight";
   import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
   import { resolvedCoverUrl } from "../lib/cover-upscale.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { textLang } from "../lib/text-lang";
@@ -48,7 +49,15 @@
 
       {#if flow.view === "prepare"}
         <div class="state fade">
-          <div class="msg">{t("正在启动")}</div>
+          {#if flow.syncedNotice !== null}
+            {@const syncText = flow.syncedNotice ? t("已载入来自「{0}」的同步存档", flow.syncedNotice) : t("已载入同步存档")}
+            <div class="sync-notice" role="status" aria-live="polite" title={syncText}>
+              <span class="sync-dot" aria-hidden="true"></span>
+              <span class="sync-text">{syncText}</span>
+            </div>
+          {:else}
+            <div class="msg">{t("正在启动")}</div>
+          {/if}
           <div class="track" role="progressbar" aria-label={t("正在启动")} style="margin-top: 32px"><span class="fill"></span></div>
           <div style="margin-top: 36px"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
         </div>
@@ -65,6 +74,10 @@
             onResolveCompat={(res) => flow.resolveSyncCompat(res)}
             onCancel={() => nav.back()}
           />
+          {#if cloudSync.enabled}
+            <button class="btn quiet" disabled={flow.recovering}
+              onclick={() => nav.replace({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档（解密导出 ZIP）…")}</button>
+          {/if}
         </div>
       {:else}
         <div class="state fade">
@@ -133,11 +146,46 @@
     display: flex;
     flex-direction: column;
     align-items: center;
+    max-width: 100%;
   }
   .msg {
     margin-top: 10px;
     font-size: 14px;
     color: var(--fg2);
+  }
+  .sync-notice {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--inline-gap);
+    max-width: min(28rem, calc(100vw - 48px));
+    box-sizing: border-box;
+    margin-top: 10px;
+    padding: var(--label-gap) var(--action-padding);
+    border-radius: calc(var(--control-height) / 2);
+    background: var(--pop);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.05);
+    font-size: var(--text-caption);
+    line-height: 1.4;
+    text-align: start;
+  }
+  .sync-dot {
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .sync-text {
+    min-width: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-clamp: 2;
+    overflow-wrap: anywhere;
   }
   .why {
     margin-top: 20px;
@@ -154,21 +202,27 @@
     justify-content: center;
     margin-top: 36px;
   }
-  /* The launch board's buttons are 40px tall. */
+  /* The launch board's buttons use shared pill tokens and wrap cleanly across locales. */
   .btn {
     box-sizing: border-box;
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    height: 40px;
-    border-radius: 20px;
-    font-size: 14px;
-    white-space: nowrap;
+    justify-content: center;
+    min-height: var(--action-height);
+    height: auto;
+    padding: 6px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-lead);
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
+    max-width: 100%;
   }
   .btn.primary {
-    padding: 0 22px;
+    padding-inline: 22px;
   }
   .btn.quiet {
-    padding: 0 16px;
+    padding-inline: 16px;
   }
   .track {
     width: 240px;

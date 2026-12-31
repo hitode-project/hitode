@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayWinPath } from "../lib/display-path";
   import FontOptions from "./FontOptions.svelte";
   import GameFontFiles from "./GameFontFiles.svelte";
   import GameFontMap from "./GameFontMap.svelte";
@@ -8,7 +9,7 @@
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import { libraryOnly, preview } from "../lib/bridge";
+  import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import SettingsDisclosure from "./SettingsDisclosure.svelte";
   import { pictureSummary } from "../lib/upscaling.svelte";
@@ -87,24 +88,41 @@
             </label>
           </div>
           {#if !game.setup}<GameLaunchOptions {form} />{/if}
-          <div class="row">
-            <span class="t" style="display: flex; flex-direction: column; gap: 3px">
-              <span>{t("编码")}</span>
-              <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
-            </span>
-            <SettingsSeg
-              variant="sheet"
-              label={t("编码")}
-              value={String(game.codepage)}
-              onpick={(v) => form.setCodepage(Number(v) as Codepage)}
-              options={[
-                { value: "932", label: t("日文") },
-                { value: "936", label: t("简体中文") },
-                { value: "950", label: t("繁体中文") },
-              ]}
-            />
-          </div>
-          {#if !libraryOnly}
+          {#if form.toolState.canSetEncoding}
+            <div class="row">
+              <span class="t" style="display: flex; flex-direction: column; gap: 3px">
+                <span>{t("编码")}</span>
+                <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
+              </span>
+              <SettingsSeg
+                variant="sheet"
+                label={t("编码")}
+                value={String(game.codepage)}
+                onpick={(v) => form.setCodepage(Number(v) as Codepage)}
+                options={[
+                  { value: "932", label: t("日文") },
+                  { value: "936", label: t("简体中文") },
+                  { value: "950", label: t("繁体中文") },
+                ]}
+              />
+            </div>
+          {:else if form.toolState.settings}
+            <div class="row">
+              <span class="t">{t("编码")}</span>
+              <button class="quiet" disabled={form.toolState.busy} onclick={() => form.toolState.chooseLocale()}>
+                {t("配置 Locale Emulator…")}
+              </button>
+            </div>
+          {/if}
+          {#if device.windowsNative && !game.setup}
+            <div class="row">
+              <span class="t">{t("跨设备游玩")}</span>
+              <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { shareGame: game.id })}>
+                {t("发送到已配对设备")}
+              </button>
+            </div>
+          {/if}
+          {#if device.saveSets}
             <div class="row">
               <span class="t">{t("存档")}</span>
               <button class="quiet" style="margin-right: var(--outdent)" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
@@ -129,6 +147,8 @@
                 {t("添加光盘镜像…")}
               </button>
             </div>
+          {/if}
+          {#if device.canLaunch || preview}
             <div class="row">
               <span class="t">{t("运行其他文件")}</span>
               {#if form.otherRunHint}
@@ -138,6 +158,8 @@
                 {t("打开…")}
               </button>
             </div>
+          {/if}
+          {#if device.gameView || preview}
             <div class="row">
               <span class="t">{t("高级设置")}</span>
               {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}
@@ -151,6 +173,7 @@
 
         {#if !game.setup}<GameSubtitles {form} />{/if}
 
+        {#if device.embedded}
         <section class="sec" aria-labelledby="gs-view">
           <h2 id="gs-view">{t("画面")}</h2>
           {#if device.gameView || preview}
@@ -236,9 +259,10 @@
             {/if}
           </SettingsDisclosure>
         </section>
+        {/if}
       </div>
 
-      {#if device.gameView || libraryOnly || preview}
+      {#if device.gameView || preview}
         <div class="section-stack">
           <section class="sec" aria-labelledby="gs-font">
             <h2 id="gs-font">{t("字体")}</h2>
@@ -313,7 +337,7 @@
               <span>{t("打开 C 盘")}</span>
             </button>
           {/if}
-          <button class="quiet" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
+          <button class="quiet" title={displayWinPath(game.path)} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
             <Icon name="folder" size={15} />
             <span>{t(canRevealGame() ? revealLabel() : "打开所在文件夹")}</span>
           </button>
@@ -322,7 +346,7 @@
     </div>
 
     <div class="foot">
-      {#if device.gameView || libraryOnly || preview}
+      {#if device.gameView || preview}
         <button class="quiet" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
       {/if}
       <div style="flex: 1"></div>
@@ -549,7 +573,7 @@
   /* The board's quiet button: a pill with an icon gap and a dimmed disabled state. */
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
+    min-height: var(--action-height);
     padding: 0 var(--action-padding);
     display: flex;
     align-items: center;

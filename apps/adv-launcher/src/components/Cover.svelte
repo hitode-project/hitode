@@ -273,7 +273,7 @@
   style:--cover-hue={baseUrl ? hue : placeholderHue(game.cover)}
   style:--ratio={hero ? ratio : undefined}
   class:gone={prefs.dimOfflineCards && game.offline === "missing"}
-  class:unplugged={prefs.dimOfflineCards && game.offline === "disk"}
+  class:unplugged={prefs.dimOfflineCards && (game.offline === "disk" || game.offline === "unlinked")}
   {style}
 >
   <div

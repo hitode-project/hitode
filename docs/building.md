@@ -34,8 +34,27 @@ Use a native build to test input routing and composition.
 
 Run `python3 tools/dev.py doctor desktop` to check your setup.
 On Windows x64, install Rust MSVC, Visual Studio C++ build tools, CMake, LLVM
-and WebView2. The Windows launcher supports library development only. Cleaning
-the target directory deletes its `hitode-dev` profile.
+and WebView2. Windows runs registered x86 and x64 programs natively without
+Wine, the guest runtime or FFmpeg. Debug builds store their library, WebView2
+profile and caches under `hitode-dev` beside the executable; release builds use
+the per-user application data directory. From the repository root, run
+`pnpm --dir apps/adv-launcher build` followed by
+`cargo build --locked -p adv-launcher --bin adv-launcher --release --features tauri/custom-protocol`
+to embed the frontend in the executable.
+
+The NSIS installer offers current-user and all-users installations. In the
+default Program Files directory, the all-users install registers the
+`HitodeSaveObserver` service under LocalService to run the same image without a
+webview and open ETW sessions on local launcher requests. Per-user and portable
+installs still collect directory observations and offer one-time temporary ETW
+consent per launcher process.
+
+For Windows integration checks, run:
+
+- `cargo test -p adv-launcher --lib live_etw_observes -- --ignored` (from an account allowed to start ETW sessions)
+- `cargo test -p adv-launcher --lib twenty_thousand_small_files -- --ignored` (large paired library catalog)
+- `Read-Host 'Local test share name' | cargo test --locked -p adv-launcher --lib windows_share_round_trip_and_concurrent_replacement -- --ignored --nocapture` (writable local SMB share)
+- `cargo test --locked -p adv-launcher --lib windows_to_android_over_usb -- --ignored --nocapture` (paired Windows-to-Android handoff over ADB reverse after pushing the Android test binary to `/data/local/tmp/hitode-lan/receiver-tests`)
 
 ### Installable apps
 
@@ -271,6 +290,48 @@ character tables, license, `upstream_revision` and modification notice.
 Include the GPLv3 license, attribution and adapter sources in
 `share/hitode/licenses/LunaHook/`. Publish the distribution with its
 LunaTranslator source archive and update [the Wine pin](../tools/release/wine.json).
+
+## NAS save repository
+
+Use the [Compose project](../tools/nas/compose.yaml) on a Linux NAS with
+Docker Compose, an amd64 or arm64 CPU and a persistent local filesystem
+supporting file locks and extended attributes. It runs VersityGW on a
+single volume. Run one writer service per volume.
+
+1. Prepare a PEM certificate chain and its private key outside the checkout.
+   Use a hostname covered by the certificate and trusted by each client.
+   Set `HITODE_NAS_CERT` and `HITODE_NAS_KEY` to their absolute file paths.
+2. Generate a separate secret outside the checkout with
+   `(umask 077 && openssl rand -hex 32 > player.secret)` in a new private
+   directory. Set `HITODE_NAS_SECRET` to the absolute path of this file.
+3. Set `HITODE_NAS_BIND` to the NAS's private IPv4 address for LAN access.
+   The default exposes the service only on the NAS loopback interface.
+   Run `docker compose -f tools/nas/compose.yaml up -d --build` from the
+   checkout. Use [the S3 settings](configuration.md#saves-and-sync)
+   on the clients.
+
+For a new repository, run the [Python 3 helper](../tools/nas/export_bundle.py)
+once on the host in a private terminal. It reads the same secret file
+(or use `--secret-file`) and generates a random repository passphrase.
+For an existing repository, add `--passphrase` to enter its passphrase privately.
+
+```sh
+python3 tools/nas/export_bundle.py --endpoint https://nas.local:7443
+```
+
+Import the same link on each device in **Saves & sync**. The link contains
+both secrets in plaintext. Keep a private backup, avoid logs and online QR
+tools, and use a local pipe to `qrencode -t UTF8` for a terminal QR code.
+
+The player account can list the bucket and read and write objects. It cannot
+delete objects or change bucket policy. Protect the account like a write key.
+Back up the entire `saves` volume while the service is stopped. Keep the
+secrets separately. `docker compose down -v` removes the volume.
+
+For a disposable gateway test, use a certificate covering `127.0.0.1` and
+listen on loopback port 7443. On Windows, pipe the test secret on the first
+line followed by the test CA in PEM to
+`cargo test --locked -p adv-launcher --lib nas_conditional_writes_and_encrypted_relay -- --ignored --nocapture`.
 
 ## Local output
 

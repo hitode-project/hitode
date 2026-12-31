@@ -1,3 +1,4 @@
+import { globalTables } from "./glossary";
 import { call, commandQueue, invokeHost, subscribeHost } from "./bridge";
 import { locale, t } from "./i18n.svelte";
 import type { Surroundings } from "./subtitles";
@@ -22,6 +23,12 @@ export function translationTarget(name: string) {
   const color = lang.startsWith("zh") ? "zh" : lang.startsWith("en") ? "en" : "target:" + id;
   return { id, label: known?.label ?? name, lang, color };
 }
+/** Include custom targets received from other devices. */
+export function glossaryTargets(selected: string, local?: Record<string, Vocabulary>) {
+  const global = Object.keys(globalTables()).filter(key => key.startsWith("lang:")).map(key => key.slice(5));
+  return [...new Set([...languages.map(language => language.id), selected, ...global, ...Object.keys(local ?? {})])];
+}
+
 export type TranslationTarget = ReturnType<typeof translationTarget>;
 
 export interface TranslationConfig {

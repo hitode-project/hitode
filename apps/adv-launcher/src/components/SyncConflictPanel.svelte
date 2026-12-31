@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { formatSaveTime, formatSetName } from "../lib/saves.svelte";
   import type {
@@ -90,27 +91,30 @@
       {/if}
     </p>
 
-    {#snippet row(revId: string | null, name: string, updatedAt: number)}
+    {#snippet row(revId: string | null, name: string, branch: { updatedAt: number; fileCount?: number; totalBytes?: number })}
+      {@const details = [formatSaveTime(branch.updatedAt),
+        branch.fileCount == null ? "" : t("{0} 个文件", branch.fileCount),
+        branch.totalBytes == null ? "" : storageSize(branch.totalBytes)].filter(Boolean).join(" · ")}
       {#if many}
         <label class="branch pick">
           <input type="radio" name="save-side" checked={picked === revId} disabled={busy} onchange={() => (picked = revId)} />
           <span class="b-name">{name}</span>
-          <span class="b-time">{formatSaveTime(updatedAt)}</span>
+          <span class="b-time">{details}</span>
         </label>
       {:else}
         <div class="branch">
           <span class="b-name">{name}</span>
-          <span class="b-time">{formatSaveTime(updatedAt)}</span>
+          <span class="b-time">{details}</span>
         </div>
       {/if}
     {/snippet}
 
     <div class="branches" role={many ? "radiogroup" : undefined} aria-label={many ? t("存档") : undefined}>
       {#if conflict.local}
-        {@render row(null, t("本机存档"), conflict.local.updatedAt)}
+        {@render row(null, t("本机存档"), conflict.local)}
       {/if}
       {#each conflict.remoteBranches as branch (branch.revId)}
-        {@render row(branch.revId, t("{0} 的存档", branchName(branch)), branch.updatedAt)}
+        {@render row(branch.revId, t("{0} 的存档", branchName(branch)), branch)}
       {/each}
     </div>
 
@@ -213,7 +217,7 @@
       {t("{0} 上的主程序版本与本机不同", compat.remoteDeviceName)}
     </div>
     <p class="desc">
-      {t("不同版本的存档格式可能不兼容。建议将远端存档另存为独立存档集，以免覆盖本机进度。")}
+      {compat.isActive ? t("直接同步前会备份本机存档。") : t("此存档集未启用。")}
     </p>
     {#if error}
       <div class="err">{error}</div>
@@ -221,6 +225,13 @@
     <div class="acts">
       <button
         class="btn primary"
+        disabled={busy}
+        onclick={() => onResolveCompat?.({ choice: "acceptIntoSet" })}
+      >
+        {forLaunch ? t("直接同步并启动") : compat.isActive ? t("直接同步到当前存档集") : t("同步到对应存档集")}
+      </button>
+      <button
+        class="btn quiet"
         disabled={busy}
         onclick={() => onResolveCompat?.({ choice: "forkRemote" })}
       >
@@ -271,7 +282,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 4px 12px;
     padding: 8px 0;
     border-bottom: 1px solid var(--line);
     font-size: 13px;
@@ -290,14 +302,15 @@
     min-height: 44px;
   }
   .b-name {
-    flex: 1;
+    flex: 1 1 9rem;
     min-width: 0;
     overflow-wrap: anywhere;
     font-weight: 500;
     color: var(--fg);
   }
   .b-time {
-    flex: none;
+    text-align: end;
+    overflow-wrap: anywhere;
     font-size: 12px;
     color: var(--fg3);
     font-variant-numeric: tabular-nums;
@@ -324,18 +337,20 @@
   .btn {
     box-sizing: border-box;
     max-width: 100%;
-    min-height: 34px;
-    padding: 4px 14px;
-    border-radius: 17px;
-    font-size: 13px;
+    min-height: var(--action-height);
+    padding: 5px var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
+    line-height: 1.25;
+    text-align: center;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     overflow-wrap: anywhere;
   }
   :global(:root[data-device="phone"]) .btn {
-    min-height: 44px;
-    border-radius: 22px;
-    font-size: 14px;
+    min-height: var(--action-height-lg);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-lead);
   }
 </style>

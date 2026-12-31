@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 pub const PACKAGE_MANIFEST_NAME: &str = "hitode-save.json";
 pub const PACKAGE_VERSION: u32 = 1;
 
-const MAX_ZIP_ENTRIES: usize = 4096;
+pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
 const MAX_ZIP_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const LARGE_IMPORT_WARN_BYTES: u64 = 100 * 1024 * 1024;
 
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -28,7 +28,46 @@ pub fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
     adv_shell::decode_codepage_text(bytes, codepage)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+/// Match the Wine reader's BOM and UTF-8 precedence before falling back to
+/// Windows' own legacy filename and REGEDIT4 codecs.
+#[cfg(windows)]
+pub fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    if let [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] = bytes {
+        let decode = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let units: Vec<_> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(decode)
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    if let Ok(len) = i32::try_from(bytes.len()) {
+        let mut units = vec![0u16; bytes.len()];
+        // SAFETY: both buffers are live for len input bytes and len output units.
+        let written = unsafe {
+            MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, units.as_mut_ptr(), len)
+        };
+        if written > 0 {
+            return String::from_utf16_lossy(&units[..written as usize]);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
 pub fn decode_codepage(bytes: &[u8], _codepage: u32) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -659,7 +698,15 @@ fn escape_reg_str(input: &str) -> String {
 fn format_reg_value(kind: u32, data: &[u8]) -> String {
     use std::fmt::Write as _;
     match kind {
-        1 => {
+        // A multiline string must remain one value in the .reg file.
+        // Use the lossless hex(1) form below for line breaks or odd lengths.
+        1 if data.len().is_multiple_of(2)
+            && !data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|u| matches!(u, [10 | 13, 0])) =>
+        {
             // REG_SZ (UTF-16LE with optional trailing NUL)
             let units: Vec<u16> = data
                 .as_chunks::<2>()
@@ -1491,6 +1538,12 @@ fn resolve_package_group_target(
     }) {
         return Ok((exact.anchor, exact.path.clone(), exact.kind));
     }
+    // A native package must pass validation at its own mapped location.
+    // Guessing a different folder could bypass a local ignore rule.
+    #[cfg(windows)]
+    if crate::saves::windows::native(ctx.drive_c) {
+        return Ok((group.hint.anchor, clean_hint, group.hint.kind));
+    }
     // 2. Cross-edition redirect detection (e.g. JP UserProfile -> CN GameDir/savedata).
     let enabled_dirs: Vec<_> = ctx
         .profile
@@ -2013,7 +2066,7 @@ mod tests {
 
         let entries = read_zip(&zip, 932).unwrap();
         assert_eq!(entries.len(), 1);
-        #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         assert_eq!(entries[0].path, "セーブ/slot01.dat");
 
         // Traversal entry MUST be rejected.

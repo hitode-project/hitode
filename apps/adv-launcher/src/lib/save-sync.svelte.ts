@@ -1,11 +1,25 @@
+import { displayWinPath } from "./display-path";
+import type { Prefs } from "./prefs.svelte";
+import type { GameValues } from "./fake-settings";
+import type { Codepage } from "./host";
+import { device } from "./device.svelte";
+import { pairedComputers } from "./sharing";
+import { collectSaveSources } from "./save-sync-pass";
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
 import { library } from "./library.svelte";
-import { mergeSubtitleSync, prepareSubtitleSync, type SharedSubtitles } from "./fake-settings";
+import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig, type RepositoryKind } from "./repository";
+import { mergeSubtitleSync, prepareSubtitleSync } from "./fake-settings";
+import type { SharedSubtitles } from "./subtitle-sync";
 import { t } from "./i18n.svelte";
-import type { LaunchFingerprint } from "./saves.svelte";
+import type { ExportOutcome, LaunchFingerprint } from "./saves.svelte";
 import {
+  aggregateHealth,
+  RequestSequence,
+  cloudPrefetchDelay,
+  type RepositoryProbe,
   classifyCloudErrorText,
   cloudAttentionTone,
+  choiceDelivered,
   hasRetryablePending,
   isCloudReportConfirmed,
   LAN_HEARTBEAT_INTERVAL_MS,
@@ -25,7 +39,7 @@ import {
   type PendingCloudReason,
 } from "./save-sync-health";
 
-export { hasRetryablePending, isCloudReportConfirmed };
+export { hasRetryablePending, isCloudReportConfirmed, sameCloudBackendIdentity, type CloudBackendConfig };
 
 async function call<T>(command: string, args: Record<string, unknown>, fallback: T): Promise<T> {
   try {
@@ -80,6 +94,7 @@ export type LanStatusView = {
   port: number | null;
   addresses: string[];
   peers: TrustedPeer[];
+  hubPeers: string[];
   pairing: PairingSessionView | null;
 };
 
@@ -93,6 +108,8 @@ export type DiscoveredPeer = {
 };
 
 export type GameSyncInfoView = {
+  syncedIn?: boolean;
+  fromDeviceName?: string | null;
   gameId: string;
   workKey: string | null;
   workKeyOverride: string | null;
@@ -100,30 +117,13 @@ export type GameSyncInfoView = {
   pairedPeerCount: number;
   hasPendingInbox: boolean;
   cloudEnabled: boolean;
-  cloudBackendKind: "none" | "webdav" | "s3";
+  cloudBackendKind: "none" | "webdav" | "s3" | "hub" | "directory" | "smb";
   cloudAutoSyncOnLaunch: boolean;
 };
 
-export type CloudBackendConfig =
-  | { kind: "none" }
-  | {
-      kind: "webDav";
-      url: string;
-      username: string;
-      allowInsecureHttp?: boolean;
-    }
-  | {
-      kind: "s3";
-      endpoint: string;
-      region: string;
-      bucket: string;
-      prefix?: string;
-      accessKeyId: string;
-      forcePathStyle?: boolean;
-      allowInsecureHttp?: boolean;
-    };
-
 export type CloudStatusView = {
+  error?: string | null;
+  paused: boolean;
   enabled: boolean;
   backend: CloudBackendConfig;
   encrypt: boolean;
@@ -146,6 +146,7 @@ export type CloudConfigureInput = {
   webdavPassword?: string | null;
   s3SecretAccessKey?: string | null;
   passphrase?: string | null;
+  reusePassphraseFrom?: string | null;
   clearPassphrase?: boolean;
 };
 
@@ -156,18 +157,33 @@ export type CloudTestResult = {
   deviceCount: number;
 };
 
+export type CloudBatchSyncReport = {
+  attempted: number;
+  uploaded: number;
+  pulled: number;
+  upToDate: number;
+  conflicts: number;
+  failed: number;
+  remaining: PendingCloudEntry[];
+  health: CloudProbeView;
+};
+
 export type SyncSource = "lan" | "cloud";
 
 export type ConflictKind = "localVsRemote" | "remoteDivergence";
 export type ConflictSide = "local" | "remote";
 
 export type ConflictLocalBranch = {
+  fileCount?: number;
+  totalBytes?: number;
   revId: string;
   updatedAt: number;
   contentDigest: string;
 };
 
 export type ConflictRemoteBranch = {
+  fileCount?: number;
+  totalBytes?: number;
   revId: string;
   deviceId: string;
   deviceName: string;
@@ -186,6 +202,7 @@ export type SyncConflict = {
   local?: ConflictLocalBranch | null;
   expectedLocalHeadRev?: string | null;
   remoteBranches: ConflictRemoteBranch[];
+  observedHeads?: string;
   commonAncestorRev?: string | null;
 };
 
@@ -211,11 +228,13 @@ export type ConflictResolutionResult = {
 };
 
 export type CompatMismatch = {
+  isActive: boolean;
   workKey: string;
   gameId: string;
   localSetId: string;
   syncSetId: string;
   remoteRevId: string;
+  remoteDigest?: string;
   remoteDeviceName: string;
   remoteDeviceId?: string;
   localCompat?: LaunchFingerprint | null;
@@ -266,28 +285,22 @@ export type LanSyncSummary = {
   syncedPeers: string[];
   unreachablePeers: string[];
   appliedFromInbox: boolean;
+  incompleteConflict?: boolean;
 };
 
-/** Extracts the first conflict from a sync report, if any. */
-export function firstSyncConflict(report: GameSyncReport): SyncConflict | null {
-  for (const outcome of report.outcomes) {
-    if (outcome.action === "conflict") {
-      const { action: _action, ...rest } = outcome;
-      return rest;
+export async function syncGameSources(
+  gameId: string, info: GameSyncInfoView, quick: boolean, active: () => boolean,
+) {
+  const pass = await collectSaveSources(info, quick, active,
+    () => syncGameLan(gameId, quick), () => syncGameCloud(gameId, quick));
+  if (active()) {
+    if (pass.cloudError) cloudSync.markError(pass.cloudError);
+    else if (pass.cloud) {
+      if (!pass.choice && isCloudReportConfirmed(pass.cloud)) cloudSync.markSynced(gameId);
+      else void cloudSync.refreshPending();
     }
   }
-  return null;
-}
-
-/** Extracts the first executable compatibility mismatch from a sync report, if any. */
-export function firstCompatMismatch(report: GameSyncReport): CompatMismatch | null {
-  for (const outcome of report.outcomes) {
-    if (outcome.action === "compatForkRequired") {
-      const { action: _action, ...rest } = outcome;
-      return rest;
-    }
-  }
-  return null;
+  return pass;
 }
 
 export function formatPlatform(platform: string): string {
@@ -320,6 +333,7 @@ let mockStatus: LanStatusView = {
   listening: true,
   port: 54821,
   addresses: ["192.168.1.12:54821"],
+  hubPeers: [],
   peers: [
     {
       deviceId: "dev_preview_ios",
@@ -340,6 +354,7 @@ let mockWorkKeyOverrides: Record<string, string> = {};
 const previewWorkKey = (gameId: string) => mockWorkKeyOverrides[gameId] ?? "preview:" + gameId;
 let mockSyncCount = 0;
 let mockCloudStatus: CloudStatusView = {
+  paused: false,
   enabled: false,
   backend: { kind: "none" },
   encrypt: true,
@@ -406,6 +421,7 @@ function cloneStatus(): LanStatusView {
   return {
     ...mockStatus,
     addresses: [...mockStatus.addresses],
+    hubPeers: [...mockStatus.hubPeers],
     peers: mockStatus.peers.map((p) => ({ ...p })),
     pairing: mockStatus.pairing
       ? { ...mockStatus.pairing, addresses: [...mockStatus.pairing.addresses] }
@@ -469,6 +485,15 @@ export async function stopLanPairing(): Promise<void> {
   await call<void>("save_sync_lan_stop_pairing", {}, undefined);
 }
 
+type QrScanResult = { status: "scanned"; uri: string } | { status: "denied" | "cancelled" | "unavailable" };
+
+export function scanPairingQr(): Promise<QrScanResult> {
+  return callHost<QrScanResult>("save_sync_scan_pairing_qr", {}, { status: "unavailable" });
+}
+
+// Keep credentials out of navigation history and the URL.
+export const incomingPairing = $state<{ uri: string | null }>({ uri: null });
+
 export async function pairLanPeer(address: string, code: string): Promise<TrustedPeer> {
   if (!inTauri) {
     const clean = address.trim();
@@ -497,10 +522,20 @@ export async function pairLanPeer(address: string, code: string): Promise<Truste
 export async function removeLanPeer(deviceId: string): Promise<void> {
   if (!inTauri) {
     mockStatus.peers = mockStatus.peers.filter((p) => p.deviceId !== deviceId);
+    mockStatus.hubPeers = mockStatus.hubPeers.filter((id) => id !== deviceId);
     mockStatus.listening = mockStatus.enabled;
     return;
   }
   await call<void>("save_sync_lan_remove_peer", { deviceId }, undefined);
+}
+
+export async function setHubAccess(deviceId: string, enabled: boolean): Promise<void> {
+  if (!inTauri) {
+    mockStatus.hubPeers = mockStatus.hubPeers.filter((id) => id !== deviceId);
+    if (enabled) mockStatus.hubPeers.push(deviceId);
+    return;
+  }
+  await call<void>("save_sync_set_hub_access", { deviceId, enabled }, undefined);
 }
 
 export async function discoverLanPeers(timeoutMs = 1200): Promise<DiscoveredPeer[]> {
@@ -527,15 +562,22 @@ export async function discoverLanPeers(timeoutMs = 1200): Promise<DiscoveredPeer
   return call<DiscoveredPeer[]>("save_sync_lan_discover", { timeoutMs }, []);
 }
 
-export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView> {
+export function saveSetupProblem(error: unknown): string | null {
+  const code = String(error);
+  if (code.includes("save_location_unavailable")) {
+    return t("此电脑无法写入同步存档。请检查存档位置或导出 ZIP。");
+  }
+  if (code.includes("save_variant_mismatch")) {
+    return t("程序版本已更改。请新建并切换存档集，或确认兼容后绑定当前启动项。");
+  }
+  return null;
+}
+
+export async function getGameSyncInfo(gameId: string, launchSetId?: string): Promise<GameSyncInfoView> {
   if (!inTauri) {
     const override = mockWorkKeyOverrides[gameId] ?? null;
-    const cloudBackendKind =
-      mockCloudStatus.backend.kind === "webDav"
-        ? "webdav"
-        : mockCloudStatus.backend.kind === "s3"
-          ? "s3"
-          : "none";
+    const kind = mockCloudStatus.backend.kind;
+    const cloudBackendKind = kind === "webDav" ? "webdav" : kind;
     return {
       gameId,
       workKey: previewWorkKey(gameId),
@@ -543,12 +585,13 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
       lanEnabled: mockStatus.enabled,
       pairedPeerCount: mockStatus.peers.length,
       hasPendingInbox: false,
-      cloudEnabled: mockCloudStatus.enabled,
+      cloudEnabled: mockCloudStatus.enabled && (!mockCloudStatus.paused ||
+        mockRepositories.some(({ status }) => status.enabled && !status.paused)),
       cloudBackendKind,
       cloudAutoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
     };
   }
-  return call<GameSyncInfoView>("save_sync_game_info", { gameId }, {
+  return call<GameSyncInfoView>("save_sync_game_info", { gameId, launchSetId }, {
     gameId,
     workKey: null,
     workKeyOverride: null,
@@ -698,32 +741,85 @@ export async function resolveSyncCompat(
 }
 
 // ---------------------------------------------------------------------------
-// Cloud Sync API wrappers (WebDAV / S3 + default-on E2EE)
+// Repository configuration and connection checks
 // ---------------------------------------------------------------------------
 
-export function sameCloudBackendIdentity(
-  a: CloudBackendConfig | undefined,
-  b: CloudBackendConfig | undefined,
-): boolean {
-  if (!a || !b || a.kind !== b.kind) return false;
-  if (a.kind === "none" && b.kind === "none") return true;
-  if (a.kind === "webDav" && b.kind === "webDav") {
-    return (
-      a.url.trim().replace(/\/+$/, "") === b.url.trim().replace(/\/+$/, "") &&
-      a.username.trim() === b.username.trim()
-    );
+export type AdditionalRepository = { id: string; status: CloudStatusView; error?: string | null };
+
+let mockRepositories: AdditionalRepository[] = [];
+const mockSecrets = new Map<string, typeof mockCloudSecrets>();
+
+export async function listRepositories(): Promise<AdditionalRepository[]> {
+  return call("save_sync_repositories", {}, mockRepositories);
+}
+
+export type PassphraseSource = { slot: string; label: string };
+
+function mockPassphrase(input: CloudConfigureInput) {
+  const slot = input.reusePassphraseFrom;
+  if (!slot) return input.passphrase;
+  const value = (slot === "primary" ? mockCloudSecrets : mockSecrets.get(slot))?.passphrase;
+  if (!value) throw new Error(t("此位置没有已保存的口令。"));
+  return value;
+}
+
+export async function configureRepository(
+  id: string | null,
+  input: CloudConfigureInput,
+): Promise<AdditionalRepository[]> {
+  if (!inTauri) {
+    const previous = mockRepositories.find((entry) => entry.id === id)?.status;
+    if (!mockCloudStatus.enabled || (id !== null && !previous) ||
+        (previous && !sameCloudBackendIdentity(previous.backend, input.backend)) ||
+        sameCloudBackendIdentity(mockCloudStatus.backend, input.backend) ||
+        mockRepositories.some((entry) => entry.id !== id && sameCloudBackendIdentity(entry.status.backend, input.backend))) {
+      throw new Error(t("请选择其他同步位置。"));
+    }
+    const status: CloudStatusView = {
+      ...mockCloudStatus, paused: previous?.paused ?? false, backend: { ...input.backend }, encrypt: input.encrypt,
+      hasPassword: !!(input.webdavPassword || previous?.hasPassword),
+      hasSecretKey: !!(input.s3SecretAccessKey || previous?.hasSecretKey),
+      hasPassphrase: input.encrypt && !!(mockPassphrase(input) || previous?.hasPassphrase),
+      knownRepoId: previous?.knownRepoId ?? null,
+      lastSyncedAt: previous?.lastSyncedAt ?? null,
+    };
+    const key = id ?? crypto.randomUUID();
+    const old = mockSecrets.get(key);
+    mockSecrets.set(key, {
+      webdavPassword: input.webdavPassword || old?.webdavPassword || "",
+      s3SecretAccessKey: input.s3SecretAccessKey || old?.s3SecretAccessKey || "",
+      passphrase: input.encrypt ? mockPassphrase(input) || old?.passphrase || "" : "",
+    });
+    mockRepositories = id === null
+      ? [...mockRepositories, { id: key, status }]
+      : mockRepositories.map((entry) => entry.id === id ? { id, status } : entry);
+    return mockRepositories;
   }
-  if (a.kind === "s3" && b.kind === "s3") {
-    return (
-      a.endpoint.trim().replace(/\/+$/, "") === b.endpoint.trim().replace(/\/+$/, "") &&
-      (a.region.trim() || "auto") === (b.region.trim() || "auto") &&
-      a.bucket.trim() === b.bucket.trim() &&
-      (a.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") ===
-        (b.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") &&
-      a.accessKeyId.trim() === b.accessKeyId.trim()
-    );
+  return call("save_sync_repository_configure", { id, input }, []);
+}
+
+export async function setRepositoryPaused(id: string | null, paused: boolean): Promise<void> {
+  if (!inTauri) {
+    const status = id === null ? mockCloudStatus : mockRepositories.find(r => r.id === id)?.status;
+    if (status) status.paused = paused;
+    return;
   }
-  return false;
+  return call<void>("save_sync_repository_set_paused", { id, paused }, undefined);
+}
+
+export async function removeRepository(id: string): Promise<AdditionalRepository[]> {
+  if (!inTauri) {
+    mockSecrets.delete(id);
+    mockRepositories = mockRepositories.filter((entry) => entry.id !== id);
+  }
+  return call("save_sync_repository_remove", { id }, mockRepositories);
+}
+
+export async function testRepository(id: string | null, input: CloudConfigureInput | null): Promise<CloudTestResult> {
+  if (!inTauri) return testCloudConnection(input);
+  return call("save_sync_repository_test", { id, input }, {
+    ok: false, repoExisted: false, repoEncrypted: false, deviceCount: 0,
+  });
 }
 
 export async function getCloudStatus(): Promise<CloudStatusView> {
@@ -735,7 +831,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
   if (!inTauri) {
     const same = sameCloudBackendIdentity(mockCloudStatus.backend, config.backend);
     const nextPw =
-      config.backend.kind === "webDav"
+      config.backend.kind === "webDav" || config.backend.kind === "smb"
         ? (config.webdavPassword?.trim() || (same ? mockCloudSecrets.webdavPassword : ""))
         : "";
     const nextSk =
@@ -744,7 +840,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
         : "";
     const nextPp = config.clearPassphrase
       ? ""
-      : (config.passphrase?.trim() || mockCloudSecrets.passphrase);
+      : (mockPassphrase(config) || (same ? mockCloudSecrets.passphrase : ""));
     if (config.enabled && config.backend.kind !== "none" && config.encrypt && !nextPp) {
       throw new Error("encryption requires a non-empty passphrase");
     }
@@ -754,6 +850,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
       passphrase: nextPp,
     };
     mockCloudStatus = {
+      paused: same && mockCloudStatus.paused,
       enabled: config.enabled && config.backend.kind !== "none",
       backend: { ...config.backend },
       encrypt: config.encrypt,
@@ -772,9 +869,17 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
 
 export async function clearCloudConfig(): Promise<CloudStatusView> {
   if (!inTauri) {
+    const promoted = mockRepositories[0];
+    if (promoted) {
+      mockCloudStatus = { ...promoted.status, autoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch, autoSyncOnExit: mockCloudStatus.autoSyncOnExit };
+      mockCloudSecrets = mockSecrets.get(promoted.id)!;
+      await removeRepository(promoted.id);
+      return cloneCloudStatus();
+    }
     mockCloudSecrets = { webdavPassword: "", s3SecretAccessKey: "", passphrase: "" };
     mockPendingCloud = [];
     mockCloudStatus = {
+      paused: false,
       enabled: false,
       backend: { kind: "none" },
       encrypt: true,
@@ -796,26 +901,36 @@ export async function generateCloudPassphrase(): Promise<string> {
   return call<string>("save_sync_cloud_generate_passphrase", {}, mockGeneratePassphrase());
 }
 
-export async function exportCloudPassphrase(): Promise<string | null> {
-  if (!inTauri) return mockCloudSecrets.passphrase || null;
-  return call<string | null>("save_sync_cloud_export_passphrase", {}, null);
+export async function exportCloudPassphrase(id: string | null = null): Promise<string | null> {
+  if (!inTauri) return (id ? mockSecrets.get(id) : mockCloudSecrets)?.passphrase || null;
+  return call<string | null>("save_sync_cloud_export_passphrase", { id }, null);
 }
 
-export async function exportCloudBundle(protectCode?: string | null): Promise<string> {
+export async function exportCloudCredential(id: string | null, field: "password" | "secretKey") {
   if (!inTauri) {
-    if (!mockCloudStatus.enabled || mockCloudStatus.backend.kind === "none") {
+    const saved = id ? mockSecrets.get(id) : mockCloudSecrets;
+    return (field === "password" ? saved?.webdavPassword : saved?.s3SecretAccessKey) || null;
+  }
+  return call<string | null>("save_sync_cloud_export_credential", { id, field }, null);
+}
+
+export async function exportCloudBundle(protectCode?: string | null, id: string | null = null): Promise<string> {
+  if (!inTauri) {
+    const view = id ? mockRepositories.find((r) => r.id === id)?.status : mockCloudStatus;
+    const secrets = id ? mockSecrets.get(id) : mockCloudSecrets;
+    if (!secrets || !view?.enabled || !["webDav", "s3", "smb"].includes(view.backend.kind)) {
       throw new Error("cloud sync is not configured");
     }
     const payload = JSON.stringify({
       v: 2,
-      backend: mockCloudStatus.backend,
-      encrypt: mockCloudStatus.encrypt,
-      autoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
-      autoSyncOnExit: mockCloudStatus.autoSyncOnExit,
-      webdavPassword: mockCloudSecrets.webdavPassword || undefined,
-      s3SecretAccessKey: mockCloudSecrets.s3SecretAccessKey || undefined,
-      passphrase: mockCloudStatus.encrypt ? mockCloudSecrets.passphrase || undefined : undefined,
-      knownRepoId: mockCloudStatus.knownRepoId ?? undefined,
+      backend: view.backend,
+      encrypt: view.encrypt,
+      autoSyncOnLaunch: view.autoSyncOnLaunch,
+      autoSyncOnExit: view.autoSyncOnExit,
+      webdavPassword: secrets.webdavPassword || undefined,
+      s3SecretAccessKey: secrets.s3SecretAccessKey || undefined,
+      passphrase: view.encrypt ? secrets.passphrase || undefined : undefined,
+      knownRepoId: view.knownRepoId ?? undefined,
       _pin: protectCode?.trim() || undefined,
     });
     const prefix = protectCode?.trim() ? "hitode-cloud://v2e#" : "hitode-cloud://v2#";
@@ -823,7 +938,7 @@ export async function exportCloudBundle(protectCode?: string | null): Promise<st
   }
   return call<string>(
     "save_sync_cloud_export_bundle",
-    { protectCode: protectCode?.trim() ? protectCode.trim() : null },
+    { id, protectCode: protectCode?.trim() ? protectCode.trim() : null },
     "",
   );
 }
@@ -831,6 +946,7 @@ export async function exportCloudBundle(protectCode?: string | null): Promise<st
 export async function importCloudBundle(
   bundle: string,
   protectCode?: string | null,
+  additional = false,
 ): Promise<CloudStatusView> {
   if (!inTauri) {
     const trimmed = bundle.trim();
@@ -858,12 +974,18 @@ export async function importCloudBundle(
     if (isEncrypted && parsed._pin && parsed._pin !== protectCode?.trim()) {
       throw new Error("invalid transfer protection code or corrupted config bundle");
     }
+    if (additional) {
+      const rows = await configureRepository(null, { ...parsed, enabled: true });
+      rows[rows.length - 1]!.status.knownRepoId = parsed.knownRepoId ?? null;
+      return cloneCloudStatus();
+    }
     mockCloudSecrets = {
       webdavPassword: parsed.webdavPassword ?? "",
       s3SecretAccessKey: parsed.s3SecretAccessKey ?? "",
       passphrase: parsed.encrypt ? (parsed.passphrase ?? "") : "",
     };
     mockCloudStatus = {
+      paused: false,
       enabled: parsed.backend.kind !== "none",
       backend: { ...parsed.backend },
       encrypt: parsed.encrypt,
@@ -879,7 +1001,7 @@ export async function importCloudBundle(
   }
   return call<CloudStatusView>(
     "save_sync_cloud_import_bundle",
-    { bundle, protectCode: protectCode?.trim() ? protectCode.trim() : null },
+    { bundle, additional, protectCode: protectCode?.trim() ? protectCode.trim() : null },
     mockCloudStatus,
   );
 }
@@ -888,6 +1010,7 @@ export async function testCloudConnection(
   config?: CloudConfigureInput | null,
 ): Promise<CloudTestResult> {
   if (!inTauri) {
+    if (config) mockPassphrase(config);
     const encrypt = config ? config.encrypt : mockCloudStatus.encrypt;
     const existed =
       mockCloudStatus.enabled &&
@@ -909,7 +1032,9 @@ export async function testCloudConnection(
 
 export async function syncGameCloud(gameId: string, quick = false): Promise<GameSyncReport> {
   if (!inTauri) {
-    mockCloudStatus.lastSyncedAt = Date.now();
+    for (const status of [mockCloudStatus, ...mockRepositories.map(entry => entry.status)]) {
+      if (status.enabled && !status.paused) status.lastSyncedAt = Date.now();
+    }
     mockPendingCloud = mockPendingCloud.filter((entry) => entry.gameId !== gameId);
     return {
       gameId,
@@ -930,11 +1055,79 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
   return report;
 }
 
+export async function syncAllCloud(): Promise<CloudBatchSyncReport> {
+  if (!inTauri) {
+    for (const status of [mockCloudStatus, ...mockRepositories.map(entry => entry.status)]) {
+      if (status.enabled && !status.paused) status.lastSyncedAt = Date.now();
+    }
+    mockPendingCloud = [];
+    return {
+      attempted: 3,
+      uploaded: 2,
+      pulled: 0,
+      upToDate: 1,
+      conflicts: 0,
+      failed: 0,
+      remaining: [],
+      health: {
+        status: "connected",
+        checkedAt: Date.now(),
+        error: null,
+        repositories: mockRepositories.map((r) => ({ id: r.id, status: "connected", checkedAt: Date.now(), error: null })),
+      },
+    };
+  }
+  await prepareSubtitleSync();
+  const report = await call<CloudBatchSyncReport>("save_sync_cloud_sync_all", {}, {
+    attempted: 0,
+    uploaded: 0,
+    pulled: 0,
+    upToDate: 0,
+    conflicts: 0,
+    failed: 0,
+    remaining: [],
+    health: { status: "disabled", checkedAt: Date.now(), error: null, repositories: [] },
+  });
+  void library.refresh();
+  return report;
+}
+
+export async function overwriteGameCloud(gameId: string): Promise<GameSyncReport> {
+  if (!inTauri) {
+    mockPendingCloud = mockPendingCloud.filter((entry) => entry.gameId !== gameId);
+    return {
+      gameId,
+      workKey: previewWorkKey(gameId),
+      headPublished: true,
+      outcomes: [{ action: "pushed", syncSetId: "default", revId: "rev_cloud_overwrite", blobsUploaded: 1 }],
+    };
+  }
+  await prepareSubtitleSync();
+  const report = await call<GameSyncReport>("save_sync_cloud_overwrite", { gameId }, {
+    gameId,
+    workKey: null,
+    outcomes: [],
+    headPublished: false,
+  });
+  mergeSubtitleSync(gameId, report.subtitles);
+  void library.refresh();
+  return report;
+}
+
+export async function prefetchCloud(): Promise<void> {
+  return call<void>("save_sync_cloud_prefetch", {}, undefined);
+}
+
 export async function probeCloudHealth(): Promise<CloudProbeView> {
   if (!inTauri) {
+    const checkedAt = Date.now();
+    const repositories: RepositoryProbe[] = [{ id: null, status: mockCloudStatus }, ...mockRepositories]
+      .filter(r => r.status.enabled)
+      .map(({ id, status }) => ({ id, status: status.paused ? "paused" : "connected", checkedAt, error: null }));
     return {
-      status: mockCloudStatus.enabled ? "connected" : "disabled",
-      checkedAt: Date.now(),
+      repositories,
+      status: !repositories.length ? "disabled" : repositories.every(r => r.status === "paused") ? "paused" : "connected",
+      checkedAt,
       error: null,
     };
   }
@@ -967,16 +1160,12 @@ export async function retryPendingCloud(
     const attempted = toRetry.length;
     const retriedIds = new Set(toRetry.map((e) => e.gameId));
     mockPendingCloud = mockPendingCloud.filter((entry) => !retriedIds.has(entry.gameId));
-    if (attempted > 0) mockCloudStatus.lastSyncedAt = Date.now();
+    if (attempted > 0 && !mockCloudStatus.paused) mockCloudStatus.lastSyncedAt = Date.now();
     return {
       attempted,
       synced: attempted,
       remaining: mockPendingCloud.map((e) => ({ ...e })),
-      health: {
-        status: mockCloudStatus.enabled ? "connected" : "disabled",
-        checkedAt: Date.now(),
-        error: null,
-      },
+      health: await probeCloudHealth(),
     };
   }
   return call<CloudRetrySummary>(
@@ -1021,11 +1210,13 @@ export async function probeLanPresence(full = false): Promise<LanProbeResult> {
   });
 }
 
+type CloudDelivery = { followUp?: GameSyncReport };
+
 export async function resolveSyncConflictCloud(
   gameId: string,
   conflict: SyncConflict,
   resolution: ConflictResolution,
-): Promise<ConflictResolutionResult> {
+): Promise<ConflictResolutionResult & CloudDelivery> {
   if (!inTauri) {
     return {
       mergedRevId: "rev_merged_cloud",
@@ -1033,7 +1224,7 @@ export async function resolveSyncConflictCloud(
       forkSetIds: [],
     };
   }
-  return call<ConflictResolutionResult>(
+  return call<ConflictResolutionResult & CloudDelivery>(
     "save_sync_resolve_conflict_cloud",
     { gameId, conflict, resolution },
     { mergedRevId: "", activeSetId: "" },
@@ -1044,11 +1235,11 @@ export async function resolveSyncCompatCloud(
   gameId: string,
   mismatch: CompatMismatch,
   resolution: CompatResolution,
-): Promise<SetSyncOutcome> {
+): Promise<SetSyncOutcome & CloudDelivery> {
   if (!inTauri) {
     return { action: "upToDate", syncSetId: mismatch.syncSetId, revId: mismatch.remoteRevId };
   }
-  return call<SetSyncOutcome>(
+  return call<SetSyncOutcome & CloudDelivery>(
     "save_sync_resolve_compat_cloud",
     { gameId, mismatch, resolution },
     { action: "upToDate", syncSetId: mismatch.syncSetId, revId: null },
@@ -1071,8 +1262,16 @@ class LanSyncStore {
   #inFlightFull = false;
   #queuedFull = false;
 
+  #statusRequest = new RequestSequence();
+
+  invalidateStatus() {
+    this.#statusRequest.invalidate();
+  }
+
   async refresh(): Promise<LanStatusView> {
+    const current = this.#statusRequest.begin();
     const view = await getLanStatus();
+    if (!current()) return this.status ?? view;
     this.status = view;
     this.loaded = true;
     if (!view.enabled || view.peers.length === 0) {
@@ -1111,6 +1310,9 @@ class LanSyncStore {
         for (const p of res.peers) {
           next[p.deviceId] = p;
         }
+        for (const id of Object.keys(this.dismissedOffers)) {
+          if (!next[id] || (next[id].online && !next[id].offered)) delete this.dismissedOffers[id];
+        }
         this.presence = next;
         this.pendingGames = res.pendingGames;
         this.probed = true;
@@ -1144,6 +1346,17 @@ class LanSyncStore {
     return task;
   }
 
+  get cloudOffers() {
+    return this.enabled ? (this.status?.peers ?? []).filter(peer =>
+      this.isOnline(peer.deviceId) && this.presence[peer.deviceId]?.cloudOffer) : [];
+  }
+
+  get computers() {
+    return pairedComputers(this.status?.peers ?? [], this.presence);
+  }
+
+  dismissedOffers = $state<Record<string, boolean>>({});
+
   get peerCount(): number {
     return this.status?.peers.length ?? 0;
   }
@@ -1167,6 +1380,18 @@ class LanSyncStore {
 }
 
 class CloudSyncStore {
+  repositories = $state<AdditionalRepository[]>([]);
+  probes = $state<RepositoryProbe[]>([]);
+
+  recordTest(id: string | null, error: string | null): void {
+    const status = error === null ? "connected" : classifyCloudErrorText(error) === "auth" ? "auth_error" : "offline";
+    this.probes = [...this.probes.filter((p) => p.id !== id), { id, error, status, checkedAt: Date.now() }];
+    this.health = aggregateHealth(this.probes, this.repositories.length + 1);
+    if (this.repositories.length === 0) this.checkedAt = Date.now();
+    this.lastError = this.probes.find((p) => p.status === "auth_error")?.error ??
+      this.probes.find((p) => p.error)?.error ?? null;
+  }
+
   status = $state<CloudStatusView | null>(null);
   loaded = $state(false);
   health = $state<CloudHealthStatus>("unknown");
@@ -1175,6 +1400,7 @@ class CloudSyncStore {
   pending = $state<PendingCloudEntry[]>([]);
   probing = $state(false);
   retrying = $state(false);
+  syncingAll = $state(false);
   toast = $state<CloudSyncToast | null>(null);
 
   #configEpoch = 0;
@@ -1190,23 +1416,38 @@ class CloudSyncStore {
   /** Bumps config epoch so stale in-flight probes/retries from an older config are discarded. */
   notifyConfigChanged(): void {
     this.#configEpoch += 1;
+    this.health = "unknown";
+    this.probes = [];
     this.checkedAt = null;
     this.lastError = null;
+  }
+
+  async configurationSaved(retryCredentials = false): Promise<void> {
+    this.notifyConfigChanged();
+    await this.refresh();
+    if (!this.enabled) return;
+    // Keep local controls available while the new destinations are checked.
+    void this.probe(true).then(result => {
+      if (retryCredentials && result?.status === "connected" && hasRetryablePending(this.pending, true)) {
+        void this.retryPending(true);
+      }
+    });
   }
 
   async refresh(): Promise<CloudStatusView> {
     const prevBackend = this.status?.backend;
     const epoch = this.#configEpoch;
-    const [view, pending] = await Promise.all([
+    const [repositories, view, pending] = await Promise.all([
+      listRepositories(),
       getCloudStatus(),
       listPendingCloud().catch(() => [] as PendingCloudEntry[]),
     ]);
+    if (epoch !== this.#configEpoch) return this.status ?? view;
+    this.repositories = repositories;
     const backendChanged =
       prevBackend !== undefined && !sameCloudBackendIdentity(prevBackend, view.backend);
     if (backendChanged) {
-      this.#configEpoch += 1;
-      this.checkedAt = null;
-      this.lastError = null;
+      this.notifyConfigChanged();
     }
     this.status = view;
     this.loaded = true;
@@ -1217,7 +1458,13 @@ class CloudSyncStore {
       this.checkedAt = null;
     } else if (epoch === this.#configEpoch || backendChanged) {
       this.pending = pending;
-      if (this.health === "disabled" || backendChanged) this.health = "unknown";
+      if (view.paused && repositories.every(entry => entry.status.paused)) {
+        this.health = "paused";
+        this.dismissToast();
+        this.lastError = null;
+      } else if (this.health === "disabled" || this.health === "paused" || backendChanged) {
+        this.health = "unknown";
+      }
     }
     return view;
   }
@@ -1252,6 +1499,7 @@ class CloudSyncStore {
       this.lastError = null;
       return null;
     }
+    if (this.health === "paused") return null;
     if (!shouldProbeCloud(this.enabled, this.checkedAt, Date.now(), force)) {
       if (this.health === "connected" && hasRetryablePending(this.pending, false)) {
         void this.retryPending(false);
@@ -1270,10 +1518,11 @@ class CloudSyncStore {
     const task = probeCloudHealth()
       .then((res) => {
         if (epoch !== this.#configEpoch) return null;
+        this.probes = res.repositories ?? [];
         this.health = res.status;
         this.checkedAt = res.checkedAt;
         this.lastError = res.error;
-        if (res.status === "connected" && hasRetryablePending(this.pending, false)) {
+        if ((res.status === "connected" || this.probes.some((p) => p.status === "connected")) && hasRetryablePending(this.pending, false)) {
           void this.retryPending(false);
         }
         return res;
@@ -1297,11 +1546,29 @@ class CloudSyncStore {
     return task;
   }
 
+  async syncAll(): Promise<CloudBatchSyncReport | null> {
+    if (!this.enabled || this.health === "paused" || this.syncingAll) return null;
+    const epoch = this.#configEpoch;
+    this.syncingAll = true;
+    try {
+      const report = await syncAllCloud();
+      if (epoch !== this.#configEpoch) return null;
+      this.pending = report.remaining;
+      this.probes = report.health.repositories ?? [];
+      this.health = report.health.status;
+      this.checkedAt = report.health.checkedAt;
+      this.lastError = report.health.error;
+      return report;
+    } finally {
+      this.syncingAll = false;
+    }
+  }
+
   async retryPending(
     includeAuth = false,
     gameId?: string | null,
   ): Promise<CloudRetrySummary | null> {
-    if (!this.enabled) return null;
+    if (!this.enabled || this.health === "paused") return null;
     if (this.#retryInFlight) {
       if (includeAuth && !this.#retryIncludeAuth) {
         this.#queuedRetryIncludeAuth = true;
@@ -1316,10 +1583,11 @@ class CloudSyncStore {
       .then((summary) => {
         if (epoch !== this.#configEpoch) return null;
         this.pending = summary.remaining;
+        this.probes = summary.health.repositories ?? [];
         this.health = summary.health.status;
         this.checkedAt = summary.health.checkedAt;
         this.lastError = summary.health.error;
-        if (summary.synced > 0 && this.status) {
+        if (summary.synced > 0 && this.status && !this.status.paused) {
           this.status = { ...this.status, lastSyncedAt: Date.now() };
         }
         if (
@@ -1351,6 +1619,11 @@ class CloudSyncStore {
   }
 
   handleSyncEvent(event: CloudSyncEvent): void {
+    if (this.health === "paused") {
+      this.dismissToast();
+      void this.refreshPending();
+      return;
+    }
     if (event.phase === "started") {
       this.#clearUploadDelayTimer();
       this.#uploadDelayGameId = event.gameId;
@@ -1411,9 +1684,8 @@ class CloudSyncStore {
       this.checkedAt = Date.now();
       this.lastError = event.error;
     } else if (reason === "offline") {
-      this.health = "offline";
-      this.checkedAt = Date.now();
-      this.lastError = event.error;
+      this.markOffline();
+      if (this.health !== "auth_error") this.lastError = event.error;
     }
     this.toast = {
       kind: "failed",
@@ -1429,22 +1701,21 @@ class CloudSyncStore {
     this.toast = null;
   }
 
-  /** Marks cloud endpoint reachable (e.g. after read-only connection test) without touching lastSyncedAt. */
-  markHealthy(): void {
-    if (!this.enabled) return;
-    this.health = "connected";
-    this.checkedAt = Date.now();
-    this.lastError = null;
+  /** Marks an actual save sync as confirmed; updates lastSyncedAt and clears matching game outbox/toast. */
+  async afterChoice(gameId: string, { followUp }: CloudDelivery): Promise<void> {
+    // The backend also compares generations. Never clear a newer task on
+    // the strength of an earlier choice, even for the same game.
+    const pending = await this.refreshPending();
+    if (choiceDelivered(gameId, followUp, pending)) {
+      this.markSynced(gameId);
+    }
   }
 
-  /** Marks an actual save sync as confirmed; updates lastSyncedAt and clears matching game outbox/toast. */
   markSynced(gameId?: string): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.health === "paused") return;
     const now = Date.now();
-    this.health = "connected";
-    this.checkedAt = now;
-    this.lastError = null;
-    if (this.status) {
+    if (!this.repositories.length) this.recordTest(null, null);
+    if (this.status && !this.status.paused) {
       this.status = { ...this.status, lastSyncedAt: now };
     }
     if (gameId) {
@@ -1456,16 +1727,23 @@ class CloudSyncStore {
   }
 
   markOffline(): void {
-    if (!this.enabled) return;
-    this.health = "offline";
-    this.checkedAt = Date.now();
+    if (!this.enabled || this.health === "paused") return;
+    if (this.probes.some((probe) => probe.status === "auth_error")) return;
+    this.health = this.repositories.length && this.probes.some((probe) => probe.status === "connected")
+      ? "degraded" : "offline";
+    this.checkedAt = null;
   }
 
   markError(err: string): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.health === "paused") return;
     const kind = classifyCloudErrorText(err);
-    this.health = kind === "auth" ? "auth_error" : "offline";
-    this.checkedAt = Date.now();
+    if (kind === "auth") {
+      this.health = "auth_error";
+      this.checkedAt = null;
+    } else {
+      this.markOffline();
+      if (this.health === "auth_error") return;
+    }
     this.lastError = err;
   }
 
@@ -1478,10 +1756,8 @@ class CloudSyncStore {
   }
 
   get backendLabel(): string {
-    const kind = this.status?.backend.kind;
-    if (kind === "webDav") return "WebDAV";
-    if (kind === "s3") return "S3";
-    return "";
+    if (!this.status) return "";
+    return cloudService(this.status.backend);
   }
 
   get attentionTone(): AttentionDotTone {
@@ -1538,6 +1814,35 @@ class CloudSyncStore {
 export const lanSync = new LanSyncStore();
 export const cloudSync = new CloudSyncStore();
 
+export function cloudService(backend: CloudBackendConfig): string {
+  if (backend.kind === "hub" && !backend.peer) return t("本机托管");
+  return cloudServiceName(repositoryDraft(backend).kind);
+}
+
+export function cloudServiceName(kind: RepositoryKind): string {
+  switch (kind) {
+    case "webDav": return "WebDAV";
+    case "r2": return "Cloudflare R2";
+    case "s3": return t("S3 兼容");
+    case "hub": return t("托管设备");
+    case "smb": return "SMB";
+    case "directory": return t("本地文件夹");
+    case "none": return t("同步位置");
+  }
+}
+
+export function labelFor(backend: CloudBackendConfig) {
+  switch (backend.kind) {
+    case "none": return t("选项|关闭");
+    case "directory": return displayWinPath(backend.path);
+    case "hub": return !backend.peer
+      ? t("本机") : lanSync.status?.peers.find((p) => p.deviceId === backend.peer)?.deviceName ?? t("设备未配对");
+    case "smb": return [backend.server, backend.share, backend.folder].filter(Boolean).join("/");
+    case "webDav": return backend.url;
+    case "s3": return [backend.endpoint, backend.bucket, backend.prefix].filter(Boolean).join("/");
+  }
+}
+
 /**
  * Coordinates one-shot startup/foreground/network-restore health probes,
  * bounded exponential backoff retry ONLY while retryable cloud outbox items
@@ -1561,14 +1866,14 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
 
   const scheduleCloudBackoff = () => {
     clearCloudBackoff();
-    if (stopped || !cloudSync.enabled || !hasRetryablePending(cloudSync.pending, false)) {
+    if (stopped || !cloudSync.enabled || cloudSync.health === "paused" || !hasRetryablePending(cloudSync.pending, false)) {
       cloudBackoffAttempt = 0;
       return;
     }
     const delay = nextRetryBackoffMs(cloudBackoffAttempt);
     cloudBackoffTimer = setTimeout(() => {
       cloudBackoffTimer = null;
-      if (stopped || !cloudSync.enabled || !hasRetryablePending(cloudSync.pending, false)) {
+      if (stopped || !cloudSync.enabled || cloudSync.health === "paused" || !hasRetryablePending(cloudSync.pending, false)) {
         cloudBackoffAttempt = 0;
         return;
       }
@@ -1622,7 +1927,26 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
     void runInitial();
   }, 600);
 
+  // Child effect cancels the timer on game start, pause, hide or coordinator teardown.
+  let visible = $state(document.visibilityState === "visible");
+  let lastPrefetch = $state(-Infinity);
+  const idleDelay = () => cloudPrefetchDelay({
+    supported: device.saveSync, enabled: cloudSync.enabled, health: cloudSync.health,
+    visible: visible && document.visibilityState === "visible", playing: isGameActive(),
+  }, performance.now() - lastPrefetch);
+  $effect(() => {
+    const delay = idleDelay();
+    if (delay === null) return;
+    const timer = setTimeout(() => {
+      if (stopped || idleDelay() === null) return;
+      lastPrefetch = performance.now();
+      void prefetchCloud().catch(() => {});
+    }, delay);
+    return () => clearTimeout(timer);
+  });
+
   const onVisible = () => {
+    visible = document.visibilityState === "visible";
     if (stopped || document.hidden || isGameActive()) return;
     if (cloudSync.enabled) {
       void cloudSync.probe(false).finally(() => {
@@ -1679,4 +2003,161 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
     if (lanWakeTimer !== null) clearTimeout(lanWakeTimer);
     if (lanInterval !== null) clearInterval(lanInterval);
   };
+}
+
+export interface CloudOfferSummary {
+  kind: "webDav" | "s3" | "smb" | "hub";
+  label: string;
+  endpoint: string;
+  bucketOrShare?: string;
+  encrypted: boolean;
+  alreadyConfigured: boolean;
+}
+
+export interface OutgoingCloudOffer {
+  peerId: string;
+  expiresAt: number;
+  repositories: CloudOfferSummary[];
+}
+
+export interface IncomingCloudOfferView extends Omit<OutgoingCloudOffer, "peerId"> {
+  senderDeviceId: string;
+  senderDeviceName: string;
+  senderFingerprint: string;
+}
+
+export interface CloudOfferImportOutcome {
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
+export function offerCloudKeys(peerId: string, repoIds: (string | null)[] = [], includeHub = false) {
+  return call<OutgoingCloudOffer>("save_sync_lan_offer_cloud_keys", { peerId, repoIds, includeHub },
+    { peerId, expiresAt: 0, repositories: [] });
+}
+
+export function cloudOfferStatus() {
+  return call<OutgoingCloudOffer[]>("save_sync_lan_cloud_offer_status", {}, []);
+}
+
+export function cancelCloudOffer(peerId: string | null = null) {
+  return call("save_sync_lan_cancel_cloud_offer", { peerId }, null);
+}
+
+export function previewCloudOffer(peerId: string) {
+  return call<IncomingCloudOfferView | null>("save_sync_lan_preview_cloud_offer", { peerId }, null);
+}
+
+/** Accept only the offer returned by the most recent preview for this peer. */
+export async function acceptCloudOffer(peerId: string, replacePrimary = false) {
+  const result = await call<CloudOfferImportOutcome>("save_sync_lan_accept_cloud_offer",
+    { peerId, replacePrimary }, { importedCount: 0, updatedCount: 0, skippedCount: 0 });
+  await cloudSync.configurationSaved(true);
+  return result;
+}
+
+export function declineCloudOffer(peerId: string) {
+  return call("save_sync_lan_decline_cloud_offer", { peerId }, null);
+}
+
+export type PortablePreferences = Pick<Prefs,
+  "skin" | "backdrop" | "immersiveBackground" | "tidyCollage" | "stickerScale" |
+  "theme" | "accent" | "blurAdult" | "cardText" | "dimOfflineCards" | "language" |
+  "librarySort" | "coverQuality" | "coverFilter" | "coverUpscaleThreshold" |
+  "subtitleStyle" | "ankiDeck" | "scale" | "filter" | "dedither" | "displayProfile" |
+  "fastForward" | "pauseInBackground" | "showFps">;
+
+export interface PortableGameSettings {
+  codepage?: Codepage | null;
+  overrides: Partial<GameValues>;
+}
+
+/** Game maps use work keys from PortableSyncResult.workKeys. */
+export interface PortableSettingsInput {
+  global?: Partial<PortablePreferences>;
+  games?: Record<string, PortableGameSettings>;
+}
+
+export interface PortableField<T> { updatedAt: number; value: T }
+
+export interface PortableSettings {
+  global: { [K in keyof PortablePreferences]?: PortableField<PortablePreferences[K]> };
+  games: Record<string, PortableField<PortableGameSettings>>;
+}
+
+export interface PortableSyncResult {
+  syncLibrary: boolean;
+  portableSettings: PortableSettings;
+  workKeys: Record<string, string>;
+  addedGames: number;
+  updatedGames: number;
+  olderPeers: string[];
+  reachableSources: number;
+  subtitles: Record<string, SharedSubtitles[]>;
+  errors: string[];
+}
+
+async function portable(command: string, args: Record<string, unknown>): Promise<PortableSyncResult> {
+  const result = await call<PortableSyncResult>(command, args, {
+    syncLibrary: true, portableSettings: { global: {}, games: {} }, workKeys: {},
+    addedGames: 0, updatedGames: 0, olderPeers: [], reachableSources: 0, subtitles: {}, errors: [],
+  });
+  if (result.addedGames || result.updatedGames || command === "save_sync_pull_portable") {
+    await library.refresh();
+  }
+  for (const [id, entries] of Object.entries(result.subtitles)) mergeSubtitleSync(id, entries);
+  return result;
+}
+
+export interface PortableFilePreview {
+  gameCount: number;
+  newGameCount: number;
+  existingGameCount: number;
+  coverCount: number;
+  settingsCount: number;
+  hasSettings: boolean;
+  hasSubtitles: boolean;
+  exportedAt: number;
+}
+
+export function pickRepositoryFolder() {
+  return call<string | null>("save_sync_pick_repository_folder", {}, null);
+}
+
+export async function exportPortableFile(settings: PortableSettingsInput) {
+  await prepareSubtitleSync();
+  return call<ExportOutcome | null>("save_sync_export_portable_file", { settings }, null);
+}
+
+export function pickPortableFile() {
+  return call<string | null>("save_sync_pick_portable_file", {}, null);
+}
+
+export function previewPortableFile(path: string) {
+  return call<PortableFilePreview>("save_sync_preview_portable_file", { path }, {
+    gameCount: 0, newGameCount: 0, existingGameCount: 0, coverCount: 0,
+    settingsCount: 0, hasSettings: false, hasSubtitles: false, exportedAt: 0,
+  });
+}
+
+export function importPortableFile(path: string) {
+  return portable("save_sync_import_portable_file", { path });
+}
+
+export function portableState() {
+  return portable("save_sync_portable_state", {});
+}
+
+export async function publishPortable(settings: PortableSettingsInput) {
+  await prepareSubtitleSync();
+  return portable("save_sync_portable_publish", { settings });
+}
+
+export function setLibrarySyncEnabled(enabled: boolean) {
+  return call("save_sync_set_library_sync_enabled", { enabled }, null);
+}
+
+export function pullPortable(peerId: string | null = null) {
+  return portable("save_sync_pull_portable", { peerId });
 }

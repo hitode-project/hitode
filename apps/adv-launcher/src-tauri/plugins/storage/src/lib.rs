@@ -59,6 +59,15 @@ pub struct ExportedFolder {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum QrScanResult {
+    Scanned { uri: String },
+    Cancelled,
+    Denied,
+    Unavailable,
+}
+
 pub struct Storage<R: Runtime>(PluginHandle<R>);
 
 impl<R: Runtime> Storage<R> {
@@ -67,6 +76,10 @@ impl<R: Runtime> Storage<R> {
             .run_mobile_plugin_async(command, args)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    pub async fn scan_pairing_qr(&self) -> Reply<QrScanResult> {
+        self.call("scanPairingQr", json!({})).await
     }
 
     // Native-only calls. Neither carries a credential back to JavaScript.
@@ -140,6 +153,23 @@ impl<R: Runtime> Storage<R> {
     /// One file of any type; see `PickedFile` for where it ends up.
     pub async fn pick_file(&self, dest: &std::path::Path) -> Reply<PickedFile> {
         self.call("pickFile", json!({ "dest": dest })).await
+    }
+
+    pub async fn pick_packages(&self, dest: &Path) -> Reply<Vec<PathBuf>> {
+        #[derive(Deserialize)]
+        struct Selection {
+            #[serde(default)]
+            paths: Vec<PathBuf>,
+        }
+        let picked: Selection = self
+            .call(
+                "pickFile",
+                json!({
+                    "dest": dest, "multiple": true, "extensions": ["htsave", "zip"]
+                }),
+            )
+            .await?;
+        Ok(picked.paths)
     }
 
     /// One file whose extension is validated before copying when falling back

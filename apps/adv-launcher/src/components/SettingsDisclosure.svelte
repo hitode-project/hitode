@@ -18,7 +18,8 @@
     if (!currentTarget.open) return;
     mounted = true;
     await tick();
-    currentTarget.scrollIntoView({ block: "nearest" });
+    // Keep the summary under the pointer while its card grows in place.
+    if (document.documentElement.dataset.panels !== "cards") currentTarget.scrollIntoView({ block: "nearest" });
   }}>
     <summary tabindex="0">
       <span class="title">{label}</span>

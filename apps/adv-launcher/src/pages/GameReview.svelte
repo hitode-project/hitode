@@ -14,7 +14,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
-  import { libraryOnly, preview } from "../lib/bridge";
+  import { preview } from "../lib/bridge";
   import { SOURCES, sourceOrder, type Source } from "../lib/metadata";
   import { errorText, imported, matchesTarget, rating, workId,
     type Change, type Draft, type Remote, type Target } from "../lib/play-records";
@@ -127,9 +127,9 @@
   {#if game && draft}
     <section class="sec" aria-labelledby="review-work">
       <div class="row">
-        <h2 id="review-work">{game.title}</h2>{#if libraryOnly}<span class="badge">{t("本机 {0} 分钟", minutes)}</span>{/if}
+        <h2 id="review-work">{game.title}</h2>{#if !device.saveSync}<span class="badge">{t("本机 {0} 分钟", minutes)}</span>{/if}
       </div>
-      {#if !libraryOnly}
+      {#if device.saveSync}
         {#key linkRevision}
           <PlaytimeSync {game} onminutes={(value) => (ownMinutes = value)} />
         {/key}

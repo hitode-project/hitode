@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { libraryOnly } from "../lib/bridge";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { cardDrag } from "../lib/card-drag";
   import type { CardSize } from "../lib/card-size.svelte";
@@ -9,7 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs, savePrefs } from "../lib/prefs.svelte";
   import { motionMs, reduced } from "../lib/reduced-motion";
   import { arrive, fadeOnFilter, measure, play } from "../lib/reflow";
   import { spatialNav } from "../lib/spatial-nav.svelte";
@@ -62,7 +61,27 @@
 <span class="sr" aria-live="polite">{moved}</span>
 <div class="grid-flow" use:fadeOnFilter={{ filter, axis: phone || appearance.gallery ? "x" : "y" }}>
   {#if items.length === 0}
-    <div class="none" class:phone in:fade={{ duration: motionMs("base") }}>{t("没有匹配的游戏")}</div>
+    <div class="none" class:phone in:fade={{ duration: motionMs("base") }}>
+      <span>{t("没有匹配的游戏")}</span>
+      {#if prefs.libraryPlayability !== "all"}
+        <div class="none-acts">
+          <button
+            type="button"
+            class="quiet"
+            onclick={() => {
+              prefs.libraryPlayability = "all";
+              savePrefs();
+            }}
+          >{t("显示全部")}</button>
+          <button
+            type="button"
+            class="quiet"
+            disabled={library.refreshing}
+            onclick={() => void library.refreshAvailability()}
+          >{t("刷新状态")}</button>
+        </div>
+      {/if}
+    </div>
   {/if}
   <div
     class="grid" class:phone class:covers-only={prefs.cardText === "hidden"}
@@ -90,7 +109,7 @@
         onfocus={() => { if (spatialNav.active) onselect?.(game.id); }}
         onclick={() => onpick(game)}
         oncontextmenu={oncontext ? (event) => oncontext?.(event, game) : undefined}
-        ondblclick={phone || libraryOnly ? undefined : () => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
+        ondblclick={phone || !device.canLaunch ? undefined : () => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
       />
     {/each}
   </div>
@@ -110,6 +129,15 @@
     text-align: center;
     font-size: 13px;
     color: var(--fg3);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .none-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
   .none.phone { font-size: 14px; }
 </style>

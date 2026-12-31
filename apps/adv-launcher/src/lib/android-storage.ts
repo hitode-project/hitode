@@ -10,7 +10,7 @@ export function isAndroidPermissionBlocked(params: {
   supported: boolean;
   granted: boolean;
   path: string;
-  offline: "disk" | "missing" | null;
+  offline: "disk" | "missing" | "unlinked" | null;
 }): boolean {
   return (
     params.platform === "android" &&

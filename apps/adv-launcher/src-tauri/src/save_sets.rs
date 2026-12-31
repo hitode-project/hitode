@@ -27,12 +27,14 @@
 //!    serialized mark-and-sweep GC.
 
 use crate::library::{self, Library, LibraryGame};
+#[cfg(any(not(windows), test))]
+use crate::save_archive::PortableRegValue;
 use crate::save_archive::{
     AlignmentConfidence, ImportMode, ImportPlan, PackageManifest, PlanContext, PortableRegTree,
-    PortableRegValue, SnapshotFile, SnapshotGroup, SnapshotRegistryGroup, build_import_plan,
-    encode_hitode_package, encode_raw_zip, filter_safe_reg_bytes, is_blocked_executable_path,
-    is_protected_asset_path, is_safe_save_registry_key, is_unsafe_import_target,
-    load_import_source, sha256_hex, should_compress_name,
+    SnapshotFile, SnapshotGroup, SnapshotRegistryGroup, build_import_plan, encode_hitode_package,
+    encode_raw_zip, filter_safe_reg_bytes, is_blocked_executable_path, is_protected_asset_path,
+    is_safe_save_registry_key, is_unsafe_import_target, load_import_source, sha256_hex,
+    should_compress_name,
 };
 use crate::saves::{
     self, Anchor, IgnoredRule, LocationKind, SaveProfile, TrackSource, TrackedLocation,
@@ -48,6 +50,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
+
+#[cfg(windows)]
+use crate::saves::windows;
+pub(crate) mod batch;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+pub(crate) use native::{backup_after_run, check_native_head, native_revert_target};
 
 type Reply<T> = Result<T, String>;
 
@@ -249,6 +259,77 @@ pub struct PendingTransaction {
     pub created_at: u64,
 }
 
+impl PendingTransaction {
+    fn dependencies(&self) -> [(&str, &str); 2] {
+        [
+            (&self.rollback_set_id, &self.rollback_rev_id),
+            (&self.target_set_id, &self.target_rev_id),
+        ]
+    }
+}
+
+/// The displaced owner of the target files need not be the active set.
+/// Keep the selection intent in the journal, outside the UI status payload.
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    #[serde(flatten)]
+    tx: PendingTransaction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<SelectionChange>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionChange {
+    previous_active: String,
+    previous_return: Option<String>,
+    next_return: Option<String>,
+}
+
+impl SelectionChange {
+    pub(crate) fn new(index: &GameSaveSets, target: &str, temporary: bool) -> Self {
+        let next_return = if !temporary {
+            None
+        } else if target == index.active_set_id {
+            index.temporary_revert_to.clone()
+        } else {
+            Some(index.active_set_id.clone())
+        };
+        Self {
+            previous_active: index.active_set_id.clone(),
+            previous_return: index.temporary_revert_to.clone(),
+            next_return,
+        }
+    }
+
+    /// The outgoing head may have been created by the transaction's backup.
+    /// Persist its exclusion while the old index still marks it temporary.
+    /// A failed write leaves the old guard (and any recovery journal) intact.
+    fn commit(&self, roots: &HostRoots<'_>, game: &str, index: &mut GameSaveSets) -> Reply<()> {
+        let data = roots.data_dir;
+        if self.previous_return.is_some() && self.previous_active != index.active_set_id {
+            let mut outgoing = load_set_meta(data, &self.previous_active)
+                .filter(|m| m.game_id == game)
+                .ok_or("Temporary save set missing")?;
+            if outgoing.head_rev != outgoing.suppressed_push_rev {
+                outgoing.suppressed_push_rev = outgoing.head_rev.clone();
+                save_set_meta(data, &outgoing).map_err(|e| e.to_string())?;
+            }
+        }
+        // An explicit permanent selection must survive the next launch,
+        // including when recovery completed the switch.
+        if index.temporary_revert_to.is_none()
+            && let Ok(fp) =
+                compute_launch_fingerprint(&roots.game_folder.join(roots.exe), roots.codepage)
+        {
+            index
+                .by_launch_key
+                .insert(fp.key(), index.active_set_id.clone());
+        }
+        save_game_sets(data, game, index).map_err(|e| e.to_string())
+    }
+}
+
 /// Which files of the pre-operation snapshot a transaction removes before it
 /// installs the target revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,8 +467,8 @@ pub struct PruneReport {
     pub freed_bytes: u64,
 }
 
-/// Abstracts live Wine registry export/restore so core engine logic is 100%
-/// unit-testable offline and delegates to `adv_shell::Execution` in production.
+/// Registry transport for the shared snapshot engine. Hosts provide either
+/// the Wine server or locally approved Windows user keys.
 pub trait RegistryIo {
     fn export_trees(
         &self,
@@ -403,13 +484,13 @@ pub trait RegistryIo {
 
 #[cfg(any(
     test,
-    not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    not(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))
 ))]
 pub struct NoopRegistryIo;
 
 #[cfg(any(
     test,
-    not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    not(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))
 ))]
 impl RegistryIo for NoopRegistryIo {
     fn export_trees(
@@ -595,7 +676,7 @@ fn rev_path(data_dir: &Path, set_id: &str, rev_id: &str) -> io::Result<PathBuf> 
     Ok(set_revs_dir(data_dir, set_id)?.join(format!("{rev_id}.json")))
 }
 
-fn game_sets_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
+pub(crate) fn game_sets_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
     if !valid_id(game_id) {
         return Err(io::Error::other("invalid game identifier"));
     }
@@ -624,7 +705,7 @@ pub(crate) fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
-fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -653,7 +734,7 @@ fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> 
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn canon_missing(path: &Path) -> PathBuf {
+pub(crate) fn canon_missing(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
@@ -673,46 +754,55 @@ fn canon_missing(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(unix)]
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let probe = path.ancestors().find(|p| p.exists())?;
+    let cpath = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs fills the output on success. The C path outlives the call.
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::statvfs(cpath.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned success.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
 /// Checks that the volume containing `path` has at least `needed * 2.5` free bytes.
 pub fn check_disk_space(path: &Path, needed_bytes: u64) -> Result<(), String> {
     if needed_bytes == 0 {
         return Ok(());
     }
     #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let mut probe = path;
-        while !probe.exists() {
-            let Some(parent) = probe.parent() else {
-                return Ok(());
-            };
-            probe = parent;
-        }
-        let Ok(cpath) = CString::new(probe.as_os_str().as_bytes()) else {
-            return Ok(());
-        };
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-        if rc == 0 {
-            #[allow(clippy::unnecessary_cast)]
-            let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-            let required = needed_bytes
-                .saturating_mul(5)
-                .saturating_div(2)
-                .max(needed_bytes.saturating_add(1024 * 1024));
-            if avail < required {
-                return Err(format!(
-                    "insufficient disk space: need at least {} MiB available, only {} MiB free",
-                    required / (1024 * 1024),
-                    avail / (1024 * 1024)
-                ));
-            }
-        }
+    if let Some(bytes) = available_space(path) {
+        return require_space(bytes, needed_bytes);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if !path.as_os_str().is_empty() {
+        return require_space(native::available_space(path)?, needed_bytes);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn require_space(avail: u64, needed_bytes: u64) -> Result<(), String> {
+    let required = needed_bytes
+        .saturating_mul(5)
+        .saturating_div(2)
+        .max(needed_bytes.saturating_add(1024 * 1024));
+    if avail < required {
+        return Err(format!(
+            "insufficient disk space: need at least {} MiB available, only {} MiB free",
+            required / (1024 * 1024),
+            avail / (1024 * 1024)
+        ));
     }
     Ok(())
 }
@@ -878,7 +968,14 @@ impl<'a> CasStore<'a> {
         Ok(encoded.len() as u64)
     }
 
-    fn verify_encoded_blob(expected_sha: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn verify_encoded_blob(expected_sha: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+        Self::verify_bounded_blob(expected_sha, raw, MAX_BLOB_BYTES)
+    }
+    pub(crate) fn verify_bounded_blob(
+        expected_sha: &str,
+        raw: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
         if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid blob sha256: {expected_sha}"));
         }
@@ -887,7 +984,7 @@ impl<'a> CasStore<'a> {
             .ok_or_else(|| format!("empty corrupt blob {expected_sha}"))?;
         let plain = match header {
             BLOB_HEADER_RAW => {
-                if payload.len() > MAX_BLOB_BYTES {
+                if payload.len() > limit {
                     return Err(format!(
                         "blob {expected_sha} exceeds single-blob limit ({} bytes)",
                         payload.len()
@@ -896,7 +993,7 @@ impl<'a> CasStore<'a> {
                 payload.to_vec()
             }
             BLOB_HEADER_DEFLATE => {
-                miniz_oxide::inflate::decompress_to_vec_with_limit(payload, MAX_BLOB_BYTES)
+                miniz_oxide::inflate::decompress_to_vec_with_limit(payload, limit)
                     .map_err(|e| format!("inflate blob {expected_sha}: {e:?}"))?
             }
             other => return Err(format!("unknown blob header {other} for {expected_sha}")),
@@ -974,43 +1071,73 @@ fn save_physical_slots(data_dir: &Path, ledger: &PhysicalSlotLedger) -> io::Resu
     write_json_atomic(&physical_slots_path(data_dir), ledger)
 }
 
-pub fn load_pending_tx(data_dir: &Path, game_id: &str) -> Option<PendingTransaction> {
-    let path = pending_tx_path(data_dir, game_id).ok()?;
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// Only a missing file means the game is idle. A failed read or decode
+/// still blocks launch, synchronization and destructive operations.
+fn load_journal(data_dir: &Path, game_id: &str) -> Option<Reply<Journal>> {
+    let bytes = match pending_tx_path(data_dir, game_id).and_then(fs::read) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("Cannot read the save transaction: {e}"))),
+    };
+    Some(
+        serde_json::from_slice::<Journal>(&bytes)
+            .map_err(|e| format!("Cannot read the save transaction: {e}"))
+            .and_then(|journal| {
+                let tx = &journal.tx;
+                if tx.game_id == game_id
+                    && valid_id(&tx.tx_id)
+                    && tx
+                        .dependencies()
+                        .iter()
+                        .all(|(set, rev)| valid_id(set) && valid_id(rev))
+                {
+                    Ok(journal)
+                } else {
+                    Err("Invalid save transaction".into())
+                }
+            }),
+    )
 }
 
-pub fn list_all_pending_txs(data_dir: &Path) -> Vec<PendingTransaction> {
+pub fn load_pending_tx(data_dir: &Path, game_id: &str) -> Option<Reply<PendingTransaction>> {
+    load_journal(data_dir, game_id).map(|result| result.map(|journal| journal.tx))
+}
+
+pub fn list_all_pending_txs(data_dir: &Path) -> Reply<Vec<PendingTransaction>> {
     let mut out = Vec::new();
     let games_dir = data_dir.join("games");
     let Ok(entries) = fs::read_dir(games_dir) else {
-        return out;
+        return Ok(out);
     };
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let path = entry.path().join(PENDING_TX_FILE);
-        if let Ok(bytes) = fs::read(path)
-            && let Ok(tx) = serde_json::from_slice::<PendingTransaction>(&bytes)
+        if let Some(game_id) = entry.file_name().to_str()
+            && valid_id(game_id)
+            && let Some(tx) = load_pending_tx(data_dir, game_id).transpose()?
         {
             out.push(tx);
         }
     }
     out.sort_by_key(|tx| tx.created_at);
-    out
+    Ok(out)
 }
 
-fn save_pending_tx(data_dir: &Path, tx: &PendingTransaction) -> io::Result<()> {
+fn save_pending_tx(
+    data_dir: &Path,
+    tx: PendingTransaction,
+    selection: Option<SelectionChange>,
+) -> io::Result<()> {
     let path = pending_tx_path(data_dir, &tx.game_id)?;
-    write_json_atomic(&path, tx)
+    write_json_atomic(&path, &Journal { tx, selection })
 }
 
-fn clear_pending_tx(data_dir: &Path, game_id: &str) {
-    if let Ok(path) = pending_tx_path(data_dir, game_id) {
-        let _ = fs::remove_file(&path);
-        sync_parent_dir(&path);
-    }
+fn clear_pending_tx(data_dir: &Path, game_id: &str) -> Reply<()> {
+    let path = pending_tx_path(data_dir, game_id).map_err(|e| e.to_string())?;
+    fs::remove_file(&path).map_err(|e| format!("Cannot finish the save transaction: {e}"))?;
+    sync_parent_dir(&path);
+    Ok(())
 }
 
 /// Ensures `game_id` has a valid `GameSaveSets` index.
@@ -1159,6 +1286,7 @@ pub fn load_existing_active_set_meta(data_dir: &Path, game_id: &str) -> Option<S
 }
 
 /// Returns the active save set's identifier if a game index exists.
+#[cfg(not(windows))]
 pub fn active_set_id(data_dir: &Path, game_id: &str) -> Option<String> {
     read_existing_game_sets(data_dir, game_id).map(|idx| idx.active_set_id)
 }
@@ -1386,16 +1514,28 @@ fn collect_files_for_location(
         roots.drive_c,
         roots.program_files,
     ) else {
+        #[cfg(windows)]
+        if windows::native(roots.drive_c) {
+            return Err(format!("Unsafe or unavailable save location: {}", loc.path));
+        }
         return Ok(Vec::new());
     };
-    let Ok(meta) = fs::symlink_metadata(&host) else {
-        return Ok(Vec::new());
+    let meta = match fs::symlink_metadata(&host) {
+        Ok(meta) => meta,
+        #[cfg(windows)]
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+        Err(_) => return Ok(Vec::new()),
     };
     if meta.file_type().is_symlink() {
         return Ok(Vec::new());
     }
 
+    #[cfg(not(windows))]
     let mut source = crate::network::Reader::new(roots.data_dir);
+    #[cfg(not(windows))]
+    let mut read = |path: &Path| source.read(path);
+    #[cfg(windows)]
+    let read = |path: &Path| fs::read(path);
     let mut out = Vec::new();
     match loc.kind {
         LocationKind::File => {
@@ -1418,9 +1558,7 @@ fn collect_files_for_location(
                     "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                 ));
             }
-            let data = source
-                .read(&host)
-                .map_err(|e| format!("read {}: {e}", host.display()))?;
+            let data = read(&host).map_err(|e| format!("read {}: {e}", host.display()))?;
             let (sha, _) = cas.put_blob(&loc.path, &data)?;
             let size = data.len() as u64;
             *total_bytes = total_bytes.saturating_add(size);
@@ -1443,6 +1581,10 @@ fn collect_files_for_location(
                 for entry in entries {
                     let entry = entry.map_err(|e| e.to_string())?;
                     let kind = entry.file_type().map_err(|e| e.to_string())?;
+                    #[cfg(windows)]
+                    if windows::reparse(&entry.metadata().map_err(|e| e.to_string())?) {
+                        return Err("Cannot back up a reparse point".into());
+                    }
                     if kind.is_symlink() {
                         continue;
                     }
@@ -1475,9 +1617,7 @@ fn collect_files_for_location(
                                 "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                             ));
                         }
-                        let data = source
-                            .read(&entry.path())
-                            .map_err(|e| format!("read {rel}: {e}"))?;
+                        let data = read(&entry.path()).map_err(|e| format!("read {rel}: {e}"))?;
                         let (sha, _) = cas.put_blob(&rel, &data)?;
                         let size = data.len() as u64;
                         *total_bytes = total_bytes.saturating_add(size);
@@ -1524,6 +1664,21 @@ fn is_auto_safety_backup(kind: RevisionKind) -> bool {
     )
 }
 
+fn matching_backup(
+    data_dir: &Path,
+    set_id: &str,
+    digest: &str,
+    groups: &[SnapshotGroup],
+    registry: &[SnapshotRegistryGroup],
+) -> Option<SaveRevision> {
+    let targets = snapshot_exact_targets(groups, registry);
+    list_set_revisions(data_dir, set_id).into_iter().find(|r| {
+        r.kind != RevisionKind::ActiveHead
+            && r.content_digest == digest
+            && snapshot_exact_targets(&r.groups, &r.registry_groups) == targets
+    })
+}
+
 /// Captures a verified, content-addressed snapshot of `meta`'s live host files
 /// and tracked registry subtrees into the CAS store, plus any untracked
 /// `extra_locations` and `extra_reg_keys` an operation is about to overwrite.
@@ -1547,6 +1702,8 @@ pub fn capture_live_snapshot(
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     let strict_limits = kind == RevisionKind::Manual;
+    #[cfg(windows)]
+    let strict_limits = strict_limits || windows::native(roots.drive_c);
 
     let primary_count = meta.profile.locations.iter().filter(|l| l.enabled).count();
     let enabled_locs: Vec<TrackedLocation> = meta
@@ -1557,6 +1714,21 @@ pub fn capture_live_snapshot(
         .chain(extra_locations)
         .cloned()
         .collect();
+
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        let mut permissions = windows::Permissions::read(roots.data_dir, &meta.game_id)?;
+        for loc in &enabled_locs {
+            permissions.require(
+                roots.data_dir,
+                &meta.game_id,
+                loc.anchor,
+                &loc.path,
+                loc.kind,
+            )?;
+            validate_save_location(loc.anchor, &loc.path, loc.kind, roots)?;
+        }
+    }
 
     for (idx, loc) in enabled_locs.iter().enumerate() {
         let is_extra = idx >= primary_count;
@@ -1601,6 +1773,15 @@ pub fn capture_live_snapshot(
             enabled_reg_keys.push(extra.clone());
         }
     }
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        let mut seen = std::collections::BTreeSet::new();
+        enabled_reg_keys.retain(|k| {
+            windows::logical_key(k)
+                .map(|key| seen.insert(key.to_lowercase()))
+                .unwrap_or(true)
+        });
+    }
     let exported_reg = reg_io.export_trees(&enabled_reg_keys)?;
     let mut registry_groups = Vec::new();
     for (idx, (root, tree)) in exported_reg.into_iter().enumerate() {
@@ -1642,23 +1823,23 @@ pub fn capture_live_snapshot(
     // Deduplicate automatic pre-mutation safety backups (`PreSwitch` / `PreRestore` /
     // `PreSync` / `PreImport`) when a visible backup in this save set already captures
     // the exact same files and registry contents (ignoring file mtime changes from swaps).
-    if is_auto_safety_backup(effective_kind) && !pinned && label.is_none() {
-        let wanted_targets = snapshot_exact_targets(&groups, &registry_groups);
-        if let Some(existing) = list_set_revisions(roots.data_dir, &meta.set_id)
-            .into_iter()
-            .find(|r| {
-                r.kind != RevisionKind::ActiveHead
-                    && r.content_digest == digest
-                    && snapshot_exact_targets(&r.groups, &r.registry_groups) == wanted_targets
-            })
-        {
-            if meta.head_rev.is_none() {
-                meta.head_rev = Some(existing.rev_id.clone());
-                meta.updated_at = library::now();
-                save_set_meta(roots.data_dir, meta).map_err(|e| format!("save set meta: {e}"))?;
-            }
-            return Ok(existing);
+    if is_auto_safety_backup(effective_kind)
+        && !pinned
+        && label.is_none()
+        && let Some(existing) = matching_backup(
+            roots.data_dir,
+            &meta.set_id,
+            &digest,
+            &groups,
+            &registry_groups,
+        )
+    {
+        if meta.head_rev.is_none() {
+            meta.head_rev = Some(existing.rev_id.clone());
+            meta.updated_at = library::now();
+            save_set_meta(roots.data_dir, meta).map_err(|e| format!("save set meta: {e}"))?;
         }
+        return Ok(existing);
     }
 
     let now = library::now();
@@ -1718,6 +1899,13 @@ fn is_safe_dir_for_clean(dir: &Path) -> bool {
             let Ok(kind) = entry.file_type() else {
                 return false;
             };
+            #[cfg(windows)]
+            if entry
+                .metadata()
+                .map_or(true, |meta| windows::reparse(&meta))
+            {
+                return false;
+            }
             if kind.is_symlink() {
                 return false;
             }
@@ -1762,15 +1950,8 @@ fn min_location_depth(anchor: Anchor, path: &str) -> usize {
     offset + base
 }
 
-/// Rejects a save location the player adds by hand that would make save-set
-/// switches delete files other than saves: system and asset paths, shared
-/// parents, and folders holding programs or game assets.
-pub fn validate_save_location(
-    anchor: Anchor,
-    path: &str,
-    kind: LocationKind,
-    roots: &HostRoots<'_>,
-) -> Result<(), String> {
+/// Shared by manual locations and incoming manifests before any host access.
+pub(crate) fn validate_portable_location(anchor: Anchor, path: &str) -> Result<(), String> {
     if is_unsafe_import_target(anchor, path) {
         return Err(format!(
             "{path} is a system, program or game asset path, not a save location"
@@ -1791,6 +1972,32 @@ pub fn validate_save_location(
             "{path} belongs to the user profile or ProgramData; choose the folder through the picker"
         ));
     }
+    Ok(())
+}
+
+/// Rejects a save location the player adds by hand that would make save-set
+/// switches delete files other than saves: system and asset paths, shared
+/// parents, and folders holding programs or game assets.
+pub fn validate_save_location(
+    anchor: Anchor,
+    path: &str,
+    kind: LocationKind,
+    roots: &HostRoots<'_>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        let host = windows::resolve(anchor, path, roots.game_folder)
+            .ok_or("Unsupported or unsafe Windows save location")?;
+        if anchor == Anchor::ProgramData && !path.contains('/') {
+            return Err("Select a game-specific folder under ProgramData".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(host)
+            && meta.is_dir() != (kind == LocationKind::Directory)
+        {
+            return Err("Save location type does not match".into());
+        }
+    }
+    validate_portable_location(anchor, path)?;
     if kind == LocationKind::Directory
         && let Some(host) = resolve_host_path(
             anchor,
@@ -1992,6 +2199,7 @@ fn import_staged_regs(stage_dir: &Path, reg_io: &dyn RegistryIo) -> Result<usize
 /// How one transaction treats the save set currently on disk.
 pub struct TxOptions<'a> {
     pub op: &'a str,
+    pub selection: Option<&'a SelectionChange>,
     pub backup_kind: RevisionKind,
     pub allow_empty_overwrite: bool,
     pub remove_scope: RemoveScope,
@@ -2027,11 +2235,30 @@ where
                 .into(),
         );
     }
+    #[cfg(windows)]
+    let permissions = if windows::native(roots.drive_c) {
+        native::require_idle(roots)?;
+        if !opts.extra_reg_imports.is_empty() {
+            return Err("Use a portable Hitode registry snapshot on Windows".into());
+        }
+        // The active game's mirror also protects ignored paths when a disjoint
+        // set switch uses the target itself as the occupant.
+        let active = saves::load_profile(roots.data_dir, game_id);
+        let profiles = [&occupant_meta.profile, &target_meta.profile, &active];
+        windows::authorize_removals(roots, game_id, opts.removed)
+            .and_then(|()| native::preflight(roots, target_rev))
+            .and_then(|()| windows::authorize_revision(roots, game_id, target_rev, &profiles))
+            .map_err(|error| format!("save_location_unavailable: {error}"))?
+    } else {
+        None
+    };
 
     // Pre-check disk space on app_data_dir and target volumes.
     check_disk_space(roots.data_dir, target_rev.total_bytes)?;
-    check_disk_space(roots.game_folder, target_rev.total_bytes)?;
-    check_disk_space(roots.drive_c, target_rev.total_bytes)?;
+    if !cfg!(windows) || !roots.drive_c.as_os_str().is_empty() {
+        check_disk_space(roots.game_folder, target_rev.total_bytes)?;
+        check_disk_space(roots.drive_c, target_rev.total_bytes)?;
+    }
 
     // Resolve every destination before touching anything, and abort up front if
     // any existing destination file exceeds the single-blob backup limit so we
@@ -2256,9 +2483,19 @@ where
         staging_dir: stage_dir.clone(),
         created_at: library::now(),
     };
-    if let Err(e) = save_pending_tx(roots.data_dir, &tx) {
+    #[cfg(windows)]
+    if let Err(error) = native::require_idle(roots) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(error);
+    }
+    if let Err(e) = save_pending_tx(roots.data_dir, tx, opts.selection.cloned()) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("persist save transaction journal: {e}"));
+    }
+
+    #[cfg(windows)]
+    if let Some(grant) = permissions {
+        grant.commit();
     }
 
     // Step 4 (Swap Files & Registry).
@@ -2285,7 +2522,7 @@ where
         record_set_slots_in_ledger(roots.data_dir, target_meta, roots);
     }
     commit_meta()?;
-    clear_pending_tx(roots.data_dir, game_id);
+    clear_pending_tx(roots.data_dir, game_id)?;
     let _ = fs::remove_dir_all(&stage_dir);
     prune_game_revisions_keeping(
         roots.data_dir,
@@ -2499,9 +2736,9 @@ fn has_tracked_targets(profile: &SaveProfile) -> bool {
 /// an unmaterialized snapshot (e.g. an inactive import or inactive sync pull
 /// with disjoint paths).
 ///
-/// - `allow_empty_target`: ONLY honored for a brand-new uninitialized save set
-///   (`head_rev.is_none()`). Automatic launch swaps MUST pass `false` so empty
-///   targets can never wipe existing saves.
+/// Empty targets require explicit confirmation. On Windows an untouched set
+/// can have an internal empty head after a one-shot switch. Automatic swaps
+/// and reverts always pass false and can never clear non-empty progress.
 pub fn switch_active_set_core(
     game_id: &str,
     target_set_id: &str,
@@ -2510,6 +2747,8 @@ pub fn switch_active_set_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<bool, String> {
+    #[cfg(windows)]
+    native::require_idle(roots)?;
     if load_pending_tx(roots.data_dir, game_id).is_some() {
         return Err(
             "cannot switch save sets while an interrupted transaction for this game needs recovery"
@@ -2524,6 +2763,21 @@ pub fn switch_active_set_core(
     }
     let target_meta = load_set_meta(roots.data_dir, target_set_id)
         .ok_or_else(|| format!("save set not found: {target_set_id}"))?;
+    let target_head = target_meta
+        .head_rev
+        .as_deref()
+        .and_then(|id| load_revision(roots.data_dir, target_set_id, id));
+    #[cfg(windows)]
+    if windows::native(roots.drive_c)
+        && let Some(id) = &target_meta.head_rev
+        && target_head.as_ref().is_none_or(|rev| {
+            rev.rev_id != *id
+                || rev.set_id != target_set_id
+                || rev.content_digest != compute_content_digest(&rev.groups, &rev.registry_groups)
+        })
+    {
+        return Err("Cannot switch to a missing or damaged save revision".into());
+    }
     let current_meta = load_set_meta(roots.data_dir, &index.active_set_id);
 
     let mut occupant = find_conflicting_occupant_set_id(
@@ -2569,21 +2823,9 @@ pub fn switch_active_set_core(
         )?;
     }
 
-    let previous_active = index.active_set_id.clone();
+    let selection = SelectionChange::new(&index, target_set_id, revert_after_run);
     index.active_set_id = target_set_id.to_owned();
-    if revert_after_run && previous_active != target_set_id {
-        index.temporary_revert_to = Some(previous_active);
-    } else if !revert_after_run {
-        index.temporary_revert_to = None;
-        // Persist the user's explicit permanent switch in `by_launch_key` so
-        // the next launch keeps the chosen save set instead of flipping back!
-        let exe_path = roots.game_folder.join(roots.exe);
-        if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-            index
-                .by_launch_key
-                .insert(fp.key(), target_set_id.to_owned());
-        }
-    }
+    index.temporary_revert_to = selection.next_return.clone();
     let mut committed_target = target_meta.clone();
     let cleared_suppressed = !revert_after_run && committed_target.suppressed_push_rev.is_some();
     if cleared_suppressed {
@@ -2593,22 +2835,23 @@ pub fn switch_active_set_core(
         committed_target.profile = occ.profile.clone();
         committed_target.updated_at = library::now();
     }
-    let commit_index = || -> Result<(), String> {
+    let mut commit_index = || -> Result<(), String> {
         if inherit_profile_from_occupant || cleared_suppressed {
             save_set_meta(roots.data_dir, &committed_target).map_err(|e| e.to_string())?;
         }
-        save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
+        selection.commit(roots, game_id, &mut index)?;
         sync_legacy_profile_mirror(roots.data_dir, game_id, &committed_target.profile);
         Ok(())
     };
 
     let mut swapped = false;
     if let Some(mut occ_meta) = occupant {
-        let target_rev = match target_meta
-            .head_rev
-            .as_deref()
-            .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
-        {
+        let empty_target = target_meta.head_rev.is_none();
+        #[cfg(windows)]
+        let empty_target = empty_target
+            || (windows::native(roots.drive_c)
+                && target_head.as_ref().is_some_and(native::empty_head));
+        let target_rev = match target_head {
             Some(rev) => rev,
             None => {
                 let empty = empty_revision(target_set_id);
@@ -2630,8 +2873,9 @@ pub fn switch_active_set_core(
             reg_io,
             &TxOptions {
                 op: "switch",
+                selection: Some(&selection),
                 backup_kind: RevisionKind::PreSwitch,
-                allow_empty_overwrite: allow_empty_target && target_meta.head_rev.is_none(),
+                allow_empty_overwrite: allow_empty_target && empty_target,
                 remove_scope: RemoveScope::All,
                 removed: &[],
                 extra_reg_imports: &[],
@@ -2639,15 +2883,10 @@ pub fn switch_active_set_core(
             commit_index,
         )?;
         swapped = true;
-    } else if let Some(target_rev) = target_meta
-        .head_rev
-        .as_deref()
-        .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
-        .filter(|rev| {
-            (revision_file_count(rev) > 0 || !rev.registry_groups.is_empty())
-                && !is_set_materialized_in_ledger(roots.data_dir, &target_meta, roots)
-        })
-    {
+    } else if let Some(target_rev) = target_head.filter(|rev| {
+        (revision_file_count(rev) > 0 || !rev.registry_groups.is_empty())
+            && !is_set_materialized_in_ledger(roots.data_dir, &target_meta, roots)
+    }) {
         // Target set holds a non-empty snapshot (e.g. inactive import or sync pull)
         // on disjoint paths not yet materialized onto disk: install it atomically.
         let mut self_occ = target_meta.clone();
@@ -2660,6 +2899,7 @@ pub fn switch_active_set_core(
             reg_io,
             &TxOptions {
                 op: "switch",
+                selection: Some(&selection),
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
@@ -2707,7 +2947,8 @@ pub fn recover_pending_tx_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<(), String> {
-    let tx = load_pending_tx(roots.data_dir, game_id)
+    let Journal { tx, selection } = load_journal(roots.data_dir, game_id)
+        .transpose()?
         .ok_or_else(|| format!("no interrupted save transaction for {game_id}"))?;
     let rollback_rev = load_revision(roots.data_dir, &tx.rollback_set_id, &tx.rollback_rev_id)
         .ok_or_else(|| format!("recovery snapshot missing: {}", tx.rollback_rev_id))?;
@@ -2722,8 +2963,47 @@ pub fn recover_pending_tx_core(
         ),
     };
     let mut apply_meta = load_set_meta(roots.data_dir, apply_set_id)
+        .filter(|m| m.game_id == game_id)
         .ok_or_else(|| format!("recovery save set missing: {apply_set_id}"))?;
+    let mut idx = ensure_game_sets(roots.data_dir, game_id, None).map_err(|e| e.to_string())?;
+    let whole_set = action == RecoveryAction::Rollback || tx.remove_scope == RemoveScope::All;
+    // Legacy journals did not distinguish the active set from the owner
+    // of the displaced files. Preserve their original recovery choice.
+    let change = if whole_set && (selection.is_some() || idx.active_set_id != *apply_set_id) {
+        let (active, return_to) = match (&selection, action) {
+            (Some(change), RecoveryAction::Rollback) => {
+                (&change.previous_active, change.previous_return.clone())
+            }
+            (Some(change), RecoveryAction::Retry) => (apply_set_id, change.next_return.clone()),
+            (None, _) => (apply_set_id, None),
+        };
+        if !idx.set_ids.contains(active)
+            || return_to
+                .as_ref()
+                .is_some_and(|id| id == active || !idx.set_ids.contains(id))
+        {
+            return Err("Recovery save set missing".into());
+        }
+        let active = active.clone();
+        let change = selection.unwrap_or_else(|| SelectionChange::new(&idx, &active, false));
+        idx.active_set_id = active;
+        idx.temporary_revert_to = return_to;
+        Some(change)
+    } else {
+        None
+    };
 
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        native::require_idle(roots)?;
+        windows::authorize_revision(roots, game_id, &rollback_rev, &[])?;
+        if let Some(revision) = &target_rev {
+            windows::authorize_revision(roots, game_id, revision, &[])?;
+        }
+        windows::authorize_removals(roots, game_id, &tx.removed)?;
+        check_disk_space(roots.data_dir, apply_rev.total_bytes)?;
+        native::preflight(roots, &apply_rev)?;
+    }
     let mut destinations = Vec::new();
     for (g_idx, group) in apply_rev.groups.iter().enumerate() {
         for (f_idx, file) in group.files.iter().enumerate() {
@@ -2762,10 +3042,13 @@ pub fn recover_pending_tx_core(
     };
 
     // Staged `.reg` files of the interrupted transaction stay for a retry.
-    fs::create_dir_all(&tx.staging_dir).map_err(|e| format!("recreate staging dir: {e}"))?;
+    let staging = staging_root(roots.data_dir).join(&tx.tx_id);
+    fs::create_dir_all(&staging).map_err(|e| format!("recreate staging dir: {e}"))?;
     let cas = CasStore::new(roots.data_dir);
-    let staged_ops = stage_target(&cas, &apply_rev, &destinations, &tx.staging_dir, &[])?;
+    let staged_ops = stage_target(&cas, &apply_rev, &destinations, &staging, &[])?;
 
+    #[cfg(windows)]
+    native::require_idle(roots)?;
     apply_removals(&removals)?;
     for (staged, dest, rel) in &staged_ops {
         install_staged_file(staged, dest).map_err(|e| format!("recover {rel}: {e}"))?;
@@ -2795,11 +3078,10 @@ pub fn recover_pending_tx_core(
             if !tx.managed_reg_roots.is_empty() {
                 reg_io.restore_trees(&tx.managed_reg_roots, &apply_trees)?;
             }
-            import_staged_regs(&tx.staging_dir, reg_io)?;
+            import_staged_regs(&staging, reg_io)?;
         }
     }
 
-    let whole_set = action == RecoveryAction::Rollback || tx.remove_scope == RemoveScope::All;
     if action == RecoveryAction::Retry {
         let now = library::now();
         let mut meta_dirty = false;
@@ -2837,19 +3119,14 @@ pub fn recover_pending_tx_core(
         }
         record_set_slots_in_ledger(roots.data_dir, &apply_meta, roots);
     }
-    if let Ok(mut idx) = ensure_game_sets(roots.data_dir, &tx.game_id, None)
-        && idx.set_ids.iter().any(|id| id == apply_set_id)
-    {
-        if idx.active_set_id != *apply_set_id && whole_set {
-            idx.active_set_id = apply_set_id.clone();
-            save_game_sets(roots.data_dir, &tx.game_id, &idx).map_err(|e| e.to_string())?;
-        }
-        if idx.active_set_id == *apply_set_id {
-            sync_legacy_profile_mirror(roots.data_dir, &tx.game_id, &apply_meta.profile);
-        }
+    if let Some(change) = change {
+        change.commit(roots, game_id, &mut idx)?;
     }
-    clear_pending_tx(roots.data_dir, game_id);
-    let _ = fs::remove_dir_all(&tx.staging_dir);
+    if idx.active_set_id == *apply_set_id {
+        sync_legacy_profile_mirror(roots.data_dir, game_id, &apply_meta.profile);
+    }
+    clear_pending_tx(roots.data_dir, game_id)?;
+    let _ = fs::remove_dir_all(staging);
     Ok(())
 }
 
@@ -2878,7 +3155,7 @@ pub fn inspect_launch_save_set(
     exe_path: &Path,
     roots: &HostRoots<'_>,
 ) -> Result<(LaunchSaveCheck, Option<LaunchFingerprint>), String> {
-    if let Some(tx) = load_pending_tx(data_dir, &game.id) {
+    if let Some(tx) = load_pending_tx(data_dir, &game.id).transpose()? {
         return Ok((LaunchSaveCheck::PendingTxBlocked { tx }, None));
     }
     let work_key = crate::metadata::Key::of(game).map(crate::metadata::Key::into_string);
@@ -2889,6 +3166,10 @@ pub fn inspect_launch_save_set(
     if let Some(set_id) = launch_set_id(&index, &fp.key())
         && let Some(meta) = load_set_meta(data_dir, &set_id)
     {
+        #[cfg(windows)]
+        if windows::native(roots.drive_c) && !native::compatible(&meta, &fp) {
+            return Err("save_variant_mismatch".into());
+        }
         let will_swap = meta.set_id != index.active_set_id && {
             let cur = load_set_meta(data_dir, &index.active_set_id);
             find_conflicting_occupant_set_id(data_dir, &meta, roots, cur.as_ref()).is_some()
@@ -2975,6 +3256,14 @@ pub fn prepare_launch_save_set(
             Ok((updated.active_set_id, updated.temporary_revert_to))
         }
         LaunchSaveCheck::NewLaunchVariant { current_set_id, .. } => {
+            #[cfg(windows)]
+            if windows::native(roots.drive_c)
+                && let Some(fp) = fp_opt
+                && let Some(meta) = load_set_meta(roots.data_dir, &current_set_id)
+                && !native::compatible(&meta, &fp)
+            {
+                return Err("save_variant_mismatch".into());
+            }
             // Do NOT silently fork an invisible save set on codepage or exe
             // changes: continue using the current active save set safely.
             // Players who want edition isolation explicitly create & bind a
@@ -2997,16 +3286,32 @@ pub fn create_save_set_core(
     clone_from_set_id: Option<&str>,
     compat: Option<LaunchFingerprint>,
 ) -> Result<SaveSetMeta, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("save set name cannot be empty".into());
-    }
     let mut index =
         ensure_game_sets(data_dir, game_id, work_key.clone()).map_err(|e| e.to_string())?;
     let base_profile = clone_from_set_id
         .and_then(|id| load_set_meta(data_dir, id))
         .map(|m| m.profile)
         .unwrap_or_default();
+    let meta = new_set_meta(game_id, work_key, name, base_profile, compat)?;
+    save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
+    index.set_ids.push(meta.set_id.clone());
+    save_game_sets(data_dir, game_id, &index).map_err(|e| e.to_string())?;
+    Ok(meta)
+}
+
+/// Build a set without making it selectable. Sync attaches a complete
+/// revision before linking the set into the game's index.
+pub(crate) fn new_set_meta(
+    game_id: &str,
+    work_key: Option<String>,
+    name: String,
+    base_profile: SaveProfile,
+    compat: Option<LaunchFingerprint>,
+) -> Result<SaveSetMeta, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("save set name cannot be empty".into());
+    }
     let now = library::now();
     let meta = SaveSetMeta {
         version: STORE_VERSION,
@@ -3023,9 +3328,6 @@ pub fn create_save_set_core(
         created_at: now,
         updated_at: now,
     };
-    save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
-    index.set_ids.push(meta.set_id.clone());
-    save_game_sets(data_dir, game_id, &index).map_err(|e| e.to_string())?;
     Ok(meta)
 }
 
@@ -3051,6 +3353,7 @@ pub fn restore_backup_core(
         .ok_or_else(|| "backup snapshot not found".to_owned())?;
 
     let switching_set = set_id != index.active_set_id;
+    let selection = switching_set.then(|| SelectionChange::new(&index, set_id, false));
     let backup_kind = if switching_set {
         RevisionKind::PreSwitch
     } else {
@@ -3100,6 +3403,7 @@ pub fn restore_backup_core(
         reg_io,
         &TxOptions {
             op: "restore",
+            selection: selection.as_ref(),
             backup_kind,
             allow_empty_overwrite,
             remove_scope: RemoveScope::All,
@@ -3110,14 +3414,10 @@ pub fn restore_backup_core(
             save_set_meta(roots.data_dir, &next_target_meta).map_err(|e| e.to_string())?;
             crate::save_sync::bump_local_head_seq(roots.data_dir);
             // Keep active_set_id and launch binding synchronized with what is now on disk!
-            if switching_set {
+            if let Some(change) = &selection {
                 index.active_set_id = set_id.to_owned();
                 index.temporary_revert_to = None;
-                let exe_path = roots.game_folder.join(roots.exe);
-                if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-                    index.by_launch_key.insert(fp.key(), set_id.to_owned());
-                }
-                save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
+                change.commit(roots, game_id, &mut index)?;
                 sync_legacy_profile_mirror(roots.data_dir, game_id, &next_target_meta.profile);
             }
             Ok(())
@@ -3180,7 +3480,14 @@ pub fn export_save_set_core(
             version: crate::save_archive::PACKAGE_VERSION,
             set_id: meta.set_id.clone(),
             set_name: meta.name.clone(),
-            work_key: meta.work_key.clone(),
+            work_key: crate::save_sync::resolve_work_key(
+                game,
+                &crate::save_sync::load_sync_state(roots.data_dir)?,
+                &crate::save_sync::load_or_create_device_identity(roots.data_dir)
+                    .map_err(|e| e.to_string())?
+                    .device_id,
+                Some(roots.game_folder),
+            ),
             game_title: game.title.clone(),
             created_at: library::now(),
             groups: rev.groups.clone(),
@@ -3202,6 +3509,17 @@ pub fn execute_import_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<ImportResult, String> {
+    let loaded = load_import_source(&req.paths, roots.codepage)?;
+    execute_loaded_import(game, req, roots, reg_io, loaded)
+}
+
+fn execute_loaded_import(
+    game: &LibraryGame,
+    req: &ExecuteImportRequest,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    loaded: crate::save_archive::LoadedImportSource,
+) -> Result<ImportResult, String> {
     if load_pending_tx(roots.data_dir, &game.id).is_some() {
         return Err("cannot import while a previous save transaction needs recovery".into());
     }
@@ -3218,7 +3536,6 @@ pub fn execute_import_core(
     let base_meta = load_set_meta(roots.data_dir, base_set_id)
         .ok_or_else(|| format!("save set not found: {base_set_id}"))?;
 
-    let loaded = load_import_source(&req.paths, roots.codepage)?;
     let override_target = match (&req.override_anchor, &req.override_path) {
         (Some(anchor), Some(path)) => {
             let clean = sanitize_rel_path(path)?;
@@ -3431,6 +3748,7 @@ pub fn execute_import_core(
             reg_io,
             &TxOptions {
                 op: "import",
+                selection: None,
                 backup_kind: RevisionKind::PreImport,
                 allow_empty_overwrite: req.allow_empty_overwrite,
                 remove_scope: match req.mode {
@@ -3520,6 +3838,7 @@ pub fn execute_import_core(
 
     let mut occupant = load_set_meta(roots.data_dir, &index.active_set_id)
         .ok_or_else(|| "active save set missing".to_owned())?;
+    let selection = SelectionChange::new(&index, &target_meta.set_id, req.revert_after_run);
     let applied = apply_revision_transactional(
         &game.id,
         &mut occupant,
@@ -3529,6 +3848,7 @@ pub fn execute_import_core(
         reg_io,
         &TxOptions {
             op: "import",
+            selection: Some(&selection),
             backup_kind: RevisionKind::PreSwitch,
             allow_empty_overwrite: req.allow_empty_overwrite,
             remove_scope: RemoveScope::All,
@@ -3538,20 +3858,9 @@ pub fn execute_import_core(
         || {
             let mut next_index =
                 ensure_game_sets(roots.data_dir, &game.id, None).map_err(|e| e.to_string())?;
-            let prev = next_index.active_set_id.clone();
             next_index.active_set_id = target_meta.set_id.clone();
-            if req.revert_after_run && prev != target_meta.set_id {
-                next_index.temporary_revert_to = Some(prev);
-            } else {
-                next_index.temporary_revert_to = None;
-                let exe_path = roots.game_folder.join(roots.exe);
-                if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-                    next_index
-                        .by_launch_key
-                        .insert(fp.key(), target_meta.set_id.clone());
-                }
-            }
-            save_game_sets(roots.data_dir, &game.id, &next_index).map_err(|e| e.to_string())?;
+            next_index.temporary_revert_to = selection.next_return.clone();
+            selection.commit(roots, &game.id, &mut next_index)?;
             sync_legacy_profile_mirror(roots.data_dir, &game.id, &target_meta.profile);
             Ok(())
         },
@@ -3566,7 +3875,9 @@ pub fn execute_import_core(
                     Some(previous) => {
                         let _ = save_set_meta(roots.data_dir, previous);
                     }
-                    None => remove_set_storage(roots.data_dir, &game.id, &target_meta.set_id),
+                    None => {
+                        let _ = remove_set_storage(roots.data_dir, &game.id, &target_meta.set_id);
+                    }
                 }
             }
             return Err(e);
@@ -3670,19 +3981,20 @@ fn compose_import_revision(
 }
 
 /// Removes a save set from its game's index, the slot ledger and the store.
-pub(crate) fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) {
-    if let Ok(mut index) = ensure_game_sets(data_dir, game_id, None) {
-        index.set_ids.retain(|id| id != set_id);
-        index.by_launch_key.retain(|_, v| v != set_id);
-        if index.temporary_revert_to.as_deref() == Some(set_id) {
-            index.temporary_revert_to = None;
-        }
-        let _ = save_game_sets(data_dir, game_id, &index);
+pub(crate) fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) -> io::Result<()> {
+    let mut index = ensure_game_sets(data_dir, game_id, None)?;
+    index.set_ids.retain(|id| id != set_id);
+    index.by_launch_key.retain(|_, v| v != set_id);
+    if index.temporary_revert_to.as_deref() == Some(set_id) {
+        index.temporary_revert_to = None;
     }
+    // Unlink first. A failed index write must leave the referenced data intact.
+    save_game_sets(data_dir, game_id, &index)?;
     purge_ledger(data_dir, |entry| entry.set_id == set_id);
     if let Ok(dir) = set_dir(data_dir, set_id) {
         let _ = fs::remove_dir_all(dir);
     }
+    Ok(())
 }
 
 /// Tracks every registry subtree an import wrote, so switching sets later
@@ -3900,8 +4212,14 @@ fn prune_game_revisions_keeping(
         protected.insert((set_id.to_owned(), rev_id.to_owned()));
     }
     if let Some(tx) = load_pending_tx(data_dir, game_id) {
-        protected.insert((tx.rollback_set_id, tx.rollback_rev_id));
-        protected.insert((tx.target_set_id, tx.target_rev_id));
+        let Ok(tx) = tx else {
+            // We cannot identify this game's recovery snapshots.
+            return 0;
+        };
+        protected.extend(
+            tx.dependencies()
+                .map(|(set, rev)| (set.to_owned(), rev.to_owned())),
+        );
     }
     for set_id in &set_ids {
         if let Some(head) = load_set_meta(data_dir, set_id).and_then(|m| m.head_rev) {
@@ -4134,6 +4452,14 @@ pub fn total_save_store_bytes(data_dir: &Path) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
+    let game = lookup_entry(app, game_id)?;
+    if game.folder.as_os_str().is_empty() {
+        return Err("game is unlinked".into());
+    }
+    Ok(game)
+}
+
+pub(crate) fn lookup_entry(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
     let state = app.state::<Mutex<Library>>();
     let lib = state.lock().unwrap();
     lib.games
@@ -4143,6 +4469,13 @@ pub(crate) fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame,
         .ok_or_else(|| format!("game not found: {game_id}"))
 }
 
+#[cfg(windows)]
+pub(crate) fn drive_c_for(_app: &AppHandle) -> PathBuf {
+    // Native locations use known folders, never a Wine prefix.
+    PathBuf::new()
+}
+
+#[cfg(not(windows))]
 pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     if let Ok(drive) = crate::drive::drive(app) {
@@ -4184,7 +4517,20 @@ pub(crate) fn with_registry_io<R>(
     f(&reg)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+#[cfg(windows)]
+pub(crate) fn with_registry_io<R>(
+    _app: &AppHandle,
+    data_dir: &Path,
+    game: &LibraryGame,
+    f: impl FnOnce(&dyn RegistryIo) -> R,
+) -> R {
+    f(&windows::NativeRegistry {
+        data: data_dir,
+        game: &game.id,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
 pub(crate) fn with_registry_io<R>(
     _app: &AppHandle,
     _data_dir: &Path,
@@ -4221,6 +4567,10 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
         for set_id in &index.set_ids {
             if let Some(meta) = load_set_meta(&data_dir, set_id) {
                 let revs = list_set_revisions(&data_dir, set_id);
+                #[cfg(windows)]
+                let head_rev = native::visible_head(&meta, &revs);
+                #[cfg(not(windows))]
+                let head_rev = meta.head_rev;
                 sets.push(SaveSetSummary {
                     set_id: meta.set_id.clone(),
                     name: meta.name,
@@ -4233,7 +4583,7 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
                         .iter()
                         .filter(|r| r.enabled && !r.shared_conflict)
                         .count(),
-                    head_rev: meta.head_rev,
+                    head_rev,
                     backup_count: revs
                         .iter()
                         .filter(|r| r.kind != RevisionKind::ActiveHead)
@@ -4243,7 +4593,7 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
                 });
             }
         }
-        let pending_tx = load_pending_tx(&data_dir, &game_id);
+        let pending_tx = load_pending_tx(&data_dir, &game_id).transpose()?;
         let backup_bytes = game_backup_bytes(&data_dir, &game_id);
         Ok(GameSaveSetsView {
             game_id,
@@ -4388,7 +4738,13 @@ pub(crate) fn delete_save_set_core(
     game_id: &str,
     set_id: &str,
 ) -> Result<(), String> {
+    if load_pending_tx(data_dir, game_id).is_some() {
+        return Err("Recover the interrupted save operation before deleting a save set".into());
+    }
     let index = ensure_game_sets(data_dir, game_id, None).map_err(|e| e.to_string())?;
+    if index.temporary_revert_to.as_deref() == Some(set_id) {
+        return Err("Cannot delete the return target of a temporary save set".into());
+    }
     if index.active_set_id == set_id {
         return Err("cannot delete the active save set; switch to another set first".into());
     }
@@ -4411,9 +4767,13 @@ pub(crate) fn delete_save_set_core(
         && let (Some(work_key), Some(sync_set_id)) =
             (meta.work_key.as_deref(), meta.sync_set_id.as_deref())
     {
-        let _ = crate::save_sync::record_set_tombstone(data_dir, work_key, sync_set_id);
+        let last = meta
+            .head_rev
+            .as_deref()
+            .and_then(|id| load_revision(data_dir, set_id, id));
+        crate::save_sync::record_set_tombstone(data_dir, work_key, sync_set_id, last.as_ref())?;
     }
-    remove_set_storage(data_dir, game_id, set_id);
+    remove_set_storage(data_dir, game_id, set_id).map_err(|e| e.to_string())?;
     let _ = prune_and_gc(data_dir, Some(game_id), Duration::from_secs(GC_GRACE_SECS));
     Ok(())
 }
@@ -4483,6 +4843,8 @@ pub async fn save_set_bind_launch_key(
     game_id: String,
     set_id: String,
 ) -> Reply<()> {
+    #[cfg(windows)]
+    let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let game = lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -4492,6 +4854,8 @@ pub async fn save_set_bind_launch_key(
             return Err("save set does not belong to this game".into());
         }
         let exe_path = game.folder.join(&game.exe);
+        #[cfg(windows)]
+        native::require_idle(&build_roots(&data_dir, Path::new(""), &game))?;
         let fp = compute_launch_fingerprint(&exe_path, game.codepage)
             .map_err(|e| format!("fingerprint executable: {e}"))?;
         index.by_launch_key.insert(fp.key(), set_id.clone());
@@ -4499,7 +4863,11 @@ pub async fn save_set_bind_launch_key(
         if let Some(mut meta) = load_set_meta(&data_dir, &set_id) {
             meta.compat = Some(fp);
             meta.updated_at = library::now();
-            let _ = save_set_meta(&data_dir, &meta);
+            let saved = save_set_meta(&data_dir, &meta);
+            #[cfg(windows)]
+            saved.map_err(|e| e.to_string())?;
+            #[cfg(not(windows))]
+            let _ = saved;
         }
         Ok(())
     })
@@ -4657,31 +5025,35 @@ pub async fn save_backup_delete(
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let index = ensure_game_sets(&data_dir, &game_id, None).map_err(|e| e.to_string())?;
-        if !index.set_ids.iter().any(|id| id == &set_id) {
-            return Err("save set does not belong to this game".into());
-        }
-        let meta =
-            load_set_meta(&data_dir, &set_id).ok_or_else(|| "save set not found".to_owned())?;
-        if meta.head_rev.as_deref() == Some(&rev_id) {
-            return Err("cannot delete the latest head snapshot of a save set".into());
-        }
-        let rev = load_revision(&data_dir, &set_id, &rev_id)
-            .ok_or_else(|| "backup snapshot not found".to_owned())?;
-        if rev.pinned {
-            return Err("unpin this backup before deleting it".into());
-        }
-        let path = rev_path(&data_dir, &set_id, &rev_id).map_err(|e| e.to_string())?;
-        fs::remove_file(path).map_err(|e| e.to_string())?;
-        let _ = prune_and_gc(
-            &data_dir,
-            Some(&game_id),
-            Duration::from_secs(GC_GRACE_SECS),
-        );
-        Ok(())
+        delete_backup_core(&data_dir, &game_id, &set_id, &rev_id)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The profile lock covers both dependency checks and removal.
+fn delete_backup_core(data_dir: &Path, game_id: &str, set_id: &str, rev_id: &str) -> Reply<()> {
+    if let Some(tx) = load_pending_tx(data_dir, game_id).transpose()?
+        && tx.dependencies().contains(&(set_id, rev_id))
+    {
+        return Err("Cannot delete a backup needed for recovery".into());
+    }
+    let index = ensure_game_sets(data_dir, game_id, None).map_err(|e| e.to_string())?;
+    if !index.set_ids.iter().any(|id| id == set_id) {
+        return Err("save set does not belong to this game".into());
+    }
+    let meta = load_set_meta(data_dir, set_id).ok_or("save set not found")?;
+    if meta.head_rev.as_deref() == Some(rev_id) {
+        return Err("cannot delete the latest head snapshot of a save set".into());
+    }
+    let rev = load_revision(data_dir, set_id, rev_id).ok_or("backup snapshot not found")?;
+    if rev.pinned {
+        return Err("unpin this backup before deleting it".into());
+    }
+    let path = rev_path(data_dir, set_id, rev_id).map_err(|e| e.to_string())?;
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    let _ = prune_and_gc(data_dir, Some(game_id), Duration::from_secs(GC_GRACE_SECS));
+    Ok(())
 }
 
 #[tauri::command]
@@ -4752,7 +5124,7 @@ pub struct ResolvedPickedLocation {
     pub kind: LocationKind,
 }
 
-fn sanitize_export_stem(raw: &str) -> String {
+pub(crate) fn sanitize_export_stem(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
         if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
@@ -4769,8 +5141,12 @@ fn sanitize_export_stem(raw: &str) -> String {
     }
 }
 
+pub(crate) fn export_extension(raw: bool) -> &'static str {
+    if raw { "zip" } else { "htsave.zip" }
+}
+
 fn export_filename(game: &LibraryGame, set_name: Option<&str>, raw_zip: bool) -> String {
-    let ext = if raw_zip { "zip" } else { "htsave" };
+    let ext = export_extension(raw_zip);
     let game_stem = sanitize_export_stem(&game.title);
     match set_name {
         Some(name) if !name.is_empty() && name != DEFAULT_SET_NAME => {
@@ -4932,6 +5308,8 @@ pub fn delete_orphans_core(
                 && let Some(meta) = load_set_meta(data_dir, set_id)
                 && !known.contains(meta.game_id.as_str())
                 && only_game_id.is_none_or(|target| target == meta.game_id)
+                && load_pending_tx(data_dir, &meta.game_id).is_none()
+                && !has_temporary_revert(data_dir, &meta.game_id)
             {
                 let _ = fs::remove_dir_all(entry.path());
                 removed_ids.insert(meta.game_id);
@@ -4943,12 +5321,11 @@ pub fn delete_orphans_core(
         if let Ok(idx_path) = game_sets_path(data_dir, &gid) {
             let _ = fs::remove_file(idx_path);
         }
-        clear_pending_tx(data_dir, &gid);
     }
     prune_and_gc(data_dir, None, Duration::from_secs(0))
 }
 
-fn rel_under_root(target: &Path, root: &Path) -> Option<String> {
+pub(crate) fn rel_under_root(target: &Path, root: &Path) -> Option<String> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let rel = target.strip_prefix(&canon_root).ok()?;
     let mut parts = Vec::new();
@@ -4975,6 +5352,10 @@ pub fn resolve_picked_host_path(
 ) -> Result<ResolvedPickedLocation, String> {
     let meta =
         fs::symlink_metadata(host_path).map_err(|_| "selected path does not exist".to_owned())?;
+    #[cfg(windows)]
+    if windows::reparse(&meta) {
+        return Err("Reparse points cannot be tracked as saves".to_owned());
+    }
     if meta.file_type().is_symlink() {
         return Err("symbolic links cannot be tracked as save locations".into());
     }
@@ -4997,6 +5378,10 @@ pub fn resolve_picked_host_path(
     }
 
     // 2. UserProfile (`drive_c/users/<user>/...` or `drive_c/users/Public/...`).
+    #[cfg(windows)]
+    if windows::native(drive_c) {
+        return windows::picked(&canon, kind);
+    }
     if let Some(drive_rel) = rel_under_root(&canon, drive_c) {
         let parts: Vec<&str> = drive_rel.split('/').collect();
         if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("users") {
@@ -5113,6 +5498,43 @@ pub async fn save_export_interactive(
     };
     let filename = export_filename(&game, set_name.as_deref(), raw_zip);
 
+    let app_clone = app.clone();
+    export_interactive(app, filename, move |dest_path| {
+        let _guard = saves::lock_profiles();
+        let roots = build_roots(&data_dir, &drive_c, &game);
+        with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            export_save_set_core(&game, set_id.as_deref(), dest_path, raw_zip, &roots, reg_io)
+        })
+    })
+    .await
+}
+
+#[cfg(any(mobile, test))]
+struct ExportStage(PathBuf);
+
+#[cfg(any(mobile, test))]
+impl ExportStage {
+    fn create(cache: &Path) -> Reply<Self> {
+        let root = cache.join("save-exports");
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let path = root.join(new_random_id("export"));
+        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(any(mobile, test))]
+impl Drop for ExportStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) async fn export_interactive(
+    app: AppHandle,
+    filename: String,
+    export: impl FnOnce(&Path) -> Reply<u64> + Send + 'static,
+) -> Reply<Option<ExportOutcome>> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
@@ -5125,23 +5547,9 @@ pub async fn save_export_interactive(
         };
         let dest_path = file.into_path().map_err(|e| e.to_string())?;
         let dest_for_reveal = dest_path.clone();
-        let app_clone = app.clone();
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
-            let _guard = saves::lock_profiles();
-            let roots = build_roots(&data_dir, &drive_c, &game);
-            with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-                export_save_set_core(
-                    &game,
-                    set_id.as_deref(),
-                    &dest_path,
-                    raw_zip,
-                    &roots,
-                    reg_io,
-                )
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let bytes = tauri::async_runtime::spawn_blocking(move || export(&dest_path))
+            .await
+            .map_err(|e| e.to_string())??;
         let _ = crate::library::reveal_path(dest_for_reveal.clone());
         let label = dest_for_reveal
             .file_name()
@@ -5158,28 +5566,13 @@ pub async fn save_export_interactive(
     #[cfg(mobile)]
     {
         use tauri_plugin_storage::StorageExt;
-        let cache_dir = app
-            .path()
-            .app_cache_dir()
-            .map_err(|e| e.to_string())?
-            .join("save-exports");
-        let _ = fs::create_dir_all(&cache_dir);
-        let tmp_path = cache_dir.join(&filename);
-        let tmp_for_export = tmp_path.clone();
-        let app_clone = app.clone();
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
-            let _guard = saves::lock_profiles();
-            let roots = build_roots(&data_dir, &drive_c, &game);
-            with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-                export_save_set_core(
-                    &game,
-                    set_id.as_deref(),
-                    &tmp_for_export,
-                    raw_zip,
-                    &roots,
-                    reg_io,
-                )
-            })
+        let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        let name = filename.clone();
+        let (_stage, tmp_path, bytes) = tauri::async_runtime::spawn_blocking(move || {
+            let stage = ExportStage::create(&cache)?;
+            let path = stage.0.join(name);
+            let bytes = export(&path)?;
+            Ok::<_, String>((stage, path, bytes))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -5197,7 +5590,6 @@ pub async fn save_export_interactive(
         #[cfg(target_os = "android")]
         {
             let exported = app.storage().save_file(&tmp_path, &filename).await?;
-            let _ = fs::remove_file(&tmp_path);
             Ok(exported.map(|e| ExportOutcome {
                 label: e.label,
                 path: e.path,
@@ -5207,10 +5599,11 @@ pub async fn save_export_interactive(
     }
 }
 
-struct BatchExport {
-    count: usize,
-    bytes: u64,
-    failed: Vec<String>,
+#[derive(Default)]
+pub(crate) struct BatchExport {
+    pub(crate) count: usize,
+    pub(crate) bytes: u64,
+    pub(crate) failed: Vec<String>,
 }
 
 /// Exports the active save set of each game into `dest_dir`, never
@@ -5224,7 +5617,7 @@ fn export_games_into(
     raw_zip: bool,
 ) -> BatchExport {
     let _guard = saves::lock_profiles();
-    let ext = if raw_zip { "zip" } else { "htsave" };
+    let ext = export_extension(raw_zip);
     let mut out = BatchExport {
         count: 0,
         bytes: 0,
@@ -5277,6 +5670,19 @@ pub async fn save_export_batch(
         return Ok(None);
     }
 
+    let app_clone = app.clone();
+    export_batch_interactive(app, move |dest| {
+        Ok(export_games_into(
+            &app_clone, &data_dir, &drive_c, &games, dest, raw_zip,
+        ))
+    })
+    .await
+}
+
+pub(crate) async fn export_batch_interactive(
+    app: AppHandle,
+    export: impl FnOnce(&Path) -> Reply<BatchExport> + Send + 'static,
+) -> Reply<Option<BatchExportOutcome>> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
@@ -5289,12 +5695,9 @@ pub async fn save_export_batch(
         };
         let dest_dir = folder.into_path().map_err(|e| e.to_string())?;
         let dest_for_reveal = dest_dir.clone();
-        let app_clone = app.clone();
-        let batch = tauri::async_runtime::spawn_blocking(move || {
-            export_games_into(&app_clone, &data_dir, &drive_c, &games, &dest_dir, raw_zip)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let batch = tauri::async_runtime::spawn_blocking(move || export(&dest_dir))
+            .await
+            .map_err(|e| e.to_string())??;
         if batch.count == 0 {
             return Err(batch.failed.join("\n"));
         }
@@ -5317,37 +5720,18 @@ pub async fn save_export_batch(
     {
         use tauri_plugin_storage::StorageExt;
         let folder_name = format!("Hitode-Saves-{}", library::now());
-        let stage_dir = app
-            .path()
-            .app_cache_dir()
-            .map_err(|e| e.to_string())?
-            .join("save-exports")
-            .join(&folder_name);
-        fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-        let stage_for_work = stage_dir.clone();
-        let app_clone = app.clone();
-        let batch = tauri::async_runtime::spawn_blocking(move || {
-            export_games_into(
-                &app_clone,
-                &data_dir,
-                &drive_c,
-                &games,
-                &stage_for_work,
-                raw_zip,
-            )
+        let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        let (stage, batch) = tauri::async_runtime::spawn_blocking(move || {
+            let stage = ExportStage::create(&cache)?;
+            let batch = export(&stage.0)?;
+            Ok::<_, String>((stage, batch))
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())??;
         if batch.count == 0 {
-            let _ = fs::remove_dir_all(&stage_dir);
             return Err(batch.failed.join("\n"));
         }
-
-        let exported = app
-            .storage()
-            .export_folder(&stage_dir, &folder_name)
-            .await?;
-        let _ = fs::remove_dir_all(&stage_dir);
+        let exported = app.storage().export_folder(&stage.0, &folder_name).await?;
         Ok(exported.map(|e| BatchExportOutcome {
             count: batch.count,
             bytes: batch.bytes,
@@ -5558,8 +5942,11 @@ pub async fn save_tx_status(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
         match game_id {
-            Some(id) => Ok(load_pending_tx(&data_dir, &id).into_iter().collect()),
-            None => Ok(list_all_pending_txs(&data_dir)),
+            Some(id) => Ok(load_pending_tx(&data_dir, &id)
+                .transpose()?
+                .into_iter()
+                .collect()),
+            None => list_all_pending_txs(&data_dir),
         }
     })
     .await
@@ -5588,10 +5975,9 @@ pub async fn save_tx_recover(app: AppHandle, game_id: String, action: RecoveryAc
 /// thread before booting a game session, returning the save set the session
 /// records into (`None`: the active set) and the set to revert to afterwards.
 ///
-/// Only an interrupted transaction blocks the launch; any other save-set
-/// failure leaves the active set and its files untouched, so the game starts
-/// on them.
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+/// Interrupted transactions block launch. On Windows a failed preflight also
+/// blocks launch so an incompatible executable cannot write the live saves.
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) async fn prepare_for_launch(
     app: &AppHandle,
     game_id: &str,
@@ -5610,15 +5996,18 @@ pub(crate) async fn prepare_for_launch(
         match prepared {
             Ok((set_id, revert_to)) => {
                 drop(guard);
+                #[cfg(not(windows))]
                 crate::network::saves::before_start(&app_clone, &game.id)?;
                 Ok((Some(set_id), revert_to))
             }
-            // Only an interrupted transaction blocks the launch; the frontend
-            // maps this code to its recovery screen.
+            // The frontend maps this code to its recovery screen.
             Err(error) if load_pending_tx(&data_dir, &game.id).is_some() => {
                 eprintln!("save transaction pending for {}: {error}", game.id);
                 Err("save_tx_pending".to_owned())
             }
+            #[cfg(windows)]
+            Err(error) => Err(error),
+            #[cfg(not(windows))]
             Err(error) => {
                 eprintln!("save set not prepared for {}: {error}", game.id);
                 Ok((None, None))
@@ -5631,17 +6020,20 @@ pub(crate) async fn prepare_for_launch(
 
 /// Automatically reverts a temporary one-shot save set (e.g. full-CG viewing)
 /// back to the player's primary save set after the game exits.
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, revert_to: &str) {
     let Ok(data_dir) = app.path().app_data_dir() else {
+        #[cfg(windows)]
+        native::revert_failed(app, game_id);
         return;
     };
     let drive_c = drive_c_for(app);
     let Ok(game) = lookup_game(app, game_id) else {
+        #[cfg(windows)]
+        native::revert_failed(app, game_id);
         return;
     };
     let _guard = saves::lock_profiles();
-    let outgoing_set_id = read_existing_game_sets(&data_dir, game_id).map(|i| i.active_set_id);
     let roots = build_roots(&data_dir, &drive_c, &game);
     let result = with_registry_io(app, &data_dir, &game, |reg_io| {
         switch_active_set_core(
@@ -5650,21 +6042,12 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
             &roots, reg_io,
         )
     });
-    match result {
-        Ok(_) => {
-            if let Some(out_id) = outgoing_set_id
-                && out_id != revert_to
-                && let Some(mut out_meta) = load_set_meta(&data_dir, &out_id)
-                && out_meta.head_rev.is_some()
-            {
-                // Mark the revision captured from the temporary session so
-                // automatic cross-device sync does not push temporary progress.
-                out_meta.suppressed_push_rev = out_meta.head_rev.clone();
-                let _ = save_set_meta(&data_dir, &out_meta);
-            }
-        }
-        Err(error) => {
-            eprintln!("could not revert temporary save set for {game_id}: {error}");
+    if let Err(error) = result {
+        eprintln!("could not revert temporary save set for {game_id}: {error}");
+        #[cfg(windows)]
+        {
+            drop(_guard);
+            native::revert_failed(app, game_id);
         }
     }
 }
@@ -5683,6 +6066,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn export_errors_clean_only_their_own_stage() {
+        let root = unique_dir("export-stage");
+        let other = ExportStage::create(&root).unwrap();
+        let fail = || -> Reply<()> {
+            let stage = ExportStage::create(&root)?;
+            fs::write(stage.0.join("save.htsave.zip"), b"partial").unwrap();
+            Err("cancelled".into())
+        };
+        assert!(fail().is_err());
+        assert!(other.0.is_dir());
+        assert_eq!(fs::read_dir(root.join("save-exports")).unwrap().count(), 1);
+        drop(other);
+        fs::remove_dir_all(root).unwrap();
     }
 
     struct MockRegistry {
@@ -5768,7 +6168,7 @@ mod tests {
         }
     }
 
-    fn tracked_dir(anchor: Anchor, path: &str) -> TrackedLocation {
+    pub(super) fn tracked_dir(anchor: Anchor, path: &str) -> TrackedLocation {
         TrackedLocation {
             anchor,
             path: path.into(),
@@ -6340,7 +6740,7 @@ mod tests {
             staging_dir: staging_root(&data).join("tx_a"),
             created_at: 1,
         };
-        save_pending_tx(&data, &fake_tx).unwrap();
+        save_pending_tx(&data, fake_tx, None).unwrap();
 
         // game_b MUST NOT be blocked by game_a's interrupted transaction!
         let (check_b, _) =
@@ -6446,6 +6846,7 @@ mod tests {
             &NoopRegistryIo,
             &TxOptions {
                 op: "restore",
+                selection: None,
                 backup_kind: RevisionKind::PreRestore,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
@@ -6778,7 +7179,21 @@ mod tests {
     // spec: HOST-SAVE-7
     #[test]
     fn hitode_package_export_and_reimport_roundtrips_files_and_registry() {
-        let root = unique_dir("htsave-roundtrip");
+        package_roundtrip(true);
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn registry_only_package_accepts_empty_file_selections() {
+        package_roundtrip(false);
+    }
+
+    fn package_roundtrip(include_files: bool) {
+        let root = unique_dir(if include_files {
+            "htsave-roundtrip"
+        } else {
+            "htsave-registry"
+        });
         let data = root.join("data");
         let game_dir = root.join("game");
         let drive_c = root.join("drive_c");
@@ -6794,7 +7209,9 @@ mod tests {
         reg.set(r"HKCU\Software\Brand\Game", "Clear", b"YES");
 
         update_set_profile(&data, "g1", None, None, Some(&roots), |p| {
-            p.locations.push(tracked_dir(Anchor::GameDir, "savedata"));
+            if include_files {
+                p.locations.push(tracked_dir(Anchor::GameDir, "savedata"));
+            }
             p.registry_keys.push(saves::TrackedRegistryKey {
                 path: r"HKCU\Software\Brand\Game".into(),
                 source: TrackSource::Auto,
@@ -6806,9 +7223,17 @@ mod tests {
         })
         .unwrap();
 
+        crate::save_sync::set_work_key_override(&data, "g1", Some("manual:fixture")).unwrap();
+        assert!(export_filename(&game, None, false).ends_with(".htsave.zip"));
         let pkg = root.join("backup.htsave");
         let bytes = export_save_set_core(&game, None, &pkg, false, &roots, &reg).unwrap();
         assert!(bytes > 0);
+
+        let exported = load_import_source(std::slice::from_ref(&pkg), 932).unwrap();
+        assert_eq!(
+            exported.package.unwrap().work_key.as_deref(),
+            Some("manual:fixture")
+        );
 
         // Overwrite live disk and registry, then re-import the `.htsave` package.
         fs::write(game_dir.join("savedata/slot01.sav"), b"OVERWRITTEN").unwrap();
@@ -6827,8 +7252,9 @@ mod tests {
                 override_path: None,
                 override_kind: None,
                 override_strip_prefix: None,
-                selected_files: None,
-                selected_reg_files: None,
+                // The import sheet sends empty selections for a registry-only package.
+                selected_files: (!include_files).then(Vec::new),
+                selected_reg_files: (!include_files).then(Vec::new),
                 allow_empty_overwrite: false,
             },
             &roots,
@@ -6837,7 +7263,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read(game_dir.join("savedata/slot01.sav")).unwrap(),
-            b"ROUNDTRIP_SAVE"
+            if include_files {
+                b"ROUNDTRIP_SAVE".as_slice()
+            } else {
+                b"OVERWRITTEN"
+            }
         );
         let restored_reg = reg.trees.borrow()[r"HKCU\Software\Brand\Game"][""][0]
             .decode_data()
@@ -7646,7 +8076,7 @@ mod tests {
         save_revision(&data, &import_rev).unwrap();
         save_pending_tx(
             &data,
-            &PendingTransaction {
+            PendingTransaction {
                 tx_id: "tx_merge".into(),
                 game_id: "g1".into(),
                 op: "import".into(),
@@ -7661,6 +8091,7 @@ mod tests {
                 staging_dir: staging_root(&data).join("tx_merge"),
                 created_at: 1,
             },
+            None,
         )
         .unwrap();
 
@@ -7720,7 +8151,7 @@ mod tests {
                 .any(|r| r.pinned)
         );
 
-        remove_set_storage(&data, "g1", &set_b.set_id);
+        remove_set_storage(&data, "g1", &set_b.set_id).unwrap();
         let ledger = load_physical_slots(&data);
         assert!(ledger.file_slots.values().all(|e| e.set_id != set_b.set_id));
         assert!(
@@ -7839,6 +8270,7 @@ mod tests {
             can_reveal: true,
         };
         let profile = SaveProfileView {
+            discovery: Some("limited"),
             game_id: "g".into(),
             locations: Vec::new(),
             registry_keys: Vec::new(),
@@ -7958,7 +8390,9 @@ mod tests {
                 "PruneReport": keys(&PruneReport { removed_revisions: 0, removed_blobs: 0, freed_bytes: 0 }),
                 "ResolvedLocationView": keys(&resolved),
                 "TrackedRegistryKey": keys(&registry_key),
-                "TrackedCandidate": keys(&candidate),
+                "TrackedCandidate": keys(&crate::saves::CandidateView {
+                    candidate, resolved_path: None, existing: Some(Default::default()),
+                }),
                 "IgnoredRule": keys(&ignored),
                 "SaveProfileView": keys(&profile),
                 "PlannedImportEntry": keys(&entry),
@@ -7995,6 +8429,8 @@ mod tests {
                     CandidateReason::NonSaveDirectory,
                     CandidateReason::OverflowedDirectory,
                     CandidateReason::AuxProgram,
+                    CandidateReason::GameWrite,
+                    CandidateReason::SessionChange,
                     CandidateReason::StaticProbe,
                 ]),
                 "RevisionKind": values(&[
@@ -8028,12 +8464,14 @@ mod tests {
     // spec: HOST-SAVE-7
     #[test]
     fn frontend_contract_matches_checked_in_fixture() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/saves-contract.json");
         let expected = serde_json::to_string_pretty(&frontend_contract()).unwrap() + "\n";
         if std::env::var_os("UPDATE_SAVE_CONTRACT").is_some() {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/saves-contract.json");
             fs::write(&path, &expected).unwrap();
+            return;
         }
-        let actual = fs::read_to_string(&path).unwrap_or_default();
+        // Cross-compiled tests cannot read the build machine's source tree.
+        let actual = include_str!("../../src/lib/saves-contract.json");
         assert!(
             actual == expected,
             "save types changed; rerun with UPDATE_SAVE_CONTRACT=1, then update src/lib/saves.svelte.ts and saves-contract.ts"
@@ -8240,6 +8678,7 @@ mod tests {
             &NoopRegistryIo,
             &TxOptions {
                 op: "import",
+                selection: None,
                 backup_kind: RevisionKind::PreImport,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::Keep,

@@ -85,7 +85,12 @@ function sharedCover(from: Route, to: Route): string | null {
 }
 
 /** View state belongs to one visit, never to a URL or a future visit. */
-type Visit = { libraryQuery?: string; reviewSource?: Source; focusSync?: boolean };
+type Visit = {
+  onboarding?: boolean;
+  importLibrary?: boolean;
+  matchUnlinked?: boolean;
+  cloudOffer?: string;
+  libraryQuery?: string; reviewSource?: Source; focusSync?: boolean; browseCloud?: boolean; focusCompanion?: boolean; shareGame?: string | undefined; receivePeer?: string };
 
 type HistoryEntry = {
   route: Route;
@@ -160,8 +165,8 @@ class Navigator {
   }
 
   /** Replaces the current screen without adding a back entry (e.g. launch → game). */
-  replace(route: Route): void {
-    if (route.name !== this.#target.name) this.#visit = {};
+  replace(route: Route, visit?: Visit): void {
+    if (visit || route.name !== this.#target.name) this.#visit = visit ?? {};
     this.#show(route, "fade");
   }
 

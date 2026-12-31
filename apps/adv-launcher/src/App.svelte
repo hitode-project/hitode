@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { fly } from "svelte/transition";
   import { t, locale } from "./lib/i18n.svelte";
-  import { call, onHostEvent } from "./lib/bridge";
+  import { call, onHostEvent, subscribeHost } from "./lib/bridge";
   import AndroidStorageBanner from "./components/AndroidStorageBanner.svelte";
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
@@ -15,17 +15,20 @@
   import SelectSheet from "./components/SelectSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import { androidStorage } from "./lib/android-access.svelte";
+  import { registerSubtitleGames } from "./lib/fake-settings";
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
   import { LibraryView, library } from "./lib/library.svelte";
+  import { runs } from "./lib/launch.svelte";
+  import { startPortableSync } from "./lib/portable-sync.svelte";
   import { notice } from "./lib/notice.svelte";
   import { nav } from "./lib/nav.svelte";
-  import { setGameActive } from "./lib/overlay";
+  import { setGameActive, shown } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs, savePrefs } from "./lib/prefs.svelte";
   import { playtimeTracking } from "./lib/play-sync.svelte";
-  import { cloudSync, startSyncCoordinator } from "./lib/save-sync.svelte";
+  import { cloudSync, incomingPairing, lanSync, saveSetupProblem, startSyncCoordinator } from "./lib/save-sync.svelte";
   import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
@@ -71,7 +74,63 @@
   import PhoneReport from "./phone/Report.svelte";
   import PhoneScan from "./phone/Scan.svelte";
 
-  $effect(() => onHostEvent<string>("backup_failed", (error) => notice.error = error));
+  $effect(() => {
+    if (device.platform !== "android" && device.platform !== "ios") return;
+    const takeLink = async () => {
+      const uri = await call<string | null>("save_sync_take_pairing_link", {}, null);
+      if (uri) incomingPairing.uri = uri;
+    };
+    const listener = subscribeHost("pairing_link_ready", takeLink);
+    void listener.ready.then(takeLink);
+    return listener.close;
+  });
+
+  $effect(() => {
+    if (!incomingPairing.uri || library.loading || runs.running) return;
+    if (!["save-sync", "game", "launch"].includes(nav.route.name)) nav.go({ name: "save-sync" });
+  });
+
+  $effect(() => {
+    if (!device.windowsNative || library.loading) return;
+    const openSync = async () => {
+      type Target = { kind: "saveSync" } | { kind: "gameSaves"; gameId: string };
+      const target = await call<Target | null>("windows_take_sync_target", {}, null);
+      if (!target) return;
+      if (target.kind === "gameSaves" && library.get(target.gameId)) {
+        nav.go({ name: "game-saves", gameId: target.gameId });
+      } else nav.go({ name: "save-sync" });
+    };
+    const stop = onHostEvent("windows_open_sync", openSync);
+    const checked = onHostEvent("windows_sync_checked", () => {
+      void Promise.allSettled([cloudSync.refresh(), lanSync.refresh()]);
+    });
+    void openSync();
+    return () => { stop(); checked(); };
+  });
+
+  $effect(() => {
+    if (device.saveSync && !library.loading) registerSubtitleGames(library.games);
+  });
+
+  // A shortcut only selects a library entry. Use the regular launch page
+  // so local settings, transaction recovery and sync conflicts still apply.
+  $effect(() => {
+    if (!device.windowsNative || library.loading) return;
+    const launch = async () => {
+      const gameId = await call<string | null>("windows_take_launch", {}, null);
+      if (!gameId || !library.get(gameId)) return;
+      if (runs.running !== null || nav.route.name === "launch") {
+        notice.error = t("已有游戏正在启动或运行，请先关闭后再启动。");
+        return;
+      }
+      nav.go({ name: "launch", gameId });
+    };
+    const stop = onHostEvent("windows_launch_requested", launch);
+    void launch();
+    return stop;
+  });
+
+  $effect(() => onHostEvent<string>("backup_failed", (error) => notice.error = saveSetupProblem(error) ?? error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
   }));
@@ -166,21 +225,35 @@
       if (previous !== playtimeTracking.applied) await library.refresh();
     });
   });
-  $effect(() =>
-    startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch"),
-  );
+  const playing = () => nav.route.name === "game" || nav.route.name === "launch" || runs.running !== null;
+  $effect(() => startSyncCoordinator(playing));
+  $effect(() => {
+    if (device.saveSync && !library.loading) return startPortableSync(playing);
+  });
+  $effect(() => {
+    if (!notice.status) return;
+    const timer = setTimeout(() => notice.status = "", 4000);
+    return () => clearTimeout(timer);
+  });
 </script>
 
 {#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />
 {:else if route.name === "library" && !prefs.sourcesAsked && library.games.length}<MetadataGuide />{/if}
-{#if notice.error}
-  <div class="error-notice" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
-    <span class="error-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
-    <span class="error-msg">{notice.error}</span>
-    <button type="button" class="quiet" onclick={() => (notice.error = "")}>{t("关闭")}</button>
+{#if notice.error || notice.status}
+  <div class="error-notice" role={notice.error ? "alert" : "status"} transition:fly={{ y: -12, duration: motionMs("base") }}>
+    {#if notice.error}<span class="error-icon"><Icon name="warning" size={16} stroke={1.5} /></span>{/if}
+    <span class="error-msg">{notice.error || notice.status}</span>
+    <button type="button" class="quiet" onclick={() => { if (notice.error) notice.error = ""; else notice.status = ""; }}>{t("关闭")}</button>
   </div>
 {/if}
-{#if cloudSync.toast && route.name !== "game"}
+{#if runs.saveHint}
+  <div class="sync-toast save-hint" role="status" aria-live="polite" {@attach shown}>
+    <span class="sync-toast-dot ok" aria-hidden="true"></span>
+    <span class="sync-toast-msg ellipsis">
+      {runs.saveHint.from ? t("已载入来自「{0}」的同步存档", runs.saveHint.from) : t("已载入同步存档")}
+    </span>
+  </div>
+{:else if cloudSync.toast && route.name !== "game"}
   {@const toast = cloudSync.toast}
   <div
     class="sync-toast"
@@ -199,7 +272,7 @@
       {#if toast.kind === "uploading"}
         {t("正在上传存档…")}
       {:else if toast.kind === "succeeded"}
-        {t("已同步到云端")}
+        {t("云同步完成")}
       {:else if toast.kind === "conflict"}
         {t("检测到存档同步冲突")}
       {:else}
@@ -420,6 +493,14 @@
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
     font-size: 13px;
     line-height: 1.35;
+  }
+  .save-hint {
+    pointer-events: none;
+    bottom: calc(var(--safe-bottom) + var(--control-height));
+    max-width: min(28rem, calc(100vw - 2 * max(var(--safe-left), var(--safe-right), var(--control-padding))));
+    padding: var(--label-gap) var(--control-padding);
+    gap: var(--inline-gap);
+    font-size: var(--text-caption);
   }
   .sync-toast-dot {
     flex: 0 0 auto;

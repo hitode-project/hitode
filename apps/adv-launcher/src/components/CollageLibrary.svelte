@@ -12,8 +12,8 @@
 </script>
 
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
   import { libraryShortcutsBlocked } from "../lib/dialog-focus";
-  import { libraryOnly } from "../lib/bridge";
   import { flushSync, onDestroy, onMount, tick, untrack } from "svelte";
   import { MediaQuery, SvelteMap } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
@@ -356,7 +356,7 @@
       card.focus();
       pick(items[index]!);
     } else if (
-      !libraryOnly && e.key === "Enter" &&
+      device.canLaunch && e.key === "Enter" &&
       selected &&
       !e.repeat &&
       (document.activeElement === document.body || document.activeElement?.closest(".sticker.chosen"))
@@ -724,7 +724,21 @@
       </div>
     {/if}
     <div class="stickers-flow" use:fadeOnFilter={{ filter, axis: "x" }}>
-      {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
+      {#if !items.length}
+        <div class="empty-collage">
+          <p>{prefs.libraryPlayability === "playable" ? t("没有可玩的游戏") : prefs.libraryPlayability === "unplayable" ? t("所有游戏都可玩") : t("没有匹配的游戏")}</p>
+          {#if prefs.libraryPlayability !== "all"}
+            <div class="empty-acts">
+              <button type="button" class="empty-btn" onclick={() => { prefs.libraryPlayability = "all"; savePrefs(); }}>
+                {t("显示全部")}
+              </button>
+              <button type="button" class="empty-btn" disabled={library.refreshing} onclick={() => void library.refreshAvailability()}>
+                {t("刷新状态")}
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
       <!-- Keep the painted board at its packed size. Only the scroll extent
            and compositor transform follow intermediate window widths. -->
       <div bind:clientWidth={available} style:height={fitting ? pivot + (layout.height - pivot) * fit + "px" : undefined}>
@@ -758,13 +772,22 @@
           {@const p = layout.positions[i]!}
           {@const blocked = permissionBlocked(game)}
           {@const active = selected?.id === game.id}
+          {@const offlineLabel = game.offline === "unlinked"
+            ? `${game.title} · ${t("未在本机")}`
+            : game.offline === "disk"
+              ? `${game.title}，${t("磁盘未连接")}`
+              : blocked
+                ? `${game.title}，${t("需要文件访问权限")}`
+                : game.offline
+                  ? `${game.title}，${t("找不到文件夹")}`
+                  : game.title}
           <button
             class="sticker card"
             class:chosen={active}
             data-id={game.id}
             data-row={p.row}
             aria-pressed={active}
-            aria-label={withBadges(game.title, game)}
+            aria-label={withBadges(offlineLabel, game)}
             title={game.title}
             style:left={p.x + "px"}
             style:top={p.y + "px"}
@@ -779,7 +802,7 @@
               more(game);
             }}
             ondblclick={() => {
-              if (!libraryOnly && !blocked && !game.offline) nav.go({ name: "launch", gameId: game.id });
+              if (device.canLaunch && !blocked && !game.offline) nav.go({ name: "launch", gameId: game.id });
             }}
           >
             <!-- Keep the layout animation independent of the paper's rotation. -->
@@ -787,12 +810,12 @@
               ><span class="paper">
                 <Cover {game} measure={ratio} lazy={i >= 24} windowed {scroller}>
                   {#snippet children()}
-                    <CoverBadges {game} small={compactLayout} bottom={!(prefs.dimOfflineCards && (game.offline || blocked))} />
+                    <CoverBadges {game} small={compactLayout} bottom={!(game.offline === "unlinked" || (prefs.dimOfflineCards && (game.offline || blocked)))} />
                   {/snippet}
                 </Cover>
                 {#if !(game.coverUrl ?? game.immersiveUrl)}<span class="fallback">{game.title}</span>{/if}
-                {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge cover-tag"
-                    >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
+                {#if game.offline === "unlinked" || (prefs.dimOfflineCards && (game.offline || blocked))}<span class="badge cover-tag"
+                    >{game.offline === "unlinked" ? t("未在本机") : blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
                   >{/if}
                 {#if captions}
                   <span class="caption" class:left={prefs.cardText === "left"} lang={textLang(game.title)}>{game.title}</span>
@@ -845,7 +868,9 @@
           <span class="info"
             ><b lang={textLang(game.title)} data-title={game.id}>{game.title}</b>
             <small>
-              {#if small.current}
+              {#if game.offline === "unlinked"}
+                {t("尚未关联本机游戏文件夹")}
+              {:else if small.current}
                 {lastPlayedLabel(game.lastPlayed, library.now)}
               {:else}
                 {[bylineLabel(game.brand, game.year), lastPlayedLabel(game.lastPlayed, library.now), playTimeLabel(game.playMinutes)]
@@ -903,6 +928,36 @@
     z-index: -1;
     background: linear-gradient(180deg, var(--sky-top), var(--sky-bottom, var(--sky-top)));
   }
+  .empty-collage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 40px 16px;
+    text-align: center;
+    color: var(--fg2);
+  }
+  .empty-collage p { margin: 0; }
+  .empty-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--inline-gap);
+  }
+  .empty-btn {
+    all: unset;
+    box-sizing: border-box;
+    min-height: var(--action-height);
+    padding: 0 var(--action-padding);
+    border-radius: var(--radius-pill);
+    background: var(--surface, var(--field));
+    color: var(--surface-fg, var(--fg));
+    box-shadow: var(--float-shadow);
+    font-size: var(--text-body);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .empty-btn:disabled { opacity: 0.6; cursor: default; }
+  .empty-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .viewport-overlay {
     position: sticky;
     top: 0;

@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { displayWinPath } from "../lib/display-path";
+  import { device } from "../lib/device.svelte";
   import type { Snippet } from "svelte";
   import { androidStorage, permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { cloudSync } from "../lib/save-sync.svelte";
+  import { runs } from "../lib/launch.svelte";
+  import { cloudSync, lanSync } from "../lib/save-sync.svelte";
   import { popStar } from "../lib/star";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
@@ -13,7 +15,8 @@
   let { game, phone = false, variant = "row", children }: {
     game: Game; phone?: boolean; variant?: "row" | "immersive" | "collage"; children: Snippet;
   } = $props();
-  const blocked = $derived(permissionBlocked(game));
+  const unlinked = $derived(game.offline === "unlinked");
+  const blocked = $derived(!unlinked && permissionBlocked(game));
   const iconSize = $derived(phone ? 18 : 16);
   const pendingCloud = $derived(cloudSync.pendingFor(game.id));
 
@@ -28,9 +31,9 @@
     <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
     <div style="min-width: 0">
       <div style="color: var(--fg); font-weight: 500">
-        {blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
+        {unlinked ? t("尚未关联本机游戏文件夹") : blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
       </div>
-      <div class="mono" style="margin-top: 2px">{game.path}</div>
+      <div class="mono" style="margin-top: 2px">{displayWinPath(game.path)}</div>
       {#if library.relocateError?.id === game.id}<div style="margin-top: 6px">{library.relocateError.message}</div>{/if}
     </div>
   </div>
@@ -42,12 +45,14 @@
       <span>{t("去授权")}</span>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h6v6M12 4l-7.5 7.5"></path></svg>
     </button>
-  {:else if game.offline === "missing"}
+  {:else if unlinked || game.offline === "missing"}
     <button class="primary" data-pad-default disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
       <Icon name="folder" size={phone ? 16 : 15} stroke={1.5} />
-      <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
+      <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : unlinked ? t("关联本机文件夹…") : t("重新定位…")}</span>
     </button>
-  {:else if !libraryOnly}
+  {:else if device.nativeLaunch && runs.running === game.id}
+    <button class="primary" disabled>{t("正在运行")}</button>
+  {:else if device.canLaunch}
     <button
       class="primary"
       data-pad-default
@@ -58,7 +63,21 @@
       <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
     </button>
   {/if}
-  {#if variant === "immersive" && !libraryOnly}
+  {#if unlinked && cloudSync.enabled}
+    <button class="ghost saves" aria-label={t("浏览存档…")} title={t("浏览存档…")}
+      onclick={() => nav.go({ name: "save-sync" }, { browseCloud: true })}>
+      <Icon name="disk" /><span>{t("浏览存档…")}</span>
+    </button>
+  {:else if unlinked && !device.windowsNative && device.saveSync}
+    <button class="ghost saves" aria-label={t("从已配对电脑获取…")} title={t("从已配对电脑获取…")}
+      onclick={() => {
+        const peer = lanSync.computers[0];
+        if (peer) nav.go({ name: "network" }, { receivePeer: peer.deviceId });
+        else nav.go({ name: "save-sync" }, { onboarding: true });
+      }}>
+      <Icon name="folder" /><span>{t("从已配对电脑获取…")}</span>
+    </button>
+  {:else if !unlinked && variant === "immersive" && device.saveSets}
     <button class="ghost saves" aria-label={t("存档")} title={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>
@@ -138,7 +157,8 @@
   .game-actions { margin-top: 22px; }
   .game-actions.phone { margin-top: 26px; }
   .game-actions.tight, :global([data-layout="floating"]) .game-actions { margin-top: 12px; }
-  .game-actions .primary { font-size: 13px; }
+  .game-actions .primary { font-size: var(--text-body); }
+  .game-actions:not(.immersive) .saves > span { display: none; }
   .saves { position: relative; }
   .saves .sync-dot {
     position: absolute;
@@ -154,12 +174,10 @@
     background: var(--danger);
   }
   .fav svg { overflow: visible; transition: fill-opacity var(--motion-fast) ease; }
-  .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
-  .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
+  .phone .primary { min-height: var(--action-height-lg); border-radius: var(--radius-pill); font-size: var(--text-lead); }
+  .phone :global(.ghost) { flex: none; width: var(--action-height-lg); height: var(--action-height-lg); border-radius: var(--radius-pill); }
   :global([data-layout="floating"]) .game-actions.phone { margin-top: 18px; }
   @media (max-height: 540px) and (min-width: 540px) {
     .game-actions.phone { margin-top: 0; }
-    .phone .primary { height: 42px; border-radius: 21px; font-size: 14px; }
-    .phone :global(.ghost) { width: 42px; height: 42px; border-radius: 21px; }
   }
 </style>

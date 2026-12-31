@@ -4,7 +4,7 @@ import type { RuntimeComponent } from "./redist";
 import { gameCrashed } from "./report.ts";
 
 type ExitSymptom = "no_start" | "crash";
-export type LaunchRecovery = "permission" | "missing" | "access" | "registry"
+export type LaunchRecovery = "native" | "permission" | "missing" | "access" | "registry"
   | "sync-error" | "save-tx" | "save-conflict" | RuntimeComponent;
 
 /** Local presentation and repair instructions. Never add them to a report payload. */

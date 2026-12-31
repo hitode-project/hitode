@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import { fly } from "svelte/transition";
   import { lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
@@ -57,7 +57,7 @@
           lastPlayedLabel(game.lastPlayed, now) + " · " + playTimeLabel(game.playMinutes)}</span>
       </span>
     </button>
-    {#if !libraryOnly && !unavailable}
+    {#if device.canLaunch && !unavailable}
       <button class="primary" aria-label={playLabel + (phone ? " · " + game.title : "")}
         onclick={() => nav.go({ name: "launch", gameId: game.id })}>
         <Icon name="play" />

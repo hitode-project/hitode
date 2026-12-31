@@ -9,6 +9,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { openIssueTemplate, type ReportForm } from "../lib/report-form.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { recoverPendingTransaction } from "../lib/saves.svelte";
   import Icon from "./Icon.svelte";
 
@@ -83,7 +84,7 @@
   {#if typeof recovery === "object"}
     <small>{t(recovering ? "正在安装运行库" : "从微软官方获取并安装到共享环境，所有游戏只需一次。")}</small>
   {:else if recovery === "sync-error"}
-    <small>{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</small>
+    <small>{t("云同步异常，仍可使用本机存档启动。")}</small>
   {:else if recovery === "save-tx"}
     <small>{t("原存档已安全备份，恢复后即可继续。")}</small>
   {:else if registryFile}
@@ -110,11 +111,17 @@
       <button class="secondary" disabled={busy} onclick={() => repair(() => recoverPendingTransaction(gameId, "rollback"))}>{t("回滚原存档")}</button>
       <button class="secondary" disabled={busy} onclick={() => repair(() => recoverPendingTransaction(gameId, "retry"))}>{t("继续完成")}</button>
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "game-saves", gameId })}>{t("存档…")}</button>
+    {:else if recovery === "save-conflict"}
+      <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-saves", gameId })}>{t("存档…")}</button>
     {:else if recovery === "sync-error"}
       <button class="secondary" disabled={busy} onclick={() => retry(true)}>{t("使用本机存档启动")}</button>
-      <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "save-sync" })}>{t("存档同步设置…")}</button>
+      <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "save-sync" })}>{t("存档与同步设置…")}</button>
     {:else if registryFile}
       <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-run", gameId })}>{t("脚本与注册表…")}</button>
+    {/if}
+    {#if problem.situation === "save" && (cloudSync.enabled || recovery === "sync-error")}
+      <button class="quiet" disabled={busy}
+        onclick={() => nav.replace({ name: "save-sync" }, { browseCloud: true })}>{t("浏览云端存档（解密导出 ZIP）…")}</button>
     {/if}
     {#if !form && !retryOnly && recovery !== "save-tx"}{@render retryButton()}{/if}
     {#if problem.situation === "no_start"}
@@ -154,7 +161,7 @@
   .retry { display: inline-flex; align-items: center; gap: var(--label-gap); }
   .reason { display: flex; align-items: flex-start; gap: var(--label-gap); color: var(--fg); font-size: var(--text-lead); }
   .reason :global(svg) { flex: none; color: var(--accent); }
-  small { font-size: var(--text-caption); color: var(--fg2); line-height: 1.5; }
+  small { font-size: var(--text-caption); color: var(--fg3); line-height: 1.5; }
   small[role="alert"] { color: var(--danger); }
   .actions { display: flex; flex-wrap: wrap; gap: var(--label-gap); margin-top: var(--nav-inset); }
   button { box-sizing: border-box; min-height: var(--control-height); font-size: var(--text-body); border-radius: var(--radius-control); }

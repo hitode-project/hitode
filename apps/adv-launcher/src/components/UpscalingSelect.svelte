@@ -5,7 +5,7 @@
   import type { CoverFilter, Filter } from "../lib/prefs.svelte";
   let { value, inherit, coverModels = false, disabled = false, onpick }: {
     value: T | "inherit";
-    inherit?: T;
+    inherit?: T | undefined;
     coverModels?: boolean;
     disabled?: boolean;
     onpick: (value: T | "inherit") => void;
@@ -19,4 +19,4 @@
   );
 </script>
 
-<DisplaySelect label={t("超分辨率")} {options} {value} {inherit} {disabled} {onpick} />
+<DisplaySelect label={t(coverModels ? "封面超分辨率" : "超分辨率")} {options} {value} {inherit} {disabled} {onpick} />
