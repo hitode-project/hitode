@@ -70,6 +70,7 @@ PE_EXTENSIONS = {
 }
 REQUIRED_WIN64 = {
     f"{WINDOWS64}/ntdll.dll",
+    f"{WINDOWS64}/apisetschema.dll",
     f"{WINDOWS64}/kernel32.dll",
     f"{WINDOWS64}/kernelbase.dll",
     f"{WINDOWS64}/win32u.dll",

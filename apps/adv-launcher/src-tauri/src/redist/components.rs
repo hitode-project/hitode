@@ -272,14 +272,26 @@ fn unpack_x64(mut input: impl Read, staging: &Path) -> Result<(), String> {
             manifest.wine
         ));
     }
-    let layer = staging.join("layer");
-    crate::distribution::unpack_layer(image, &layer).map_err(refused)?;
-    for required in [
+    const REQUIRED: [&str; 7] = [
         "lib/wine/x86_64-windows/ntdll.dll",
+        "lib/wine/x86_64-windows/apisetschema.dll",
         "lib/wine/x86_64-unix/ntdll.so",
         "share/hitode/prefix/links.tsv",
-    ] {
-        // Deferred files have a length only.
+        "share/hitode/prefix/system.reg",
+        "share/hitode/prefix/user.reg",
+        "share/hitode/prefix/userdef.reg",
+    ];
+    for required in REQUIRED {
+        if !image.is_pinned(required) {
+            return Err(format!(
+                "the wine-x64 archive has no {required} to start with"
+            ));
+        }
+    }
+    let layer = staging.join("layer");
+    crate::distribution::unpack_layer(image, &layer).map_err(refused)?;
+    for required in REQUIRED {
+        // Required startup files must be pinned and already unpacked on disk.
         if fs::File::open(layer.join(required)).is_err() {
             return Err(format!(
                 "the wine-x64 archive has no {required} to start with"
@@ -361,10 +373,16 @@ pub(crate) mod tests {
     pub fn x64_archive(hive: &str, change: impl Fn(String) -> String) -> Vec<u8> {
         let mut files: Vec<(String, &[u8], bool)> = [
             ("lib/wine/x86_64-windows/ntdll.dll", &b"dll"[..]),
+            ("lib/wine/x86_64-windows/apisetschema.dll", b"apiset"),
             ("lib/wine/x86_64-unix/ntdll.so", b"so"),
             ("share/hitode/identity/x86_64-windows/ntdll.dll.tsv", b"id"),
             ("share/hitode/prefix/links.tsv", b""),
             ("share/hitode/prefix/system.reg", hive.as_bytes()),
+            ("share/hitode/prefix/user.reg", b"WINE REGISTRY Version 2\n"),
+            (
+                "share/hitode/prefix/userdef.reg",
+                b"WINE REGISTRY Version 2\n",
+            ),
             ("share/hitode/prefix/drive_c/windows/win.ini", b"ini"),
         ]
         .map(|(path, data)| (path.to_owned(), data, true))
@@ -372,7 +390,7 @@ pub(crate) mod tests {
         for (name, data) in &COLD {
             files.push((format!("lib/wine/x86_64-windows/{name}"), data, false));
         }
-        let groups = [vec![0, 1, 2, 3, 4, 5], vec![6, 7], vec![8, 9]];
+        let groups = [vec![0, 1, 2, 3, 4, 5, 6, 7, 8], vec![9, 10], vec![11, 12]];
         let mut packed = Vec::new();
         let mut blocks = Vec::new();
         for group in &groups {
@@ -380,7 +398,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|&i: &usize| member(&files[i].0, b'0', files[i].1, ""))
                 .collect();
-            let end = if group.contains(&9) { 1024 } else { 0 };
+            let end = if group.contains(&12) { 1024 } else { 0 };
             let block = pack_with(&members, &vec![0; end]);
             blocks.push(serde_json::json!({
                 "start": packed.len(), "bytes": block.len(),
@@ -392,7 +410,7 @@ pub(crate) mod tests {
             .iter()
             .map(|(path, data, pinned)| {
                 let deps = if path.ends_with("cold.dll") {
-                    vec![0, 7]
+                    vec![0, 10]
                 } else {
                     vec![]
                 };
@@ -528,6 +546,27 @@ pub(crate) mod tests {
                 edited(&format!("{module}/ntdll.dll"), &format!("{module}/n.dll")),
             ),
             (
+                "no apisetschema",
+                edited(
+                    &format!("{module}/apisetschema.dll"),
+                    &format!("{module}/a.dll"),
+                ),
+            ),
+            (
+                "no user.reg",
+                edited(
+                    "share/hitode/prefix/user.reg",
+                    "share/hitode/prefix/other.reg",
+                ),
+            ),
+            (
+                "deferred ntdll",
+                edited(
+                    &format!(r#""path":"{module}/ntdll.dll","pinned":true"#),
+                    &format!(r#""path":"{module}/ntdll.dll","pinned":false"#),
+                ),
+            ),
+            (
                 "a path outside",
                 edited(
                     &format!("{module}/cold.dll"),
@@ -559,10 +598,10 @@ pub(crate) mod tests {
                     "lib/wine/x86_64-unix/cold.so",
                 ),
             ),
-            ("a file in no block", edited("[6,7]", "[6]")),
-            ("a file in two blocks", edited("[6,7]", "[6,7,8]")),
-            ("an unknown file", edited("[6,7]", "[6,7,99]")),
-            ("an unknown dependency", edited("[0,7]", "[0,99]")),
+            ("a file in no block", edited("[9,10]", "[9]")),
+            ("a file in two blocks", edited("[9,10]", "[9,10,11]")),
+            ("an unknown file", edited("[9,10]", "[9,10,99]")),
+            ("an unknown dependency", edited("[0,10]", "[0,99]")),
             (
                 "a size too large",
                 edited(r#""bytes":20000"#, r#""bytes":900000000"#),

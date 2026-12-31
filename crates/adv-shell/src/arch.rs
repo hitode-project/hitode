@@ -484,21 +484,36 @@ pub(crate) fn host_target_path(options: &Options) -> Option<&Path> {
 /// beside the game when its path is relative. Names match in any case.
 #[cfg(host_view)]
 fn guest_host_path(options: &Options, path: &str) -> Option<PathBuf> {
-    let (mut found, rest) = match path.get(..3) {
+    match path.get(..3) {
         Some(drive) if drive.eq_ignore_ascii_case(r"C:\") => {
-            let drive = match (&options.wine_drive, &options.wine_prefix) {
-                (Some(drive), _) => drive.clone(),
-                (None, prefix) => prefix.as_ref()?.join("drive_c"),
+            let prefix = match &options.wine_prefix {
+                Some(prefix) => prefix.clone(),
+                None => options
+                    .data_dir
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("wine"),
             };
-            (drive, &path[3..])
+            let drive = options
+                .wine_drive
+                .clone()
+                .unwrap_or_else(|| prefix.join("drive_c"));
+            adv_runtime::wine::session::resolve_guest_c_path(
+                &prefix,
+                &drive,
+                options.install_dir.as_deref(),
+                &path[3..],
+            )
         }
-        _ if path.contains(':') || path.starts_with('\\') => return None,
-        _ => (options.exe.as_ref()?.parent()?.to_owned(), path),
-    };
-    for part in rest.split('\\').filter(|part| !part.is_empty()) {
-        found = adv_runtime::wine::session::find_ci_child(&found, part)?;
+        _ if path.contains(':') || path.starts_with('\\') => None,
+        _ => {
+            let mut found = options.exe.as_ref()?.parent()?.to_owned();
+            for part in path.split('\\').filter(|part| !part.is_empty()) {
+                found = adv_runtime::wine::session::find_ci_child(&found, part)?;
+            }
+            Some(found)
+        }
     }
-    Some(found)
 }
 
 /// Reads the headers of a program that the guest names, such as a disc's setup.
@@ -1160,6 +1175,7 @@ pub(crate) fn win64_dist_error(meta: &PeMetadata, i386_only: bool) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(host_view)]
     mod optical {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1404,54 +1420,85 @@ mod tests {
         );
         assert_eq!(route_target(&guest_opts).unwrap(), TargetRoute::Win32(None));
 
-        // The width of a program the guest names shows as soon as a file does.
-        let drive = dir.join("drive");
-        std::fs::create_dir_all(drive.join("Tools")).unwrap();
-        std::fs::copy(&amd64_path, drive.join("Tools/Wide.exe")).unwrap();
-        std::fs::copy(&x86_path, drive.join("Tools/Narrow.exe")).unwrap();
-        for (path, wide) in [
-            (r"C:\tools\WIDE.EXE", true),
-            (r"C:\tools\narrow.exe", false),
-            (r"C:\tools\absent.exe", false),
-            (r"E:\tools\wide.exe", false), // privacy: allow authored guest path
-            ("GAME64.EXE", true),
-            ("game32.exe", false),
-        ] {
-            let mut opts = Options::new(x86_path.clone(), dir.join("data"));
-            opts.wine_drive = Some(drive.clone());
-            opts.program = Some(Program {
-                image: ProgramImage::Guest(path.into()),
+        #[cfg(host_view)]
+        {
+            // The width of a program the guest names shows as soon as a file does.
+            let drive = dir.join("drive");
+            std::fs::create_dir_all(drive.join("Tools")).unwrap();
+            std::fs::copy(&amd64_path, drive.join("Tools/Wide.exe")).unwrap();
+            std::fs::copy(&x86_path, drive.join("Tools/Narrow.exe")).unwrap();
+            for (path, wide) in [
+                (r"C:\tools\WIDE.EXE", true),
+                (r"C:\tools\narrow.exe", false),
+                (r"C:\tools\absent.exe", false),
+                (r"E:\tools\wide.exe", false), // privacy: allow authored guest path
+                ("GAME64.EXE", true),
+                ("game32.exe", false),
+            ] {
+                let mut opts = Options::new(x86_path.clone(), dir.join("data"));
+                opts.wine_drive = Some(drive.clone());
+                opts.program = Some(Program {
+                    image: ProgramImage::Guest(path.into()),
+                    arguments: String::new(),
+                });
+                let route = route_target(&opts).unwrap();
+                assert_eq!(matches!(route, TargetRoute::Win64(_)), wide, "{path}");
+                assert_eq!(launch_arch(&opts) == Some(GuestArch::Amd64), wide, "{path}");
+            }
+
+            // Default prefix beside `data_dir` and `--install-dir` resolve identically.
+            let default_drive = dir.join("wine/drive_c/Tools");
+            std::fs::create_dir_all(&default_drive).unwrap();
+            std::fs::copy(&amd64_path, default_drive.join("Wide.exe")).unwrap();
+            let mut default_opts = Options::program(
+                Program {
+                    image: ProgramImage::Guest(r"C:\Tools\Wide.exe".into()),
+                    arguments: String::new(),
+                },
+                dir.join("data"),
+            );
+            assert!(matches!(
+                route_target(&default_opts).unwrap(),
+                TargetRoute::Win64(_)
+            ));
+            let chosen = dir.join("chosen");
+            std::fs::create_dir_all(chosen.join("App")).unwrap();
+            std::fs::copy(&amd64_path, chosen.join("App/Wide.exe")).unwrap();
+            default_opts.install_dir = Some(chosen);
+            default_opts.program = Some(Program {
+                image: ProgramImage::Guest(r"C:\Program Files\App\Wide.exe".into()),
                 arguments: String::new(),
             });
-            let route = route_target(&opts).unwrap();
-            assert_eq!(matches!(route, TargetRoute::Win64(_)), wide, "{path}");
-            assert_eq!(launch_arch(&opts) == Some(GuestArch::Amd64), wide, "{path}");
-        }
+            assert!(matches!(
+                route_target(&default_opts).unwrap(),
+                TargetRoute::Win64(_)
+            ));
 
-        let disc = dir.join("setup.iso");
-        std::fs::write(
-            &disc,
-            optical::with_modules(&[
-                ("SETUP.EXE", std::fs::read(&amd64_path).unwrap()),
-                ("OLD.EXE", std::fs::read(&x86_path).unwrap()),
-            ]),
-        )
-        .unwrap();
-        for (path, wide) in [
-            (r"E:\setup.exe", true),   // privacy: allow authored guest path
-            (r"e:\SETUP.EXE", true),   // privacy: allow authored guest path
-            (r"E:\old.exe", false),    // privacy: allow authored guest path
-            (r"E:\absent.exe", false), // privacy: allow authored guest path
-            (r"D:\setup.exe", false),  // privacy: allow authored guest path
-        ] {
-            let setup = Program {
-                image: ProgramImage::Guest(path.into()),
-                arguments: String::new(),
-            };
-            let mut opts = Options::program(setup, dir.join("data"));
-            opts.cdroms = vec![('E', disc.clone())];
-            let route = route_target(&opts).unwrap();
-            assert_eq!(matches!(route, TargetRoute::Win64(_)), wide, "{path}");
+            let disc = dir.join("setup.iso");
+            std::fs::write(
+                &disc,
+                optical::with_modules(&[
+                    ("SETUP.EXE", std::fs::read(&amd64_path).unwrap()),
+                    ("OLD.EXE", std::fs::read(&x86_path).unwrap()),
+                ]),
+            )
+            .unwrap();
+            for (path, wide) in [
+                (r"E:\setup.exe", true),   // privacy: allow authored guest path
+                (r"e:\SETUP.EXE", true),   // privacy: allow authored guest path
+                (r"E:\old.exe", false),    // privacy: allow authored guest path
+                (r"E:\absent.exe", false), // privacy: allow authored guest path
+                (r"D:\setup.exe", false),  // privacy: allow authored guest path
+            ] {
+                let setup = Program {
+                    image: ProgramImage::Guest(path.into()),
+                    arguments: String::new(),
+                };
+                let mut opts = Options::program(setup, dir.join("data"));
+                opts.cdroms = vec![('E', disc.clone())];
+                let route = route_target(&opts).unwrap();
+                assert_eq!(matches!(route, TargetRoute::Win64(_)), wide, "{path}");
+            }
         }
 
         let missing_opts = Options::new(dir.join("missing.exe"), dir.join("data"));

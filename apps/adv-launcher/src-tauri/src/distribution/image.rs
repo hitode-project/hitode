@@ -126,6 +126,13 @@ impl Packed<'_> {
 }
 
 impl Image {
+    /// Whether `path` is listed in the image as eagerly unpacked.
+    pub fn is_pinned(&self, path: &str) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.name == path && file.pinned)
+    }
+
     /// `roomy`: the player also has the Win64 layer, whose programs use both
     /// halves of Wine and have room for more of either.
     pub(super) fn bundled(roomy: bool) -> io::Result<Self> {

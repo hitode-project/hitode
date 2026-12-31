@@ -206,9 +206,37 @@ pub(super) fn installation(
     let Some(folder) = &options.install_dir else {
         return Ok(None);
     };
+    let win64 = is_win64(prefix);
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    if win64 {
+        std::fs::create_dir_all(folder.join(adv_nt::file::volume::PROGRAM_FILES_X86))
+            .map_err(|e| e.to_string())?;
+    }
     let folder = folder.canonicalize().map_err(|e| e.to_string())?;
-    Ok(Some(Install::chosen(folder, drive_c, is_win64(prefix))))
+    Ok(Some(Install::chosen(folder, drive_c, win64)))
+}
+
+/// Read-only host lookup of a `C:\...` guest path using the same prefix and
+/// install-folder routing as a live session.
+pub fn resolve_guest_c_path(
+    prefix: &Path,
+    drive_c: &Path,
+    install_dir: Option<&Path>,
+    rest: &str,
+) -> Option<PathBuf> {
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    let first = parts.next()?;
+    let mut found = match install_dir
+        .map(|dir| Install::chosen(dir.to_owned(), drive_c, is_win64(prefix)))
+        .and_then(|chosen| chosen.existing_root(first))
+    {
+        Some(root) => root,
+        None => find_ci_child(drive_c, first)?,
+    };
+    for part in parts {
+        found = find_ci_child(&found, part)?;
+    }
+    Some(found)
 }
 
 /// A prefix whose hive nothing has written yet is not.

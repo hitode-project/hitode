@@ -168,6 +168,20 @@ impl Install {
     fn holds_x86(&self, first: &str) -> bool {
         self.win64 && names(first, PROGRAM_FILES_X86)
     }
+    /// Read-only host folder for `C:\{first}` when this chosen folder owns it,
+    /// without creating directories or updating `.hitode-drive-c`.
+    pub fn existing_root(&self, first: &str) -> Option<PathBuf> {
+        if names(first, "Program Files") {
+            return Some(self.folder.clone());
+        }
+        if self.holds_x86(first) {
+            return Some(self.folder.join(PROGRAM_FILES_X86));
+        }
+        if self.moved.borrow().iter().any(|moved| names(first, moved)) {
+            return Some(self.folder.join(first));
+        }
+        None
+    }
     /// The host path of `C:\{first}\{tail}` when this folder holds it. A
     /// new root folder is recorded before it is made; a name the folder holds
     /// without a record came from Program Files and stays in the prefix.
@@ -179,7 +193,7 @@ impl Install {
             let folder = self.folder.join(PROGRAM_FILES_X86);
             // Programs expect it to be there, as they do its 64-bit namesake.
             if !folder.is_dir() {
-                std::fs::create_dir_all(&folder).ok()?;
+                let _ = std::fs::create_dir_all(&folder);
             }
             return Some(folder.join(tail));
         }

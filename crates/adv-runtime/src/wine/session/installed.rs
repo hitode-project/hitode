@@ -156,7 +156,9 @@ fn host_folder(
         .collect();
     if parts.is_empty()
         || parts[0].eq_ignore_ascii_case("windows")
-        || dos.eq_ignore_ascii_case(PROGRAM_FILES_X86)
+        || (parts.len() == 1
+            && (parts[0].eq_ignore_ascii_case("Program Files")
+                || parts[0].eq_ignore_ascii_case(adv_nt::file::volume::PROGRAM_FILES_X86)))
     {
         return None;
     }
@@ -268,6 +270,7 @@ mod tests {
             r"C:\windows",
             r"C:\Program Files",
             r"c:\program files (x86)\",
+            r"C:\\Program Files (x86)",
             r"C:\Games\Missing",
         ] {
             assert_eq!(
