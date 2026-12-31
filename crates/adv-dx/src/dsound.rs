@@ -1026,12 +1026,51 @@ pub fn install_on_host<B: Backend>(
     install_audio(m, audio, true, host)
 }
 
-fn install_audio<B: Backend>(
-    m: &mut Machine<B>,
+/// Install DirectSound host state for a pure 64-bit process without 32-bit thunks.
+pub fn install_on_host64(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
     audio: AudioControl,
-    shared: bool,
     host: Host,
 ) -> Result<(), String> {
+    let (trace, trace_pcm_dir) = open_audio_trace(true, services.pid)?;
+    let playback_clock = audio.playback_clock();
+    let com = Com::new(&mut services.objects).ok_or("audio object namespace exhausted")?;
+    ext.insert(Sound {
+        enabled: false,
+        tables: [0; INTERFACES.len()],
+        listener: Deferred::new(Listener::default()),
+        com,
+        buffer_ids: BTreeMap::new(),
+        create_failures: [0; CREATE_FAILURES.len()],
+        audio,
+        owner: services.pid,
+        next_audio_id: (u64::from(services.pid) << 32) | 1,
+        next_storage_id: 1,
+        storage_records: BTreeMap::new(),
+        pending_release: BTreeMap::new(),
+        retired_storage64: Vec::new(),
+        pending_notices: Vec::new(),
+        ready_notices: Vec::new(),
+        queued_samples: 0,
+        nonzero_samples: 0,
+        capture_digests: false,
+        digests: Vec::new(),
+        trace,
+        trace_pcm_dir,
+        trace_pcm_chunks: std::env::var_os("ADV_AUDIO_DUMP_CHUNKS").is_some(),
+        playback_clock,
+        host,
+    });
+    Ok(())
+}
+
+type AudioTraceFiles = (
+    Option<std::io::BufWriter<std::fs::File>>,
+    Option<std::path::PathBuf>,
+);
+
+fn open_audio_trace(shared: bool, pid: u32) -> Result<AudioTraceFiles, String> {
     let trace = std::env::var_os("ADV_AUDIO_TRACE")
         .map(|path| {
             let mut path = std::path::PathBuf::from(path);
@@ -1042,7 +1081,7 @@ fn install_audio<B: Backend>(
                     .file_name()
                     .ok_or("invalid ADV_AUDIO_TRACE path")?
                     .to_os_string();
-                name.push(format!(".pid-{:08x}", m.sys.pid));
+                name.push(format!(".pid-{pid:08x}"));
                 path.set_file_name(name);
             }
             std::fs::File::create(&path)
@@ -1055,7 +1094,7 @@ fn install_audio<B: Backend>(
             .map(|path| {
                 let mut path = std::path::PathBuf::from(path);
                 if shared {
-                    path.push(format!("pid-{:08x}", m.sys.pid));
+                    path.push(format!("pid-{pid:08x}"));
                 }
                 std::fs::create_dir_all(&path)
                     .map(|()| std::path::PathBuf::from(&path))
@@ -1065,6 +1104,16 @@ fn install_audio<B: Backend>(
     } else {
         None
     };
+    Ok((trace, trace_pcm_dir))
+}
+
+fn install_audio<B: Backend>(
+    m: &mut Machine<B>,
+    audio: AudioControl,
+    shared: bool,
+    host: Host,
+) -> Result<(), String> {
+    let (trace, trace_pcm_dir) = open_audio_trace(shared, m.sys.pid)?;
     let mut tables = [0; INTERFACES.len()];
     for (i, (prefix, methods)) in INTERFACES.into_iter().enumerate() {
         let table = m
@@ -2106,11 +2155,85 @@ fn call(e: &mut Env<'_>) -> Outcome {
     }
 }
 
+struct PumpWork {
+    next: Option<u64>,
+    fired: Vec<u32>,
+    events: Option<Events>,
+}
+
 /// Service device notifications and retirements. The callback owns a PCM read alias.
 pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
-    let guest_now = m.sys.clock.now_us();
+    let PumpWork {
+        next,
+        fired,
+        events,
+    } = pump_core(&mut m.sys.services, &mut m.ext, |addr| {
+        m.sys
+            .vm
+            .free(&mut m.cpu, addr)
+            .map_err(|error| error.to_string())
+    })?;
+    match events {
+        Some(events) => m.visit_context(None, |env| {
+            env.with_service_env(|senv| {
+                fired
+                    .into_iter()
+                    .try_for_each(|handle| (events.signal)(senv, handle))
+            })
+        })??,
+        None => {
+            for event in fired {
+                m.sys
+                    .set_event_with_priority(event, adv_machine::WakePriority::Audio);
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// Pure 64-bit [`pump`] operating directly on [`adv_machine::amd64::Vm64`],
+/// [`adv_machine::Services`], and [`adv_machine::Ext`].
+pub fn pump64(
+    vm: &mut adv_machine::amd64::Vm64,
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    context: adv_machine::CtxId,
+) -> Result<Option<u64>, String> {
+    let PumpWork {
+        next,
+        fired,
+        events,
+    } = pump_core(services, ext, |_| Ok(()))?;
+    match events {
+        Some(events) => {
+            let mut senv = ServiceEnv {
+                context,
+                vm,
+                services,
+                ext,
+                thunk: 0,
+            };
+            fired
+                .into_iter()
+                .try_for_each(|handle| (events.signal)(&mut senv, handle))?;
+        }
+        None => {
+            for event in fired {
+                services.set_event_object(event, adv_machine::WakePriority::Audio, None);
+            }
+        }
+    }
+    Ok(next)
+}
+
+fn pump_core(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    mut free32: impl FnMut(u32) -> Result<(), String>,
+) -> Result<PumpWork, String> {
+    let guest_now = services.clock.now_us();
     let mut fired = Vec::new();
-    let s = m.ext.get_mut::<Sound>();
+    let s = ext.get_mut::<Sound>();
     s.audio.sync_clock(guest_now);
     (s.queued_samples, s.nonzero_samples) = s.audio.stream().rendered_samples();
     let now = s.playback_clock.now_us(guest_now);
@@ -2140,10 +2263,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                         if record.wide {
                             s.retired_storage64.push(record.addr);
                         } else {
-                            m.sys
-                                .vm
-                                .free(&mut m.cpu, record.addr as u32)
-                                .map_err(|error| error.to_string())?;
+                            free32(record.addr as u32)?;
                         }
                     }
                 }
@@ -2157,7 +2277,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             let Some(buffer) = s
                 .buffer_ids
                 .get(&source)
-                .and_then(|&id| s.com.get_identity(&m.sys.objects, id)?.buffer.as_ref())
+                .and_then(|&id| s.com.get_identity(&services.objects, id)?.buffer.as_ref())
                 .filter(|buffer| buffer.generation == generation)
             else {
                 return false;
@@ -2194,7 +2314,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     for &identity in s.buffer_ids.values() {
         let buffer = s
             .com
-            .get_identity_mut(&mut m.sys.objects, identity)
+            .get_identity_mut(&mut services.objects, identity)
             .unwrap()
             .buffer
             .as_mut()
@@ -2209,7 +2329,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     // wake at the next notification or end its play cursor reaches.
     if !connected {
         for buffer in s
-            .buffers(&m.sys.objects)
+            .buffers(&services.objects)
             .filter(|buffer| buffer.playing && buffer.len != 0)
         {
             let progress = u64::from(buffer.cursor(now, connected));
@@ -2231,23 +2351,11 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             }
         }
     }
-    let events = s.host.events;
-    match events {
-        Some(events) => m.visit_context(None, |env| {
-            env.with_service_env(|senv| {
-                fired
-                    .into_iter()
-                    .try_for_each(|handle| (events.signal)(senv, handle))
-            })
-        })??,
-        None => {
-            for event in fired {
-                m.sys
-                    .set_event_with_priority(event, adv_machine::WakePriority::Audio);
-            }
-        }
-    }
-    Ok(next)
+    Ok(PumpWork {
+        next,
+        fired,
+        events: s.host.events,
+    })
 }
 
 #[cfg(test)]

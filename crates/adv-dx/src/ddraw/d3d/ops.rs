@@ -531,6 +531,34 @@ pub fn install<B: Backend>(machine: &mut Machine<B>) -> Result<(), String> {
     Ok(())
 }
 
+/// Install DirectDraw display modes and D3D host state for a pure 64-bit process.
+pub fn install64(ext: &mut adv_machine::Ext) -> Result<(), String> {
+    if std::env::var_os("ADV_DDRAW_LEGACY").is_some_and(|value| value == "1") {
+        return Ok(());
+    }
+    let (state, store) = ext.get2_installed_mut::<front::State, SurfaceStore>();
+    let d3d = State {
+        tables: Default::default(),
+        devices: Vec::new(),
+        gpu: store.fork_gpu().map_err(|e| e.to_string())?,
+        queue: Default::default(),
+        depths: Default::default(),
+        programs: Default::default(),
+        written: Default::default(),
+        versions: Default::default(),
+        mips: Default::default(),
+        counters: Default::default(),
+    };
+    let desktop = front::modes::current(store);
+    state.draw.display = Some(front::modes::DisplayModes {
+        desktop,
+        requested: desktop,
+        suspended: false,
+    });
+    state.draw.d3d = Some(d3d);
+    Ok(())
+}
+
 fn dispatch(env: &mut Env<'_>) -> Outcome {
     if let Err(error) = env.with_service_env(front::State::sync_activation) {
         return error.outcome(env);

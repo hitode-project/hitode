@@ -19,10 +19,12 @@ pub(crate) use glue::release_device_adapter;
 pub(crate) use glue::set_adapter;
 pub(crate) use glue::win64::{SwapChainDesc64, create_device_swap_chain64, lookup as win64};
 pub use glue::{
-    adapter_kind, create_device_adapter, create_device_factory, install, query_adapter, register,
+    adapter_kind, create_device_adapter, create_device_factory, install, install64, query_adapter,
+    register,
 };
 pub use glue::{
-    alt_enter, create_device_swap_chain, device_output, has_swap_chain, install_swap_chains,
+    alt_enter, alt_enter_service, create_device_swap_chain, device_output, has_swap_chain,
+    install_swap_chains, install_swap_chains_ext,
 };
 pub use state::{DeviceCall, DeviceOperation, Devices, Provider, shared_display};
 

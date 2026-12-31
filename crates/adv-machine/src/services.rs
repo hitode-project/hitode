@@ -17,7 +17,7 @@ use crate::frame_load::FrameWork;
 use crate::frame_spin::FramePacer;
 use crate::guest_vm::GuestVm;
 use crate::guest_words::GuestWordPool;
-use crate::outcome::Resume;
+use crate::outcome::{Resume, WakeReason};
 use crate::process;
 use crate::sched::{CtxId, Handle, Object, Objects, Wait};
 use crate::schedule_trace::ScheduleTrace;
@@ -352,6 +352,44 @@ impl Services {
             budget.mark_frame(u64::from(self.completed_frames));
         }
         self.schedule_trace.host_counts(context);
+    }
+
+    /// Non-blocking check of a waitable object for a standalone (non-`Sys`) runner.
+    pub fn try_acquire(&mut self, current: CtxId, h: Handle) -> bool {
+        self.objects.expire_timers(self.clock.now_us());
+        crate::sched::poll_object(&mut self.objects, &[], h, current, true)
+    }
+
+    /// Acquire a wait set without partially consuming an unsatisfied WaitAll,
+    /// for a standalone (non-`Sys`) runner.
+    pub fn try_acquire_objects(
+        &mut self,
+        current: CtxId,
+        handles: &[Handle],
+        all: bool,
+    ) -> Option<WakeReason> {
+        self.objects.expire_timers(self.clock.now_us());
+        crate::sched::poll_objects(&mut self.objects, &[], handles, current, all)
+    }
+
+    /// Record an explicit clock jump performed by an external scheduler.
+    pub fn record_time_skip(&mut self, advanced: u64) {
+        self.scheduling.active_time_skips += 1;
+        if let Some(diagnostics) = &mut self.stats.wait_diagnostics {
+            diagnostics.skip(advanced);
+        }
+        self.scheduling.active_time_skip_us =
+            self.scheduling.active_time_skip_us.saturating_add(advanced);
+    }
+
+    /// Direct-body service pointers for a standalone (non-`Sys`) runner.
+    pub fn body_services(&self, context: CtxId) -> adv_cpu::body::Services {
+        adv_cpu::body::Services {
+            clock: self.clock.body_pointer(),
+            context,
+            epoch_us: self.clock.epoch_us,
+            ..Default::default()
+        }
     }
 
     /// Mark that the next timed wait should keep its exact deadline.

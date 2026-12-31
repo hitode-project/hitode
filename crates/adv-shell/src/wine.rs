@@ -606,9 +606,9 @@ impl Host64 {
                 if let Some(vsync) = vsync {
                     services.ext.insert(vsync);
                 }
-                Session::install_codec_kernels(services, options.codec_kernels);
+                adv_runtime::wine::codec::install(&mut services.ext, options.codec_kernels);
                 let cache = options.gpu_cache_dir();
-                Session::configure_graphics(services, options.d3d9_sm3, Some(cache));
+                Session64::configure_graphics(&mut services.ext, options.d3d9_sm3, Some(cache));
                 Ok(())
             })),
             ..session_options(options).into()

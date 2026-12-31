@@ -8,7 +8,7 @@ use adv_cpu::{GuestVa, backend::Backend};
 use adv_drv::codec::service as host;
 use adv_dx::xaudio2::{Host, MODULES, Then};
 use adv_machine::amd64::Vm64;
-use adv_machine::{CallAbi, Env, Ext, Machine, ServiceEnv, ServiceOutcome, Services};
+use adv_machine::{CallAbi, Ext, Machine, ServiceEnv, ServiceOutcome, Services};
 use std::path::Path;
 pub(super) const ORIGINALS: [&str; 3] = [
     "hitode_xaudio2_7.dll",
@@ -34,7 +34,10 @@ pub(super) fn activate<B: Backend>(
 }
 /// Give the debug engine of XAudio2 2.7, which Wine does not register, the
 /// class of the normal one. `view` is the registry view of i386 classes.
-pub(super) fn register_class(env: &mut Env<'_>, view: &str) -> Result<(), String> {
+pub(super) fn register_class(
+    env: &mut impl adv_nt::host::Caller,
+    view: &str,
+) -> Result<(), String> {
     let key = format!(
         r"\Registry\Machine\Software\Classes{view}\CLSID\{{DB05EA35-0329-4D4B-A53A-6DEAD03D3852}}\InprocServer32"
     );

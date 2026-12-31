@@ -2869,15 +2869,7 @@ impl<B: Backend> Machine<B> {
 
     /// Record an explicit clock jump performed by an external family scheduler.
     pub fn record_time_skip(&mut self, advanced: u64) {
-        self.sys.scheduling.active_time_skips += 1;
-        if let Some(diagnostics) = &mut self.sys.stats.wait_diagnostics {
-            diagnostics.skip(advanced);
-        }
-        self.sys.scheduling.active_time_skip_us = self
-            .sys
-            .scheduling
-            .active_time_skip_us
-            .saturating_add(advanced);
+        self.sys.services.record_time_skip(advanced);
     }
 
     /// Limit one `run` invocation using host wall time, independently of `Clock`.

@@ -210,6 +210,34 @@ pub fn install_children<B: Backend>(machine: &mut Machine<B>) -> Result<(), Stri
     Ok(())
 }
 
+/// Install Direct3D 11 host state for a pure 64-bit process without 32-bit vtables.
+pub fn install_children64(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+) -> Result<(), String> {
+    let table = Table::new(&mut services.objects).map_err(|_| "D3D11 COM namespace")?;
+    ext.insert(State {
+        table,
+        layers: Vec::new(),
+        vtables: BTreeMap::new(),
+        current_context: None,
+        devices: Default::default(),
+        force_d3d9: std::env::var_os("ADV_FORCE_D3D9").is_some_and(|value| value == "1"),
+        #[cfg(feature = "gpu")]
+        execution: None,
+        #[cfg(feature = "gpu")]
+        signal_event: |env, event| env.services.set_event(event),
+        #[cfg(feature = "gpu")]
+        shared: BTreeMap::new(),
+        #[cfg(feature = "gpu")]
+        last_shared: 0xf000_0000,
+        shadow_sizes: BTreeMap::new(),
+        shadow_pool: Vec::new(),
+        shadow_pool_bytes: 0,
+    });
+    Ok(())
+}
+
 fn table(env: &ServiceEnv<'_>) -> Table {
     env.ext.get::<State>().table
 }
@@ -875,7 +903,15 @@ pub fn configure_devices<B: Backend>(
     hardware: &adv_gpu::Caps,
     paths: super::caps::Coverage<'_>,
 ) {
-    machine.ext.get_mut::<State>().devices = device::CreateDevices::derive(hardware, paths);
+    configure_devices_ext(&mut machine.ext, hardware, paths);
+}
+
+pub fn configure_devices_ext(
+    ext: &mut adv_machine::Ext,
+    hardware: &adv_gpu::Caps,
+    paths: super::caps::Coverage<'_>,
+) {
+    ext.get_mut::<State>().devices = device::CreateDevices::derive(hardware, paths);
 }
 
 pub(super) fn array<T: Pod>(
@@ -962,15 +998,22 @@ pub fn configure_gpu<B: Backend>(
     paths: super::caps::Coverage<'_>,
     wake: adv_sync::WakeEvent,
 ) {
+    configure_gpu_ext(&mut machine.ext, gpu, paths, wake);
+}
+
+#[cfg(feature = "gpu")]
+pub fn configure_gpu_ext(
+    ext: &mut adv_machine::Ext,
+    gpu: adv_device::gpu::Gpu,
+    paths: super::caps::Coverage<'_>,
+    wake: adv_sync::WakeEvent,
+) {
     let caps = gpu.device().caps();
-    crate::dxgi::set_adapter(
-        &mut machine.ext,
-        crate::dxgi::caps::AdapterInfo::from_gpu(caps),
-    );
+    crate::dxgi::set_adapter(ext, crate::dxgi::caps::AdapterInfo::from_gpu(caps));
     let production = super::caps::production_formats(caps);
     let formats = production.iter().map(|row| row.path()).collect::<Vec<_>>();
-    configure_devices(
-        machine,
+    configure_devices_ext(
+        ext,
         caps,
         super::caps::Coverage {
             formats: &formats,
@@ -980,7 +1023,7 @@ pub fn configure_gpu<B: Backend>(
     gpu.set_wake(Some(std::sync::Arc::new(wake.clone())));
     let mut execution = gpu::Execution::new(gpu);
     execution.wake = Some(wake);
-    machine.ext.get_mut::<State>().execution = Some(execution);
+    ext.get_mut::<State>().execution = Some(execution);
 }
 
 #[cfg(feature = "gpu")]
@@ -989,9 +1032,18 @@ pub fn fork_gpu<B: Backend>(
     child: &mut Machine<B>,
     wake: adv_sync::WakeEvent,
 ) -> Result<(), String> {
+    fork_gpu_ext(parent, &mut child.ext, wake)
+}
+
+#[cfg(feature = "gpu")]
+pub fn fork_gpu_ext(
+    parent: &adv_machine::Ext,
+    child: &mut adv_machine::Ext,
+    wake: adv_sync::WakeEvent,
+) -> Result<(), String> {
     if let Some(execution) = &parent.get::<State>().execution {
         let gpu = execution.fork().map_err(|error| error.to_string())?;
-        configure_gpu(child, gpu, super::caps::Coverage::production(), wake);
+        configure_gpu_ext(child, gpu, super::caps::Coverage::production(), wake);
     }
     Ok(())
 }
@@ -1019,12 +1071,50 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
     Ok(progress)
 }
 
+/// Pure 64-bit [`pump`] operating directly on [`adv_machine::amd64::Vm64`],
+/// [`adv_machine::Services`], and [`adv_machine::Ext`].
+#[cfg(feature = "gpu")]
+pub fn pump64(
+    vm: &mut adv_machine::amd64::Vm64,
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    context: adv_machine::CtxId,
+) -> Result<bool, String> {
+    let state = ext.get_mut::<State>();
+    let Some(execution) = &mut state.execution else {
+        return Ok(false);
+    };
+    execution.poll().map_err(|error| error.to_string())?;
+    let ready = execution.completed_events();
+    let mut progress = execution.wake_presents_services(services);
+    let signal = state.signal_event;
+    let mut env = ServiceEnv {
+        context,
+        vm,
+        services,
+        ext,
+        thunk: 0,
+    };
+    for event in ready {
+        progress |= signal(&mut env, event);
+    }
+    Ok(progress)
+}
+
 #[cfg(feature = "gpu")]
 pub fn configure_event_signal<B: Backend>(
     machine: &mut Machine<B>,
     signal: fn(&mut ServiceEnv<'_>, u32) -> bool,
 ) {
-    machine.ext.get_mut::<State>().signal_event = signal;
+    configure_event_signal_ext(&mut machine.ext, signal);
+}
+
+#[cfg(feature = "gpu")]
+pub fn configure_event_signal_ext(
+    ext: &mut adv_machine::Ext,
+    signal: fn(&mut ServiceEnv<'_>, u32) -> bool,
+) {
+    ext.get_mut::<State>().signal_event = signal;
 }
 
 #[cfg(feature = "gpu")]
@@ -1035,8 +1125,19 @@ pub fn configure_swap_chains<B: Backend>(
     resize: crate::dxgi::swap::ResizeWindow,
     completed: Option<crate::dxgi::swap::FrameCompleted>,
 ) {
-    crate::dxgi::install_swap_chains(
-        machine,
+    configure_swap_chains_ext(&mut machine.ext, reported_build, window, resize, completed);
+}
+
+#[cfg(feature = "gpu")]
+pub fn configure_swap_chains_ext(
+    ext: &mut adv_machine::Ext,
+    reported_build: u32,
+    window: fn(&adv_machine::Ext, &adv_machine::Objects, u32) -> Option<crate::dxgi::swap::Window>,
+    resize: crate::dxgi::swap::ResizeWindow,
+    completed: Option<crate::dxgi::swap::FrameCompleted>,
+) {
+    crate::dxgi::install_swap_chains_ext(
+        ext,
         crate::dxgi::swap::Services {
             buffers: &dxgi::SwapBuffers,
             window,
@@ -1052,5 +1153,10 @@ pub fn configure_surface_dc<B: Backend>(
     machine: &mut Machine<B>,
     provider: crate::interop::MemoryDc,
 ) {
-    machine.ext.insert(provider);
+    configure_surface_dc_ext(&mut machine.ext, provider);
+}
+
+#[cfg(feature = "gpu")]
+pub fn configure_surface_dc_ext(ext: &mut adv_machine::Ext, provider: crate::interop::MemoryDc) {
+    ext.insert(provider);
 }

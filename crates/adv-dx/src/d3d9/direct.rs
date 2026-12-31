@@ -376,7 +376,7 @@ pub(super) fn body_services(
     body_services_ext(ext, services);
 }
 
-pub(crate) fn body_services_ext(ext: &adv_machine::Ext, services: &mut adv_cpu::body::Services) {
+pub fn body_services_ext(ext: &adv_machine::Ext, services: &mut adv_cpu::body::Services) {
     if let Some(state) = ext.try_get::<State>() {
         services.d3d9_state = Rc::as_ptr(&state.shared).cast();
     }

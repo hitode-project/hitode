@@ -14,12 +14,12 @@ use adv_cpu::GuestMemExt;
 use adv_cpu::backend::{Backend, Prot};
 use adv_device::surface::PixelFormat;
 use adv_dx::interop::{DcCreated, DcFinished, DcSurface, MemoryDc};
-use adv_machine::{Env, Machine, Outcome, ServiceEnv, ServiceOutcome};
+use adv_machine::{Env, Ext, Machine, Outcome, ServiceEnv, ServiceOutcome, Services};
 use adv_pe::{ImportModule, ImportName};
 
 #[cfg(feature = "gpu")]
 use crate::graphics::{Snapshot, Surfaces};
-use crate::graphics::{guest_memory, install_store};
+use crate::graphics::{guest_memory, install_store, install_store64};
 
 pub use adv_drv::codec::vorbisfile;
 pub use video::media_diagnostics;
@@ -201,6 +201,115 @@ pub fn install<B: Backend>(
         .ext
         .get2_installed_mut::<adv_device::surface::SurfaceStore, adv_nt::native::UserServices>();
     user.set_frame_flush(store.flush_pending());
+    Ok(())
+}
+
+/// Install the surface store and DirectX/audio host state for a pure 64-bit
+/// process, without constructing a 32-bit [`Machine`].
+pub fn install64(
+    services: &mut Services,
+    ext: &mut Ext,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    install_store64(ext, width, height)?;
+    adv_dx::ddraw::install64(
+        ext,
+        adv_dx::ddraw::Provider {
+            dc: memory_dc::<DDRAW>(),
+            window: |ext, objects, hwnd| {
+                let hwnd = if hwnd == 0 {
+                    adv_drv::user::input::presented_window(ext)?
+                } else {
+                    hwnd
+                };
+                geometry(ext, objects, hwnd)
+            },
+            completed: frame_completed_service,
+            submitted: |ext, hwnd, surface, shared| {
+                if shared {
+                    adv_drv::user::input::shared_front_frame(ext, hwnd, surface);
+                } else {
+                    adv_drv::user::input::front_frame(ext, hwnd, surface);
+                }
+            },
+            released: adv_drv::user::input::front_released,
+            vsync: |ext| {
+                ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
+                    .and_then(|vsync| vsync.phase(std::time::Instant::now()))
+            },
+        },
+    )?;
+    ext.get_mut::<adv_dx::ddraw::front::State>()
+        .set_window_rect_provider(adv_drv::user::set_window_rect_service);
+    #[cfg(feature = "gpu")]
+    {
+        adv_dx::ddraw::d3d::install64(ext)?;
+        ext.get_mut::<adv_dx::ddraw::front::State>()
+            .set_activation_provider(|ext, hwnd| {
+                (adv_drv::user::input::presented_window(ext) == Some(hwnd))
+                    .then(|| !adv_drv::user::project::minimized(ext))
+            });
+    }
+    sound::install64(services, ext, service_allocator())?;
+    #[cfg(feature = "gpu")]
+    {
+        adv_dx::d3d9::install64(services, ext, d3d9_provider())?;
+        install_modern_graphics64(services, ext)?;
+    }
+    ext.insert(adv_drv::Provider {
+        completed: crate::graphics::frame_completed_service,
+    });
+    ext.get_or_default::<adv_nt::native::UserServices>();
+    let (store, user) =
+        ext.get2_installed_mut::<adv_device::surface::SurfaceStore, adv_nt::native::UserServices>();
+    user.set_frame_flush(store.flush_pending());
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+fn install_modern_graphics64(services: &mut Services, ext: &mut Ext) -> Result<(), String> {
+    adv_dx::dxgi::install64(
+        services,
+        ext,
+        adv_dx::dxgi::Provider {
+            adapter: Default::default(),
+            display: adv_dx::dxgi::shared_display,
+            window_exists: |ext, _, hwnd| adv_drv::user::window(ext, hwnd).is_some(),
+            next_vblank: |ext| {
+                let vsync = ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()?;
+                let (phase, period) = vsync.phase(std::time::Instant::now())?;
+                Some(period - phase)
+            },
+            devices: None,
+        },
+    )?;
+    adv_dx::d3d11::install_children64(services, ext)?;
+    adv_dx::d3d11::configure_swap_chains_ext(
+        ext,
+        adv_nt::kuser::BUILD_NUMBER,
+        |ext, _, hwnd| {
+            let window = adv_drv::user::window(ext, hwnd)?;
+            let [left, top, right, bottom] = window.client;
+            Some(adv_dx::dxgi::swap::Window {
+                client: [(right - left).max(0) as u32, (bottom - top).max(0) as u32],
+                minimized: window.minimized(),
+            })
+        },
+        |env, hwnd, mode, then| {
+            adv_drv::user::resize_client_service(env, hwnd, [mode.Width, mode.Height], then)
+        },
+        Some(|env, hwnd, serial| {
+            if let Some(id) = env.ext.get::<Surfaces<Snapshot>>().base_source() {
+                adv_drv::user::input::front_frame(env.ext, hwnd, id);
+            }
+            frame_completed_service(env, serial)
+        }),
+    );
+    adv_dx::d3d11::configure_surface_dc_ext(ext, memory_dc::<D3D11>());
+    adv_dx::d3d11::configure_event_signal_ext(ext, |env, event| {
+        adv_nt::sync::signal(env, event, 1).is_ok()
+    });
     Ok(())
 }
 
@@ -511,7 +620,6 @@ fn allocator() -> adv_dx::interop::GuestAllocator {
 
 /// Architecture-neutral storage allocator: uses [`Heap`] + [`LargePool`] on
 /// Win32 and direct `Vm64::alloc_storage` / `free_storage` on Win64.
-#[cfg(feature = "gpu")]
 fn service_allocator() -> adv_dx::interop::ServiceAllocator {
     adv_dx::interop::ServiceAllocator {
         allocate: |env, length| {
@@ -742,64 +850,6 @@ fn native_present(
         adv_drv::user::present_plane_service(env, hwnd, id, Some(size), false)
             .map_err(adv_device::gpu::Error::Invalid)
     }
-}
-
-/// Temporary hybrid [`SurfaceMemory`] while unmigrated `adv-dx` fronts still
-/// keep software surfaces in `Session64::services.cpu` (< 4 GiB) alongside
-/// Win64 GDI window surfaces in `SparseMemory` (>= 4 GiB).
-pub(crate) fn with_win64_pixels<R>(
-    vm: &mut adv_machine::amd64::SparseMemory,
-    cpu: &mut (dyn adv_cpu::backend::Guest + '_),
-    run: impl FnOnce(&mut dyn adv_device::surface::SurfaceMemory) -> R,
-) -> R {
-    struct Win64Hybrid<'a> {
-        low: adv_device::surface::MemoryView<'a, dyn adv_cpu::backend::Guest + 'a>,
-        high: adv_device::surface::WideMemoryView<'a, adv_machine::amd64::SparseMemory>,
-    }
-    impl adv_device::surface::SurfaceMemory for Win64Hybrid<'_> {
-        fn read(&self, addr: u32, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-            self.low.read(addr, len)
-        }
-        fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
-            self.low.write(addr, data)
-        }
-        fn writable(&self, addr: u32, len: usize) -> Result<(), String> {
-            self.low.writable(addr, len)
-        }
-        fn copy(&mut self, src: u32, dst: u32, len: usize) -> Result<(), String> {
-            self.low.copy(src, dst, len)
-        }
-        fn read_wide(&self, addr: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-            if let Ok(addr32) = u32::try_from(addr) {
-                return self.low.read(addr32, len);
-            }
-            self.high.read_wide(addr, len)
-        }
-        fn write_wide(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
-            if let Ok(addr32) = u32::try_from(addr) {
-                return self.low.write(addr32, data);
-            }
-            self.high.write_wide(addr, data)
-        }
-        fn writable_wide(&self, addr: u64, len: usize) -> Result<(), String> {
-            if let Ok(addr32) = u32::try_from(addr) {
-                return self.low.writable(addr32, len);
-            }
-            self.high.writable_wide(addr, len)
-        }
-        fn copy_wide(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
-            if let (Ok(s), Ok(d)) = (u32::try_from(src), u32::try_from(dst)) {
-                return self.low.copy(s, d, len);
-            }
-            let bytes = self.read_wide(src, len)?.into_owned();
-            self.write_wide(dst, &bytes)
-        }
-    }
-    let mut hybrid = Win64Hybrid {
-        low: guest_memory(cpu),
-        high: adv_drv::sparse_surface_memory(vm),
-    };
-    run(&mut hybrid)
 }
 
 /// Memory DCs lent to the fronts' surfaces.

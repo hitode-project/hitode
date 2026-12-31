@@ -69,6 +69,32 @@ pub(crate) fn install_store<B: Backend>(
     machine.ext.insert(RunControl::default());
     Ok(())
 }
+
+/// The process surface store and frame accounting for a pure 64-bit process.
+/// DirectDraw replaces the empty placeholder arena with a real `Vm64` storage
+/// range on its first software-surface allocation.
+pub(crate) fn install_store64(
+    ext: &mut adv_machine::Ext,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    adv_device::surface::size(width, height)?;
+    if ext.try_get::<SurfaceStore>().is_some() {
+        return Err("the process surface store is already installed".into());
+    }
+    let snapshot = Snapshot {
+        width,
+        height,
+        bgra: vec![0; width as usize * height as usize * 4],
+        frames: 0,
+        ..Default::default()
+    };
+    ext.insert(SurfaceStore::new_wide(
+        width, height, 0x1000, 0x1000, snapshot,
+    )?);
+    ext.insert(RunControl::default());
+    Ok(())
+}
 #[derive(Default)]
 /// Frame accounting of a run, updated by every presentation.
 pub(crate) struct RunControl {

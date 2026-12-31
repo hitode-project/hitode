@@ -370,11 +370,14 @@ fn core(env: &mut Env<'_>) -> synth::Shared<Native> {
 }
 
 /// Whether the execution thread still renders the synthesizer.
-fn pump(env: &mut Env<'_>) -> Result<bool, String> {
-    let audio = env.ext.get::<AudioControl>().clone();
-    audio.sync_clock(env.sys.clock.now_us());
+fn pump_services(
+    services: &adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+) -> Result<bool, String> {
+    let audio = ext.get::<AudioControl>().clone();
+    audio.sync_clock(services.clock.now_us());
     let now = audio.device_time_us();
-    let core = env.ext.get::<Midi>().core.clone().unwrap();
+    let core = ext.get::<Midi>().core.clone().unwrap();
     synth::pump(&core, &audio, now)
 }
 
@@ -414,8 +417,16 @@ pub fn retract_stream(env: &mut Env<'_>, owner: u32, after: u64) {
 
 /// The session owns this deadline even when all guest contexts are waiting.
 pub fn native_pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
-    if env.ext.get_or_default::<Midi>().open.is_none() {
+    native_pump_services(&env.sys.services, env.ext)
+}
+
+/// Standalone [`native_pump`] for a Win64 process with no 32-bit `Machine`.
+pub fn native_pump_services(
+    services: &adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+) -> Result<Option<u64>, String> {
+    if ext.get_or_default::<Midi>().open.is_none() {
         return Ok(None);
     }
-    Ok(pump(env)?.then(|| env.sys.clock.now_us() + PUMP_INTERVAL_US))
+    Ok(pump_services(services, ext)?.then(|| services.clock.now_us() + PUMP_INTERVAL_US))
 }

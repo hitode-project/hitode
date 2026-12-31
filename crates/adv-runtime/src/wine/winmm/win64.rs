@@ -124,6 +124,8 @@ pub(in crate::wine) fn install(
     handlers.push(worker);
     let mut traps = host::publish(vm, ext, &handlers)?;
     let entry = traps.pop().unwrap().0;
+    ext.insert(Stats::default());
+    ext.insert(wave::Waves::default());
     ext.insert(Pinned::default());
     ext.insert(Callbacks {
         entry,

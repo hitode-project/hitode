@@ -84,11 +84,15 @@ impl FontQuery {
         if self.font {
             m.state.regs[4] += 96;
         }
-        let mut services = session.services.borrow_mut();
-        let mut env = service_env(&mut services, session.current as u32);
         m.state.regs[0] = self
             .kind
-            .result(&mut env, m, &mut session.process, &self.args, ptr)
+            .result(
+                &mut session.host.ext,
+                m,
+                &mut session.process,
+                &self.args,
+                ptr,
+            )
             .into();
         Ok(())
     }
@@ -138,19 +142,13 @@ impl Session64 {
                     .map_err(|e| format!("NtUserEnableMouseInPointer: {e:?}"))?
                     as u32
                     != 0;
-                adv_drv::user::input::enable_mouse_in_pointer(
-                    &mut self.services.borrow_mut().ext,
-                    enable,
-                )
+                adv_drv::user::input::enable_mouse_in_pointer(&mut self.host.ext, enable)
             }
             fronts64::PointerCall::EnableForThread => {
-                adv_drv::user::input::enable_mouse_in_pointer(
-                    &mut self.services.borrow_mut().ext,
-                    true,
-                )
+                adv_drv::user::input::enable_mouse_in_pointer(&mut self.host.ext, true)
             }
             fronts64::PointerCall::IsEnabled => {
-                adv_drv::user::input::mouse_in_pointer_enabled(&self.services.borrow().ext)
+                adv_drv::user::input::mouse_in_pointer_enabled(&self.host.ext)
             }
         };
         if !ok && !matches!(call, fronts64::PointerCall::IsEnabled) {
@@ -285,9 +283,7 @@ impl Session64 {
                     self.fronts.pointer_calls.insert(entry, call);
                 }
             }
-            adv_drv::win64::bind_win32u(&mut self.services.borrow_mut().ext, |name| {
-                self.elf.symbol(base, name)
-            })?;
+            adv_drv::win64::bind_win32u(&mut self.host.ext, |name| self.elf.symbol(base, name))?;
         }
         Ok(Some(base))
     }
@@ -419,9 +415,8 @@ impl Session64 {
                         allocate(m, bytes, Some((r[7], len, u32::MAX)))
                     }
                     _ => {
-                        let env = &mut *self.services.borrow_mut();
                         let result = sysv64::file_name(
-                            &nt(env, self.current as u32),
+                            &nt(&mut self.host, self.current as u32),
                             m,
                             name == "ntdll_get_unix_file_name",
                         );
@@ -514,11 +509,7 @@ impl Session64 {
             | "wine_server_send_fd" => self
                 .fronts
                 .libc
-                .file(
-                    name,
-                    m,
-                    &mut nt(&mut self.services.borrow_mut(), self.current as u32),
-                )
+                .file(name, m, &mut nt(&mut self.host, self.current as u32))
                 .map_err(err)?,
             "__errno_location" => self
                 .fronts
@@ -542,7 +533,7 @@ impl Session64 {
                 .libc
                 .data_dir(
                     &mut m.vm,
-                    &nt(&mut self.services.borrow_mut(), self.current as u32),
+                    &nt(&mut self.host, self.current as u32),
                     &self.fronts.modules,
                 )
                 .map_err(err)?,
@@ -557,7 +548,7 @@ impl Session64 {
             "NtCurrentTeb" => m.state.gs_base,
             "ntdll_add_syscall_debug_info" | "ntdll_get_build_dir" => 0,
             "wine_server_call" => adv_nt::unix::call64(
-                &mut nt(&mut self.services.borrow_mut(), self.current as u32),
+                &mut nt(&mut self.host, self.current as u32),
                 &mut m.vm.memory,
                 3,
                 r[7],

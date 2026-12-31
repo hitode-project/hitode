@@ -2064,8 +2064,6 @@ mod launch {
             GuestPtr64,
             ms_x64::{ReturnValue, direct},
         };
-        use adv_machine::{Clock, Machine, layout::PARK_ADDR};
-        use std::{cell::RefCell, rc::Rc};
 
         let mut imports = Vec::new();
         for (id, name) in [
@@ -2085,19 +2083,8 @@ mod launch {
                 .unwrap();
             imports.extend_from_slice(&entry.0.to_le_bytes());
         }
-        let mut registry = adv_abi::Registry::default();
-        adv_dx::dsound::register(&mut registry);
-        let cpu = adv_cpu::Cpu::new(PARK_ADDR, false).unwrap();
-        let mut owner = Machine::new(cpu, registry, Clock::real()).unwrap();
-        owner.sys.set_process_identity(session.process.pid).unwrap();
-        let mut heaps = adv_os::Heaps::default();
-        heaps.process_heap = heaps.create(&mut owner.cpu, &mut owner.sys.vm).unwrap();
-        owner.ext.insert(heaps);
-        adv_dx::dsound::install(&mut owner).unwrap();
-        owner.ext.get_mut::<adv_dx::dsound::Sound>().enabled = true;
-        let fronts = Rc::new(RefCell::new(owner));
         for name in ["DirectSoundCreate8", "IDirectSound8::Release"] {
-            let entry = session.register_dx(&fronts, "dsound.dll", name).unwrap();
+            let entry = session.register_dx("dsound.dll", name).unwrap();
             imports.extend_from_slice(&entry.0.to_le_bytes());
         }
         session.machine.vm.memory.write(IMPORTS, &imports).unwrap();

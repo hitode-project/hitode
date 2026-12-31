@@ -2467,17 +2467,40 @@ impl State {
 /// syncs it, so the session wakes each 10 ms pass while a graph has
 /// something to run.
 pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String> {
-    let now = machine.sys.clock.now_us();
-    let connected = machine
-        .ext
-        .get::<adv_device::AudioControl>()
-        .device_connected();
-    let device_now = machine
-        .ext
+    let cpu = &machine.cpu;
+    let (deadline, wake_event) = pump_core(&machine.sys.services, &mut machine.ext, |at, bytes| {
+        cpu.read(at as u32, bytes).is_ok()
+    });
+    if let Some(event) = wake_event {
+        machine.sys.set_event(event);
+    }
+    Ok(deadline)
+}
+
+/// Pure 64-bit [`pump`] operating directly on [`Services`] and [`Ext`].
+pub fn pump64(services: &mut Services, ext: &mut Ext) -> Result<Option<u64>, String> {
+    if ext.try_get::<State>().is_none() {
+        return Ok(None);
+    }
+    let (deadline, wake_event) = pump_core(services, ext, |_, _| false);
+    if let Some(event) = wake_event {
+        services.set_event(event);
+    }
+    Ok(deadline)
+}
+
+fn pump_core(
+    services: &Services,
+    ext: &mut Ext,
+    read32: impl Fn(u64, &mut [u8]) -> bool,
+) -> (Option<u64>, Option<adv_machine::Handle>) {
+    let now = services.clock.now_us();
+    let connected = ext.get::<adv_device::AudioControl>().device_connected();
+    let device_now = ext
         .get::<adv_device::AudioControl>()
         .playback_clock()
         .now_us(now);
-    let state = machine.ext.get_mut::<State>();
+    let state = ext.get_mut::<State>();
     let mut deadline = None;
     state.callbacks.append(&mut state.pending_callbacks);
     for engine in state.engines.values_mut().filter(|engine| !engine.fallback) {
@@ -2522,9 +2545,7 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
         amd64.refreshes.append(&mut refreshes);
     }
     for voice in refreshes {
-        state.refresh(voice, |at, bytes| {
-            machine.cpu.read(at as u32, bytes).is_ok()
-        });
+        state.refresh(voice, &read32);
     }
     let mut ready = VecDeque::new();
     let mut pending = VecDeque::new();
@@ -2542,10 +2563,10 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
     state.callbacks = ready;
     state.pending_callbacks.extend(pending);
     let refreshes = state.amd64.as_ref();
-    if !state.callbacks.is_empty() || refreshes.is_some_and(|a| !a.refreshes.is_empty()) {
-        machine.sys.set_event(state.worker_event);
-    }
-    Ok(deadline)
+    let wake_event = (!state.callbacks.is_empty()
+        || refreshes.is_some_and(|a| !a.refreshes.is_empty()))
+    .then_some(state.worker_event);
+    (deadline, wake_event)
 }
 
 /// Identify built-in XAPOs even when Wine's unchanged xapofx DLL created them.

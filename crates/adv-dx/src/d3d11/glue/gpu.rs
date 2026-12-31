@@ -195,6 +195,21 @@ impl Execution {
         progress
     }
 
+    pub(super) fn wake_presents_services(&mut self, services: &mut adv_machine::Services) -> bool {
+        let Some(wake) = &self.wake else {
+            return false;
+        };
+        let generation = wake.generation();
+        let mut progress = false;
+        for wait in &mut self.present_waits {
+            if wait.generation.is_some_and(|last| last != generation) {
+                wait.generation = None;
+                progress |= services.set_event(wait.event);
+            }
+        }
+        progress
+    }
+
     fn append(
         &mut self,
         command: Command,

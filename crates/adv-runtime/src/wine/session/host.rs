@@ -178,20 +178,16 @@ impl Host {
             .wake
             .map_or_else(WakeEvent::new, Ok)
             .map_err(|e| e.to_string())?;
-        let mut services = new_machine(
-            &Config {
-                jit: false,
-                ..*config
-            },
-            &drive,
+        let mut host = new_host64(
+            config,
             clock.clone(),
             &wake,
             &adv_device::AudioControl::new(true),
             first.pid,
         )?;
         let fonts = self.fonts.prepare(config, &prefix, &drive, &options)?;
-        services.ext.insert(prepared.mounts);
-        services.ext.insert(Rc::new(
+        host.ext.insert(prepared.mounts);
+        host.ext.insert(Rc::new(
             RefCell::new(adv_nt::unix::WineLogCounts::default()),
         ));
         let program = options.program.as_ref();
@@ -217,9 +213,9 @@ impl Host {
             .borrow_mut()
             .server
             .set_waker(Box::new(move || notify.signal()));
-        let workers = fronts64::Workers::start(&mut services, &wake, true)?;
+        let workers = fronts64::Workers::start(&mut host, &wake, true)?;
         if let Some(configure) = native_options.configure {
-            configure(&mut services)?;
+            configure(&mut host)?;
         }
         #[cfg(feature = "gpu")]
         let has_gpu = native_options.gpu.is_some();
@@ -227,13 +223,13 @@ impl Host {
         let has_gpu = false;
         #[cfg(feature = "gpu")]
         if let Some(gpu) = native_options.gpu {
-            if services.ext.try_get::<adv_device::frame::Waker>().is_none() {
-                services.ext.insert(gpu.waker());
+            if host.ext.try_get::<adv_device::frame::Waker>().is_none() {
+                host.ext.insert(gpu.waker());
             }
-            Session::attach_gpu(&mut services, gpu, wake.clone())?;
+            attach_gpu64(&mut host.ext, workers.cpu.clone(), gpu, wake.clone())?;
         }
         let journal: adv_nt::journal::SharedJournal = Rc::default();
-        services.ext.insert(journal.clone());
+        host.ext.insert(journal.clone());
         let mut context = SaveTrackingContext::new(
             prepared.game_dir,
             drive.clone(),
@@ -247,11 +243,11 @@ impl Host {
             checkpoint: RefCell::default(),
             cloned: Cell::default(),
         });
-        services.ext.insert(process::Children::unified());
-        services.ext.insert(lease.0.clone());
+        host.ext.insert(process::Children::unified());
+        host.ext.insert(lease.0.clone());
         let milestones = std::sync::Arc::new(adv_device::Milestones::default());
-        services.ext.insert(milestones.clone());
-        services.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
+        host.ext.insert(milestones.clone());
+        host.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
         let settings = Settings {
             time_skip: native_options.time_skip.clone(),
             held_input: native_options.held_input.clone(),
@@ -278,7 +274,7 @@ impl Host {
             &bytes,
             &startup,
             (connection, first),
-            services,
+            host,
             workers,
             wake,
             native_options.graphics || has_gpu,
@@ -295,11 +291,11 @@ impl Host {
         }));
         let root = session.root.as_mut().unwrap();
         {
-            let mut services = session.services.borrow_mut();
-            root.fonts.install(&mut services)?;
-            root.fonts.apply(&mut services)?;
-            root.system.apply(&mut services)?;
-            root.system.apply_process(&mut services, startup.image)?;
+            let mut env = nt(&mut session.host, 0);
+            root.fonts.install_caller(&mut env, false)?;
+            root.fonts.apply_caller(&mut env)?;
+            root.system.apply_caller(&mut env)?;
+            root.system.apply_process_caller(&mut env, startup.image)?;
         }
         session.saves = saves;
         Ok(session)
@@ -313,7 +309,7 @@ impl Host {
         bytes: &[u8],
         startup: &Startup<'_>,
         (connection, first): (Connection, adv_nt::server::FirstThread),
-        mut services: Machine<Cpu>,
+        mut host: Host64,
         workers: fronts64::Workers,
         wake: WakeEvent,
         graphics: bool,
@@ -323,8 +319,8 @@ impl Host {
         use adv_cpu::GuestVa;
         use adv_nt::image64::Images64;
         use adv_pe::{ExportTarget, Pe64Image, dir, file_flags};
-        let shared = services.ext.get::<Shared>().clone();
-        let mut clock = services.sys.clock.clone();
+        let shared = host.ext.get::<Shared>().clone();
+        let mut clock = host.services.clock.clone();
         let image = Pe64Image::parse(bytes).map_err(|e| e.to_string())?;
         if image.is_dll() {
             return Err("expected a PE32+ executable".into());
@@ -489,35 +485,29 @@ impl Host {
         let tls = elf
             .init_thread(&mut machine)
             .map_err(|e| format!("ELF64 TLS: {e:?}"))?;
-        services
-            .ext
-            .insert(super::super::dc64::Dcs::new(process.peb.0));
+        host.ext.insert(super::super::dc64::Dcs::new(process.peb.0));
         adv_drv::codec::vorbisfile::prepare(
-            &mut services.ext,
+            &mut host.ext,
             &prefix.join("dosdevices"),
             startup.image,
             true,
         );
-        let provider = *services.ext.get::<adv_drv::Provider>();
-        let drivers = adv_drv::win64::install(
-            &mut machine,
-            &mut services.sys.services,
-            &mut services.ext,
-            provider,
-        )?;
+        let provider = *host.ext.get::<adv_drv::Provider>();
+        let drivers =
+            adv_drv::win64::install(&mut machine, &mut host.services, &mut host.ext, provider)?;
         process.name_unix_table(drivers.audio.name(), drivers.audio_table);
         process.name_unix_table(super::super::bcrypt::MODULE, fronts64::BCRYPT_UNIXLIB);
         let system = drive.join("windows/system32");
         let winmm = super::super::winmm::win64::install(
             &mut machine.vm,
-            &mut services.ext,
+            &mut host.ext,
             &fronts.modules,
             &system,
         )?;
         let xaudio2 = super::super::xaudio2::install64(
             &mut machine.vm,
-            &mut services.sys.services,
-            &mut services.ext,
+            &mut host.services,
+            &mut host.ext,
             &fronts.modules,
             &system,
         )?;
@@ -525,7 +515,7 @@ impl Host {
         let images = images.chain(xaudio2);
         #[cfg(feature = "gpu")]
         let images = images.chain(if graphics || frames.is_some() {
-            services.ext.insert(adv_dx::vulkan::Windows {
+            host.ext.insert(adv_dx::vulkan::Windows {
                 client: |ext, hwnd| {
                     let [left, top, right, bottom] = adv_drv::user::window(ext, hwnd)?.client;
                     Some([(right - left).max(0) as u32, (bottom - top).max(0) as u32])
@@ -554,7 +544,7 @@ impl Host {
             process.bind_builtin(path.canonicalize().map_err(|e| e.to_string())?, bytes);
         }
         use adv_nt::dispatch::amd64::win32k;
-        services.ext.insert(win32k::Display {
+        host.ext.insert(win32k::Display {
             size: (config.width, config.height),
             foreground: adv_drv::user::input::presented_window,
             window: |ext, hwnd| {
@@ -565,33 +555,33 @@ impl Host {
                 })
             },
         });
-        services.ext.insert(adv_nt::file::Files {
+        host.ext.insert(adv_nt::file::Files {
             dosdevices: prefix.join("dosdevices"),
         });
-        services.ext.insert(adv_nt::server::Link::new(
+        host.ext.insert(adv_nt::server::Link::new(
             connection,
             Box::new(shared.clone()),
             Time::now(&mut clock),
             0,
             first.tid,
-            &mut services.sys.services,
+            &mut host.services,
         ));
         adv_nt::nls::set_locales(
-            &mut services.ext,
+            &mut host.ext,
             config.locale,
             startup.profile.region.unwrap_or(config.locale),
         );
         process
             .install_parameters(
                 &mut machine.vm,
-                &mut nt(&mut services, 0),
+                &mut nt(&mut host, 0),
                 startup,
                 first.info_size,
             )
             .map_err(|e| format!("process parameters: {e:?}"))?;
         if loader.is_some() {
             process
-                .register_image(&mut nt(&mut services, 0), startup.image, &image)
+                .register_image(&mut nt(&mut host, 0), startup.image, &image)
                 .map_err(|e| format!("main image view: {e:?}"))?;
         }
         let mut done = adv_nt::protocol::InitProcessDoneRequest {
@@ -599,16 +589,15 @@ impl Host {
             peb: process.peb.0,
             ..Default::default()
         };
-        let (reply, _) =
-            adv_nt::server::request(&mut nt(&mut services, 0), &mut done, &[], &mut [])
-                .map_err(|e| format!("init_process_done: {e:?}"))?;
+        let (reply, _) = adv_nt::server::request(&mut nt(&mut host, 0), &mut done, &[], &mut [])
+            .map_err(|e| format!("init_process_done: {e:?}"))?;
         if reply.header.error != 0 {
             return Err(format!("init_process_done: {:#x}", reply.header.error));
         }
-        super::super::xaudio2::register_class(&mut service_env(&mut services, 0), "")?;
+        super::super::xaudio2::register_class(&mut nt(&mut host, 0), "")?;
         let mut main = ThreadSlot64::main();
         if reply.suspend != 0 {
-            main.suspend_start(&mut services)?;
+            main.suspend_start(&mut host)?;
         }
         let mut session = Session64 {
             fronts,
@@ -633,7 +622,7 @@ impl Host {
             reschedule: false,
             interruptible: false,
             pause_at: None,
-            services: Rc::new(RefCell::new(services)),
+            host,
             shared,
             root: None,
             mixed: None,

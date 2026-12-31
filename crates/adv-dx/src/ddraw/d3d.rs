@@ -8,7 +8,7 @@ pub(super) mod object;
 mod ops;
 
 #[cfg(feature = "gpu")]
-pub use ops::{install, register};
+pub use ops::{install, install64, register};
 
 #[cfg(feature = "gpu")]
 pub(super) use legacy::*;

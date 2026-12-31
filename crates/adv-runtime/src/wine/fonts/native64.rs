@@ -34,13 +34,13 @@ impl Kind {
 
     pub(crate) fn result(
         self,
-        env: &mut Env<'_>,
+        ext: &mut adv_machine::Ext,
         m: &mut Machine64,
         process: &mut Process64,
         a: &[u64; 8],
         logfont: u64,
     ) -> u32 {
-        self.query(env, m, process, a, logfont).unwrap_or(
+        self.query(ext, m, process, a, logfont).unwrap_or(
             if matches!(self, Self::Glyphs | Self::Outline) {
                 GDI_ERROR
             } else {
@@ -51,7 +51,7 @@ impl Kind {
 
     fn query(
         self,
-        env: &mut Env<'_>,
+        ext: &mut adv_machine::Ext,
         m: &mut Machine64,
         process: &mut Process64,
         a: &[u64; 8],
@@ -63,22 +63,17 @@ impl Kind {
             return None;
         }
         mem.read(logfont, &mut raw).ok()?;
-        resource::sync(env.ext.get_mut::<Fonts>());
-        let request = request_for_logfont(env, raw);
+        resource::sync(ext.get_mut::<Fonts>());
+        let request = request_for_logfont_ext(ext, raw);
         match self {
-            Self::Enumerate => enumerate(env, mem, process, a),
-            Self::Output => output(env, mem, process, a, &request),
+            Self::Enumerate => enumerate(ext, mem, process, a),
+            Self::Output => output(ext, mem, process, a, &request),
             Self::Outline => {
                 let mut matrix = [0; 16];
                 mem.read(a[6], &mut matrix).ok()?;
                 let format = a[2] as u32;
                 let query = glyph_request(Character::Unicode(a[1] as u32), format, matrix)?;
-                let glyph = env
-                    .ext
-                    .get_mut::<Fonts>()
-                    .text
-                    .glyph(&request, query)
-                    .ok()?;
+                let glyph = ext.get_mut::<Fonts>().text.glyph(&request, query).ok()?;
                 let capacity = a[4] as u32;
                 let fetch = a[5] != 0 && capacity != 0 && format & 0x7f != 0;
                 if fetch {
@@ -103,24 +98,15 @@ impl Kind {
                 Some(glyph.required_bytes)
             }
             Self::Metrics => {
-                let (metrics, characters) = env
-                    .ext
-                    .get_mut::<Fonts>()
-                    .text
-                    .unicode_metrics(&request)
-                    .ok()?;
+                let (metrics, characters) =
+                    ext.get_mut::<Fonts>().text.unicode_metrics(&request).ok()?;
                 process
                     .write_guest(mem, a[1], &wide_metrics(&metrics, characters))
                     .ok()?;
                 Some(1)
             }
             Self::Face => {
-                let font = env
-                    .ext
-                    .get_mut::<Fonts>()
-                    .text
-                    .logical_font(&request)
-                    .ok()?;
+                let font = ext.get_mut::<Fonts>().text.logical_font(&request).ok()?;
                 let mut units: Vec<_> = font
                     .face
                     .encode_utf16()
@@ -149,8 +135,7 @@ impl Kind {
                     .collect();
                 if matches!(self, Self::Glyphs) {
                     let missing = if a[4] & 1 == 0 { 0 } else { 0xffff };
-                    let indices = env
-                        .ext
+                    let indices = ext
                         .get_mut::<Fonts>()
                         .text
                         .glyph_indices(&request, &units, missing)
@@ -180,16 +165,12 @@ impl Kind {
                 let justify = int(dc.checked_add(0x128)?)?;
                 let rem = int(dc.checked_add(0x12c)?)?;
                 let (dx, width) =
-                    driver::positions(env, &request, &units, indices, extra, justify, rem).ok()?;
+                    driver::positions_ext(ext, &request, &units, indices, extra, justify, rem)
+                        .ok()?;
                 let height = if units.is_empty() {
                     0
                 } else {
-                    env.ext
-                        .get_mut::<Fonts>()
-                        .text
-                        .metrics(&request)
-                        .ok()?
-                        .height
+                    ext.get_mut::<Fonts>().text.metrics(&request).ok()?.height
                 };
                 if a[4] != 0 {
                     let mut fit = dx.iter().take_while(|&&x| x <= a[3] as i32).count();
@@ -220,7 +201,7 @@ impl Kind {
 // Wine's gdi32 owns the callbacks and retries with a larger buffer when
 // NtGdiEnumFonts reports more records than fit in its initial stack array.
 fn enumerate(
-    env: &Env<'_>,
+    ext: &adv_machine::Ext,
     mem: &mut adv_machine::amd64::SparseMemory,
     process: &mut Process64,
     a: &[u64; 8],
@@ -240,8 +221,7 @@ fn enumerate(
     )
     .ok()?;
     let mode = text::FontEnumeration::FamiliesEx(decode_encoding(a[5] as u8));
-    let fonts = env
-        .ext
+    let fonts = ext
         .get::<Fonts>()
         .text
         .enumeration_snapshot((!face.is_empty()).then_some(face.as_str()), mode)
@@ -258,7 +238,7 @@ fn enumerate(
     }
     let mut records = vec![[0; RECORD]; fonts.len()];
     for (font, record) in fonts.iter().zip(&mut records) {
-        let packed = enumeration::pack(env, font, true, mode);
+        let packed = enumeration::pack_ext(ext, font, true, mode);
         record[..4].copy_from_slice(&4u32.to_le_bytes()); // TRUETYPE_FONTTYPE
         record[4..288].copy_from_slice(&packed[..284]);
         // gdi32 localizes elfScript from its string table using this index.
@@ -275,7 +255,7 @@ fn enumerate(
 // Wine calls its own Unix-side glyph functions inside ExtTextOutW. For
 // memory DCs paint directly into the selected bitmap with the session font.
 fn output(
-    env: &mut Env<'_>,
+    ext: &mut adv_machine::Ext,
     mem: &mut adv_machine::amd64::SparseMemory,
     process: &mut Process64,
     a: &[u64; 8],
@@ -375,7 +355,7 @@ fn output(
         format,
         bytes: &mut bytes,
     };
-    let text = &mut env.ext.get_mut::<Fonts>().text;
+    let text = &mut ext.get_mut::<Fonts>().text;
     if format.indexed() {
         let mut table = [[0; 4]; 256];
         let palette = table.get_mut(..int(dib + 64)? as usize)?;

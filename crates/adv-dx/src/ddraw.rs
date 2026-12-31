@@ -17,7 +17,7 @@ mod creation;
 pub mod d3d;
 pub mod front;
 mod win64;
-pub use front::{Provider, WindowGeometry, install, register};
+pub use front::{Provider, WindowGeometry, install, install64, register};
 pub(crate) use win64::lookup as win64;
 
 pub mod api {

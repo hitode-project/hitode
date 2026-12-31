@@ -12,7 +12,7 @@ mod debug;
 mod files;
 mod fonts;
 mod fronts64;
-pub use fronts64::Win64Options;
+pub use fronts64::{Host64, Win64Options};
 mod family;
 mod host;
 mod hotpatch;
@@ -219,7 +219,7 @@ pub struct Session64 {
     interruptible: bool,
     /// The frame whose presentation ends the run.
     pause_at: Option<u64>,
-    services: Rc<RefCell<Machine<Cpu>>>,
+    host: Host64,
     shared: Shared,
     mixed: Option<Mixed>,
     family_slice: bool,
@@ -241,11 +241,13 @@ struct NativeRoot {
 impl Drop for Session64 {
     fn drop(&mut self) {
         if let Some(root) = &mut self.root {
-            let mut services = self.services.borrow_mut();
             // The last native thread already closed its Wine channel. Restore
             // both sets of registry values over the host's temporary connection.
             root.system.saved.append(&mut root.fonts.saved);
-            if let Err(error) = root.system.restore(&self.shared, &mut services.sys.clock) {
+            if let Err(error) = root
+                .system
+                .restore(&self.shared, &mut self.host.services.clock)
+            {
                 eprintln!("{error}");
             }
         }
@@ -263,10 +265,10 @@ fn service_env(owner: &mut Machine<Cpu>, context: u32) -> adv_machine::Env<'_> {
 }
 
 /// The host services of an AMD64 thread's system calls.
-fn nt(owner: &mut Machine<Cpu>, context: u32) -> NtCtx<'_> {
+fn nt(owner: &mut Host64, context: u32) -> NtCtx<'_> {
     NtCtx {
         context,
-        services: &mut owner.sys.services,
+        services: &mut owner.services,
         ext: &mut owner.ext,
     }
 }
@@ -279,8 +281,8 @@ enum FrameExit64 {
 
 impl Session64 {
     pub fn missing_dotnet_runtime(&self, exit_code: Option<u32>) -> bool {
-        let services = self.services.borrow();
-        let counts = services
+        let counts = self
+            .host
             .ext
             .get::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>();
         has_missing_dotnet_log(&counts.borrow())
@@ -290,7 +292,8 @@ impl Session64 {
                     .images
                     .view(self.process.image_base)
                     .is_some_and(|v| v.il_only)
-                && !services
+                && !self
+                    .host
                     .ext
                     .get::<adv_nt::file::volume::Mounts>()
                     .mono_runtime()
@@ -306,8 +309,7 @@ impl Session64 {
     }
 
     fn refresh_time_at(&mut self, at: Instant) -> Result<(), String> {
-        let mut services = self.services.borrow_mut();
-        let clock = &mut services.sys.clock;
+        let clock = &mut self.host.services.clock;
         let now = if clock.is_virtual() {
             Time::now(clock)
         } else {
@@ -330,7 +332,6 @@ impl Session64 {
                 unix,
             }
         };
-        drop(services);
         self.shared_data
             .refresh(&mut self.machine.vm, now)
             .map_err(|e| format!("KUSER_SHARED_DATA: {e:?}"))
@@ -348,15 +349,13 @@ impl Session64 {
             exit_code: code as i32,
             ..Default::default()
         };
-        let mut services = self.services.borrow_mut();
-        let mut env = nt(&mut services, self.current as u32);
+        let mut env = nt(&mut self.host, self.current as u32);
         adv_nt::server::set_time(&mut env);
         let (reply, _) = adv_nt::server::request(&mut env, &mut request, &[], &mut [])
             .map_err(|e| format!("terminate_process: {e:?}"))?;
         if reply.header.error != 0 {
             return Err(format!("terminate_process: {:#x}", reply.header.error));
         }
-        drop(services);
         self.finish_process(code)
     }
 
@@ -374,14 +373,7 @@ impl Session64 {
             self.run_mixed(deadline)
         } else {
             let result = self.run_one(deadline);
-            if !self
-                .services
-                .borrow()
-                .ext
-                .get::<process::Children>()
-                .pending
-                .is_empty()
-            {
+            if !self.host.ext.get::<process::Children>().pending.is_empty() {
                 self.run_mixed(deadline)
             } else {
                 result
@@ -435,26 +427,7 @@ fn clone_journal(
 fn capture(machine: &mut Machine<Cpu>) -> Result<(), String> {
     #[cfg(feature = "gpu")]
     {
-        if machine.ext.get::<SurfaceStore>().stats.presentations == 0 {
-            return Ok(());
-        }
-        let waker = machine.ext.try_get::<adv_device::frame::Waker>();
-        let receiver = waker.ok_or("the session has no display")?.capture();
-        let frame = receiver
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|e| format!("capture: {e}"))??;
-        let surfaces = machine.ext.get_mut::<SurfaceStore>();
-        adv_device::surface::Presenter::present(
-            &mut surfaces.presenter,
-            adv_device::surface::FrameView {
-                width: frame.width,
-                height: frame.height,
-                pitch: frame.width * 4,
-                bgra: &frame.bgra,
-                serial: frame.serial,
-            },
-        )?;
-        Ok(())
+        capture_ext(&mut machine.ext)
     }
     #[cfg(not(feature = "gpu"))]
     {
@@ -465,6 +438,30 @@ fn capture(machine: &mut Machine<Cpu>) -> Result<(), String> {
             .capture_latest(&memory)
             .map(|_| ())
     }
+}
+
+#[cfg(feature = "gpu")]
+fn capture_ext(ext: &mut adv_machine::Ext) -> Result<(), String> {
+    if ext.get::<SurfaceStore>().stats.presentations == 0 {
+        return Ok(());
+    }
+    let waker = ext.try_get::<adv_device::frame::Waker>();
+    let receiver = waker.ok_or("the session has no display")?.capture();
+    let frame = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|e| format!("capture: {e}"))??;
+    let surfaces = ext.get_mut::<SurfaceStore>();
+    adv_device::surface::Presenter::present(
+        &mut surfaces.presenter,
+        adv_device::surface::FrameView {
+            width: frame.width,
+            height: frame.height,
+            pitch: frame.width * 4,
+            bgra: &frame.bgra,
+            serial: frame.serial,
+        },
+    )?;
+    Ok(())
 }
 
 /// Host observations of the session's execution and idle waits.
@@ -1299,6 +1296,58 @@ fn new_machine(
     Ok(machine)
 }
 
+/// Pure 64-bit host state for a Win64 process — allocates zero 32-bit `Cpu`,
+/// zero 32-bit guest RAM, and zero `Machine<Cpu>`.
+fn new_host64(
+    config: &Config<'_>,
+    clock: adv_machine::Clock,
+    wake: &WakeEvent,
+    audio: &adv_device::AudioControl,
+    pid: u32,
+) -> Result<Host64, String> {
+    let mut registry = Registry::default();
+    super::register(&mut registry);
+    let mut services = adv_machine::Services::with_pid(clock, pid);
+    services.poll_wake = Some(wake.clone());
+    let mut ext = adv_machine::Ext::default();
+    adv_drv::codec::install(&mut ext, adv_drv::codec::Mode::Native);
+    ext.insert(audio.clone());
+    super::install64(&mut services, &mut ext, config.width, config.height)?;
+    super::fonts::install_ext(
+        &mut ext,
+        adv_device::text::Text::with_font_directories(&[]),
+        config.locale,
+        Default::default(),
+    );
+    Ok(Host64 {
+        services,
+        ext,
+        registry,
+        thunks: Default::default(),
+    })
+}
+
+#[cfg(feature = "gpu")]
+fn attach_gpu64(
+    ext: &mut adv_machine::Ext,
+    background: adv_sync::background::LocalSender,
+    gpu: adv_device::gpu::Gpu,
+    wake: WakeEvent,
+) -> Result<(), String> {
+    ext.get_mut::<SurfaceStore>()
+        .set_deferred_presentation(true)?;
+    let modern = gpu.fork_front().map_err(|error| error.to_string())?;
+    adv_dx::d3d9::set_gpu(ext, gpu)?;
+    adv_dx::d3d9::set_background(ext, background, wake.clone());
+    adv_dx::d3d11::configure_gpu_ext(
+        ext,
+        modern,
+        adv_dx::d3d11::caps::Coverage::production(),
+        wake,
+    );
+    Ok(())
+}
+
 /// What every process of the session starts with but its program.
 const ENVIRONMENT: &[(&str, &str)] = &[("SystemDrive", "C:"), ("SystemRoot", r"C:\windows")];
 
@@ -1445,8 +1494,12 @@ struct VideoDeadline(Option<u64>);
 
 /// The earlier of a guest deadline and the next notification.
 fn with_notices(machine: &Machine<Cpu>, deadline: Option<u64>) -> Option<u64> {
-    let notices = machine.ext.try_get::<SoundDeadline>().and_then(|d| d.0);
-    let video = machine.ext.try_get::<VideoDeadline>().and_then(|d| d.0);
+    with_notices_ext(&machine.ext, deadline)
+}
+
+fn with_notices_ext(ext: &adv_machine::Ext, deadline: Option<u64>) -> Option<u64> {
+    let notices = ext.try_get::<SoundDeadline>().and_then(|d| d.0);
+    let video = ext.try_get::<VideoDeadline>().and_then(|d| d.0);
     let deadline = match (deadline, video) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -1454,6 +1507,32 @@ fn with_notices(machine: &Machine<Cpu>, deadline: Option<u64>) -> Option<u64> {
     match (deadline, notices) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+/// Take finished host work for a pure 64-bit process.
+fn serve64(
+    vm: &mut adv_machine::amd64::Vm64,
+    host: &mut Host64,
+    context: u32,
+) -> Result<bool, String> {
+    let now = host.services.clock.now_us();
+    host.ext.get::<adv_device::AudioControl>().sync_clock(now);
+    let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
+    let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
+    let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
+    let notices = dsound.into_iter().chain(midi).chain(xaudio).min();
+    host.ext.insert(SoundDeadline(notices));
+    #[cfg(feature = "gpu")]
+    {
+        let modern = adv_dx::d3d11::pump64(vm, &mut host.services, &mut host.ext, context)?;
+        let d3d9 = adv_dx::d3d9::pump64(vm, &mut host.services, &mut host.ext, context)?;
+        Ok(d3d9 || modern)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (vm, context);
+        Ok(false)
     }
 }
 

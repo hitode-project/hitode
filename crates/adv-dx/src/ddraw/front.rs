@@ -223,6 +223,20 @@ pub fn install<B: Backend>(
     });
     Ok(entries)
 }
+
+/// Install DirectDraw host state for a pure 64-bit process without 32-bit thunks.
+pub fn install64(ext: &mut adv_machine::Ext, provider: Provider) -> Result<(), String> {
+    ext.insert(State {
+        draw: DirectDraw::new(BTreeMap::new()),
+        provider,
+        binding: None,
+        presented: None,
+        activation: None,
+        set_window_rect: None,
+        application_active: true,
+    });
+    Ok(())
+}
 /// CLSID_DirectDraw and CLSID_DirectDraw7, which assembly binds to [`activate`].
 pub const CLASSES: [[u8; 16]; 2] = [
     [

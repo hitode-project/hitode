@@ -210,6 +210,28 @@ pub fn install<B: Backend>(machine: &mut Machine<B>, provider: Provider) -> Resu
     Ok(())
 }
 
+/// Install DXGI host state for a pure 64-bit process without 32-bit vtables.
+pub fn install64(
+    services: &mut adv_machine::Services,
+    ext: &mut adv_machine::Ext,
+    provider: Provider,
+) -> Result<(), String> {
+    let com = adv_abi::com::Com::new(&mut services.objects).ok_or("DXGI COM namespace")?;
+    ext.insert(State {
+        com,
+        factory_vtable: 0,
+        adapter_vtable: 0,
+        output_vtable: 0,
+        swap_chain_vtable: 0,
+        duplication_vtable: 0,
+        provider,
+        presentation: 0,
+        output: Default::default(),
+        chains: Default::default(),
+    });
+    Ok(())
+}
+
 /// Construct the parent factory for a device-created adapter.
 pub fn create_device_factory(env: &mut ServiceEnv<'_>, iid: Iid) -> Result<u32, u32> {
     ops::create_factory(env, FactoryOrigin::Device, iid).map_err(Error::hresult)
@@ -918,10 +940,13 @@ pub(crate) fn set_adapter(ext: &mut adv_machine::Ext, adapter: super::caps::Adap
 
 /// Install the window and device services for swap-chain callers.
 pub fn install_swap_chains<B: Backend>(machine: &mut Machine<B>, services: super::swap::Services) {
-    machine.ext.insert(services);
-    machine
-        .ext
-        .get_mut::<State>()
+    install_swap_chains_ext(&mut machine.ext, services);
+}
+
+/// Install the window and device services for swap-chain callers into [`adv_machine::Ext`].
+pub fn install_swap_chains_ext(ext: &mut adv_machine::Ext, services: super::swap::Services) {
+    ext.insert(services);
+    ext.get_mut::<State>()
         .provider
         .devices
         .get_or_insert(&output::OutputDevices);
@@ -934,6 +959,10 @@ pub fn has_swap_chain(ext: &adv_machine::Ext, window: u32) -> bool {
 
 pub fn alt_enter(env: &mut Env<'_>, window: u32) -> bool {
     env.with_service_env(|senv| ops::swap_chain::alt_enter(senv, window))
+}
+
+pub fn alt_enter_service(env: &mut ServiceEnv<'_>, window: u32) -> bool {
+    ops::swap_chain::alt_enter(env, window)
 }
 
 pub fn device_output(env: &mut ServiceEnv<'_>, adapter: u32) -> Result<u32, Error> {

@@ -359,6 +359,14 @@ pub fn interrupt_repeat(sys: &mut adv_machine::Sys, ext: &mut Ext) {
     }
 }
 
+/// Pure 64-bit [`interrupt_repeat`] operating directly on [`adv_machine::Services`].
+pub fn interrupt_repeat_services(services: &mut adv_machine::Services, ext: &mut Ext) {
+    if let Some(wait) = ext.try_get_mut::<RepeatWait>() {
+        wait.input = true;
+        services.set_event(wait.event);
+    }
+}
+
 pub(super) fn take_input(ext: &mut Ext) -> bool {
     ext.try_get_mut::<RepeatWait>()
         .is_some_and(|wait| std::mem::take(&mut wait.input))

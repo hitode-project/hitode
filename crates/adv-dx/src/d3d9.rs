@@ -465,7 +465,8 @@ enum Completion {
     },
 }
 
-pub use pacing::interrupt_repeat;
+pub use direct::body_services_ext;
+pub use pacing::{interrupt_repeat, interrupt_repeat_services};
 
 pub fn register(registry: &mut Registry) {
     // Wine 11 dlls/d3d9/d3d9.spec: stdcall DebugSetMute(). The retail runtime
@@ -575,6 +576,44 @@ pub fn install<B: Backend>(
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });
     machine.sys.add_body_services(direct::body_services);
+    Ok(())
+}
+
+/// Install Direct3D 9 host state for a pure 64-bit process without 32-bit vtables.
+pub fn install64(
+    services: &mut adv_machine::Services,
+    ext: &mut Ext,
+    provider: SurfaceProvider,
+) -> Result<(), String> {
+    let com = Com::new(&mut services.objects).ok_or("D3D9 COM namespace exhausted")?;
+    ext.insert(State {
+        com,
+        tables: BTreeMap::new(),
+        gpu: None,
+        upload_admission: 0,
+        upload_scratch: Vec::new(),
+        copy_scratch: Vec::new(),
+        provider,
+        pending: Vec::new(),
+        private_releases: Vec::new(),
+        private_releases64: Vec::new(),
+        transfers: Vec::new(),
+        dcs: Vec::new(),
+        sender: None,
+        wake: None,
+        copy: true,
+        shader_caps: ShaderCaps::default(),
+        shader_stats: ShaderStats::default(),
+        shader_translations: shaders::TranslationCache::default(),
+        programs: programmable::ProgramCache::default(),
+        indices: recording::IndexCache::default(),
+        shader_cache: None,
+        frames: FrameCounters::default(),
+        raster_poll: pacing::RasterPoll::default(),
+        fullscreen: None,
+        verify_frames: std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1"),
+        shared: Rc::new(RefCell::new(SharedD3D9::default())),
+    });
     Ok(())
 }
 
@@ -2406,15 +2445,60 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<bool, String> {
     });
     Ok(readback || progress)
 }
+/// Pure 64-bit [`pump`] operating directly on [`adv_machine::amd64::Vm64`],
+/// [`adv_machine::Services`], and [`Ext`].
+pub fn pump64(
+    vm: &mut adv_machine::amd64::Vm64,
+    services: &mut adv_machine::Services,
+    ext: &mut Ext,
+    context: adv_machine::CtxId,
+) -> Result<bool, String> {
+    let pending = std::mem::take(&mut ext.get_mut::<State>().pending);
+    let mut progress = false;
+    let mut env = ServiceEnv {
+        context,
+        vm,
+        services,
+        ext,
+        thunk: 0,
+    };
+    for mut wait in pending {
+        if let Some(operation) = &wait.operation {
+            let result = execute(&mut env, operation);
+            match result {
+                Err(Error::Busy) => {}
+                result => {
+                    if result.is_err() {
+                        readback::upload_failed(&mut env, operation, false);
+                    }
+                    wait.operation = None;
+                    wait.result = Some(result);
+                    env.services.set_event(wait.event);
+                    progress = true;
+                }
+            }
+        }
+        env.ext.get_mut::<State>().pending.push(wait);
+    }
+    let is_ended = |_: u32| false;
+    let readback = readback::pump(&mut env, is_ended);
+    dc::reap_cancelled(&mut env, is_ended);
+    update_texture::reap_cancelled(&mut env, is_ended);
+    Ok(readback || progress)
+}
+
 /// A Win64 thread has no machine context for the pump to reap. Retire
 /// interrupted calls before its slot is reused. Published DCs belong to
 /// their surfaces and can still be released by another thread.
 pub fn abandon_thread(env: &mut Env<'_>) {
+    env.with_service_env(abandon_thread_service);
+}
+
+/// Architecture-neutral [`abandon_thread`] operating directly on [`ServiceEnv`].
+pub fn abandon_thread_service(env: &mut ServiceEnv<'_>) {
     let context = env.context;
-    env.with_service_env(|env| {
-        readback::abandon_thread(env);
-        dc::reap_cancelled(env, |id| id == context);
-    });
+    readback::abandon_thread(env);
+    dc::reap_cancelled(env, |id| id == context);
 }
 /// Process stop cancels map ownership and closes internal wait handles. Accepted
 /// fence tasks still finish on the one service before the host window is destroyed.

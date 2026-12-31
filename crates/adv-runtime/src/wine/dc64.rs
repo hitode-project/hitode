@@ -3,23 +3,9 @@
 //! gdi32 forward to win32u's NtGdiDdDDI entries. Surface pixels live directly
 //! in the 64-bit guest address space, so `NtGdiDdDDICreateDCFromMemory` wraps
 //! `surface.pixels` zero-copy with no staging or mirroring.
-use super::{DcCreated, DcFinished, DcSurface, Env, GDI32, HashMap};
+use super::{DcCreated, DcFinished, DcSurface, GDI32, HashMap};
 use adv_drv::win64::{module_base_mem, module_export_mem};
-use adv_machine::{CallAbi, Resume, ServiceContinuation, ServiceEnv, ServiceOutcome};
-use std::collections::BTreeMap;
-
-/// Parked [`ServiceContinuation`]s for Win64 front waits bridged through
-/// [`super::session`].
-#[derive(Default)]
-pub(super) struct PendingFrontWaits {
-    pub(super) waits: BTreeMap<u32, (ServiceContinuation, Option<Resume>)>,
-}
-
-impl PendingFrontWaits {
-    pub(super) fn abandon(&mut self, context: u32) {
-        self.waits.remove(&context);
-    }
-}
+use adv_machine::{CallAbi, ServiceEnv, ServiceOutcome};
 
 pub(super) struct Dcs {
     peb: u64,
@@ -138,15 +124,8 @@ fn call_record(
 
 // A dying thread cannot run more guest code. Complete interrupted ownership
 // changes on the fronts, leaving published DCs available to other threads.
-pub(super) fn abandon(env: &mut Env<'_>) {
-    env.with_service_env(abandon_service);
-}
-
-fn abandon_service(env: &mut ServiceEnv<'_>) {
+pub(super) fn abandon(env: &mut ServiceEnv<'_>) {
     let context = env.context;
-    if let Some(waits) = env.ext.try_get_mut::<PendingFrontWaits>() {
-        waits.abandon(context);
-    }
     while let Some(open) = take(&mut env.ext.get_mut::<Dcs>().opening, context) {
         let discarded = &mut env.ext.get_mut::<Dcs>().discarded;
         if open.device != 0 {

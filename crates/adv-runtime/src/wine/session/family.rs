@@ -8,35 +8,48 @@ struct Factory<'a> {
     wake: &'a WakeEvent,
 }
 
-fn inherit(parent: &Machine<Cpu>, machine: &mut Machine<Cpu>) {
-    fn copy<T: Clone + 'static>(parent: &Machine<Cpu>, machine: &mut Machine<Cpu>) {
-        if let Some(value) = parent.ext.try_get::<T>() {
-            machine.ext.insert(value.clone());
+fn inherit_ext(parent: &adv_machine::Ext, child: &mut adv_machine::Ext) {
+    fn copy<T: Clone + 'static>(parent: &adv_machine::Ext, child: &mut adv_machine::Ext) {
+        if let Some(value) = parent.try_get::<T>() {
+            child.insert(value.clone());
         }
     }
-    copy::<Rc<RefCell<adv_nt::exception::StubGaps>>>(parent, machine);
-    copy::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>(parent, machine);
-    copy::<super::wide::Refused>(parent, machine);
-    copy::<Rc<RefCell<adv_nt::unix::Links>>>(parent, machine);
-    copy::<adv_nt::journal::SharedJournal>(parent, machine);
+    copy::<Rc<RefCell<adv_nt::exception::StubGaps>>>(parent, child);
+    copy::<Rc<RefCell<adv_nt::unix::WineLogCounts>>>(parent, child);
+    copy::<super::wide::Refused>(parent, child);
+    copy::<Rc<RefCell<adv_nt::unix::Links>>>(parent, child);
+    copy::<adv_nt::journal::SharedJournal>(parent, child);
 }
 
 impl Factory<'_> {
     fn spawn(
         &mut self,
-        parent: &mut Machine<Cpu>,
+        parent: &mut Task<'_>,
         child: process::Child,
     ) -> Result<(i32, Member), String> {
-        let shared_parent = parent.ext.get::<Shared>().clone();
+        let (shared_parent, parent_clock, audio, codec_mode, vsync, milestones, children_fork) =
+            parent.with_services(|services, ext| {
+                (
+                    ext.get::<Shared>().clone(),
+                    services.clock.clone(),
+                    ext.get::<adv_device::AudioControl>().clone(),
+                    adv_drv::codec::mode(ext),
+                    ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
+                        .cloned(),
+                    ext.get::<std::sync::Arc<adv_device::Milestones>>().clone(),
+                    ext.get::<process::Children>().fork(),
+                )
+            });
+        #[cfg(feature = "gpu")]
+        let waker =
+            parent.with_services(|_, ext| ext.try_get::<adv_device::frame::Waker>().cloned());
         let shared = shared_parent.process();
         let native = child.machine != adv_nt::server::MACHINE_I386;
         let image = child.image;
-        let (connection, registered) = Connection::from_socket(
-            child.socket,
-            &mut shared.clone(),
-            Time::now(&mut parent.sys.clock),
-        )
-        .map_err(|e| e.to_string())?;
+        let time = parent.with_services(|services, _| Time::now(&mut services.clock));
+        let (connection, registered) =
+            Connection::from_socket(child.socket, &mut shared.clone(), time)
+                .map_err(|e| e.to_string())?;
         let c = self.settings;
         let config = Config {
             dist: &c.dist,
@@ -52,60 +65,6 @@ impl Factory<'_> {
             stdout: None,
         };
         shared.id.set(registered.unix_pid);
-        let mut machine = new_machine(
-            &config,
-            &c.drive,
-            parent.sys.clock.clone(),
-            self.wake,
-            parent.ext.get::<adv_device::AudioControl>(),
-            registered.pid,
-        )?;
-        self.fonts.configure(&mut machine)?;
-        adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&parent.ext));
-        machine.inherit_policy(parent);
-        if parent.cpu.executor().tier1_only() {
-            machine.cpu.executor_mut().use_tier1_only();
-        }
-        if let Some(vsync) = parent
-            .ext
-            .try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
-        {
-            machine.ext.insert(vsync.clone());
-        }
-        machine
-            .ext
-            .insert(shared_parent.driver.borrow().mounts.clone());
-        let workers = if native {
-            Some(fronts64::Workers::start(&mut machine, self.wake, false)?)
-        } else {
-            machine
-                .cpu
-                .set_background_sender(parent.cpu.background_sender()?)?;
-            None
-        };
-        #[cfg(feature = "gpu")]
-        {
-            adv_dx::d3d9::fork_host_state(&parent.ext, &mut machine.ext)?;
-            adv_dx::d3d11::fork_gpu(&parent.ext, &mut machine, self.wake.clone())?;
-        }
-        // Captures read the foreground machine's frames through the host GPU.
-        #[cfg(feature = "gpu")]
-        if let Some(waker) = parent.ext.try_get::<adv_device::frame::Waker>() {
-            machine.ext.insert(waker.clone());
-        }
-        // Until foreground handoff, a child queues frames for the session's
-        // consumer; Snapshot cannot present native GPU frames directly.
-        machine
-            .ext
-            .get_mut::<SurfaceStore>()
-            .set_deferred_presentation(true)?;
-        let milestones = parent
-            .ext
-            .get::<std::sync::Arc<adv_device::Milestones>>()
-            .clone();
-        machine.ext.insert(milestones.clone());
-        machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
-        machine.ext.insert(c.hotpatch.clone());
         let startup = Startup {
             image: &image,
             command_line: "",
@@ -120,13 +79,43 @@ impl Factory<'_> {
             graphics_driver: super::super::GRAPHICS_DRIVER,
             fonts: &c.fonts,
         };
-        machine
-            .ext
-            .insert(parent.ext.get::<process::Children>().fork());
-        machine.ext.insert(shared.clone());
-        if let Some(workers) = workers {
-            let mounts = machine.ext.get::<adv_nt::file::volume::Mounts>();
-            let bytes = files::read_image(mounts, &c.prefix, &image)?;
+        if native {
+            let mut host = new_host64(&config, parent_clock, self.wake, &audio, registered.pid)?;
+            self.fonts.configure_ext(&mut host.ext);
+            adv_drv::codec::install(&mut host.ext, codec_mode);
+            parent.with_services(|services, _| {
+                host.services
+                    .set_frame_pacer(services.frame_pacer().cloned());
+                host.services
+                    .set_frame_observer(services.frame_observer().cloned());
+            });
+            if let Some(vsync) = vsync {
+                host.ext.insert(vsync);
+            }
+            host.ext
+                .insert(shared_parent.driver.borrow().mounts.clone());
+            let workers = fronts64::Workers::start(&mut host, self.wake, false)?;
+            #[cfg(feature = "gpu")]
+            parent.with_services(|_, ext| -> Result<(), String> {
+                adv_dx::d3d9::fork_host_state(ext, &mut host.ext)?;
+                adv_dx::d3d11::fork_gpu_ext(ext, &mut host.ext, self.wake.clone())
+            })?;
+            #[cfg(feature = "gpu")]
+            if let Some(waker) = waker {
+                host.ext.insert(waker);
+            }
+            host.ext
+                .get_mut::<SurfaceStore>()
+                .set_deferred_presentation(true)?;
+            host.ext.insert(milestones.clone());
+            host.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
+            host.ext.insert(c.hotpatch.clone());
+            host.ext.insert(children_fork);
+            host.ext.insert(shared.clone());
+            let bytes = {
+                let mounts = host.ext.get::<adv_nt::file::volume::Mounts>();
+                files::read_image(mounts, &c.prefix, &image)?
+            };
             let mut session = Box::new(Host::native_process(
                 &config,
                 &c.drive,
@@ -134,21 +123,82 @@ impl Factory<'_> {
                 &bytes,
                 &startup,
                 (connection, registered),
-                machine,
+                host,
                 workers,
                 self.wake.clone(),
                 true,
                 None,
                 |_, _| Ok(()),
             )?);
-            {
-                let mut services = session.services.borrow_mut();
-                self.system.apply_process(&mut services, &image)?;
-                inherit(parent, &mut services);
-            }
+            self.system
+                .apply_process_caller(&mut nt(&mut session.host, 0), &image)?;
+            parent.with_services(|_, ext| inherit_ext(ext, &mut session.host.ext));
             session.family_slice = true;
             return Ok((shared.id.get(), Member::Native(session)));
         }
+
+        // Only allocate a 32-bit `Machine<Cpu>` when a real i386 child starts.
+        let mut machine = new_machine(
+            &config,
+            &c.drive,
+            parent_clock,
+            self.wake,
+            &audio,
+            registered.pid,
+        )?;
+        self.fonts.configure(&mut machine)?;
+        adv_drv::codec::install(&mut machine.ext, codec_mode);
+        match parent {
+            Task::I386(parent) => {
+                machine.inherit_policy(parent);
+                if parent.cpu.executor().tier1_only() {
+                    machine.cpu.executor_mut().use_tier1_only();
+                }
+                machine
+                    .cpu
+                    .set_background_sender(parent.cpu.background_sender()?)?;
+            }
+            Task::Native(parent) => {
+                machine
+                    .sys
+                    .services
+                    .set_frame_pacer(parent.host.services.frame_pacer().cloned());
+                machine
+                    .sys
+                    .services
+                    .set_frame_observer(parent.host.services.frame_observer().cloned());
+                machine
+                    .cpu
+                    .set_background_sender(parent.workers.cpu.clone())?;
+            }
+        }
+        if let Some(vsync) = vsync {
+            machine.ext.insert(vsync);
+        }
+        machine
+            .ext
+            .insert(shared_parent.driver.borrow().mounts.clone());
+        #[cfg(feature = "gpu")]
+        parent.with_services(|_, ext| -> Result<(), String> {
+            adv_dx::d3d9::fork_host_state(ext, &mut machine.ext)?;
+            adv_dx::d3d11::fork_gpu(ext, &mut machine, self.wake.clone())
+        })?;
+        // Captures read the foreground machine's frames through the host GPU.
+        #[cfg(feature = "gpu")]
+        if let Some(waker) = waker {
+            machine.ext.insert(waker);
+        }
+        // Until foreground handoff, a child queues frames for the session's
+        // consumer; Snapshot cannot present native GPU frames directly.
+        machine
+            .ext
+            .get_mut::<SurfaceStore>()
+            .set_deferred_presentation(true)?;
+        machine.ext.insert(milestones.clone());
+        machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones);
+        machine.ext.insert(c.hotpatch.clone());
+        machine.ext.insert(children_fork);
+        machine.ext.insert(shared.clone());
         adv_drv::codec::vorbisfile::prepare(
             &mut machine.ext,
             &c.prefix.join("dosdevices"),
@@ -167,7 +217,7 @@ impl Factory<'_> {
         .map_err(|e| e.to_string())?;
         self.system.apply_process(&mut machine, startup.image)?;
         adv_nt::identity::note_ntdll(&mut machine, &c.dist.join(NTDLL), &c.ntdll);
-        inherit(parent, &mut machine);
+        parent.with_services(|_, ext| inherit_ext(ext, &mut machine.ext));
         Ok((shared.id.get(), Member::I386(Box::new(machine))))
     }
 }
@@ -206,7 +256,9 @@ impl Session {
             wake: &self.wake,
         };
         for child in children {
-            let (pid, Member::I386(machine)) = factory.spawn(&mut self.machine, child)? else {
+            let (pid, Member::I386(machine)) =
+                factory.spawn(&mut Task::I386(&mut self.machine), child)?
+            else {
                 unreachable!()
             };
             self.processes_spawned += 1;
@@ -232,12 +284,15 @@ impl Member {
     pub(super) fn with_ext<T>(&self, f: impl FnOnce(&adv_machine::Ext) -> T) -> T {
         match self {
             Self::I386(machine) => f(&machine.ext),
-            Self::Native(session) => f(&session.services.borrow().ext),
+            Self::Native(session) => f(&session.host.ext),
         }
     }
 
-    pub(super) fn services<T>(&mut self, f: impl FnOnce(&mut Machine<Cpu>) -> T) -> T {
-        self.task().services(f)
+    pub(super) fn with_services<T>(
+        &mut self,
+        f: impl FnOnce(&mut adv_machine::Services, &mut adv_machine::Ext) -> T,
+    ) -> T {
+        self.task().with_services(f)
     }
 
     pub(super) fn capture<T>(
@@ -372,10 +427,13 @@ enum Task<'a> {
 }
 
 impl Task<'_> {
-    fn services<T>(&mut self, f: impl FnOnce(&mut Machine<Cpu>) -> T) -> T {
+    fn with_services<T>(
+        &mut self,
+        f: impl FnOnce(&mut adv_machine::Services, &mut adv_machine::Ext) -> T,
+    ) -> T {
         match self {
-            Self::I386(machine) => f(machine),
-            Self::Native(session) => f(&mut session.services.borrow_mut()),
+            Self::I386(machine) => f(&mut machine.sys.services, &mut machine.ext),
+            Self::Native(session) => f(&mut session.host.services, &mut session.host.ext),
         }
     }
 
@@ -393,8 +451,7 @@ impl Task<'_> {
                 Ok(deliver_signals(m)? || delivered)
             }
             Self::Native(s) => {
-                let mut services = s.services.borrow_mut();
-                let mut env = nt(&mut services, s.current as u32);
+                let mut env = nt(&mut s.host, s.current as u32);
                 Ok(adv_nt::server::deliver(&mut env)
                     || adv_nt::server::suspend_pending(&env)
                     || s.shared
@@ -408,18 +465,21 @@ impl Task<'_> {
     }
 
     fn transfer(&mut self, target: &mut Task<'_>) -> Result<bool, String> {
-        let transfer_lines = self.services(|source| {
-            let enabled = super::super::text_records::lines_only(&source.ext);
-            if enabled {
-                set_records(source, false);
+        let transfer_lines = match self {
+            Self::I386(source) => {
+                let enabled = super::super::text_records::lines_only(&source.ext);
+                if enabled {
+                    set_records(source, false);
+                }
+                enabled
             }
-            enabled
-        });
-        target.services(|target| {
+            Self::Native(source) => super::super::text_records::lines_only(&source.host.ext),
+        };
+        target.with_services(|_, target_ext| {
             if transfer_lines {
-                super::super::text_records::start_lines(&mut target.ext);
+                super::super::text_records::start_lines(target_ext);
             }
-            let target = target.ext.get_mut::<SurfaceStore>();
+            let target = target_ext.get_mut::<SurfaceStore>();
             match self {
                 Self::I386(machine) => {
                     let memory = crate::graphics::guest_memory(&mut machine.cpu);
@@ -429,18 +489,12 @@ impl Task<'_> {
                         .transfer_frame_mailbox_to(target, &memory)?;
                 }
                 Self::Native(session) => {
-                    let mut services = session.services.borrow_mut();
-                    let services = &mut *services;
-                    super::super::with_win64_pixels(
-                        &mut session.machine.vm.memory,
-                        &mut services.cpu,
-                        |memory| {
-                            services
-                                .ext
-                                .get_mut::<SurfaceStore>()
-                                .transfer_frame_mailbox_to(target, memory)
-                        },
-                    )?;
+                    let memory = adv_drv::sparse_surface_memory(&mut session.machine.vm.memory);
+                    session
+                        .host
+                        .ext
+                        .get_mut::<SurfaceStore>()
+                        .transfer_frame_mailbox_to(target, &memory)?;
                 }
             }
             Ok(transfer_lines)
@@ -458,11 +512,10 @@ impl Task<'_> {
                 }
             }
         }
-        self.services(|m| {
-            m.ext.get::<process::Children>().exited();
-            m.ext
-                .get::<adv_device::AudioControl>()
-                .remove_owner(m.sys.pid);
+        self.with_services(|services, ext| {
+            ext.get::<process::Children>().exited();
+            ext.get::<adv_device::AudioControl>()
+                .remove_owner(services.pid);
         });
         Ok(())
     }
@@ -546,12 +599,17 @@ impl Mixed {
         self.failure.as_ref().map(|(pid, _)| *pid)
     }
 
-    pub(super) fn visit(&self, visit: &mut impl FnMut(&Machine<Cpu>)) {
+    pub(super) fn visit_i386(&self, visit: &mut impl FnMut(&Machine<Cpu>)) {
         for member in self.members.values() {
-            match member {
-                Member::I386(machine) => visit(machine),
-                Member::Native(session) => visit(&session.services.borrow()),
+            if let Member::I386(machine) = member {
+                visit(machine);
             }
+        }
+    }
+
+    pub(super) fn visit_ext(&self, visit: &mut impl FnMut(&adv_machine::Ext)) {
+        for member in self.members.values() {
+            member.with_ext(&mut *visit);
         }
     }
 
@@ -575,11 +633,11 @@ impl Mixed {
 
     pub(super) fn suspended(&mut self, paused: bool) {
         for member in self.members.values_mut() {
-            member.services(|machine| {
+            member.with_services(|services, _| {
                 if paused {
-                    machine.sys.clock.pause()
+                    services.clock.pause()
                 } else {
-                    machine.sys.clock.resume()
+                    services.clock.resume()
                 }
             });
         }
@@ -610,15 +668,15 @@ impl Mixed {
     }
 
     fn spawn(&mut self, parent: &mut Task<'_>, factory: &mut Factory<'_>) -> Result<(), String> {
-        parent.services(|machine| {
-            let children = std::mem::take(&mut machine.ext.get_mut::<process::Children>().pending);
-            for child in children {
-                let (pid, member) = factory.spawn(machine, child)?;
-                self.members.insert(pid, member);
-                self.total += 1;
-            }
-            Ok(())
-        })
+        let children = parent.with_services(|_, ext| {
+            std::mem::take(&mut ext.get_mut::<process::Children>().pending)
+        });
+        for child in children {
+            let (pid, member) = factory.spawn(parent, child)?;
+            self.members.insert(pid, member);
+            self.total += 1;
+        }
+        Ok(())
     }
 
     fn run_slice(
@@ -629,7 +687,7 @@ impl Mixed {
         end: Instant,
         ui: bool,
     ) -> Result<(Stop, Option<Option<u64>>), String> {
-        let driver = run.services(|m| m.ext.get::<Shared>().driver.clone());
+        let driver = run.with_services(|_, ext| ext.get::<Shared>().driver.clone());
         let (stop, sleep) = Peers::during(&driver, parked_root, &mut self.members, || {
             run.slice(end, ui)
         })?;
@@ -665,7 +723,7 @@ impl Mixed {
             return Ok(Stop::Exited(code));
         }
         self.spawn(&mut root, factory)?;
-        let mut clock = root.services(|m| m.sys.clock.clone());
+        let mut clock = root.with_services(|services, _| services.clock.clone());
         let mut idle = BTreeMap::new();
         let settings = factory.settings;
         loop {
@@ -698,37 +756,38 @@ impl Mixed {
                     s.held_input = settings.held_input.clone();
                 }
             }
-            let (pid, before, visible) = run.services(|m| {
-                m.sys.clock = clock.clone();
+            let (pid, before, visible) = run.with_services(|services, ext| {
+                services.clock = clock.clone();
                 (
-                    m.sys.pid,
-                    m.ext.get::<SurfaceStore>().stats.presentations,
-                    project::view(&m.ext).top != 0,
+                    services.pid,
+                    ext.get::<SurfaceStore>().stats.presentations,
+                    project::view(ext).top != 0,
                 )
             });
             let end = now + Duration::from_millis(10);
             let end = until.map_or(end, |limit| limit.min(end));
             let result = self.run_slice(&mut run, parked_root, factory, end, ui);
-            let (presented, dialog, shown, respawned, reader_ready) = run.services(|m| {
-                clock = m.sys.clock.clone();
-                let frame = m.ext.get::<SurfaceStore>().stats.presentations != before
-                    && adv_drv::user::input::presented_window(&m.ext).is_some();
-                let shown = project::view(&m.ext).top != 0;
-                (
-                    frame || (!visible && shown),
-                    project::has_activatable_dialog(&m.ext),
-                    shown,
-                    adv_nt::hotpatch::respawned(&m.ext),
-                    m.ext.try_get::<probes::Provider>().is_some_and(|p| p.ready),
-                )
-            });
+            let (presented, dialog, shown, respawned, reader_ready) =
+                run.with_services(|services, ext| {
+                    clock = services.clock.clone();
+                    let frame = ext.get::<SurfaceStore>().stats.presentations != before
+                        && adv_drv::user::input::presented_window(ext).is_some();
+                    let shown = project::view(ext).top != 0;
+                    (
+                        frame || (!visible && shown),
+                        project::has_activatable_dialog(ext),
+                        shown,
+                        adv_nt::hotpatch::respawned(ext),
+                        ext.try_get::<probes::Provider>().is_some_and(|p| p.ready),
+                    )
+                });
             if matches!(result, Ok((Stop::Exited(_), _))) {
-                run.services(|m| project::stopped(&mut m.ext));
+                run.with_services(|_, ext| project::stopped(ext));
             }
             if let Some(child) = child {
                 self.members.insert(id, child);
             }
-            root.services(|m| m.sys.clock = clock.clone());
+            root.with_services(|services, _| services.clock = clock.clone());
             let (stop, sleep) =
                 result.inspect_err(|error| self.failure = Some((pid, error.clone())))?;
             if let Stop::Exited(code) = stop {
@@ -744,7 +803,7 @@ impl Mixed {
                 let last_window = shown
                     && self.foreground.id() == id
                     && !respawned
-                    && !(self.root_live && root.services(|m| has_window(&m.ext)))
+                    && !(self.root_live && root.with_services(|_, ext| has_window(ext)))
                     && !self
                         .members
                         .iter()
@@ -802,14 +861,15 @@ impl Mixed {
                     continue;
                 }
                 if self.skip_idle(&mut root, &idle, &mut clock, factory) {
-                    root.services(|m| m.sys.clock = clock.clone());
+                    root.with_services(|services, _| services.clock = clock.clone());
                     idle.clear();
                     continue;
                 }
                 let guest = idle.values().flatten().min().map(|&deadline| {
                     Duration::from_micros(deadline.saturating_sub(clock.now_us()))
                 });
-                let server = root.services(|m| m.ext.get::<Shared>().driver.borrow().deadline);
+                let server =
+                    root.with_services(|_, ext| ext.get::<Shared>().driver.borrow().deadline);
                 let limit = until
                     .into_iter()
                     .chain(server)
@@ -861,9 +921,8 @@ impl Mixed {
             return false;
         }
         let guest = idle.values().flatten().copied().min();
-        let server = root.services(|m| {
-            m.ext
-                .get::<Shared>()
+        let server = root.with_services(|_, ext| {
+            ext.get::<Shared>()
                 .driver
                 .borrow()
                 .guest_deadline
@@ -912,14 +971,14 @@ impl Mixed {
         if advanced == 0 {
             return false;
         }
-        let record = |m: &mut Machine<Cpu>| {
-            m.sys.clock = clock.clone();
-            m.record_time_skip(advanced);
+        let record = |services: &mut adv_machine::Services, _: &mut adv_machine::Ext| {
+            services.clock = clock.clone();
+            services.record_time_skip(advanced);
         };
         if fg_id == self.root && self.root_live {
-            root.services(record);
+            root.with_services(record);
         } else if let Some(member) = self.members.get_mut(&fg_id) {
-            member.services(record);
+            member.with_services(record);
         }
         true
     }

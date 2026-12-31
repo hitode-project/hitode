@@ -8,8 +8,44 @@ use adv_pe::{ImportModule, ImportName};
 use adv_sync::background::{self, Priority, Task};
 use std::sync::mpsc;
 
-/// Sets up the machine whose services a Win64 process uses, before any runs.
-pub type Configure<'a> = Box<dyn FnOnce(&mut Machine<Cpu>) -> Result<(), String> + 'a>;
+/// Lightweight Win64 thunk name table, replacing 32-bit `Sys::thunks`.
+#[derive(Default)]
+pub(super) struct ThunkTable64 {
+    entries: Vec<(String, String)>,
+    index: HashMap<(String, String), u32>,
+}
+
+impl ThunkTable64 {
+    pub(super) fn publish(&mut self, module: &str, name: &str) -> u32 {
+        let key = (module.to_owned(), name.to_owned());
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        // Start at 1 so thunk id 0 remains reserved for Session64::exit.
+        let id = self.entries.len() as u32 + 1;
+        self.entries.push(key.clone());
+        self.index.insert(key, id);
+        id
+    }
+
+    pub(super) fn name(&self, id: u32) -> &str {
+        id.checked_sub(1)
+            .and_then(|i| self.entries.get(i as usize))
+            .map_or("<unknown>", |(_, name)| name.as_str())
+    }
+}
+
+/// Pure 64-bit host state for a Win64 process — zero 32-bit `Machine<Cpu>`,
+/// zero 32-bit CPU, and zero 32-bit guest RAM.
+pub struct Host64 {
+    pub services: adv_machine::Services,
+    pub ext: adv_machine::Ext,
+    pub(super) registry: Registry,
+    pub(super) thunks: ThunkTable64,
+}
+
+/// Sets up the host services a Win64 process uses, before any runs.
+pub type Configure<'a> = Box<dyn FnOnce(&mut Host64) -> Result<(), String> + 'a>;
 
 /// A display endpoint is moved into its session. The ordinary SessionOptions
 /// remains usable by shells that construct it as a struct literal.
@@ -118,6 +154,7 @@ pub(super) struct Fronts {
 }
 
 pub(super) struct Workers {
+    pub cpu: background::LocalSender,
     pub io: background::LocalSender,
     pub files: threads64::FileQueue,
     pub saves: background::LocalSender,
@@ -125,7 +162,7 @@ pub(super) struct Workers {
 }
 
 impl Workers {
-    pub fn start(machine: &mut Machine<Cpu>, wake: &WakeEvent, root: bool) -> Result<Self, String> {
+    pub fn start(host: &mut Host64, wake: &WakeEvent, root: bool) -> Result<Self, String> {
         let mut builder = background::Builder::new(wake.clone())
             .map_err(|e| e.to_string())?
             .with_work_policy(background::WorkPolicy::responsive(256));
@@ -139,18 +176,17 @@ impl Workers {
         let io = port()?;
         let saves = port()?;
         let service = builder.start().map_err(|e| e.to_string())?;
-        machine.cpu.set_background_sender(cpu.clone())?;
         #[cfg(feature = "gpu")]
-        adv_dx::d3d9::set_background(&mut machine.ext, cpu, wake.clone());
+        adv_dx::d3d9::set_background(&mut host.ext, cpu.clone(), wake.clone());
         if root {
-            machine
-                .ext
+            host.ext
                 .get::<adv_device::AudioControl>()
                 .stream()
                 .set_waker(wake.clone())
                 .map_err(|_| "audio wake already installed")?;
         }
         Ok(Self {
+            cpu,
             io,
             files: Default::default(),
             saves,
@@ -186,16 +222,25 @@ impl bcrypt::Memory for CallerMemory<'_> {
 }
 
 impl Session64 {
+    /// Configure the native graphics front before guest code runs.
+    #[cfg(feature = "gpu")]
+    pub fn configure_graphics(ext: &mut adv_machine::Ext, sm3: bool, cache: Option<PathBuf>) {
+        adv_dx::d3d9::set_shader_caps(
+            ext,
+            adv_dx::d3d9::ShaderCaps {
+                sm3,
+                ..Default::default()
+            },
+        );
+        adv_dx::d3d9::set_shader_cache(ext, cache);
+    }
+
     pub fn frames_presented(&self) -> u64 {
         self.with_ext(|ext| ext.get::<SurfaceStore>().stats.presentations)
     }
 
     pub fn audio_stream(&self) -> adv_device::AudioStream {
-        self.services
-            .borrow()
-            .ext
-            .get::<adv_device::AudioControl>()
-            .stream()
+        self.host.ext.get::<adv_device::AudioControl>().stream()
     }
 
     /// Show `take` the latest presented frame, read back from the GPU if native.
@@ -203,22 +248,15 @@ impl Session64 {
         if let Some(front) = self.mixed.as_mut().and_then(Mixed::front_mut) {
             return front.capture(take);
         }
-        let services = &mut *self.services.borrow_mut();
-        super::super::with_win64_pixels(
-            &mut self.machine.vm.memory,
-            &mut services.cpu,
-            |memory| {
-                let surfaces = services.ext.get_mut::<SurfaceStore>();
-                #[cfg(feature = "gpu")]
-                let result = surfaces.flush(memory, adv_device::surface::FlushReason::Immediate);
-                #[cfg(not(feature = "gpu"))]
-                let result = surfaces.capture_latest(memory);
-                result.map(|_| ())
-            },
-        )?;
+        let memory = adv_drv::sparse_surface_memory(&mut self.machine.vm.memory);
+        let surfaces = self.host.ext.get_mut::<SurfaceStore>();
         #[cfg(feature = "gpu")]
-        capture(services)?;
-        Ok(take(&services.ext.get::<SurfaceStore>().presenter))
+        surfaces.flush(&memory, adv_device::surface::FlushReason::Immediate)?;
+        #[cfg(not(feature = "gpu"))]
+        surfaces.capture_latest(&memory)?;
+        #[cfg(feature = "gpu")]
+        capture_ext(&mut self.host.ext)?;
+        Ok(take(&self.host.ext.get::<SurfaceStore>().presenter))
     }
 
     /// Stop or resume the clock and the PCM of a process that is not run
@@ -228,13 +266,12 @@ impl Session64 {
         if let Some(mixed) = &mut self.mixed {
             mixed.suspended(suspended);
         }
-        let services = &mut *self.services.borrow_mut();
         if suspended {
-            services.sys.clock.pause();
+            self.host.services.clock.pause();
         } else {
-            services.sys.clock.resume();
+            self.host.services.clock.resume();
         }
-        let audio = services.ext.get::<adv_device::AudioControl>();
+        let audio = self.host.ext.get::<adv_device::AudioControl>();
         audio.suspend(suspended);
     }
 
@@ -315,7 +352,7 @@ impl Session64 {
         let index = m.state.regs[2] as u32;
         if table == u64::from(adv_nt::dispatch::NTDLL_UNIXLIB) {
             m.state.regs[0] = match adv_nt::unix::call64(
-                &mut nt(&mut self.services.borrow_mut(), self.current as u32),
+                &mut nt(&mut self.host, self.current as u32),
                 &mut m.vm.memory,
                 index,
                 m.state.regs[8],
@@ -328,8 +365,7 @@ impl Session64 {
         if table == BCRYPT_UNIXLIB.0 {
             let mut memory = CallerMemory(&mut m.vm.memory, &mut self.process);
             m.state.regs[0] = self
-                .services
-                .borrow_mut()
+                .host
                 .ext
                 .get_or_default::<bcrypt::Keys>()
                 .call(&mut memory, index, m.state.regs[8])
@@ -373,7 +409,7 @@ impl Session64 {
         }
         if path.parent() != Some(&self.fronts.modules) {
             let vm = &mut self.machine.vm;
-            let ext = &mut self.services.borrow_mut().ext;
+            let ext = &mut self.host.ext;
             let exports = adv_drv::codec::vorbisfile::bind64(vm, ext, path, bytes)?;
             if exports.is_empty() {
                 adv_drv::codec::theora64::bind(&mut self.machine, base, bytes, ext);
@@ -442,8 +478,7 @@ impl Session64 {
         frames: Option<(crate::FrameProducer, WakeEvent)>,
     ) -> Result<(), String> {
         if let Some((frames, wake)) = frames {
-            self.services
-                .borrow_mut()
+            self.host
                 .ext
                 .get_mut::<SurfaceStore>()
                 .set_frame_mailbox(frames, wake);
@@ -572,14 +607,13 @@ impl Session64 {
             };
             self.register_direct(self.fronts.bindings.len() as u32, body, fallback)
                 .map_err(|e| format!("{name}: {e:?}"))?
-        } else if self.has_front(module, name)? {
+        } else if self.has_front(module, name) {
             self.bind_bodies(module)?;
             // Which may have been what was asked for.
             if let Some(&target) = self.fronts.bindings.get(&key) {
                 return Ok(Some(target));
             }
-            let owner = self.services.clone();
-            self.register_dx(&owner, module, name)?
+            self.register_dx(module, name)?
         } else {
             return Ok(guest);
         };
@@ -588,21 +622,15 @@ impl Session64 {
     }
 
     /// Whether this build has the front behind an entry: those that draw need a GPU.
-    fn has_front(&self, module: &str, name: &str) -> Result<bool, String> {
+    fn has_front(&self, module: &str, name: &str) -> bool {
         // The Win64-only factory uses the same installed front as Factory1.
         let required = match name {
             "CreateDXGIFactory2" => "CreateDXGIFactory1",
             _ => name,
         };
-        Ok(is_front(module)
+        is_front(module)
             && adv_dx::win64::lookup(module, name).is_some()
-            && self.registry(|registry| registry.is_implemented(module, required))?)
-    }
-
-    fn registry<T>(&self, body: impl FnOnce(&Registry) -> T) -> Result<T, String> {
-        let owner = &mut *self.services.borrow_mut();
-        let resolver = owner.sys.thunks.resolver_mut::<Resolver>();
-        Ok(body(&resolver.ok_or("missing front registry")?.0))
+            && self.host.registry.is_implemented(module, required)
     }
 
     /// Give the methods of `module` that have a faster form traps of their own,
@@ -617,21 +645,18 @@ impl Session64 {
         {
             return Ok(());
         }
-        let names: Vec<_> = self.registry(|registry| {
-            registry
-                .registered()
-                .filter(|&(dll, name, _)| {
-                    dll == module && adv_dx::win64::body(module, name).is_some()
-                })
-                .map(|(_, name, _)| name.to_owned())
-                .collect()
-        })?;
+        let names: Vec<_> = self
+            .host
+            .registry
+            .registered()
+            .filter(|&(dll, name, _)| dll == module && adv_dx::win64::body(module, name).is_some())
+            .map(|(_, name, _)| name.to_owned())
+            .collect();
         if names.is_empty() {
             return Ok(());
         }
         let listed: Vec<_> = names.iter().map(String::as_str).collect();
-        let owner = self.services.clone();
-        let first = self.bind_dx(&owner, module, &listed)?;
+        let first = self.bind_dx(module, &listed)?;
         for (index, name) in names.into_iter().enumerate() {
             let entry = GuestVa(first.0 + 2 * index as u64);
             self.fronts
@@ -668,14 +693,14 @@ impl Session64 {
                 entry,
                 &mut self.machine.state,
                 &mut self.machine.vm,
-                &mut self.services.borrow_mut().ext,
+                &mut self.host.ext,
             )?;
             return Ok(true);
         }
         if entry == self.fronts.register.0 {
             let r = self.machine.state.regs;
             self.machine.state.regs[0] = u64::from(adv_nt::dispatch::amd64::win32k::register(
-                &mut self.services.borrow_mut().ext,
+                &mut self.host.ext,
                 r[7],
                 r[2] as u32,
                 r[1],
@@ -768,4 +793,63 @@ fn is_front(module: &str) -> bool {
 /// where those of the CRT return its sign.
 fn answers_differently(module: &str, name: &str) -> bool {
     module == "ntdll.dll" && matches!(name, "strncmp" | "wcscmp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-SES-3
+    #[test]
+    fn host64_initializes_pure_64bit_services_without_win32_machine() {
+        let wake = WakeEvent::new().unwrap();
+        let audio = adv_device::AudioControl::new(false);
+        let config = Config {
+            dist: Path::new(""),
+            prefix: Path::new(""),
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: None,
+            width: 640,
+            height: 480,
+            jit: false,
+            debug: "",
+            stdout: None,
+        };
+        let mut host = new_host64(
+            &config,
+            adv_machine::Clock::virtual_time(),
+            &wake,
+            &audio,
+            42,
+        )
+        .expect("pure 64-bit Host64 should initialize without a 32-bit Machine<Cpu>");
+        assert_eq!(host.services.pid, 42);
+        assert!(host.ext.try_get::<SurfaceStore>().is_some());
+        assert!(host.ext.try_get::<adv_dx::ddraw::front::State>().is_some());
+        assert!(host.ext.try_get::<adv_dx::dsound::Sound>().is_some());
+        assert!(
+            host.ext
+                .try_get::<super::super::super::fonts::Fonts>()
+                .is_some()
+        );
+        #[cfg(feature = "gpu")]
+        {
+            assert!(host.ext.try_get::<adv_dx::dxgi::swap::Services>().is_some());
+            assert!(host.ext.try_get::<adv_dx::interop::MemoryDc>().is_some());
+            assert!(!adv_dx::dxgi::has_swap_chain(&host.ext, 0));
+        }
+        // Win32-only process heap and i386 font frontend must not be installed.
+        assert!(host.ext.try_get::<adv_os::Heaps>().is_none());
+        assert!(host.ext.try_get::<adv_nt::native::FontFrontend>().is_none());
+
+        let first = host.thunks.publish("dsound.dll", "DirectSoundCreate8");
+        assert_eq!(first, 1);
+        assert_eq!(
+            host.thunks.publish("dsound.dll", "DirectSoundCreate8"),
+            first
+        );
+        assert_eq!(host.thunks.name(first), "DirectSoundCreate8");
+    }
 }

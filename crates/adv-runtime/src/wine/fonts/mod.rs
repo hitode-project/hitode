@@ -56,8 +56,24 @@ pub(super) struct Fonts {
 }
 pub(crate) use resource::SharedPublic;
 
+pub(super) fn install_win32_frontend(ext: &mut adv_machine::Ext) {
+    ext.insert(adv_nt::native::FontFrontend(driver::run));
+}
+
 pub(super) fn install<B: adv_cpu::backend::Backend>(
     machine: &mut adv_machine::Machine<B>,
+    text: Text,
+    locale: u32,
+    public: SharedPublic,
+) {
+    install_ext(&mut machine.ext, text, locale, public);
+    machine
+        .ext
+        .insert(adv_nt::native::FontFrontend(driver::run));
+}
+
+pub(super) fn install_ext(
+    ext: &mut adv_machine::Ext,
     text: Text,
     locale: u32,
     public: SharedPublic,
@@ -78,7 +94,7 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
     });
     let mut apis = Registry::default();
     register(&mut apis);
-    machine.ext.insert(Fonts {
+    ext.insert(Fonts {
         text,
         apis,
         codec: adv_os::nls::Codec::new(acp),
@@ -95,9 +111,6 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         public_seen: 0,
         mirrored: Default::default(),
     });
-    machine
-        .ext
-        .insert(adv_nt::native::FontFrontend(driver::run));
 }
 fn set_last_error(env: &mut Env<'_>, value: u32) {
     let _ = env
@@ -194,7 +207,11 @@ fn request_for_handle(env: &Env<'_>, font: u32) -> FontRequest {
 }
 /// The request a LOGFONTW makes, whether or not a font object holds it.
 fn request_for_logfont(env: &Env<'_>, raw: [u8; 92]) -> FontRequest {
-    if let Some(fonts) = env.ext.try_get::<Fonts>() {
+    request_for_logfont_ext(env.ext, raw)
+}
+
+fn request_for_logfont_ext(ext: &adv_machine::Ext, raw: [u8; 92]) -> FontRequest {
+    if let Some(fonts) = ext.try_get::<Fonts>() {
         let mut cache = fonts.logfont_cache.borrow_mut();
         if let Some(pos) = cache.iter().position(|(cached, _)| *cached == raw) {
             if pos != 0 {

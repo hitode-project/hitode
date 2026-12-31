@@ -256,7 +256,7 @@ fn identity(path: &Path) -> String {
 /// The string values of the `Fonts` keys: the machine's, then the user's,
 /// each with whether the machine's key holds it.
 fn registered_fonts(
-    env: &mut adv_machine::Env<'_>,
+    env: &mut impl adv_nt::host::Caller,
 ) -> Result<Vec<(bool, String, String)>, adv_nt::status::Error> {
     let user = adv_nt::environment::user_key(env)?;
     let mut values = Vec::new();
@@ -374,11 +374,7 @@ impl Catalog {
 }
 impl Fonts {
     pub fn configure(&self, machine: &mut Machine<Cpu>) -> Result<(), String> {
-        let mut text =
-            text(self.directories.as_deref(), &self.windows).with_installed_fonts(&self.installed);
-        text.set_font_replacements(&self.catalog);
-        text.set_overrides(self.overrides.clone());
-        super::super::fonts::install(machine, text, self.locale, self.public.clone());
+        self.configure_ext(&mut machine.ext);
         if !self.overrides.families.is_empty() {
             machine.ext.insert(Names(self.overrides.index()));
         }
@@ -387,16 +383,23 @@ impl Fonts {
             .insert(adv_nt::win32k::CallFilter(win32k_filter));
         Ok(())
     }
+    pub fn configure_ext(&self, ext: &mut adv_machine::Ext) {
+        let mut text =
+            text(self.directories.as_deref(), &self.windows).with_installed_fonts(&self.installed);
+        text.set_font_replacements(&self.catalog);
+        text.set_overrides(self.overrides.clone());
+        super::super::fonts::install_ext(ext, text, self.locale, self.public.clone());
+    }
     /// Add the files the `Fonts` keys name outside the Fonts folder, and
     /// return the installed files DirectWrite's collection lacks: those no
     /// value of the machine's key names, the only key it reads.
-    fn read_registered(&mut self, machine: &mut Machine<Cpu>) -> Result<Vec<PathBuf>, String> {
-        let values = machine
-            .visit_context(None, registered_fonts)
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("installed fonts: {e:?}"))?;
-        let mounts = machine
-            .ext
+    fn read_registered_caller(
+        &mut self,
+        env: &mut impl adv_nt::host::Caller,
+    ) -> Result<Vec<PathBuf>, String> {
+        let values = registered_fonts(env).map_err(|e| format!("installed fonts: {e:?}"))?;
+        let mounts = env
+            .ext()
             .try_get::<adv_nt::file::volume::Mounts>()
             .cloned()
             .unwrap_or_default();
@@ -449,7 +452,16 @@ impl Fonts {
             .collect())
     }
     pub fn install(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
-        let unnamed = self.read_registered(machine)?;
+        machine
+            .visit_context(None, |env| self.install_caller(env, true))
+            .map_err(|e| e.to_string())?
+    }
+    pub fn install_caller(
+        &mut self,
+        env: &mut impl adv_nt::host::Caller,
+        win32: bool,
+    ) -> Result<(), String> {
+        let unnamed = self.read_registered_caller(env)?;
         if !self.overrides.families.is_empty() {
             let held: Vec<_> = self
                 .installed
@@ -458,16 +470,25 @@ impl Fonts {
                 .collect();
             keep_collections(&mut self.overrides, &held);
         }
-        self.configure(machine)?;
+        self.configure_ext(env.ext_mut());
+        if win32 {
+            super::super::fonts::install_win32_frontend(env.ext_mut());
+            if !self.overrides.families.is_empty() {
+                env.ext_mut().insert(Names(self.overrides.index()));
+            }
+            env.ext_mut()
+                .insert(adv_nt::win32k::CallFilter(win32k_filter));
+        }
         if self.unavailable > 0 {
-            *machine
-                .ext
+            *env.ext_mut()
                 .get_or_default::<adv_abi::ApiDiagnostics>()
                 .warnings
                 .entry(("font files".into(), "imported font file unavailable".into()))
                 .or_default() += self.unavailable as u64;
         }
-        let mounts = machine.ext.get_or_default::<adv_nt::file::volume::Mounts>();
+        let mounts = env
+            .ext_mut()
+            .get_or_default::<adv_nt::file::volume::Mounts>();
         let files: Vec<String> = self
             .catalog
             .files
@@ -478,96 +499,100 @@ impl Fonts {
         // spec: WINE-SES-5
         // DirectWrite builds its system collection from these registry values.
         // Native GDI already has the catalog and does not read them.
-        machine
-            .visit_context(None, |env| {
-                for (index, file) in files.iter().enumerate() {
-                    let name = format!("{DIRECTWRITE_NAME}{index} (TrueType)");
-                    self.saved.push(SavedSetting {
-                        key: SYSTEM_FONTS.into(),
-                        value: adv_nt::registry::platform_value(env, SYSTEM_FONTS, &name)?,
-                        name: name.clone(),
-                    });
-                    adv_nt::registry::set_volatile_string(env, SYSTEM_FONTS, &name, file)?;
-                }
-                let user = adv_nt::environment::user_key(env)?;
-                let key = format!(r"{user}\Software\Wine\Fonts\Replacements");
-                for (aliases, targets) in &self.catalog.families {
-                    for alias in aliases {
-                        self.saved.push(SavedSetting {
-                            key: key.clone(),
-                            name: alias.clone(),
-                            value: adv_nt::registry::platform_value(env, &key, alias)?,
-                        });
-                        adv_nt::registry::set_volatile_multi_string(env, &key, alias, targets)?;
-                    }
-                }
-                // spec: WINE-SES-8
-                // DirectWrite replaces families by this key alone, so explicit
-                // choices go here too, after the automatic ones they override.
-                for (alias, target) in &self.overrides.families {
+        (|| {
+            for (index, file) in files.iter().enumerate() {
+                let name = format!("{DIRECTWRITE_NAME}{index} (TrueType)");
+                self.saved.push(SavedSetting {
+                    key: SYSTEM_FONTS.into(),
+                    value: adv_nt::registry::platform_value(env, SYSTEM_FONTS, &name)?,
+                    name: name.clone(),
+                });
+                adv_nt::registry::set_volatile_string(env, SYSTEM_FONTS, &name, file)?;
+            }
+            let user = adv_nt::environment::user_key(env)?;
+            let key = format!(r"{user}\Software\Wine\Fonts\Replacements");
+            for (aliases, targets) in &self.catalog.families {
+                for alias in aliases {
                     self.saved.push(SavedSetting {
                         key: key.clone(),
                         name: alias.clone(),
                         value: adv_nt::registry::platform_value(env, &key, alias)?,
                     });
-                    adv_nt::registry::set_volatile_multi_string(
-                        env,
-                        &key,
-                        alias,
-                        std::slice::from_ref(target),
-                    )?;
+                    adv_nt::registry::set_volatile_multi_string(env, &key, alias, targets)?;
                 }
-                Ok::<_, adv_nt::status::Error>(())
-            })
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("DirectWrite system fonts: {e:?}"))
+            }
+            // spec: WINE-SES-8
+            // DirectWrite replaces families by this key alone, so explicit
+            // choices go here too, after the automatic ones they override.
+            for (alias, target) in &self.overrides.families {
+                self.saved.push(SavedSetting {
+                    key: key.clone(),
+                    name: alias.clone(),
+                    value: adv_nt::registry::platform_value(env, &key, alias)?,
+                });
+                adv_nt::registry::set_volatile_multi_string(
+                    env,
+                    &key,
+                    alias,
+                    std::slice::from_ref(target),
+                )?;
+            }
+            Ok::<_, adv_nt::status::Error>(())
+        })()
+        .map_err(|e| format!("DirectWrite system fonts: {e:?}"))
     }
     pub fn apply(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
         if self.overrides.families.is_empty() && self.overrides.antialiased.is_none() {
             return Ok(());
         }
         machine
-            .visit_context(None, |env| {
-                let key = concat!(
-                    r"\Registry\Machine\Software\Microsoft\Windows NT",
-                    r"\CurrentVersion\FontSubstitutes"
-                );
-                for (alias, target) in &self.overrides.families {
-                    self.saved.push(SavedSetting {
-                        key: key.into(),
-                        name: alias.clone(),
-                        value: adv_nt::registry::platform_value(env, key, alias)?,
-                    });
-                    adv_nt::registry::set_volatile_string(env, key, alias, target)?;
-                }
-                if let Some(smooth) = self.overrides.antialiased {
-                    let user = adv_nt::environment::user_key(env)?;
-                    let key = format!(r"{user}\Control Panel\Desktop");
-                    for name in ["FontSmoothing", "FontSmoothingType"] {
-                        self.saved.push(SavedSetting {
-                            key: key.clone(),
-                            name: name.into(),
-                            value: adv_nt::registry::platform_value(env, &key, name)?,
-                        });
-                    }
-                    adv_nt::registry::set_volatile_string(
-                        env,
-                        &key,
-                        "FontSmoothing",
-                        if smooth { "2" } else { "0" },
-                    )?;
-                    adv_nt::registry::set_volatile_value(
-                        env,
-                        &key,
-                        "FontSmoothingType",
-                        4,
-                        &1u32.to_le_bytes(),
-                    )?;
-                }
-                Ok::<_, adv_nt::status::Error>(())
-            })
+            .visit_context(None, |env| self.apply_caller(env))
             .map_err(|e| e.to_string())?
-            .map_err(|e| format!("font choices: {e:?}"))
+    }
+    pub fn apply_caller(&mut self, env: &mut impl adv_nt::host::Caller) -> Result<(), String> {
+        if self.overrides.families.is_empty() && self.overrides.antialiased.is_none() {
+            return Ok(());
+        }
+        (|| {
+            let key = concat!(
+                r"\Registry\Machine\Software\Microsoft\Windows NT",
+                r"\CurrentVersion\FontSubstitutes"
+            );
+            for (alias, target) in &self.overrides.families {
+                self.saved.push(SavedSetting {
+                    key: key.into(),
+                    name: alias.clone(),
+                    value: adv_nt::registry::platform_value(env, key, alias)?,
+                });
+                adv_nt::registry::set_volatile_string(env, key, alias, target)?;
+            }
+            if let Some(smooth) = self.overrides.antialiased {
+                let user = adv_nt::environment::user_key(env)?;
+                let key = format!(r"{user}\Control Panel\Desktop");
+                for name in ["FontSmoothing", "FontSmoothingType"] {
+                    self.saved.push(SavedSetting {
+                        key: key.clone(),
+                        name: name.into(),
+                        value: adv_nt::registry::platform_value(env, &key, name)?,
+                    });
+                }
+                adv_nt::registry::set_volatile_string(
+                    env,
+                    &key,
+                    "FontSmoothing",
+                    if smooth { "2" } else { "0" },
+                )?;
+                adv_nt::registry::set_volatile_value(
+                    env,
+                    &key,
+                    "FontSmoothingType",
+                    4,
+                    &1u32.to_le_bytes(),
+                )?;
+            }
+            Ok::<_, adv_nt::status::Error>(())
+        })()
+        .map_err(|e| format!("font choices: {e:?}"))
     }
     pub fn restore(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
         if self.saved.is_empty() {
