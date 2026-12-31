@@ -1,13 +1,18 @@
 //! The AMD64 front end of the optimizer against the reference interpreter,
 //! on random encodings. The interpreter retires as many instructions as the
 //! form did, and the states and the memories must be equal.
-use super::Amd64Executor;
 use super::ssa_tests::{DATA, Native, Random, bytes, data, run_leased};
+use super::{Amd64Executor, ssa};
 use crate::translate::front::amd64::{
     ConditionCode, Instruction, K as OpKind, M as Mnemonic, R as Register, decode,
 };
-use crate::translate::opt::{back::amd64::Leave, front::amd64, ir::Func, verify::verify};
-use adv_cpu_core::amd64::{Amd64State, Prot, SparseMemory};
+use crate::translate::opt::{
+    back::amd64::Leave,
+    front::amd64::{self, admission::Entry64},
+    ir::{BlockData, Func, Op},
+    verify::verify,
+};
+use adv_cpu_core::amd64::{Access, Amd64State, Prot, SparseMemory};
 use std::collections::BTreeMap;
 
 /// Guest code, close enough to the data for a relative displacement.
@@ -174,7 +179,7 @@ impl Fuzz {
         let fuel = 1000;
         let left = run_leased(root, &mut self.memory, &mut state, fuel);
         assert_eq!(left, (Leave::Exit, count), "{what}");
-        assert_eq!(&state, expected, "{what}\nfrom {from:x?}");
+        same(&state, expected, from, f, what);
     }
 
     fn compare_memory(&self, what: &str) {
@@ -186,6 +191,14 @@ impl Fuzz {
             .position(|(a, b)| a != b);
         assert_eq!(at, None, "{what}");
     }
+}
+
+/// Compares the parts that these forms change, and then the rest.
+fn same(state: &Amd64State, expected: &Amd64State, from: &Amd64State, f: &Func, what: &str) {
+    let parts = |s: &Amd64State| (s.rip, s.rflags, s.regs);
+    let context = || format!("{what}\nfrom {:x?}\n{f:?}", parts(from));
+    assert_eq!(parts(state), parts(expected), "{}", context());
+    assert!(state == expected, "{}", context());
 }
 
 /// Moves the operand of a random instruction into the data.
@@ -484,8 +497,8 @@ fn random_loops_charge_and_leave_as_the_reference() {
         let root = fuzz.native.place(&f);
         let mut state = from.clone();
         let left = run_leased(root, &mut fuzz.memory, &mut state, fuel);
-        assert_eq!(left, (leave, charged), "{what}\n{f:#?}");
-        assert_eq!(state, expected, "{what}\nfrom {from:x?}\n{f:#?}");
+        assert_eq!(left, (leave, charged), "{what}\n{f:?}");
+        same(&state, &expected, &from, &f, &what);
         fuzz.compare_memory(&what);
         for (name, hit) in [
             ("fuel", leave == Leave::Fuel),
@@ -560,6 +573,156 @@ fn decoded(bytes: &[u8]) -> Vec<Instruction> {
         at += insns.last().unwrap().len();
     }
     insns
+}
+
+/// An instruction of a stack-heavy loop: it addresses the frame, a stream
+/// that a counter indexes, or a pointer that a constant advances.
+fn typical(r: &mut Random) -> Vec<u8> {
+    let reg = (r.below(4) as u8) << 3;
+    let wide = [0x40, 0x48][r.below(2)];
+    let op = [0x8b, 0x89, 0x03, 0x01, 0x33, 0x3b, 0x8a, 0x88][r.below(8)];
+    let slot = 4 * r.below(10) as u8 + r.below(8) as u8 / 7;
+    match r.below(12) {
+        // [rsp + slot]
+        0..4 => vec![wide, op, 0x44 | reg, 0x24, slot],
+        // [rbp - 64 + slot], in the same frame
+        4 => vec![wide, op, 0x45 | reg, slot.wrapping_sub(64)],
+        // [rsi + rcx * 4], [r8]
+        5 => vec![wide, op, 0x04 | reg, 0x8e],
+        6 => vec![wide | 1, op, reg],
+        // [rdi + 8], which nothing moves
+        7 => vec![wide, op, 0x47 | reg, 8],
+        // add r8, step
+        8 => vec![0x49, 0x83, 0xc0, [4, 8, 0xf8, 0][r.below(4)]],
+        // inc or add of a slot
+        9 => vec![wide, 0xff, 0x44, 0x24, slot],
+        10 => vec![wide, 0x83, 0x44, 0x24, slot, 5],
+        // push rax; pop rdx
+        _ => vec![0x50, 0x5a],
+    }
+}
+
+// spec: A64-OPT-3, A64-MEM-14
+#[test]
+fn admitted_loops_stay_in_their_grants() {
+    let mut r = Random(0x5eed_0008);
+    let mut fuzz = Fuzz::new(&mut r);
+    let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut run = 0;
+    while run < 2000 {
+        let mut code = Vec::new();
+        for _ in 0..1 + r.below(8) {
+            code.extend(typical(&mut r));
+            if r.below(10) == 0 {
+                // cmp eax, edx; jb to a place in the loop or out of it
+                code.extend([0x39, 0xd0, 0x72, [3, 0x70][r.below(2)]]);
+            }
+        }
+        // add or sub of the counter; cmp ecx, ebx or a flag of the step
+        match r.below(5) {
+            0 => code.extend([0xff, 0xc9, 0x75, 0]),
+            1 => code.extend([0x48, 0xff, 0xc9, 0x75, 0]),
+            2 => code.extend([0xff, 0xc1, 0x39, 0xd9, 0x7c, 0]),
+            3 => code.extend([0x48, 0x83, 0xc1, 1, 0x48, 0x39, 0xd9, 0x72, 0]),
+            _ => code.extend([0x83, 0xe9, 2, 0x83, 0xf9, 3, 0x7f, 0]),
+        }
+        let end = code.len() - 1;
+        code[end] = (code.len() as u8).wrapping_neg();
+        let insns = decoded(&code);
+        let mut from = state(&mut r);
+        from.regs[1] = 1 + r.below(20) as u64;
+        from.regs[3] = 20 + r.below(20) as u64;
+        from.regs[4] = DATA.start + 0x8000 + 8 * r.below(64) as u64;
+        from.regs[5] = from.regs[4] + 64;
+        for reg in [6, 7, 8] {
+            from.regs[reg] = DATA.start + 0x4000 + 4 * r.below(0x1000) as u64;
+        }
+        if r.below(6) == 0 {
+            from.regs[7] = from.regs[4].wrapping_add(8 * r.below(4) as u64);
+        }
+        let Some(form) = amd64::leased(&insns, 64) else {
+            *seen.entry("opaque").or_default() += 1;
+            continue;
+        };
+        let count = insns.len() as u64;
+        let what = format!("{code:02x?}");
+        let read = |at, width: u8| {
+            let mut value = [0; 8];
+            let to = &mut value[..usize::from(width)];
+            fuzz.memory.read(at, to).ok()?;
+            Some(u64::from_le_bytes(value))
+        };
+        let entry = Entry64 {
+            regs: &from.regs,
+            fs_base: 0,
+            gs_base: 0,
+            window: DATA,
+            read: &read,
+        };
+        let Some(slice) = form.admission.admit(&entry, 50 * count, u64::MAX) else {
+            *seen.entry("refused").or_default() += 1;
+            continue;
+        };
+        run += 1;
+        assert_eq!(slice.fuel, slice.trips * count);
+        fuzz.oracle.memory.write(CODE, &code).unwrap();
+        let (leave, charged, expected) =
+            iterate(&mut fuzz, &insns, &from, slice.fuel).expect("the data is granted");
+        // The loop's own condition ends exactly the iterations it counts.
+        let ends = form.admission.counted() && slice.trips < 50;
+        assert!(!ends || leave == Leave::Exit, "{what}\n{from:x?}");
+        let root = fuzz.native.place(&form.func);
+        let mut state = from.clone();
+        let grants: Vec<_> = (slice.grants.iter())
+            .map(|(range, write)| {
+                let access = if *write { Access::Write } else { Access::Read };
+                (range.clone(), access)
+            })
+            .collect();
+        // SAFETY: admission computed the grants from this state.
+        let left = unsafe { ssa::run(root, &mut fuzz.memory, &mut state, &grants, slice.fuel) };
+        let left = left.map(|(leave, left)| (leave, slice.fuel - left));
+        assert_eq!(left, Some((leave, charged)), "{what}\n{:?}", form.func);
+        same(&state, &expected, &from, &form.func, &what);
+        fuzz.compare_memory(&what);
+        let blocks = &form.func.blocks;
+        let accesses = |b: &BlockData| {
+            let ops = b.insts.iter();
+            ops.filter(|(_, op)| matches!(op, Op::Load { .. } | Op::Store { .. }))
+                .count()
+        };
+        for (name, hit) in [
+            (
+                "loop accesses",
+                blocks[1..].iter().any(|b| accesses(b) != 0),
+            ),
+            (
+                "no loop access",
+                blocks[1..].iter().all(|b| accesses(b) == 0),
+            ),
+            (
+                "cells",
+                form.func.records.iter().any(|r| !r.frame.is_empty()),
+            ),
+            ("counted", form.admission.counted()),
+            ("again", slice.trips > 2),
+            ("whole", leave == Leave::Exit && charged == slice.fuel),
+        ] {
+            *seen.entry(name).or_default() += u32::from(hit);
+        }
+    }
+    for (name, least) in [
+        ("loop accesses", 500),
+        ("no loop access", 200),
+        ("cells", 1000),
+        ("counted", 1200),
+        ("again", 1000),
+        ("whole", 500),
+        ("refused", 40),
+    ] {
+        assert!(seen[name] >= least, "{name}: {seen:?}");
+    }
+    assert!(seen["opaque"] < run, "{seen:?}");
 }
 
 /// The form of the instructions `bytes` encode.

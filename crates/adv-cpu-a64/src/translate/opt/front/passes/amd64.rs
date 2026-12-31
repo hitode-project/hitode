@@ -42,11 +42,50 @@ pub(in crate::translate::opt::front) fn run_amd64(func: &mut Func, leased: bool)
     release(func);
     prune_priors(func);
     dead(func);
-    hoist(func);
+    hoist(func, false);
     dead(func);
     let checked = verify(func);
     debug_assert_eq!(checked, Ok(()));
     checked.is_ok()
+}
+
+/// Splits the charged arrivals of a form that only analysis reads.
+pub(in crate::translate::opt::front) fn split_amd64(func: &mut Func) {
+    settle(func);
+    split_resident_checkpoints(func);
+    settle(func);
+}
+
+/// Removes the loads that nothing uses, once admission has their addresses.
+/// Returns whether the form is still well formed.
+pub(in crate::translate::opt::front) fn drop_loads(func: &mut Func) -> bool {
+    loop {
+        let mut used = vec![false; func.types.len()];
+        let ops = func.blocks.iter().flat_map(|b| &b.insts);
+        let args = func.blocks.iter().flat_map(|b| b.end.targets());
+        for v in ops
+            .flat_map(|(_, op)| op.uses())
+            .chain(args.flat_map(|t| t.args.iter().copied()))
+        {
+            used[v.0 as usize] = true;
+        }
+        for v in func.records.iter().flat_map(IrRecord::uses) {
+            used[v.0 as usize] = true;
+        }
+        let mut dropped = false;
+        for block in &mut func.blocks {
+            block.insts.retain(|&(r, op)| {
+                let unused =
+                    matches!(op, Op::Load { .. }) && r.is_some_and(|r| !used[r.0 as usize]);
+                dropped |= unused;
+                !unused
+            });
+        }
+        dead(func);
+        if !dropped {
+            return verify(func).is_ok();
+        }
+    }
 }
 
 fn settle(func: &mut Func) {
@@ -213,6 +252,21 @@ fn strip(defs: &[Option<Op>], types: &[Type], v: Value, mask: u64, want: Type) -
 pub(super) fn same(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
     match op {
         Op::IntUnary(IntUnary::Low32, a) => strip(defs, types, a, u64::from(u32::MAX), Type::I32),
+        // A push and a pop return RSP to where it was.
+        Op::Int(IntOp::Add | IntOp::Sub, a, _) if types[a.0 as usize] == Type::I64 => {
+            let step = |op| match op {
+                Op::Int(IntOp::Add, a, n) => Some((a, constant(defs, n)? as u64)),
+                Op::Int(IntOp::Sub, a, n) => Some((a, (constant(defs, n)? as u64).wrapping_neg())),
+                _ => None,
+            };
+            let (mut at, mut sum) = step(op)?;
+            while sum != 0 {
+                let (a, n) = step(defs[at.0 as usize]?)?;
+                sum = sum.wrapping_add(n);
+                at = a;
+            }
+            Some(at)
+        }
         _ => None,
     }
 }
@@ -423,9 +477,16 @@ fn prune_priors(func: &mut Func) {
     }
 }
 
+/// Loads what the loop reads at one address in the entry, unless a store
+/// certainly reaches it. Admission must keep every other store away.
+pub(in crate::translate::opt::front) fn hoist_loads(func: &mut Func) {
+    hoist(func, true);
+    dead(func);
+}
+
 /// Moves what every iteration computes again to the entry, within a bound on
-/// the registers that takes.
-fn hoist(func: &mut Func) {
+/// the registers that takes: pure values, or `loads`.
+fn hoist(func: &mut Func, loads: bool) {
     if func.blocks.len() < 2 {
         return;
     }
@@ -437,6 +498,26 @@ fn hoist(func: &mut Func) {
     for r in func.blocks[0].insts.iter().filter_map(|&(r, _)| r) {
         outside[r.0 as usize] = true;
     }
+    let address = |v: Value| AddrWidth::Bits64.affine(func, &defs, v);
+    let stores: Vec<_> = (func.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|(_, op)| match *op {
+            Op::Store { addr, width, .. } => Some((address(addr), width)),
+            _ => None,
+        })
+        .collect();
+    let apart = |addr: Value, width: u8| {
+        let (base, offset) = address(addr);
+        stores.iter().all(|&((other, at), bytes)| {
+            let bits = AddrWidth::Bits64;
+            other != base || bits.disjoint(offset, width.into(), at, bytes.into())
+        })
+    };
+    let free: Vec<Value> = (func.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|&(r, op)| match op {
+            Op::Load { addr, width, .. } if apart(addr, width) => r,
+            _ => None,
+        })
+        .collect();
     let mut constants = BTreeMap::new();
     let mut moved = 0;
     for b in 1..func.blocks.len() {
@@ -447,12 +528,12 @@ fn hoist(func: &mut Func) {
             let invariant = op
                 .uses()
                 .all(|v| outside[v.0 as usize] || constant(&defs, v).is_some());
-            if moved == HOISTED
-                || !general
-                || !op.pure()
-                || !invariant
-                || op.uses().next().is_none()
-            {
+            let movable = if loads {
+                result.is_some_and(|r| free.contains(&r))
+            } else {
+                general && op.pure()
+            };
+            if moved == HOISTED || !movable || !invariant || op.uses().next().is_none() {
                 func.blocks[b].insts.push((result, op));
                 continue;
             }

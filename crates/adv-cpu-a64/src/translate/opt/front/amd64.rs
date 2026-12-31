@@ -4,11 +4,18 @@
 //! component that no instruction changes is the entry's own in every record,
 //! so [`release`] drops it from the records and marks it kept. Only the
 //! components a form uses then stay live.
-use crate::translate::front::amd64::{Gpr, Instruction, K, M, R, addr32, gpr};
+use crate::translate::front::amd64::{Gpr, Instruction, K, M, R, addr32, gpr, registers};
 use crate::translate::opt::ir::*;
 use crate::translate::opt::recovery::{IrRecord, Location, Recipe, UpperBank};
 
+pub(crate) mod admission;
+mod frame;
 mod integer;
+#[cfg(test)]
+mod tests;
+
+use admission::Admission64;
+use frame::Layout64;
 
 /// The guest state between two instructions.
 #[derive(Clone, Debug)]
@@ -16,10 +23,14 @@ struct State64 {
     regs: [Value; 16],
     xmm: [Value; 16],
     flags: Value,
+    /// The promoted cells of the frame, whose narrow values may have other
+    /// bits above the cell.
+    frame: Vec<Value>,
 }
 
 struct Front64<'a> {
     func: Func,
+    layout: &'a Layout64,
     block: Block,
     state: State64,
     insns: &'a [Instruction],
@@ -61,6 +72,11 @@ fn target(i: &Instruction) -> Option<u64> {
 /// charges the whole trace. Forward branches within the trace join, and the
 /// instructions they skip stay charged. Every other way out leaves the form.
 pub(crate) fn build(insns: &[Instruction]) -> Option<Func> {
+    promoted(insns, &Layout64::default())
+}
+
+/// The same form with the frame cells of `layout` in values.
+fn promoted(insns: &[Instruction], layout: &Layout64) -> Option<Func> {
     let count = insns.len();
     let start = insns.first()?.ip();
     let mut joins = vec![false; count];
@@ -75,7 +91,7 @@ pub(crate) fn build(insns: &[Instruction]) -> Option<Func> {
             joins[to] = true;
         }
     }
-    let mut front = Front64::new(insns)?;
+    let mut front = Front64::new(insns, layout)?;
     let back = target(insns.last()?) == Some(start);
     // Blocks are numbered as the code runs, before the exits.
     let head = back.then(|| front.join());
@@ -153,8 +169,46 @@ pub(crate) fn optimized(insns: &[Instruction], leased: bool) -> Option<Func> {
     super::passes::run_amd64(&mut func, leased).then_some(func)
 }
 
+/// A form without access checks, and what must hold where it is entered.
+pub(crate) struct Leased64 {
+    pub func: Func,
+    pub admission: Admission64,
+}
+
+/// The largest frame that RBP is taken to address together with RSP.
+const FRAME: u64 = 1 << 16;
+
+/// The form of a loop whose accesses the owner can grant beforehand, or
+/// nothing. `pointer` is RBP less RSP where the trace was seen to start. It
+/// only selects how frame accesses are named, and admission checks it.
+pub(crate) fn leased(insns: &[Instruction], pointer: u64) -> Option<Leased64> {
+    let start = insns.first()?.ip();
+    if target(insns.last()?) != Some(start) {
+        return None;
+    }
+    let pointer = Some(pointer).filter(|&delta| delta < FRAME && delta % 8 == 0);
+    let mut plain = build(insns)?;
+    super::passes::split_amd64(&mut plain);
+    let used = registers(insns).count_ones() as usize;
+    let layout = Layout64::new(&plain, pointer, used);
+    let mut func = if layout.cells.is_empty() {
+        build(insns)?
+    } else {
+        promoted(insns, &layout)?
+    };
+    if !super::passes::run_amd64(&mut func, true) {
+        return None;
+    }
+    super::passes::hoist_loads(&mut func);
+    let written = layout.cells.iter().zip(&layout.written);
+    let written = written.filter(|(_, written)| **written).map(|(c, _)| *c);
+    let pointer = pointer.filter(|_| layout.pointer);
+    let admission = Admission64::new(&func, insns.len(), written.collect(), pointer)?;
+    super::passes::drop_loads(&mut func).then_some(Leased64 { func, admission })
+}
+
 impl<'a> Front64<'a> {
-    fn new(insns: &'a [Instruction]) -> Option<Self> {
+    fn new(insns: &'a [Instruction], layout: &'a Layout64) -> Option<Self> {
         let first = insns.first()?;
         let mut func = Func {
             arch: Arch::Amd64,
@@ -169,9 +223,11 @@ impl<'a> Front64<'a> {
             regs: std::array::from_fn(|r| param(Source::Reg(r as u8))),
             xmm: std::array::from_fn(|r| param(Source::Xmm(r as u8))),
             flags: param(Source::Eflags),
+            frame: Vec::new(),
         };
         let mut front = Self {
             func,
+            layout,
             block,
             state,
             insns,
@@ -179,6 +235,13 @@ impl<'a> Front64<'a> {
         };
         let record = front.record(first.ip(), insns.len());
         front.func.blocks[0].head = Some(Head { record });
+        // Until the cells are loaded, memory holds all of them.
+        for cell in &layout.cells {
+            let rsp = front.state.regs[4];
+            let addr = front.int_imm(IntOp::Add, rsp, cell.offset as i64 as u64);
+            let value = front.load_bytes(word(cell.width), cell.width, addr);
+            front.state.frame.push(value);
+        }
         Some(front)
     }
 
@@ -191,6 +254,9 @@ impl<'a> Front64<'a> {
             }
         }
         self.func.param(block, Type::Flags);
+        for cell in &self.layout.cells {
+            self.func.param(block, word(cell.width));
+        }
         block
     }
 
@@ -202,6 +268,7 @@ impl<'a> Front64<'a> {
             regs: std::array::from_fn(|r| params[r]),
             xmm: std::array::from_fn(|r| params[16 + r]),
             flags: params[32],
+            frame: params[33..].to_vec(),
         };
         self.block = block;
         let rip = self.insns[self.index].ip();
@@ -210,9 +277,14 @@ impl<'a> Front64<'a> {
     }
 
     fn edge(&self, block: Block, charge: i32) -> Target {
-        let State64 { regs, xmm, flags } = &self.state;
+        let State64 {
+            regs,
+            xmm,
+            flags,
+            frame,
+        } = &self.state;
         let joins = !self.func.blocks[block.0 as usize].params.is_empty();
-        let args = regs.iter().chain(xmm).chain([flags]).copied();
+        let args = regs.iter().chain(xmm).chain([flags]).chain(frame).copied();
         Target {
             block,
             args: args.filter(|_| joins).collect(),
@@ -226,7 +298,14 @@ impl<'a> Front64<'a> {
 
     /// The current state at `rip`, with `refund` charged instructions left.
     fn record(&mut self, rip: u64, refund: usize) -> RecordId {
-        let State64 { regs, xmm, flags } = &self.state;
+        let State64 {
+            regs,
+            xmm,
+            flags,
+            frame,
+        } = &self.state;
+        let written = self.layout.written.iter();
+        let cells = self.layout.cells.iter().zip(written).zip(frame);
         let at = |bank: &[Value; 16], first: usize| {
             std::array::from_fn(|r| Some(Location::At(bank[first + r])))
         };
@@ -244,7 +323,10 @@ impl<'a> Front64<'a> {
             })),
             mmx: [None; 8],
             mmx_meta: None,
-            frame: Vec::new(),
+            frame: cells
+                .filter(|((_, written), _)| **written)
+                .map(|((cell, _), &value)| (cell.offset, cell.width, Location::At(value)))
+                .collect(),
         };
         self.func.record(record)
     }
@@ -359,6 +441,33 @@ impl<'a> Front64<'a> {
     }
 
     fn load(&mut self, ty: Type, width: u8, addr: Value) -> Value {
+        let pc = self.insns[self.index].ip();
+        let Some(cells) = self.layout.find(pc, false, width) else {
+            return self.load_bytes(ty, width, addr);
+        };
+        let mut whole = None;
+        for (i, from) in cells {
+            let mut part = self.state.frame[i];
+            part = match self.layout.cells[i].width {
+                1 => self.unary(IntUnary::ZeroExtend8, part),
+                2 => self.unary(IntUnary::ZeroExtend16, part),
+                _ => part,
+            };
+            if ty == Type::I64 && self.func.ty(part) == Type::I32 {
+                part = self.unary(IntUnary::Widen, part);
+            }
+            if from != 0 {
+                part = self.int_imm(IntOp::Shl, part, u64::from(from) * 8);
+            }
+            whole = Some(match whole {
+                Some(low) => self.int(IntOp::Or, low, part),
+                None => part,
+            });
+        }
+        whole.expect("an access has bytes")
+    }
+
+    fn load_bytes(&mut self, ty: Type, width: u8, addr: Value) -> Value {
         self.push(Op::Load {
             ty,
             width,
@@ -375,6 +484,19 @@ impl<'a> Front64<'a> {
     fn store(&mut self, addr: Value, width: u8, value: Value) {
         let i = &self.insns[self.index];
         let (pc, next) = (i.ip(), i.next_ip());
+        if let Some(cells) = self.layout.find(pc, true, width) {
+            for (i, from) in cells {
+                let mut part = value;
+                if from != 0 {
+                    part = self.int_imm(IntOp::Shr, part, u64::from(from) * 8);
+                }
+                if self.layout.cells[i].width != 8 && self.func.ty(part) == Type::I64 {
+                    part = self.unary(IntUnary::Low32, part);
+                }
+                self.state.frame[i] = part;
+            }
+            return;
+        }
         let after = self.record(next, self.unused());
         self.func.push(
             self.block,

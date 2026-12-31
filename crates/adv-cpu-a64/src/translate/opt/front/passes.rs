@@ -15,7 +15,7 @@ use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
 use adv_cpu_core::integer::{self, CF, OF};
 use adv_cpu_core::memory::PAGE_SIZE;
-pub(super) use amd64::run_amd64;
+pub(super) use amd64::{drop_loads, hoist_loads, run_amd64, split_amd64};
 pub(crate) use fp_range::{exact_integer_facts, exhaustive_budget_exceeded};
 
 pub(super) struct Resident<'a> {
@@ -632,8 +632,10 @@ fn propagate(func: &mut Func) -> bool {
                 }
             }
             defs[r.0 as usize] = Some(*op);
+            // Stores may come between the loads of an AMD64 entry block.
             if op.pure()
                 || block_index == 0
+                    && !wide
                     && matches!(
                         op,
                         Op::Load {
@@ -2536,7 +2538,7 @@ fn group_stores(
     }
 }
 
-fn definitions(func: &Func) -> Vec<Option<Op>> {
+pub(super) fn definitions(func: &Func) -> Vec<Option<Op>> {
     let mut defs = vec![None; func.types.len()];
     for &(r, op) in func.blocks.iter().flat_map(|b| &b.insts) {
         if let Some(r) = r {

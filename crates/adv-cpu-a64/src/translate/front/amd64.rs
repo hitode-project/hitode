@@ -235,6 +235,19 @@ pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
     insns
 }
 
+/// The general registers that instructions name or use implicitly, by number.
+pub(crate) fn registers(insns: &[Instruction]) -> u16 {
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    let mut all = 0;
+    for i in insns {
+        let used = factory.info(i).used_registers().iter();
+        for r in used.map(|r| r.register()).filter(|r| r.is_gpr()) {
+            all |= 1 << gpr(r).index;
+        }
+    }
+    all
+}
+
 /// Track full-register clobbers (including implicit writes) separately
 /// from definite dword definitions. Intersect facts at forward joins.
 /// Return the clobbers of each instruction and the facts in front of it.
