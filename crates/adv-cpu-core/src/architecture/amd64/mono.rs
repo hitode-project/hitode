@@ -152,21 +152,27 @@ impl GuestAddressSpace {
         }
         // Mono x64 has a 16-byte object header. An SZARRAY carries
         // bounds and length before its first element at offset 32.
+        let len = (size & !63).min(256 * 1024);
+        if len == 0 {
+            return None;
+        }
+        let slice = input.checked_add(32)?.checked_add(start)?;
         let stack = state.regs[Reg64::Rsp as usize].checked_sub(0x98)?;
         let mut ranges = [
-            (stack, 0x98),
-            (this, 72),
-            (input, end + 32),
-            (buffer, 96),
-            (chain, 64),
-            (schedule, 288),
+            (stack, 0x98, true),
+            (this, 72, true),
+            (input, 32, false),
+            (slice, len, false),
+            (buffer, 96, true),
+            (chain, 64, true),
+            (schedule, 288, true),
         ];
-        for &(at, len) in &ranges {
+        for &(at, len, writable) in &ranges {
             last_address(at, len).ok()?;
             for (page, _) in spans(at, len as usize) {
                 let page = self.page(page)?;
                 if !page.permissions.read
-                    || at != input && !page.permissions.write
+                    || writable && !page.permissions.write
                     || page.permissions.execute
                     || matches!(page.bytes, Bytes::Shared(..))
                 {
@@ -184,7 +190,6 @@ impl GuestAddressSpace {
             pair[0] = words as u32;
             pair[1] = (words >> 32) as u32;
         }
-        let len = (size & !63).min(256 * 1024);
         let mut bytes = [0; 4096];
         let mut blocks = [Block::<Sha256VarCore>::default(); 64];
         for offset in (0..len).step_by(bytes.len()) {

@@ -297,6 +297,9 @@ impl Process64 {
     }
 
     pub fn acknowledge(&mut self, done: Writeback) {
+        if !done.done.is_empty() {
+            crate::file::invalidate_all();
+        }
         for change in done.done {
             if let Some((_, view)) = self.views.range_mut(..=GuestVa(change.at)).next_back()
                 && let Some(b) = view.files.iter_mut().find(|b| {
@@ -363,6 +366,7 @@ impl Process64 {
                         && server.writable()
                     {
                         server.store_bytes(pos, input);
+                        crate::file::invalidate_all();
                         b.original[pos..pos + n].copy_from_slice(input);
                     }
                 }
@@ -626,5 +630,31 @@ mod tests {
         let mut bytes = [0; 8];
         file.read_exact_at(&mut bytes, PAGE).unwrap();
         assert_eq!(&bytes, b"modified");
+    }
+
+    // spec: NT-FILE-1, NT-SYS-2, WINE-SYS-3
+    #[test]
+    fn writeback_bumps_probe_revision_for_read_windows() {
+        let (mut machine, mut process, _) = crate::process::amd64::tests::syscall_fixture(1);
+        let base = GuestVa(machine.state.regs[4]);
+        let path = std::env::temp_dir().join(format!("adv-view-rev-{}", std::process::id()));
+        let file = Arc::new(
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+        );
+        std::fs::remove_file(path).unwrap();
+        let mut view = View::new(memory::PAGE_READWRITE, 0, 0, PAGE);
+        view.files
+            .push(Backing::new(base.0, file, 0, vec![0; 8], false, true));
+        machine.vm.memory.write(base.0, b"modified").unwrap();
+        process.views.insert(base, view);
+        let before = crate::file::probe_revision();
+        let done = process.view_writes(&machine.vm).unwrap().unwrap()();
+        process.acknowledge(done);
+        assert_ne!(crate::file::probe_revision(), before);
     }
 }

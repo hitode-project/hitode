@@ -56,6 +56,7 @@ pub struct Target {
     io: u64,
     buffer: u64,
     cursor: Rc<Cell<i64>>,
+    revision: (u64, u64, u64),
 }
 
 // A single, forward-only read window per process. The worker does all
@@ -256,6 +257,7 @@ pub(super) fn prepare(
             io,
             buffer: a[5],
             cursor: state.position.clone(),
+            revision: file::probe_revision(),
         },
     }))))
 }
@@ -280,9 +282,10 @@ impl Request {
             descriptor,
             offset,
             operation,
-            target,
+            mut target,
         } = self;
         let offset = offset.unwrap_or_else(|| target.cursor.get());
+        target.revision = file::probe_revision();
         (target, move || {
             let mut done = Completion::default();
             let result = match operation {
@@ -403,12 +406,14 @@ impl Target {
             self.cursor.set(end);
             if let Some(bytes) = result.bytes {
                 process.write_guest(mem, self.buffer, &bytes)?;
-                if let Some((stamp, bytes)) = result.ahead {
+                if let Some((stamp, bytes)) = result.ahead
+                    && file::probe_revision() == self.revision
+                {
                     env.ext.insert(ReadWindow {
                         cursor: self.cursor.clone(),
                         offset: end,
                         used: 0,
-                        revision: file::probe_revision(),
+                        revision: self.revision,
                         stamp,
                         bytes,
                     });
@@ -465,4 +470,56 @@ fn sequential_reads_follow_one_open_and_discard_changed_data() {
     file.set_len(8192).unwrap();
     assert!(window.next(fd, &cursor, 8192, 4096).is_none());
     assert!(read_ahead(&file, 8192, 4096).is_none());
+}
+
+// spec: NT-FILE-1, WINE-SYS-3
+#[cfg(test)]
+#[test]
+fn read_window_rejects_invalidation_without_timestamp_change() {
+    let path = std::env::temp_dir().join(format!("adv-ahead-rev-{}", std::process::id()));
+    let file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all_at(&[1; 4096], 0).unwrap();
+    file.write_all_at(&[2; 4096], 4096).unwrap();
+    let fd = file.as_raw_fd();
+    let cursor = Rc::new(Cell::new(0));
+    let req = Request {
+        descriptor: file.try_clone().unwrap(),
+        offset: Some(0),
+        operation: Operation::Read {
+            len: 4096,
+            ahead: true,
+        },
+        target: Target {
+            handle: 0,
+            flush: false,
+            event: 0,
+            io: 0,
+            buffer: 0,
+            cursor: cursor.clone(),
+            revision: (0, 0, 0),
+        },
+    };
+    let (target, job) = req.begin();
+    let done = job();
+    let (ahead_stamp, bytes) = done.ahead.unwrap();
+    cursor.set(4096);
+    // Simulate a coarse-timestamp writeback (or concurrent peer write) while
+    // the file stamp itself stays unchanged.
+    file::invalidate_all();
+    assert_ne!(file::probe_revision(), target.revision);
+    let mut window = ReadWindow {
+        cursor: cursor.clone(),
+        offset: 4096,
+        used: 0,
+        revision: target.revision,
+        stamp: ahead_stamp,
+        bytes,
+    };
+    assert!(window.next(fd, &cursor, 4096, 4096).is_none());
 }
