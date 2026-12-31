@@ -224,6 +224,26 @@ fn declaring(font: &[u8], bits: u32) -> Vec<u8> {
 }
 
 #[test]
+// spec: DEV-FONT-5
+fn legacy_family_enumeration_reports_one_declared_charset() {
+    let mut text = Text::with_font_directories(&[]);
+    let western_and_japanese = 1 | 1 << 17;
+    text.add_file_resource(&declaring(SINGLE, western_and_japanese), true)
+        .unwrap();
+    // Legacy callers filter on lfCharSet before offering a family.
+    for (ansi, expected) in [
+        (Encoding::Japanese, Encoding::Japanese),
+        (Encoding::SimplifiedChinese, Encoding::Latin),
+    ] {
+        text.set_ansi_encoding(ansi);
+        let families = installed(text.enumerate(None, FontEnumeration::Families).unwrap());
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].font.encoding, expected);
+        assert_eq!(families[0].metrics.encoding, expected);
+    }
+}
+
+#[test]
 // spec: DEV-FONT-3
 fn extended_enumeration_lists_charsets_in_windows_order() {
     let mut text = Text::with_font_directories(&[]);
