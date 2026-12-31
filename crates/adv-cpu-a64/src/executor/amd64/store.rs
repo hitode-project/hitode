@@ -25,6 +25,7 @@ const DOMAIN: usize = 128 << 20;
 const CHUNK: usize = 8 << 20;
 
 enum Promotion {
+    MonoSha256,
     None,
     Counting { hits: u8, insns: Vec<Instruction> },
     Pending(u64),
@@ -187,13 +188,19 @@ impl Store {
     // bytes and their fault sites until the whole lease rolls over.
     fn invalidate(&mut self, memory: &SparseMemory) {
         let mut stale = Vec::new();
-        self.pages.retain(|&base, (version, users)| {
-            if memory.page_version(base) == Some(*version) {
-                return true;
+        if let Some(page) = memory.single_code_change(self.identity.1) {
+            if let Some((_, users)) = self.pages.remove(&page) {
+                stale = users;
             }
-            stale.append(users);
-            false
-        });
+        } else {
+            self.pages.retain(|&base, (version, users)| {
+                if memory.page_version(base) == Some(*version) {
+                    return true;
+                }
+                stale.append(users);
+                false
+            });
+        }
         while let Some(rip) = stale.pop() {
             if self.entries.remove(&rip).is_some()
                 && let Some(callers) = self.callers.remove(&rip)
@@ -374,7 +381,13 @@ impl Store {
         if candidate && self.compiler.is_some() {
             promotion = Promotion::Counting { hits: 0, insns };
         }
-        let waiting = matches!(promotion, Promotion::AwaitCall { .. });
+        if memory.mono_sha256_entry(rip, last.wrapping_sub(rip) + 1) {
+            promotion = Promotion::MonoSha256;
+        }
+        let waiting = matches!(
+            promotion,
+            Promotion::AwaitCall { .. } | Promotion::MonoSha256
+        );
         if counter == self.counters.len() {
             self.counters.push(0);
         }
@@ -403,12 +416,17 @@ impl Store {
             };
             // Keep the backedge with the owner until the call has its
             // counters. The retry links both old and new arrivals.
-            if let Some(target) = self.entries.get(&l.target)
-                && !matches!(target.promotion, Promotion::AwaitCall { .. })
-            {
-                link(cache, patch, target.body)
-            } else {
-                self.incoming.entry(l.target).or_default().push(patch)
+            match self.entries.get(&l.target) {
+                Some(Entry {
+                    promotion: Promotion::MonoSha256,
+                    ..
+                }) => {}
+                None
+                | Some(Entry {
+                    promotion: Promotion::AwaitCall { .. },
+                    ..
+                }) => self.incoming.entry(l.target).or_default().push(patch),
+                Some(target) => link(cache, patch, target.body),
             }
         }
         if !waiting && let Some(incoming) = self.incoming.remove(&rip) {
@@ -439,6 +457,18 @@ impl Store {
         self.drain();
         let rip = state.rip;
         let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
+        if limit.is_none()
+            && matches!(
+                self.entries.get(&rip).map(|e| &e.promotion),
+                Some(Promotion::MonoSha256)
+            )
+            && memory
+                .mono_sha256_blocks(state)
+                .is_some_and(|left| left >= 64)
+        {
+            // Poll before taking another bounded batch at this entry.
+            return Run::Complete;
+        }
         let Some(Entry {
             region: Some(region),
             counter,
@@ -512,10 +542,12 @@ impl Store {
         }
         self.ibt.resize(SLOTS, Target::default());
         let entry = &self.entries[&rip];
-        self.ibt[rip as usize & (SLOTS - 1)] = Target {
-            rip,
-            body: entry.body,
-        };
+        if !matches!(entry.promotion, Promotion::MonoSha256) {
+            self.ibt[rip as usize & (SLOTS - 1)] = Target {
+                rip,
+                body: entry.body,
+            };
+        }
         let fiber = &mut self.fibers[self.current];
         let mut runtime = fiber.begin(
             state,

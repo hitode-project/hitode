@@ -11,6 +11,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "mono.rs"]
+mod mono;
+
 pub const PAGE_SIZE: usize = 4096;
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const LOW_END: u64 = (1 << 47) - 1;
@@ -385,6 +388,9 @@ pub struct GuestAddressSpace {
     code_generation: u64,
     version: u64,
     dirty_code_pages: FxHashSet<u64>,
+    last_code_page: Option<u64>,
+    mono_bcl: bool,
+    mono_verified: Option<(u64, u64)>,
     tlb: Box<NativeTlb>,
     #[cfg(feature = "testing")]
     pub lease_page_checks: usize,
@@ -407,6 +413,9 @@ impl GuestAddressSpace {
             code_generation: 0,
             version: 0,
             dirty_code_pages: FxHashSet::default(),
+            last_code_page: None,
+            mono_bcl: false,
+            mono_verified: None,
             #[cfg(feature = "testing")]
             lease_page_checks: 0,
             tlb: Box::new(NativeTlb {
@@ -672,7 +681,18 @@ impl GuestAddressSpace {
             }
         }
         self.dirty_code_pages.clear();
+        self.last_code_page = None;
         self.code_generation += 1;
+    }
+
+    /// One write can be handled directly even after Tier 0 consumed its
+    /// dirty set. Larger gaps require checking each watched page version.
+    pub fn single_code_change(&self, since: u64) -> Option<u64> {
+        if self.code_generation == since.wrapping_add(1) {
+            self.last_code_page
+        } else {
+            None
+        }
     }
 
     pub fn take_dirty_code_pages(&mut self) -> Vec<u64> {
@@ -700,6 +720,7 @@ impl GuestAddressSpace {
 
     fn record_dirty_code(&mut self, base: u64) {
         self.code_generation = self.code_generation.wrapping_add(1);
+        self.last_code_page = Some(base);
         self.dirty_code_pages.insert(base);
     }
 
@@ -1370,6 +1391,7 @@ mod tests {
         assert_eq!(output, [7, 9]);
     }
 
+    // spec: A64-AMD64-1
     #[test]
     fn code_line_watches_invalidate_only_overlapping_writes() {
         let mut m1 = GuestAddressSpace::new(4);
@@ -1401,14 +1423,19 @@ mod tests {
         assert_eq!(m1.take_dirty_code_pages(), vec![BASE]);
         assert!(m1.take_dirty_code_pages().is_empty());
 
+        assert_eq!(m1.single_code_change(cg0), Some(BASE));
+
         // Protecting or unmapping a watched page reports it dirty too.
         m1.protect(BASE, PAGE, RO).unwrap();
+        assert_eq!(m1.single_code_change(cg0), None);
         assert_eq!(m1.page_version(BASE), Some(3));
         assert_eq!(m1.take_dirty_code_pages(), vec![BASE]);
         assert!(m1.fetch_contiguous(BASE, &mut [0; 64]).is_err());
 
         m1.unmap(BASE, PAGE).unwrap();
         assert_eq!(m1.take_dirty_code_pages(), vec![BASE]);
+        let before = m2.code_generation();
         m2.clear_code_watches();
+        assert_eq!(m2.single_code_change(before), None);
     }
 }
