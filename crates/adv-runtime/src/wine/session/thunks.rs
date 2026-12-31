@@ -47,11 +47,20 @@ impl Session64 {
         {
             return Err(MemoryError::Unmapped(guest.0));
         }
+        self.direct_thunk(id, body, guest)
+    }
+
+    fn direct_thunk(
+        &mut self,
+        id: u32,
+        body: DirectBody64,
+        guest: GuestVa,
+    ) -> Result<GuestVa, MemoryError> {
         let live = self.live.clone();
         let entry = self.register_host_thunk(id, move |Invocation { state, space }| {
             let mut host = direct::Host::default();
             host.no_waiters = live.get() == 1;
-            match body.run(Invocation { state, space }, host) {
+            match body.run_step(Invocation { state, space }, host) {
                 Ok(()) => Ok(()),
                 Err(Stop::Guest | Stop::Slow) => {
                     state.rip = guest.0;
@@ -89,19 +98,11 @@ impl Session64 {
         vm.memory.write(relay.0 + 6, &[0xe9])?;
         let back = (original.0 as i64 + 6 - (relay.0 as i64 + 11)) as i32;
         vm.memory.write(relay.0 + 7, &back.to_le_bytes())?;
-        let entry = self.register_host_thunk(
+        let entry = self.direct_thunk(
             self.fronts.direct.len() as u32,
-            move |Invocation { state, space }| match direct::copy_step(Invocation { state, space })
-            {
-                Ok(()) => Ok(()),
-                Err(Stop::Slow) => {
-                    state.rip = relay.0;
-                    Ok(())
-                }
-                Err(e) => Err(format!("AMD64 copy: {e:?}")),
-            },
+            direct::lookup("memcpy").unwrap(),
+            relay,
         )?;
-        self.fronts.direct.insert(entry.0, relay);
         let vm = &mut self.machine.vm;
         vm.memory.write(relay.0 + 16, &entry.0.to_le_bytes())?;
         vm.protect(relay, 24, RX)?;

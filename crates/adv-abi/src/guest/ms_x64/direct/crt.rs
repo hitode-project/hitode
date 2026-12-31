@@ -6,13 +6,25 @@ use Class::Integer;
 
 /// The longest range one call covers. Anything longer runs as guest code,
 /// where it can be preempted.
-const LONGEST: u64 = 16 << 20;
+pub(super) const LONGEST: u64 = 16 << 20;
 const PAGE: usize = 0x1000;
 /// Bytes a search reads at once. Strings are mostly shorter.
 const PIECE: usize = 0x100;
 
-pub(super) const MEMMOVE: DirectBody64 = function(memmove, Some(Integer), &[Integer; 3]);
-pub(super) const MEMSET: DirectBody64 = function(memset, Some(Integer), &[Integer; 3]);
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Bulk {
+    Copy,
+    Fill,
+}
+
+pub(super) const MEMMOVE: DirectBody64 = DirectBody64 {
+    bulk: Some(Bulk::Copy),
+    ..function(memmove, Some(Integer), &[Integer; 3])
+};
+pub(super) const MEMSET: DirectBody64 = DirectBody64 {
+    bulk: Some(Bulk::Fill),
+    ..function(memset, Some(Integer), &[Integer; 3])
+};
 pub(super) const MEMCMP: DirectBody64 = function(memcmp, Some(Integer), &[Integer; 3]);
 pub(super) const MEMCHR: DirectBody64 = function(memchr, Some(Integer), &[Integer; 3]);
 pub(super) const STRCMP: DirectBody64 = function(strcmp, Some(Integer), &[Integer; 2]);
@@ -35,35 +47,37 @@ fn page_rest(at: u64) -> usize {
     PAGE - at as usize % PAGE
 }
 
-/// Run one preemptible Win64 copy step. For a large disjoint or backward
-/// copy the remaining prefix is itself a valid call with the same return
-/// value. Leave RIP at the thunk so the owner checks its deadline and inputs
-/// before executing the next step.
-pub fn copy_step(call: Invocation<'_>) -> Result<(), Stop> {
-    let length = call.gpr(Gpr::R8);
-    if length <= LONGEST {
-        return MEMMOVE.run(call, Host::default());
+impl Bulk {
+    pub(super) fn step(self, call: Invocation<'_>, host: Host<'_>) -> Result<(), Stop> {
+        let length = call.gpr(Gpr::R8);
+        let target = call.gpr(Gpr::Rcx);
+        let source = call.gpr(Gpr::Rdx);
+        call.return_target().map_err(|_| Stop::Slow)?;
+        let mut memory = Memory64 {
+            return_slot: call.gpr(Gpr::Rsp),
+            space: call.space,
+            host,
+        };
+        memory.check(target, length as usize, Access::Write)?;
+        let remaining = length - LONGEST;
+        let mut args = [target + remaining, source, LONGEST, 0, 0, 0, 0];
+        match self {
+            Self::Copy => {
+                // Copying the suffix first must not destroy unread bytes.
+                if source.wrapping_sub(target) < length {
+                    return Err(Stop::Slow);
+                }
+                memory.check(source, length as usize, Access::Read)?;
+                args[1] += remaining;
+                memmove(&mut memory, args)?;
+            }
+            Self::Fill => {
+                memset(&mut memory, args)?;
+            }
+        }
+        call.state.regs[Gpr::R8 as usize] = remaining;
+        Ok(())
     }
-    let target = call.gpr(Gpr::Rcx);
-    let source = call.gpr(Gpr::Rdx);
-    if source.wrapping_sub(target) < length {
-        return Err(Stop::Slow);
-    }
-    call.return_target().map_err(|_| Stop::Slow)?;
-    let mut memory = Memory64 {
-        return_slot: call.gpr(Gpr::Rsp),
-        space: call.space,
-        host: Host::default(),
-    };
-    memory.check(source, length as usize, Access::Read)?;
-    memory.check(target, length as usize, Access::Write)?;
-    let remaining = length - LONGEST;
-    memmove(
-        &mut memory,
-        [target + remaining, source + remaining, LONGEST, 0, 0, 0, 0],
-    )?;
-    call.state.regs[Gpr::R8 as usize] = remaining;
-    Ok(())
 }
 
 fn memmove(memory: &mut Memory64<'_>, [target, source, length, ..]: [u64; 7]) -> Result<u64, Stop> {

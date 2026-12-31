@@ -19,7 +19,6 @@ use super::{
 };
 
 mod crt;
-pub use crt::copy_step;
 mod sync;
 
 /// What the machine tells a body about itself. The default lends no services,
@@ -60,6 +59,7 @@ pub type Body64Fn = fn(&mut Memory64<'_>, [u64; 7]) -> Result<u64, Stop>;
 #[derive(Clone, Copy, Debug)]
 pub struct DirectBody64 {
     call: Body64Fn,
+    bulk: Option<crt::Bulk>,
     inputs: [Option<Input>; 7],
     output: Return,
 }
@@ -72,6 +72,7 @@ impl DirectBody64 {
         };
         Some(Self {
             call,
+            bulk: None,
             inputs,
             output: prototype.returns(),
         })
@@ -84,6 +85,17 @@ impl DirectBody64 {
         } else {
             None
         }
+    }
+
+    /// Run at a reentrant thunk. A long memory operation can leave the
+    /// remaining prefix at the same RIP so the scheduler can preempt it.
+    pub fn run_step(&self, call: Invocation<'_>, host: Host<'_>) -> Result<(), Stop> {
+        if let Some(bulk) = self.bulk
+            && call.gpr(Gpr::R8) > crt::LONGEST
+        {
+            return bulk.step(call, host);
+        }
+        self.run(call, host)
     }
 
     /// Answer `call` and return to its caller. After [`Stop::Slow`], which any

@@ -211,11 +211,16 @@ fn a_large_backward_copy_reenters_with_the_prefix_and_returns_once() {
     guest.put(DATA + 8, 2u64);
     guest.put(DATA + chunk, 3u64);
     let step = |g: &mut Guest| {
-        copy_step(Invocation {
-            state: &mut g.state,
-            space: &mut g.space,
-        })
-        .unwrap()
+        lookup("memcpy")
+            .unwrap()
+            .run_step(
+                Invocation {
+                    state: &mut g.state,
+                    space: &mut g.space,
+                },
+                Host::default(),
+            )
+            .unwrap()
     };
     step(&mut guest);
     assert_eq!(guest.state.rip, HOST);
@@ -229,6 +234,35 @@ fn a_large_backward_copy_reenters_with_the_prefix_and_returns_once() {
     assert_eq!(guest.state.rip, CODE);
     assert_eq!(guest.state.regs[Gpr::Rsp as usize], stack + 8);
     assert_eq!(guest.state.regs[Gpr::Rax as usize], DATA + 8);
+    guest.state.rip = HOST;
+    guest.state.regs[Gpr::Rsp as usize] = stack;
+    guest.state.regs[Gpr::Rdx as usize] = 0xab;
+    guest.state.regs[Gpr::R8 as usize] = chunk + 8;
+    for remain in [true, false] {
+        lookup("memset")
+            .unwrap()
+            .run_step(
+                Invocation {
+                    state: &mut guest.state,
+                    space: &mut guest.space,
+                },
+                Host::default(),
+            )
+            .unwrap();
+        assert_eq!(guest.state.rip, if remain { HOST } else { CODE });
+        assert_eq!(
+            guest.get::<u64>(DATA + 8),
+            if remain {
+                1
+            } else {
+                u64::from_ne_bytes([0xab; 8])
+            }
+        );
+        assert_eq!(
+            guest.get::<u64>(DATA + chunk + 8),
+            u64::from_ne_bytes([0xab; 8])
+        );
+    }
 }
 
 #[test]
