@@ -185,6 +185,11 @@ fn gather(f: &mut Recording) {
     let Some((first, scissors)) = draw_at(f, start) else {
         return;
     };
+    // Draws outside the damage retire one by one; scanning from each would
+    // be quadratic.
+    if scissors.as_ref().is_some_and(|clips| clips.is_empty()) {
+        return;
+    }
     let queries = |n: usize| f.core.commands[n].as_ref().map(|c| c.prior_queries);
     let mut run = SmallVec::<[usize; 64]>::from_slice(&[0]);
     let mut passed = SmallVec::<[(usize, Rect); PASSED]>::new();

@@ -190,7 +190,7 @@ Readbacks into an unchanged destination baseline MUST transfer only the source d
 
 Steady draws MUST reuse state, command and output-version identities without rehashing draw keys. DrawPrimitiveUP and DrawIndexedPrimitiveUP MUST compare the referenced bytes before reusing their immutable capture. A target whose retained entries are dropped unused, at frame end or by a flush, rests. The first such frame rests for none, later ones for 1, 2, 4… up to 64 frames, while its draws record directly. It then retains entries for one frame and attempts again. Any reuse ends the rest.
 
-Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather bounds and sampling inputs in one visit per vertex. Warmed frame storage MUST admit these draws without allocations.
+Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather bounds and sampling inputs in one visit per vertex. Warmed frame storage MUST admit these draws without allocations, except for the first draw that builds a shared read set.
 
 ### GFX-REC-13 Coalesced draw execution
 

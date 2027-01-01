@@ -2651,12 +2651,15 @@ fn warmed_fixed_draws_allocate_nothing(levels: u32) {
         clear(&mut f, 0xff000000);
         frame(&mut env(&mut f), owner).reuse.invalidate();
         let before = f.m.ext.get::<State>().frames.fast_path_draws;
-        // The first draw of a frame retains the read set the others share.
-        admit(&mut f, bound_stream);
+        // Several reads form a set that a frame's first draw retains.
+        let first = usize::from(levels > 1);
+        for _ in 0..first {
+            admit(&mut f, bound_stream);
+        }
         if n >= 3 {
             DRAW_ALLOCATIONS.set(Some(0));
         }
-        for _ in 1..96 {
+        for _ in first..96 {
             admit(&mut f, bound_stream);
         }
         if n >= 3 {
@@ -2919,7 +2922,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
 #[test]
 // spec: GFX-REC-5 GFX-REC-13
 fn alternating_blends_coalesce_only_past_disjoint_draws() {
-    let mut f = fixture();
+    let (mut f, _) = composite_fixture(false);
     let d = f.device;
     let owner = id(&mut f);
     f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
@@ -2937,41 +2940,50 @@ fn alternating_blends_coalesce_only_past_disjoint_draws() {
                 separate_draws,
                 ..Default::default()
             };
-            let before = f.m.ext.get::<State>().frames;
-            f.okay("IDirect3DDevice9::BeginScene", &[d]);
-            clear(&mut f, 0xff101820);
-            for i in 0..12u32 {
-                let (x, y) = if stacked {
-                    (4. + (i % 3) as f32, 4.)
-                } else {
-                    // Bounds include a margin of one pixel on each side.
-                    ((i % 4) as f32 * 4. + 0.75, (i / 4) as f32 * 4. + 0.75)
-                };
-                let color = 0x80304050 + i * 0x00050307;
-                let quad = f.packet([
-                    vertex(x, y, color),
-                    vertex(x + 1.5, y, color),
-                    vertex(x, y + 1.5, color),
-                    vertex(x + 1.5, y + 1.5, color),
-                ]);
-                for destination in [6, 2] {
-                    f.okay("IDirect3DDevice9::SetRenderState", &[d, 20, destination]);
-                    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 5, 2, quad, 20]);
+            let start = f.m.ext.get::<State>().frames;
+            // Later frames change one sprite, so most draws are outside the
+            // damage and the others execute clipped.
+            for n in 0..5u32 {
+                let before = f.m.ext.get::<State>().frames;
+                f.okay("IDirect3DDevice9::BeginScene", &[d]);
+                clear(&mut f, 0xff101820);
+                for i in 0..12u32 {
+                    let (x, y) = if stacked {
+                        (4. + (i % 3) as f32, 4.)
+                    } else {
+                        // Bounds include a margin of one pixel on each side.
+                        ((i % 4) as f32 * 4. + 0.75, (i / 4) as f32 * 4. + 0.75)
+                    };
+                    let color = 0x80304050 + i * 0x00050307 + if i == 5 { n * 0x1100 } else { 0 };
+                    let quad = f.packet([
+                        vertex(x, y, color),
+                        vertex(x + 1.5, y, color),
+                        vertex(x, y + 1.5, color),
+                        vertex(x + 1.5, y + 1.5, color),
+                    ]);
+                    for destination in [6, 2] {
+                        f.okay("IDirect3DDevice9::SetRenderState", &[d, 20, destination]);
+                        f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 5, 2, quad, 20]);
+                    }
                 }
+                f.okay("IDirect3DDevice9::EndScene", &[d]);
+                present(&mut f);
+                let after = f.m.ext.get::<State>().frames;
+                if n == 0 {
+                    assert_eq!(
+                        after.uncoalesced_gpu_draws - before.uncoalesced_gpu_draws,
+                        24
+                    );
+                    let draws = after.gpu_draws - before.gpu_draws;
+                    assert_eq!(draws, if separate_draws { 24 } else { expected });
+                }
+                frames.push(latest(&mut f));
             }
-            f.okay("IDirect3DDevice9::EndScene", &[d]);
-            present(&mut f);
-            let image = f.image(f.back);
-            let pixels = f.pixels(&image);
-            let after = f.m.ext.get::<State>().frames;
-            let draws = after.gpu_draws - before.gpu_draws;
-            assert_eq!(
-                after.uncoalesced_gpu_draws - before.uncoalesced_gpu_draws,
-                24
-            );
-            assert_eq!(draws, if separate_draws { 24 } else { expected });
-            frames.push(pixels);
+            let end = f.m.ext.get::<State>().frames;
+            assert!(end.clipped_executions > start.clipped_executions);
         }
-        assert!(frames[0] == frames[1], "pixels, stacked {stacked}");
+        let (separate, coalesced) = frames.split_at(5);
+        assert!(separate[0] != separate[4]);
+        assert!(separate == coalesced, "pixels, stacked {stacked}");
     }
 }
