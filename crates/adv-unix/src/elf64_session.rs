@@ -134,7 +134,11 @@ impl Elf64Session {
         let mut undefined: Vec<_> = image
             .symbols
             .iter()
-            .filter(|s| s.section == 0 && s.binding == 1 && !self.exports.contains_key(s.name))
+            .filter(|s| {
+                s.section == 0
+                    && (s.binding == 1 || s.binding == 2 && s.name == b"NtCurrentTeb")
+                    && !self.exports.contains_key(s.name)
+            })
             .map(|s| s.name)
             .collect();
         let mut imports = BTreeMap::new();

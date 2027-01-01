@@ -702,7 +702,8 @@ fn current_teb_import_stays_in_guest_code_and_follows_the_running_thread() {
     let mut session = Elf64Session::default();
     let mut thunks = std::collections::HashMap::<u64, String>::new();
     let mut entry = None;
-    for name in ["first.so", "second.so"] {
+    for (name, info) in [("first.so", 0x12), ("second.so", 0x22)] {
+        file[SYMBOLS + 28] = info; // strong and weak imports share the getter
         let base = session
             .load_unixlib(&mut m, name, &file, &mut thunks)
             .unwrap();

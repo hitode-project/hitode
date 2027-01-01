@@ -768,6 +768,13 @@ impl GuestAddressSpace {
     }
 
     pub fn watch_code(&mut self, address: u64, len: usize) -> Vec<(u64, u64)> {
+        // A bound CALL fetches as a one-byte INT3, but its displacement
+        // still determines the binding and may occupy the next code line.
+        let len = if len == 1 && self.call_sites.contains_key(&address) {
+            5
+        } else {
+            len
+        };
         let mut deps = Vec::new();
         if len == 0 || last_address(address, len as u64).is_err() {
             return deps;
@@ -2029,6 +2036,33 @@ mod tests {
             [BASE, BASE + 1, BASE + PAGE].map(|at| byte(&memory, at)),
             [2, 3, 4]
         );
+    }
+
+    // spec: EXEC-CORE-6, A64-AMD64-2
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_call_watches_the_displacement_across_code_lines() {
+        let (_, storage) = file_storage("call", true);
+        let mut memory = GuestAddressSpace::new(4);
+        let code = BASE + 2 * PAGE;
+        let rx = Permissions {
+            execute: true,
+            ..RO
+        };
+        memory
+            .map_existing_shared(code, 2 * PAGE, rx, storage.clone())
+            .unwrap();
+        memory
+            .map_existing_shared(BASE, 2 * PAGE, RW, storage)
+            .unwrap();
+        let call = [0xe8, 1, 0, 0, 0];
+        memory.write(BASE + 63, &call).unwrap();
+        memory.bind_call(code + 63, call);
+        let mut tier0 = crate::amd64::Tier0::default();
+        assert!(tier0.warm(code + 63, &mut memory));
+        assert!(tier0.boundary(code + 63, &memory));
+        memory.write(BASE + 64, &[2]).unwrap();
+        assert!(!tier0.boundary(code + 63, &memory));
     }
 
     // spec: A64-AMD64-2, WINE-SYS-3
