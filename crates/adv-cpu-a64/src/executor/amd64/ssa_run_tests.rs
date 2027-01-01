@@ -831,10 +831,11 @@ fn lookup_loops_check_each_table_once_per_slice() {
             inherited: 0,
         };
         assert_eq!(guards, expected);
-        // The moves cost no more than their address and host access. What
-        // the additions cost besides depends on who reads their flags.
+        // The moves cost no more than their address and host access, and a
+        // second lookup in a table shares its address. What the additions
+        // cost besides depends on who reads their flags.
         let words = |n: usize| ordinary.offsets[n + 1] - ordinary.offsets[n];
-        assert_eq!([0, 1, 2, 4, 6].map(words), [3, 2, 3, 3, 5]);
+        assert_eq!([0, 1, 2, 4, 6].map(words), [3, 2, 1, 1, 5]);
         assert_eq!(checks(after), remaining);
         assert_eq!(form.sites.len(), remaining);
         assert!(after.len() < before.len());

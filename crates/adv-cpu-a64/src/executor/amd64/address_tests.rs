@@ -75,6 +75,17 @@ fn compare(
     what: &str,
     prepare: impl Fn(&mut Amd64Executor),
 ) -> bool {
+    observe((base, width), code, fuel, what, prepare).0
+}
+
+/// Compare both engines. Also return the host faults that were recovered.
+fn observe(
+    (base, width): (u64, usize),
+    code: &[u8],
+    fuel: Option<u64>,
+    what: &str,
+    prepare: impl Fn(&mut Amd64Executor),
+) -> (bool, usize) {
     let code = [code, &[0xcc]].concat();
     let mut native = executor(base, width, &code);
     let mut oracle = executor(base, width, &code);
@@ -129,7 +140,7 @@ fn compare(
         };
         assert!(read(&native) == read(&oracle), "{what} {at:x}: {code:02x?}");
     }
-    optimized
+    (optimized, native.code.native.faults)
 }
 
 const WINDOWS: [(u64, usize); 2] = [(G, WIDTH as usize), (0, 1 << 33)];
@@ -302,6 +313,175 @@ fn a_long_chain_of_scales_keeps_its_value() {
     }
 }
 
+/// Fields of a few structures and tables, with everything between them that
+/// moves a pointer, joins another path or needs the scratch registers.
+fn random_fields(r: &mut Random) -> Vec<u8> {
+    const FIELDS: [i32; 16] = [
+        0, 4, 8, 12, 16, 20, 24, 40, 64, -4, -8, 0x102, 0x1ff8, 0x2004, 0x2008, -0x1010,
+    ];
+    let mut code = Vec::new();
+    let mut skips: Vec<(usize, usize)> = Vec::new();
+    for n in 0..r.below(24) + 4 {
+        // Bind the branches over the previous pieces.
+        for &(at, _) in skips.iter().filter(|&&(_, to)| to == n) {
+            code[at] = (code.len() - at - 1) as u8;
+        }
+        skips.retain(|&(_, to)| to > n);
+        let base = [6, 7, 6, 3][r.below(4)];
+        let index = (r.below(3) == 0).then(|| (1, [0, 2, 2, 3][r.below(4)]));
+        let at = (base, index, FIELDS[r.below(16)]);
+        let reg = [0, 2, 9][r.below(3)];
+        let wide = r.below(2) == 0;
+        code.extend(match r.below(26) {
+            0..5 => mem(&[], &[0x8b], wide, reg, at),
+            5..10 => mem(&[], &[0x89], wide, reg, at),
+            10 => mem(&[], &[0x0f, 0xb6], false, reg, at),
+            11 => mem(&[], &[0x0f, 0xbf], true, reg, at),
+            12 => mem(&[0x66], &[0x89], false, reg, at),
+            13 => mem(&[], &[0x01], wide, reg, at),
+            14 => mem(&[0xf3], &[0x0f, 0x6f], false, r.below(4) as u8, at),
+            15 => mem(&[0xf3], &[0x0f, 0x7f], false, r.below(4) as u8, at),
+            16 => mem(&[0x66], &[0x0f, 0x7f], false, r.below(4) as u8, at),
+            17 => mem(&[0xf2], &[0x0f, 0x10], false, r.below(4) as u8, at),
+            18 => mem(&[], &[0x0f, 0xc7], true, 1, at), // cmpxchg16b
+            19 => mem(&[], &[0x8d], true, base, (base, None, 8)),
+            20 => vec![0x48, 0x89, 0xfe], // mov rsi,rdi
+            21 => vec![0x48, 0x87, 0xde], // xchg rsi,rbx
+            22 => vec![0xa4],             // movsb
+            23 => vec![0x80, 0xe1, 15],   // and cl,15
+            _ => {
+                skips.push((code.len() + 3, n + r.below(3) + 2));
+                vec![0xa8, 1 << r.below(8), 0x75, 0] // test al,imm8; jne
+            }
+        });
+    }
+    for (at, _) in skips {
+        code[at] = (code.len() - at - 1) as u8;
+    }
+    code
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn shared_addresses_survive_joins_faults_and_sparse_pages() {
+    let mut faults = 0;
+    for seed in 1..=900u64 {
+        let mut r = Random(seed.wrapping_mul(0xd6e8_feb8_6659_fd93));
+        let mut code = random_fields(&mut r);
+        if seed % 3 != 0 {
+            code = looped(code);
+        }
+        let regs = [(); 3].map(|()| random_pointer(&mut r));
+        let index = [0, 1, 2, 8, 0x40, u64::MAX][r.below(6)];
+        let value = 0x1122_3344_5566_7788 ^ seed;
+        for window in WINDOWS {
+            let (_, found) = observe(window, &code, Some(1999), &format!("seed {seed}"), |e| {
+                for (reg, value) in [6, 7, 3].into_iter().zip(regs) {
+                    e.state.regs[reg] = value;
+                }
+                e.state.regs[1] = index;
+                e.state.regs[0] = value;
+                e.state.regs[15] = 1 + seed % 7;
+            });
+            faults += found;
+        }
+    }
+    // Recovery has to find the operand from the shared host address.
+    assert!(faults > 200, "{faults}");
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn a_cold_access_keeps_the_address_of_its_neighbors() {
+    let table = |reg, disp| mem(&[], &[0x8b], false, reg, (6, Some((1, 2)), disp));
+    for store in [false, true] {
+        let op = [if store { 0x89 } else { 0x8b }];
+        // The access between them takes over the host address.
+        let code = [
+            table(0, 8),
+            mem(&[], &op, false, 2, (7, None, 8)),
+            table(9, 16),
+        ]
+        .concat();
+        // A store across two open pages recovers without a wrong address
+        // that faults again.
+        for (between, index) in [(FAR, 0), (FAR, 5), (DATA + 1, 5), (DATA + 0xff6, 5)] {
+            compare(WINDOWS[0], &code, None, "neighbors", |e| {
+                e.state.regs[1] = index;
+                e.state.regs[6] = DATA + 0x1000;
+                e.state.regs[7] = between;
+            });
+        }
+    }
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn a_test_only_serves_what_the_trailing_guard_covers() {
+    let load = |wide, reg, disp| mem(&[], &[0x8b], wide, reg, (3, None, disp));
+    for (disp, aperture) in [
+        (8, 2),
+        (0x1_fffc, 2),
+        (0x1_fffd, 3),
+        (0x2_0000, 3),
+        (-4, 3),
+        (-0x2000, 3),
+    ] {
+        // Nothing bounds a loaded pointer in front of its first access.
+        let code = [load(true, 3, 0), load(false, 0, 0), load(false, 0, disp)].concat();
+        let expected = Guards {
+            aperture,
+            alignment: 0,
+            inherited: 3 - aperture,
+        };
+        assert_eq!(costs(&code, false).1, expected, "{disp:x}");
+    }
+}
+
+/// How many aperture tests a unit makes in front of its first instruction.
+fn entry_guards(code: &[u8]) -> usize {
+    let unit = tier1::compile(
+        &decoded(code),
+        Some(WIDE),
+        HostFeatures::get(),
+        false,
+        0,
+        false,
+    );
+    guards(&unit.words[unit.entry / 4..unit.offsets[0]], WIDE.width).aperture
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn a_path_not_taken_cannot_cost_a_unit_its_proofs() {
+    let field = |disp| mem(&[], &[0x8b], false, 0, (3, None, disp));
+    let fields = [field(0), field(8), field(16)].concat();
+    let test = [0x85, 0xc9]; // test ecx,ecx
+    let over = [&test[..], &[0x74, fields.len() as u8], &fields].concat();
+    let exit = [&test[..], &[0x74, 0x70], &fields].concat();
+    let arm = mem(&[], &[0x8b], false, 2, (3, None, 24));
+    for (what, code, expected) in [
+        ("every run", fields.clone(), 1),
+        ("only one arm", over.clone(), 0),
+        ("behind a side exit", exit.clone(), 0),
+        ("behind a join", [&over[..], &fields].concat(), 1),
+        ("in front of a side exit", [&fields[..], &exit].concat(), 1),
+        // An access every run makes can answer for the arm as well.
+        ("one in front", [&arm[..], &over].concat(), 0),
+        ("the lowest in front", [field(0), over.clone()].concat(), 1),
+    ] {
+        assert_eq!(entry_guards(&code), expected, "{what}");
+        for (pointer, flag) in [(1 << 47, 0), (1 << 47, 1), (FAR, 1), (DATA, 1), (DATA, 0)] {
+            // A trap serves as the target of the side exit.
+            let code = [&code[..], &[0xcc].repeat(0x70)].concat();
+            compare(WINDOWS[0], &code, None, what, |e| {
+                e.state.regs[1] = flag;
+                e.state.regs[3] = pointer;
+            });
+        }
+    }
+}
+
 const WIDE: Window = Window {
     base: 0,
     width: 1 << 40,
@@ -390,12 +570,33 @@ fn common_accesses_cost_few_words() {
         (
             "fields",
             [load(0, 3, 16), load(1, 3, 20), load(2, 3, 24)].concat(),
-            &[2, 2, 2],
+            &[2, 1, 1],
         ),
         (
             "fields around a spill",
             [load(0, 3, 16), store(0, 4, 8), load(2, 3, 24)].concat(),
-            &[2, 1, 2],
+            &[2, 1, 1],
+        ),
+        (
+            "fields of a loaded pointer",
+            [
+                mem(&[], &[0x8b], true, 3, (3, None, 0)),
+                load(0, 3, 16),
+                store(0, 3, 24),
+                store(0, 3, 8),
+            ]
+            .concat(),
+            &[3, 4, 2, 2],
+        ),
+        (
+            "neighbors in a far table",
+            [
+                mem(&[], &[0x8b], true, 3, (3, None, 0)),
+                mem(&[], &[0x8b], false, 0, (3, Some((1, 2)), 0x5008)),
+                mem(&[], &[0x8b], false, 0, (3, Some((1, 2)), 0x5004)),
+            ]
+            .concat(),
+            &[3, 6, 2],
         ),
         (
             "stack table",
@@ -445,20 +646,20 @@ fn long_loop() -> Vec<u8> {
 #[test]
 fn long_loops_guard_their_streams_once() {
     let code = long_loop();
-    // Only the two fields of the pointer that each step loads need their
-    // aperture test in the loop. Four-byte stores still test alignment.
+    // Only the pointer that each step loads needs an aperture test in the
+    // loop, and its store joins that. The other stream has one alignment.
     let (sizes, found) = costs(&code, true);
     let expected = Guards {
-        aperture: 32,
-        alignment: 32,
-        inherited: 0,
+        aperture: 16,
+        alignment: 17,
+        inherited: 31,
     };
     assert_eq!(sizes.len(), 180);
     assert_eq!(found, expected);
     // At a displacement of zero the first load of the stream needs no address.
-    assert_eq!(sizes[..11], [1, 2, 2, 3, 3, 2, 2, 4, 4, 1, 4]);
+    assert_eq!(sizes[..11], [1, 2, 2, 3, 3, 2, 2, 4, 2, 1, 4]);
     for step in sizes[11..176].chunks(11) {
-        assert_eq!(step, [2, 2, 2, 4, 3, 2, 2, 4, 4, 1, 4]);
+        assert_eq!(step, [2, 1, 2, 3, 3, 2, 2, 4, 2, 1, 4]);
     }
     // The same ranges are valid for a single pass through the body.
     let (_, found) = costs(&code, false);

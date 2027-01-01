@@ -4,6 +4,7 @@ use super::{
     abi::{self, EA, FUEL, NEXT, RSP, RUN, Site, imm, r},
     address, flags,
     lower::{Lower, Window},
+    memory::Place,
     shadow, tier2,
 };
 use crate::{
@@ -309,6 +310,7 @@ fn emit_site(
         fp_discards: vec![],
         stack_offset: None,
         place: Default::default(),
+        reuse: Default::default(),
         want: flags::ALL,
         spare: 0,
         keep: None,
@@ -365,12 +367,12 @@ fn emit_site(
     let labels: Vec<_> = insns.iter().map(|_| l.a.label()).collect();
     #[cfg(test)]
     let mut offsets = Vec::new();
-    // The instruction whose own operand x6 describes, if any.
-    let mut lead = None;
     let mut skip = false;
     for (n, i) in insns.iter().enumerate() {
         #[cfg(test)]
         offsets.push(l.a.offset() / 4);
+        let before = n.checked_sub(1).map_or(0, |n| writes[n]);
+        l.reuse.advance(before, n == 0 || plan.joins[n]);
         if skip {
             skip = false;
             continue;
@@ -391,10 +393,6 @@ fn emit_site(
         }
         let sites = l.sites.len();
         let accesses = l.accesses.len();
-        if let Some(access) = l.accesses.last_mut() {
-            access.follow =
-                lead.and_then(|from| address::distance(insns, &writes, &plan.joins, from, n));
-        }
         let dynamic = matches!(i.mnemonic(), M::Call | M::Jmp) && i.op0_kind() != K::NearBranch64;
         if dynamic {
             l.elide = false;
@@ -538,7 +536,7 @@ fn emit_site(
             M::Pop | M::Ret | M::Popf | M::Popfq => {
                 let bytes = if i.mnemonic() == M::Popf { 2 } else { 8 };
                 if !l.frame(NEXT, bytes, false) {
-                    l.place.reg = RSP;
+                    l.place = Place::register(4);
                     l.memory(NEXT, bytes, false, l.elide);
                 }
                 if i.mnemonic() == M::Ret {
@@ -671,12 +669,6 @@ fn emit_site(
                 access.owed.clone_from(&demand.after);
                 access.completed = if optimize { insns.len() } else { n + 1 };
             }
-        }
-        if !l.accesses[accesses..]
-            .iter()
-            .all(super::memory::Access::passed)
-        {
-            lead = (!skip).then_some(n);
         }
         recoveries.extend((sites..l.sites.len()).map(|_| l.slow));
     }

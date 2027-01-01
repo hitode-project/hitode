@@ -383,36 +383,27 @@ pub(super) fn explicit(i: &Instruction) -> bool {
         && matches!(i.memory_size().size(), 1..=16)
 }
 
-/// How far the operand of `insns[to]` lies above that of `insns[from]`,
-/// if nothing between them changes its registers or joins the path.
-pub(super) fn distance(
-    insns: &[Instruction],
-    writes: &[u16],
-    joined: &[bool],
-    from: usize,
-    to: usize,
-) -> Option<u32> {
-    let (a, b) = (&insns[from], &insns[to]);
-    let registers = [b.memory_base(), b.memory_index()];
-    let same = explicit(a)
-        && explicit(b)
-        && !addr32(b)
-        && !matches!(b.memory_segment(), R::FS | R::GS)
-        && registers == [a.memory_base(), a.memory_index()]
-        && a.memory_index_scale() == b.memory_index_scale()
-        && a.memory_segment() == b.memory_segment();
-    if !same {
-        return None;
+/// The instructions that every run of a unit reaches unless one faults.
+/// Each takes its turn in order, so a branch hides what it can skip, and
+/// one that can leave the unit hides everything behind it.
+fn certain(insns: &[Instruction]) -> Vec<bool> {
+    let mut hidden = 0;
+    let mut reached = Vec::with_capacity(insns.len());
+    for (n, i) in insns.iter().enumerate() {
+        reached.push(n >= hidden);
+        let direct = i.op0_kind() == K::NearBranch64;
+        let to = match i.mnemonic() {
+            M::Jmp if direct => i.near_branch_target(),
+            _ if i.is_jcc_short_or_near() => i.near_branch_target(),
+            // A predicted target or return address can turn out wrong.
+            M::Jmp | M::Ret => 0,
+            M::Call if !direct => 0,
+            _ => continue,
+        };
+        let to = insns.iter().position(|j| j.ip() == to);
+        hidden = hidden.max(to.filter(|&to| to > n).unwrap_or(insns.len()));
     }
-    let moved = writes[from..to].iter().fold(0, |all, w| all | w);
-    let fixed = registers
-        .iter()
-        .all(|&reg| !reg.is_gpr() || moved & 1 << gpr(reg).index == 0);
-    if !fixed || joined[from + 1..=to].contains(&true) {
-        return None;
-    }
-    let by = (b.memory_displacement64()).wrapping_sub(a.memory_displacement64());
-    (by < 4096).then_some(by as u32)
+    reached
 }
 
 struct Operand {
@@ -424,7 +415,9 @@ struct Operand {
 
 /// Mark the operands that one guard covers and return those guards. The
 /// stack guard covers operands relative to RSP. Other guards can cover a
-/// loop or several accesses with the same base and index.
+/// loop or several accesses with the same base and index. Without a loop, a
+/// guard only tests an address that every run uses. Otherwise a pointer on
+/// the path not taken could cost the unit its proofs.
 pub(super) fn prove(
     l: &Lower<'_>,
     insns: &[Instruction],
@@ -465,9 +458,14 @@ pub(super) fn prove(
         }
     }
     operands.sort_by_key(|o| (o.sum.base, o.sum.index, o.sum.low));
+    let used = (!optimize).then(|| certain(insns));
     let mut lowest: Vec<Sum> = Vec::new();
     let mut rest = operands.as_slice();
-    while let Some(first) = rest.first() {
+    while let Some((first, others)) = rest.split_first() {
+        if used.as_ref().is_some_and(|used| !used[first.at]) {
+            rest = others;
+            continue;
+        }
         let sum = first.sum;
         let count = rest
             .iter()
@@ -475,7 +473,11 @@ pub(super) fn prove(
             .count();
         let (covered, next) = rest.split_at(count);
         if optimize || count > 1 {
-            lowest.push(sum);
+            // A base just below its fields answers for them without an add.
+            let bare = sum.index.is_none()
+                && (0..4096).contains(&sum.low)
+                && covered.iter().all(|o| o.end <= slack);
+            lowest.push(if bare { Sum { low: 0, ..sum } } else { sum });
             for o in covered {
                 proof.elide[o.at] = true;
             }

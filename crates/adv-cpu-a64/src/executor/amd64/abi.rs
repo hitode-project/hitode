@@ -16,6 +16,7 @@ use std::mem::offset_of;
 #[derive(Clone, Copy)]
 pub(super) enum Address {
     Pointer,
+    Offset(i64),
     Stack(i64),
     Indexed(Reg),
 }

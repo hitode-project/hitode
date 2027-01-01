@@ -47,6 +47,7 @@ pub(super) struct Lower<'a> {
     pub stack_offset: Option<i64>,
     /// The operand of the next access, which resets this to x12.
     pub place: super::memory::Place,
+    pub reuse: super::memory::Reuse,
     /// Flags the current instruction has to define.
     pub want: u32,
     /// Flags whose value in FLAGS no longer matters behind it.
@@ -142,34 +143,6 @@ impl Lower<'_> {
                 a::add(X, EA, EA, r(6), Lsl, 0),
             ]);
         }
-    }
-
-    /// Where the operand starts. A register that holds the whole address
-    /// serves as it is, as long as the instruction leaves it alone.
-    fn place(&self, i: &Instruction) -> super::memory::Place {
-        let mut place = super::memory::Place::default();
-        let base = i.memory_base();
-        if matches!(i.memory_segment(), R::FS | R::GS) || i.memory_index() != R::None {
-            return place;
-        }
-        if base == R::None || i.is_ip_rel_memory_operand() {
-            place.fixed = Some(i.memory_displacement64());
-        } else if i.memory_displacement64() == 0
-            && (base.is_gpr64() || self.zero_upper & (1 << gpr(base).index) != 0)
-        {
-            place.reg = abi::pinned(gpr(base).index);
-        }
-        place
-    }
-
-    /// Locate the operand for the next access without copying a register.
-    /// Use `address` where the code reads x12 itself.
-    pub fn operand(&mut self, i: &Instruction) {
-        let place = self.place(i);
-        if place.reg == EA {
-            self.address(i);
-        }
-        self.place = place;
     }
 
     pub fn proven(&self, i: &Instruction, bytes: u32) -> bool {

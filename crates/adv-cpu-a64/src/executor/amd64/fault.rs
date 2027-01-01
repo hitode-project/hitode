@@ -66,6 +66,9 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
                 }
                 Address::Indexed(index) => snapshot.gpr[BASE.number() as usize]
                     .wrapping_add(snapshot.gpr[index.number() as usize]),
+                Address::Offset(delta) => {
+                    snapshot.gpr[PTR.number() as usize].wrapping_add_signed(delta)
+                }
                 Address::Pointer => snapshot.gpr[PTR.number() as usize],
             };
             let delta = address.wrapping_sub(start as usize);
