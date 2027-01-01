@@ -44,8 +44,8 @@ type Origin = (u64, usize);
 /// after a checked rebuild, so record every placement, not just the last.
 #[derive(Default)]
 struct Chunk {
-    /// Tier 1 entry and exit addresses shared only within this chunk.
-    stubs: Option<(usize, usize)>,
+    /// Tier 1 entry, exit and memory routines shared only within this chunk.
+    stubs: Option<(usize, usize, [usize; 3])>,
     owners: Vec<Origin>,
     sites: Vec<Site>,
     // Emitted code names each kernel by address.
@@ -122,22 +122,29 @@ fn append(
     let mut index = cache.used() / CHUNK;
     let mut stubs = chunks.get(index).and_then(|chunk| chunk.stubs);
     if let Some(bind) = &unit.stubs {
-        let (enter, leave) = if let Some(pair) = stubs {
-            pair
+        let (enter, leave, memory) = if let Some(shared) = stubs {
+            shared
         } else {
             // A promoted region can precede the first Tier 1 root. Reserve
             // both pieces together even if that moves us to the next chunk.
-            let (words, exit) = abi::stubs(bind.guest);
+            let (words, exit, memory) = abi::stubs(bind.guest);
             let total = bytes + words.len() * 4;
             if !cache.ensure_in_domain(total, CHUNK) {
                 return Err(total);
             }
             index = cache.used() / CHUNK;
             let enter = cache.append(&words).expect("reserved Tier 1 stubs");
-            stubs = Some((enter, enter + exit));
-            (enter, enter + exit)
+            let shared = (enter, enter + exit, memory.map(|at| enter + at));
+            stubs = Some(shared);
+            shared
         };
         let root = cache.next();
+        if let Some(start) = bind.memory {
+            for (i, target) in memory.into_iter().enumerate() {
+                let at = start + i * 4;
+                unit.words[at / 4] = a::b((target as isize - (root + at) as isize) as i32);
+            }
+        }
         let call = unit.entry - 4;
         unit.words[call / 4] = a::bl((enter as isize - (root + call) as isize) as i32);
         unit.words[bind.exit / 4] = a::b((leave as isize - (root + bind.exit) as isize) as i32);

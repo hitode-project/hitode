@@ -25,7 +25,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Room for a chunk's shared entry and exit and for a kernel's backedge.
+/// Room for a chunk's shared routines and for a kernel's backedge.
 const SLACK: usize = 4096;
 
 /// RIP, ticket, counter and decoded instructions.

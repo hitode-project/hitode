@@ -31,6 +31,7 @@ pub(super) struct Link {
 pub(super) struct Stubs {
     pub guest: u64,
     pub exit: usize,
+    pub memory: Option<usize>,
 }
 
 pub(super) struct Unit {
@@ -391,9 +392,6 @@ fn emit_site(
         l.slow = l.a.label();
         let counted = if n == 0 { abi::COUNTED } else { 0 };
         let demand = &plan.ops[n];
-        if flags::may_stop(i) {
-            stops.push((l.slow, l.rip, abi::REPLAY | counted, &demand.before, n + 1));
-        }
         let sites = l.sites.len();
         let accesses = l.accesses.len();
         let dynamic = matches!(i.mnemonic(), M::Call | M::Jmp) && i.op0_kind() != K::NearBranch64;
@@ -648,14 +646,17 @@ fn emit_site(
             M::Ldmxcsr | M::Stmxcsr => l.mxcsr(i),
             _ if adv_cpu_core::amd64::SimdValue::decode(i).is_some() => {
                 let exact = l.a.label();
-                stops.push((
-                    exact,
-                    l.rip,
-                    abi::SIMD_VALUE | counted,
-                    &demand.before,
-                    n + 1,
-                ));
+                let discards = l.fp_discards.len();
                 l.simd(i, exact);
+                if l.fp_discards.len() != discards || l.a.refers(exact) {
+                    stops.push((
+                        exact,
+                        l.rip,
+                        abi::SIMD_VALUE | counted,
+                        &demand.before,
+                        n + 1,
+                    ));
+                }
             }
             _ if adv_cpu_core::amd64::LegacyValue::supports(i) => {
                 let exact = l.a.label();
@@ -663,6 +664,11 @@ fn emit_site(
                 l.a.b(exact);
             }
             _ => l.scalar(i),
+        }
+        if flags::may_stop(i)
+            && (sites != l.sites.len() || accesses != l.accesses.len() || l.a.refers(l.slow))
+        {
+            stops.push((l.slow, l.rip, abi::REPLAY | counted, &demand.before, n + 1));
         }
         if i.has_lock_prefix() || i.mnemonic() == M::Xchg && i.op0_kind() == K::Memory {
             l.accesses.last_mut().unwrap().locked = true;
@@ -798,7 +804,7 @@ fn emit_site(
         l.a.emit(a::msr_fpsr(r(5)));
         l.a.b(exact);
     }
-    l.cold_memory(insns, exit);
+    let memory = l.cold_memory(insns, exit, !optimize);
     for (site, label) in l.sites.iter_mut().zip(recoveries) {
         site.resume = l.a.position(site.checked.unwrap_or(label))
     }
@@ -813,7 +819,11 @@ fn emit_site(
     } else {
         let exit = l.a.offset();
         l.a.emit(a::b(0));
-        Some(Stubs { guest, exit })
+        Some(Stubs {
+            guest,
+            exit,
+            memory,
+        })
     };
     // Long loops can put a checked store more than 32 KiB from its
     // continuation. Rebuild the offsets and recovery sites together.

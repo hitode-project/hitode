@@ -50,11 +50,11 @@ fn tier1_linked_path_word_budgets() {
 
 // spec: A64-AMD64-1, A64-CTL-1
 #[test]
-fn first_root_reserves_both_stubs_in_its_chunk() {
+fn first_root_reserves_shared_stubs_in_its_chunk() {
     let mut cache = CodeCache::new(2 * CHUNK).unwrap();
     let mut chunks = Vec::new();
     let mut unit = tier1::compile(
-        &[decode(&[0xeb, 0], 4096)],
+        &[decode(&[0x8b, 0x01], 4096)], // mov eax,[rcx]
         None,
         HostFeatures::EMPTY,
         false,
@@ -69,7 +69,7 @@ fn first_root_reserves_both_stubs_in_its_chunk() {
     let second = append(&mut cache, &mut chunks, &soft, &mut unit).unwrap();
     assert_eq!(second, first + bytes);
     assert_eq!(chunks[0].stubs, None);
-    let (enter, leave) = chunks[1].stubs.unwrap();
+    let (enter, leave, memory) = chunks[1].stubs.unwrap();
     assert_eq!(enter, cache.base() + CHUNK);
     assert!(enter < leave && leave < first);
     for root in [first, second] {
@@ -77,6 +77,12 @@ fn first_root_reserves_both_stubs_in_its_chunk() {
         let exit = root + unit.stubs.as_ref().unwrap().exit;
         assert_eq!(cache.word(call), a::bl(-((call - enter) as i32)));
         assert_eq!(cache.word(exit), a::b(-((exit - leave) as i32)));
+        let start = root + unit.stubs.as_ref().unwrap().memory.unwrap();
+        for (i, target) in memory.into_iter().enumerate() {
+            assert!(leave < target && target < first);
+            let at = start + i * 4;
+            assert_eq!(cache.word(at), a::b(-((at - target) as i32)));
+        }
     }
 }
 

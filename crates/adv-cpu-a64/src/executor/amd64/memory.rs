@@ -667,29 +667,7 @@ impl Lower<'_> {
     }
 
     pub fn sparse_pointer(&mut self, write: bool, miss: Label) {
-        let a = &mut self.a;
-        a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
-        if write {
-            const WRITE: usize = offset_of!(NativeTlb, write);
-            const { assert!(WRITE.is_multiple_of(4096)) };
-            a.emit(a::add_imm(X, PTR, PTR, (WRITE >> 12) as u32, true));
-        }
-        let hit = a.label();
-        a.emit_all(&[
-            a::ubfx(X, r(6), EA, 12, TLB_BITS),
-            a::add(X, PTR, PTR, r(6), Lsl, 5),
-            a::ldr(X, r(6), PTR, 0),
-            a::cmp(X, r(6), EA, Lsr, 12),
-        ]);
-        a.b_cond(Cond::Eq, hit);
-        a.emit_all(&[
-            a::add_imm(X, PTR, PTR, 16, false),
-            a::ldr(X, r(6), PTR, 0),
-            a::cmp(X, r(6), EA, Lsr, 12),
-        ]);
-        a.b_cond(Cond::Ne, miss);
-        a.bind(hit);
-        a.emit_all(&[a::ldr(X, PTR, PTR, 8), a::add(X, PTR, PTR, EA, Lsl, 0)]);
+        sparse_pointer(&mut self.a, write, miss);
     }
 
     /// Return to the main path with what later accesses expect in the scratch
@@ -718,11 +696,16 @@ impl Lower<'_> {
         self.a.b(done);
     }
 
-    pub fn cold_memory(&mut self, insns: &[Instruction], exit: Label) {
+    pub fn cold_memory(
+        &mut self,
+        insns: &[Instruction],
+        exit: Label,
+        shared: bool,
+    ) -> Option<usize> {
         if self.accesses.is_empty() {
-            return;
+            return None;
         }
-        let call = self.a.label();
+        let calls = [self.a.label(), self.a.label(), self.a.label()];
         let ops = std::mem::take(&mut self.accesses);
         for op in &ops {
             let (word, done) = op.pair.unwrap_or((op.word, op.done));
@@ -751,7 +734,15 @@ impl Lower<'_> {
                 }
                 self.a.b(op.direct);
             }
+            if shared {
+                if !recheck {
+                    self.a.bind(op.triage);
+                }
+                // Only promoted loops can execute on a worker without an owner.
+                self.a.bind(op.lookup);
+            }
             self.a.bind(op.soft);
+
             if let Address::Stack(d) = op.address {
                 self.a.emit(a::sub(X, EA, STACK, BASE, Lsl, 0));
                 imm(&mut self.a, r(6), d as u64);
@@ -759,28 +750,40 @@ impl Lower<'_> {
             } else {
                 self.locate(EA, op.place);
             }
-            let a = &mut self.a;
-            // A patched direct site may later run under a private lease.
-            // Workers have no memory owner and the grant proves this
-            // original aperture access is open, even on a cold TLB.
-            let hit = a.label();
-            a.emit(a::ldr(X, r(6), RUN, offset_of!(Runtime, memory) as u32));
-            a.cbz(X, true, r(6), hit);
-            a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
-            a.emit(word);
-            self.resume(op, tested, done);
-            if !recheck {
-                self.a.bind(op.triage);
+            if !shared {
+                let a = &mut self.a;
+                // A patched direct site may later run under a private lease.
+                // Workers have no memory owner and the grant proves this
+                // original aperture access is open, even on a cold TLB.
+                let hit = a.label();
+                a.emit(a::ldr(X, r(6), RUN, offset_of!(Runtime, memory) as u32));
+                a.cbz(X, true, r(6), hit);
+                a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
+                a.emit(word);
+                self.resume(op, tested, done);
+                if !recheck {
+                    self.a.bind(op.triage);
+                }
+                self.a.bind(op.lookup);
+                self.locate(EA, op.place);
+                self.a.bind(hit);
             }
-            self.a.bind(op.lookup);
-            self.locate(EA, op.place);
-            self.a.bind(hit);
             if op.pair.is_none() {
                 self.crossing(EA, op.bytes, op.checked);
             }
             // Keep sparse locked stores on the owner's word-atomic path.
             if !op.locked {
-                self.sparse_pointer(op.write, op.checked);
+                if shared {
+                    // x30 holds the stack base. The lookup returns Z on a hit.
+                    self.a
+                        .emit(a::stp(X, Index::Pre, STACK, Reg::ZR, Reg::ZR, -16));
+                    self.a.bl(calls[usize::from(op.write)]);
+                    self.a
+                        .emit(a::ldp(X, Index::Post, STACK, Reg::ZR, Reg::ZR, 16));
+                    self.a.b_cond(Cond::Ne, op.checked);
+                } else {
+                    self.sparse_pointer(op.write, op.checked);
+                }
                 self.a.emit(word);
                 self.resume(op, tested, done);
             }
@@ -805,7 +808,7 @@ impl Lower<'_> {
                     | if op.locked { 128 } else { 0 },
             );
             a.emit(a::stp(X, Index::Pre, STACK, Reg::ZR, Reg::ZR, -16));
-            a.bl(call);
+            a.bl(calls[2]);
             a.emit(a::ldp(X, Index::Post, STACK, Reg::ZR, Reg::ZR, 16));
             if op.restore_flags {
                 let accepted = a.label();
@@ -841,9 +844,60 @@ impl Lower<'_> {
                 self.restore(op, op.done);
             }
         }
-        self.a.bind(call);
-        checked_call(&mut self.a);
+        if shared {
+            let start = self.a.offset();
+            for label in calls {
+                self.a.bind(label);
+                self.a.emit(a::b(0));
+            }
+            Some(start)
+        } else {
+            self.a.bind(calls[2]);
+            checked_call(&mut self.a);
+            None
+        }
     }
+}
+
+/// The two lookup routines return with the final tag comparison in NZCV.
+/// LDR, ADD and RET keep it, including on the second way.
+pub(super) fn stubs(a: &mut Asm) -> [usize; 3] {
+    let [read, write] = [false, true].map(|write| {
+        let at = a.offset();
+        let done = a.label();
+        sparse_pointer(a, write, done);
+        a.bind(done);
+        a.emit(a::ret(Reg::LR));
+        at
+    });
+    let checked = a.offset();
+    checked_call(a);
+    [read, write, checked]
+}
+
+fn sparse_pointer(a: &mut Asm, write: bool, miss: Label) {
+    a.emit(a::ldr(X, PTR, RUN, offset_of!(Runtime, tlb) as u32));
+    if write {
+        const WRITE: usize = offset_of!(NativeTlb, write);
+        const { assert!(WRITE.is_multiple_of(4096)) };
+        a.emit(a::add_imm(X, PTR, PTR, (WRITE >> 12) as u32, true));
+    }
+    let hit = a.label();
+    a.emit_all(&[
+        a::ubfx(X, r(6), EA, 12, TLB_BITS),
+        a::add(X, PTR, PTR, r(6), Lsl, 5),
+        a::ldr(X, r(6), PTR, 0),
+        a::cmp(X, r(6), EA, Lsr, 12),
+    ]);
+    a.b_cond(Cond::Eq, hit);
+    a.emit_all(&[
+        a::add_imm(X, PTR, PTR, 16, false),
+        a::ldr(X, r(6), PTR, 0),
+        a::cmp(X, r(6), EA, Lsr, 12),
+    ]);
+    a.b_cond(Cond::Ne, miss);
+    a.bind(hit);
+    a.emit_all(&[a::ldr(X, PTR, PTR, 8), a::add(X, PTR, PTR, EA, Lsl, 0)]);
 }
 
 /// Turn an access to one register at `[PTR]` into `[PTR, #by]`.

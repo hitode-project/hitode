@@ -262,7 +262,7 @@ fn enter_body(a: &mut Asm, guest: u64) {
 }
 
 /// The BL in the owner entry returns directly to the linked entry.
-pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize) {
+pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize, [usize; 3]) {
     let mut a = Asm::new();
     enter_body(&mut a, guest);
     a.emit(a::ret(Reg::LR));
@@ -275,7 +275,8 @@ pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize) {
     ));
     super::fp::restore(&mut a);
     leave(&mut a);
-    (a.finish(), exit)
+    let memory = super::memory::stubs(&mut a);
+    (a.finish(), exit, memory)
 }
 
 /// Call `f(state, runtime, fuel, argument) -> remaining fuel` between two
