@@ -498,10 +498,16 @@ pub struct GuestAddressSpace {
     pub lease_page_checks: usize,
 }
 
-/// Unified Unix adaptive aperture probe ladder (32 GiB down to 256 MiB).
-/// Only committed pages consume backing storage.
+/// A reservation costs address space in each guest process. Try up to
+/// 128 GiB on mobile and 1 TiB elsewhere. The kernel decides which
+/// contiguous anonymous view fits, including on extended-address iOS.
 #[cfg(unix)]
-const ADAPTIVE_APERTURE_WIDTHS: &[u32] = &[35, 34, 33, 32, 31, 30, 28];
+const APERTURE_BITS: std::ops::RangeInclusive<u32> =
+    28..=if cfg!(any(target_os = "ios", target_os = "android")) {
+        37
+    } else {
+        40
+    };
 
 fn slot(address: u64) -> usize {
     (address & CHUNK_MASK) as usize / PAGE_SIZE
@@ -548,12 +554,12 @@ impl GuestAddressSpace {
     }
 
     /// Prefer a zero-based direct view large enough for Win64 images.
-    /// Only commits need backing, so all Unix hosts share the same probe ladder.
+    /// Only committed pages count toward the backing budget.
     #[cfg(unix)]
     pub fn with_adaptive_aperture(max_pages: usize) -> Result<Self, MemoryError> {
-        ADAPTIVE_APERTURE_WIDTHS
-            .iter()
-            .filter_map(|&bits| 1usize.checked_shl(bits))
+        APERTURE_BITS
+            .rev()
+            .filter_map(|bits| 1usize.checked_shl(bits))
             .find_map(|width| Self::with_aperture(max_pages, GuestVa(0), width).ok())
             .ok_or(MemoryError::HostMapping)
     }
@@ -2725,21 +2731,21 @@ mod tests {
     // spec: A64-AMD64-2
     #[cfg(unix)]
     #[test]
-    fn adaptive_aperture_uses_unified_32_gib_probe_ladder() {
-        assert_eq!(ADAPTIVE_APERTURE_WIDTHS[0], 35);
-        assert!(
-            ADAPTIVE_APERTURE_WIDTHS
-                .windows(2)
-                .all(|pair| pair[0] > pair[1])
-        );
-        let space = GuestAddressSpace::with_adaptive_aperture(16).unwrap();
-        let aperture = space.aperture().expect("adaptive aperture reserved");
+    fn adaptive_aperture_maps_its_high_end_on_demand() {
+        let host = crate::virtual_memory::host_page_size().unwrap();
+        let mut space = GuestAddressSpace::with_adaptive_aperture(host / PAGE_SIZE).unwrap();
+        let aperture = space.aperture().unwrap();
         assert_eq!(aperture.guest_base(), GuestVa(0));
-        assert!(
-            ADAPTIVE_APERTURE_WIDTHS
-                .iter()
-                .filter_map(|&bits| 1usize.checked_shl(bits))
-                .any(|width| width == aperture.width())
-        );
+        assert!(aperture.width().is_power_of_two());
+        assert!(APERTURE_BITS.contains(&aperture.width().trailing_zeros()));
+        assert!(aperture.chunks.is_empty());
+        let end = aperture.width() as u64;
+        space
+            .map_zeroed(end - host as u64, host as u64, RW)
+            .unwrap();
+        let grant = [(end - 1..end, Access::Write)];
+        assert!(space.direct_lease(&grant).is_some());
+        assert_eq!(space.map_zeroed(0, PAGE, RW), Err(MemoryError::PageLimit));
+        assert_eq!(space.aperture().unwrap().chunks.len(), 1);
     }
 }
