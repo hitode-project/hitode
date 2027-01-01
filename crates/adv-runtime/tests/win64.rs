@@ -3640,9 +3640,18 @@ mod launch {
         call!("vkCmdBindVertexBuffers", &[h + 80, 0, 1, h + 144, p], &[0]);
         call!("vkCmdBeginRenderingKHR", &[h + 80, p + 928], &[0]);
         call!("vkCmdBindPipeline", &[h + 80, 0, h + 72], &[0, 2]);
+        // Populate upper 32 bits of 32-bit register and stack arguments with
+        // non-zero junk, as Win64 callers are allowed to do.
         call!(
             "vkCmdPushConstants",
-            &[h + 80, p + 504, 16, 0, 16, p + 1600],
+            &[
+                h + 80,
+                p + 504,
+                0xdead_beef_0000_0010,
+                0xdead_beef_0000_0000,
+                0xdead_beef_0000_0010,
+                p + 1600,
+            ],
             &[0, 1]
         );
         call!("vkCmdDraw", &[h + 80, 3, 1, 0, 0], &[0]);

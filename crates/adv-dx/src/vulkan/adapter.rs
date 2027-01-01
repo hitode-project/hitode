@@ -328,8 +328,8 @@ pub(super) fn query(c: &Caps, api: Api, m: &mut SparseMemory, a: [u64; 10]) -> V
             )?;
             put(m, p + 24, c.limits.max_buffer_size)?;
         }
-        GetPhysicalDeviceWin32PresentationSupportKHR => return Ok(u64::from(y == 0)),
-        GetPhysicalDeviceSurfaceSupportKHR => put(m, w, u32::from(y == 0))?,
+        GetPhysicalDeviceWin32PresentationSupportKHR => return Ok(u64::from(y as u32 == 0)),
+        GetPhysicalDeviceSurfaceSupportKHR => put(m, w, u32::from(y as u32 == 0))?,
         GetPhysicalDeviceSurfaceFormatsKHR => {
             return enumerate(m, z, w, &[[44u32, 0], [50, 0], [37, 0], [43, 0]]);
         }

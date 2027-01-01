@@ -89,6 +89,21 @@ pub(super) struct Queries {
     set: Arc<adv_gpu::queue::QuerySet>,
     written: Vec<bool>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindPoint {
+    Graphics,
+    Compute,
+}
+impl BindPoint {
+    fn from_vk(value: u32) -> Vk<Self> {
+        match value {
+            0 => Ok(Self::Graphics),
+            1 => Ok(Self::Compute),
+            _ => Err(Error::Status(-8)),
+        }
+    }
+}
+
 enum Cmd {
     Execute(u64),
     Timestamp(u64, u32),
@@ -96,12 +111,12 @@ enum Cmd {
     Transfer(Box<Transfer>),
     Begin(Rect, Vec<ImageView>, Option<ImageView>),
     End,
-    Pipeline(u64),
+    Pipeline(BindPoint, u64),
     Viewport([f32; 6]),
     Scissor(Rect),
     Index(BufferWindow, IndexFormat),
     Vertex(u32, gpu::BufferRange),
-    Sets(u32, Vec<u64>, Vec<u32>),
+    Sets(BindPoint, u32, Vec<u64>, Vec<u32>),
     Push(u32, Vec<u8>),
     Draw(DrawArguments, bool),
     Dispatch([u32; 3]),
@@ -125,15 +140,37 @@ fn clear(m: &SparseMemory, p: u64) -> Vk<[f64; 4]> {
     Ok(v.map(f64::from))
 }
 fn region(image: &adv_gpu::Image, m: &SparseMemory, p: u64, extent: u64) -> Vk<ImageRegion> {
+    let mip = word(m, p + 4)?;
+    let layer = word(m, p + 8)?;
+    let layer_count = word(m, p + 12)?;
+    let depth = word(m, extent + 8)?;
+    let desc = image.desc();
+    let depth_or_layers = if desc.dimension == adv_gpu::resource::Dimension::D3 {
+        depth
+    } else {
+        let count = if layer_count == u32::MAX {
+            desc.size.depth_or_layers.saturating_sub(layer)
+        } else {
+            layer_count
+        };
+        if count == 0
+            || layer
+                .checked_add(count)
+                .is_none_or(|end| end > desc.size.depth_or_layers)
+        {
+            return Err(Error::Status(-8));
+        }
+        count
+    };
     Ok(ImageRegion {
         image: image.clone(),
-        mip: word(m, p + 4)?,
-        layer: word(m, p + 8)?,
+        mip,
+        layer,
         origin: (word(m, p + 16)?, word(m, p + 20)?, word(m, p + 24)?),
         extent: Extent {
             width: word(m, extent)?,
             height: word(m, extent + 4)?,
-            depth_or_layers: word(m, extent + 8)?,
+            depth_or_layers,
         },
     })
 }
@@ -236,11 +273,11 @@ impl State {
             }
             ResetQueryPool | ResetQueryPoolEXT => {
                 let pool = self.queries.get_mut(&p).ok_or(Error::Status(-4))?;
-                pool.written[q as usize..][..out as usize].fill(false);
+                pool.written[q as u32 as usize..][..out as u32 as usize].fill(false);
             }
             GetQueryPoolResults => {
                 let pool = &self.queries[&p];
-                let flags = a[7];
+                let flags = a[7] as u32;
                 let count = out as u32;
                 let first = q as u32;
                 let size = if flags & 1 != 0 { 8 } else { 4 };
@@ -338,6 +375,7 @@ impl State {
             }
             WaitForFences => {
                 let ids = handles(m, q, p as u32)?;
+                let wait_all = out as u32 != 0;
                 let start = Instant::now();
                 let timeout = Duration::from_nanos(t);
                 loop {
@@ -351,7 +389,7 @@ impl State {
                             pending = Some(id);
                         }
                     }
-                    if count == ids.len() || (out == 0 && count != 0) {
+                    if count == ids.len() || (!wait_all && count != 0) {
                         return Ok(0);
                     }
                     let remaining = timeout.saturating_sub(start.elapsed());
@@ -367,7 +405,7 @@ impl State {
                     };
                     // Let other guest threads run during longer waits. A wait
                     // for any of several fences also checks the other tokens.
-                    let slice = if out == 0 && ids.len() > 1 {
+                    let slice = if !wait_all && ids.len() > 1 {
                         Duration::from_micros(50)
                     } else {
                         Duration::from_millis(1)
@@ -511,11 +549,62 @@ impl State {
                         }
                         return Ok(0);
                     }
-                    CmdClearColorImage => Cmd::Transfer(Box::new(Transfer::ClearColor {
-                        view: r.images[&p].view().clone(),
-                        value: clear(m, out)?,
-                        area: None,
-                    })),
+                    CmdClearColorImage => {
+                        let image = r.images.get(&p).ok_or(Error::Status(-4))?;
+                        let desc = image.desc();
+                        let value = clear(m, out)?;
+                        for i in 0..t as u32 {
+                            let at = u + 20 * u64::from(i);
+                            let base_mip = word(m, at + 4)?;
+                            let level_count = word(m, at + 8)?;
+                            let base_layer = word(m, at + 12)?;
+                            let layer_count = word(m, at + 16)?;
+                            let mip_end = if level_count == u32::MAX {
+                                desc.mips
+                            } else {
+                                base_mip.checked_add(level_count).ok_or(Error::Status(-8))?
+                            };
+                            let layer_end = if layer_count == u32::MAX {
+                                desc.size.depth_or_layers
+                            } else {
+                                base_layer
+                                    .checked_add(layer_count)
+                                    .ok_or(Error::Status(-8))?
+                            };
+                            if base_mip > mip_end
+                                || mip_end > desc.mips
+                                || base_layer > layer_end
+                                || layer_end > desc.size.depth_or_layers
+                            {
+                                return Err(Error::Status(-8));
+                            }
+                            for mip in base_mip..mip_end {
+                                for layer in base_layer..layer_end {
+                                    let view = if desc.mips == 1
+                                        && desc.size.depth_or_layers == 1
+                                        && mip == 0
+                                        && layer == 0
+                                    {
+                                        image.view().clone()
+                                    } else {
+                                        image.create_view(&adv_gpu::resource::ViewDesc {
+                                            format: None,
+                                            dimension: None,
+                                            mips: mip..mip + 1,
+                                            layers: layer..layer + 1,
+                                            plane: 0,
+                                        })?
+                                    };
+                                    list.push(Cmd::Transfer(Box::new(Transfer::ClearColor {
+                                        view,
+                                        value,
+                                        area: None,
+                                    })));
+                                }
+                            }
+                        }
+                        return Ok(0);
+                    }
                     CmdBeginRenderPass | CmdBeginRenderPass2 | CmdBeginRenderPass2KHR => {
                         let pass = &self.passes[&wide(m, p + 16)?];
                         let views = &self.framebuffers[&wide(m, p + 24)?];
@@ -584,10 +673,10 @@ impl State {
                     | CmdEndRendering | CmdEndRenderingKHR => Cmd::End,
                     CmdSetViewport => Cmd::Viewport(viewport(m, out)?),
                     CmdSetScissor => Cmd::Scissor(rect(m, out)?),
-                    CmdBindPipeline => Cmd::Pipeline(q),
+                    CmdBindPipeline => Cmd::Pipeline(BindPoint::from_vk(p as u32)?, q),
                     CmdBindIndexBuffer => Cmd::Index(
                         r.range(p, q, u64::MAX)?.into(),
-                        if out == 0 {
+                        if out as u32 == 0 {
                             IndexFormat::U16
                         } else {
                             IndexFormat::U32
@@ -604,18 +693,20 @@ impl State {
                         return Ok(0);
                     }
                     CmdBindDescriptorSets => {
+                        let point = BindPoint::from_vk(p as u32)?;
                         let offsets = (0..v as u32)
                             .map(|i| word(m, a[7] + 4 * u64::from(i)))
                             .collect::<Vk<Vec<_>>>()?;
-                        Cmd::Sets(out as u32, handles(m, u, t as u32)?, offsets)
+                        Cmd::Sets(point, out as u32, handles(m, u, t as u32)?, offsets)
                     }
                     CmdPushConstants => {
-                        if out > 128 || t > 128 - out {
+                        let (offset, size) = (out as u32, t as u32);
+                        if offset > 128 || size > 128 - offset {
                             return Err(Error::Status(-8));
                         }
-                        let mut bytes = vec![0; t as usize];
+                        let mut bytes = vec![0; size as usize];
                         m.read(u, &mut bytes)?;
-                        Cmd::Push(out as u32, bytes)
+                        Cmd::Push(offset, bytes)
                     }
                     CmdDraw | CmdDrawIndexed => {
                         let indexed = api == CmdDrawIndexed;
@@ -650,13 +741,15 @@ impl List {
         r: &resources::Resources,
         queries: &mut Map<u64, Queries>,
     ) -> Vk {
-        let mut pipeline = None;
+        let mut graphics_pipeline = None;
+        let mut compute_pipeline = None;
         let mut target = None;
         let mut vp = None;
         let mut clip = None;
         let mut index = None;
         let mut push = [0u8; 128];
-        let mut slots = SlotBindings::default();
+        let mut graphics_slots = SlotBindings::default();
+        let mut compute_slots = SlotBindings::default();
         // Secondary command buffers inherit the active render pass. Replay their
         // recorded commands in place without copying resources or guest data.
         for cmd in self.commands.iter().flat_map(|cmd| match cmd {
@@ -680,11 +773,14 @@ impl List {
                 Cmd::Transfer(copy) => gpu.transfer((**copy).clone())?,
                 Cmd::Begin(area, colors, depth) => target = Some((*area, colors, depth)),
                 Cmd::End => target = None,
-                Cmd::Pipeline(id) => pipeline = pipelines.get(id),
+                Cmd::Pipeline(point, id) => match point {
+                    BindPoint::Graphics => graphics_pipeline = pipelines.get(id),
+                    BindPoint::Compute => compute_pipeline = pipelines.get(id),
+                },
                 Cmd::Viewport(v) => vp = Some(*v),
                 Cmd::Scissor(s) => clip = Some(*s),
                 Cmd::Index(b, f) => index = Some((b.clone(), *f)),
-                Cmd::Vertex(binding, b) => slots.storage.set(
+                Cmd::Vertex(binding, b) => graphics_slots.storage.set(
                     (STREAM | binding) as usize,
                     StorageBinding::Buffer(b.clone()),
                 ),
@@ -695,12 +791,15 @@ impl List {
                         out.copy_from_slice(&push);
                         Ok::<_, gpu::Error>(())
                     })?;
-                    slots.storage.set(
-                        PUSH as usize,
-                        StorageBinding::Window(BufferWindow::Uniform(window)),
-                    );
+                    let binding = StorageBinding::Window(BufferWindow::Uniform(window));
+                    graphics_slots.storage.set(PUSH as usize, binding.clone());
+                    compute_slots.storage.set(PUSH as usize, binding);
                 }
-                Cmd::Sets(first, ids, offsets) => {
+                Cmd::Sets(point, first, ids, offsets) => {
+                    let slots = match point {
+                        BindPoint::Graphics => &mut graphics_slots,
+                        BindPoint::Compute => &mut compute_slots,
+                    };
                     let mut dynamic = offsets.iter();
                     for (i, id) in ids.iter().enumerate() {
                         let set = &sets[id];
@@ -743,13 +842,17 @@ impl List {
                     }
                 }
                 Cmd::Dispatch(groups) => {
-                    let Some(Pipeline::Compute(dispatch)) = pipeline else {
+                    let Some(Pipeline::Compute(dispatch)) = compute_pipeline else {
                         return Err(Error::Status(-4));
                     };
-                    gpu.dispatch(dispatch, &slots, gpu::DispatchArguments::Direct(*groups))?;
+                    gpu.dispatch(
+                        dispatch,
+                        &compute_slots,
+                        gpu::DispatchArguments::Direct(*groups),
+                    )?;
                 }
                 Cmd::Draw(arguments, indexed) => {
-                    let Some(Pipeline::Graphics(g)) = pipeline else {
+                    let Some(Pipeline::Graphics(g)) = graphics_pipeline else {
                         return Err(Error::Status(-4));
                     };
                     let (area, colors, depth) = target.ok_or(Error::Status(-4))?;
@@ -811,8 +914,8 @@ impl List {
                             occlusion: None,
                             predicate: None,
                         },
-                        &slots,
-                        &slots,
+                        &graphics_slots,
+                        &graphics_slots,
                     )?;
                 }
             }

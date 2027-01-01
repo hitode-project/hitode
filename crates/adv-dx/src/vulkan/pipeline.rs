@@ -105,7 +105,11 @@ pub(super) fn register(set: u32, binding: u32, element: u32) -> u32 {
 fn parse(code: &[u32]) -> Vk<Shader> {
     // SPIR-V has a downward framebuffer Y axis and a 0..1 depth interval.
     // Naga changes only Y on import. The backend performs its normal lowering.
-    let mut module = spirv::import(code)?;
+    let module = spirv::import(code)?;
+    lower_module(module, xxh3_64(bytemuck::cast_slice(code)))
+}
+
+pub(super) fn lower_module(mut module: naga::Module, hash: u64) -> Vk<Shader> {
     packed::lower(&mut module);
     for (_, v) in module.global_variables.iter_mut() {
         // Vulkan permits tightly packed arrays in push constants and in
@@ -142,7 +146,7 @@ fn parse(code: &[u32]) -> Vk<Shader> {
     }
     split_arrays(&mut module)?;
     Ok(Shader {
-        hash: xxh3_64(bytemuck::cast_slice(code)),
+        hash,
         variants: Map::default(),
         module,
     })

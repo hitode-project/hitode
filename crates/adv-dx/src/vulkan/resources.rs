@@ -122,7 +122,8 @@ fn image_bytes(d: &ImageDesc) -> u64 {
     }
     size * u64::from(d.size.depth_or_layers) * u64::from(texel(d.format))
 }
-fn image_desc(m: &SparseMemory, p: u64, swap: bool, dim: u32) -> Vk<ImageDesc> {
+fn image_desc(m: &SparseMemory, p: u64, swap: bool, caps: &adv_gpu::Caps) -> Vk<ImageDesc> {
+    let dim = caps.limits.max_image_2d;
     let (fmt, at, layers, mips, flags) = if swap {
         (word(m, p + 36)?, p + 44, 1, 1, word(m, p + 56)?)
     } else {
@@ -153,7 +154,12 @@ fn image_desc(m: &SparseMemory, p: u64, swap: bool, dim: u32) -> Vk<ImageDesc> {
     if flags & 8 != 0 {
         usage |= Usage::STORAGE;
     }
-    if flags & 16 != 0 || swap {
+    if flags & 16 != 0
+        || swap
+        || (flags & 2 != 0
+            && flags & 32 == 0
+            && caps.format(format).contains(adv_gpu::FormatCaps::COLOR))
+    {
         usage |= Usage::COLOR;
     }
     if flags & 32 != 0 {
@@ -252,7 +258,7 @@ impl State {
                     m,
                     p,
                     false,
-                    self.gpu.device().caps().limits.max_image_2d,
+                    self.gpu.device().caps(),
                 )?)?;
                 let id = self.id();
                 self.resources.images.insert(id, native);
@@ -282,12 +288,7 @@ impl State {
                         (wide(m, id + 24)?, 3u32)
                     }
                     GetDeviceImageMemoryRequirements | GetDeviceImageMemoryRequirementsKHR => (
-                        image_bytes(&image_desc(
-                            m,
-                            id,
-                            false,
-                            self.gpu.device().caps().limits.max_image_2d,
-                        )?),
+                        image_bytes(&image_desc(m, id, false, self.gpu.device().caps())?),
                         1,
                     ),
                     GetBufferMemoryRequirements
@@ -422,7 +423,7 @@ impl State {
                     return Err(Error::Status(-3));
                 }
                 let hwnd = self.surfaces[&wide(m, p + 24)?];
-                let desc = image_desc(m, p, true, self.gpu.device().caps().limits.max_image_2d)?;
+                let desc = image_desc(m, p, true, self.gpu.device().caps())?;
                 let store = ext.get_mut::<SurfaceStore>();
                 let mut images = Vec::new();
                 let mut surfaces = Vec::new();
