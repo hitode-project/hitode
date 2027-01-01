@@ -945,6 +945,39 @@ mod active_tests {
         );
     }
 
+    // spec: AND-APP-21, PROC-MACH-1
+    #[test]
+    fn observer_follows_owner_work_and_idle_across_processes() {
+        let mut parent = machine();
+        let mut child = machine();
+        let (send, recv) = std::sync::mpsc::channel();
+        parent
+            .sys
+            .set_frame_observer(Some(Arc::new(move |work| send.send(work).unwrap())));
+        child.inherit_policy(&parent);
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(parent.sys.current_frame_active_ns(start), 0);
+        parent.sys.frame_observer.as_ref().unwrap().frame(start);
+        assert_eq!(recv.try_recv().unwrap().interval_ns, 0);
+        parent.sys.computed_on_owner(Duration::from_millis(5));
+        assert_eq!(parent.sys.current_frame_active_ns(at(40)), 40_000_000);
+        // The child was selected when the owner slept. The shell subsequently
+        // samples the foreground parent, then the child presents its first frame.
+        child.sys.host_idle(Duration::from_millis(200), false);
+        assert_eq!(parent.sys.current_frame_active_ns(at(240)), 40_000_000);
+        child.sys.frame_observer.as_ref().unwrap().frame(at(245));
+        assert_eq!(
+            recv.try_recv().unwrap(),
+            FrameWork {
+                active_ns: 45_000_000,
+                interval_ns: 245_000_000
+            }
+        );
+        assert_eq!(parent.sys.current_frame_active_ns(at(250)), 5_000_000);
+    }
+
     // spec: PROC-MACH-1
     #[test]
     fn only_the_frame_context_paces_frames_with_its_own_deadline() {

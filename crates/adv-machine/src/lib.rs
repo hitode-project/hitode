@@ -226,7 +226,7 @@ pub struct Sys {
     frame_pacer: Option<Arc<dyn frame_spin::FramePacer>>,
     /// Host observer notified once on each completed frame with its real
     /// non-idle owner work duration.
-    frame_observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>,
+    frame_observer: Option<std::rc::Rc<frame_load::FrameObserver>>,
     offer_input: Option<(Arc<KeyState>, Arc<HeldListener>)>,
     /// Owner work per frame, which selects loop splitting (PROC-MACH-1).
     load: frame_load::FrameLoad,
@@ -389,7 +389,16 @@ impl Sys {
 
     /// Install an observer invoked once at every committed frame boundary.
     pub fn set_frame_observer(&mut self, observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>) {
-        self.frame_observer = observer;
+        self.frame_observer =
+            observer.map(|notify| std::rc::Rc::new(frame_load::FrameObserver::new(notify)));
+    }
+
+    /// Non-idle owner time since the last observed frame across the process
+    /// family. Zero before the first frame or without an observer.
+    pub fn current_frame_active_ns(&self, now: Instant) -> u64 {
+        self.frame_observer
+            .as_ref()
+            .map_or(0, |observer| observer.current(now).active_ns)
     }
 
     fn publish_offer_policy(&mut self, computation: bool) {
@@ -1224,6 +1233,9 @@ impl Sys {
     /// The host slept with no ready context, until its timeout or a signal:
     /// pacing slack, not owner work (PROC-MACH-1).
     pub fn host_idle(&mut self, time: std::time::Duration, timed_out: bool) {
+        if let Some(observer) = &self.frame_observer {
+            observer.idle(time);
+        }
         self.load
             .idle(time, timed_out && self.frame_context_pacing());
         self.publish_split();
@@ -1265,9 +1277,10 @@ impl Sys {
             budget.mark_frame(u64::from(self.completed_frames));
         }
         self.frame_context = Some(self.current);
-        let (work, actual) = self.load.frame(std::time::Instant::now());
+        let now = Instant::now();
+        let (work, _) = self.load.frame(now);
         if let Some(observer) = &self.frame_observer {
-            observer(actual);
+            observer.frame(now);
         }
         self.publish_split();
         self.schedule_trace.event(
@@ -2891,8 +2904,7 @@ impl<B: Backend> Machine<B> {
                 .as_ref()
                 .map(|(keys, _)| keys.clone()),
         );
-        self.sys
-            .set_frame_observer(parent.sys.frame_observer.clone());
+        self.sys.frame_observer = parent.sys.frame_observer.clone();
     }
 
     pub fn set_frame_handoff(&mut self, required: bool) {

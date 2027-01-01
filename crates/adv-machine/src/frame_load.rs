@@ -5,6 +5,8 @@
 //! fill 60% of the frame period: 1/60 s, unless frames keep sleeping to
 //! their own longer interval.
 use adv_cpu::backend::{Pace, host_tick_hz, host_ticks};
+use std::cell::Cell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_PERIOD_NS: u64 = 1_000_000_000 / 60;
@@ -16,7 +18,7 @@ const PACED_IDLE_NS: u64 = 2_000_000;
 /// that set the period to their median interval.
 const PACED_FRAMES: usize = 3;
 
-/// Real wall-clock timings of one completed frame (PROC-MACH-1).
+/// Real wall-clock timings of a frame (PROC-MACH-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameWork {
     /// Non-idle owner wall time spent producing this frame (excluding host idle
@@ -25,6 +27,51 @@ pub struct FrameWork {
     /// Total wall-clock interval since the previous completed frame, or 0 on
     /// the first frame.
     pub interval_ns: u64,
+}
+
+impl FrameWork {
+    fn measure(last: Option<Instant>, now: Instant, idle_ns: u64) -> Self {
+        let interval_ns = last.map_or(0, |last| nanos(now - last));
+        Self {
+            active_ns: interval_ns.saturating_sub(idle_ns),
+            interval_ns,
+        }
+    }
+}
+
+/// All processes on the execution owner share one observer. A wait can end in
+/// a different process from the one that presents or returns to the shell.
+/// Keep this clock separate from each machine's split and pacing decisions.
+pub(super) struct FrameObserver {
+    last: Cell<Option<Instant>>,
+    idle_ns: Cell<u64>,
+    notify: Arc<dyn Fn(FrameWork) + Send + Sync>,
+}
+
+impl FrameObserver {
+    pub(super) fn new(notify: Arc<dyn Fn(FrameWork) + Send + Sync>) -> Self {
+        Self {
+            last: Cell::new(None),
+            idle_ns: Cell::new(0),
+            notify,
+        }
+    }
+
+    pub(super) fn idle(&self, time: Duration) {
+        self.idle_ns
+            .set(self.idle_ns.get().saturating_add(nanos(time)));
+    }
+
+    pub(super) fn current(&self, now: Instant) -> FrameWork {
+        FrameWork::measure(self.last.get(), now, self.idle_ns.get())
+    }
+
+    pub(super) fn frame(&self, now: Instant) {
+        let work = self.current(now);
+        self.last.set(Some(now));
+        self.idle_ns.set(0);
+        (self.notify)(work);
+    }
 }
 
 #[derive(Debug)]
@@ -117,8 +164,8 @@ impl FrameLoad {
     /// A completed frame: returns `(serial_work_ns, FrameWork)`.
     pub(crate) fn frame(&mut self, now: Instant) -> (u64, FrameWork) {
         let work = self.work(now);
-        let interval_ns = self.last.map_or(0, |last| nanos(now - last));
-        let active_ns = interval_ns.saturating_sub(self.idle_ns);
+        let actual = FrameWork::measure(self.last, now, self.idle_ns);
+        let interval_ns = actual.interval_ns;
         if self.last.is_some() {
             if self.timed_ns >= PACED_IDLE_NS && interval_ns * 10 > DEFAULT_PERIOD_NS * 11 {
                 if self.paced.len() == PACED_FRAMES {
@@ -140,13 +187,7 @@ impl FrameLoad {
         self.timed_ns = 0;
         self.saved_ns = 0;
         self.work_ns = work;
-        (
-            work,
-            FrameWork {
-                active_ns,
-                interval_ns,
-            },
-        )
+        (work, actual)
     }
 }
 
