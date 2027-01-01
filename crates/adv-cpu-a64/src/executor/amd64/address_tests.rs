@@ -465,6 +465,17 @@ fn a_path_not_taken_cannot_cost_a_unit_its_proofs() {
         ("only one arm", over.clone(), 0),
         ("behind a side exit", exit.clone(), 0),
         ("behind a join", [&over[..], &fields].concat(), 1),
+        // jz fields; sub rbx,0x11000. The access is certain, the base is not.
+        (
+            "conditional base",
+            [
+                &test[..],
+                &[0x74, 7, 0x48, 0x81, 0xeb, 0, 0x10, 1, 0],
+                &fields,
+            ]
+            .concat(),
+            0,
+        ),
         ("in front of a side exit", [&fields[..], &exit].concat(), 1),
         // An access every run makes can answer for the arm as well.
         ("one in front", [&arm[..], &over].concat(), 0),

@@ -84,7 +84,7 @@ pub(super) struct Proof {
 }
 
 impl Proof {
-    fn new(insns: &[Instruction], enabled: bool) -> Self {
+    fn new(insns: &[Instruction], enabled: bool, reached: Option<&[bool]>) -> Self {
         let mut proof = Self {
             elide: vec![false; insns.len()],
             stack: vec![None; insns.len()],
@@ -114,7 +114,9 @@ impl Proof {
                 }
                 _ => None,
             };
-            if let Some((lo, width)) = operand {
+            if let Some((lo, width)) = operand
+                && reached.is_none_or(|r| r[n])
+            {
                 let hi = lo + width - 1;
                 proof.range = Some(
                     proof
@@ -285,7 +287,8 @@ fn emit_site(
     checked: bool,
 ) -> Result<Unit, Asm> {
     let provable = window.is_some() && !checked && tier2::balanced_joins(insns);
-    let mut proof = Proof::new(insns, provable);
+    let reached = (provable && !optimize).then(|| address::certain(insns));
+    let mut proof = Proof::new(insns, provable, reached.as_deref());
     let exit = a.label();
     let end = a.label();
     let slow = a.label();
@@ -336,7 +339,7 @@ fn emit_site(
         l.a.b_cond(Cond::Lo, refund);
     }
     let guards = provable
-        .then(|| address::prove(&l, insns, &writes, optimize, &mut proof))
+        .then(|| address::prove(&l, insns, &writes, optimize, reached.as_deref(), &mut proof))
         .flatten();
     proof.check(&mut l);
     if let Some(guards) = guards {

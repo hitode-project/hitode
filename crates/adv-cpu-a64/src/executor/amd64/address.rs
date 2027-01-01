@@ -320,12 +320,12 @@ impl Walk {
     }
 
     /// The address of every explicit operand, where it is known.
-    fn operands(&self, insns: &[Instruction], writes: &[u16]) -> Vec<Option<Sum>> {
+    fn operands(&self, insns: &[Instruction], writes: &[u16], optimize: bool) -> Vec<Option<Sum>> {
         let mut regs = Some(self.head);
         let mut joins: Vec<Option<Registers>> = vec![None; insns.len()];
         let mut found = Vec::with_capacity(insns.len());
         for (n, i) in insns.iter().enumerate() {
-            regs = merge(regs, joins[n]);
+            regs = merge(regs, joins[n], optimize);
             // Nothing in this unit reaches the instruction.
             let Some(mut now) = regs else {
                 found.push(None);
@@ -358,7 +358,7 @@ impl Walk {
                     .position(|j| j.ip() == i.near_branch_target())
                     .filter(|&to| to > n)
             {
-                joins[to] = merge(joins[to], Some(now));
+                joins[to] = merge(joins[to], Some(now), optimize);
             }
             regs = (!jump).then_some(now);
         }
@@ -366,11 +366,18 @@ impl Walk {
     }
 }
 
-fn merge(a: Option<Registers>, b: Option<Registers>) -> Option<Registers> {
+fn merge(a: Option<Registers>, b: Option<Registers>, optimize: bool) -> Option<Registers> {
     let (Some(a), Some(b)) = (a, b) else {
         return a.or(b);
     };
-    Some(std::array::from_fn(|n| a[n]?.join(b[n]?)))
+    // A Tier 1 guard must not test a lower address from an untaken arm.
+    Some(std::array::from_fn(|n| {
+        let (left, right) = (a[n]?, b[n]?);
+        if !optimize && left.low != right.low {
+            return None;
+        }
+        left.join(right)
+    }))
 }
 
 /// Whether the memory operand alone decides what the instruction accesses.
@@ -386,21 +393,21 @@ pub(super) fn explicit(i: &Instruction) -> bool {
 /// The instructions that every run of a unit reaches unless one faults.
 /// Each takes its turn in order, so a branch hides what it can skip, and
 /// one that can leave the unit hides everything behind it.
-fn certain(insns: &[Instruction]) -> Vec<bool> {
+pub(super) fn certain(insns: &[Instruction]) -> Vec<bool> {
     let mut hidden = 0;
     let mut reached = Vec::with_capacity(insns.len());
     for (n, i) in insns.iter().enumerate() {
         reached.push(n >= hidden);
         let direct = i.op0_kind() == K::NearBranch64;
         let to = match i.mnemonic() {
-            M::Jmp if direct => i.near_branch_target(),
-            _ if i.is_jcc_short_or_near() => i.near_branch_target(),
+            M::Jmp if direct => Some(i.near_branch_target()),
+            _ if i.is_jcc_short_or_near() => Some(i.near_branch_target()),
             // A predicted target or return address can turn out wrong.
-            M::Jmp | M::Ret => 0,
-            M::Call if !direct => 0,
+            M::Jmp | M::Ret => None,
+            M::Call if !direct => None,
             _ => continue,
         };
-        let to = insns.iter().position(|j| j.ip() == to);
+        let to = to.and_then(|pc| insns.iter().position(|j| j.ip() == pc));
         hidden = hidden.max(to.filter(|&to| to > n).unwrap_or(insns.len()));
     }
     reached
@@ -423,6 +430,7 @@ pub(super) fn prove(
     insns: &[Instruction],
     writes: &[u16],
     optimize: bool,
+    reached: Option<&[bool]>,
     proof: &mut Proof,
 ) -> Option<Guards> {
     let window = l.window?;
@@ -438,8 +446,13 @@ pub(super) fn prove(
     };
     let turns = fuel / insns.len() as u64;
     let walk = Walk::new(insns, writes, turns);
+    let required = |at: usize| reached.is_none_or(|r| r[at]);
     let mut operands = Vec::new();
-    for (at, sum) in walk.operands(insns, writes).into_iter().enumerate() {
+    for (at, sum) in walk
+        .operands(insns, writes, optimize)
+        .into_iter()
+        .enumerate()
+    {
         let Some(sum) = sum.filter(|_| !proof.elide[at]) else {
             continue;
         };
@@ -451,18 +464,20 @@ pub(super) fn prove(
                 i128::from(sum.low) >= base && i128::from(end) <= base + window.guard_end as i128;
         } else if end - sum.low > slack {
             continue;
-        } else if sum.same_registers(Sum::entry(RSP)) && proof.cover(sum.low, optimize) {
+        } else if sum.same_registers(Sum::entry(RSP))
+            && required(at)
+            && proof.cover(sum.low, optimize)
+        {
             proof.elide[at] = true;
         } else {
             operands.push(Operand { at, sum, end });
         }
     }
     operands.sort_by_key(|o| (o.sum.base, o.sum.index, o.sum.low));
-    let used = (!optimize).then(|| certain(insns));
     let mut lowest: Vec<Sum> = Vec::new();
     let mut rest = operands.as_slice();
     while let Some((first, others)) = rest.split_first() {
-        if used.as_ref().is_some_and(|used| !used[first.at]) {
+        if !required(first.at) {
             rest = others;
             continue;
         }
@@ -474,7 +489,8 @@ pub(super) fn prove(
         let (covered, next) = rest.split_at(count);
         if optimize || count > 1 {
             // A base just below its fields answers for them without an add.
-            let bare = sum.index.is_none()
+            let bare = window.base == 0
+                && sum.index.is_none()
                 && (0..4096).contains(&sum.low)
                 && covered.iter().all(|o| o.end <= slack);
             lowest.push(if bare { Sum { low: 0, ..sum } } else { sum });
