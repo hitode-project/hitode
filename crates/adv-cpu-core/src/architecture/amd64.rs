@@ -14,11 +14,11 @@ mod memory;
 mod simd;
 mod tier0;
 pub use backend::*;
-#[cfg(unix)]
-pub use memory::NativeAperture;
 pub use memory::{
     Access, GuestAddressSpace, MemoryError, NativeTlb, PAGE_SIZE, Permissions, TLB_BITS,
 };
+#[cfg(unix)]
+pub use memory::{DirectLease, NativeAperture};
 use tier0::Operation;
 pub use tier0::Tier0;
 pub use {GuestAddressSpace as SparseMemory, ScalarState as Amd64State};

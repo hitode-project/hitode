@@ -84,6 +84,16 @@ struct NativeChunk {
     mapped: usize,
 }
 
+/// The exact grants checked by `direct_lease` remain usable in this view
+/// until a mapping, host protection or code watch changes. No host pointer
+/// survives the lease.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub struct DirectLease {
+    space: u64,
+    generation: u64,
+}
+
 /// `[guest, guest + width)` translates to the direct view by subtraction.
 /// The inaccessible host granule after the view is never part of a chunk.
 /// Each committed chunk owns a separate checked RW alias.
@@ -94,6 +104,7 @@ pub struct NativeAperture {
     host: NonNull<u8>,
     host_page: usize,
     chunks: BTreeMap<usize, NativeChunk>,
+    generation: u64,
     #[cfg(test)]
     commits: usize,
 }
@@ -136,6 +147,7 @@ impl NativeAperture {
             host,
             host_page: guard,
             chunks: BTreeMap::new(),
+            generation: 0,
             #[cfg(test)]
             commits: 0,
         })
@@ -168,6 +180,9 @@ impl NativeAperture {
         len: usize,
         permissions: Permissions,
     ) -> Result<NonNull<u8>, MemoryError> {
+        // Even a neighboring page can change access to a host granule.
+        // Revoke before the first fallible change to the view.
+        self.generation += 1;
         let start = offset & !(CHUNK - 1);
         if let std::collections::btree_map::Entry::Vacant(entry) = self.chunks.entry(start) {
             let len = CHUNK.min(self.width);
@@ -192,6 +207,7 @@ impl NativeAperture {
     }
 
     fn decommit(&mut self, base: u64, pages: usize) -> Result<(), MemoryError> {
+        self.generation += 1;
         let bytes = pages * PAGE_SIZE;
         if let Some(offset) = self.offset(GuestVa(base), bytes) {
             let key = offset & !(CHUNK - 1);
@@ -211,11 +227,12 @@ impl NativeAperture {
     }
 
     fn protect(
-        &self,
+        &mut self,
         base: u64,
         permissions: Permissions,
         watched: bool,
     ) -> Result<(), MemoryError> {
+        self.generation += 1;
         if let Some(offset) = self.offset(GuestVa(base), PAGE_SIZE) {
             self.chunks[&(offset & !(CHUNK - 1))]
                 .view
@@ -638,6 +655,14 @@ impl GuestAddressSpace {
         grants: &[(Range<u64>, Access)],
         run: impl FnOnce(usize) -> T,
     ) -> Option<T> {
+        let lease = self.direct_lease(grants)?;
+        Some(run(self.direct_base(lease)?))
+    }
+
+    /// Validate the backing and permissions of all grants at once. The caller
+    /// keeps the association between the proof and the ranges it checked.
+    #[cfg(unix)]
+    pub fn direct_lease(&mut self, grants: &[(Range<u64>, Access)]) -> Option<DirectLease> {
         self.check_grants(grants, |_, bytes| bytes.direct().then_some(()))?;
         let window = self.aperture.as_ref()?;
         for (span, access) in grants {
@@ -647,9 +672,19 @@ impl GuestAddressSpace {
                 return None;
             }
         }
-        Some(run(window
-            .host_base()
-            .wrapping_sub(window.guest.0 as usize)))
+        Some(DirectLease {
+            space: self.id,
+            generation: window.generation,
+        })
+    }
+
+    /// Renew only the original grants. The base is usable for those accesses
+    /// until the next change to the view, under exclusive ownership.
+    #[cfg(unix)]
+    pub fn direct_base(&self, lease: DirectLease) -> Option<usize> {
+        let window = self.aperture.as_ref()?;
+        (lease.space == self.id && lease.generation == window.generation)
+            .then(|| window.host_base().wrapping_sub(window.guest.0 as usize))
     }
 
     /// Whether every page of the grants has the permission, no watched code
@@ -784,16 +819,16 @@ impl GuestAddressSpace {
             let Some(page) = self.page(base) else {
                 continue;
             };
-            #[cfg(unix)]
-            if page.code_lines == 0
-                && page.bytes.direct()
-                && let Some(window) = &self.aperture
-            {
-                window
-                    .protect(base, page.permissions, true)
-                    .expect("write-protect watched code");
-            }
             deps.push((base, page.version));
+            #[cfg(unix)]
+            if page.code_lines == 0 && page.bytes.direct() {
+                let permissions = page.permissions;
+                if let Some(window) = &mut self.aperture {
+                    window
+                        .protect(base, permissions, true)
+                        .expect("write-protect watched code");
+                }
+            }
             let mask = line_mask((at & PAGE_MASK) as usize, part.len());
             self.watch_lines(base, mask);
             for alias in self.aliases(base) {
@@ -860,7 +895,7 @@ impl GuestAddressSpace {
                 {
                     #[cfg(unix)]
                     if page.bytes.direct()
-                        && let Some(window) = &self.aperture
+                        && let Some(window) = &mut self.aperture
                     {
                         window
                             .protect(start + (i * PAGE_SIZE) as u64, page.permissions, false)
@@ -1278,7 +1313,7 @@ impl GuestAddressSpace {
             let watched = self.page(base).unwrap().code_lines != 0;
             #[cfg(unix)]
             if self.page(base).unwrap().bytes.direct()
-                && let Some(window) = &self.aperture
+                && let Some(window) = &mut self.aperture
             {
                 window.protect(base, permissions, watched)?;
             }
@@ -2274,6 +2309,26 @@ mod tests {
         memory.map_zeroed(PAGE * 2, PAGE, RW).unwrap();
         memory.write(PAGE * 2, &[10]).unwrap();
         assert_eq!(view.load_u8(PAGE_SIZE), 8);
+    }
+
+    // spec: A64-AMD64-2, A64-AMD64-3
+    #[cfg(unix)]
+    #[test]
+    fn direct_proofs_follow_the_view_including_neighboring_pages() {
+        let host = crate::virtual_memory::host_page_size().unwrap() as u64;
+        let mut memory = GuestAddressSpace::with_aperture(32, GuestVa(0), CHUNK).unwrap();
+        memory.map_zeroed(0, host, RW).unwrap();
+        let grants = [(0..PAGE, Access::Write)];
+        let lease = memory.direct_lease(&grants).unwrap();
+        memory.write(0, &[1]).unwrap();
+        assert!(memory.direct_base(lease).is_some());
+        memory.protect(host - PAGE, PAGE, RO).unwrap();
+        assert!(memory.direct_base(lease).is_none());
+        memory.protect(host - PAGE, PAGE, RW).unwrap();
+        let lease = memory.direct_lease(&grants).unwrap();
+        memory.unmap(0, host).unwrap();
+        memory.map_zeroed(0, host, RW).unwrap();
+        assert!(memory.direct_base(lease).is_none());
     }
 
     // spec: A64-AMD64-2, A64-AMD64-5

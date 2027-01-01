@@ -549,6 +549,61 @@ fn prepare_lookups(e: &mut Amd64Executor) {
     e.state.regs[8] = DATA + 0xc000;
 }
 
+// spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6
+#[test]
+fn repeated_lookups_renew_their_pages_until_a_watch() {
+    for tail in [&[][..], INDIRECT] {
+        let mut pair = Pair::new(&lookups(tail), prepare_lookups);
+        let start = pair.native.state.clone();
+        pair.finish(None, "first");
+        let checked = pair.native.memory.lease_page_checks;
+        assert!(checked > 0);
+        for trips in [1024, 800] {
+            for e in [&mut pair.native, &mut pair.oracle] {
+                e.state = start.clone();
+                e.state.regs[1] = trips;
+                e.memory.write(DATA, &[1, 2, 3]).unwrap();
+            }
+            pair.finish(None, "same pages");
+            assert_eq!(pair.native.memory.lease_page_checks, checked);
+        }
+        assert_eq!(pair.native.optimized_loop_runs(), 3);
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+            e.state.regs[1] = 800;
+            e.memory.watch_code(DATA + 0xa000, 1);
+        }
+        pair.finish(None, "watched output");
+        assert!(pair.native.memory.lease_page_checks > checked);
+        assert!(pair.native.memory.code_generation() > 0);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-3
+#[test]
+fn an_entry_load_can_move_the_range_without_a_mapping_change() {
+    // mov rax,[rsp+24]; mov edx,[rax+rcx*4]; dec rcx; jne head
+    let code = [
+        0x48, 0x8b, 0x44, 0x24, 24, 0x8b, 0x14, 0x88, 0x48, 0xff, 0xc9, 0x75, 0xf3,
+    ];
+    let mut pair = Pair::new(&code, |e| {
+        e.state.regs[1] = 800;
+        e.memory.write(SP + 24, &DATA.to_le_bytes()).unwrap();
+    });
+    let start = pair.native.state.clone();
+    pair.finish(None, "first");
+    assert_eq!(pair.native.optimized_loop_runs(), 1);
+    let checked = pair.native.memory.lease_page_checks;
+    for e in [&mut pair.native, &mut pair.oracle] {
+        e.state = start.clone();
+        e.memory
+            .write(SP + 24, &(DATA + 4096).to_le_bytes())
+            .unwrap();
+    }
+    pair.finish(None, "moved");
+    assert!(pair.native.memory.lease_page_checks > checked);
+}
+
 // spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6, A64-CTL-7
 #[test]
 fn lookup_loops_check_each_table_once_per_slice() {
@@ -651,6 +706,14 @@ fn a_linear_read_modify_write_checks_each_page_once() {
     let pages = pair.native.memory.lease_page_checks;
     assert_eq!(pair.finish(None, "linear update"), None);
     assert_eq!(pair.native.memory.lease_page_checks - pages, 8);
+    for trips in [1024, 8192] {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state.rip = G;
+            e.state.regs[1] = trips;
+        }
+        pair.finish(None, "reuse the original grant");
+        assert_eq!(pair.native.memory.lease_page_checks - pages, 8);
+    }
 }
 
 // spec: A64-AMD64-1, A64-AMD64-2, A64-OPT-5, A64-OPT-6

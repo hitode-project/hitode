@@ -126,13 +126,23 @@ impl Frame64 {
     }
 }
 
+/// Address facts must remain linear throughout the slice. Other live
+/// facts only predict its length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    Unused,
+    Address,
+    Trip,
+}
+
 /// The entry facts of a form. It is built once and never changes.
 #[derive(Clone, Debug)]
 pub(crate) struct Admission64 {
     /// The instructions that one iteration charges.
     count: u64,
-    /// Whether an address depends on each fact. Others only bound a slice.
-    facts: Vec<(Fact, bool)>,
+    /// Entry registers on which the ranges or the trip count depend.
+    pub inputs: u16,
+    facts: Vec<(Fact, Use)>,
     streams: Vec<Stream64>,
     /// Addresses that instructions require to be multiples of 16.
     aligned: Vec<Linear>,
@@ -161,6 +171,8 @@ pub(crate) struct Slice64 {
     pub fuel: u64,
     /// The bytes, and whether the form writes them.
     pub grants: Vec<(Range<u64>, bool)>,
+    /// Entry loads used to derive this proof, in dependency order.
+    pub reads: Vec<(u64, u8, u64)>,
 }
 
 /// Finds linear forms in a loop. Both arrivals of its head are known.
@@ -501,23 +513,43 @@ impl Admission64 {
         if leased.is_some_and(|sites| lookups == 0 || sites.len() <= unknown) {
             return None;
         }
-        let mut needed = vec![false; finder.facts.len()];
-        let addresses = streams.iter().map(|s| &s.at).chain(&aligned);
-        let mut work: Vec<_> = addresses.flat_map(|at| &at.terms).collect();
-        while let Some((atom, _)) = work.pop() {
-            if let Atom::Fact(i) = *atom
-                && !std::mem::replace(&mut needed[i], true)
-            {
-                let (Fact::Loaded { at: value, .. } | Fact::Extended { value, .. }) =
-                    &finder.facts[i];
-                work.extend(&value.terms);
+        let trip = around.as_ref().and_then(|l| trip(&mut finder, l.charge));
+        let mut inputs = if frame_pointer.is_some() {
+            (1 << 4) | (1 << 5)
+        } else if !frame.is_empty() {
+            1 << 4
+        } else {
+            0
+        };
+        // Walk addresses first. A dependency shared with the trip count
+        // must retain the stronger no-wrap requirement.
+        let mut uses = vec![Use::Unused; finder.facts.len()];
+        let mut work = Vec::new();
+        for kind in [Use::Address, Use::Trip] {
+            if kind == Use::Address {
+                work.extend(streams.iter().map(|s| &s.at).chain(&aligned));
+            } else if let Some(t) = &trip {
+                work.extend([&t.a, &t.b]);
+            }
+            while let Some(at) = work.pop() {
+                for &(atom, _) in &at.terms {
+                    match atom {
+                        Atom::Register(r) => inputs |= 1 << r,
+                        Atom::Fact(i) if uses[i] == Use::Unused => {
+                            uses[i] = kind;
+                            let (Fact::Loaded { at, .. } | Fact::Extended { value: at, .. }) =
+                                &finder.facts[i];
+                            work.push(at);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
-        let trip = around.as_ref().and_then(|l| trip(&mut finder, l.charge));
-        needed.resize(finder.facts.len(), false);
         Some(Self {
             count: count as u64,
-            facts: finder.facts.into_iter().zip(needed).collect(),
+            inputs,
+            facts: finder.facts.into_iter().zip(uses).collect(),
             streams,
             aligned,
             trip,
@@ -546,11 +578,18 @@ impl Admission64 {
             entry,
             facts: Vec::with_capacity(self.facts.len()),
         };
+        let mut reads = Vec::new();
         let mut trips = limit.min(fuel / self.count);
-        for (fact, needed) in &self.facts {
+        for (fact, usage) in &self.facts {
+            if *usage == Use::Unused {
+                values.facts.push(0);
+                continue;
+            }
             let (value, signed, whole) = match fact {
                 Fact::Loaded { at, width } => {
-                    let value = (entry.read)(values.first(at), *width)?;
+                    let address = values.first(at);
+                    let value = (entry.read)(address, *width)?;
+                    reads.push((address, *width, value));
                     values.facts.push(value);
                     continue;
                 }
@@ -566,7 +605,7 @@ impl Admission64 {
             } else {
                 (i64::from(entry as u32), 0..=u32::MAX.into())
             };
-            if *needed {
+            if *usage == Use::Address {
                 if whole && entry != first as u64 {
                     return None;
                 }
@@ -634,6 +673,7 @@ impl Admission64 {
             trips,
             fuel: trips * self.count,
             grants,
+            reads,
         })
     }
 }

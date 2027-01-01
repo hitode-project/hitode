@@ -32,7 +32,7 @@ use crate::{
 };
 use adv_cpu_core::{
     HostFeatures,
-    amd64::{Access, Amd64State, SparseMemory},
+    amd64::{Access, Amd64State, DirectLease, PAGE_SIZE, SparseMemory},
 };
 use std::ops::Range;
 
@@ -63,6 +63,7 @@ pub(super) struct Function {
 
 /// What the owner checks before a slice. It never changes.
 struct Entry {
+    inputs: u16,
     access: Access64,
     count: u64,
     /// The host features that the words were chosen for.
@@ -116,9 +117,63 @@ pub(super) struct Installed {
     #[cfg(test)]
     len: usize,
     entry: Entry,
+    proof: Option<Proof>,
     /// Arrivals left to the ordinary body before the next attempt.
     skip: u32,
     refusals: u32,
+}
+
+/// One successful admission. A changed input requires fresh ranges and
+/// alias checks, but those ranges may still lie on the same granted pages.
+struct Proof {
+    lease: DirectLease,
+    grants: Vec<(Range<u64>, Access)>,
+    regs: [u64; 16],
+    fs: u64,
+    gs: u64,
+    reads: Vec<(u64, u8, u64)>,
+    budget: u64,
+    fuel: u64,
+}
+
+fn read(memory: &SparseMemory, at: u64, width: u8) -> Option<u64> {
+    let mut bytes = [0; 8];
+    memory.read(at, &mut bytes[..usize::from(width)]).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+impl Proof {
+    fn matches(
+        &self,
+        memory: &SparseMemory,
+        state: &Amd64State,
+        mut inputs: u16,
+        budget: u64,
+    ) -> bool {
+        if self.budget != budget || self.fs != state.fs_base || self.gs != state.gs_base {
+            return false;
+        }
+        while inputs != 0 {
+            let i = inputs.trailing_zeros() as usize;
+            if state.regs[i] != self.regs[i] {
+                return false;
+            }
+            inputs &= inputs - 1;
+        }
+        self.reads
+            .iter()
+            .all(|&(at, width, value)| read(memory, at, width) == Some(value))
+    }
+
+    fn covers(&self, grants: &[(Range<u64>, Access)]) -> bool {
+        let page = |at| at / PAGE_SIZE as u64;
+        self.grants.len() == grants.len()
+            && self.grants.iter().zip(grants).all(|((old, a), (new, b))| {
+                a == b
+                    && page(old.start) <= page(new.start)
+                    && page(new.end - 1) <= page(old.end - 1)
+            })
+    }
 }
 
 pub(super) enum Attempt {
@@ -145,6 +200,10 @@ impl Compiled {
             leased: Vec::new(),
         };
         let entry = |access, masked| Entry {
+            inputs: match &access {
+                Access64::Leased { admission, .. } | Access64::Mixed(admission) => admission.inputs,
+                Access64::Guarded { pointer, .. } => (1 << 4) | (u16::from(pointer.is_some()) << 5),
+            },
             access,
             count: insns.len() as u64,
             features,
@@ -203,6 +262,7 @@ impl Compiled {
             #[cfg(test)]
             len: self.words.len() * 4,
             entry: self.entry,
+            proof: None,
             skip: 0,
             refusals: 0,
         }
@@ -237,7 +297,7 @@ impl Installed {
         if fuel < LEAST {
             return Attempt::Refused;
         }
-        if let Some(slice) = self.slice(root + self.offset, memory, state, fuel, recovery) {
+        if let Some(slice) = self.slice(root, memory, state, fuel, recovery) {
             // Admission bounds the work, but an uncounted loop can leave
             // normally after only a few iterations. Price the work it did.
             // A caller-imposed budget is not evidence of a short visit.
@@ -275,106 +335,143 @@ impl Installed {
         if entry.masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
             return None;
         }
-        let (admission, mixed) = match &entry.access {
-            Access64::Leased { admission, .. } => (admission, false),
-            Access64::Mixed(admission) => (admission, true),
+        let (base, allowed) = self.authorize(memory, state, fuel)?;
+        let entry = &self.entry;
+        if matches!(entry.access, Access64::Leased { .. }) {
+            // SAFETY: the proof covers every access for this state and
+            // budget. No view change can intervene before the call.
+            let (leave, left) =
+                unsafe { enter(root + self.offset, state, base, allowed, entry.features) };
+            debug_assert_ne!(leave, Leave::Deopt);
+            let charged = allowed - left;
+            return Some(Slice {
+                iterations: charged.div_ceil(entry.count),
+                charged,
+                rest: None,
+                #[cfg(test)]
+                faults: 0,
+            });
+        }
+        // SAFETY: the same proof covers the unchecked operands. The
+        // remaining sites have guards and recovery records in this unit.
+        let mut result = unsafe {
+            recover(
+                root + self.offset,
+                memory,
+                state,
+                allowed,
+                entry.count,
+                entry.features,
+                recovery,
+            )
+        };
+        if let Some(rest) = &mut result.rest {
+            *rest += fuel - allowed;
+        }
+        Some(result)
+    }
+
+    fn authorize(
+        &mut self,
+        memory: &mut SparseMemory,
+        state: &Amd64State,
+        fuel: u64,
+    ) -> Option<(usize, u64)> {
+        let mut prior = self
+            .proof
+            .as_mut()
+            .and_then(|p| Some((memory.direct_base(p.lease)?, p)));
+        if let Some((base, proof)) = &prior
+            && proof.matches(memory, state, self.entry.inputs, fuel)
+        {
+            return Some((*base, proof.fuel));
+        }
+        let access = |write| if write { Access::Write } else { Access::Read };
+        let mut check = |memory: &mut SparseMemory, grants: Vec<(Range<u64>, Access)>| {
+            if let Some((_, proof)) = &mut prior
+                && proof.covers(&grants)
+            {
+                // Keep the full authorization even when this visit is shorter.
+                Some((proof.lease, std::mem::take(&mut proof.grants)))
+            } else {
+                Some((memory.direct_lease(&grants)?, grants))
+            }
+        };
+        let (lease, grants, reads, allowed) = match &self.entry.access {
             Access64::Guarded { cells, pointer } => {
                 let [rsp, rbp] = [state.regs[4], state.regs[5]];
                 if pointer.is_some_and(|delta| delta != rbp.wrapping_sub(rsp)) {
                     return None;
                 }
-                let grants = cells.iter().map(|(span, write)| {
-                    let start = rsp.checked_add_signed(span.start.into())?;
-                    let end = start.checked_add(u64::from(span.end.abs_diff(span.start)))?;
-                    let access = if *write { Access::Write } else { Access::Read };
-                    Some((start..end, access))
-                });
-                let grants: Vec<_> = grants.collect::<Option<_>>()?;
-                // Nothing in the slice can change what the lease found.
-                // SAFETY: nothing runs under this lease itself.
-                unsafe { memory.with_direct_lease(&grants, |_| ()) }?;
-                // SAFETY: the words come from `wrap` with guards for this
-                // aperture, their sites are in `recovery`, and the cells
-                // are open.
-                return Some(unsafe {
-                    let Entry {
-                        count, features, ..
-                    } = *entry;
-                    recover(root, memory, state, fuel, count, features, recovery)
-                });
+                let grants: Vec<_> = cells
+                    .iter()
+                    .map(|(span, write)| {
+                        let start = rsp.checked_add_signed(span.start.into())?;
+                        let end = start.checked_add(u64::from(span.end.abs_diff(span.start)))?;
+                        Some((start..end, access(*write)))
+                    })
+                    .collect::<Option<_>>()?;
+                let (lease, grants) = check(memory, grants)?;
+                (lease, grants, Vec::new(), fuel)
+            }
+            Access64::Leased { admission, .. } | Access64::Mixed(admission) => {
+                let window = memory.aperture()?;
+                let start = window.guest_base().0;
+                let window = start..start.checked_add(window.width() as u64)?;
+                let probes = if admission.counted() { 1 } else { 3 };
+                let mut admitted = None;
+                for limit in &PROBES[..probes] {
+                    let entry = Entry64 {
+                        regs: &state.regs,
+                        fs_base: state.fs_base,
+                        gs_base: state.gs_base,
+                        window: window.clone(),
+                        read: &|at, width| read(memory, at, width),
+                    };
+                    let Some(slice) = admission.admit(&entry, fuel, *limit) else {
+                        break;
+                    };
+                    if slice.fuel < LEAST {
+                        if *limit == PROBES[0] {
+                            return None;
+                        }
+                        break;
+                    }
+                    let grants: Vec<_> = slice
+                        .grants
+                        .into_iter()
+                        .map(|(span, write)| (span, access(write)))
+                        .collect();
+                    if let Some((lease, grants)) = check(memory, grants) {
+                        admitted = Some((lease, grants, slice.reads, slice.fuel));
+                        break;
+                    }
+                }
+                let Some(admitted) = admitted else {
+                    return self.alternate(memory, state, fuel);
+                };
+                admitted
             }
         };
-        let features = self.entry.features;
-        let window = memory.aperture()?;
-        let start = window.guest_base().0;
-        let window = start..start.checked_add(window.width() as u64)?;
-        let probes = if admission.counted() { 1 } else { 3 };
-        for limit in &PROBES[..probes] {
-            let entry = Entry64 {
-                regs: &state.regs,
-                fs_base: state.fs_base,
-                gs_base: state.gs_base,
-                window: window.clone(),
-                read: &|at, width| {
-                    let mut bytes = [0; 8];
-                    let value = &mut bytes[..usize::from(width)];
-                    memory.read(at, value).ok()?;
-                    Some(u64::from_le_bytes(bytes))
-                },
-            };
-            let Some(slice) = admission.admit(&entry, fuel, *limit) else {
-                break;
-            };
-            if slice.fuel < LEAST {
-                if *limit == PROBES[0] {
-                    return None;
-                }
-                break;
-            }
-            let grants: Vec<_> = (slice.grants.into_iter())
-                .map(|(span, write)| (span, if write { Access::Write } else { Access::Read }))
-                .collect();
-            if mixed {
-                // As for frame cells, nothing can revoke these grants
-                // before the owner returns from the body.
-                // SAFETY: no code runs inside the lease.
-                if unsafe { memory.with_direct_lease(&grants, |_| ()) }.is_none() {
-                    continue;
-                }
-                // SAFETY: the lease covers the unchecked operands for
-                // slice.fuel. All others have guards and recovery sites.
-                let mut result = unsafe {
-                    recover(
-                        root,
-                        memory,
-                        state,
-                        slice.fuel,
-                        self.entry.count,
-                        features,
-                        recovery,
-                    )
-                };
-                // Ordinary code also gets the fuel outside this lease.
-                if let Some(rest) = &mut result.rest {
-                    *rest += fuel - slice.fuel;
-                }
-                return Some(result);
-            }
-            // SAFETY: the words come from `wrap`, and admission computed
-            // from this state what the slice's fuel lets the body access.
-            let left = unsafe { run(root, memory, state, &grants, slice.fuel, features) };
-            if let Some((leave, left)) = left {
-                debug_assert_ne!(leave, Leave::Deopt);
-                let charged = slice.fuel - left;
-                return Some(Slice {
-                    iterations: charged.div_ceil(self.entry.count),
-                    charged,
-                    rest: None,
-                    #[cfg(test)]
-                    faults: 0,
-                });
-            }
-        }
+        self.proof = Some(Proof {
+            lease,
+            grants,
+            regs: state.regs,
+            fs: state.fs_base,
+            gs: state.gs_base,
+            reads,
+            budget: fuel,
+            fuel: allowed,
+        });
+        Some((memory.direct_base(lease)?, allowed))
+    }
+
+    fn alternate(
+        &mut self,
+        memory: &mut SparseMemory,
+        state: &Amd64State,
+        fuel: u64,
+    ) -> Option<(usize, u64)> {
         // Actual indices can stay inside a partial table. Switch once on
         // failed admission, never for a short tail or unmasked exceptions.
         if let Access64::Leased { guarded, .. } = &mut self.entry.access
@@ -387,7 +484,11 @@ impl Installed {
                 self.len -= offset;
             }
             self.entry = entry;
-            return self.slice(root + offset, memory, state, fuel, recovery);
+            self.proof = None;
+            if self.entry.masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
+                return None;
+            }
+            return self.authorize(memory, state, fuel);
         }
         None
     }
@@ -524,6 +625,7 @@ pub(super) unsafe fn recover(
 /// # Safety
 /// `root` must hold the words of [`wrap`], and from `state` the body must
 /// access no byte outside `grants`.
+#[cfg(test)]
 pub(super) unsafe fn run(
     root: usize,
     memory: &mut SparseMemory,
