@@ -26,14 +26,21 @@ export interface Readiness {
 
 /** Keep static warnings separate from the program and code-page requirements. */
 export function supported(check: Readiness): boolean {
-  return check.machine === "x86" && [932, 936, 950].includes(check.codepage);
+  return (check.machine === "x86" || check.machine === "x64") && [932, 936, 950].includes(check.codepage);
 }
 
 export function assessment(check: Readiness): string {
-  if (check.machine === "x64" || check.opengl) return "建议在 Windows 游玩";
+  if (check.opengl) return "建议在 Windows 游玩";
   if (!supported(check)) return "兼容性未知";
+  if (check.machine === "x64") return "64 位程序（实验性）";
   if (check.disc || check.registry) return "可能需要额外设置";
   return "可尝试跨端游玩";
+}
+
+/** What to say about a program that can be shared, or nothing. */
+export function advisory(check: Readiness): string {
+  const plain = check.machine === "x86" && !check.opengl && !check.disc && !check.registry;
+  return supported(check) && !plain ? assessment(check) : "";
 }
 
 const SHARE_ERRORS: Record<string, string> = {
@@ -48,8 +55,7 @@ const SHARE_ERRORS: Record<string, string> = {
 export function readinessIssue(check: Readiness | null | undefined, error?: string): string {
   if (error) return SHARE_ERRORS[error] ?? "检查失败，请稍后再试";
   if (!check) return "";
-  if (check.machine === "x64") return "64 位程序，仅限 Windows";
-  if (check.machine !== "x86") return "主程序无法跨端运行";
+  if (check.machine !== "x86" && check.machine !== "x64") return "主程序无法跨端运行";
   if (![932, 936, 950].includes(check.codepage)) return "暂不支持此文字编码";
   return "";
 }

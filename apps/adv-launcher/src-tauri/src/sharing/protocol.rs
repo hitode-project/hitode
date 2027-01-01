@@ -22,7 +22,7 @@ pub(crate) struct Readiness {
 impl Readiness {
     /// An OpenGL import, a disc or a registry file only warrants a warning.
     pub(crate) fn supported(&self) -> bool {
-        self.machine == "x86" && matches!(self.codepage, 932 | 936 | 950)
+        crate::library::translated(&self.machine) && matches!(self.codepage, 932 | 936 | 950)
     }
 }
 

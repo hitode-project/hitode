@@ -635,11 +635,11 @@ Owners MUST be able to revoke sharing per device or game. Unpairing MUST clear a
 
 ### HOST-NET-14 Cross-device program checks
 
-**Rule**: Windows MUST report architecture, code page and static OpenGL, disc and registry hints without executing files. Only supported x86 programs qualify for translated play. Checks MUST NOT prevent native play.
+**Rule**: Windows MUST report architecture, code page and static OpenGL, disc and registry hints without executing files. Only supported x86 and x64 programs qualify for translated play. Checks MUST NOT prevent native play.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
-Play and download grants, including invitations, MUST check for x86 and code page 932, 936 or 950. Other games remain browsable. Static OpenGL, disc and registry hints are advisory.
+Play and download grants, including invitations, MUST check for x86 or x64 and code page 932, 936 or 950. Other games remain browsable. The launcher MUST mark x64 programs as experimental. A receiver without the Win64 half offers it at launch (HOST-LIB-18). Static OpenGL, disc and registry hints are advisory.
 
 The launcher checks visible rows as the sharing list opens. Until a program qualifies, only browsing or revocation is available. A grant change still checks the current executable.
 

@@ -1,9 +1,9 @@
-//! Static hints for the shared x86 runtime. A missing import is not proof that
+//! Static hints for the shared runtime. A missing import is not proof that
 //! an application avoids loading a particular graphics API at runtime.
 
 use super::protocol::Readiness;
 use crate::library;
-use adv_pe::Pe;
+use adv_pe::{Pe, Pe64Headers, Pe64Image};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -78,7 +78,7 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
         codepage,
         ..Readiness::default()
     };
-    if result.machine != "x86" {
+    if !library::translated(&result.machine) {
         return result;
     }
     let mut bytes = Vec::new();
@@ -90,22 +90,26 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
         result.machine = "other".into();
         return result;
     }
-    let Ok(header) = Pe::parse_headers(&bytes) else {
+    let wide = result.machine == "x64";
+    let header = if wide {
+        Pe64Headers::parse(&bytes).map(|h| (h.characteristics, h.size_of_image, h.sections))
+    } else {
+        Pe::parse_headers(&bytes).map(|h| (h.characteristics, h.size_of_image, h.sections))
+    };
+    let Some((_, size_of_image, sections)) = header
+        .ok()
+        .filter(|(flags, ..)| flags & adv_pe::file_flags::DLL == 0)
+    else {
         result.machine = "other".into();
         return result;
     };
-    if header.is_dll() {
-        result.machine = "other".into();
-        return result;
-    }
-    let end = header
-        .sections
+    let end = sections
         .iter()
         .map(|s| u64::from(s.raw_offset) + u64::from(s.raw_size))
         .max()
         .unwrap_or_default();
     let full_image = end <= MAX_IMAGE
-        && u64::from(header.size_of_image) <= MAX_IMAGE
+        && u64::from(size_of_image) <= MAX_IMAGE
         && file
             .take(end.saturating_sub(bytes.len() as u64))
             .read_to_end(&mut bytes)
@@ -120,32 +124,42 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
             &bytes,
         );
     }
-    // OpenGL detection is advisory only. Large, packed or patched x86 images
-    // whose import tables cannot be parsed statically remain valid x86 programs.
+    // OpenGL detection is advisory only. Large, packed or patched images whose
+    // import tables cannot be parsed statically remain valid programs.
     // Multi-backend engines (such as Unity or SDL) often link OpenGL32.dll for
     // an optional fallback while loading Direct3D dynamically at runtime.
     if full_image {
-        let imports = Pe::parse(&bytes).map(|pe| {
-            let gl = |name: &str| {
-                name.rsplit(['/', '\\'])
-                    .next()
-                    .is_some_and(|dll| dll.eq_ignore_ascii_case("opengl32.dll"))
-            };
-            let direct = pe
-                .imports()
-                .map(|list| list.iter().any(|m| gl(&m.dll)))
-                .unwrap_or(false);
-            let delayed = pe
-                .delay_imports()
-                .map(|list| list.iter().any(|m| gl(&m.dll)))
-                .unwrap_or(false);
-            (direct || delayed) && !has_direct3d_backend(&pe, &bytes)
-        });
-        if let Ok(gl) = imports {
-            result.opengl = gl;
-        }
+        let modules = imported(&bytes, wide);
+        result.opengl = modules.iter().any(|dll| names(dll, b"opengl32.dll"))
+            && !has_direct3d_backend(&modules, &bytes);
     }
     result
+}
+
+/// The modules an image imports, as far as its tables can be read. Delayed ones
+/// are read from 32-bit images only.
+fn imported(bytes: &[u8], wide: bool) -> Vec<String> {
+    if wide {
+        let imports = Pe64Image::parse(bytes).and_then(|pe| pe.imports());
+        return imports
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.dll)
+            .collect();
+    }
+    let Ok(pe) = Pe::parse(bytes) else {
+        return Vec::new();
+    };
+    let direct = pe.imports().unwrap_or_default().into_iter().map(|m| m.dll);
+    let delayed = pe.delay_imports().unwrap_or_default();
+    direct.chain(delayed.into_iter().map(|m| m.dll)).collect()
+}
+
+fn names(module: &str, dll: &[u8]) -> bool {
+    module
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(dll))
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -164,7 +178,7 @@ fn contains_utf16le_ci(haystack: &[u8], needle: &[u8]) -> bool {
     })
 }
 
-fn has_direct3d_backend(pe: &Pe, bytes: &[u8]) -> bool {
+fn has_direct3d_backend(modules: &[String], bytes: &[u8]) -> bool {
     const D3D_DLLS: &[&[u8]] = &[
         b"d3d9.dll",
         b"d3d8.dll",
@@ -172,25 +186,11 @@ fn has_direct3d_backend(pe: &Pe, bytes: &[u8]) -> bool {
         b"ddraw.dll",
         b"dxgi.dll",
     ];
-    let is_d3d = |name: &str| {
-        name.rsplit(['/', '\\']).next().is_some_and(|dll| {
-            D3D_DLLS
-                .iter()
-                .any(|target| dll.as_bytes().eq_ignore_ascii_case(target))
-        })
-    };
-    let imported = pe
-        .imports()
-        .map(|list| list.iter().any(|m| is_d3d(&m.dll)))
-        .unwrap_or(false)
-        || pe
-            .delay_imports()
-            .map(|list| list.iter().any(|m| is_d3d(&m.dll)))
-            .unwrap_or(false);
-    imported
-        || D3D_DLLS
-            .iter()
-            .any(|dll| contains_ascii_ci(bytes, dll) || contains_utf16le_ci(bytes, dll))
+    D3D_DLLS.iter().any(|dll| {
+        modules.iter().any(|module| names(module, dll))
+            || contains_ascii_ci(bytes, dll)
+            || contains_utf16le_ci(bytes, dll)
+    })
 }
 
 #[cfg(test)]
@@ -225,6 +225,27 @@ pub(super) mod tests {
             if !delay {
                 bytes[0x210..0x214].copy_from_slice(&0x380u32.to_le_bytes());
             }
+        }
+        bytes
+    }
+
+    // The same for PE32+, with an optional ordinary OpenGL import.
+    pub(in crate::sharing) fn image64(opengl: bool) -> Vec<u8> {
+        let mut bytes = image(None);
+        bytes[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[0x94] = 0xf0;
+        bytes[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[0x98 + 32..0x98 + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[0x98 + 36..0x98 + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[0x98 + 92] = 0;
+        bytes[0x98 + 108] = 16;
+        if opengl {
+            let dir = 0x98 + 112 + 8;
+            bytes[dir..dir + 4].copy_from_slice(&0x200u32.to_le_bytes());
+            bytes[dir + 4] = 40;
+            bytes[0x20c..0x210].copy_from_slice(&0x300u32.to_le_bytes());
+            bytes[0x210..0x214].copy_from_slice(&0x380u32.to_le_bytes());
+            bytes[0x300..0x30c].copy_from_slice(b"OpenGL32.dll");
         }
         bytes
     }
@@ -266,10 +287,18 @@ pub(super) mod tests {
         }
         fs::write(&path, &wide_d3d).unwrap();
         assert!(!inspect("d3d11-wide", 932).opengl);
-        let mut image_64 = image(None);
-        image_64[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
-        fs::write(&path, image_64).unwrap();
-        assert_eq!(inspect("64", 932).machine, "x64");
+        for opengl in [false, true] {
+            fs::write(&path, image64(opengl)).unwrap();
+            let wide = inspect(if opengl { "64-gl" } else { "64" }, 0);
+            assert_eq!(wide.machine, "x64");
+            assert_eq!(wide.codepage, 936);
+            assert_eq!(wide.opengl, opengl);
+            assert!(wide.supported());
+        }
+        let mut dll_64 = image64(false);
+        dll_64[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes());
+        fs::write(&path, dll_64).unwrap();
+        assert_eq!(inspect("dll-64", 932).machine, "other");
 
         // Large x86 images (> 32 MiB) and x86 images with unparseable import
         // directories remain supported x86 programs.

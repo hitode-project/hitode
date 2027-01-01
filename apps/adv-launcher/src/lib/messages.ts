@@ -37,7 +37,7 @@ export const messages: Record<string, [string, string]> = {
   "文件正被占用，请稍后重试": ["File is in use; try again shortly", "ファイルが使用中です。しばらくしてから再試行してください"],
   "无权访问此游戏目录": ["Cannot access this game folder", "このゲームフォルダーにアクセスできません"],
   "此游戏暂不支持跨端运行": ["This game cannot run on other devices yet", "このゲームは他端末での実行に未対応です"],
-  "64 位程序，仅限 Windows": ["64-bit program — Windows only", "64 ビット版（Windows 専用）"],
+  "64 位程序（实验性）": ["64-bit program (experimental)", "64 ビット版（試験的）"],
   "主程序无法跨端运行": ["Program cannot run on other devices", "このプログラムは他端末で実行できません"],
   "暂不支持此文字编码": ["Unsupported text encoding", "この文字コードには未対応です"],
   "游戏共享": ["Game sharing", "ゲーム共有"],
