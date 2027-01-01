@@ -27,9 +27,16 @@ pub(super) struct Layout64 {
     pub pointer: bool,
 }
 
+/// An access whose bytes cells can hold.
+struct Cells<'a> {
+    offset: i32,
+    end: i32,
+    access: &'a FrameAccess,
+}
+
 impl FrameAccess {
-    fn end(&self) -> i32 {
-        self.offset.saturating_add(self.width.into())
+    pub(super) fn end(&self) -> i64 {
+        self.offset + i64::from(self.width)
     }
 }
 
@@ -37,12 +44,41 @@ impl Layout64 {
     /// Chooses the cells of a form whose accesses all go to memory. `used`
     /// counts the registers that the guest code itself needs.
     pub fn new(func: &Func, pointer: Option<u64>, used: usize) -> Self {
-        let accesses = frame_accesses(func, pointer);
+        let mut accesses = frame_accesses(func, pointer);
+        // Bytes that accesses share are promoted together or not at all.
+        let mut groups: Vec<(i64, i64, usize)> = Vec::new();
+        let mut spans: Vec<_> = accesses.iter().map(|a| (a.offset, a.end())).collect();
+        spans.sort_unstable();
+        for (start, end) in spans {
+            match groups.last_mut() {
+                Some((_, last, uses)) if start < *last => {
+                    *last = end.max(*last);
+                    *uses += 1;
+                }
+                _ => groups.push((start, end, 1)),
+            }
+        }
+        // Cells have dword offsets, and so must the end of the last one.
+        let near = |n: i64| i32::try_from(n).ok();
+        let mut groups: Vec<_> = (groups.into_iter())
+            .filter_map(|(start, end, uses)| Some((near(start)?, near(end)?, uses)))
+            .collect();
+        accesses.retain(|a| {
+            let mut groups = groups.iter().map(|&(start, end, _)| start..end);
+            near(a.offset).is_some_and(|at| groups.any(|group| group.contains(&at)))
+        });
+        let accesses: Vec<_> = (accesses.iter())
+            .map(|a| Cells {
+                offset: a.offset as i32,
+                end: a.end() as i32,
+                access: a,
+            })
+            .collect();
         let mut bytes = BTreeSet::new();
         let mut cuts = BTreeSet::new();
         for a in &accesses {
-            bytes.extend(a.offset..a.end());
-            cuts.extend([a.offset, a.end()]);
+            bytes.extend(a.offset..a.end);
+            cuts.extend([a.offset, a.end]);
         }
         let mut split = Vec::new();
         for (mut offset, mut left) in cells(&bytes, &cuts) {
@@ -57,19 +93,6 @@ impl Layout64 {
                 left -= width;
             }
         }
-        // Bytes that accesses share are promoted together or not at all.
-        let mut groups: Vec<(i32, i32, usize)> = Vec::new();
-        let mut spans: Vec<_> = accesses.iter().map(|a| (a.offset, a.end())).collect();
-        spans.sort_unstable();
-        for (start, end) in spans {
-            match groups.last_mut() {
-                Some((_, last, uses)) if start < *last => {
-                    *last = end.max(*last);
-                    *uses += 1;
-                }
-                _ => groups.push((start, end, 1)),
-            }
-        }
         groups.sort_by_key(|&(start, _, uses)| (std::cmp::Reverse(uses), start));
         let mut room = REGISTERS.saturating_sub(SCRATCH + used);
         let mut vectors = VECTORS;
@@ -77,7 +100,7 @@ impl Layout64 {
         for (start, end, _) in groups {
             let mut inside = accesses.iter().filter(|a| (start..end).contains(&a.offset));
             // Vector registers keep a cell that only they load and store.
-            if inside.all(|a| a.vector && (a.offset, a.end()) == (start, end)) {
+            if inside.all(|a| a.access.vector && (a.offset, a.end) == (start, end)) {
                 if vectors > 0 {
                     vectors -= 1;
                     kept.insert(start);
@@ -91,7 +114,7 @@ impl Layout64 {
                 continue;
             }
             let mut inside = accesses.iter().filter(|a| (start..end).contains(&a.offset));
-            if inside.any(|a| a.width == 16) {
+            if inside.any(|a| a.access.width == 16) {
                 continue;
             }
             let inside: Vec<_> = (split.iter())
@@ -108,15 +131,15 @@ impl Layout64 {
             .filter(|a| kept.contains(&a.offset))
             .collect();
         let written = |c: &Frame64| {
-            let mut stores = accesses.iter().filter(|a| a.store);
-            stores.any(|a| (a.offset..a.end()).contains(&c.offset))
+            let mut stores = accesses.iter().filter(|a| a.access.store);
+            stores.any(|a| (a.offset..a.end).contains(&c.offset))
         };
         Self {
             written: split.iter().map(written).collect(),
             cells: split,
-            pointer: accesses.iter().any(|a| a.pointer),
+            pointer: accesses.iter().any(|a| a.access.pointer),
             accesses: (accesses.iter())
-                .map(|a| ((a.pc, a.store), a.offset))
+                .map(|a| ((a.access.pc, a.access.store), a.offset))
                 .collect(),
         }
     }

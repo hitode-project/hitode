@@ -601,6 +601,67 @@ fn shared_store_is_visible_from_both_native_tiers() {
     assert_eq!(view.load_u8(0), 42);
 }
 
+// spec: A64-CTL-10, A64-AMD64-4, WINE-SYS-20
+#[test]
+fn code_in_a_file_view_dies_with_another_spaces_store() {
+    use adv_cpu_core::shared_memory::SharedAllocation;
+    use std::os::{fd::AsFd, unix::fs::FileExt};
+    const VIEW: u64 = SP + 0x4000;
+    let path = std::env::temp_dir().join(format!("adv-view-code-{}", std::process::id()));
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.set_len(4096).unwrap();
+    let view = || SharedAllocation::map_file(file.as_fd(), 0, 4096, true).unwrap();
+    let mut peer = SparseMemory::new(1);
+    peer.map_existing_shared(G, 4096, Prot::RW.into(), view())
+        .unwrap();
+    for (copied, compiled) in [(false, false), (false, true), (true, false), (true, true)] {
+        // add rax,1; dec rcx; jne head; int3
+        let code = [0x48, 0x83, 0xc0, 1, 0x48, 0xff, 0xc9, 0x75, 0xf7, 0xcc];
+        file.write_all_at(&code, 0).unwrap();
+        let mut e = executor(&[]);
+        let rx = Prot::RX.into();
+        if copied {
+            e.memory.map_copy_on_write(VIEW, 4096, rx, view())
+        } else {
+            e.memory.map_existing_shared(VIEW, 4096, rx, view())
+        }
+        .unwrap();
+        e.state.rip = VIEW;
+        e.state.regs[1] = 1 << 20;
+        for _ in 0..super::tier2::HOT {
+            assert_eq!(e.dispatch(3), None);
+        }
+        if compiled {
+            e.code.native.finish_compilation();
+            assert!(e.code.native.optimized(VIEW));
+        }
+        // A refresh without a store keeps all of it.
+        e.memory.refresh_shared_code();
+        assert!(e.code.native.ready(&e.memory, VIEW));
+
+        peer.write(G + 3, &[2]).unwrap();
+        e.memory.refresh_shared_code();
+        assert!(!e.code.native.ready(&e.memory, VIEW));
+        e.state.rip = VIEW;
+        e.state.regs[0] = 0;
+        e.state.regs[1] = 4;
+        assert_eq!(e.dispatch(3), None);
+        assert_eq!(e.state.regs[0], 2);
+        // The request of the old bytes may still finish.
+        e.code.native.finish_compilation();
+        assert!(!e.code.native.optimized(VIEW));
+        while e.dispatch(None).is_none() {}
+        assert_eq!(e.state.rip, VIEW + 9);
+        assert_eq!(e.state.regs[0], 8);
+    }
+}
+
 // spec: A64-AMD64-2, A64-MEM-11
 #[test]
 fn shared_tlb_through_both_ways_matches_tier0_until_revoked() {
@@ -1042,6 +1103,62 @@ fn forward_diamond_promotes_and_preserves_both_exits() {
             |e| {
                 e.state.regs[1] = 80;
                 e.state.regs[2] = choice;
+            },
+            &[],
+        );
+    }
+}
+
+// spec: A64-FLAG-2, A64-AMD64-3
+#[test]
+fn a_jump_out_of_the_trace_keeps_the_flags_of_its_path() {
+    // Each tail starts behind the trace: jc +6; mov edx,1; int3;
+    // mov edx,2; int3
+    const TAIL: [u8; 14] = [0x72, 6, 0xba, 1, 0, 0, 0, 0xcc, 0xba, 2, 0, 0, 0, 0xcc];
+    // jz L; `body`; jmp X; L: sub ebx,1; ret; X: tail
+    let forward = |body: &[u8]| {
+        let mut code = vec![0x74, body.len() as u8 + 2];
+        code.extend(body);
+        code.extend([0xeb, 4, 0x83, 0xeb, 1, 0xc3]);
+        code.extend(TAIL);
+        code
+    };
+    let bodies: [&[u8]; 4] = [
+        &[0x83, 0xc0, 1],             // add eax,1
+        &[0x83, 0xe8, 1],             // sub eax,1
+        &[0x83, 0xf8, 1],             // cmp eax,1
+        &[0x83, 0xc0, 1, 0x89, 0xc6], // add eax,1; mov esi,eax
+    ];
+    for body in bodies {
+        let code = forward(body);
+        for eax in [0, 1, 0x7fff_ffff, 0xffff_ffff] {
+            workload(&code, |e| e.state.regs[0] = eax, &[]);
+        }
+    }
+    let code = forward(bodies[0]);
+    let mut e = executor(&code);
+    e.state.regs[0] = 0xffff_ffff;
+    let trace = crate::translate::front::amd64::trace(&mut e.memory, G);
+    // The fallthrough path, to its RET.
+    assert_eq!(trace.last().unwrap().ip(), G + 10);
+    assert_eq!(e.dispatch(3), None);
+    assert!(e.code.native.completed);
+    assert_eq!(e.state.rip, G + 11);
+    // ZF, AF, PF and CF
+    assert_eq!(e.state.rflags & 0x8d5, 0x55);
+
+    // The same in a loop, which both tiers compile: cmp ecx,3; jne L;
+    // add eax,1; jmp X; L: sub ebx,1; dec ecx; jne head; int3; X: tail
+    let mut code = vec![
+        0x83, 0xf9, 3, 0x75, 5, 0x83, 0xc0, 1, 0xeb, 8, 0x83, 0xeb, 1, 0xff, 0xc9, 0x75, 0xef, 0xcc,
+    ];
+    code.extend(TAIL);
+    for eax in [0, 0x7fff_ffff, 0xffff_ffff] {
+        workload(
+            &code,
+            |e| {
+                e.state.regs[0] = eax;
+                e.state.regs[1] = 90;
             },
             &[],
         );

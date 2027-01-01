@@ -350,8 +350,12 @@ impl Analysis<'_> {
                 let taken = match self.edges[n] {
                     Edge::Join(to) => Some((self.needed[to], 0)),
                     Edge::Head => Some((self.head, ALL)),
-                    Edge::Out if i.mnemonic() != M::Jmp => Some((0, ALL)),
-                    _ => None,
+                    // A jump out of the unit has no cold edge that settles
+                    // what it owes, and its target may read every bit. What
+                    // follows it in the trace belongs to another path.
+                    Edge::Out if i.mnemonic() == M::Jmp => Some((ALL, 0)),
+                    Edge::Out => Some((0, ALL)),
+                    Edge::None => None,
                 };
                 if let Some(taken) = taken {
                     if i.mnemonic() == M::Jmp {

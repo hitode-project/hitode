@@ -212,3 +212,61 @@ fn a_pointer_may_come_from_the_frame_but_not_from_the_loop() {
     // mov rax, [rax]; dec rcx; jnz
     assert!(form(&[0x48, 0x8b, 0x00, 0x48, 0xff, 0xc9, 0x75, 0]).is_none());
 }
+
+// spec: A64-OPT-3, A64-MEM-7
+#[test]
+fn an_access_past_the_last_signed_offset_stays_in_memory() {
+    const LAST: [u8; 4] = 0x7fff_fffcu32.to_le_bytes();
+    const END: u64 = RSP + 0x8000_0000;
+    let huge = DATA..END + 0x1000;
+    let looped = |body: &[&[u8]]| form(&[&body.concat()[..], &[0xff, 0xc9, 0x75, 0]].concat());
+    let admit = |form: &Leased64| admit_in(form, &[(1, 9)], huge.clone(), 1 << 20);
+
+    // mov [rsp + 0x7ffffffc], eax
+    let store = looped(&[&[0x89, 0x84, 0x24], &LAST]).unwrap();
+    assert_eq!(accesses(&store), 1);
+    let slice = admit(&store).unwrap();
+    assert_eq!(slice.grants, [(END - 4..END, true)]);
+
+    // add edx, [rsp + 0x7ffffffc]
+    let load = looped(&[&[0x03, 0x94, 0x24], &LAST]).unwrap();
+    let slice = admit(&load).unwrap();
+    assert_eq!(slice.grants, [(END - 4..END, false)]);
+
+    // A byte earlier, every byte has an offset: mov [rsp + 0x7ffffffb], eax
+    let whole = looped(&[&[0x89, 0x84, 0x24, 0xfb], &LAST[1..]]).unwrap();
+    assert_eq!(accesses(&whole), 0);
+    let slice = admit(&whole).unwrap();
+    assert!(slice.grants.contains(&(END - 5..END - 1, true)));
+
+    // Accesses that share its bytes stay in memory as well, or the load
+    // would miss the store: mov [rsp + 0x7ffffffc], ax;
+    // add edx, [rsp + 0x7ffffffc]
+    let mixed = looped(&[&[0x66, 0x89, 0x84, 0x24], &LAST, &[0x03, 0x94, 0x24], &LAST]);
+    let mixed = mixed.unwrap();
+    assert_eq!(accesses(&mixed), 2);
+    assert!(admit(&mixed).is_some());
+}
+
+// spec: A64-OPT-3
+#[test]
+fn cells_far_apart_are_not_one_frame() {
+    // add [rsp + n], eax for each n; dec ecx; jnz
+    let frame = |offsets: [i32; 3]| {
+        let mut insns: Vec<Instruction> = Vec::new();
+        let mut at = CODE;
+        let mut push = |bytes: &[u8]| {
+            insns.push(decode(bytes, at));
+            at += bytes.len() as u64;
+        };
+        for n in offsets {
+            push(&[&[0x01, 0x84, 0x24][..], &n.to_le_bytes()].concat());
+        }
+        push(&[0xff, 0xc9]);
+        push(&[0x75, (3 * 7 + 4u8).wrapping_neg()]);
+        super::guarded(&insns, 64)
+    };
+    assert!(frame([8, 16, 24]).is_some());
+    // The distance of these cells has no signed dword.
+    assert!(frame([i32::MIN, 8, 0x7fff_fff0]).is_none());
+}

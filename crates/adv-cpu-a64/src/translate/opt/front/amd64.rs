@@ -243,8 +243,9 @@ pub(crate) fn guarded(insns: &[Instruction], pointer: u64) -> Option<Guarded64> 
     let span = |c: &Frame64| c.offset..c.offset + i32::from(c.width);
     let (first, last) = (layout.cells.first()?, layout.cells.last()?);
     let end = span(last).end;
-    let reach = (end - first.offset + WIDEST - 1).unsigned_abs();
-    let bits = reach.next_power_of_two().ilog2();
+    // Cells can lie almost 4 GiB apart.
+    let reach = i64::from(end) - i64::from(first.offset) + i64::from(WIDEST) - 1;
+    let bits = reach.unsigned_abs().next_power_of_two().ilog2();
     if 1 << bits > FRAME {
         return None;
     }
@@ -260,9 +261,8 @@ pub(crate) fn guarded(insns: &[Instruction], pointer: u64) -> Option<Guarded64> 
     let pointer = pointer.filter(|_| layout.pointer);
     // The entry block loads the cells, so none of its accesses is apart.
     let apart = |a: &FrameAccess| {
-        let behind = a.offset.saturating_add(a.width.into());
         let mut cells = layout.cells.iter().map(span);
-        cells.all(|c| behind <= c.start || c.end <= a.offset)
+        cells.all(|c| a.end() <= c.start.into() || i64::from(c.end) <= a.offset)
     };
     let accesses = frame_accesses(&func, pointer);
     let apart = accesses.iter().filter(|a| apart(a));

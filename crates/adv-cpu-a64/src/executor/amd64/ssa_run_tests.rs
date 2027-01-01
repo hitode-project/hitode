@@ -220,6 +220,31 @@ fn hot_loops_run_in_the_form_as_in_the_reference() {
     }
 }
 
+// spec: A64-OPT-3, A64-OPT-6, A64-AMD64-3
+#[test]
+fn a_slot_at_the_last_stack_displacement_keeps_its_stores() {
+    // add eax,[rsi]; mov [rsp+0x7ffffffc],eax; dec ecx; jne. The form loads
+    // the word once, which makes it worth running.
+    let code = [
+        0x03, 0x06, 0x89, 0x84, 0x24, 0xfc, 0xff, 0xff, 0x7f, 0xff, 0xc9, 0x75, 0xf3,
+    ];
+    const SLOT: u64 = DATA + 0x4000;
+    const WORD: u32 = 0x0102_0304;
+    let mut pair = Pair::new(&code, |e| {
+        e.memory.write(DATA, &WORD.to_le_bytes()).unwrap();
+        e.state.regs[0] = 0;
+        e.state.regs[1] = 5000;
+        e.state.regs[4] = SLOT - 0x7fff_fffc;
+        e.state.regs[6] = DATA;
+    });
+    pair.finish(None, "slot");
+    assert!(pair.native.optimized_loop_runs() > 0);
+    let mut slot = [0; 4];
+    pair.native.memory.read(SLOT, &mut slot).unwrap();
+    assert_eq!(u32::from_le_bytes(slot), WORD.wrapping_mul(5000));
+    assert_eq!(pair.fallbacks(), 0);
+}
+
 // spec: A64-CTL-7, A64-AMD64-4
 #[test]
 fn a_slice_of_the_form_ends_at_its_last_whole_iteration() {

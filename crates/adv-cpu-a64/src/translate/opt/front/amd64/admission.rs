@@ -322,11 +322,11 @@ impl<'a> Finder<'a> {
     }
 }
 
-/// An access at a constant offset from RSP at entry.
+/// An access at a constant offset from RSP at entry, of any distance.
 pub(super) struct FrameAccess {
     pub pc: u64,
     pub store: bool,
-    pub offset: i32,
+    pub offset: i64,
     pub width: u8,
     /// Whether its address comes from RBP.
     pub pointer: bool,
@@ -367,7 +367,8 @@ pub(super) fn frame_accesses(func: &Func, pointer: Option<u64>) -> Vec<FrameAcce
             _ => (None, false),
         };
         if let Some(base) = base
-            && let Ok(offset) = i32::try_from(base.wrapping_add(at.offset) as i64)
+            && let offset = base.wrapping_add(at.offset) as i64
+            && offset.checked_add(width.into()).is_some()
         {
             out.push(FrameAccess {
                 pc,
