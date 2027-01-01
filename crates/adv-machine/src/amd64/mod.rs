@@ -5,6 +5,7 @@ pub use adv_cpu::amd64::{
     Amd64Cpu, Amd64State, ArchitecturalState64, Backend64, Exit64, FaultKind64, MemoryError,
     Permissions, ScalarStepError as Fault, SparseMemory, StateError64,
 };
+mod watch;
 use adv_cpu::{GuestVa, amd64::Access};
 use rustc_hash::FxHashMap;
 use std::time::Duration;
@@ -255,6 +256,7 @@ pub struct Machine64<C = Amd64Cpu> {
     cpu: C,
     pub vm: Vm64,
     pub state: Amd64State,
+    watch: watch::Watch,
 }
 
 // Keep the ABI and segment bases in the same architectural state.
@@ -299,6 +301,7 @@ impl Machine64 {
             cpu,
             vm: Vm64::new(memory),
             state,
+            watch: Default::default(),
         }
     }
 
@@ -476,13 +479,22 @@ impl<C: Cpu64> Machine64<C> {
 
     /// Let Backend64 enforce the host time budget and interrupts.
     pub fn run_until_exit(&mut self) -> Stop64 {
-        self.execute(None)
+        if self.watching_state() {
+            self.run_watched()
+        } else {
+            self.execute(None)
+        }
     }
 
     fn execute(&mut self, steps: Option<u64>) -> Stop64 {
         let exit = self
             .cpu
             .execute(&mut self.state, &mut self.vm.memory, steps);
+        self.stop(exit)
+    }
+
+    /// What `exit` asks of the machine's owner.
+    fn stop(&mut self, exit: Exit64) -> Stop64 {
         match exit {
             Exit64::Syscall { .. } => Stop64::Syscall(self.state.regs[0] as u32),
             Exit64::BudgetExceeded { .. } | Exit64::Reschedule => Stop64::Budget,

@@ -100,6 +100,7 @@ impl Modules {
         let worker = thread::Builder::new()
             .name("code-index".into())
             .spawn(move || {
+                adv_sync::background::compilation_priority();
                 for image in requests {
                     if send.send(load(&cache, &image)).is_err() {
                         break;

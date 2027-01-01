@@ -25,6 +25,9 @@ from win64_dist import (  # noqa: E402
     MANIFEST_DIR,
     PINS,
     PREFIX_TEMPLATE,
+    READER64,
+    READER_FILES,
+    READER_LICENSE,
     REQUIRED_NLS,
     REQUIRED_WIN64,
     REQUIRED_WOW64,
@@ -150,6 +153,13 @@ class Win64DistributionTests(unittest.TestCase):
             else:
                 path.write_bytes(pe32_header())
         self.populate_nls()
+
+    def install_reader(self):
+        (self.root / READER64).write_bytes(pe_header())
+        folder = self.root / READER_LICENSE
+        folder.mkdir(parents=True)
+        for name in READER_FILES:
+            (folder / name).write_bytes(b"synthetic reader source")
 
     def run_cli(self, action, *extra):
         return subprocess.run(
@@ -385,8 +395,10 @@ class Win64DistributionTests(unittest.TestCase):
         self.ok("create", "--layout", "unified", "--require-prefix-template")
         self.ok("verify", "--layout", "unified", "--require-prefix-template")
 
+    # spec: HOST-LIB-17
     def test_pack_x64_holds_only_the_win64_layer_and_is_reproducible(self):
         self.populate_wow64()
+        self.install_reader()
         write_prefix_template(self.root)
         fonts = self.root / PREFIX_TEMPLATE / "drive_c" / "windows" / "Fonts"
         fonts.mkdir(parents=True)
@@ -419,6 +431,11 @@ class Win64DistributionTests(unittest.TestCase):
         self.assertEqual((record["component"], record["wine"]), ("wine-x64", version))
         self.assertEqual(files, layer | {X64_MANIFEST})
         self.assertLessEqual(REQUIRED_WIN64, layer)
+        self.assertIn(READER64, layer)
+        self.assertIn(f"{READER_LICENSE}/LunaTranslator.tar.gz", layer)
+        self.assertIn(f"{READER_LICENSE}/LICENSE", layer)
+        self.assertIn(f"{READER_LICENSE}/NOTICE.json", layer)
+        self.assertIn(f"{READER_LICENSE}/guest.cpp", layer)
         self.assertIn(f"{IDENTITY}/x86_64-windows/ntdll.dll.tsv", layer)
         self.assertIn(f"{PREFIX_TEMPLATE}/system.reg", layer)
         # The i386 build, its identity tables and shared data are bundled already.
@@ -441,6 +458,7 @@ class Win64DistributionTests(unittest.TestCase):
     # spec: NAT-ID-1
     def test_pack_x64_trims_coff_tables_as_the_bundled_half_does(self):
         self.populate_wow64()
+        self.install_reader()
         write_prefix_template(self.root)
         source = fixture64()
         module = self.root / WINDOWS64 / "symbols.dll"
@@ -468,6 +486,7 @@ class Win64DistributionTests(unittest.TestCase):
 
     def test_pack_x64_defers_whole_blocks_of_modules_no_startup_needs(self):
         self.populate_wow64()
+        self.install_reader()
         write_prefix_template(self.root)
         identity = self.root / IDENTITY / "x86_64-windows" / "ntdll.dll.tsv"
         identity.parent.mkdir(parents=True)
@@ -543,6 +562,13 @@ class Win64DistributionTests(unittest.TestCase):
         identity = self.root / IDENTITY / "x86_64-windows" / "ntdll.dll.tsv"
         identity.parent.mkdir(parents=True)
         identity.write_text("0123456789abcdef\n", encoding="utf-8")
+        self.ok("create")
+        self.rejects("pack-x64", "missing directory", str(output))
+        self.install_reader()
+        source = self.root / READER_LICENSE / "LunaTranslator.tar.gz"
+        source.unlink()
+        self.rejects("create", "LunaTranslator.tar.gz")
+        source.write_bytes(b"synthetic reader source")
         self.ok("create")
         self.rejects("pack-x64", "outside the distribution", str(self.root / DATA))
         (self.root / WINDOWS64 / "win32u.dll").write_bytes(pe_header() + b"changed")

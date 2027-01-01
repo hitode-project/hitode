@@ -1441,18 +1441,20 @@ mod launch {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-IN-2, NT-FILE-3, WINE-UNIX-6, A64-AMD64-1
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-IN-2, NT-FILE-3, WINE-UNIX-6, WINE-UNIX-8, HOST-OVL-10, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn native_window_input() {
         isolated("launch::native_window_input_child");
     }
 
-    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-IN-2, NT-FILE-3, WINE-UNIX-6, A64-AMD64-1
+    // spec: WINE-GFX-4, WINE-GFX-5, WINE-GFX-6, WINE-GFX-7, WINE-IN-1, WINE-IN-2, NT-FILE-3, WINE-UNIX-6, WINE-UNIX-8, HOST-OVL-10, A64-AMD64-1
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     #[ignore = "Wine owns process-global server state"]
     fn native_window_input_child() {
+        use adv_runtime::wine::text_records::{Code, TextRecord};
+
         let Some((dist, _)) = native_wine() else {
             return;
         };
@@ -1487,6 +1489,8 @@ mod launch {
         let mut session = host
             .start_amd64_with_options(&config, options, |_, _| Ok(()))
             .unwrap();
+        let drawing_thread = session.thread.tid;
+        session.set_text_lines(true);
         session
             .machine
             .set_execution_budget(Some(Duration::from_millis(150)));
@@ -1516,6 +1520,41 @@ mod launch {
                 session.machine.state.rip
             );
         }
+        let batch = session.take_text_records();
+        let [
+            TextRecord::Line(text),
+            TextRecord::Line(indices),
+            TextRecord::Line(transformed),
+            TextRecord::Line(window),
+        ] = batch.records.as_slice()
+        else {
+            panic!("{batch:?}");
+        };
+        assert_eq!(text.thread, drawing_thread);
+        assert_eq!(transformed.dc, text.dc);
+        assert_eq!(transformed.glyphs[0].origin, [9, 30]);
+        assert_ne!(window.dc, text.dc);
+        assert_eq!(window.glyphs[0].code, Code::Unicode('W' as u32));
+        assert_eq!(
+            (text.thread, text.font, text.dc),
+            (indices.thread, indices.font, indices.dc)
+        );
+        assert!(text.plane.is_none() && indices.plane.is_none());
+        assert_eq!(text.clip, Some([0, 0, 30, 32]));
+        assert_eq!(text.glyphs[0].code, Code::Unicode('A' as u32));
+        assert_eq!(indices.glyphs.len(), 2);
+        for (glyph, (ch, origin)) in indices.glyphs.iter().zip([('A', [1, 25]), ('B', [16, 22])]) {
+            let Code::Index(index) = glyph.code else {
+                panic!("{glyph:?}")
+            };
+            assert_eq!(glyph.origin, origin);
+            assert!(
+                session
+                    .glyph_characters(indices.font, index)
+                    .contains(&(ch as u32))
+            );
+        }
+        session.set_text_lines(false);
         assert!(session.thread_count() >= 2);
         assert!(
             session
@@ -3414,6 +3453,236 @@ mod launch {
         assert!(end >= tick, "{start} to {end}");
     }
 
+    // spec: PROC-CLOCK-6, PROC-CLOCK-7, PROC-MACH-2
+    fn standing_loops(host: &mut Host, config: &Config<'_>) {
+        use iced_x86::code_asm::*;
+        // The worker rests this often before it ends the loop, so that ticks
+        // would give the loop 500 rounds and its own deadlines give it few.
+        const RESTS: u64 = 10;
+        const COUNT: u64 = DATA + 56;
+        const EVENT: u64 = DATA + 64;
+        // `observe` leaves what it found in EAX. Nothing counts the laps.
+        let stand = |a: &mut CodeAssembler, observe: &dyn Fn(&mut CodeAssembler)| {
+            let args = [
+                WORKER,
+                0x1fffff,
+                0,
+                u64::MAX,
+                WORKER_CODE,
+                DATA,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            invoke(a, "NtCreateThreadEx", &args, &[]);
+            let mut lap = a.create_label();
+            a.nop().unwrap(); // `invoke` ends in a label
+            a.set_label(&mut lap).unwrap();
+            observe(a);
+            a.mov(edi, eax).unwrap();
+            invoke(a, "NtYieldExecution", &[], &[]);
+            a.test(edi, edi).unwrap();
+            a.jz(lap).unwrap();
+        };
+        let rest = |a: &mut CodeAssembler| {
+            let mut again = a.create_label();
+            a.mov(qword_ptr(rbx + 56), RESTS as i32).unwrap();
+            a.set_label(&mut again).unwrap();
+            invoke(a, "NtDelayExecution", &[0, DELAY], &[]);
+            a.dec(qword_ptr(rbx + 56)).unwrap();
+            a.jnz(again).unwrap();
+        };
+        let flag = |a: &mut CodeAssembler| {
+            a.mov(eax, dword_ptr(rbx + 8)).unwrap();
+        };
+        let set = |a: &mut CodeAssembler| {
+            a.mov(dword_ptr(rbx + 8), 1).unwrap();
+        };
+        let rested = |session: &Session64, start: Instant, what: &str| {
+            let elapsed = start.elapsed().as_millis() as u64;
+            let stats = session.scheduling();
+            let (rounds, events, steps) = (
+                stats.polling_rounds,
+                stats.event_rounds,
+                stats.witnessed_instructions,
+            );
+            let report = format!(
+                "{what}: {elapsed} ms, {rounds} rounds, {events} without a tick, \
+                 {steps} witnessed instructions"
+            );
+            println!("{report}");
+            assert_eq!(word(&session.machine, COUNT), 0, "{report}");
+            assert!(elapsed >= 50 * RESTS, "{report}");
+            assert!(events >= RESTS / 2, "{report}");
+            assert!(rounds < 25 * RESTS, "{report}");
+            assert!(steps / events < 1 << 14, "{report}");
+        };
+
+        let start = Instant::now();
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| stand(a, &flag),
+            |a| {
+                rest(a);
+                set(a);
+            },
+        );
+        rested(&session, start, "memory");
+        drop(session);
+
+        // The try of an object that the worker signals.
+        let start = Instant::now();
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                invoke(a, "NtCreateEvent", &[EVENT, 0x1f0003, 0, 1, 0], &[]);
+                stand(a, &|a| {
+                    a.mov(qword_ptr(rbx + 72), 0).unwrap();
+                    invoke(a, "NtWaitForSingleObject", &[EVENT, 0, DATA + 72], &[0]);
+                    a.xor(eax, 0x102).unwrap(); // STATUS_TIMEOUT
+                    a.cmp(eax, 1).unwrap();
+                    a.sbb(eax, eax).unwrap();
+                    a.inc(eax).unwrap();
+                });
+            },
+            |a| {
+                rest(a);
+                invoke(a, "NtSetEvent", &[EVENT, 0], &[0]);
+            },
+        );
+        rested(&session, start, "object");
+        drop(session);
+
+        let start = Instant::now();
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                a.mov(rax, qword_ptr(0x48u64).gs()).unwrap();
+                a.mov(qword_ptr(rbx + 24), rax).unwrap();
+                stand(a, &|a| {
+                    a.mov(r10, RESULTS).unwrap();
+                    a.xor(edx, edx).unwrap();
+                    a.xor(r8d, r8d).unwrap();
+                    a.xor(r9d, r9d).unwrap();
+                    a.mov(qword_ptr(rsp + 40), 1).unwrap(); // PM_REMOVE
+                    a.mov(eax, 0x14ca).unwrap(); // NtUserPeekMessage
+                    a.syscall().unwrap();
+                });
+            },
+            |a| {
+                rest(a);
+                a.mov(r10, qword_ptr(rbx + 24)).unwrap();
+                a.mov(edx, 0x8003).unwrap();
+                a.xor(r8d, r8d).unwrap();
+                a.xor(r9d, r9d).unwrap();
+                a.mov(eax, 0x14d2).unwrap(); // NtUserPostThreadMessage
+                a.syscall().unwrap();
+            },
+        );
+        rested(&session, start, "messages");
+        assert_eq!(word(&session.machine, RESULTS + 8) as u32, 0x8003);
+        drop(session);
+
+        // No delivery ends the loops below. Sleeping for one would hang them.
+        let ticks = |session: &Session64, start: Instant, what: &str| {
+            let stats = session.scheduling();
+            let (elapsed, rounds) = (start.elapsed().as_millis(), stats.polling_rounds);
+            println!("{what}: {elapsed} ms, {rounds} rounds");
+            assert_eq!(stats.event_rounds, 0, "{what}");
+            assert!(stats.polling_rounds >= 50, "{what}");
+        };
+        let idle = |_: &mut CodeAssembler| ();
+        // The interrupt time, which the host stores to the shared page.
+        let shared = u64::from(adv_nt::kuser::ADDRESS) + 8;
+        let start = Instant::now();
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                let mut lap = a.create_label();
+                a.mov(rsi, shared).unwrap();
+                a.mov(r12, qword_ptr(rsi)).unwrap();
+                a.add(r12, 1_000_000).unwrap();
+                a.set_label(&mut lap).unwrap();
+                invoke(a, "NtYieldExecution", &[], &[]);
+                a.cmp(qword_ptr(rsi), r12).unwrap();
+                a.jb(lap).unwrap();
+            },
+            idle,
+        );
+        ticks(&session, start, "shared clock");
+        drop(session);
+
+        // The time-stamp counter.
+        let start = Instant::now();
+        let session = polled(
+            host,
+            config,
+            None,
+            |a| {
+                let mut lap = a.create_label();
+                let now = |a: &mut CodeAssembler| {
+                    a.rdtsc().unwrap();
+                    a.shl(rdx, 32).unwrap();
+                    a.or(rax, rdx).unwrap();
+                };
+                now(a);
+                a.mov(r12, rax).unwrap();
+                a.mov(r13, adv_cpu::TSC_FREQ / 10).unwrap();
+                a.set_label(&mut lap).unwrap();
+                invoke(a, "NtYieldExecution", &[], &[]);
+                now(a);
+                a.sub(rax, r12).unwrap();
+                a.cmp(rax, r13).unwrap();
+                a.jb(lap).unwrap();
+            },
+            idle,
+        );
+        ticks(&session, start, "time-stamp counter");
+        drop(session);
+
+        // Bounded tries of an event, counted in a register and in memory.
+        for (memory, tries) in [(false, 50), (false, 300), (true, 300)] {
+            let start = Instant::now();
+            let session = polled(
+                host,
+                config,
+                None,
+                |a| {
+                    invoke(a, "NtCreateEvent", &[EVENT, 0x1f0003, 0, 1, 0], &[]);
+                    let mut lap = a.create_label();
+                    a.mov(r12d, tries).unwrap();
+                    a.mov(dword_ptr(rbx + 80), tries).unwrap();
+                    a.set_label(&mut lap).unwrap();
+                    a.mov(qword_ptr(rbx + 72), 0).unwrap();
+                    invoke(a, "NtWaitForSingleObject", &[EVENT, 0, DATA + 72], &[0]);
+                    invoke(a, "NtYieldExecution", &[], &[]);
+                    if memory {
+                        a.dec(dword_ptr(rbx + 80)).unwrap();
+                    } else {
+                        a.dec(r12d).unwrap();
+                    }
+                    a.jnz(lap).unwrap();
+                },
+                idle,
+            );
+            if tries == 50 {
+                assert_eq!(session.scheduling().polling_rounds, 0);
+            } else {
+                ticks(&session, start, "bounded tries");
+            }
+        }
+    }
+
     /// Where the fronts' COM interface headers live below 4 GiB.
     const INTERFACES: std::ops::Range<u64> = 0x1_0000..0x1_0000_0000;
 
@@ -3813,10 +4082,11 @@ mod launch {
             @vertex fn vs(@location(0) xy:vec2f)->@builtin(position) vec4f {
                 return vec4f(xy,0.5,1.0);
             }
-            struct Tint { blue: array<f32,1>, rg: vec2f, alpha: f32 }
+            // The block stride does not divide a power-of-two upload offset.
+            struct Tint { blue: array<f32,1>, rg: vec2f, alpha: array<f32,2> }
             var<immediate> tint: Tint;
             @fragment fn fs()->@location(0) vec4f {
-                return vec4f(tint.rg,tint.blue[0],tint.alpha);
+                return vec4f(tint.rg,tint.blue[0],tint.alpha[0]);
             }
         ",
         )
@@ -5027,6 +5297,7 @@ mod launch {
         worker_event(&mut host, &config);
         paused_wait(&mut host, &config);
         polling_loops(&mut host, &config);
+        standing_loops(&mut host, &config);
         inspected_messages(&mut host, &config);
         native_win32k(&mut host, &config);
         automatic_fronts(&mut host, &config);

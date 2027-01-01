@@ -191,6 +191,7 @@ impl Tier0 {
         let rip = GuestVa(state.rip);
         let entry = match self.lookup(state.rip, space) {
             Ok(entry) => {
+                space.witness_fetch(&entry.pages);
                 if count_entry {
                     entry.executions = entry.executions.saturating_add(1);
                 }

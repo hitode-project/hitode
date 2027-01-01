@@ -505,7 +505,7 @@ impl Thread64 {
         result
     }
 
-    pub(crate) fn grow(&mut self, vm: &mut Vm64, limit: GuestVa) -> Result<(), Status> {
+    pub fn grow(&mut self, vm: &mut Vm64, limit: GuestVa) -> Result<(), Status> {
         vm.memory
             .check(self.teb.0 + 0x10, 8, Access::Write)
             .map_err(|_| status::ACCESS_VIOLATION)?;

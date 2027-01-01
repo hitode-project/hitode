@@ -21,6 +21,30 @@ fn with_window(code: &[u8], width: usize) -> Amd64Executor {
     e
 }
 
+// spec: EXEC-PROBE-1, A64-AMD64-1
+#[test]
+fn selecting_an_instruction_retires_every_copy_until_a_single_step_commits() {
+    let mut e = executor(&[
+        0xff, 0xc0, 0xeb, 1, 0xcc, // inc eax; jmp body
+        0xff, 0xc1, 0xff, 0xc3, 0xcc, // inc ecx; inc ebx; int3
+    ]);
+    let pc = G + 7;
+    assert_eq!(e.dispatch(4), None);
+    assert!(e.code.native.ready(&e.memory, G));
+    e.state.rip = G;
+    e.memory.set_instruction_probes([pc]);
+    assert_eq!(e.memory.probe_instruction(pc).unwrap(), [0xff, 0xc3]);
+    assert_eq!(e.run_slice(), None);
+    assert_eq!(e.run_slice(), Some(Exit64::Probe));
+    assert_eq!((e.state.rip, e.state.regs[3]), (pc, 1));
+    assert_eq!(e.step(), None);
+    assert_eq!((e.state.rip, e.state.regs[3]), (pc + 2, 2));
+    e.memory.set_instruction_probes([]);
+    e.state.rip = G;
+    assert_eq!(e.run_slice(), None);
+    assert_eq!((e.state.rip, e.state.regs[3]), (pc + 2, 3));
+}
+
 fn promote(e: &mut Amd64Executor, fuel: u64) {
     for _ in 0..super::tier2::HOT {
         assert_eq!(e.dispatch(fuel), None);

@@ -211,10 +211,11 @@ impl Amd64Executor {
     #[cfg(native)]
     fn dispatch(&mut self, fuel: impl Into<Option<u64>>) -> Option<Exit64> {
         use store::Run;
+        let fuel = fuel.into();
         let result = if self.state.rflags & 0x10100 == 0 {
             self.code
                 .native
-                .run(&mut self.memory, &mut self.state, fuel.into(), &self.tier0)
+                .run(&mut self.memory, &mut self.state, fuel, &self.tier0)
         } else {
             Run::Interpret
         };
@@ -224,6 +225,11 @@ impl Amd64Executor {
             Run::Replay => {
                 self.interpreted += 1;
                 self.tier0.replay(&mut self.state, &mut self.memory)
+            }
+            Run::Interpret
+                if fuel.is_none() && self.memory.has_instruction_probe(self.state.rip) =>
+            {
+                Some(Exit64::Probe)
             }
             Run::Interpret => {
                 self.interpreted += 1;
@@ -357,6 +363,9 @@ impl Amd64Executor {
         }
         #[cfg(not(native))]
         {
+            if self.memory.has_instruction_probe(self.state.rip) {
+                return Some(Exit64::Probe);
+            }
             self.step()
         }
     }

@@ -86,6 +86,21 @@ static int indexed_text(HDC dc, HFONT font)
         } else if (bits[i] == 7) ink++;
         else if (bits[i]) return 36;
     }
+    WORD glyphs[2];
+    INT steps[] = { 15, 3, 14, 0 };
+    SetTextAlign(memory, TA_BASELINE);
+    if (GetGlyphIndicesW(memory, L"AB", 2, glyphs, 0) != 2 ||
+        !ExtTextOutW(memory, 1, 25, ETO_GLYPH_INDEX | ETO_PDY, NULL, glyphs, 2, steps) ||
+        !GdiFlush()) return 43;
+    /* A transform and an application clip must reach Wine together with lpDx. */
+    memset(bits, 19, 32 * 32);
+    SetBkColor(memory, RGB(255, 255, 255));
+    if (!SetViewportOrgEx(memory, 9, 5, NULL) ||
+        IntersectClipRect(memory, 2, 2, 8, 9) == ERROR ||
+        !ExtTextOutW(memory, 0, 25, ETO_OPAQUE, &clip, L"A", 1, steps) ||
+        !GdiFlush()) return 44;
+    if (bits[7 * 32 + 11] != 7 || bits[7 * 32 + 10] != 19 || bits[5 * 32 + 9] != 19)
+        return 45;
     SelectObject(memory, old_font);
     SelectObject(memory, old_bitmap);
     DeleteObject(bitmap);
@@ -264,6 +279,7 @@ int main(int argc, char **argv)
     if (i == bytes) return 31;
     int result = indexed_text(dc, font);
     if (result) return result;
+    if (!ExtTextOutW(dc, 5, 6, ETO_IGNORELANGUAGE, NULL, L"W", 1, NULL)) return 46;
     SetTextCharacterExtra(dc, 3);
     SIZE spaced;
     if (!GetTextExtentPoint32W(dc, L"\x6f22\x5b57", 2, &spaced) || spaced.cx != size.cx + 6) return 16;

@@ -287,7 +287,7 @@ The pinned Wine source carries both through `tools/wine/patches`.
 
 A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`. The queue keeps at most 4,096 records and 2 MiB of probe payloads in total. Longer strings share that budget.
 
-`set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the bundled x86 text provider, which returns its registration table on attach. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
+`set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the provider of the foreground process’s width. The i386 provider ships with Wine and the AMD64 provider with the Win64 component. Attach returns a registration table. The owner uses guest-width addresses for registrations, pointer chains, return contexts and split values. A Win64 reader receives all sixteen general registers in encoding order followed by RFLAGS. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
 
 ### WINE-UNIX-9 Host cryptography
 
@@ -654,6 +654,7 @@ Process startup MUST register the prefix's drive letters in the server namespace
 
 The prefix is a Win64 one on either kind of installation (WINE-SES-3, WINE-SES-10).
 Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) stay omitted from both system folders; refreshing an older prefix removes stale symlinks while leaving regular files intact.
+Each launch refreshes the links to Wine's original i386 Media Foundation and XAudio2 modules, even after host DLLs take their public names.
 
 ### WINE-SES-2 Host wakes
 

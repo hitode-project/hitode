@@ -1,4 +1,5 @@
 //! Unix libraries of a native Wine process.
+use super::super::fonts::native64;
 use super::*;
 use adv_cpu::GuestVa;
 use adv_unix::sysv64::{self, Call, Class};
@@ -6,7 +7,7 @@ use adv_unix::sysv64::{self, Call, Class};
 /// Work to perform on the original SysV frame after the PE call returns.
 pub(super) enum Return {
     Value,
-    Syscall(u64, Option<Box<FontQuery>>),
+    Syscall(u64, Option<FontCall>),
     Freed,
     String {
         bytes: Vec<u8>,
@@ -25,7 +26,15 @@ impl Return {
         call.resume(&mut session.machine, pc)
             .map_err(|e| format!("Unix return: {e:?}"))?;
         if let Self::Syscall(_, Some(query)) = self {
-            return query.resume(session);
+            match query {
+                FontCall::Query(query) => return query.resume(session),
+                FontCall::Record(line) => {
+                    if session.machine.state.regs[0] as u32 != 0 {
+                        line.record(&mut session.host.ext);
+                    }
+                    return Ok(());
+                }
+            }
         }
         self.complete(&mut session.machine)
     }
@@ -57,10 +66,15 @@ impl Return {
     }
 }
 
+pub(super) enum FontCall {
+    Query(Box<FontQuery>),
+    Record(Box<native64::PendingLine>),
+}
+
 // Query the real DC and font object through win32u, without mirroring the
 // GDI handle table or retaining an HDC after Wine releases it.
 pub(super) struct FontQuery {
-    kind: super::super::fonts::native64::Kind,
+    kind: native64::Kind,
     args: [u64; 8],
     font: bool,
 }
@@ -78,7 +92,7 @@ impl FontQuery {
                 .elf
                 .export(b"NtGdiExtGetObjectW")
                 .ok_or("missing NtGdiExtGetObjectW")?;
-            return session.call_win32u(entry, 3, Some(self));
+            return session.call_win32u(entry, 3, Some(FontCall::Query(self)));
         }
         let ptr = m.state.regs[4];
         if self.font {
@@ -113,8 +127,22 @@ impl Session64 {
                 .argument(i)
                 .map_err(|e| format!("font query: {e:?}"))?;
         }
-        if !kind.handles(&args) {
-            return self.call_win32u(entry, count, None);
+        if matches!(kind, native64::Kind::Output) {
+            let after = match native64::output(
+                &mut self.host.ext,
+                &mut self.machine.vm.memory,
+                &mut self.process,
+                &args,
+                self.thread.tid,
+            ) {
+                Some(native64::Output::Painted(ok)) => {
+                    self.machine.state.regs[0] = u64::from(ok);
+                    return Ok(());
+                }
+                Some(native64::Output::Observe(line)) => Some(FontCall::Record(line)),
+                None => None,
+            };
+            return self.call_win32u(entry, count, after);
         }
         let entry = self
             .elf
@@ -124,11 +152,11 @@ impl Session64 {
         self.call_win32u(
             entry,
             2,
-            Some(Box::new(FontQuery {
+            Some(FontCall::Query(Box::new(FontQuery {
                 kind,
                 args,
                 font: false,
-            })),
+            }))),
         )
     }
 
@@ -167,7 +195,7 @@ impl Session64 {
         &mut self,
         entry: GuestVa,
         count: usize,
-        query: Option<Box<FontQuery>>,
+        query: Option<FontCall>,
     ) -> Result<(), String> {
         let pc = self.machine.state.rip;
         let call = Call::enter(
@@ -182,7 +210,7 @@ impl Session64 {
                 .unix
                 .push((call, Return::Syscall(pc, query))),
             Err(_) => {
-                if query.is_some_and(|q| q.font) {
+                if matches!(query, Some(FontCall::Query(q)) if q.font) {
                     self.machine.state.regs[4] += 96;
                 }
                 self.machine.state.regs[0] = adv_nt::status::ACCESS_VIOLATION.into()
@@ -260,7 +288,7 @@ impl Session64 {
             .load_unixlib(&mut self.machine, name, &bytes, &mut self.fronts.symbols)
             .map_err(|e| format!("{name}: {e}"))?;
         if name == "win32u.so" {
-            for (name, kind) in super::super::fonts::native64::Kind::EXPORTS {
+            for (name, kind) in native64::Kind::EXPORTS {
                 if let Some(entry) = self.elf.symbol(base, name) {
                     self.fronts.font_queries.insert(entry, kind);
                 }

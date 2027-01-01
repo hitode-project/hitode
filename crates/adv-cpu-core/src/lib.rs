@@ -40,6 +40,7 @@ pub mod memory_access;
 pub mod native_region;
 #[doc(hidden)]
 pub mod perf_map;
+mod poll_witness;
 pub mod probe;
 pub mod quick;
 #[doc(hidden)]

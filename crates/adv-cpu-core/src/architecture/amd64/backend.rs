@@ -89,6 +89,9 @@ pub struct Fault64 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit64 {
+    /// A run stopped before the selected instruction. An explicit step
+    /// executes it once, including its normal fault or host transfer.
+    Probe,
     Parked,
     BudgetExceeded {
         rip: GuestVa,

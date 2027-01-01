@@ -408,6 +408,8 @@ impl Host {
         {
             return Err("KiUserExceptionDispatcher is not executable".into());
         }
+        images.name(base, startup.image.rsplit(['\\', '/']).next().unwrap());
+        images.name(native_base, "ntdll.dll");
         let mut process = Process64::new_in_session(
             &mut machine.vm,
             images,
@@ -604,6 +606,7 @@ impl Host {
         if reply.suspend != 0 {
             main.suspend_start(&mut host)?;
         }
+        host.services.proves_polls = true;
         let mut session = Session64 {
             fronts,
             workers,
@@ -638,6 +641,7 @@ impl Host {
             idle_until: None,
             round: Default::default(),
             image_observer,
+            text: Default::default(),
             processes_spawned: 1,
         };
         if graphics || frames.is_some() {

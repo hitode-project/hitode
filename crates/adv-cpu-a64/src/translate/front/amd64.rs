@@ -303,7 +303,7 @@ pub(crate) fn decode_path(
     for _ in 0..limit {
         // Page dependencies cover a single ascending interval, even when
         // the final instruction ends at the top of the address space.
-        if rip < start || rip > last {
+        if rip < start || rip > last || memory.has_instruction_probe(rip) {
             break;
         }
         let Ok(i) = memory.with_executable_bytes(rip, |bytes| {

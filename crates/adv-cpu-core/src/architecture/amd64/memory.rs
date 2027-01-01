@@ -16,6 +16,8 @@ use std::{
 
 #[path = "mono.rs"]
 mod mono;
+#[path = "witness.rs"]
+mod witness;
 
 pub const PAGE_SIZE: usize = 4096;
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
@@ -492,6 +494,7 @@ pub struct GuestAddressSpace {
     dirty_code_pages: FxHashSet<u64>,
     last_code_page: Option<u64>,
     call_sites: BTreeMap<u64, [u8; 5]>,
+    probes: FxHashSet<u64>,
     mono_bcl: bool,
     mono_verified: Option<(u64, u64)>,
     tlb: Box<NativeTlb>,
@@ -499,6 +502,7 @@ pub struct GuestAddressSpace {
     /// What the watched lines of pages with other writers held when code was
     /// last read from them. Those writers change no version here.
     shared_code: BTreeMap<u64, Box<[u8; PAGE_SIZE]>>,
+    witness: Option<Box<witness::Witness>>,
     #[cfg(feature = "testing")]
     pub lease_page_checks: usize,
 }
@@ -533,10 +537,12 @@ impl GuestAddressSpace {
             dirty_code_pages: FxHashSet::default(),
             last_code_page: None,
             call_sites: BTreeMap::new(),
+            probes: FxHashSet::default(),
             mono_bcl: false,
             mono_verified: None,
             files: Vec::new(),
             shared_code: BTreeMap::new(),
+            witness: None,
             #[cfg(feature = "testing")]
             lease_page_checks: 0,
             tlb: Box::new(NativeTlb {
@@ -619,6 +625,7 @@ impl GuestAddressSpace {
         grants: &[(Range<u64>, Access)],
         run: impl FnOnce(usize, *const NativeTlb) -> T,
     ) -> Option<T> {
+        self.lose_state();
         let mut slots = None;
         self.check_grants(grants, |vpn, bytes| match bytes {
             Bytes::Shared(..) | Bytes::Copy(..) | Bytes::Device(..) => None,
@@ -693,6 +700,7 @@ impl GuestAddressSpace {
     /// until the next change to the view, under exclusive ownership.
     #[cfg(unix)]
     pub fn direct_base(&self, lease: DirectLease) -> Option<usize> {
+        self.lose_state();
         let window = self.aperture.as_ref()?;
         (lease.space == self.id && lease.generation == window.generation)
             .then(|| window.host_base().wrapping_sub(window.guest.0 as usize))
@@ -759,6 +767,7 @@ impl GuestAddressSpace {
         runtime: *mut std::ffi::c_void,
         fuel: u64,
     ) -> u64 {
+        self.lose_state();
         let base = self.aperture.as_ref().map_or(0, NativeAperture::host_base);
         // SAFETY: the owner holds exclusive access for this invocation.
         let result = unsafe { entry(state, runtime, base, fuel, self) };
@@ -791,6 +800,17 @@ impl GuestAddressSpace {
 
     pub fn page_version(&self, address: u64) -> Option<u64> {
         self.page(address).map(|page| page.version)
+    }
+
+    /// A cached decode still depends on each page from which it was fetched.
+    pub(super) fn witness_fetch(&self, pages: &[(u64, u64)]) {
+        if let Some(witness) = &self.witness
+            && pages
+                .iter()
+                .any(|&(at, _)| self.page(at).is_none_or(|page| page.bytes.external()))
+        {
+            witness.lose();
+        }
     }
 
     pub fn code_lines(&self, address: u64) -> Option<u64> {
@@ -1159,6 +1179,7 @@ impl GuestAddressSpace {
 
     /// Give the shared pages of a mapped range private copies of their bytes.
     pub fn detach_shared(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
+        self.lose_state();
         for base in self.mapped_range(address, len)? {
             self.tlb.invalidate(base >> 12);
             self.page_mut(base).bytes.detach();
@@ -1176,6 +1197,7 @@ impl GuestAddressSpace {
         len: u64,
         copy: bool,
     ) -> Result<(), MemoryError> {
+        self.lose_state();
         let pages = self.mapped_range(address, len)?;
         let refused = pages.clone().find(|&base| {
             let page = self.page(base).unwrap();
@@ -1428,6 +1450,7 @@ impl GuestAddressSpace {
         let Some(dst) = self.direct_operand(target, len, crate::GuestAccess::Write) else {
             return false;
         };
+        self.witness_write(target, len);
         // SAFETY: the exclusive borrow keeps the whole checked span writable.
         unsafe { std::ptr::write_bytes(dst, value, len) };
         true
@@ -1442,6 +1465,7 @@ impl GuestAddressSpace {
         ) else {
             return false;
         };
+        self.witness_write(target, len);
         // SAFETY: the exclusive address-space borrow keeps both operands
         // accessible for this call. ptr::copy permits overlap in either direction.
         unsafe { std::ptr::copy(src, dst, len) };
@@ -1497,6 +1521,9 @@ impl GuestAddressSpace {
                     at += run as u64;
                     continue;
                 }
+                if page.bytes.external() {
+                    self.witness_read(at, n);
+                }
                 page.bytes.read(offset, &mut out[pos..pos + n]);
                 pos += n;
                 if pos >= out.len() || n > (chunk_last - at) as usize {
@@ -1512,6 +1539,7 @@ impl GuestAddressSpace {
     /// The guest owner is the only writer. Publish an indivisible word
     /// update to concurrent readers, retaining neighboring shared bytes.
     pub fn write_locked(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.witness_write(address, bytes.len());
         if !bytes.is_empty()
             && bytes.len() <= 4 - (address as usize & 3)
             && let Bytes::Shared(storage, base) = self.page_bytes_checked(address, Access::Write)?
@@ -1533,6 +1561,7 @@ impl GuestAddressSpace {
             return Ok(());
         }
         self.check(address, bytes.len(), Access::Write)?;
+        self.witness_write(address, bytes.len());
         let last = address + (bytes.len() as u64 - 1);
         let mut dirty_code = Vec::new();
         let mut at = address;
@@ -1659,6 +1688,33 @@ impl GuestAddressSpace {
                 at = page_last + 1;
             }
         }
+    }
+
+    /// A probe is an execution boundary, never a patch to guest bytes.
+    /// Retire copies, links and prepared regions through the code watches.
+    pub fn set_instruction_probes(&mut self, sites: impl IntoIterator<Item = u64>) {
+        let next = sites.into_iter().collect();
+        let old = std::mem::replace(&mut self.probes, next);
+        let pages: FxHashSet<_> = old
+            .symmetric_difference(&self.probes)
+            .map(|at| at & !PAGE_MASK)
+            .collect();
+        for page in pages {
+            if self.page(page).is_some() {
+                self.changed(page);
+            }
+        }
+    }
+
+    pub fn has_instruction_probe(&self, rip: u64) -> bool {
+        !self.probes.is_empty() && self.probes.contains(&rip)
+    }
+
+    /// The complete instruction seen by the executor, including redirects.
+    pub fn probe_instruction(&self, rip: u64) -> Option<Vec<u8>> {
+        let fetch = self.fetch(rip);
+        let insn = super::decode(rip, fetch.bytes()).ok()?.insn;
+        Some(fetch.bytes()[..insn.len()].to_vec())
     }
 
     /// Replace a verified direct call only on instruction fetch. The VM
@@ -1819,6 +1875,8 @@ impl GuestAddressSpace {
         if (last & !CHUNK_MASK) != chunk {
             return None;
         }
+        // Keeping more than is then lent is harmless.
+        self.witness_write(address, len);
         let leaf = self.leaves.get_mut(&chunk)?;
         let first_idx = slot(address);
         let last_idx = slot(last);

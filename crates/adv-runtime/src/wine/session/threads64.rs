@@ -74,6 +74,7 @@ pub(super) struct ThreadSlot64 {
     pub(super) unix: Vec<(adv_unix::sysv64::Call, unix64::Return)>,
     pub(super) callbacks: Vec<amd64::win32k::Callback>,
     pub(super) poller: polling64::Poller,
+    pub(super) text: probes64::Thread,
 }
 
 impl ThreadSlot64 {
@@ -126,6 +127,7 @@ impl ThreadSlot64 {
             unix: Vec::new(),
             callbacks: Vec::new(),
             poller: Default::default(),
+            text: Default::default(),
             state: State64::Ready,
             suspended: None,
         }
@@ -207,6 +209,7 @@ impl Session64 {
             unix: Vec::new(),
             callbacks: Vec::new(),
             poller: Default::default(),
+            text: Default::default(),
             state: State64::Ready,
         };
         if id == self.threads.len() {
@@ -248,6 +251,7 @@ impl Session64 {
         slot.unix.clear();
         slot.callbacks.clear();
         slot.notification = None;
+        slot.text = Default::default();
         let retired = if let Some((context, tls)) = slot.parked.take() {
             tls.retire(&mut self.machine)
                 .and(context.thread.retire(&mut self.machine))
@@ -290,6 +294,7 @@ impl Session64 {
     }
 
     pub(super) fn fail_process(&mut self, error: String) -> Stop {
+        self.end_witness(false);
         self.failed = Some(error.clone());
         for id in 0..self.threads.len() {
             if id != self.current {
@@ -307,6 +312,7 @@ impl Session64 {
             }
         }
         self.retire(self.current)?;
+        self.end_witness(false);
         self.finished = Some(code);
         Ok(())
     }
@@ -353,6 +359,9 @@ impl Session64 {
                 return self.driver_flow(flow);
             }
             Action::Image { base, path, bytes } => {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    self.process.images.name(base, name);
+                }
                 self.bind_image(base, &path, &bytes)?;
                 self.image_loaded(base.0, bytes);
                 return Ok(false);
@@ -686,13 +695,14 @@ impl Session64 {
                 self.wake.wait(timeout).map_err(|e| e.to_string())?;
                 continue;
             }
+            let before = self.stirred();
             serve64(&mut self.machine.vm, &mut self.host, self.current as u32)?;
             server::run(&mut nt(&mut self.host, self.current as u32));
             self.signals()?;
             if matches!(self.threads[self.current].state, State64::Stopping(_)) {
                 continue;
             }
-            let polling = self.polling_until();
+            let polling = self.polling_until(before != self.stirred());
             let busy = self.workers.files.busy();
             let mut next = None;
             for delta in 1..=self.threads.len() {
@@ -845,7 +855,8 @@ impl Session64 {
                 .borrow()
                 .guest_deadline
                 .map(|ticks| self.host.services.timer_tick(ticks.div_ceil(10)));
-            let until = next.into_iter().chain(server).chain(polling).min();
+            let tick = polling.and_then(polling64::Pause::tick);
+            let until = next.into_iter().chain(server).chain(tick).min();
             if !self.family_slice
                 && polling.is_none()
                 && let Some(at) = until
@@ -865,6 +876,7 @@ impl Session64 {
             let result = self.wake.wait(timeout);
             self.host.services.clock.begin_work();
             result.map_err(|e| e.to_string())?;
+            self.end_event_round();
         }
     }
 
@@ -966,11 +978,13 @@ impl Session64 {
     }
 
     pub(super) fn run_frame(&mut self, deadline: Option<Instant>) -> Result<FrameExit64, String> {
+        self.refresh_text();
         let budget = self.machine.execution_budget();
         let quantum = adv_machine::scheduling::DEFAULT_QUANTUM;
         let mut turn = Instant::now() + quantum;
         let mut last_generation = None;
         let mut schedule = std::mem::take(&mut self.reschedule);
+        self.end_event_round();
         loop {
             if let Some(code) = self.finished {
                 return Ok(FrameExit64::Terminated(code));
@@ -1029,6 +1043,7 @@ impl Session64 {
                     self.threads[self.current].state = State64::Ready;
                     (stop, flushed)
                 } else {
+                    self.begin_text_turn();
                     let end = deadline.map_or(turn, |limit| turn.min(limit));
                     // A direct body runs on the same owner without waiting,
                     // changing threads or entering the server. Retain the
@@ -1049,6 +1064,16 @@ impl Session64 {
                         self.threads[self.current].poller.ran(retired);
                         self.machine.set_execution_budget(budget);
                         let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
+                        let stop = match stop {
+                            Stop64::Backend(adv_machine::amd64::Exit64::Probe) => {
+                                let Some(stop) = self.text_probe()? else {
+                                    refresh = false;
+                                    continue;
+                                };
+                                stop
+                            }
+                            other => other,
+                        };
                         match stop {
                             Stop64::HostCall(id) if self.handle_direct(id)? => (),
                             Stop64::Syscall(number) => {
@@ -1063,6 +1088,7 @@ impl Session64 {
                                     break stop;
                                 }
                                 self.threads[self.current].poller.counter(number);
+                                self.end_witness(true);
                             }
                             _ => break stop,
                         }
@@ -1073,6 +1099,15 @@ impl Session64 {
                     };
                     (stop, false)
                 };
+            if matches!(stop, Stop64::HostCall(0))
+                && self.machine.state.rip == self.exit.0 + 1
+                && self.text_returned()?
+            {
+                if self.text.ready {
+                    return Ok(FrameExit64::Paused);
+                }
+                continue;
+            }
             let observes = match stop {
                 Stop64::HostCall(0) => self.machine.state.rip == self.exit.0 + 1,
                 Stop64::Syscall(number) => amd64::observes_views(number),
@@ -1124,6 +1159,7 @@ impl Session64 {
                         continue;
                     }
                     if self.current == 0 {
+                        self.end_witness(false);
                         return Ok(FrameExit64::Returned);
                     }
                     let code = self.machine.state.regs[0] as u32;

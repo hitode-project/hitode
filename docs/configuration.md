@@ -448,10 +448,17 @@ Saved sources must all match uniquely. Reselect missing sources or choose
 - GDI waits 500 ms. An unpunctuated GDI caption alone stays local for review.
 
 Each game remembers source order, filters and H-Code. Codes are checked on attachment.
-An H-Code cannot replace an engine probe at the same address. Supported x86
+An H-Code cannot replace an engine probe at the same address. Supported Win32 and Win64
 string types are `HS`, `HQ`, `HV` and `HU`. Character types are `HA`, `HB`,
 `HW`, `HC` and `HI`. Prefix and type ignore case. Full-string `F` is uppercase.
-Use a loaded image address, image offset or named direct export.
+Use a loaded image address, image offset or named direct export. Automatic
+and manual probes require a loaded PE image. Dynamically generated code
+outside an image, including Mono JIT methods, cannot be selected.
+On Win64 the address can be a full 64-bit hexadecimal value. Stack offsets
+are bytes from RSP. Register codes follow LunaHook's Win64 layout, including
+`-C` for RAX, `-14` for RBX, `-1C` for RCX, `-24` for RDX and `-4C` for R8.
+For example, `/HQ-1C@0:sample.exe:show` reads a UTF-16 string from the first
+pointer argument of the exported function `show`.
 
 ### Translation providers
 

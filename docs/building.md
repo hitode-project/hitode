@@ -318,15 +318,18 @@ ADV_WINE_DIST=DIST ADV_WINE_BUNDLED_DIST=I386_DIST \
 ```
 
 The player bundles only the i386 distribution and offers the Win64 layer as a
-download. Pack that layer from a unified distribution:
+download. Install the [x64 text reader](#text-reader-dll) into the unified
+distribution first, then refresh its manifest and pack the layer:
 
 ```sh
+python3 tools/wine/win64_dist.py create --layout unified --require-prefix-template DIST
 python3 tools/wine/win64_dist.py pack-x64 DIST OUT
 ```
 
 `OUT/hitode-wine-x64-<version>.tar.xz` holds what the i386 distribution lacks:
 `lib/wine/x86_64-windows`, `lib/wine/x86_64-unix`,
-`share/hitode/identity/x86_64-windows` and the `#arch=win64` prefix template in
+`share/hitode/identity/x86_64-windows`, `share/hitode/licenses/LunaHook64`
+and the `#arch=win64` prefix template in
 `share/hitode/prefix`. Its modules lose their COFF tables through the same
 [compact.py](../tools/wine/compact.py) step as the bundled i386 half. DIST keeps
 them. The same files give the same archive. The command prints the archive's size
@@ -337,7 +340,8 @@ holds the folders and `share/hitode/wine-x64.json`, which lists every file with
 its size and SHA-256 and every other stream with its range, SHA-256 and files.
 Each other stream is a block of whole files that decodes on its own. The packer
 pins the modules that [layout.rs](../apps/adv-launcher/src-tauri/build/layout.rs)
-names for the i386 half, their static dependencies and everything that is not a
+names for the i386 half with `LunaHook64.dll` in place of `LunaHook32.dll`,
+their static dependencies and everything that is not a
 Windows module. Pinned files and deferred ones never share a block.
 
 The launcher keeps the archive beside the files. Installation checks each
@@ -354,11 +358,25 @@ the [pinned distribution](../tools/release/wine.json).
 
 ## Text reader DLL
 
-Pinned Wine includes `LunaHook32.dll`. Rebuild it only when updating
-[the adapter](../tools/text_reader/CMakeLists.txt) or LunaHook. Use an x86
-MSVC developer prompt with Ninja and CMake 3.20+. Set `LUNATRANSLATOR` to
-[the pinned checkout](https://github.com/HIllya51/LunaTranslator/tree/1cafa7beee2548a8ad82ff26151bab092378fc88)
-and `ADV_WINE_DIST` to an independent copy of the complete stripped installation.
+The player bundles `LunaHook32.dll` with i386 Wine. Only the downloaded Win64
+layer carries `LunaHook64.dll`. Both use [the same adapter](../tools/text_reader/CMakeLists.txt)
+and [pinned LunaTranslator revision](https://github.com/HIllya51/LunaTranslator/tree/1cafa7beee2548a8ad82ff26151bab092378fc88).
+Use an MSVC developer prompt with Ninja and CMake 3.20+. Set `ADV_WINE_DIST`
+to an independent copy of the distribution for that width.
+
+For the Win64 layer, use an x64 prompt and a unified distribution. The build
+checks the archive's SHA-256, compiles from it and installs it alongside the
+GPLv3 license, attribution and adapter sources in `share/hitode/licenses/LunaHook64/`.
+
+```bat
+curl.exe -fL https://codeload.github.com/HIllya51/LunaTranslator/tar.gz/1cafa7beee2548a8ad82ff26151bab092378fc88 --create-dirs -o target/scratch/LunaTranslator.tar.gz
+cmake -S tools/text_reader -B target/scratch/text_reader64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DLUNATRANSLATOR_ARCHIVE=target/scratch/LunaTranslator.tar.gz
+cmake --build target/scratch/text_reader64
+cmake --install target/scratch/text_reader64 --prefix "%ADV_WINE_DIST%"
+```
+
+For the bundled reader, use an x86 prompt and the stripped i386 distribution.
+Set `LUNATRANSLATOR` to the pinned checkout.
 
 ```bat
 python tools/fixtures/check_hcode.py "%LUNATRANSLATOR%"
@@ -367,12 +385,13 @@ cmake --build target/scratch/text_reader
 cmake --install target/scratch/text_reader --prefix "%ADV_WINE_DIST%"
 ```
 
-On the test host, point `ADV_WINE_DIST` at that installation and run
-`cargo test -p adv-shell --lib subtitles`. For upstream updates, check the
-character tables, license, `upstream_revision` and modification notice.
-Include the GPLv3 license, attribution and adapter sources in
-`share/hitode/licenses/LunaHook/`. Publish the distribution with its
+Keep the bundled reader's license, attribution and adapter sources in
+`share/hitode/licenses/LunaHook/`. Publish the i386 distribution with its
 LunaTranslator source archive and update [the Wine pin](../tools/release/wine.json).
+
+On the test host, point `ADV_WINE_DIST` at the installation and run
+`cargo test -p adv-shell --lib subtitles`. For upstream updates, check the
+character tables, license, `upstream_revision`, archive digest and modification notice.
 
 ## NAS save repository
 

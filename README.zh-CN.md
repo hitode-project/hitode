@@ -184,7 +184,7 @@ Hitode 以 [GNU 通用公共许可证第 3 版或任何更新版本](COPYING)发
 
 第三方部分保留各自的许可证：
 
-- [LunaHook32.dll](docs/building.md#text-reader-dll) 是 LunaHook 的 Hitode 适配版。LunaHook 来自 HIllya51 与贡献者开发的 [LunaTranslator](https://github.com/HIllya51/LunaTranslator)，遵循 [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE)。包含此模块的构建在 `share/hitode/licenses/LunaHook/` 中保留了原始许可证和署名。
+- [LunaHook32.dll 和 LunaHook64.dll](docs/building.md#text-reader-dll) 是 LunaHook 的 Hitode 适配版。LunaHook 来自 HIllya51 与贡献者开发的 [LunaTranslator](https://github.com/HIllya51/LunaTranslator)，遵循 [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE)。两个版本的许可证、署名和源码分别位于 `share/hitode/licenses/LunaHook/` 和 `share/hitode/licenses/LunaHook64/`。64 位读取器仅随 Win64 组件分发。
 - `crates/adv-cpu-core/softfloat`：Berkeley SoftFloat 3e，BSD-3-Clause。
 - `vendor/cpal`（Apache-2.0）、`vendor/naga`（Apache-2.0 OR MIT）和 `vendor/symphonia-codec-adpcm`（MPL-2.0）：打过补丁的上游代码。
 - `vendor/libtheora`：Xiph libtheora 1.2.0 解码部分，BSD-3-Clause，有本地修改，见其 `NOTICE`。

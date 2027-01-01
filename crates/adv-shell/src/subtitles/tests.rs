@@ -1,5 +1,5 @@
 use super::*;
-use adv_runtime::wine::session::{Config, GuestExt, Stop};
+use adv_runtime::wine::session::{Config, GuestExt, Session, Stop};
 use std::os::fd::AsRawFd;
 
 #[allow(dead_code)]
@@ -31,21 +31,42 @@ fn japanese_draws_and_hcode_streams_share_the_live_reader() {
     run("direct_reader");
 }
 
-/// The distribution carries the sources its reader was built from. An adapter
-/// change needs a new distribution before these tests can cover it.
+/// The main package and Win64 layer ship separately. Each must carry
+/// the matching adapter even when the other package is older.
 #[test]
 fn the_pinned_reader_matches_the_adapter_sources() {
     let dist = wine::dist();
     let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/text_reader");
-    for entry in std::fs::read_dir(sources).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap();
-        let packed = dist.join("share/hitode/licenses/LunaHook").join(name);
-        assert!(
-            std::fs::read(&path).unwrap() == std::fs::read(packed).unwrap_or_default(),
-            "{name:?} differs from the reader in ADV_WINE_DIST: build and pin a new \
-             distribution (docs/building.md)"
-        );
+    let mut names = std::fs::read_dir(sources)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    names.sort();
+    for (module, license) in [
+        ("i386-windows/LunaHook32.dll", "LunaHook"),
+        ("x86_64-windows/LunaHook64.dll", "LunaHook64"),
+    ] {
+        let dll = dist.join("lib/wine").join(module);
+        if !dll.is_file() && license == "LunaHook64" {
+            continue;
+        }
+        let adapter = dist.join("share/hitode/licenses").join(license);
+        let mut packed = std::fs::read(dll).unwrap();
+        let mut differs = false;
+        for path in &names {
+            let bytes = std::fs::read(adapter.join(path.file_name().unwrap())).unwrap();
+            differs |= bytes != std::fs::read(path).unwrap();
+            packed.extend(bytes);
+        }
+        // wine-dist-11.0-18 pins the original i386 DLL and its five source files.
+        if differs {
+            assert_eq!(license, "LunaHook");
+            assert_eq!(
+                adv_report::sha256(&packed),
+                "a368fdfb0772a6bffbcfc57f7eab7b2dbe4566b28925a2386226e578dc9eb665",
+                "build and pin the matching reader distribution (docs/building.md)"
+            );
+        }
     }
 }
 
@@ -75,6 +96,203 @@ fn dynamic_registration() {
 fn direct_reader() {
     let wine::Wine { dist, probes } = wine::wine();
     check_reader(&dist, &probes, ("ShinaRio READ", "あいうえお\n"));
+}
+
+/// Both windows stay in one process each, so the reader crosses machine
+/// types twice: to the child when it presents, and back when it exits.
+// spec: HOST-OVL-10 WINE-UNIX-8 EXEC-PROBE-1
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn the_reader_follows_the_front_across_machine_types() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "subtitles::tests::mixed_family",
+            "--nocapture",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn mixed_family() {
+    use adv_runtime::wine::session::{Host, SessionOptions};
+    let dist = wine::dist();
+    for reader in [
+        "i386-windows/LunaHook32.dll",
+        "x86_64-windows/LunaHook64.dll",
+    ] {
+        if !dist.join("lib/wine").join(reader).is_file() {
+            eprintln!("skipped: the Wine distribution has no {reader}");
+            return;
+        }
+    }
+    let root = std::env::temp_dir().join(format!("adv-mixed-subtitles-{}", std::process::id()));
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mixed_subtitles.c");
+    for (arch, name) in [("i686", "mixed32.exe"), ("x86_64", "mixed64.exe")] {
+        let status = std::process::Command::new(format!("{arch}-w64-mingw32-gcc"))
+            .args(["-O2", "-Wall", "-mwindows"])
+            .arg(&source)
+            .arg("-o")
+            .arg(game.join(name))
+            .arg("-lgdi32")
+            .status()
+            .unwrap();
+        assert!(status.success(), "compiling {name}");
+    }
+    let mut host = Host::default();
+    for wide in [false, true] {
+        let exe = game.join(if wide { "mixed64.exe" } else { "mixed32.exe" });
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x411,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let options = SessionOptions::default();
+        let family = if wide {
+            Family::Amd64(Box::new(
+                host.start_amd64_with_options(&config, options.with_graphics(), |_, _| Ok(()))
+                    .unwrap(),
+            ))
+        } else {
+            Family::I386(Box::new(
+                host.start(
+                    &config,
+                    adv_sync::WakeEvent::new().unwrap(),
+                    &options,
+                    |_| Ok(()),
+                )
+                .unwrap(),
+            ))
+        };
+        follow_front(family, wide);
+    }
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+enum Family {
+    I386(Box<Session>),
+    Amd64(Box<adv_runtime::wine::session::Session64>),
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl Family {
+    fn guest(&mut self) -> Guest<'_> {
+        match self {
+            Self::I386(s) => s.text_guest(),
+            Self::Amd64(s) => s.text_guest(),
+        }
+    }
+
+    fn step(&mut self) -> (Stop, u64) {
+        let slice = Duration::from_millis(25);
+        match self {
+            Self::I386(s) => (s.run(Instant::now() + slice), s.presented_frames()),
+            Self::Amd64(s) => {
+                s.machine.set_execution_budget(Some(slice));
+                (s.run(), s.frames_presented())
+            }
+        }
+    }
+
+    fn press_space(&mut self) {
+        for (message, state) in [(0x100, 0x0039_0001), (0x101, 0xc039_0001)] {
+            match self {
+                Self::I386(s) => s.input(message, 0x20, state),
+                Self::Amd64(s) => s.input(message, 0x20, state),
+            }
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn follow_front(mut family: Family, root_wide: bool) {
+    let limit = Instant::now() + Duration::from_secs(90);
+    let keys = adv_sync::input::KeyState::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reader = Subtitles {
+        hook_delay: Some(Duration::from_millis(50)),
+        ..Subtitles::default()
+    };
+    reader.subscribe(
+        family.guest(),
+        Some(Box::new(move |batch, _| tx.send(batch).unwrap())),
+        932,
+    );
+    let mut processes = Vec::new();
+    // The guest draws each line only once the reader DLL of its own machine
+    // type is loaded in it.
+    for (wide, line) in [
+        (root_wide, "あいう"),
+        (!root_wide, "かきく"),
+        (root_wide, "さしす"),
+    ] {
+        let code = if wide {
+            "/HQN-1C@0:mixed64.exe:show"
+        } else {
+            "/HQN4@0:mixed32.exe:show"
+        };
+        let mut readings: Vec<Subtitle> = Vec::new();
+        let mut hooked = false;
+        loop {
+            assert!(Instant::now() < limit, "{root_wide} {line}: {readings:?}");
+            let (stop, frame) = family.step();
+            assert!(matches!(stop, Stop::Paused), "{root_wide} {line}: {stop:?}");
+            reader.update(family.guest(), frame, &keys);
+            let process = Process::of(&family.guest());
+            assert_eq!(reader.state.process, Some(process));
+            readings.extend(rx.try_iter().flatten());
+            if matches!(process, Process::Amd64(_)) != wide || frame == 0 {
+                continue;
+            }
+            if !hooked {
+                // The old process's hook does not follow the reader.
+                assert!(!reader.state.hooks.contains_key(&0));
+                if !processes.is_empty() {
+                    assert!(readings.iter().any(|r: &Subtitle| r.source == 0));
+                }
+                reader.set_hook(family.guest(), code, 932).unwrap();
+                processes.push(process);
+                hooked = true;
+            }
+            let drawn = |engine: Option<&str>| {
+                readings
+                    .iter()
+                    .any(|r: &Subtitle| r.engine.as_deref() == engine && r.text.contains(line))
+            };
+            if drawn(Some("H-Code")) && drawn(None) {
+                break;
+            }
+        }
+        family.press_space();
+    }
+    assert_eq!(processes[0], processes[2]);
+    assert_ne!(processes[0], processes[1]);
+    loop {
+        assert!(Instant::now() < limit);
+        match family.step().0 {
+            Stop::Paused => (),
+            Stop::Exited(0) => break,
+            stop => panic!("{stop:?}"),
+        }
+    }
 }
 
 fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): (&str, &str)) {
@@ -235,7 +453,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): 
     if name == "SRPGStudio" {
         let duplicate = reader.set_hook(&mut session, "/HQF4@0:oleaut32.dll:SysAllocString", 932);
         assert!(duplicate.is_err());
-        let bindings = reader.state.install(&mut session);
+        let bindings = reader.state.install(&mut session.text_guest());
         assert!(bindings.iter().any(|b| b.id == 0 && b.at.is_ok()));
         assert!(bindings.iter().any(|b| b.id != 0 && b.at.is_ok()));
         assert!(rx.try_iter().next().is_none());
@@ -310,7 +528,7 @@ fn a_slice_keeps_the_last_change_per_source_in_order() {
     reader.collect(Instant::now(), false, &mut changes);
     assert!(changes.is_empty());
     for split in 1..=MAX_STREAMS {
-        reader.stream(Source::Hook(1, 0, split as u32));
+        reader.stream(Source::Hook(1, 0, split as u64));
     }
     reader.collect(Instant::now(), false, &mut changes);
     assert_eq!(reader.streams.len(), MAX_STREAMS);

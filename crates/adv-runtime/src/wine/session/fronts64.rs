@@ -706,6 +706,7 @@ impl Session64 {
             // A clock read can follow immediately, before the next scheduler stop.
             self.host.services.clock.work();
             self.threads[self.current].poller.command(entry + 1, size);
+            self.end_witness(false);
             return self.handle_thunk(id);
         }
         let first = self.machine.state.regs[1];
@@ -721,6 +722,7 @@ impl Session64 {
                         .poller
                         .key_state(entry, key, state);
                     self.host.services.clock.work();
+                    self.end_witness(false);
                 } else {
                     self.machine.state.rip = guest.0;
                 }

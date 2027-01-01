@@ -430,7 +430,7 @@ A disconnected volume and a network game downloaded in full stay external. Andro
 The backup of an upgraded win32 prefix (WINE-SES-3) counts as temporary: it goes only when the player cleans temporary files.
 
 ### HOST-LIB-17 Downloadable components
-**Rule**: The launcher MUST NOT bundle Wine Mono or the Win64 half of Wine, but install them on request by download or from a picked file. A download MUST use HTTPS and only that component's hosts, and archives MUST match their pinned SHA-256. Unpacking MUST bound sizes and counts, reject links and outside paths, and replace the component only once complete.
+**Rule**: The launcher MUST NOT bundle Wine Mono or the Win64 half of Wine, but install them on request by download or from a picked file. The launcher MUST show progress and offer cancellation for each HTTPS download, use only the component's hosts and verify the pinned SHA-256 of downloaded archives. Unpacking MUST bound sizes and counts, reject links and outside paths, and replace the component only once complete.
 **Applies to**: Launcher, macOS, iOS and Android
 **Verification**: Test
 
@@ -442,14 +442,14 @@ The backup of an upgraded win32 prefix (WINE-SES-3) counts as temporary: it goes
 
 Every component's download MUST show its progress and let the player stop it.
 
-A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version, block digests and startup files that it lists. Its archive stays installed, and the modules that startup does not need stay deferred (HOST-SES-15). Runtime cleanup MUST NOT remove installed components. The player can install, replace or uninstall either whenever no session runs, without a restart.
+The Win64 component carries the optional LunaHook64 reader and its corresponding source and license. A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version, block digests and startup files that it lists. Its archive stays installed, and the modules that startup does not need stay deferred (HOST-SES-15). Runtime cleanup MUST NOT remove installed components. The player can install, replace or uninstall either whenever no session runs, without a restart.
 
 ### HOST-LIB-18 64-bit programs
 **Rule**: 32-bit and 64-bit programs MUST run on the player's one prefix (WINE-SES-1), on both halves of Wine whenever the Win64 half is installed. Without it, a launch that needs it MUST fail with `missing_component:wine-x64`, for which the launcher offers installation and a retry. Installing, replacing or removing it MUST take effect at the next launch in the same process, and MUST keep the prefix.
 **Applies to**: Launcher, macOS, iOS and Android
 **Verification**: Test
 
-This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
+Adding a 64-bit program to the library without the Win64 component MUST offer the download first, and MUST still allow adding the program alone. This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
 
 Adding a 64-bit program to the library without the Win64 half MUST offer the download first, and MUST still allow adding the program alone.
 

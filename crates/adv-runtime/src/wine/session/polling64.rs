@@ -3,12 +3,26 @@
 //! as for i386 contexts. This module tells it what each turn of a [`Session64`]
 //! thread did, and decides when all threads that can run have polled once.
 //!
-//! No round here is timeless: nothing reports the guest's loads from the
-//! shared clock fields, so every round ends on the next tick at the latest.
-//! That also bounds how long a store the host cannot see stays unnoticed, such
-//! as another process's store to a shared section.
+//! What calls observe is no proof that a round may outlast the next tick.
+//! Translated code loads the shared clock fields and memory that a device or
+//! another process can store to without a report, and a loop that only counts
+//! its laps repeats its calls as well. So a round that looks timeless first
+//! has to return to its own state under a witness ([`Machine64::watch_state`]):
+//! every register of the threads that can run, and every byte they stored to.
+//! What such a round does next depends on nothing but deliveries and
+//! deadlines, and its process sleeps like one whose threads all block.
+//!
+//! The witness stays over that sleep. After a wake the threads look again and,
+//! finding nothing, are back in the proven state after a single lap. The first
+//! sign of work, or a lap much longer than the proven one, ends the witness,
+//! and translated code goes on from that instruction.
+//!
+//! [`Machine64::watch_state`]: adv_machine::amd64::Machine64::watch_state
 use super::*;
-use adv_machine::{Observation, PollProgress, Wait, sched};
+use adv_machine::{
+    Observation, PollProgress, PollRound, Wait, amd64::ArchitecturalState64, sched,
+    services::PollGeneration,
+};
 use adv_nt::win32k::{Query, application_callback};
 
 /// What a thread's turns show about its polling.
@@ -63,14 +77,72 @@ impl Poller {
     }
 }
 
+/// Instructions the first witnessed round may run. Peeking takes a thread a
+/// few thousand, so this covers a round of several threads.
+const FIRST_ROUND: u64 = 1 << 14;
+/// Rounds in which the state may return. A loop can yield at several places.
+const LAPS: u32 = 4;
+/// Ordinary rounds after a failed proof, at least and at most.
+const REST: std::ops::RangeInclusive<u32> = 16..=1024;
+/// A proof that is due again within this time costs more than it saves.
+const SHORT_US: u64 = 4_000;
+/// As many of them in a row end the witness.
+const SHORT_SLEEPS: u32 = 8;
+
+/// A thread's state where it yielded.
+type Yielded = (usize, usize, usize, ArchitecturalState64);
+
+/// The state that a proven round returns to.
+struct Witness {
+    objects: u64,
+    threads: Vec<Yielded>,
+    /// Rounds since the state last returned.
+    laps: u32,
+    /// It did return.
+    held: bool,
+}
+
 /// The round that the process's threads are in.
 #[derive(Default)]
 pub(super) struct Round {
     /// Until the first yield, ordinary scheduling needs no polling scans.
     active: bool,
-    generation: (u64, u64, Option<u64>),
-    /// The tick that ends its wait, once every thread has polled.
-    until: Option<u64>,
+    generation: PollGeneration,
+    /// How long it waits, once every thread has polled.
+    until: Option<Pause>,
+    witness: Option<Witness>,
+    /// Ordinary rounds left before the next proof, and how many the last
+    /// failure asked for.
+    rest: u32,
+    backoff: u32,
+    /// When the last proof held, and how many held soon after another.
+    proven: Option<u64>,
+    short: u32,
+}
+
+/// How long a round waits, unless a delivery or a deadline ends it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pause {
+    Tick(u64),
+    /// Nothing else changes what it sees.
+    Event,
+}
+
+impl Pause {
+    pub fn tick(self) -> Option<u64> {
+        match self {
+            Self::Tick(at) => Some(at),
+            Self::Event => None,
+        }
+    }
+}
+
+/// What host work can change for a poller without waking a thread.
+#[derive(PartialEq, Eq)]
+pub(super) struct Stirred {
+    services: PollGeneration,
+    server: u64,
+    objects: u64,
 }
 
 /// A stop of the running thread, before the session handles it.
@@ -148,13 +220,124 @@ impl Session64 {
             work |= poller.progress.end_peek(query.empty(value));
         }
         if reported == Some(Observation::Yield) {
-            poller.progress.yielded(rip);
+            if self.machine.watching_state() {
+                poller.progress.witnessed();
+            } else {
+                poller.progress.yielded(rip);
+            }
             poller.yielded = true;
             poller.polled = true;
             self.round.active = true;
         }
         if work {
             services.clock.work();
+        }
+        if work || observed == Some(Observation::Clock) {
+            // Whatever follows, it runs at full speed.
+            self.end_witness(observed == Some(Observation::Clock));
+        }
+    }
+
+    /// End the witness. One that `failed`, or never held, makes the next proof
+    /// wait longer.
+    pub(super) fn end_witness(&mut self, failed: bool) {
+        let Some(witness) = self.round.witness.take() else {
+            return;
+        };
+        let interrupted = !self.machine.watching_state();
+        self.host.services.scheduling.witnessed_instructions += self.machine.renew_watch(0);
+        self.machine.forget_state();
+        if interrupted || failed || !witness.held {
+            let backoff = (self.round.backoff * 2).clamp(*REST.start(), *REST.end());
+            self.round.backoff = backoff;
+            self.round.rest = backoff;
+        }
+    }
+
+    /// Each thread that can run, as it stands at its yield.
+    fn yielded_threads(&self) -> Vec<Yielded> {
+        let busy = self.workers.files.busy();
+        self.threads
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.runnable(busy))
+            .map(|(id, slot)| {
+                let state = match &slot.parked {
+                    Some((context, _)) => context.state.clone(),
+                    None => self.machine.state.capture_architecture(),
+                };
+                (id, slot.unix.len(), slot.callbacks.len(), state)
+            })
+            .collect()
+    }
+
+    /// Whether the round that just ended, whose calls read no clock if it is
+    /// `timeless`, is proven to repeat until a delivery or a deadline.
+    fn returned(&mut self, timeless: bool, now: u64) -> bool {
+        if self.round.witness.is_none() {
+            if !timeless || self.process.copies_foreign_bytes() {
+                return false;
+            }
+            if self.round.rest != 0 {
+                self.round.rest -= 1;
+                return false;
+            }
+            self.round.witness = Some(Witness {
+                objects: adv_nt::ntsync::changes(),
+                threads: self.yielded_threads(),
+                laps: 0,
+                held: false,
+            });
+            self.machine.watch_state(FIRST_ROUND);
+            return false;
+        }
+        let same = self.machine.state_returned();
+        let threads = self.yielded_threads();
+        let witness = self.round.witness.as_mut().unwrap();
+        witness.laps += 1;
+        if same.is_none() || witness.laps > LAPS {
+            self.end_witness(true);
+            return false;
+        }
+        if !timeless || same == Some(false) || threads != witness.threads {
+            return false;
+        }
+        witness.laps = 0;
+        witness.held = true;
+        let last = self.round.proven.replace(now);
+        if last.is_some_and(|last| now.saturating_sub(last) < SHORT_US) {
+            self.round.short += 1;
+        } else {
+            self.round.short = 0;
+            self.round.backoff = 0;
+        }
+        if self.round.short == SHORT_SLEEPS {
+            self.round.short = 0;
+            self.end_witness(true);
+            return false;
+        }
+        // A delivery may lead through a little more code before nothing comes
+        // of it. Real work is longer, and leaves the witness here.
+        let ran = self.machine.renew_watch(0);
+        self.machine.renew_watch((4 * ran).clamp(1024, FIRST_ROUND));
+        self.host.services.scheduling.witnessed_instructions += ran;
+        true
+    }
+
+    /// What host work has changed so far. None while no thread polls.
+    pub(super) fn stirred(&self) -> Option<Stirred> {
+        self.round.active.then(|| Stirred {
+            services: self.host.services.poll_generation(),
+            server: self.shared.driver.borrow().generation,
+            objects: adv_nt::ntsync::changes(),
+        })
+    }
+
+    /// A sleep without a tick ended, or the host had the session meanwhile.
+    /// Whatever the reason, the threads look again before the next one.
+    pub(super) fn end_event_round(&mut self) {
+        if self.round.until == Some(Pause::Event) {
+            self.begin_round();
         }
     }
 
@@ -163,6 +346,10 @@ impl Session64 {
     pub(super) fn dispatched(&mut self, id: usize) {
         if !self.threads[id].poller.proven() {
             self.begin_round();
+            let polled = |witness: &Witness| witness.threads.iter().any(|t| t.0 == id);
+            if !self.round.witness.as_ref().is_some_and(polled) {
+                self.end_witness(false);
+            }
         }
         // Until it yields again it may compute, even if preempted.
         let poller = &mut self.threads[id].poller;
@@ -175,14 +362,18 @@ impl Session64 {
             return;
         }
         self.round.until = None;
+        if let Some(witness) = &mut self.round.witness {
+            witness.objects = adv_nt::ntsync::changes();
+        }
         for slot in &mut self.threads {
             slot.poller.polled = false;
         }
     }
 
-    /// The tick until which every thread that can run waits, if all of them
-    /// have only polled since the last one or the last delivery.
-    pub(super) fn polling_until(&mut self) -> Option<u64> {
+    /// How long every thread that can run waits, if all of them have only
+    /// polled since the last tick or the last delivery. `stirred` says that
+    /// host work after their last turns may have changed what they look at.
+    pub(super) fn polling_until(&mut self, stirred: bool) -> Option<Pause> {
         let services = &self.host.services;
         if !self.round.active || services.clock.is_virtual() {
             return None;
@@ -193,36 +384,54 @@ impl Session64 {
             return None;
         }
         let now = services.clock.now_us();
-        let generation = services.poll_generation();
-        let old = std::mem::replace(&mut self.round.generation, generation);
-        if generation != old {
-            for slot in &mut self.threads {
-                slot.poller.progress.new_work();
-            }
-        }
-        if (generation.1, generation.2) != (old.1, old.2)
-            || self.round.until.is_some_and(|at| at <= now)
-        {
+        let restart = self
+            .round
+            .generation
+            .restart_round(services.poll_generation(), || {
+                for slot in &mut self.threads {
+                    slot.poller.progress.new_work();
+                }
+            });
+        // A later system call can signal an object the same thread already
+        // polled, before the scheduler next enters the server.
+        let stirred = stirred
+            || self
+                .round
+                .witness
+                .as_ref()
+                .is_some_and(|w| w.objects != adv_nt::ntsync::changes());
+        let over = match self.round.until {
+            Some(Pause::Tick(at)) => at <= now,
+            Some(Pause::Event) => stirred,
+            None => false,
+        };
+        if restart || over {
             self.begin_round();
             return None;
         }
         let busy = self.workers.files.busy();
-        let ready = self.threads.iter().filter(|slot| slot.runnable(busy));
-        if ready.clone().next().is_none() || !ready.clone().all(|slot| slot.poller.polled) {
-            return None;
-        }
-        let deliveries = self.host.services.poll_wake.is_some();
+        let ready = self
+            .threads
+            .iter()
+            .filter(|slot| slot.runnable(busy))
+            .map(|slot| (slot.poller.polled, &slot.poller.progress));
         // A family has no skip source during a slice, only the held key.
         let skipping = || {
             self.time_skip.as_ref().is_some_and(|source| source(false))
                 || self.family_slice && self.held_input.as_ref().is_some_and(|held| held())
         };
-        let progress = ready.map(|slot| &slot.poller.progress);
-        if !PollProgress::round_waits(progress, false, deliveries, skipping) {
-            return None;
-        }
+        let round = PollRound::waiting(ready, services.poll_wake.is_some(), || false, skipping)?;
         if self.round.until.is_none() {
-            self.round.until = Some(sched::next_tick(now + 1));
+            let pause = if !self.returned(round.timeless(), now) {
+                Pause::Tick(sched::next_tick(now + 1))
+            } else if stirred {
+                self.begin_round();
+                return None;
+            } else {
+                self.host.services.scheduling.event_rounds += 1;
+                Pause::Event
+            };
+            self.round.until = Some(pause);
             self.host.services.scheduling.polling_rounds += 1;
         }
         self.round.until

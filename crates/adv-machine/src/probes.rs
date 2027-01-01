@@ -54,9 +54,9 @@ pub enum Unbound {
 
 /// Where a probe went: the address it is bound to, or why it is not.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Binding {
+pub struct Binding<T = u32> {
     pub id: u32,
-    pub at: Result<u32, Unbound>,
+    pub at: Result<T, Unbound>,
 }
 
 /// How many probes are bound.

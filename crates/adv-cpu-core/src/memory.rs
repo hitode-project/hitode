@@ -12,6 +12,7 @@ mod fast;
 mod locks;
 mod page_map;
 mod spans;
+mod witness;
 
 pub use fast::FastPermissions;
 pub use spans::WINDOW_SPAN_WORDS;
@@ -183,6 +184,7 @@ pub struct Memory {
     host_range: [Cell<HostRange>; 8],
     host_access: Cell<HostAccess>,
     host_diagnostics: bool,
+    witness: Option<Box<crate::poll_witness::Witness>>,
     /// Owner-specific validation stamp for Tier 0 page dependencies.
     pub(crate) code_generation: u64,
     /// Allocation identity survives moves and cannot alias a reused host address.
@@ -611,6 +613,7 @@ impl Memory {
             host_range: [const { Cell::new(HostRange::EMPTY) }; 8],
             host_access: Cell::new(HostAccess::default()),
             host_diagnostics: false,
+            witness: None,
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
@@ -665,6 +668,7 @@ impl Memory {
             host_range: [const { Cell::new(HostRange::EMPTY) }; 8],
             host_access: Cell::new(HostAccess::default()),
             host_diagnostics: false,
+            witness: None,
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
@@ -1168,6 +1172,7 @@ impl Memory {
     /// Borrow ordinary exclusively owned storage. Shared device pages require
     /// read_into/read_data so no ordinary reference escapes over atomic bytes.
     pub fn read(&self, addr: u32, len: usize) -> Result<&[u8], String> {
+        self.witness_read(addr, len);
         let range = self.committed(addr, len)?;
         if self.overlays(&range) {
             return Err("shared bytes require an atomic copy".into());
@@ -1181,6 +1186,7 @@ impl Memory {
     /// Borrow writable ordinary storage while the execution owner is paused.
     /// A watched page always retains the normal store/invalidation path.
     pub fn writable_bytes(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
+        self.witness_write(addr, len);
         let range = self.committed(addr, len).ok()?;
         let info = self.host_range(&range);
         if info.protection & WRITE == 0 || info.flags & SHARED != 0 || info.watched || info.resident
@@ -1214,6 +1220,7 @@ impl Memory {
     }
 
     pub fn read_data(&self, addr: u32, len: usize) -> Result<Cow<'_, [u8]>, String> {
+        self.witness_read(addr, len);
         let range = self.committed(addr, len)?;
         if self.overlays(&range) {
             let mut bytes = vec![0; len];
@@ -1253,6 +1260,7 @@ impl Memory {
 
     #[inline]
     pub fn read_into(&self, addr: u32, destination: &mut [u8]) -> Result<(), String> {
+        self.witness_read(addr, destination.len());
         let range = self.range(addr, destination.len())?;
         let info = self.host_range(&range);
         if !info.committed {
@@ -1486,6 +1494,7 @@ impl Memory {
 
     /// Like `read`, but owned private copies are read too.
     pub fn read_linear(&self, addr: u32, len: usize) -> Result<&[u8], String> {
+        self.witness_read(addr, len);
         let range = self.committed(addr, len)?;
         if !range.is_empty()
             && !(range.start / PAGE_SIZE..=(range.end - 1) / PAGE_SIZE)
@@ -1526,6 +1535,9 @@ impl Memory {
     /// Use the pointer before any mapping, protection or code observation changes.
     #[inline]
     pub fn direct(&self, addr: u32, len: usize, write: bool) -> Option<*mut u8> {
+        if self.witness.is_some() {
+            self.witness_access(addr, len, write);
+        }
         if !self.is_attached() {
             return None;
         }
@@ -2153,6 +2165,8 @@ impl Memory {
     }
 
     pub fn copy(&mut self, source: u32, destination: u32, len: usize) -> Result<(), String> {
+        self.witness_read(source, len);
+        self.witness_write(destination, len);
         let src = self.committed(source, len)?;
         let dst = self.committed(destination, len)?;
         let shared = [&src, &dst].map(|range| self.overlays(range));
@@ -2198,6 +2212,7 @@ impl Memory {
     }
 
     pub fn fill(&mut self, address: u32, pattern: &[u8], len: usize) -> Result<(), String> {
+        self.witness_write(address, len);
         let range = self.committed(address, len)?;
         if pattern.is_empty() {
             return Err("empty fill pattern".into());
@@ -2275,6 +2290,7 @@ impl Memory {
     /// validates mappings and updates executable-page versions. Guest stores
     /// must validate WRITE permission before using this operation.
     pub fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        self.witness_write(addr, bytes.len());
         let range = self.committed(addr, bytes.len())?;
         let info = self.host_range(&range);
         let overlays = info.flags & SHARED != 0;

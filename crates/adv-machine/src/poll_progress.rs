@@ -39,10 +39,59 @@ const SPIN_LAP: u64 = 1024;
 pub enum Observation {
     /// It gave up the processor; it read nothing.
     Yield,
-    /// It read the message queue or an object's state.
+    /// It read the message queue.
     Event,
+    /// An immediate object wait timed out. Only a full streak permits rest.
+    Object,
     /// It read a clock.
     Clock,
+}
+
+/// Proof and timing of a complete real-time polling round.
+pub struct PollRound {
+    pub(crate) settled: bool,
+    pub(crate) timeless: bool,
+    pub(crate) paced: bool,
+}
+
+impl PollRound {
+    /// No context read a clock or did work: only a delivery or a deadline can
+    /// change what the calls of this round observe. Guest memory may still
+    /// change, so a caller also needs a proof that the round's state returned.
+    pub fn timeless(&self) -> bool {
+        self.timeless
+    }
+
+    /// Each ready context reports whether it ran and yielded this round and
+    /// its interval history. The early quiet proof needs a retained wake.
+    /// Skipping always requires the full proof, even for paced frames.
+    pub fn waiting<'a>(
+        mut ready: impl Iterator<Item = (bool, &'a PollProgress)> + Clone,
+        deliveries: bool,
+        paced: impl FnOnce() -> bool,
+        skipping: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        // In a mixed workload the round usually fails here. Do not read
+        // other contexts' histories until all ready contexts have yielded.
+        let (polled, first) = ready.next()?;
+        if !polled || ready.clone().any(|(polled, _)| !polled) {
+            return None;
+        }
+        let mut settled = first.settled();
+        let mut quiet = first.quiet();
+        let mut timeless = first.timeless();
+        for (_, progress) in ready {
+            settled &= progress.settled();
+            quiet &= progress.quiet();
+            timeless &= progress.timeless();
+        }
+        let paced = paced();
+        (settled || (paced || deliveries && quiet) && !skipping()).then_some(Self {
+            settled,
+            timeless,
+            paced,
+        })
+    }
 }
 
 /// The yield intervals of a context.
@@ -60,6 +109,7 @@ pub struct PollProgress {
     work: bool,
     /// This interval read a clock or saw an event.
     sensed: bool,
+    object: bool,
     /// This interval read a clock.
     clock: bool,
     quiet: bool,
@@ -92,20 +142,6 @@ impl PollProgress {
         reported.or(self.peeking().then_some(Observation::Event))
     }
 
-    /// Whether a round of the `ready` contexts, which all ran and yielded, may
-    /// wait. Those of `paced` frames and those of quiet intervals need no full
-    /// proof unless time skipping is requested. Quiet ones need `deliveries`
-    /// to wake the host.
-    pub fn round_waits<'a>(
-        ready: impl Iterator<Item = &'a Self> + Clone,
-        paced: bool,
-        deliveries: bool,
-        skipping: impl FnOnce() -> bool,
-    ) -> bool {
-        ready.clone().all(Self::settled)
-            || ((paced || deliveries && ready.clone().all(Self::quiet)) && !skipping())
-    }
-
     /// A native body did the work of guest code over `bytes` of memory.
     pub fn body(&mut self, entry: u64, bytes: u64) {
         self.mix(entry);
@@ -114,7 +150,11 @@ impl PollProgress {
 
     pub fn call(&mut self, thunk: u64, observation: Option<Observation>) {
         self.work |= observation.is_none();
-        self.sensed |= matches!(observation, Some(Observation::Event | Observation::Clock));
+        self.object |= observation == Some(Observation::Object);
+        self.sensed |= matches!(
+            observation,
+            Some(Observation::Event | Observation::Clock | Observation::Object)
+        );
         if observation == Some(Observation::Clock) {
             self.read_clock();
         }
@@ -138,6 +178,11 @@ impl PollProgress {
         self.retired = self.retired.wrapping_add(retired);
     }
 
+    /// A new interval may have changed what another process polls.
+    pub(crate) fn repeated(&self) -> bool {
+        self.repeats != 0
+    }
+
     /// The context yielded at `site`, closing its interval.
     pub fn yielded(&mut self, site: u64) {
         let retired = std::mem::take(&mut self.retired);
@@ -152,10 +197,26 @@ impl PollProgress {
         } else {
             0
         };
-        self.quiet = !work && self.repeats >= QUIET_STREAK;
+        let required = if std::mem::take(&mut self.object) {
+            STREAK
+        } else {
+            QUIET_STREAK
+        };
+        self.quiet = !work && self.repeats >= required;
         self.read_clock = std::mem::take(&mut self.clock);
         self.history[self.next] = interval;
         self.next = (self.next + 1) % HISTORY;
+    }
+
+    /// The context yielded after an interval whose state is witnessed. How
+    /// many instructions it took tells nothing more, so the history stays.
+    pub fn witnessed(&mut self) {
+        self.current = 0;
+        self.retired = 0;
+        self.sensed = false;
+        self.object = false;
+        self.quiet = !std::mem::take(&mut self.work);
+        self.read_clock = std::mem::take(&mut self.clock);
     }
 
     /// Its last `STREAK` intervals were repeats: it only polls.
@@ -185,7 +246,88 @@ impl PollProgress {
     }
 
     fn mix(&mut self, value: u64) {
-        self.current = (self.current.rotate_left(7) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.current = mixed(self.current, value);
+    }
+}
+
+/// An order-sensitive hash of `value` after `hash`.
+fn mixed(hash: u64, value: u64) -> u64 {
+    (hash.rotate_left(7) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+const RETRY_ROUNDS: u32 = 16;
+type Yielded = (crate::CtxId, Option<u32>, adv_cpu::ArchitecturalState);
+
+/// Only a candidate for an event wait pays for a checked lap. The active
+/// proof never crosses a host return or a delivery.
+#[derive(Default)]
+pub(crate) struct Proof {
+    before: Option<Vec<Yielded>>,
+    retry: u32,
+}
+
+impl Proof {
+    pub(super) fn active(&self) -> bool {
+        self.before.is_some()
+    }
+}
+
+impl<B: adv_cpu::backend::Backend> crate::Machine<B> {
+    fn poll_registers(&mut self) -> Option<Vec<Yielded>> {
+        let mut ready = Vec::new();
+        for entry in self.sys.wakes.entries() {
+            let id = entry.id;
+            let ctx = &self.sys.contexts[id as usize];
+            if !ctx.is_ready() {
+                continue;
+            }
+            let site = match &ctx.state {
+                crate::State::Ready {
+                    resume: Some(crate::ReadyResume::Woke { origin, .. }),
+                } => Some(origin.ret_eip),
+                crate::State::Ready { resume: None } => None,
+                _ => return None,
+            };
+            let regs = if self.loaded == Some(id) {
+                self.cpu.capture_architecture().ok()?
+            } else {
+                self.cpu
+                    .saved_architecture(self.regs.get(id as usize)?.as_ref()?)?
+            };
+            ready.push((id, site, regs));
+        }
+        Some(ready)
+    }
+
+    pub(super) fn end_poll_proof(&mut self) {
+        if self.poll_proof.before.take().is_some() {
+            self.poll_proof.retry = RETRY_ROUNDS;
+            self.cpu.finish_poll();
+        }
+    }
+
+    /// None requests one further round in Tier 0. A failed proof keeps the
+    /// ordinary millisecond cadence and backs off for sixteen such rounds.
+    pub(super) fn poll_returned(&mut self) -> Option<bool> {
+        if let Some(before) = self.poll_proof.before.take() {
+            let same = self.cpu.finish_poll() && self.poll_registers().as_ref() == Some(&before);
+            if !same {
+                self.poll_proof.retry = RETRY_ROUNDS;
+                self.sys.clock.work();
+            }
+            return Some(same);
+        }
+        if self.poll_proof.retry != 0 {
+            self.poll_proof.retry -= 1;
+            return Some(false);
+        }
+        if let Some(before) = self.poll_registers()
+            && self.cpu.watch_poll(1 << 14)
+        {
+            self.poll_proof.before = Some(before);
+            return None;
+        }
+        Some(false)
     }
 }
 
@@ -323,8 +465,15 @@ mod tests {
         let settled = polled(STREAK, None);
         let busy = polled(0, None);
         let waits = |ready: &[&PollProgress], paced, deliveries, skipping| {
-            PollProgress::round_waits(ready.iter().copied(), paced, deliveries, || skipping)
+            PollRound::waiting(
+                ready.iter().map(|&p| (true, p)),
+                deliveries,
+                || paced,
+                || skipping,
+            )
+            .is_some()
         };
+        assert!(!waits(&[], true, true, false));
         // A full proof needs nothing else, a quiet one a wake and no skipping.
         assert!(waits(&[&settled], false, false, true));
         assert!(waits(&[&quiet], false, true, false));
@@ -333,9 +482,29 @@ mod tests {
         // One context without a proof keeps all of them running.
         assert!(!waits(&[&settled, &busy], false, true, false));
         assert!(!waits(&[&quiet, &busy], false, true, false));
+        // The same proof must cover the entire round.
+        assert!(!waits(&[&settled, &quiet], false, true, false));
         // A paced frame stands in for the proof, except while skipping.
         assert!(waits(&[&busy], true, false, false));
         assert!(!waits(&[&busy], true, false, true));
+    }
+
+    // spec: PROC-CLOCK-6, PROC-CLOCK-7
+    #[test]
+    fn every_ready_context_must_poll_and_one_clock_read_bounds_the_round() {
+        let mut event = PollProgress::default();
+        let mut clock = PollProgress::default();
+        for _ in 0..=QUIET_STREAK {
+            interval(&mut event, &[(1, Some(Observation::Event))], 10);
+            interval(&mut clock, &[(2, Some(Observation::Clock))], 10);
+        }
+        let round = |polled, other| {
+            let ready = [(true, &event), (polled, other)];
+            PollRound::waiting(ready.into_iter(), true, || false, || false)
+        };
+        assert!(round(false, &clock).is_none());
+        assert!(!round(true, &clock).unwrap().timeless);
+        assert!(round(true, &event).unwrap().timeless);
     }
 
     // spec: PROC-CLOCK-7

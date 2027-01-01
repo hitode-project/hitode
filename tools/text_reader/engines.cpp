@@ -1,12 +1,29 @@
 #include "guest.h"
+#include "../fileversion.hpp"
+#ifdef _WIN64
+#include "emulators/yuzu.h"
+#include "emulators/Ryujinx.h"
+#include "emulators/vita3k.h"
+#include "emulators/rpcs3.h"
+#include "emulators/PCSX2.h"
+
+// These engines require JIT hooks outside the guest reader contract.
+bool yuzu::attach_function() { return false; }
+bool Ryujinx::attach_function() { return false; }
+bool vita3k::attach_function() { return false; }
+bool rpcs3::attach_function() { return false; }
+bool PCSX2::attach_function() { return false; }
+#else
 #include "engine32/Lightvn.h"
 #include "engine32/Bakin.h"
-#include "../fileversion.hpp"
+#include "lightvn.inc"
+bool Bakin::attach_function() { return false; }
+bool Lightvn::attach_function() { return _1() || veryold(); }
+#endif
 #include "emulators/ppsspp.h"
 #include "engines/python/python.h"
 #include "engines/v8/v8.h"
 
-#include "lightvn.inc"
 #include "renpy.inc"
 #include "ppsspp.inc"
 #include "v8_filter.inc"
@@ -14,8 +31,6 @@
 #include "v8.inc"
 #undef THISCALL
 
-bool Bakin::attach_function() { return false; }
-bool Lightvn::attach_function() { return _1() || veryold(); }
 bool PPSSPPWindows::attach_function() { return InsertPPSSPPHLEHooks(); }
 std::optional<version_t> queryversion() { return QueryVersion(processPath); }
 bool hookrenpy(HMODULE) { return false; }

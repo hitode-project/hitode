@@ -28,6 +28,8 @@ pub struct View {
     /// Distinguishes this mapping from every other one of the process, at
     /// the same base too.
     pub mapping: u64,
+    pub name: String,
+    pub size: u32,
     pub base: GuestVa,
     pub entry: GuestVa,
     pub il_only: bool,
@@ -179,6 +181,20 @@ impl Images64 {
         Ok(())
     }
 
+    /// Keep the file name on the mapping, including when a base is reused.
+    pub fn name(&mut self, base: GuestVa, file: &str) {
+        self.views.get_mut(&base).unwrap().name = file.to_ascii_lowercase();
+    }
+
+    pub fn named(&self) -> impl Iterator<Item = &View> {
+        self.views.values().filter(|view| !view.name.is_empty())
+    }
+
+    /// A new mapping changes the serial. Unmapping alone changes the count.
+    pub fn revision(&self) -> (u64, usize) {
+        (self.mapped, self.views.len())
+    }
+
     pub fn view(&self, base: GuestVa) -> Option<&View> {
         self.views.get(&base)
     }
@@ -325,6 +341,8 @@ fn map_view(
     Ok((
         View {
             mapping: 0,
+            name: String::new(),
+            size: image.mapped_size(),
             base,
             entry: GuestVa(base.0 + u64::from(headers.entry_rva)),
             il_only,

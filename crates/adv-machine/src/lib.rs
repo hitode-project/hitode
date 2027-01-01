@@ -33,7 +33,7 @@ pub mod outcome;
 pub mod patch;
 mod poll_progress;
 pub mod probes;
-pub use poll_progress::{Observation, PollProgress};
+pub use poll_progress::{Observation, PollProgress, PollRound};
 pub mod process;
 pub mod sched;
 pub mod schedule_trace;
@@ -1569,18 +1569,26 @@ impl Sys {
         self.contexts[self.current as usize].progress.new_work();
     }
 
-    /// No ready polling context observed anything time alone changes.
-    fn polling_timeless(&self) -> bool {
-        self.active_contexts()
-            .filter(|c| c.is_ready())
-            .all(|c| c.progress.timeless())
-    }
-
-    /// Every ready context repeats earlier yield intervals (PROC-CLOCK-5).
-    fn polling_settled(&self) -> bool {
-        self.active_contexts()
-            .filter(|c| c.is_ready())
-            .all(|c| c.progress.settled())
+    fn polling_round(&self, skipping: impl FnOnce() -> bool) -> Option<PollRound> {
+        let ready = self.wakes.entries().iter().filter_map(|entry| {
+            let context = &self.contexts[entry.id as usize];
+            context
+                .is_ready()
+                .then_some((entry.ran && context.yielded, &context.progress))
+        });
+        let deliveries = self.poll_wake.is_some();
+        // Between frames the paced engine only polls its queue. Keep the
+        // contexts ready so a delivery can interrupt this wait.
+        let paced = || {
+            self.paces_frames
+                && deliveries
+                && self
+                    .active_contexts()
+                    .filter(|c| c.is_ready())
+                    .all(|c| c.progress.peeking() && !c.spin.yielded_frame)
+                && !self.frame_pacer_input_held()
+        };
+        PollRound::waiting(ready, deliveries, paced, skipping)
     }
 
     fn begin_idle(&mut self, deadline: Option<u64>) {
@@ -2626,6 +2634,7 @@ pub struct Machine<B: Backend> {
     /// Legacy same-thread consumers require each completed output to return to
     /// the host. An independent mailbox consumer does not need that handoff.
     frame_handoff: bool,
+    poll_proof: poll_progress::Proof,
     /// Non-blocking live user intent, owned by the host input path. Never inferred
     /// from context names, frame rates or guest engine behavior.
     time_skip_source: Option<std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>>,
@@ -2742,6 +2751,7 @@ impl<B: Backend> Machine<B> {
             scheduling_quantum: Some(scheduling::DEFAULT_QUANTUM),
             latency_scheduling: true,
             frame_handoff: true,
+            poll_proof: Default::default(),
             time_skip_source: None,
         })
     }
@@ -3085,6 +3095,9 @@ impl<B: Backend> Machine<B> {
             Parked::ServiceYield { resume_eip } => {
                 self.cpu.set_reg(Reg::Eip, resume_eip);
                 ctx.progress.yielded(resume_eip.into());
+                if !ctx.progress.repeated() {
+                    self.sys.clock.work();
+                }
                 self.sys.set_yielded(id, true);
                 self.sys.schedule_trace.event("yield", id, 0, 0, 0);
             }
@@ -3136,6 +3149,9 @@ impl<B: Backend> Machine<B> {
                     }),
                 };
                 ctx.progress.yielded(site.into());
+                if !ctx.progress.repeated() {
+                    self.sys.clock.work();
+                }
                 self.sys.set_yielded(id, true);
                 self.sys.services.schedule_trace.event("yield", id, 0, 0, 0);
             }
@@ -3213,6 +3229,12 @@ impl<B: Backend> Machine<B> {
                 return Some(self.fail(format!("unhandled CPU exception/interrupt {v:#x}")));
             }
         }
+        if self.poll_proof.active() {
+            let ctx = &self.sys.contexts[id as usize];
+            if !ctx.yielded || !ctx.progress.timeless() {
+                self.end_poll_proof();
+            }
+        }
         None
     }
 
@@ -3285,6 +3307,7 @@ impl<B: Backend> Machine<B> {
             budget.enter_scheduler();
         }
         let result = self.run_scheduler_inner(slice, started, hard_budget);
+        self.end_poll_proof();
         if !matches!(result, SliceResult::Yielded) {
             self.computation.release(&self.sys);
         }
@@ -3356,62 +3379,42 @@ impl<B: Backend> Machine<B> {
                 continue;
             }
             self.sys.advance_if_only_polling();
-            let generation = self.sys.poll_generation();
-            if generation != poll_generation {
-                if (generation.1, generation.2) != (poll_generation.1, poll_generation.2) {
-                    self.sys.wakes.begin_slice();
+            let restart = poll_generation.restart_round(self.sys.poll_generation(), || {
+                for entry in self.sys.wakes.entries() {
+                    self.sys.contexts[entry.id as usize].progress.new_work();
                 }
-                poll_generation = generation;
-                for index in 0..self.sys.wakes.entries().len() {
-                    let id = self.sys.wakes.entries()[index].id as usize;
-                    self.sys.contexts[id].progress.new_work();
-                }
-            }
-            // Between frames the paced engine only polls its queue. Keep
-            // the contexts ready so a delivery can interrupt this wait.
-            let paced_peeks = self.sys.paces_frames
-                && self.sys.poll_wake.is_some()
-                && self
-                    .sys
-                    .active_contexts()
-                    .filter(|c| c.is_ready())
-                    .all(|c| c.progress.peeking() && !c.spin.yielded_frame)
-                && !self.sys.frame_pacer_input_held();
-            // Real time: polling contexts would spin the host. Hand control back so the host
-            // can wait until what they observed can change (PROC-CLOCK-6).
-            // Requested skipping retains the full proof: bounded iteration work
-            // can repeat quiet APIs while still advancing the game.
-            if !self.sys.clock.is_virtual()
-                && self.sys.only_polling()
-                && PollProgress::round_waits(
-                    self.sys
-                        .active_contexts()
-                        .filter(|c| c.is_ready())
-                        .map(|c| &c.progress),
-                    paced_peeks,
-                    self.sys.poll_wake.is_some(),
-                    || {
-                        self.time_skip_source
-                            .as_ref()
-                            .is_some_and(|source| source(false))
-                    },
-                )
-                && self
-                    .sys
-                    .wakes
-                    .entries()
-                    .iter()
-                    .all(|entry| !self.sys.contexts[entry.id as usize].is_ready() || entry.ran)
+            });
+            if restart {
+                self.end_poll_proof();
+                self.sys.wakes.begin_slice();
+            } else if !self.sys.clock.is_virtual()
+                && let Some(round) = self.sys.polling_round(|| {
+                    self.time_skip_source
+                        .as_ref()
+                        .is_some_and(|source| source(false))
+                })
                 && !self.sys.rescue_missed_wakes()
             {
+                let returned = round.timeless
+                    && !round.paced
+                    && match self.poll_returned() {
+                        Some(returned) => returned,
+                        None => {
+                            self.sys.wakes.begin_slice();
+                            continue;
+                        }
+                    };
                 self.sys.scheduling.polling_rounds += 1;
                 self.sys.rr_last = last;
                 // Timeless polls see nothing new before a delivery, which
                 // wakes the host, or a deadline. Others end on the tick that
                 // timed waits expire on, so both share a wake.
-                let soon = if paced_peeks && let Some(at) = self.sys.next_vsync() {
+                let soon = if round.paced
+                    && let Some(at) = self.sys.next_vsync()
+                {
                     Some(at)
-                } else if self.sys.polling_timeless() {
+                } else if returned {
+                    self.sys.scheduling.event_rounds += 1;
                     None
                 } else {
                     let tick = sched::next_tick(self.sys.clock.now_us() + 1);
@@ -3423,7 +3426,7 @@ impl<B: Backend> Machine<B> {
                 };
                 if self.sys.schedule_trace.enabled() {
                     let ahead = t.map_or(u64::MAX, |t| t.saturating_sub(self.sys.clock.now_us()));
-                    let settled = u64::from(self.sys.polling_settled());
+                    let settled = u64::from(round.settled);
                     self.sys
                         .schedule_trace
                         .event("poll_idle", 0, ahead, settled, 0);

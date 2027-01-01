@@ -449,3 +449,47 @@ fn bound_near_call_preserves_image_bytes_return_slot_and_page_lifetime() {
     m.state.rip = base.0;
     assert_eq!(m.run(3), Stop64::Breakpoint);
 }
+
+// spec: PROC-CLOCK-6
+#[test]
+fn a_watched_run_tells_whether_its_state_returned() {
+    let mut m = Machine64::new(8);
+    let data = m.vm.allocate(Placement::BottomUp, PAGE).unwrap();
+    let code = m.vm.allocate(Placement::BottomUp, PAGE).unwrap();
+    let mut run = |body: &[u8], steps| {
+        // `body`, then SYSCALL.
+        m.vm.protect(code, PAGE, RW).unwrap();
+        m.vm.memory.write(code.0, body).unwrap();
+        let end = code.0 + body.len() as u64;
+        m.vm.memory.write(end, &[0x0f, 0x05]).unwrap();
+        m.vm.protect(code, PAGE, RX).unwrap();
+        m.state.rip = code.0;
+        m.state.regs[3] = data.0;
+        m.watch_state(steps);
+        let stop = m.run_until_exit();
+        assert!(matches!(stop, Stop64::Syscall(_)), "{stop:?}");
+        let watching = m.watching_state();
+        let result = (watching, m.state_returned(), m.renew_watch(0));
+        m.forget_state();
+        result
+    };
+    // INC QWORD [RBX]; DEC QWORD [RBX]
+    let (inc, dec) = ([0x48, 0xff, 0x03], [0x48, 0xff, 0x0b]);
+    let both = [inc, dec].concat();
+    assert_eq!(run(&inc, 100), (true, Some(false), 2));
+    assert_eq!(run(&both, 100), (true, Some(true), 3));
+    // RDTSC makes the time part of the state.
+    assert_eq!(run(&[0x0f, 0x31], 100).1, None);
+    // A spent allowance ends the proof, and the run goes on without it.
+    assert_eq!(run(&both, 1), (false, None, 1));
+    m.state.rip = code.0;
+    m.set_execution_budget(Some(Duration::ZERO));
+    m.watch_state(100);
+    assert_eq!(m.run_until_exit(), Stop64::Budget);
+    assert_eq!(m.state.rip, code.0);
+    assert_eq!(m.renew_watch(0), 0);
+    m.forget_state();
+    let mut value = [0; 8];
+    m.vm.memory.read(data.0, &mut value).unwrap();
+    assert_eq!(u64::from_le_bytes(value), 1);
+}

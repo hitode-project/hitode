@@ -26,6 +26,7 @@ use family::Mixed;
 pub use migration::migrate_prefix_to_win64;
 mod polling64;
 mod probes;
+mod probes64;
 mod registry;
 pub mod saves;
 mod threads64;
@@ -49,7 +50,8 @@ pub use files::{is_mono_runtime, mono_runtime, resolve_guest_c_path};
 pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;
-pub use probes::TextProbe;
+pub use probes::{TextGuest, TextMachine, TextProbe};
+pub use probes64::TextProbe64;
 pub use registry::{
     RegistryReport, RegistryTree, RegistryValue, RegistryWatch, decode_codepage_text,
     validate_save_registry_root,
@@ -233,6 +235,7 @@ pub struct Session64 {
     /// The polling round of its threads (PROC-CLOCK-7).
     round: polling64::Round,
     image_observer: Option<ImageObserver64>,
+    text: probes64::Text,
     pub processes_spawned: u32,
     root: Option<Box<NativeRoot>>,
 }
@@ -540,6 +543,7 @@ pub struct Session {
     system: locale::SystemState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
+    standing: Standing,
     foreground: Foreground,
     schedule_cursor: i32,
     next_process: Option<i32>,
@@ -1210,20 +1214,34 @@ fn link_modules(dist: &Path, windows: &Path) -> Result<(), String> {
             wanted[view].insert(name);
         }
     }
-    // Keep retained XAudio2 original symlinks pointing at the active i386 dist
-    // even while the primary xaudio2_*.dll is a regular host builtin file.
+    // The i386 media fronts replace their public DLLs with regular files.
+    // Refresh the links to Wine's originals, including missing links on a
+    // drive where the front is already installed.
     let i386_modules = dist_part(dist, MODULES);
     for (original, module) in super::xaudio2::ORIGINALS
-        .iter()
+        .into_iter()
         .zip(adv_dx::xaudio2::MODULES)
+        .chain([(super::video::ORIGINAL_MF, super::video::MF)])
     {
         let target = windows.join(folders[1]).join(original);
-        if std::fs::read_link(&target).is_ok_and(|existing| is_dist_link(&existing)) {
-            let source = i386_modules.join(module);
-            if source.is_file() {
-                link_module(&source, &target)?;
-                wanted[1].insert(std::ffi::OsString::from(original));
+        let managed = match std::fs::read_link(&target) {
+            Ok(existing) => is_dist_link(&existing),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && preserved[1].contains(module) => {
+                // A game-installed DLL can have the same name. Only repair
+                // the missing companion of a Wine builtin.
+                use std::os::unix::fs::FileExt;
+                let mut marker = [0; 17];
+                std::fs::File::open(target.with_file_name(module))
+                    .and_then(|file| file.read_exact_at(&mut marker, 0x40))
+                    .is_ok()
+                    && &marker == b"Wine builtin DLL\0"
             }
+            Err(_) => false,
+        };
+        let source = i386_modules.join(module);
+        if managed && source.is_file() {
+            link_module(&source, &target)?;
+            wanted[1].insert(std::ffi::OsString::from(original));
         }
     }
     for (folder, wanted) in folders.iter().zip(wanted) {
@@ -1835,6 +1853,7 @@ impl Session {
             shared,
             finished: None,
             idle: BTreeMap::new(),
+            standing: Standing::default(),
             settings: Settings {
                 time_skip: None,
                 held_input: None,
@@ -1891,12 +1910,19 @@ impl Session {
         {
             return Stop::Failed(error);
         }
+        let front = self.foreground.id();
         let mut result = if self.mixed.is_some() {
             self.run_mixed(until, stop_frame)
         } else {
             self.run_family_inner(until, stop_frame)
         };
+        // A moved line reader reattaches before the new child can move it
+        // again. The child stays pending and starts on the next run.
+        let moved = matches!(result, Stop::Paused)
+            && self.foreground.id() != front
+            && self.has_line_reader();
         if self.mixed.is_none()
+            && !moved
             && self
                 .machine
                 .ext
@@ -1980,6 +2006,7 @@ impl Session {
                 return Stop::Failed(error);
             }
             let started = Instant::now();
+            let activity = self.machine.sys.clock.activity();
             let result =
                 if let Some(code) = self.machine.sys.process_identity.completion.exit_code() {
                     SliceResult::Complete(RunResult::Exited(code))
@@ -2099,11 +2126,13 @@ impl Session {
                     self.idle.remove(&id);
                 }
             }
+            if self.shared.id.get() == id {
+                let worked = self.machine.sys.clock.activity() != activity;
+                self.standing.after_slice(&mut self.idle, id, worked);
+            }
             // Let the live reader reattach before another process can take
             // the foreground again in this run.
-            if self.foreground.id() != foreground
-                && super::text_records::lines_only(&self.machine.ext)
-            {
+            if self.foreground.id() != foreground && self.has_line_reader() {
                 return Stop::Paused;
             }
             if matches!(result, SliceResult::Complete(RunResult::HostRequest))
@@ -2261,6 +2290,19 @@ impl Session {
             self.shared.driver.borrow_mut().parked.insert(pid, machine);
         }
         Ok(true)
+    }
+
+    // The old process may still own the current slice while the reader has
+    // already moved to the parked foreground process.
+    fn has_line_reader(&self) -> bool {
+        super::text_records::lines_only(&self.machine.ext)
+            || self
+                .shared
+                .driver
+                .borrow()
+                .parked
+                .values()
+                .any(|m| super::text_records::lines_only(&m.ext))
     }
 
     fn set_foreground(&mut self, next: Foreground) -> Result<(), String> {
@@ -2442,16 +2484,6 @@ impl Session {
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
         set_records(self.text_machine_mut(), enabled);
-    }
-
-    /// Collect drawn lines and probes for this session's foreground process.
-    pub fn set_text_lines(&mut self, enabled: bool) {
-        if !enabled || super::text_records::lines_only(&self.text_machine().ext) {
-            self.set_text_records(false);
-        }
-        if enabled {
-            super::text_records::start_lines(&mut self.text_machine_mut().ext);
-        }
     }
 
     /// The characters glyph index `glyph` stands for in a text record's
@@ -2827,6 +2859,7 @@ mod link_tests {
             std::fs::create_dir_all(dist.join(super::NLS)).unwrap();
             std::fs::write(dist.join(super::MODULES).join("ntdll.dll"), b"wine32-ntdll").unwrap();
             std::fs::write(dist.join(super::MODULES).join("mfc42.dll"), b"wine32-mfc42").unwrap();
+            std::fs::write(dist.join(super::MODULES).join("mf.dll"), b"wine32-mf").unwrap();
             std::fs::write(
                 dist.join(super::MODULES).join("xaudio2_7.dll"),
                 if wide {
@@ -2856,6 +2889,9 @@ mod link_tests {
         let sys32_custom = windows.join("system32/custom64.dll");
         let wow_mfc = windows.join("syswow64/mfc42.dll");
         let wow_xa2 = windows.join("syswow64/xaudio2_7.dll");
+        let wow_mf = windows.join("syswow64/mf.dll");
+        let mf_orig = windows.join("syswow64/winemf.dll");
+        std::fs::write(&wow_mf, b"game-mf").unwrap();
         let tpl_regular = drive.join("Program Files/Common/mfc42.dll");
         std::fs::write(&sys32_custom, b"game-regular-64").unwrap();
         std::fs::write(&wow_mfc, b"game-regular-32").unwrap();
@@ -2871,6 +2907,13 @@ mod link_tests {
 
         let links_tsv = "drive_c/Program Files/Common/mfc42.dll\ti386-windows/mfc42.dll\n";
 
+        super::link_modules(&dist_i386, &windows).unwrap();
+        assert!(!mf_orig.is_symlink());
+        assert_eq!(std::fs::read(&wow_mf).unwrap(), b"game-mf");
+        let mut builtin = [0; 0x51];
+        builtin[0x40..].copy_from_slice(b"Wine builtin DLL\0");
+        std::fs::write(&wow_mf, builtin).unwrap();
+
         // Hot-switch to unified (Win64 + WoW64).
         super::link_modules(&dist_unified, &windows).unwrap();
         super::link_template(&dist_unified, &drive, links_tsv).unwrap();
@@ -2880,6 +2923,7 @@ mod link_tests {
             (&sys32_custom, &b"game-regular-64"[..]),
             (&wow_mfc, &b"game-regular-32"[..]),
             (&wow_xa2, &b"builtin-xaudio2"[..]),
+            (&wow_mf, &builtin[..]),
             (&tpl_regular, &b"game-regular-tpl"[..]),
         ] {
             assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
@@ -2897,6 +2941,10 @@ mod link_tests {
         assert_eq!(
             std::fs::read_link(&xa2_orig).unwrap(),
             dist_unified.join(super::MODULES).join("xaudio2_7.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(&mf_orig).unwrap(),
+            dist_unified.join(super::MODULES).join("mf.dll")
         );
 
         // Hot-switch back to i386-only: 64-bit Wine symlinks go, regular files stay.
@@ -2919,6 +2967,10 @@ mod link_tests {
         assert_eq!(
             std::fs::read_link(&xa2_orig).unwrap(),
             dist_i386.join(super::MODULES).join("xaudio2_7.dll")
+        );
+        assert_eq!(
+            std::fs::read_link(&mf_orig).unwrap(),
+            dist_i386.join(super::MODULES).join("mf.dll")
         );
 
         std::fs::remove_dir_all(&root).unwrap();
@@ -3102,6 +3154,30 @@ mod import_tests {
     }
 }
 
+/// The members of a process family whose last slice only found that nothing
+/// but a delivery can help them.
+#[derive(Default)]
+struct Standing(BTreeSet<i32>);
+
+impl Standing {
+    /// Member `id` ran a slice, after which `idle` holds its deadline if it
+    /// waits. Another that waits for a delivery alone may poll memory or an
+    /// object that this slice changed, and no wake reports that. So those look
+    /// again, unless the slice did nothing but find `id` standing once more.
+    fn after_slice(&mut self, idle: &mut BTreeMap<i32, Option<u64>>, id: i32, worked: bool) {
+        let stands = idle.get(&id) == Some(&None);
+        let stood = if stands {
+            !self.0.insert(id)
+        } else {
+            self.0.remove(&id);
+            false
+        };
+        if worked || !stood {
+            idle.retain(|&pid, deadline| pid == id || deadline.is_some());
+        }
+    }
+}
+
 /// Select the next ready parked process in round-robin order after `cursor`,
 /// wrapping around to the lowest ready PID when none strictly exceed `cursor`.
 fn next_ready_pid(
@@ -3124,7 +3200,7 @@ fn next_ready_pid(
 
 #[cfg(test)]
 mod scheduler_tests {
-    use super::{Foreground, next_ready_pid};
+    use super::{Foreground, Standing, next_ready_pid};
     use std::collections::{BTreeMap, BTreeSet};
 
     // spec: WINE-UI-7 WINE-SES-12
@@ -3163,6 +3239,29 @@ mod scheduler_tests {
         }
 
         assert_eq!(scheduled, vec![10, 20, 30, 10, 20, 30, 10, 20, 30]);
+    }
+
+    // spec: PROC-CLOCK-6
+    #[test]
+    fn a_member_that_may_have_stored_makes_the_standing_ones_look_again() {
+        let mut idle = BTreeMap::new();
+        let mut standing = Standing::default();
+        let mut slice = |idle: &mut BTreeMap<_, _>, id, deadline, worked| {
+            idle.insert(id, deadline);
+            standing.after_slice(idle, id, worked);
+            idle.keys().copied().collect::<Vec<i32>>()
+        };
+        // 20 may have stored what 10 polls for in the slice that ends in its
+        // own first stand, and the other way round.
+        assert_eq!(slice(&mut idle, 10, None, true), [10]);
+        assert_eq!(slice(&mut idle, 20, None, false), [20]);
+        // Looking again in vain wakes nobody, so both come to rest.
+        assert_eq!(slice(&mut idle, 10, None, false), [10, 20]);
+        assert_eq!(slice(&mut idle, 20, None, false), [10, 20]);
+        // Work does, and members with a deadline keep it.
+        assert_eq!(slice(&mut idle, 30, Some(500), false), [30]);
+        assert_eq!(slice(&mut idle, 10, None, true), [10, 30]);
+        assert_eq!(slice(&mut idle, 20, None, false), [10, 20, 30]);
     }
 
     #[test]

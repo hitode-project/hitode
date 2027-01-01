@@ -21,10 +21,11 @@ pub const X64_MANIFEST: &str = "share/hitode/wine-x64.json";
 /// unpacked when a program opens them.
 pub const X64_ARCHIVE: &str = "layer.tar.xz";
 /// The folders `tools/wine/win64_dist.py pack-x64` packs.
-pub const X64_LAYER: [&str; 4] = [
+pub const X64_LAYER: [&str; 5] = [
     "lib/wine/x86_64-windows",
     "lib/wine/x86_64-unix",
     "share/hitode/identity/x86_64-windows",
+    "share/hitode/licenses/LunaHook64",
     "share/hitode/prefix",
 ];
 
@@ -537,6 +538,7 @@ pub(crate) mod tests {
             ("lib/wine/x86_64-unix/ntdll.so", b"so"),
             ("lib/wine/x86_64-unix/win32u.so", b"w32uso"),
             ("share/hitode/identity/x86_64-windows/ntdll.dll.tsv", b"id"),
+            ("share/hitode/licenses/LunaHook64/LICENSE", b"license"),
             ("share/hitode/prefix/links.tsv", links_tsv.as_bytes()),
             ("share/hitode/prefix/system.reg", system_hive.as_bytes()),
             ("share/hitode/prefix/user.reg", user_hive.as_bytes()),
@@ -593,6 +595,8 @@ pub(crate) mod tests {
             "share/hitode",
             "share/hitode/identity",
             "share/hitode/identity/x86_64-windows",
+            "share/hitode/licenses",
+            "share/hitode/licenses/LunaHook64",
             "share/hitode/prefix",
             "share/hitode/prefix/drive_c",
             "share/hitode/prefix/drive_c/windows",
@@ -762,10 +766,10 @@ pub(crate) mod tests {
                     "lib/wine/x86_64-unix/cold.so",
                 ),
             ),
-            ("a file in no block", edited("[13,14]", "[13]")),
-            ("a file in two blocks", edited("[13,14]", "[13,14,15]")),
-            ("an unknown file", edited("[13,14]", "[13,14,99]")),
-            ("an unknown dependency", edited("[0,14]", "[0,99]")),
+            ("a file in no block", edited("[14,15]", "[14]")),
+            ("a file in two blocks", edited("[14,15]", "[14,15,16]")),
+            ("an unknown file", edited("[14,15]", "[14,15,99]")),
+            ("an unknown dependency", edited("[0,15]", "[0,99]")),
             (
                 "a size too large",
                 edited(r#""bytes":20000"#, r#""bytes":900000000"#),

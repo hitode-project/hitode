@@ -53,7 +53,7 @@ const WINE_X64_URL: &str = match option_env!("HITODE_WINE_X64_URL") {
 };
 const WINE_X64_SHA256: &str = match option_env!("HITODE_WINE_X64_SHA256") {
     Some(digest) => digest,
-    None => "2d9d00e96e8f8e4cae8d4bae21dba759983310c47793ebc7e2c376fd6660760d",
+    None => "7662920ac2918088d47c3507174ca7543337b8506f7ede722eadc5b5fe20ffb6",
 };
 
 /// How often a download reports how far it is.

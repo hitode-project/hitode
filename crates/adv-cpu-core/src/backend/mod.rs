@@ -732,6 +732,20 @@ pub trait Backend: Guest {
     fn save(&self, ctx: &mut Self::Context);
     fn restore(&mut self, ctx: &Self::Context);
 
+    /// Start a bounded checked polling lap (PROC-CLOCK-6).
+    fn watch_poll(&mut self, _steps: u64) -> bool {
+        false
+    }
+    /// Stop watching. True only when the entire lap was observed and every
+    /// store returned its destination to the value at entry.
+    fn finish_poll(&mut self) -> bool {
+        false
+    }
+    /// Architectural state of a suspended context for comparison at a yield.
+    fn saved_architecture(&self, _ctx: &Self::Context) -> Option<ArchitecturalState> {
+        None
+    }
+
     /// Set the host wall-clock limit for each run (including in-hook host calls). `None`
     /// disables it. This clock is independent of guest time; expiration stops execution,
     /// without modifying the stopped guest registers or choosing another context. This is

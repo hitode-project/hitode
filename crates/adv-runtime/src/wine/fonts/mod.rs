@@ -892,8 +892,8 @@ fn code(character: Character) -> super::text_records::Code {
 }
 
 /// The key text records name `font` by; it stays valid while records are on.
-fn recorded_font(env: &mut Env<'_>, font: &FontRequest) -> u32 {
-    let recorded = &mut env.ext.get_mut::<Fonts>().recorded;
+fn recorded_font(ext: &mut adv_machine::Ext, font: &FontRequest) -> u32 {
+    let recorded = &mut ext.get_mut::<Fonts>().recorded;
     let key = recorded
         .iter()
         .position(|known| known == font)
@@ -929,7 +929,7 @@ fn record_glyph(
         return;
     }
     let thread = super::text_records::thread(env);
-    let key = recorded_font(env, font);
+    let key = recorded_font(env.ext, font);
     let mut records = super::text_records::records(env.ext).unwrap();
     let sequence = records.sequence();
     records.push(super::text_records::TextRecord::Glyph(

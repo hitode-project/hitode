@@ -1833,6 +1833,7 @@ fn run_amd64_session(
     let mut gate = control::SceneGate::default();
     let mut slices: u64 = 0;
     let mut close_at: Option<Instant> = None;
+    let mut subtitles = super::subtitles::Subtitles::default();
     let keys = &host.keys;
     let mut control = options
         .control_stdin
@@ -1954,9 +1955,14 @@ fn run_amd64_session(
                             "disc switching is not supported in Win64 sessions".into(),
                         ));
                     }
-                    window::Event::TextHook(_, reply) => {
-                        let _ = reply
-                            .send(Err("text hooks are not supported in Win64 sessions".into()));
+                    window::Event::Subtitles(sink) => {
+                        subtitles.subscribe(&mut session, sink, codepage);
+                    }
+                    window::Event::SubtitleDelay(ms) => {
+                        subtitles.hook_delay = Some(Duration::from_millis(ms.into()));
+                    }
+                    window::Event::TextHook(code, reply) => {
+                        let _ = reply.send(subtitles.set_hook(&mut session, &code, codepage));
                     }
                     _ => {}
                 }
@@ -2127,6 +2133,10 @@ fn run_amd64_session(
             None => SLICE,
         };
 
+        let now = Instant::now();
+        let slice = subtitles
+            .deadline(now + slice)
+            .saturating_duration_since(now);
         session
             .machine
             .set_execution_budget(Some(gate_wait.map_or(slice, |wait| slice.min(wait))));
@@ -2142,6 +2152,7 @@ fn run_amd64_session(
         }
         slices = slices.saturating_add(1);
         frames.observe(session.frames_presented());
+        subtitles.update(&mut session, frames.presented, keys);
         let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
         observe_session64_code_index(&session, &mut tracker, executed_start, &[]);
 

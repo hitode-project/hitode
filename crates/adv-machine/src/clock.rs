@@ -300,7 +300,8 @@ impl Clock {
         )
     }
 
-    pub(crate) fn activity(&self) -> u64 {
+    /// Productive work so far, as host calls reported it.
+    pub fn activity(&self) -> u64 {
         self.state.activity.get()
     }
 

@@ -473,7 +473,13 @@ impl Task<'_> {
                 }
                 enabled
             }
-            Self::Native(source) => super::super::text_records::lines_only(&source.host.ext),
+            Self::Native(source) => {
+                let enabled = super::super::text_records::lines_only(&source.host.ext);
+                if enabled {
+                    source.set_text_lines(false);
+                }
+                enabled
+            }
         };
         target.with_services(|_, target_ext| {
             if transfer_lines {
@@ -620,6 +626,13 @@ impl Mixed {
     pub(super) fn front_mut(&mut self) -> Option<&mut Member> {
         self.members.get_mut(&self.foreground.id())
     }
+    /// The child in front for the text reader. None leaves the root in front.
+    pub(super) fn text_guest<'a>(&'a mut self, dist: &'a Path) -> Option<TextGuest<'a>> {
+        Some(match self.front_mut()? {
+            Member::I386(machine) => TextGuest::I386(TextMachine { machine, dist }),
+            Member::Native(session) => TextGuest::Amd64(session),
+        })
+    }
     pub(super) fn fallbacks(&self) -> u64 {
         self.retired_fallbacks
             + self
@@ -726,6 +739,7 @@ impl Mixed {
         self.spawn(&mut root, factory)?;
         let mut clock = root.with_services(|services, _| services.clock.clone());
         let mut idle = BTreeMap::new();
+        let mut standing = Standing::default();
         let settings = factory.settings;
         loop {
             factory.wake.take_interrupt();
@@ -738,7 +752,12 @@ impl Mixed {
                 .keys()
                 .copied()
                 .chain(self.root_live.then_some(self.root));
-            let id = ids.min_by_key(|id| (*id <= self.cursor, *id)).unwrap();
+            // A timed waiter already has its turn in this round. Running it
+            // again could keep clearing its peers' indefinite waits.
+            let id = ids
+                .filter(|id| !idle.contains_key(id))
+                .min_by_key(|id| (*id <= self.cursor, *id))
+                .unwrap();
             self.cursor = id;
             let mut child = self.members.remove(&id);
             let (mut run, parked_root) = match &mut child {
@@ -767,7 +786,9 @@ impl Mixed {
             });
             let end = now + Duration::from_millis(10);
             let end = until.map_or(end, |limit| limit.min(end));
+            let activity = clock.activity();
             let result = self.run_slice(&mut run, parked_root, factory, end, ui);
+            let native_reader = matches!(&run, Task::Native(s) if s.text.ready);
             let (presented, dialog, shown, respawned, reader_ready) =
                 run.with_services(|services, ext| {
                     clock = services.clock.clone();
@@ -779,7 +800,7 @@ impl Mixed {
                         project::has_activatable_dialog(ext),
                         shown,
                         adv_nt::hotpatch::respawned(ext),
-                        ext.try_get::<probes::Provider>().is_some_and(|p| p.ready),
+                        native_reader || ext.try_get::<probes::Provider>().is_some_and(|p| p.ready),
                     )
                 });
             if matches!(result, Ok((Stop::Exited(_), _))) {
@@ -846,6 +867,7 @@ impl Mixed {
             }
             if let Some(deadline) = sleep {
                 idle.insert(id, deadline);
+                standing.after_slice(&mut idle, id, clock.activity() != activity);
             } else {
                 idle.clear();
             }
@@ -989,6 +1011,18 @@ impl Mixed {
 }
 
 impl Session {
+    /// The process in front. It can be an AMD64 child of this i386 root.
+    pub fn text_guest(&mut self) -> TextGuest<'_> {
+        let dist = &self.settings.dist;
+        match self.mixed.as_mut().and_then(|m| m.text_guest(dist)) {
+            Some(guest) => guest,
+            None => TextGuest::I386(TextMachine {
+                machine: &mut self.machine,
+                dist,
+            }),
+        }
+    }
+
     pub(super) fn run_mixed(&mut self, until: Instant, ui: bool) -> Stop {
         let mixed = self.mixed.get_or_insert_with(|| {
             Mixed::new(&self.shared, self.foreground, self.processes_spawned)
@@ -1006,6 +1040,15 @@ impl Session {
 }
 
 impl Session64 {
+    /// The process in front. It can be an i386 child of this AMD64 root.
+    pub fn text_guest(&mut self) -> TextGuest<'_> {
+        if self.mixed.as_ref().and_then(Mixed::front).is_none() {
+            return TextGuest::Amd64(self);
+        }
+        let dist = &self.root.as_ref().unwrap().settings.dist;
+        self.mixed.as_mut().unwrap().text_guest(dist).unwrap()
+    }
+
     pub(super) fn run_mixed(&mut self, until: Option<Instant>) -> Stop {
         let mut root = self.root.take().unwrap();
         let mut mixed = self.mixed.take().unwrap_or_else(|| {

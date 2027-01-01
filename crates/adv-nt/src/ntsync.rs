@@ -95,6 +95,14 @@ struct Device {
     exported: HashMap<RawFd, std::rc::Weak<Object>>,
     transfers: Vec<((libc::dev_t, libc::ino_t), ObjectRef)>,
     waiters: Vec<Waiter>,
+    /// Operations that can let an acquisition succeed.
+    changes: u64,
+}
+
+/// Operations so far that can let an acquisition succeed, whether or not a
+/// thread waits. One that only polls its objects has to look again after them.
+pub fn changes() -> u64 {
+    DEVICE.with_borrow(|device| device.changes)
 }
 const LOCAL_FD: i32 = 1 << 28;
 
@@ -433,9 +441,11 @@ pub(crate) unsafe fn ioctl_from(
         if matches!(
             request,
             SEM_RELEASE | MUTEX_UNLOCK | MUTEX_KILL | EVENT_SET | EVENT_PULSE
-        ) && object.waiters.get() != 0
-        {
-            device.wake(&object, signaler);
+        ) {
+            device.changes += 1;
+            if object.waiters.get() != 0 {
+                device.wake(&object, signaler);
+            }
         }
         if request == EVENT_PULSE
             && let Kind::Event { manual, .. } = next

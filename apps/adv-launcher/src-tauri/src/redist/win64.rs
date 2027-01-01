@@ -125,6 +125,7 @@ mod tests {
                 read("share/hitode/identity/x86_64-windows/ntdll.dll.tsv"),
                 b"id"
             );
+            assert_eq!(read("share/hitode/licenses/LunaHook64/LICENSE"), b"license");
             // The template comes from the layer: the bundled one is win32.
             assert_eq!(read("share/hitode/prefix/system.reg"), HIVE.as_bytes());
         }
@@ -389,14 +390,16 @@ mod tests {
             let family = format!("probe{bits}.exe");
             build(arch, "win64_family.c", &family, &["-mwindows"]);
         }
-        for (name, library) in [
-            ("wine", "-lole32"),
-            ("messages", "-lgdi32"),
-            ("ddraw", "-lddraw"),
-        ] {
+        for (name, library) in [("wine", "-lole32"), ("messages", "-lgdi32")] {
             let source = format!("win64_{name}.c");
             build("x86_64", &source, &format!("{name}.exe"), &[library]);
         }
+        build(
+            "x86_64",
+            "win64_ddraw.c",
+            "ddraw.exe",
+            &["-lddraw", "-lgdi32"],
+        );
 
         let view = x64_dir(&data).join("unified/lib/wine");
         let deferred = |folder: &str| -> BTreeSet<String> {

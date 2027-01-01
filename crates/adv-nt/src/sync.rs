@@ -2281,6 +2281,7 @@ pub fn set_audio_event(env: &mut impl Caller, handle: u32) -> Result<(), status:
     .map(drop)
 }
 struct InprocWait {
+    observation: bool,
     pending: ntsync::Pending,
     _objects: Vec<server::InprocFd>,
     _alert: Option<server::InprocFd>,
@@ -2321,6 +2322,7 @@ fn prepare_inproc_wait(
 ) -> Result<InprocWait, status::Error> {
     let device = server::inproc_device(env).ok_or(status::NOT_IMPLEMENTED)?;
     (|| {
+        let observation = signal.is_none() && env.services().proves_polls;
         let signal = signal
             .map(|handle| inproc_get(env, handle, 0, 0))
             .transpose()?;
@@ -2385,6 +2387,7 @@ fn prepare_inproc_wait(
         let pending = unsafe { ntsync::wait_ioctl(device, command, &args) }
             .map_err(|e| status::Error::from(inproc_status(e, command)))?;
         Ok::<_, status::Error>(InprocWait {
+            observation: observation && timeout == Some(0),
             pending,
             _objects: objects,
             _alert: alert,
@@ -2413,6 +2416,11 @@ fn run_inproc_wait<H: Host>(env: &mut H, mut wait: InprocWait, then: Then<H::Wor
             .map(|_| 0x102)
     });
     if let Some(result) = result {
+        // Both immediate ETIMEDOUT and expiry here observe the same objects.
+        if result == 0x102 && wait.observation {
+            env.services_mut()
+                .poll_observation(adv_machine::Observation::Object);
+        }
         if let Some(wake) = wait.wake {
             end_wait(env);
             env.services_mut().objects.close(wake);

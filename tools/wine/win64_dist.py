@@ -38,9 +38,15 @@ PREFIX_TEMPLATE = "share/hitode/prefix"
 IDENTITY = "share/hitode/identity"
 MANIFEST_DIR = "share/hitode"
 MANIFEST = "win64-dist.json"
+READER64 = f"{WINDOWS64}/LunaHook64.dll"
+READER_LICENSE = f"{MANIFEST_DIR}/licenses/LunaHook64"
+READER_FILES = {
+    "LICENSE", "NOTICE.json", "LunaTranslator.tar.gz", "CMakeLists.txt",
+    "engines.cpp", "guest.cpp", "guest.h", "runtime.h",
+}
 # What the optional Win64 layer adds to an i386-only distribution. Everything
 # else of a unified distribution is already bundled with the player.
-X64_LAYER = (WINDOWS64, UNIX64, f"{IDENTITY}/x86_64-windows", PREFIX_TEMPLATE)
+X64_LAYER = (WINDOWS64, UNIX64, f"{IDENTITY}/x86_64-windows", READER_LICENSE, PREFIX_TEMPLATE)
 X64_MANIFEST = f"{MANIFEST_DIR}/wine-x64.json"
 # Opening a deferred module decodes its block up to that module.
 X64_BLOCK_BYTES = 8 << 20
@@ -375,6 +381,10 @@ def inventory(root: Path, *, layout: str = "auto", require_prefix_template: bool
     if identity_dir is not None:
         files.extend(file_row(path, root) for path in regular_files(root, identity_dir))
 
+    reader = directory(root, READER_LICENSE, optional=True)
+    if reader is not None:
+        files.extend(file_row(path, root) for path in regular_files(root, reader))
+
     if path_lstat(root / "bin") is not None:
         directory(root, "bin")
     server_path = root / SERVER
@@ -384,6 +394,11 @@ def inventory(root: Path, *, layout: str = "auto", require_prefix_template: bool
 
     present = {row["path"] for row in files}
     required = set(REQUIRED_WIN64)
+    # The Wine build precedes the MSVC install. Once installed, the reader
+    # and its corresponding source must travel together.
+    if reader is not None or READER64 in present:
+        required.add(READER64)
+        required.update(f"{READER_LICENSE}/{name}" for name in READER_FILES)
     if unified:
         required |= REQUIRED_WOW64
     if unified or prefix_dir is not None:
@@ -467,7 +482,7 @@ def folders(root: Path, folder: Path):
 
 
 def pinned_roots() -> set[str]:
-    """The modules that the launcher unpacks at once of the bundled half."""
+    """Use the bundled startup set with the Win64 text reader."""
     text = LAYOUT.read_text(encoding="utf-8")
     roots = set()
     for name in ("CORE", "SHELL", "FRONTS", "INTERACTIVE", "ORIGINALS"):
@@ -475,6 +490,8 @@ def pinned_roots() -> set[str]:
         if found is None:
             raise ValueError(f"{LAYOUT.name}: no {name} modules")
         roots.update(found.group(1).split())
+    roots.discard("lunahook32.dll")
+    roots.add("lunahook64.dll")
     return roots
 
 

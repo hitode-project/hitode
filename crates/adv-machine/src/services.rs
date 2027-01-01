@@ -118,6 +118,29 @@ impl ServiceOutcome {
     }
 }
 
+/// Changes that can invalidate a polling round (PROC-CLOCK-7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollGeneration {
+    work: u64,
+    objects: u64,
+    deliveries: Option<u64>,
+}
+
+impl PollGeneration {
+    /// Invalidate quiet intervals on any change. Only an object change or a
+    /// delivery requires every ready context to take another turn. Repeated
+    /// productive calls can still qualify under the full proof (PROC-CLOCK-5).
+    pub fn restart_round(&mut self, current: Self, invalidate: impl FnOnce()) -> bool {
+        if *self == current {
+            return false;
+        }
+        let restart = self.objects != current.objects || self.deliveries != current.deliveries;
+        *self = current;
+        invalidate();
+        restart
+    }
+}
+
 /// Architecture-independent host services owned by a process.
 pub struct Services {
     pub clock: Clock,
@@ -157,6 +180,10 @@ pub struct Services {
     submitted_vsync: Option<(CtxId, u64)>,
     /// Set by `note_poll_work` inside `ServiceEnv`; drained by Win32 `Sys`.
     pub(crate) service_poll_work: bool,
+    /// The runner proves that a round's state returned before it waits for
+    /// deliveries alone, so a failed try of an object is an observation. Loops
+    /// that bound their tries are common, and elsewhere those keep ticking.
+    pub proves_polls: bool,
     /// What the running host call observed, if its implementation said so.
     poll_observed: Option<crate::Observation>,
     /// Recorded when `set_event_object` signals an event; drained by Win32 `Sys`.
@@ -205,6 +232,7 @@ impl Services {
             keep_exact_deadline: false,
             submitted_vsync: None,
             service_poll_work: false,
+            proves_polls: false,
             poll_observed: None,
             pending_signal: None,
             pending_frame_completions: 0,
@@ -375,12 +403,12 @@ impl Services {
 
     /// Productive work, object changes and host deliveries so far. A change
     /// of any invalidates a quiet round (PROC-CLOCK-7).
-    pub fn poll_generation(&self) -> (u64, u64, Option<u64>) {
-        (
-            self.clock.activity(),
-            self.objects.generation(),
-            self.poll_wake.as_ref().map(|wake| wake.generation()),
-        )
+    pub fn poll_generation(&self) -> PollGeneration {
+        PollGeneration {
+            work: self.clock.activity(),
+            objects: self.objects.generation(),
+            deliveries: self.poll_wake.as_ref().map(|wake| wake.generation()),
+        }
     }
 
     /// When a timer due at `at` expires: on a tick in real time (PROC-CLOCK-6).
@@ -547,7 +575,7 @@ mod tests {
         assert_eq!(fixed.timer_tick(1500), 1500);
     }
 
-    // spec: PROC-CLOCK-7
+    // spec: PROC-CLOCK-5, PROC-CLOCK-7
     #[test]
     fn observations_are_taken_once_and_wakes_change_the_generation() {
         let mut services = Services::new(Clock::real());
@@ -559,12 +587,25 @@ mod tests {
         assert_eq!(services.take_poll_observation(), None);
         let wake = adv_sync::WakeEvent::new().unwrap();
         services.poll_wake = Some(wake.clone());
-        let before = services.poll_generation();
-        assert_eq!(services.poll_generation(), before);
-        wake.signal();
-        assert_ne!(services.poll_generation(), before);
-        let before = services.poll_generation();
+        let mut generation = services.poll_generation();
+        let mut invalidations = 0;
+        let mut check = |services: &Services| {
+            let restart =
+                generation.restart_round(services.poll_generation(), || invalidations += 1);
+            (restart, invalidations)
+        };
+        wake.notify();
+        assert_eq!(check(&services), (false, 0));
         services.clock.work();
-        assert_ne!(services.poll_generation(), before);
+        assert_eq!(check(&services), (false, 1));
+        assert_eq!(check(&services), (false, 1));
+        wake.signal();
+        assert_eq!(check(&services), (true, 2));
+        let event = services.objects.insert(Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+        assert!(services.set_event(event));
+        assert_eq!(check(&services), (true, 3));
     }
 }

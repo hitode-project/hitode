@@ -525,12 +525,36 @@ impl Process64 {
         Ok(())
     }
 
+    /// Whether a view holds a copy of bytes that another owner can change.
+    /// Only [`Self::execute`] brings such a change to the guest's pages, so
+    /// neither the guest's reads nor its memory tell that one is due.
+    pub fn copies_foreign_bytes(&self) -> bool {
+        self.views
+            .values()
+            .flat_map(|view| &view.files)
+            .any(|b| b.server.is_some() && b.external_writer)
+    }
+
     /// Retry a store to an aliased page for one instruction with its guest
     /// permissions restored. Publish it before the next instruction can read.
     /// Refresh anonymous shared sections, and code that runs from live views,
     /// after another owner has run. Local stores are already published
     /// through store() and propagate().
     pub fn execute(&mut self, m: &mut Machine64, refresh_shared: bool) -> Result<Stop64, Status> {
+        self.execute_with(m, refresh_shared, Machine64::run_until_exit)
+    }
+
+    /// The stopped instruction still observes shared view and copy-on-write rules.
+    pub fn step(&mut self, m: &mut Machine64) -> Result<Stop64, Status> {
+        self.execute_with(m, false, |m| m.run(1))
+    }
+
+    fn execute_with(
+        &mut self,
+        m: &mut Machine64,
+        refresh_shared: bool,
+        run: impl FnOnce(&mut Machine64) -> Stop64,
+    ) -> Result<Stop64, Status> {
         use adv_cpu::backend::SharedReadView;
         if refresh_shared {
             m.vm.memory.refresh_shared_code();
@@ -539,7 +563,7 @@ impl Process64 {
         // change. External writers still require a refresh on an owner switch.
         let key = (m.vm.memory.id(), m.vm.memory.mapping_generation());
         if !refresh_shared && self.unwatched == Some(key) {
-            return Ok(m.run_until_exit());
+            return Ok(run(m));
         }
         let check_watched = self.unwatched != Some(key);
         let mut watched = BTreeMap::new();
@@ -612,7 +636,7 @@ impl Process64 {
             self.unwatched = watched.is_empty().then_some(key);
         }
         if watched.is_empty() {
-            return Ok(m.run_until_exit());
+            return Ok(run(m));
         }
         for (&at, &permissions) in &watched {
             let mut perm = permissions;
@@ -621,7 +645,7 @@ impl Process64 {
                 .protect(at, PAGE, perm)
                 .map_err(|_| ACCESS_VIOLATION)?;
         }
-        let stop = m.run_until_exit();
+        let stop = run(m);
         for (&at, &perm) in &watched {
             m.vm.memory
                 .protect(at, PAGE, perm)
