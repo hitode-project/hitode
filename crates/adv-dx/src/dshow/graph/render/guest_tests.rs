@@ -946,7 +946,8 @@ fn guest_movie_render_configures_system_window_streams_video_and_pcm_and_release
     let pixels = frame.bgra();
     assert!(pixels[0] < 20 && pixels[1] < 20 && pixels[2] > 220);
     // Stream time starts with the run; the second picture follows the first.
-    m.sys.clock.advance_to(m.sys.clock.now_us() + 60_000);
+    let now = m.sys.clock.now_us();
+    m.sys.clock.advance_to(now + 60_000);
     let outcome = then(&mut env(&mut m), Resume::Woke(WakeReason::Timeout));
     let Outcome::Block { then, .. } = outcome else {
         panic!("stream must wait after its second frame");
@@ -1000,7 +1001,8 @@ fn guest_movie_render_configures_system_window_streams_video_and_pcm_and_release
     assert_eq!(invoke(&mut m, control, "IMediaControl", "Pause", &[]), 1);
     assert_eq!(m.ext.get::<State>().graphs[&graph].state, PAUSED);
     let updates = m.ext.get::<Presentation>().updates.len();
-    m.sys.clock.advance_to(m.sys.clock.now_us() + 400_000);
+    let now = m.sys.clock.now_us();
+    m.sys.clock.advance_to(now + 400_000);
     let outcome = then(&mut env(&mut m), Resume::Woke(WakeReason::Signaled));
     let Outcome::Block { then, .. } = outcome else {
         panic!("paused stream must hold its picture and wait");
