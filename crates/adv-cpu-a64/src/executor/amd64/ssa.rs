@@ -411,7 +411,7 @@ pub(super) unsafe fn recover(
     let pointer = std::ptr::from_mut(&mut runtime).cast();
     let active = fault::Active {
         base: recovery.base,
-        sites: recovery.sites,
+        sites: fault::Sites::Private(recovery.sites),
         runtime: pointer as usize,
         soft: Default::default(),
         #[cfg(test)]

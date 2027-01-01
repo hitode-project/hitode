@@ -18,6 +18,8 @@
 
 use adv_cpu_core::code_pool::{CodeLease, CodePool};
 mod backend;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +34,8 @@ fn next_sync_generation() -> u64 {
 }
 
 pub const MAX_LEN: usize = 512 << 20;
+pub(crate) const DOMAIN: usize = 128 << 20;
+pub(crate) const CHUNK: usize = 8 << 20;
 
 /// Keeps the calling thread's JIT mapping writable across a batch of writes.
 pub(crate) use backend::write_batch;
@@ -56,6 +60,8 @@ pub struct CodeCache {
     high: usize,
     /// Bytes of new code issued over all cursor moves and generations.
     emitted: usize,
+    /// Oldest first. Materialized only when the lease fills.
+    order: VecDeque<usize>,
     storage: Storage,
     /// Writes not yet synchronized, as offset and length.
     dirty: Vec<(usize, usize)>,
@@ -151,6 +157,7 @@ impl CodeCache {
             used: 0,
             high: 0,
             emitted: 0,
+            order: VecDeque::new(),
             limit: max_len,
             storage,
             dirty: Vec::new(),
@@ -215,6 +222,20 @@ impl CodeCache {
 
     pub fn extend_to(&mut self, end: usize) -> bool {
         end <= self.len || self.grow(end - self.len)
+    }
+
+    pub fn chunk_range(&self, index: usize) -> Range<usize> {
+        let start = index * CHUNK;
+        start..(start + CHUNK).min(self.len)
+    }
+
+    /// New chunks are appended in address order, even after a previous
+    /// rollover. The owner unlinks the victim before selecting it for reuse.
+    pub fn reclaim_index(&mut self, count: usize) -> usize {
+        self.order.extend(self.order.len()..count);
+        let index = self.order.pop_front().unwrap();
+        self.order.push_back(index);
+        index
     }
 
     /// The store has retired this range or just leased it.
@@ -285,6 +306,7 @@ impl CodeCache {
         self.len = lease.range().len();
         self.used = 0;
         self.high = 0;
+        self.order.clear();
         self.limit = self.max_len;
         self.dirty.clear();
         Some(self.exec.as_ptr() as usize)
@@ -347,6 +369,7 @@ impl CodeCache {
         assert!(keep <= self.used);
         self.used = keep;
         self.high = keep;
+        self.order.clear();
         self.limit = self.max_len;
         // Later appends reuse the space and are synchronized themselves.
         self.dirty.retain(|&(start, _)| start < keep);

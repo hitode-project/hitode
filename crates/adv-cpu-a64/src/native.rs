@@ -1290,14 +1290,7 @@ impl Native {
 
     /// No translated frame, recovery or borrowed worker session remains.
     fn reclaim_chunk(&mut self) {
-        let index = self
-            .code
-            .chunks
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, chunk)| chunk.generation)
-            .unwrap()
-            .0;
+        let index = self.code.cache.reclaim_index(self.code.chunks.len());
         let owners = std::mem::take(&mut self.code.chunks[index].owners);
         let _w = crate::cache::write_batch();
         for eip in owners {

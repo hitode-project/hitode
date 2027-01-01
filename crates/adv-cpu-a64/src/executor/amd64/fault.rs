@@ -1,5 +1,7 @@
 //! Landing pads publish the resident register file at the faulting guest RIP.
 use super::abi::{BASE, PTR, RUN, STACK};
+use super::store::Chunk;
+use crate::cache::CHUNK;
 use adv_cpu_core::execution_abi::HostContextSnapshot;
 use std::cell::Cell;
 
@@ -20,11 +22,17 @@ pub(super) struct Site {
     pub address: Address,
 }
 
+/// Linked execution can cross chunks. A private optimizer body cannot.
+pub(super) enum Sites<'a> {
+    Linked(&'a [Chunk]),
+    Private(&'a [Site]),
+}
+
 pub(super) struct Active<'a> {
     pub base: usize,
-    pub sites: &'a [Site],
+    pub sites: Sites<'a>,
     pub runtime: usize,
-    pub soft: [Cell<Option<usize>>; 16],
+    pub soft: [Cell<Option<&'a Site>>; 16],
     #[cfg(test)]
     pub faults: Cell<usize>,
 }
@@ -55,13 +63,20 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
             if snapshot.gpr[RUN.number() as usize] as usize != active.runtime {
                 return 0;
             }
-            let Ok(n) = active
-                .sites
-                .binary_search_by_key(&pc.wrapping_sub(active.base), |s| s.offset)
-            else {
+            let offset = pc.wrapping_sub(active.base);
+            let sites = match active.sites {
+                Sites::Private(sites) => sites,
+                Sites::Linked(chunks) => {
+                    let Some(chunk) = chunks.get(offset / CHUNK) else {
+                        return 0;
+                    };
+                    &chunk.sites
+                }
+            };
+            let Ok(n) = sites.binary_search_by_key(&offset, |s| s.offset) else {
                 return 0;
             };
-            let site = active.sites[n];
+            let site = &sites[n];
             let start = match site.address {
                 Address::Stack(delta) => {
                     snapshot.gpr[STACK.number() as usize].wrapping_add_signed(delta)
@@ -80,8 +95,8 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
                 // Signal context: bounded, allocation-free, one slot per PC.
                 for slot in &active.soft {
                     match slot.get() {
-                        Some(index) if index != n => continue,
-                        None => slot.set(Some(n)),
+                        Some(previous) if previous.offset != offset => continue,
+                        None => slot.set(Some(site)),
                         _ => {}
                     }
                     break;

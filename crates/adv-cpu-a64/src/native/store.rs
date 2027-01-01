@@ -179,8 +179,7 @@ fn displacement(from: usize, to: usize) -> i32 {
     i32::try_from(to as i128 - from as i128).expect("branch within one domain")
 }
 
-pub(super) const DOMAIN: usize = 128 << 20;
-pub(super) const CHUNK: usize = 8 << 20;
+pub(super) use crate::cache::{CHUNK, DOMAIN};
 const VENEER: usize = 12;
 
 /// Only canonical inter-unit edges use veneers. IP1 (x17) is dead at these
@@ -200,7 +199,6 @@ fn veneer(at: usize, target: usize) -> [u32; 3] {
 
 #[derive(Default)]
 pub(super) struct Chunk {
-    pub(super) generation: u64,
     pub(super) owners: FxHashSet<u32>,
     /// Tier-1 host starts and guest entries in emission order.
     placed: Vec<(usize, u32)>,
@@ -464,8 +462,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn select_chunk(&mut self, index: usize) {
-        let start = index * CHUNK;
-        let end = (start + CHUNK).min(self.cache.len());
+        let std::ops::Range { start, end } = self.cache.chunk_range(index);
         let first = start.is_multiple_of(DOMAIN);
         let new = index == self.chunks.len();
         let helper_base = if index == 0 && new {
@@ -479,16 +476,8 @@ impl<R> CodeStore<R> {
             self.chunks.push(Chunk::default());
         }
         self.current = index;
-        let generation = self
-            .chunks
-            .iter()
-            .map(|chunk| chunk.generation)
-            .max()
-            .unwrap_or_default()
-            + 1;
         self.chunks[index] = Chunk {
             tail: end,
-            generation,
             helper_base,
             ..Chunk::default()
         };

@@ -12,7 +12,7 @@ use super::{
     tier1, tier2,
 };
 use crate::{
-    cache::CodeCache,
+    cache::{CHUNK, CodeCache, DOMAIN},
     encode::{self as a, Reg, Size::X},
     policy::tier1::MAX_CACHE_LEN,
     translate::front::amd64::Instruction,
@@ -25,8 +25,16 @@ use adv_cpu_core::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
-const DOMAIN: usize = 128 << 20;
-const CHUNK: usize = 8 << 20;
+/// One independently reusable range. An older body can still be linked
+/// after a checked rebuild, so record every placement, not just the last.
+#[derive(Default)]
+pub(super) struct Chunk {
+    owners: Vec<u64>,
+    pub(super) sites: Vec<Site>,
+    // Emitted code names each kernel by address.
+    #[allow(clippy::vec_box)]
+    kernels: Vec<Box<Kernel>>,
+}
 
 enum Promotion {
     MonoSha256,
@@ -54,7 +62,7 @@ struct Entry {
     back: Vec<Patch>,
     region: Option<Box<Region>>,
     promotion: Promotion,
-    /// Index into the kernels of this code generation.
+    /// Index into the kernels of the chunk containing the Tier 1 body.
     kernel: Option<usize>,
     count: u64,
     checked: bool,
@@ -84,16 +92,23 @@ fn redirect_soft(cache: &mut CodeCache, site: Site) {
 
 fn append(
     cache: &mut CodeCache,
-    sites: &mut Vec<Site>,
+    chunks: &mut Vec<Chunk>,
     soft: &FxHashSet<u64>,
+    rip: u64,
     unit: &tier1::Unit,
 ) -> Option<usize> {
-    if !cache.ensure_in_domain(unit.words.len() * 4, DOMAIN) {
+    if !cache.ensure_in_domain(unit.words.len() * 4, CHUNK) {
         return None;
     }
     let start = cache.used();
     let root = cache.append(&unit.words)?;
-    sites.extend(unit.sites.iter().copied().map(|mut s| {
+    let index = start / CHUNK;
+    if index >= chunks.len() {
+        chunks.resize_with(index + 1, Chunk::default);
+    }
+    let chunk = &mut chunks[index];
+    chunk.owners.push(rip);
+    chunk.sites.extend(unit.sites.iter().copied().map(|mut s| {
         s.offset += start;
         s.resume += start;
         if s.tlb_rip.is_some_and(|rip| soft.contains(&rip)) {
@@ -177,17 +192,14 @@ pub(super) struct Store {
     unavailable: bool,
     identity: (u64, u64),
     entries: FxHashMap<u64, Entry>,
-    // Emitted code names these by address until the cache is retired. The
-    // boxes keep them in place while the list grows.
-    #[allow(clippy::vec_box)]
-    kernels: Vec<Box<Kernel>>,
+    chunks: Vec<Chunk>,
     pages: FxHashMap<u64, (u64, Vec<u64>)>,
     callers: FxHashMap<u64, Vec<u64>>,
     prefixes: FxHashMap<(u64, u64), usize>,
     incoming: FxHashMap<u64, Vec<Patch>>,
-    sites: Vec<Site>,
     soft: FxHashSet<u64>,
     counters: Vec<u32>,
+    free_counters: Vec<usize>,
     ibt: Vec<Target>,
     fibers: Vec<Fiber>,
     current: usize,
@@ -217,34 +229,60 @@ impl Store {
             })
     }
 
-    fn clear(&mut self, grow: bool) {
+    fn clear(&mut self) {
         self.entries.clear();
         self.pages.clear();
         self.callers.clear();
-        self.prefixes.clear();
         self.counters.clear();
-        self.ibt.fill(Target::default());
+        self.free_counters.clear();
         self.values.clear();
         self.legacy.clear();
         self.incoming.clear();
-        self.sites.clear();
-        self.soft.clear();
-        for f in &mut self.fibers {
-            *f = Fiber::new(f.bounds.clone())
-        }
+        self.chunks.clear();
+        self.reset_links();
         if let Some(cache) = &mut self.cache {
-            let target = cache.len().saturating_mul(2);
-            if !grow || cache.relocate(target).is_none() {
-                cache.truncate(0);
-            }
+            cache.truncate(0);
         }
-        self.kernels.clear();
+    }
+
+    /// No generated frame or worker holds the cache here. A larger lease
+    /// changes the base. Otherwise only reuse the oldest chunk, in order.
+    fn rollover(&mut self) {
+        let cache = self.cache.as_mut().unwrap();
+        if cache.relocate(cache.len() * 2).is_some() {
+            self.clear();
+            return;
+        }
+        let index = cache.reclaim_index(self.chunks.len());
+        let Range { start, end } = cache.chunk_range(index);
+        let range = cache.base() + start..cache.base() + end;
+        self.incoming.retain(|_, pending| {
+            pending.retain(|patch| !range.contains(&patch.at));
+            !pending.is_empty()
+        });
+        let owners = std::mem::take(&mut self.chunks[index].owners);
+        self.retire(owners);
+        self.pages.retain(|_, (_, users)| {
+            users.retain(|rip| self.entries.contains_key(rip));
+            !users.is_empty()
+        });
+        self.callers.retain(|_, users| {
+            users.retain(|rip| self.entries.contains_key(rip));
+            !users.is_empty()
+        });
+        self.values
+            .retain(|ip, _| self.pages.contains_key(&(ip & !4095)));
+        self.legacy
+            .retain(|ip, _| self.pages.contains_key(&(ip & !4095)));
+        self.chunks[index].sites.clear();
+        self.chunks[index].kernels.clear();
+        self.cache.as_mut().unwrap().select(start, end);
     }
 
     // Mono emits and patches new code while its native runtime stays hot.
     // A changed page retires its traces, then all traces which could reach
     // them without returning to the dispatcher. The cache owns the retired
-    // bytes and their fault sites until the whole lease rolls over.
+    // bytes and their fault sites until their chunk rolls over.
     fn invalidate(&mut self, memory: &SparseMemory) {
         let mut stale = Vec::new();
         if let Some(page) = memory.single_code_change(self.identity.1) {
@@ -260,13 +298,23 @@ impl Store {
                 false
             });
         }
+        self.retire(stale);
+    }
+
+    fn retire(&mut self, mut stale: Vec<u64>) {
         while let Some(rip) = stale.pop() {
-            if self.entries.remove(&rip).is_some()
-                && let Some(callers) = self.callers.remove(&rip)
-            {
+            let Some(entry) = self.entries.remove(&rip) else {
+                continue;
+            };
+            self.free_counters.push(entry.counter);
+            if let Some(callers) = self.callers.remove(&rip) {
                 stale.extend(callers);
             }
         }
+        self.reset_links();
+    }
+
+    fn reset_links(&mut self) {
         self.ibt.fill(Target::default());
         self.prefixes.clear();
         self.soft.clear();
@@ -307,7 +355,7 @@ impl Store {
             if result.identity.0 != self.identity.0 {
                 continue;
             }
-            let Some(entry) = self.entries.get_mut(&result.rip) else {
+            let Some(entry) = self.entries.get(&result.rip) else {
                 continue;
             };
             // A checked rebuild or a rollover can replace the entry even
@@ -315,26 +363,37 @@ impl Store {
             if !matches!(entry.promotion, Promotion::Pending(ticket) if ticket == result.ticket) {
                 continue;
             }
-            let cache = self.cache.as_mut().unwrap();
-            // Both bodies come into one lease, or neither does.
+            // Both bodies live in the same chunk, including their recovery sites.
             let private = result.ssa.as_ref().map_or(0, |ssa| ssa.words.len());
             let bytes = (result.unit.words.len() + private) * 4;
-            let root = cache
-                .ensure_in_domain(bytes, DOMAIN)
-                .then(|| append(cache, &mut self.sites, &self.soft, &result.unit))
-                .flatten();
-            let Some(root) = root else {
-                self.clear(true);
+            while !self.cache.as_mut().unwrap().ensure_in_domain(bytes, CHUNK) {
+                self.rollover();
+                if !self.entries.contains_key(&result.rip) {
+                    break;
+                }
+            }
+            let Some(entry) = self.entries.get_mut(&result.rip) else {
                 continue;
             };
+            let cache = self.cache.as_mut().unwrap();
+            let root = append(
+                cache,
+                &mut self.chunks,
+                &self.soft,
+                result.rip,
+                &result.unit,
+            )
+            .expect("reserved optimized body");
             let ssa = result.ssa.and_then(|ssa| {
                 let offset = cache.used();
                 let start = cache.append(&ssa.words)?;
-                self.sites.extend(ssa.sites.iter().map(|site| Site {
-                    offset: site.offset + offset,
-                    resume: site.resume + offset,
-                    ..*site
-                }));
+                self.chunks[offset / CHUNK]
+                    .sites
+                    .extend(ssa.sites.iter().map(|site| Site {
+                        offset: site.offset + offset,
+                        resume: site.resume + offset,
+                        ..*site
+                    }));
                 let count = entry.count as u32;
                 crate::jit_map::record64(start, &ssa.words, result.rip, count, "a64-ssa");
                 Some(ssa.install(start - root))
@@ -382,6 +441,7 @@ impl Store {
             link(cache, patch, entry.body);
         }
         for l in &links {
+            self.callers.entry(l.target).or_default().push(rip);
             connect(
                 cache,
                 &self.entries,
@@ -458,10 +518,15 @@ impl Store {
             self.unavailable = self.cache.is_none();
             self.cache.as_ref()?;
         }
-        let counter = self
-            .entries
-            .get(&rip)
-            .map_or(self.counters.len(), |e| e.counter);
+        let counter = self.entries.get(&rip).map_or_else(
+            || {
+                self.free_counters
+                    .last()
+                    .copied()
+                    .unwrap_or(self.counters.len())
+            },
+            |e| e.counter,
+        );
         let mut promotion = Promotion::None;
         let calls = if !checked && !prefix && insns.len() == 1 {
             super::shadow::CallLoop::discover(memory, state, &insns[0], |leaf, continuation| {
@@ -499,13 +564,12 @@ impl Store {
             kernel
         });
         let cache = self.cache.as_mut()?;
-        let Some(root) = append(cache, &mut self.sites, &self.soft, &unit) else {
-            self.clear(true);
-            self.place(memory, state, checked, u64::MAX)?;
-            if prefix {
-                self.place(memory, state, true, fuel)?;
+        let Some(root) = append(cache, &mut self.chunks, &self.soft, rip, &unit) else {
+            self.rollover();
+            if prefix && !self.entries.contains_key(&rip) {
+                self.place(memory, state, true, u64::MAX)?;
             }
-            return Some(());
+            return self.place(memory, state, checked, fuel);
         };
         let body = root + unit.entry;
         for i in &insns {
@@ -551,10 +615,14 @@ impl Store {
         );
         if counter == self.counters.len() {
             self.counters.push(0);
+        } else if self.free_counters.last() == Some(&counter) {
+            self.free_counters.pop();
+            self.counters[counter] = 0;
         }
         let kernel = kernel.map(|kernel| {
-            self.kernels.push(kernel);
-            self.kernels.len() - 1
+            let kernels = &mut self.chunks[(root - cache.base()) / CHUNK].kernels;
+            kernels.push(kernel);
+            kernels.len() - 1
         });
         self.entries.insert(
             rip,
@@ -607,7 +675,7 @@ impl Store {
         }
         let key = (memory.id(), memory.code_generation());
         if self.identity.0 != key.0 {
-            self.clear(false);
+            self.clear();
         } else if self.identity.1 != key.1 {
             self.invalidate(memory);
         }
@@ -664,7 +732,10 @@ impl Store {
             return Run::Complete;
         }
         if let Some(kernel) = entry.kernel
-            && let Some(iterations) = self.kernels[kernel].run(memory, state, fuel)
+            && let Some(iterations) = self.chunks
+                [(entry.root - self.cache.as_ref().unwrap().base()) / CHUNK]
+                .kernels[kernel]
+                .run(memory, state, fuel)
         {
             self.kernel_runs += 1;
             self.kernel_iterations += iterations;
@@ -696,7 +767,8 @@ impl Store {
         {
             let recovery = ssa::Recovery {
                 base: self.cache.as_ref().unwrap().base(),
-                sites: &self.sites,
+                sites: &self.chunks[(region.root - self.cache.as_ref().unwrap().base()) / CHUNK]
+                    .sites,
             };
             match ssa.run(region.root, memory, state, fuel, limit.is_none(), recovery) {
                 ssa::Attempt::Ran(slice) => {
@@ -768,7 +840,7 @@ impl Store {
         let active = fault::Active {
             base: self.cache.as_ref().unwrap().base(),
             runtime: pointer as usize,
-            sites: &self.sites,
+            sites: fault::Sites::Linked(&self.chunks),
             soft: Default::default(),
             #[cfg(test)]
             faults: Default::default(),
@@ -801,8 +873,7 @@ impl Store {
         // Patch all recorded sites once the owner has the cache back.
         if active.soft[0].get().is_some() {
             let cache = self.cache.as_mut().unwrap();
-            for index in active.soft.iter().map_while(|slot| slot.get()) {
-                let site = self.sites[index];
+            for &site in active.soft.iter().map_while(|slot| slot.get()) {
                 self.soft.insert(site.tlb_rip.unwrap());
                 redirect_soft(cache, site);
             }
@@ -932,6 +1003,59 @@ fn rollover_retires_old_targets_and_runs_the_new_body() {
     assert!(!store.ready(&memory, 4096));
     assert_eq!(store.ibt[0].body, 0);
     assert!(store.ready(&memory, 4098));
+}
+
+// spec: A64-AMD64-1, A64-CTL-1, A64-MEM-5
+#[cfg(test)]
+#[test]
+fn rollover_keeps_independent_code_and_its_fault_sites() {
+    use adv_cpu_core::amd64::{GuestVa, Prot};
+
+    let mut memory = SparseMemory::with_aperture(16, GuestVa(0), 1 << 20).unwrap();
+    memory.map_zeroed(0x1000, 0x5000, Prot::RWX.into()).unwrap();
+    memory.map_zeroed(0xc000, 0x4000, Prot::RW.into()).unwrap();
+    // A pending jump in the victim, and a linked jump back into the victim.
+    for (from, to) in [(0x1000u64, 0x5000u64), (0x2000, 0x1000)] {
+        memory.write(from, &[0xe9]).unwrap();
+        memory
+            .write(from + 1, &(to.wrapping_sub(from + 5) as u32).to_le_bytes())
+            .unwrap();
+    }
+    for rip in [0x3000, 0x4000, 0x5000] {
+        memory.write(rip, &[0x48, 0x8b, 0x19, 0xcc]).unwrap(); // mov rbx,[rcx]
+    }
+    fault_recovery::install_amd64(fault::redirect).unwrap();
+    let mut store = Store {
+        cache: Some(CodeCache::new(2 * CHUNK).unwrap()),
+        ..Store::default()
+    };
+    let mut state = Amd64State::new(0);
+    state.regs[1] = 0xc000;
+    let mut run = |store: &mut Store, state: &mut Amd64State, rip| {
+        state.rip = rip;
+        store.run(&mut memory, state, Some(1))
+    };
+    assert!(matches!(run(&mut store, &mut state, 0x1000), Run::Complete));
+    store.cache_mut().unwrap().select(CHUNK, 2 * CHUNK);
+    assert!(matches!(run(&mut store, &mut state, 0x2000), Run::Complete));
+    assert!(matches!(run(&mut store, &mut state, 0x3000), Run::Complete));
+    let kept = store.entries[&0x3000].root;
+    store.cache_mut().unwrap().select(2 * CHUNK - 4, 2 * CHUNK);
+    assert!(matches!(run(&mut store, &mut state, 0x4000), Run::Complete));
+    assert_eq!(store.entries.len(), 2);
+    assert_eq!(store.entries[&0x3000].root, kept);
+    assert!(!store.incoming.contains_key(&0x5000));
+    assert!(matches!(run(&mut store, &mut state, 0x5000), Run::Complete));
+    assert_eq!(store.counters.len(), 3);
+    // The later placement is at a lower host address. Faults in both
+    // chunks must still reach their own recovery.
+    let before = store.faults;
+    state.regs[1] = 0x9000;
+    for rip in [0x3000, 0x4000] {
+        assert!(matches!(run(&mut store, &mut state, rip), Run::Replay));
+        assert_eq!(state.rip, rip);
+    }
+    assert_eq!(store.faults - before, 2);
 }
 
 // spec: A64-AMD64-1
