@@ -22,9 +22,9 @@ mod mac {
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSBox, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSImageView,
-        NSPopUpButton, NSProgressIndicator, NSScrollView, NSTextField, NSTextView, NSView,
-        NSWindow,
+        NSApplication, NSBox, NSButton, NSCursor, NSEvent, NSEventModifierFlags, NSEventType,
+        NSImageView, NSPopUpButton, NSProgressIndicator, NSScrollView, NSTextField, NSTextView,
+        NSView, NSWindow,
     };
     use objc2_core_foundation::{
         CFAbsoluteTimeGetCurrent, CFRunLoop, CFRunLoopTimer, CFRunLoopTimerContext,
@@ -153,7 +153,7 @@ mod mac {
         window.pump()
     }
 
-    // spec: HOST-VIEW-1 HOST-VIEW-6 HOST-OVL-9 HOST-RUN-1
+    // spec: HOST-VIEW-1 HOST-VIEW-6 HOST-OVL-2 HOST-OVL-9 HOST-RUN-1
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("main thread");
         let mut window = Window::new("adv macos window test", 320, 240, true).unwrap();
@@ -401,6 +401,58 @@ mod mac {
             assert!(events.iter().any(|event| event.0 == 0x200));
             assert!(events.iter().any(|event| event.0 == 0x202));
             assert_eq!(router.lock().unwrap().captured(0), None);
+            // The webview's cursor ends with its region, not with the window.
+            let caption = || OverlayInput {
+                regions: vec![Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 20.0,
+                }],
+                visible: true,
+                ..Default::default()
+            };
+            router.lock().unwrap().set_input(caption());
+            let (arrow, text) = (NSCursor::arrowCursor(), NSCursor::IBeamCursor());
+            let mut send = |kind, x, y| {
+                app.postEvent_atStart(&mouse(kind, x, y), false);
+                dispatch(&mut window);
+            };
+            for responder in [&*game as &NSView, &*overlay] {
+                native.makeFirstResponder(Some(responder));
+                send(NSEventType::MouseMoved, 20.0, 220.0);
+                text.set();
+                send(NSEventType::MouseMoved, 30.0, 220.0);
+                assert_eq!(
+                    NSCursor::currentCursor(),
+                    text,
+                    "the webview owns its region"
+                );
+                send(NSEventType::MouseMoved, 200.0, 40.0);
+                assert_eq!(
+                    NSCursor::currentCursor(),
+                    arrow,
+                    "the game is under the mouse"
+                );
+            }
+            // Another owner's cursor over the game is left alone.
+            text.set();
+            send(NSEventType::MouseMoved, 210.0, 40.0);
+            assert_eq!(NSCursor::currentCursor(), text);
+            // A drag from the overlay keeps its cursor until the release.
+            send(NSEventType::LeftMouseDown, 20.0, 220.0);
+            send(NSEventType::LeftMouseDragged, 200.0, 40.0);
+            assert_eq!(NSCursor::currentCursor(), text);
+            send(NSEventType::LeftMouseUp, 200.0, 40.0);
+            assert_eq!(NSCursor::currentCursor(), arrow);
+            // A modal layer can open and close over a still mouse. WebKit's
+            // hit test before it sets the cursor is then the only notice.
+            router.lock().unwrap().set_input(OverlayInput::exclusive());
+            container.hitTest(NSPoint::new(200.0, 40.0));
+            text.set();
+            router.lock().unwrap().set_input(caption());
+            send(NSEventType::MouseMoved, 201.0, 40.0);
+            assert_eq!(NSCursor::currentCursor(), arrow);
             container.set_overlay_visible(false);
             assert!(overlay.isHidden());
             container.set_overlay_visible(true);
@@ -430,7 +482,7 @@ mod mac {
             native.makeFirstResponder(Some(&game));
             dispatch(&mut window);
         }
-        println!("ok container hitTest, logical coordinates and mouse capture");
+        println!("ok container hitTest, logical coordinates, mouse capture and cursor");
 
         // Menus: the guest bar follows the application menu.
         let menus = Rc::new(RefCell::new(Vec::new()));

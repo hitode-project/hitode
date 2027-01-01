@@ -10,6 +10,10 @@ use std::sync::{Mutex, PoisonError, TryLockError};
 struct HitTestCache {
     snapshot: Router,
     revision: u64,
+    /// The webview may have set the cursor since the game last owned it.
+    /// WebKit hit-tests before it changes the cursor, so routing a point to
+    /// the overlay records this even when the page moves under a still mouse.
+    webview_cursor: bool,
 }
 
 impl HitTestCache {
@@ -18,6 +22,7 @@ impl HitTestCache {
         Self {
             revision: guard.revision(),
             snapshot: guard.clone(),
+            webview_cursor: true,
         }
     }
 
@@ -37,7 +42,7 @@ impl HitTestCache {
         y: f64,
         blocking: bool,
     ) -> Target {
-        match router.try_lock() {
+        let target = match router.try_lock() {
             Ok(guard) => {
                 self.sync(&guard);
                 guard.moved(pointer, x, y)
@@ -56,7 +61,17 @@ impl HitTestCache {
                     self.snapshot.moved(pointer, x, y)
                 }
             }
-        }
+        };
+        self.webview_cursor |= target == Target::Overlay;
+        target
+    }
+
+    /// Whether the mouse at `x`, `y` is back over the game with a cursor the
+    /// webview left behind. True once per return, so cursors AppKit sets over
+    /// the game, such as at the window's resize edges, are left alone.
+    fn reclaim_cursor(&mut self, router: &Mutex<Router>, x: f64, y: f64) -> bool {
+        self.route(router, 0, x, y, false) == Target::Game
+            && std::mem::take(&mut self.webview_cursor)
     }
 }
 
@@ -164,6 +179,7 @@ impl GameContainer {
         webview.setAutoresizingMask(mask);
         // AppKit keeps the mouse responder after the down hit test. Observe
         // down/up here so Router sees the release even without another hitTest:.
+        // Moves reach the monitor whichever view is first responder.
         let weak = Weak::from_retained(&view);
         let block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
             let event_ref = unsafe { event.as_ref() };
@@ -172,6 +188,10 @@ impl GameContainer {
             {
                 let point = view.convertPoint_fromView(event_ref.locationInWindow(), None);
                 let (x, y) = (point.x, view.bounds().size.height - point.y);
+                if event_ref.r#type() == NSEventType::MouseMoved {
+                    view.reclaim_cursor(x, y);
+                    return event.as_ptr();
+                }
                 let mut router = view
                     .ivars()
                     .router
@@ -192,6 +212,9 @@ impl GameContainer {
                     _ => unreachable!(),
                 }
                 view.ivars().hit_cache.borrow_mut().sync(&router);
+                drop(router);
+                // A drag the overlay held may end over the game.
+                view.reclaim_cursor(x, y);
             }
             event.as_ptr()
         });
@@ -202,11 +225,28 @@ impl GameContainer {
                     | NSEventMask::RightMouseDown
                     | NSEventMask::RightMouseUp
                     | NSEventMask::OtherMouseDown
-                    | NSEventMask::OtherMouseUp,
+                    | NSEventMask::OtherMouseUp
+                    | NSEventMask::MouseMoved,
                 &block,
             )
         };
         Ok(view)
+    }
+
+    /// Restores the plain cursor once the mouse is back over the game. WebKit
+    /// neither sees moves nor sets the cursor where `hitTest:` names another
+    /// view, so the webview cannot do it. Hiding is counted apart from the
+    /// cursor's image, so a cursor the guest hid stays hidden.
+    fn reclaim_cursor(&self, x: f64, y: f64) {
+        let state = self.ivars();
+        if state.game.borrow().is_some()
+            && state
+                .hit_cache
+                .borrow_mut()
+                .reclaim_cursor(&state.router, x, y)
+        {
+            NSCursor::arrowCursor().set();
+        }
     }
 
     pub(super) fn overlay_wants_keyboard(&self) -> bool {
@@ -252,6 +292,8 @@ impl GameContainer {
                 Some(&self.ivars().webview),
             );
             *self.ivars().game.borrow_mut() = Some(game.retain());
+            // Until now the webview owned the whole window.
+            self.ivars().hit_cache.borrow_mut().webview_cursor = true;
             self.ivars().fitting.set(shown);
             self.fit_canvas(game.canvas_size());
         }

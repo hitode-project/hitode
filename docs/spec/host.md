@@ -17,6 +17,8 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 **Rule**: A press MUST go to the webview when it falls inside a region or the overlay is modal. Every other press MUST go to the game. Region edges MUST be half-open.
 **Verification**: Test
 
+On macOS the cursor follows the same regions. The host MUST restore the arrow as soon as the mouse is back over the game, and MUST NOT unhide a cursor the guest hid. WebKit ignores moves and skips cursor changes where `hitTest:` names another view, so the page cannot do it.
+
 ### HOST-OVL-3 Press capture
 
 **Rule**: A press MUST keep its target until its release, even if a modal opens under it. A repeated press without a release MUST be routed again. A release without a known press MUST be routed by the regions.
