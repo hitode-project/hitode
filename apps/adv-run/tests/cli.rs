@@ -487,10 +487,13 @@ fn headless_win64_cli_writes_structured_report_across_cold_and_warm_runs() {
         warm_json.contains("\"status\": \"warm_hit\""),
         "{warm_json}"
     );
-    assert!(warm_json.contains("\"warm_hints\": "), "{warm_json}");
-    assert!(warm_json.contains("\"warmed_entries\": "), "{warm_json}");
+    // module_index has fields of the same names.
+    let (_, code_index) = warm_json.split_once("\"code_index\": {").unwrap();
+    let (code_index, _) = code_index.split_once('}').unwrap();
+    assert!(code_index.contains("\"warm_hints\": "), "{warm_json}");
+    assert!(code_index.contains("\"warmed_entries\": "), "{warm_json}");
     assert!(
-        !warm_json.contains("\"warm_hints\": 0"),
+        !code_index.contains("\"warm_hints\": 0"),
         "expected non-zero warm_hints on warm run: {warm_json}"
     );
 
