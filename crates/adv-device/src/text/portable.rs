@@ -1110,6 +1110,17 @@ impl Backend {
                         .clone()
                         .unwrap_or_else(|| reported_family(&font, info, named, self.language));
                     let mut request = enumeration_request(info, name);
+                    if mode == FontEnumeration::Families {
+                        let bits = font
+                            .os2()
+                            .ok()
+                            .and_then(|os2| os2.ul_code_page_range_1())
+                            .unwrap_or(0);
+                        let ansi = self.ansi.unwrap_or(Encoding::Latin);
+                        if let Some((_, encoding, _)) = enumeration::declared(bits, ansi).next() {
+                            request.encoding = encoding;
+                        }
+                    }
                     let signature = matches!(mode, FontEnumeration::FamiliesEx(_)).then(|| {
                         font.os2()
                             .ok()
@@ -1209,7 +1220,12 @@ impl Backend {
             };
             for font in fonts {
                 if named.is_none() {
-                    let key = (font.font.face.to_lowercase(), font.font.encoding);
+                    // Only extended enumeration lists a family once per charset.
+                    let charset = match mode {
+                        FontEnumeration::FamiliesEx(_) => font.font.encoding,
+                        _ => Encoding::Automatic,
+                    };
+                    let key = (font.font.face.to_lowercase(), charset);
                     let regular = font.design.as_ref().is_none_or(|design| design.regular);
                     let rank = priority(info.id);
                     if let Some(&(at, known)) = seen.get(&key) {

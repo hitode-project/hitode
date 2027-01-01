@@ -58,7 +58,6 @@ pub(crate) struct Account {
     persistent: bool,
 }
 
-#[cfg(not(windows))]
 fn store(source: Source) -> crate::credentials::CredentialStore {
     crate::credentials::CredentialStore(match source {
         Source::Nextmoe => "play.nextmoe",
@@ -67,7 +66,6 @@ fn store(source: Source) -> crate::credentials::CredentialStore {
     })
 }
 
-#[cfg(not(windows))]
 fn path(app: &AppHandle, source: Source) -> Result<std::path::PathBuf> {
     Ok(app
         .path()
@@ -77,9 +75,8 @@ fn path(app: &AppHandle, source: Source) -> Result<std::path::PathBuf> {
         .join(format!("{}.bin", source.key())))
 }
 
-fn forget(_app: &AppHandle, _source: Source) -> Result<()> {
-    #[cfg(not(windows))]
-    if let Err(e) = std::fs::remove_file(path(_app, _source)?)
+fn forget(app: &AppHandle, source: Source) -> Result<()> {
+    if let Err(e) = std::fs::remove_file(path(app, source)?)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err("storage");
@@ -88,32 +85,26 @@ fn forget(_app: &AppHandle, _source: Source) -> Result<()> {
 }
 
 impl Slot {
-    fn load(&mut self, _app: &AppHandle, _source: Source) -> Result<()> {
+    fn load(&mut self, app: &AppHandle, source: Source) -> Result<()> {
         if !self.loaded {
-            #[cfg(not(windows))]
-            {
-                let saved = store(_source)
-                    .read_protected::<Saved>(&path(_app, _source)?)
-                    .map_err(|_| "storage")?;
-                self.persistent = saved.is_some();
-                self.saved = saved;
-            }
+            let saved = store(source)
+                .read_protected::<Saved>(&path(app, source)?)
+                .map_err(|_| "storage")?;
+            self.persistent = saved.is_some();
+            self.saved = saved;
             self.loaded = true;
         }
         Ok(())
     }
 
-    fn save(&mut self, _app: &AppHandle, _source: Source, saved: Saved) -> Result<()> {
-        #[cfg(not(windows))]
-        {
-            let protected = store(_source)
-                .save_protected(&path(_app, _source)?, &saved)
-                .is_ok();
-            if !protected && self.persistent {
-                forget(_app, _source)?;
-            }
-            self.persistent = protected;
+    fn save(&mut self, app: &AppHandle, source: Source, saved: Saved) -> Result<()> {
+        let protected = store(source)
+            .save_protected(&path(app, source)?, &saved)
+            .is_ok();
+        if !protected && self.persistent {
+            forget(app, source)?;
         }
+        self.persistent = protected;
         self.saved = Some(saved);
         Ok(())
     }

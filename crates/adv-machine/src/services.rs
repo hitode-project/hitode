@@ -13,7 +13,7 @@ use adv_cpu::GuestMem;
 use crate::Sys;
 use crate::clock::Clock;
 use crate::ext::Ext;
-use crate::frame_load::FrameWork;
+use crate::frame_load::{FrameObserver, FrameWork};
 use crate::frame_spin::FramePacer;
 use crate::guest_vm::GuestVm;
 use crate::guest_words::GuestWordPool;
@@ -144,7 +144,7 @@ pub struct Services {
     pub(crate) frame_pacer: Option<Arc<dyn FramePacer>>,
     /// Host observer notified once on each completed frame with its real
     /// non-idle owner work duration.
-    pub(crate) frame_observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>,
+    pub(crate) frame_observer: Option<std::rc::Rc<FrameObserver>>,
     pub schedule_trace: ScheduleTrace,
     /// Waits a signal released: host work that moves it woke a guest.
     pub(crate) released_waits: u64,
@@ -250,12 +250,27 @@ impl Services {
 
     /// Install an observer invoked once at every committed frame boundary.
     pub fn set_frame_observer(&mut self, observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>) {
-        self.frame_observer = observer;
+        self.frame_observer = observer.map(|notify| std::rc::Rc::new(FrameObserver::new(notify)));
     }
 
-    /// The installed frame observer, if any.
-    pub fn frame_observer(&self) -> Option<&Arc<dyn Fn(FrameWork) + Send + Sync>> {
-        self.frame_observer.as_ref()
+    /// Share the frame clock across the process family.
+    pub fn inherit_frame_observer(&mut self, parent: &Self) {
+        self.frame_observer = parent.frame_observer.clone();
+    }
+
+    /// Exclude a wait by the execution owner from the family's frame time.
+    pub fn observe_frame_idle(&self, time: std::time::Duration) {
+        if let Some(observer) = &self.frame_observer {
+            observer.idle(time);
+        }
+    }
+
+    /// Non-idle owner time since the last observed frame across the process
+    /// family. Zero before the first frame or without an observer.
+    pub fn current_frame_active_ns(&self, now: std::time::Instant) -> u64 {
+        self.frame_observer
+            .as_ref()
+            .map_or(0, |observer| observer.current(now).active_ns)
     }
 
     /// Number of waits released by host signals.
@@ -401,6 +416,9 @@ impl Services {
         self.completed_frames = self.completed_frames.wrapping_add(1);
         if let Some(budget) = &mut self.stats.frame_budget {
             budget.mark_frame(u64::from(self.completed_frames));
+        }
+        if let Some(observer) = &self.frame_observer {
+            observer.frame(std::time::Instant::now());
         }
         self.schedule_trace.host_counts(context);
     }

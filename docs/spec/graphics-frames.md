@@ -40,12 +40,12 @@ Clipped clears MUST retain depth/stencil deferral independently of their color w
 
 ### GFX-REC-1 Ordered recording and flush boundaries
 
-**Rule**: D3D9 MUST validate new recorded commands synchronously and flush before Present, readback, GPU waits, Reset, release, or recording limits. Busy continuations MUST resume the unexecuted suffix without replaying successful commands. Execution-time device failure MUST persist until Reset and be reported by Present or TestCooperativeLevel.
+**Rule**: D3D9 MUST validate new recorded commands synchronously and flush before Present, GPU readback, GPU waits, Reset, release, or recording limits. Busy continuations MUST resume the unexecuted suffix without replaying successful commands. Execution-time device failure MUST persist until Reset and be reported by Present or TestCooperativeLevel.
 **Verification**: Test
 
 Recorded programmable draws capture guest streams and neutral geometry once, before the guest can mutate or release their sources. Immutable vertices and register snapshots are shared with bounds and sampling analysis. Backend byte packing and point expansion occur only when surviving commands execute. Shader selection and sampler slots can be reused independently of stream layout. The layout fixes the attributes and minimum bytes per stream. Each draw still checks current locks, strides and instance rates. Raster conversion and its fixed parameters may be shared across changes to vertex data, shader registers and image contents. Reuse MUST match the effective fixed state, primitive topology, vertex variant, target extent, depth and stencil availability and depth bias scale. Fixed texture levels, residency LOD and active stages MUST also match. Binding dependencies are cached until binding changes or resource destruction. Content writes resolve a slot once and index its current/base versions directly; retired slots can be reused. An indexed draw can reuse immutable, rebased indices when the guest index bytes and format match. Each draw MUST validate the current guest range, index bounds and signed base vertex. Index streams with no reuse over two sampled frames rest for 1, 2, 4… up to 64 frames. The vertex stream still starts at the adjusted minimum index. Offscreen unlocks may group changed tiles into at most 16 disjoint upload rectangles. Each rectangle MUST stay within the lock.
 
-Flush limits are 4096 commands or 64 MiB of upload and vertex data. Readback boundaries include GetRenderTargetData, GetFrontBufferData, GPU LockRect and GetDC; GetFrontBufferData captures the presented front surface or rejects invalid destinations.
+Flush limits are 4096 commands or 64 MiB of upload and vertex data. GPU readback boundaries include GetRenderTargetData (except a direct copy from an immutable upload under GFX-REC-10), GetFrontBufferData, GPU LockRect and GetDC; GetFrontBufferData captures the presented front surface or rejects invalid destinations.
 
 ### GFX-REC-2 Complete content identities and repeated frames
 
@@ -189,9 +189,11 @@ Damage clipping remains a conservative region optimization under GFX-REC-4/5.
 
 ### GFX-REC-10 Detached render-target readback
 
-**Rule**: GetRenderTargetData into a plain system-memory surface MUST queue its copy in submission order and return before completion. LockRect, GetDC, surface export and another readback into that surface MUST wait for the copy first. Texture-level destinations and a busy readback lane MUST keep the blocking path.
+**Rule**: For plain system-memory surfaces, GetRenderTargetData MUST queue GPU copies in submission order and return before GPU completion. LockRect, GetDC, surface export and another readback into that surface MUST wait for the copy first. Texture-level destinations and a busy readback lane MUST keep the blocking path.
 Blocking readbacks MUST preserve the source pixels before another guest context can write them.
 **Verification**: Test
+
+A direct copy MAY use the last recorded full UpdateSurface on the same subresource and MUST preserve the target's alpha semantics.
 
 Readbacks into an unchanged destination baseline MUST transfer only the source damage since that baseline. Unknown damage MUST transfer the whole target. After a complete color clear to the same background as the destination baseline, damage MUST cover both the previous and new writes over that background. Partial clears accumulate with other writes. A different or unknown background requires a whole transfer on a changed version. Reused readback buffers need only invalidate the completed prefix, rounded to cache atoms. For native BGRA, the owner may publish directly from completed staging and MUST retain the mapping until the last checked guest write. The owner can borrow ordinary writable destination bytes once for all packed regions. Shared or watched destinations retain individual backend writes. When conversion is required, GPU completion wakes the owner to dispatch conversion. The background worker MUST copy and convert mapped staging pixels before the owner publishes them to guest memory. It MUST NOT wait for the GPU copy. Execution reports MUST include GPU readback bytes and bytes per completed frame.
 
@@ -202,12 +204,14 @@ Readbacks into an unchanged destination baseline MUST transfer only the source d
 
 Steady draws MUST reuse state, command and output-version identities without rehashing draw keys. DrawPrimitiveUP and DrawIndexedPrimitiveUP MUST compare the referenced bytes before reusing their immutable capture. A target whose retained entries are dropped unused, at frame end or by a flush, rests. The first such frame rests for none, later ones for 1, 2, 4… up to 64 frames, while its draws record directly. It then retains entries for one frame and attempts again. Any reuse ends the rest.
 
-Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather bounds and sampling inputs in one visit per vertex. Warmed frame storage MUST admit these draws without allocations.
+Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather bounds and sampling inputs in one visit per vertex. Warmed frame storage MUST admit these draws without allocations, except for the first draw that builds a shared read set.
 
 ### GFX-REC-13 Coalesced draw execution
 
 **Rule**: Adjacent commands in the execution plan with equal pipeline state, target and read versions MUST share a GPU draw when none reads an earlier write. Recording, versions and damage MUST stay per command.
 **Verification**: Test
+
+A draw MAY join an earlier run past draws with the same inputs. Its conservative bounds MUST be disjoint from each of theirs, and no query may separate them. Overlapping draws MUST keep their order.
 
 Runs require equal effective scissors and fit within the existing neutral draw limits. Inclusive line endpoints keep their ordered submissions. A run of one retains its original topology and indices.
 

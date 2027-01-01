@@ -527,7 +527,7 @@ pub(crate) fn prepare_in(data: &Path) -> Result<PathBuf, String> {
 }
 
 /// Unpacks the bundled Wine for a session, as far as it needs it now, and the
-/// installed Win64 `layer` with it (HOST-LIB-16).
+/// installed Win64 `layer` with it (HOST-LIB-18).
 pub(crate) fn prepare_for(
     data: &Path,
     game: Option<&str>,
@@ -872,7 +872,7 @@ mod tests {
         }
     }
 
-    // spec: HOST-LIB-16, HOST-SES-12, HOST-SES-15, HOST-SES-16
+    // spec: HOST-LIB-18, HOST-SES-12, HOST-SES-15, HOST-SES-16
     #[test]
     fn a_win64_layer_reclaims_only_what_later_sessions_can_spare() {
         use crate::redist::components::tests::{COLD, data_dir, install_x64};

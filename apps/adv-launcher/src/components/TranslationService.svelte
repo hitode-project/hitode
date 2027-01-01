@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { expand } from "../lib/transitions";
   import { onMount } from "svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import { invokeHost } from "../lib/bridge";
@@ -307,7 +308,7 @@
         <Icon name={advanced ? "chevron-down" : "chevron-right"} size={16} />
       </button>
       {#if advanced}
-        <div class="options">
+        <div class="options" transition:expand>
           <div class="limits">
             <label>
               {t("思考强度")}

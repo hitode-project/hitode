@@ -73,7 +73,7 @@ pub(super) fn set_default(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome 
 /// Before `next`, choose the default clock if the graph still has none.
 pub(super) fn ensure_default(env: &mut Env<'_>, graph: u32, next: Then) -> Outcome {
     let entry = g(env, graph);
-    if entry.default_clock && entry.clock == 0 {
+    if entry.default_clock && entry.clock == 0 && entry.media_session.is_none() {
         set_default(env, graph, next)
     } else {
         next(env, Vec::new())

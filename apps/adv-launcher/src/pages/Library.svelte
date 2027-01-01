@@ -4,7 +4,6 @@
 
 <script lang="ts">
   import { libraryShortcutsBlocked } from "../lib/dialog-focus";
-  import { libraryOnly } from "../lib/bridge";
   import { flushSync, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
@@ -38,7 +37,7 @@
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { device } from "../lib/device.svelte";
-  import type { Game, LibraryFilter } from "../lib/types";
+  import type { Game, LibraryFilter, PlayabilityFilter } from "../lib/types";
   import { EASE, MOTION } from "../lib/motion";
   import { motionMs, reduced } from "../lib/reduced-motion";
   import { textLang } from "../lib/text-lang";
@@ -78,6 +77,15 @@
   /** The order shown while a card is dragged. */
   let preview = $state<string[] | null>(null);
   const items = $derived(library.visible(filter, query, preview));
+  const playCounts = $derived(library.playabilityCounts(filter, query));
+  const playLabel = $derived(
+    prefs.libraryPlayability === "playable"
+      ? t("可玩 {0}", playCounts.playable)
+      : prefs.libraryPlayability === "unplayable"
+        ? t("不可玩 {0}", playCounts.unplayable)
+        : t("可玩 {0}/{1}", playCounts.playable, playCounts.all),
+  );
+  const unlinkedCount = $derived(library.games.reduce((count, g) => count + (g.offline === "unlinked" ? 1 : 0), 0));
 
   const floating = $derived(appearance.floatingLibrary);
   const narrow = new MediaQuery("(max-width: 1100px)");
@@ -117,6 +125,10 @@
   function expandCompact(game: Game) {
     if (!items.some((item) => item.id === game.id)) {
       query = "";
+      if (prefs.libraryPlayability !== "all") {
+        prefs.libraryPlayability = "all";
+        savePrefs();
+      }
       if (filter !== "all") nav.home("all");
     }
     pick(game);
@@ -161,6 +173,11 @@
 
   function setSort(sort: LibrarySort) {
     prefs.librarySort = sort;
+    savePrefs();
+  }
+
+  function setPlayability(mode: PlayabilityFilter) {
+    prefs.libraryPlayability = mode;
     savePrefs();
   }
 
@@ -219,6 +236,7 @@
   }
 
   function offlineLabel(game: Game): string {
+    if (game.offline === "unlinked") return t("未在本机");
     return game.offline === "disk" ? t("未连接") : permissionBlocked(game) ? t("无权限") : t("找不到");
   }
 
@@ -368,7 +386,7 @@
         return;
       }
 
-      if (!libraryOnly && event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
+      if (device.canLaunch && event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
         const active = document.activeElement;
         const onSelectedCard =
           (active === document.body && !!detail) ||
@@ -407,8 +425,10 @@
         </label>
         <div class="tools">
           {#if size.choices.length > 1}
-            <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
-            {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+            <span class="grid-size-wrap">
+              <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
+              {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+            </span>
           {/if}
           <label class="pill sort">
             <span>{sorts.find((s) => s.value === prefs.librarySort)?.label}</span>
@@ -419,6 +439,48 @@
               {/each}
             </select>
           </label>
+          {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+          <button
+            type="button"
+            class="pill icon-tool refresh-tool"
+            class:spinning={library.refreshing}
+            disabled={library.refreshing}
+            aria-label={t("刷新可玩状态")}
+            title={t("刷新可玩状态")}
+            onclick={() => void library.refreshAvailability()}
+          >
+            <Icon name="refresh" size={14} stroke={1.6} />
+          </button>
+          <label class="pill sort play-select" class:active={prefs.libraryPlayability !== "all"} title={playLabel}>
+            <span class="play-icon">
+              <Icon name="filter" size={14} stroke={1.6} />
+              {#if prefs.libraryPlayability !== "all"}<span class="filter-dot" aria-hidden="true"></span>{/if}
+            </span>
+            <span class="play-text">{playLabel}</span>
+            <span class="play-chev"><Icon name="chevron-down" size={14} stroke={1.5} /></span>
+            <select
+              value={prefs.libraryPlayability}
+              onchange={(e) => setPlayability(e.currentTarget.value as PlayabilityFilter)}
+              aria-label={t("可玩状态")}
+            >
+              <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
+              <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
+              <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
+            </select>
+          </label>
+          {#if unlinkedCount > 0}
+            {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
+            <button
+              type="button"
+              class="pill icon-tool unlinked-tool"
+              aria-label={t("扫描文件夹并关联游戏…")}
+              title={t("关联 {0} 款", unlinkedCount)}
+              onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}
+            >
+              <Icon name="folder" size={14} stroke={1.5} />
+              <span class="badge-n">{unlinkedCount}</span>
+            </button>
+          {/if}
         </div>
         <AddGameButton compact={floating} />
       </header>
@@ -620,6 +682,44 @@
     outline-offset: 2px;
   }
   .sort { position: relative; border-radius: 99px; padding-inline: 7px; }
+  .play-select { font-variant-numeric: tabular-nums; }
+  .play-select.active { color: color-mix(in srgb, var(--accent) 88%, var(--fg)); }
+  .play-icon {
+    position: relative;
+    display: none;
+    place-items: center;
+  }
+  .filter-dot {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .play-chev { display: inline-flex; align-items: center; }
+  .icon-tool {
+    border-radius: var(--radius-pill);
+    padding: 0;
+    width: var(--action-height);
+    justify-content: center;
+    color: var(--fg2);
+    gap: 3px;
+  }
+  .icon-tool:hover:not(:disabled) { color: var(--fg); }
+  .icon-tool:disabled { opacity: 0.6; cursor: default; }
+  .unlinked-tool {
+    width: auto;
+    padding: 0 8px;
+    color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+  }
+  .badge-n { font-size: var(--text-caption); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .refresh-tool.spinning :global(svg) { animation: lib-spin 0.75s linear infinite; }
+  @keyframes lib-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .refresh-tool.spinning :global(svg) { animation: none; }
+  }
   header :global(.add-game > .primary) {
     height: 36px;
     font-size: 13px;
@@ -814,18 +914,23 @@
     border-radius: 99px;
   }
   .floating .search {
-    width: min(42%, 300px);
-    padding-inline: 16px;
+    flex: 1 1 120px;
+    min-width: 96px;
+    max-width: 300px;
+    padding-inline: 14px;
     margin-right: auto;
-    gap: 10px;
+    gap: 8px;
     color: var(--fg2);
   }
   .floating .search input { font-size: 13.5px; }
   .floating header :global(.add-game > button) { width: var(--toolbar-height); }
   .floating .tools {
-    padding: 6px 16px 6px 6px;
-    gap: 10px;
+    padding: 6px;
+    gap: 6px;
     flex-direction: row-reverse;
+  }
+  .grid-size-wrap {
+    display: contents;
   }
   .tools-sep {
     flex: none;
@@ -835,10 +940,21 @@
   }
   .floating .sort {
     height: 34px;
-    padding: 0 12px;
-    font-size: 13.5px;
+    padding: 0 10px;
+    font-size: 13px;
     font-weight: 500;
     color: var(--fg);
+  }
+  .floating .play-select.active {
+    color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+  }
+  .floating .icon-tool {
+    height: 34px;
+    width: 34px;
+  }
+  .floating .unlinked-tool {
+    width: auto;
+    padding: 0 9px;
   }
   /* Keep the fade mask on a non-scrolling wrapper so WebKit keeps the scroller
      on its 120Hz composited async scrolling path. */
@@ -913,10 +1029,25 @@
     background: var(--panel);
     box-shadow: var(--shadow);
   }
+  @container (max-width: 740px) {
+    .play-select:not(:lang(zh)) .play-text,
+    .play-select:not(:lang(zh)) .play-chev { display: none; }
+    .play-select:not(:lang(zh)) .play-icon { display: grid; }
+    .play-select:not(:lang(zh)) { width: var(--action-height); padding: 0; justify-content: center; }
+    .floating .sort.play-select:not(:lang(zh)) { width: 34px; padding: 0; justify-content: center; }
+  }
+  @container (max-width: 560px) {
+    .play-select .play-text,
+    .play-select .play-chev { display: none; }
+    .play-select .play-icon { display: grid; }
+    .play-select { width: var(--action-height); padding: 0; justify-content: center; }
+    .floating .sort.play-select { width: 34px; padding: 0; justify-content: center; }
+  }
   @container (max-width: 600px) {
+    .grid-size-wrap { display: none; }
     .floating header { padding: 16px 16px 0; gap: 8px; }
     .floating .search { padding-inline: 12px; }
-    .floating .tools { padding: 6px 10px 6px 6px; gap: 6px; }
+    .floating .tools { padding: 6px; gap: 6px; }
     .floating .grid-wrap { padding-inline: 16px; }
   }
   @media (max-width: 1100px) {

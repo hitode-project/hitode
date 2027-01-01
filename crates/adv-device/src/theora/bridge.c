@@ -22,8 +22,23 @@ typedef struct {
 
 th_dec_ctx *adv_theora_alloc(const th_info *, const th_setup_info *, int);
 
+/* Releases before 1.2 swapped two indices, which reads other tables. */
+static void adv_old_sharpening(th_dec_ctx *decoder) {
+  ogg_uint16_t *const *tables = &decoder->state.dequant_tables[0][0][0];
+  for (int qi = 0; qi < 64; qi++) {
+    int sum = 0;
+    for (int qti = 0; qti < 2; qti++) {
+      for (int pli = 0; pli < 3; pli++) {
+        const ogg_uint16_t *table = tables[qti * 6 + pli * 2 + qi];
+        sum += (table[12] + table[17] + table[18] + table[24]) << (pli == 0);
+      }
+    }
+    decoder->pp_sharp_mod[qi] = -(sum >> 11);
+  }
+}
+
 void *adv_theora_create(const unsigned char *info, const AdvTheoraSetup *input,
- int refs) {
+ int refs, int old_sharpening, int whole_empty) {
   th_info parsed;
   th_setup_info setup;
   memcpy(&parsed, info, sizeof(parsed));
@@ -43,6 +58,10 @@ void *adv_theora_create(const unsigned char *info, const AdvTheoraSetup *input,
   if (decoder != NULL && decoder->state.nfrags >= 1024) {
     int adv_theora_slots(void);
     decoder->adv_slots = adv_theora_slots();
+  }
+  if (decoder != NULL) {
+    decoder->adv_whole_empty = whole_empty;
+    if (old_sharpening) adv_old_sharpening(decoder);
   }
   return decoder;
 }

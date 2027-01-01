@@ -37,7 +37,7 @@ pub(crate) fn drive(app: &AppHandle) -> tauri::Result<PathBuf> {
 }
 
 /// Runs the game on the player's prefix with the installed components. Without
-/// the Win64 layer only 32-bit programs can run (HOST-LIB-16).
+/// the Win64 layer only 32-bit programs can run (HOST-LIB-18).
 pub(crate) fn apply(app: &AppHandle, options: &mut adv_shell::Options) -> Result<(), String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     options.wine = win64::distribution(&data);

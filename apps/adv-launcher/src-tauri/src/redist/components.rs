@@ -628,7 +628,7 @@ pub(crate) mod tests {
         names
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn an_installation_replaces_the_whole_component_or_changes_nothing() {
         let data = data_dir("swap");
@@ -675,7 +675,7 @@ pub(crate) mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
-    // spec: HOST-LIB-15, HOST-SES-15
+    // spec: HOST-LIB-17, HOST-SES-15
     #[test]
     fn a_win64_layer_must_match_its_manifest_and_the_bundled_wine() {
         let data = data_dir("manifest");
@@ -824,7 +824,7 @@ pub(crate) mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn incomplete_or_invalid_x64_archive_does_not_replace_existing_installation() {
         let data = data_dir("validate-x64");

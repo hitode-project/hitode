@@ -15,8 +15,8 @@ mod schedule;
 
 /// A single input stays inline. Longer lists can be retained by several
 /// commands and by previous-frame preparations without copying the elements.
-#[derive(Clone, Default)]
-pub(super) enum Inputs<T> {
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Inputs<T> {
     #[default]
     Empty,
     One(T),

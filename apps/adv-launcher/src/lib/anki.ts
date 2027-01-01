@@ -29,3 +29,11 @@ export function card(
     ...line,
   };
 }
+
+/** A saved glossary entry has a translation but no scene, reading or surrounding line. */
+export function glossaryCard(original: string, translation: string, source: string): Card {
+  return {
+    word: original, reading: "", pitches: [], definitions: [],
+    sentence: ["", original, ""], translation, source, current: false,
+  };
+}

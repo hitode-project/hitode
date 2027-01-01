@@ -88,21 +88,39 @@
         </label>
       </div>
       {#if !game.setup}<GameLaunchOptions {form} />{/if}
-      <div class="row">
-        <span class="t" style="display: flex; flex-direction: column; gap: 3px">
-          <span>{t("编码")}</span>
-          <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
-        </span>
-        <label class="selw">
-          <span class="sel-label">{game.codepage === 936 ? t("简体中文") : game.codepage === 950 ? t("繁体中文") : t("日文")}</span>
-          {@render chevron()}
-          <select aria-label={t("编码")} value={String(game.codepage)} onchange={(e) => form.setCodepage(Number(e.currentTarget.value) as Codepage)}>
-            <option value="932">{t("日文")}</option>
-            <option value="936">{t("简体中文")}</option>
-            <option value="950">{t("繁体中文")}</option>
-          </select>
-        </label>
-      </div>
+      {#if !device.windowsNative}
+        <div class="row">
+          <span class="t" style="display: flex; flex-direction: column; gap: 3px">
+            <span>{t("编码")}</span>
+            <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
+          </span>
+          <label class="selw">
+            <span class="sel-label">{game.codepage === 936 ? t("简体中文") : game.codepage === 950 ? t("繁体中文") : t("日文")}</span>
+            {@render chevron()}
+            <select aria-label={t("编码")} value={String(game.codepage)} onchange={(e) => form.setCodepage(Number(e.currentTarget.value) as Codepage)}>
+              <option value="932">{t("日文")}</option>
+              <option value="936">{t("简体中文")}</option>
+              <option value="950">{t("繁体中文")}</option>
+            </select>
+          </label>
+        </div>
+      {/if}
+      {#if device.windowsNative && !game.setup}
+        <div class="row">
+          <span class="t">{t("跨设备游玩")}</span>
+          <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { shareGame: game.id })}>
+            {t("发送到已配对设备")}
+          </button>
+        </div>
+      {/if}
+      {#if device.saveSets}
+        <div class="row">
+          <span class="t">{t("存档")}</span>
+          <button class="quiet" style="margin-right: var(--outdent)" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
+            {t("管理存档")}
+          </button>
+        </div>
+      {/if}
       {#if device.gameView || device.simulated}
         <div class="row">
           <span class="t">{t("光盘")}</span>
@@ -118,6 +136,8 @@
         <div class="row sm">
           <button class="quiet" style="margin-left: var(--outdent)" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
         </div>
+      {/if}
+      {#if device.canLaunch || preview}
         <div class="row">
           <span class="t">{t("运行其他文件")}</span>
           {#if form.otherRunHint}
@@ -127,6 +147,8 @@
             {t("打开…")}
           </button>
         </div>
+      {/if}
+      {#if device.gameView || device.simulated}
         <div class="row">
           <span class="t">{t("高级设置")}</span>
           {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}
@@ -140,91 +162,93 @@
 
     {#if !game.setup}<GameSubtitles {form} />{/if}
 
-    <section class="sec" aria-labelledby="pg-view">
-      <h2 id="pg-view">{t("画面")}</h2>
-      {#if device.gameView || device.simulated}
-        <div class="row" class:ov={form.overridden("scale") || form.overridden("customAspect") || form.overridden("customZoom")}>
-          {@render head("scale", t("缩放"))}
-          <SettingsSeg
-            variant="phone-sheet"
-            label={t("缩放")}
-            value={form.value("scale")}
-            onpick={(v) => form.pick("scale", v)}
-            options={device.touch
-              ? [
-                  { value: "fit", label: t("适应") },
-                  { value: "int", label: t("整数倍") },
-                  { value: "stretch", label: t("拉伸") },
-                  { value: "custom", label: t("自定义") },
-                ]
-              : [
-                  { value: "fit", label: t("适应") },
-                  { value: "int", label: t("整数倍") },
-                  { value: "stretch", label: t("拉伸") },
-                ]}
-          />
-        </div>
-        {#if device.touch && form.value("scale") === "custom"}
-          <div class="custom-frame">
-            <div class="cf-row">
-              <span class="cf-label">{t("目标比例")}</span>
-              <span class="val mono">{formatAspect(form.value("customAspect"))}</span>
-            </div>
-            <div class="cf-presets">
-              {#each ASPECT_PRESETS as p (p.label)}
-                <button
-                  type="button"
-                  class="quiet cf-pill"
-                  class:on={Math.abs(form.value("customAspect") - p.aspect) <= 12}
-                  onclick={() => form.pick("customAspect", p.aspect)}
-                >{p.label}</button>
-              {/each}
-            </div>
-            <input
-              class="cf-range"
-              type="range"
-              min={CUSTOM_ASPECT_MIN}
-              max={CUSTOM_ASPECT_MAX}
-              step={10}
-              value={form.value("customAspect")}
-              aria-label={t("目标比例")}
-              oninput={(e) => form.pick("customAspect", Number(e.currentTarget.value))}
-            />
-            <div class="cf-row">
-              <span class="cf-label">{t("画面大小")}</span>
-              <span class="val mono">{formatZoom(form.value("customZoom"))}</span>
-            </div>
-            <input
-              class="cf-range"
-              type="range"
-              min={CUSTOM_ZOOM_MIN}
-              max={CUSTOM_ZOOM_MAX}
-              step={10}
-              value={form.value("customZoom")}
-              aria-label={t("画面大小")}
-              oninput={(e) => form.pick("customZoom", Number(e.currentTarget.value))}
+    {#if device.embedded}
+      <section class="sec" aria-labelledby="pg-view">
+        <h2 id="pg-view">{t("画面")}</h2>
+        {#if device.gameView || device.simulated}
+          <div class="row" class:ov={form.overridden("scale") || form.overridden("customAspect") || form.overridden("customZoom")}>
+            {@render head("scale", t("缩放"))}
+            <SettingsSeg
+              variant="phone-sheet"
+              label={t("缩放")}
+              value={form.value("scale")}
+              onpick={(v) => form.pick("scale", v)}
+              options={device.touch
+                ? [
+                    { value: "fit", label: t("适应") },
+                    { value: "int", label: t("整数倍") },
+                    { value: "stretch", label: t("拉伸") },
+                    { value: "custom", label: t("自定义") },
+                  ]
+                : [
+                    { value: "fit", label: t("适应") },
+                    { value: "int", label: t("整数倍") },
+                    { value: "stretch", label: t("拉伸") },
+                  ]}
             />
           </div>
-        {/if}
-      {/if}
-      <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(form.value("filter"), setup.overrides)}>
-        <div class="row" class:ov={form.overridden("filter")}>
-          {@render head("filter", t("超分辨率"))}
-          <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
-            inherit={form.global.filter}
-            onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
-        </div>
-        {#if device.gameView || preview}
-          {#each displayEffects as { key, label, options } (key)}
-            <div class="row" class:ov={form.overridden(key)}>
-              {@render head(key, t(label))}
-              <DisplaySelect label={t(label)} {options} value={setup.overrides[key] ?? "inherit"}
-                inherit={form.global[key]} onpick={(v) => v === "inherit" ? form.reset(key) : form.pick(key, v)} />
+          {#if device.touch && form.value("scale") === "custom"}
+            <div class="custom-frame">
+              <div class="cf-row">
+                <span class="cf-label">{t("目标比例")}</span>
+                <span class="val mono">{formatAspect(form.value("customAspect"))}</span>
+              </div>
+              <div class="cf-presets">
+                {#each ASPECT_PRESETS as p (p.label)}
+                  <button
+                    type="button"
+                    class="quiet cf-pill"
+                    class:on={Math.abs(form.value("customAspect") - p.aspect) <= 12}
+                    onclick={() => form.pick("customAspect", p.aspect)}
+                  >{p.label}</button>
+                {/each}
+              </div>
+              <input
+                class="cf-range"
+                type="range"
+                min={CUSTOM_ASPECT_MIN}
+                max={CUSTOM_ASPECT_MAX}
+                step={10}
+                value={form.value("customAspect")}
+                aria-label={t("目标比例")}
+                oninput={(e) => form.pick("customAspect", Number(e.currentTarget.value))}
+              />
+              <div class="cf-row">
+                <span class="cf-label">{t("画面大小")}</span>
+                <span class="val mono">{formatZoom(form.value("customZoom"))}</span>
+              </div>
+              <input
+                class="cf-range"
+                type="range"
+                min={CUSTOM_ZOOM_MIN}
+                max={CUSTOM_ZOOM_MAX}
+                step={10}
+                value={form.value("customZoom")}
+                aria-label={t("画面大小")}
+                oninput={(e) => form.pick("customZoom", Number(e.currentTarget.value))}
+              />
             </div>
-          {/each}
+          {/if}
         {/if}
-      </SettingsDisclosure>
-    </section>
+        <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(form.value("filter"), setup.overrides)}>
+          <div class="row" class:ov={form.overridden("filter")}>
+            {@render head("filter", t("超分辨率"))}
+            <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
+              inherit={form.global.filter}
+              onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
+          </div>
+          {#if device.gameView || preview}
+            {#each displayEffects as { key, label, options } (key)}
+              <div class="row" class:ov={form.overridden(key)}>
+                {@render head(key, t(label))}
+                <DisplaySelect label={t(label)} {options} value={setup.overrides[key] ?? "inherit"}
+                  inherit={form.global[key]} onpick={(v) => v === "inherit" ? form.reset(key) : form.pick(key, v)} />
+              </div>
+            {/each}
+          {/if}
+        </SettingsDisclosure>
+      </section>
+    {/if}
 
     {#if device.gameView || device.simulated}
       <section class="sec" aria-labelledby="pg-font">
@@ -573,7 +597,7 @@
   /* The board's quiet button: a pill with a dimmed disabled state. */
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
+    min-height: var(--action-height);
     padding: 0 var(--action-padding);
     display: flex;
     align-items: center;

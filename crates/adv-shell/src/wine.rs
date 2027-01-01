@@ -2893,7 +2893,8 @@ fn report(
         codec.push_str(&format!(
             concat!(
                 ", \"mdct\": {{\"installed\": {}, \"native_calls\": {}, \"verify_calls\": {}, ",
-                "\"fallback_calls\": {}, \"last_rejection\": {}}}, ",
+                "\"fallback_calls\": {}, \"compared_floats\": {}, \"max_abs\": {}, ",
+                "\"relative_rms\": {}, \"last_rejection\": {}}}, ",
                 "\"theora\": {{\"installed\": {}, \"initialized\": {}, \"frames\": {}, \"native_frames\": {}, ",
                 "\"compared_bytes\": {}, \"different_bytes\": {}, \"state_mismatches\": {}, ",
                 "\"predicted\": {}, \"committed\": {}, \"mismatched\": {}, ",
@@ -2907,6 +2908,9 @@ fn report(
             kernels.native_calls,
             kernels.verify_calls,
             kernels.fallback_calls,
+            kernels.compared_floats,
+            kernels.max_abs,
+            kernels.relative_rms,
             kernels
                 .last_rejection
                 .as_deref()
@@ -3134,17 +3138,21 @@ fn drive(
     #[cfg(target_os = "android")]
     let perf_hint = Arc::new(super::performance_hint::PerformanceHint::start());
     #[cfg(target_os = "android")]
+    let hint_active = perf_hint.is_active();
+    #[cfg(target_os = "android")]
     {
-        let observer = perf_hint.clone();
-        session
-            .machine
-            .sys
-            .set_frame_observer(Some(Arc::new(move |work| {
-                observer.on_frame(Instant::now(), work);
-            })));
+        if hint_active {
+            let observer = perf_hint.clone();
+            session
+                .machine
+                .sys
+                .set_frame_observer(Some(Arc::new(move |work| {
+                    observer.on_frame(Instant::now(), work);
+                })));
+        }
         metrics.performance.execution_scheduling = Some(super::execution_scheduling(
             execution_thread.applied(),
-            perf_hint.is_active(),
+            hint_active,
             perf_hint.thread_count(),
         ));
     }
@@ -3185,6 +3193,22 @@ fn drive(
     let mut user_force_closed = false;
     let mut dialogs_seen = std::collections::HashSet::<u32>::new();
     let mut sequencer = InputSequencer::default();
+    let dispatch = |session: &mut Session, input: SequencedInput| -> Result<bool, String> {
+        if matches!(input.message, 0x201..=0x208) {
+            frontend::update_keys(keys, input.message, input.wparam, input.lparam);
+        }
+        let queued = session.input_at_queued(
+            input.target.as_runtime(),
+            input.message,
+            input.wparam,
+            input.lparam,
+        )?;
+        #[cfg(target_os = "android")]
+        if queued && hint_active {
+            perf_hint.on_input(Instant::now(), InputSequencer::is_mouse_move(input.message));
+        }
+        Ok(queued)
+    };
     let mut outcome = Outcome {
         reason: "host_window_closed",
         ..Default::default()
@@ -3210,17 +3234,7 @@ fn drive(
                     presented_frames: session.presented_frames(),
                     idle_waits: session.control_metrics().idle_waits,
                 },
-                |input| {
-                    if matches!(input.message, 0x201..=0x208) {
-                        frontend::update_keys(keys, input.message, input.wparam, input.lparam);
-                    }
-                    session.input_at_queued(
-                        input.target.as_runtime(),
-                        input.message,
-                        input.wparam,
-                        input.lparam,
-                    )
-                },
+                |input| dispatch(&mut session, input),
             )?;
             while let Some(event) = worker
                 .as_mut()
@@ -3248,8 +3262,6 @@ fn drive(
                             &mut recorder,
                             format_args!("input {message:#x} {wparam:#x} {lparam:#x}"),
                         );
-                        #[cfg(target_os = "android")]
-                        perf_hint.on_input(Instant::now());
                         sequencer.push(
                             SequencedInput {
                                 target: PointerTarget::Frame,
@@ -3258,22 +3270,7 @@ fn drive(
                                 lparam,
                             },
                             Instant::now(),
-                            |input| {
-                                if matches!(input.message, 0x201..=0x208) {
-                                    frontend::update_keys(
-                                        keys,
-                                        input.message,
-                                        input.wparam,
-                                        input.lparam,
-                                    );
-                                }
-                                session.input_at_queued(
-                                    input.target.as_runtime(),
-                                    input.message,
-                                    input.wparam,
-                                    input.lparam,
-                                )
-                            },
+                            |input| dispatch(&mut session, input),
                         )?;
                     }
                     window::Event::WindowInput {
@@ -3288,8 +3285,6 @@ fn drive(
                                 "window-input {window:#x} {message:#x} {wparam:#x} {lparam:#x}"
                             ),
                         );
-                        #[cfg(target_os = "android")]
-                        perf_hint.on_input(Instant::now());
                         sequencer.push(
                             SequencedInput {
                                 target: PointerTarget::Window(window),
@@ -3298,22 +3293,7 @@ fn drive(
                                 lparam,
                             },
                             Instant::now(),
-                            |input| {
-                                if matches!(input.message, 0x201..=0x208) {
-                                    frontend::update_keys(
-                                        keys,
-                                        input.message,
-                                        input.wparam,
-                                        input.lparam,
-                                    );
-                                }
-                                session.input_at_queued(
-                                    input.target.as_runtime(),
-                                    input.message,
-                                    input.wparam,
-                                    input.lparam,
-                                )
-                            },
+                            |input| dispatch(&mut session, input),
                         )?;
                     }
 
@@ -3571,7 +3551,7 @@ fn drive(
                 if perf_hint.refresh_threads() {
                     metrics.performance.execution_scheduling = Some(super::execution_scheduling(
                         execution_thread.applied(),
-                        perf_hint.is_active(),
+                        hint_active,
                         perf_hint.thread_count(),
                     ));
                 }
@@ -3592,6 +3572,11 @@ fn drive(
                     session.run(deadline)
                 };
             observe_session_code_index(&session, session_code_index.as_ref());
+            #[cfg(target_os = "android")]
+            if hint_active && matches!(stop, Stop::Paused) {
+                let now = Instant::now();
+                perf_hint.on_step(now, session.machine.sys.current_frame_active_ns(now));
+            }
             if let Some(controller) = control.as_mut() {
                 controller.after_guest_step(!wake.frontend_pending());
             }
@@ -4931,8 +4916,13 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+}
 
-    // spec: WINE-IN-1, AND-APP-14
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    // spec: WINE-IN-1, AND-APP-14, AND-APP-21
     #[test]
     fn input_sequencer_separates_direct_tap_move_and_press_until_injected_and_settled() {
         let mut seq = InputSequencer::default();

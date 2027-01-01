@@ -401,6 +401,7 @@ impl StagingPool {
 }
 
 /// Packed rows used for both an immutable upload and subsequent CPU comparisons.
+#[derive(Clone)]
 pub struct SharedRows(Staged);
 
 impl SharedRows {

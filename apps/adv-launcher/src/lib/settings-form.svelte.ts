@@ -1,6 +1,11 @@
+import { queueLaunchEdit } from "./locale-profiles";
+import { nativeLaunchVersion, WindowsToolsState } from "./windows-tools.svelte";
+import { device } from "./device.svelte";
+import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
 import {
   GAME_DEFAULTS,
+  gameOverrides,
   codepagePreview,
   fakeRegistryFiles,
   fakeRoots,
@@ -12,7 +17,7 @@ import {
   type LibraryRoot,
   type OverrideKey,
 } from "./fake-settings";
-import { call, inTauri, libraryOnly } from "./bridge";
+import { call, inTauri } from "./bridge";
 import { missingFonts, type FontFile, type FontSlot, type MissingFont } from "./font-setup";
 import { libraryInspect, type Codepage, type ExeCandidate } from "./host";
 import { library } from "./library.svelte";
@@ -81,8 +86,9 @@ interface GameFonts {
  */
 export class GameForm {
   readonly #initial: Game;
+  readonly toolState: WindowsToolsState;
   setup: GameSetup;
-  /** The folder's x86 programs in Tauri; read once when the form opens. */
+  /** The folder's selectable programs in Tauri; read once when the form opens. */
   #candidates = $state<ExeCandidate[]>([]);
   /** Top-level `.bat`/`.cmd`/`.reg` files discovered in the game folder. */
   #scripts = $state<string[]>([]);
@@ -172,11 +178,25 @@ export class GameForm {
       if (all.length === 0) return "";
       return all.length === 1 ? all[0]! : t("{0} 等 {1} 项", all[0]!, all.length);
     });
-    $effect(() => saveGameSetup(this.game.id, $state.snapshot(this.setup)));
+    this.toolState = new WindowsToolsState(() => this.game.setup ? undefined : this.game.id);
+    $effect(() => {
+      if (!device.windowsNative) return;
+      nativeLaunchVersion();
+      this.setup.nativeLaunch = loadGameSetup(game.id, game.codepage).nativeLaunch ?? {};
+    });
+    $effect(() => {
+      saveGameSetup(game.id, $state.snapshot(this.setup));
+    });
+    $effect(() => {
+      const incoming = gameOverrides(game.id);
+      if (JSON.stringify(incoming) !== JSON.stringify(this.setup.overrides)) {
+        this.setup.overrides = structuredClone(incoming);
+      }
+    });
     if (inTauri) {
       void this.#inspect();
       void Promise.all([
-        libraryOnly ? [] : call<FontFile[]>("drive_fonts", {}, []),
+        !device.embedded ? [] : call<FontFile[]>("drive_fonts", {}, []),
         call<string[]>("font_families", { path: null }, []),
       ]).then(([drive, host]) => this.systemFonts = [...drive.flatMap((f) => f.families), ...host].sort())
         .catch((e) => this.error = String(e));
@@ -194,7 +214,7 @@ export class GameForm {
   async #inspect(): Promise<void> {
     try {
       const found = await libraryInspect(this.game.path);
-      this.#candidates = found?.exes.filter((e) => e.arch === "x86") ?? [];
+      this.#candidates = found?.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)) ?? [];
       this.#scripts = found?.registryFiles ?? [];
     } catch (error) {
       console.error("library_inspect failed", error);
@@ -205,7 +225,7 @@ export class GameForm {
   async #readFonts(): Promise<void> {
     try {
       const paths = this.setup.fontFiles.map((f) => f.path);
-      const found = libraryOnly
+      const found = !device.embedded
         ? { imported: await Promise.all(paths.map((path) =>
             call<FontFile>("read_font_file", { path }, { path, families: [], aliases: [] }))), shipped: [] }
         : await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [] });
@@ -227,7 +247,18 @@ export class GameForm {
       return;
     }
     const codepage = this.#candidates.find((e) => e.path === exe)?.codepage;
-    void library.setRun(this.game.id, codepage ? { exe, codepage } : { exe });
+    const id = this.game.id;
+    void queueLaunchEdit(id, () => library.setRun(id, codepage ? { exe, codepage } : { exe }))
+      .catch(() => this.error = t("无法保存启动设置。"));
+  }
+
+  get workingDirectory() {
+    return this.setup.nativeLaunch?.[this.exe]?.workingDirectory;
+  }
+
+  setWorkingDirectory(value: string) {
+    if (value === "") delete this.setup.nativeLaunch?.[this.exe]?.workingDirectory;
+    else ((this.setup.nativeLaunch ??= {})[this.exe] ??= {}).workingDirectory = value;
   }
 
   get launchArguments(): string {
@@ -239,9 +270,25 @@ export class GameForm {
     else (this.setup.launchArguments ??= {})[this.exe] = value;
   }
 
+  get localeProfile(): string {
+    return this.setup.nativeLaunch?.[this.exe]?.localeProfile ?? "";
+  }
+
+  localeEdit = $state(0);
+
+  setLocaleProfile(guid: string, off = false, codepage?: Codepage) {
+    return this.toolState.setLocale(this.game.id, this.exe, this.game.codepage, guid, off, codepage);
+  }
+
   setCodepage(codepage: Codepage): void {
-    if (inTauri) void library.setRun(this.game.id, { codepage });
-    else this.game.codepage = codepage;
+    if (device.windowsNative && !this.game.setup) {
+      this.localeEdit++;
+      void this.setLocaleProfile("", false, codepage);
+    } else {
+      const id = this.game.id;
+      void queueLaunchEdit(id, () => library.setRun(id, { codepage }))
+        .catch(() => this.error = t("无法保存启动设置。"));
+    }
   }
 
   value<K extends OverrideKey>(key: K): GameValues[K] {

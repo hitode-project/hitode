@@ -1,6 +1,7 @@
 //! adv-run on an Android screen. `RunnerActivity` owns the window and calls
 //! this from its UI thread, which also runs the session's main loop.
 #![cfg(target_os = "android")]
+use adv_runtime::{ControlKind, DialogEvent, DialogSet, DialogWindow};
 use adv_shell::{
     Execution, Options, Session,
     mobile::{Layout, Rect},
@@ -9,7 +10,7 @@ use adv_shell::{
 use jni::{
     JNIEnv,
     objects::{JClass, JObject, JObjectArray, JString},
-    sys::{jboolean, jfloat, jfloatArray, jint, jstring},
+    sys::{jboolean, jfloat, jfloatArray, jint, jlong, jobjectArray, jstring},
 };
 use ndk_sys::ANativeWindow;
 use std::{cell::RefCell, path::Path, path::PathBuf, ptr::NonNull, rc::Rc};
@@ -107,12 +108,6 @@ fn run(start: &Start, window: Option<NonNull<ANativeWindow>>) -> Result<Game, St
         },
         start.density,
     );
-    // Guest dialogs have no overlay here, so they are at least visible in the log.
-    view.set_listener(Box::new(|event| {
-        if let adv_shell::window::ViewEvent::Dialogs(dialogs) = event {
-            log::warn!("guest dialogs need the launcher or --auto-dialog-ms: {dialogs:?}");
-        }
-    }));
     // SAFETY: the caller's window is live, and the view acquires a reference.
     unsafe { view.set_window(Some(window), width, height) };
     let exit_file = start.files.join("runner-exit");
@@ -273,6 +268,85 @@ pub extern "system" fn Java_org_hitode_runner_RunnerActivity_nativeFrames(
             Ok(array.into_raw())
         })
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// The topmost dialog that takes input.
+fn front(dialogs: &DialogSet) -> Option<&DialogWindow> {
+    dialogs
+        .dialogs
+        .iter()
+        .rev()
+        .find(|d| d.visible && d.enabled)
+}
+
+/// The window and title of the front dialog, then a window and text for each
+/// control shown. Buttons carry their window; text has an empty one.
+fn describe(dialog: &DialogWindow) -> Vec<String> {
+    let mut words = vec![dialog.target.hwnd.to_string(), dialog.text.clone()];
+    for control in dialog.controls.iter().filter(|c| c.visible) {
+        let plain = control.text.replace('&', "");
+        let (window, text) = match control.kind {
+            ControlKind::Push if control.enabled => (control.target.hwnd.to_string(), plain),
+            ControlKind::Check | ControlKind::Radio if control.enabled => {
+                let mark = if control.check == 0 { "[ ] " } else { "[x] " };
+                (control.target.hwnd.to_string(), format!("{mark}{plain}"))
+            }
+            _ if control.text.is_empty() => continue,
+            _ => (String::new(), control.text.clone()),
+        };
+        words.extend([window, text]);
+    }
+    words
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_runner_RunnerActivity_nativeDialog(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jobjectArray {
+    let words = with_game(|game| front(&game.session.dialog_snapshot()).map(describe)).flatten();
+    let Some(words) = words else {
+        return std::ptr::null_mut();
+    };
+    let mut array = || -> jni::errors::Result<jobjectArray> {
+        let array =
+            env.new_object_array(words.len() as jint, "java/lang/String", JObject::null())?;
+        for (n, word) in words.iter().enumerate() {
+            let word = env.new_string(word)?;
+            env.set_object_array_element(&array, n as jint, word)?;
+        }
+        Ok(array.into_raw())
+    };
+    array().unwrap_or(std::ptr::null_mut())
+}
+
+/// Presses a button of the front dialog, or closes the dialog when `window`
+/// is the dialog itself. A window that is gone is ignored.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_runner_RunnerActivity_nativeAnswer(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    window: jlong,
+) {
+    with_game(|game| {
+        let dialogs = game.session.dialog_snapshot();
+        let Some(dialog) = front(&dialogs) else {
+            return;
+        };
+        let event = if i64::from(dialog.target.hwnd) == window {
+            DialogEvent::Close(dialog.target)
+        } else {
+            let found = dialog
+                .controls
+                .iter()
+                .find(|c| i64::from(c.target.hwnd) == window);
+            let Some(control) = found else {
+                return;
+            };
+            DialogEvent::Click(control.target)
+        };
+        game.session.dialog_event(event);
+    });
 }
 
 #[unsafe(no_mangle)]

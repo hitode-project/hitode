@@ -160,6 +160,7 @@ struct th_dec_ctx{
   int adv_slots;
   int adv_refs;
   unsigned adv_reserved;
+  int adv_whole_empty;
   unsigned char *adv_dc_qis[6];
   unsigned char *adv_pp_data[6];
 # if defined(OC_DEC_USE_VTABLE)

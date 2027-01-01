@@ -194,9 +194,14 @@ pub fn bind(machine: &mut Machine64, base: GuestVa, bytes: &[u8], ext: &mut Ext)
             match kind {
                 Entry::Init => {
                     remove(&mut map, &mut stats);
-                    if let Ok(setup) = super::theora::read_setup(arg, last, 8, |at, n| {
-                        read(space, at, n).ok_or("unreadable Theora setup".into())
-                    }) && let Ok(decoder) = Decoder::with_run_ahead(&setup)
+                    if let Ok(setup) = super::theora::read_setup(
+                        arg,
+                        last,
+                        8,
+                        None,
+                        Default::default(),
+                        |at, n| read(space, at, n).ok_or("unreadable Theora setup".into()),
+                    ) && let Ok(decoder) = Decoder::with_run_ahead(&setup)
                     {
                         stats.initialized += 1;
                         map.insert(address, Instance::new(decoder));

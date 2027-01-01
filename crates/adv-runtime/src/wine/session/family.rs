@@ -86,8 +86,7 @@ impl Factory<'_> {
             parent.with_services(|services, _| {
                 host.services
                     .set_frame_pacer(services.frame_pacer().cloned());
-                host.services
-                    .set_frame_observer(services.frame_observer().cloned());
+                host.services.inherit_frame_observer(services);
             });
             if let Some(vsync) = vsync {
                 host.ext.insert(vsync);
@@ -167,7 +166,7 @@ impl Factory<'_> {
                 machine
                     .sys
                     .services
-                    .set_frame_observer(parent.host.services.frame_observer().cloned());
+                    .inherit_frame_observer(&parent.host.services);
                 machine
                     .cpu
                     .set_background_sender(parent.workers.cpu.clone())?;
@@ -527,6 +526,7 @@ impl Task<'_> {
                 machine.visit_context(None, |env| adv_nt::server::run(env))?;
                 deliver_signals(machine)?;
                 probes::refresh(machine);
+                adv_drv::codec::pump(machine)?;
                 let result = if let Some(code) = machine.sys.process_identity.completion.exit_code()
                 {
                     SliceResult::Complete(RunResult::Exited(code))
@@ -878,9 +878,12 @@ impl Mixed {
                     .map(|end| end.saturating_duration_since(Instant::now()));
                 let wait = guest.into_iter().chain(limit).min();
                 clock.begin_wait(wait.map(|delay| clock.now_us() + delay.as_micros() as u64));
+                let started = Instant::now();
                 let result = factory.wake.wait(wait);
+                let waited = started.elapsed();
                 clock.begin_work();
                 result.map_err(|e| e.to_string())?;
+                root.with_services(|services, _| services.observe_frame_idle(waited));
                 idle.clear();
             }
         }

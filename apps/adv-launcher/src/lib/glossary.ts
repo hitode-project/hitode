@@ -12,6 +12,10 @@ export function globalVocabulary(target: string): Vocabulary {
 export function saveGlobal(target: string, value: Vocabulary) {
   const tables = globalTables();
   tables[targetKey(target)] = value;
+  saveGlobalTables(tables);
+}
+
+export function saveGlobalTables(tables: Record<string, Vocabulary>) {
   localStorage.setItem(storageKey, JSON.stringify(tables));
 }
 
@@ -22,6 +26,14 @@ function targetKey(target: string) {
 
 export function original(line: string) {
   return line.split(/[=＝]/, 1)[0]!.replace(/\s/g, "");
+}
+
+export function splitEntry(row: string) {
+  const split = row.search(/[=＝]/);
+  return {
+    original: split < 0 ? row : row.slice(0, split).trim(),
+    translation: split < 0 ? "" : row.slice(split + 1).trim(),
+  };
 }
 
 function keys(...tables: string[]) {
@@ -40,7 +52,7 @@ function append(base: string, extra: string, seen: Set<string>) {
 }
 
 // The first row of an original is the one a merge keeps.
-function entries(tables: Vocabulary) {
+export function entries(tables: Vocabulary) {
   const found = new Map<string, { kind: "names" | "terms"; row: string }>();
   for (const kind of ["names", "terms"] as const) {
     for (const line of tables[kind].split(/\r?\n/)) {

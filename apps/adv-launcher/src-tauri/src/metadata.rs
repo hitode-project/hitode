@@ -248,7 +248,6 @@ impl Key {
         Some(Self(format!("{}:{}", work.source.key(), work.id)))
     }
 
-    #[cfg(not(windows))]
     pub(crate) fn into_string(self) -> String {
         self.0
     }
@@ -257,7 +256,6 @@ impl Key {
 /// Every identifier that certainly names the linked work, VNDB first and then
 /// the source most games are listed at. Save sync meets other devices by them,
 /// so an entry matched by title is left out.
-#[cfg(any(not(windows), test))]
 pub(crate) fn work_keys(game: &LibraryGame) -> Vec<String> {
     let vndb = game.vndb.as_ref().map(|novel| novel.id.clone());
     let vndb = vndb.or_else(|| named_vndb(game, &[]));

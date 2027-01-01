@@ -14,7 +14,7 @@ test("componentForDll matches the modules of a component regardless of case", ()
   assert.equal(componentForDll("d3d11.dll"), null);
 });
 
-// spec: HOST-LIB-9, HOST-LIB-16
+// spec: HOST-LIB-9, HOST-LIB-18
 test("missingRuntimeComponent reads the host errors that name a component", () => {
   assert.deepEqual(missingRuntimeComponent("missing_dll:mfc140u.dll"), { ...mfc, dll: "mfc140u.dll" });
   assert.deepEqual(missingRuntimeComponent("missing_dll:mscoree.dll"), { ...mono, dll: "mscoree.dll" });

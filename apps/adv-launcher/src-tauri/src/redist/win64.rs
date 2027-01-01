@@ -83,7 +83,7 @@ mod tests {
     use super::super::components::tests::{COLD, HIVE, data_dir, install_x64};
     use super::*;
 
-    // spec: HOST-LIB-16
+    // spec: HOST-LIB-18
     #[test]
     fn the_combined_installation_links_both_halves_and_follows_the_runtime() {
         let data = data_dir("view");
@@ -166,13 +166,13 @@ mod tests {
         eprint!("{text}");
     }
 
-    // spec: HOST-LIB-15, HOST-LIB-16, HOST-SES-15
+    // spec: HOST-LIB-17, HOST-LIB-18, HOST-SES-15
     #[test]
     fn a_layer_comes_changes_and_goes_in_one_process() {
         isolated("redist::win64::tests::layer_lifecycle_child");
     }
 
-    // spec: HOST-LIB-15, HOST-LIB-16, HOST-SES-15
+    // spec: HOST-LIB-17, HOST-LIB-18, HOST-SES-15
     #[test]
     #[ignore = "owns the process-global source of deferred files"]
     fn layer_lifecycle_child() {
@@ -221,13 +221,13 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
-    // spec: HOST-LIB-16, HOST-SES-15, NT-FILE-5
+    // spec: HOST-LIB-18, HOST-SES-15, NT-FILE-5
     #[test]
     fn both_halves_of_the_view_fill_in_deferred_modules_on_first_open() {
         isolated("redist::win64::tests::deferred_modules_through_the_view_child");
     }
 
-    // spec: HOST-LIB-16, HOST-SES-15, NT-FILE-5
+    // spec: HOST-LIB-18, HOST-SES-15, NT-FILE-5
     #[test]
     #[ignore = "owns the process-global source of deferred files"]
     fn deferred_modules_through_the_view_child() {
@@ -352,7 +352,7 @@ mod tests {
         crate::distribution::persist_history();
     }
 
-    // spec: HOST-LIB-16, HOST-SES-12, HOST-SES-15, WINE-SYS-4, WINE-SES-12
+    // spec: HOST-LIB-18, HOST-SES-12, HOST-SES-15, WINE-SYS-4, WINE-SES-12
     #[test]
     #[ignore = "needs HITODE_COMPONENT_ARCHIVES, a folder with the real archives"]
     fn programs_run_on_the_published_layer_and_fill_in_what_they_open() {

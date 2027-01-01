@@ -26,7 +26,7 @@ Start with the layer that owns the behavior. For individual files, see
 | Execution | `adv-cpu`, `adv-cpu-core`, `adv-cpu-a64` | x86 state, address space, interpretation, translation and code validity |
 | Devices | `adv-device` | Surfaces, drawing, fonts, mixing and decoding |
 | Display | `adv-gpu`, `adv-display` | GPU backends, composition and presentation |
-| Shared | `adv-sync`, `adv-pe`, `adv-report` | Channels and wakeups, PE images and compatibility report format |
+| Shared | `adv-sync`, `adv-pe`, `adv-report`, `adv-saves` | Channels and wakeups, PE images, compatibility report format and save classification rules |
 | Test only | `adv-unicorn`, `adv-samples` | Reference CPU and local sample discovery |
 
 Platform ports share the same engine and compatibility code. Keep platform

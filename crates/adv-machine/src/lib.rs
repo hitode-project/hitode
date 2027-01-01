@@ -1232,6 +1232,7 @@ impl Sys {
     /// The host slept with no ready context, until its timeout or a signal:
     /// pacing slack, not owner work (PROC-MACH-1).
     pub fn host_idle(&mut self, time: std::time::Duration, timed_out: bool) {
+        self.observe_frame_idle(time);
         self.load
             .idle(time, timed_out && self.frame_context_pacing());
         self.publish_split();
@@ -1273,9 +1274,10 @@ impl Sys {
             budget.mark_frame(u64::from(self.services.completed_frames));
         }
         self.frame_context = Some(self.current);
-        let (work, actual) = self.load.frame(std::time::Instant::now());
-        if let Some(observer) = &self.services.frame_observer {
-            observer(actual);
+        let now = Instant::now();
+        let (work, _) = self.load.frame(now);
+        if let Some(observer) = &self.frame_observer {
+            observer.frame(now);
         }
         self.publish_split();
         self.services.schedule_trace.event(
@@ -2907,8 +2909,7 @@ impl<B: Backend> Machine<B> {
                 .as_ref()
                 .map(|(keys, _)| keys.clone()),
         );
-        self.sys
-            .set_frame_observer(parent.sys.frame_observer.clone());
+        self.sys.inherit_frame_observer(&parent.sys);
     }
 
     pub fn set_frame_handoff(&mut self, required: bool) {

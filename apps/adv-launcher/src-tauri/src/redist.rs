@@ -927,7 +927,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn each_component_downloads_over_https_from_its_own_publisher() {
         let mfc = "https://aka.ms/vs/17/release/vc_redist.x86.exe";
@@ -970,7 +970,7 @@ mod tests {
         }
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn a_download_is_bounded_and_hashed() {
         let mut out = Vec::new();
@@ -982,7 +982,7 @@ mod tests {
         assert!(fetch(&b"abcd"[..], 3, &mut Vec::new()).is_err());
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn an_archive_is_only_read_from_a_regular_file() {
         let data = temp_dir("irregular");

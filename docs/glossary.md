@@ -15,6 +15,7 @@ These terms have one meaning across the docs, specs, code comments and reports. 
 | WoW64 | WoW64 | The Windows subsystem that runs a 32-bit process on 64-bit Windows, with its own system directory and registry view. Not a name for Hitode's 32-bit x86 support as a whole. |
 | LLP64 | LLP64 | The Win64 data model: `long` stays 32 bits, while pointers, handles and `SIZE_T` are 64 bits. Win32 uses 32 bits for all of them. |
 | text record | 文本记录 | A line the host font frontend drew, glyph bytes it wrote for the guest, or a host copy that moved drawn text, kept while a host consumer extracts text. It marks where a character becomes pixels or glyph bytes, or its pixels move. |
+| save repository | 存档仓库 | A persistent collection of device heads, revisions and content shared by devices that can connect at different times. |
 | save set | 存档集 | A game's isolated collection of tracked save files, registry keys and snapshot history, materialized onto its host paths only while active. |
 | network game | 网络存储游戏 | A game whose files stay on a server. Its folder holds sparse files, and the blocks the guest reads are cached in them up to a limit. |
 

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
+  import { displayWinPath } from "../lib/display-path";
   import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import ImportFooter from "../components/ImportFooter.svelte";
@@ -18,7 +20,7 @@
   <div class="col theme-panel">
     <header>
       <h1>{t("添加文件夹")}</h1>
-      <div class="mono" style="margin-top: 8px">{scan.root}</div>
+      <div class="mono" style="margin-top: 8px">{displayWinPath(scan.root)}</div>
     </header>
 
     <section class="opts">
@@ -43,7 +45,7 @@
         <h2 id="h-found" class="lbl">{t("找到")} {scan.list.length} {t("个")}</h2>
         <div style="flex: 1"></div>
         {#if scan.pickable.length > 0}
-          <button class="link" style="font-size: 13px" onclick={() => scan.toggleAll()}>{scan.allOn ? t("全不选") : t("全选")}</button>
+          <button class="link" onclick={() => scan.toggleAll()}>{scan.allOn ? t("全不选") : t("全选")}</button>
         {/if}
       </div>
       {#if scan.list.length === 0}
@@ -53,13 +55,17 @@
         {#each scan.list as g (g.id)}
           {@const locked = scanLocked(g)}
           {@const on = scan.isOn(g)}
+          {@const link = locked ? null : scan.activeLink(g)}
           <div class="row" transition:unfold class:on class:off={locked && !g.setup}>
             <label class="pick">
               <input type="checkbox" checked={on} disabled={locked} onchange={() => scan.toggle(g)} />
               <span class="box" aria-hidden="true"><Icon name="check" size={12} stroke={2.2} /></span>
               <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
                 <span lang={textLang(g.name)} class="ell" style="font-size: 14px">{g.name}</span>
-                <span class="mono ell" lang="ja">{g.path}</span>
+                <span class="mono ell" lang="ja">{displayWinPath(g.path)}</span>
+                {#if link}
+                  <span class="link-note ell">{link.title === g.name ? t("将关联已有游戏") : t("将关联已有游戏「{0}」", link.title)}</span>
+                {/if}
               </span>
             </label>
             <span class="exe">
@@ -70,7 +76,9 @@
               {/if}
             </span>
             {#if !locked}
-              <ImportMini options={SCAN_ENC_OPTIONS} value={scan.encOf(g)} label={t("{0} 的编码", g.name)} onpick={(v) => scan.setEnc(g, v)} />
+              {#if !device.windowsNative}
+                <ImportMini options={SCAN_ENC_OPTIONS} value={scan.encOf(g)} label={t("{0} 的编码", g.name)} onpick={(v) => scan.setEnc(g, v)} />
+              {/if}
             {/if}
             {#if g.setup}
               <span class="note" role="status">{t("暂不支持安装")}</span>
@@ -105,6 +113,10 @@
     font-size: 12px;
     color: var(--fg3);
     white-space: nowrap;
+  }
+  .link-note {
+    font-size: var(--text-caption);
+    color: var(--accent);
   }
   :global([data-panels="cards"]) .col {
     margin: 32px auto;
@@ -171,12 +183,12 @@
     transition: color var(--motion-base) ease;
     box-sizing: border-box;
     min-width: 40px;
-    height: 30px;
+    min-height: var(--action-height-sm);
     padding: 0 10px;
     display: grid;
     place-items: center;
-    border-radius: 7px;
-    font-size: 13px;
+    border-radius: var(--radius-control);
+    font-size: var(--text-body);
     color: var(--fg2);
     cursor: pointer;
     font-variant-numeric: tabular-nums;
@@ -195,6 +207,7 @@
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }
   .seg button:focus-visible,
+  .link { font-size: var(--text-body); }
   .link:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;

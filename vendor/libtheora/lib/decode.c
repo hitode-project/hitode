@@ -422,6 +422,7 @@ static int oc_dec_init(oc_dec_ctx *_dec,const th_info *_info,
   _dec->adv_slots=1;
   _dec->adv_refs=refs;
   _dec->adv_reserved=0;
+  _dec->adv_whole_empty=0;
   memset(_dec->adv_dc_qis,0,sizeof(_dec->adv_dc_qis));
   memset(_dec->adv_pp_data,0,sizeof(_dec->adv_pp_data));
   _dec->stripe_cb.ctx=NULL;
@@ -1266,7 +1267,8 @@ static int oc_dec_postprocess_init(oc_dec_ctx *_dec){
     }
     return 1;
   }
-  if(_dec->pp_frame_data==NULL){
+  /*A reference slot can still own its output after level 1 freed the variances.*/
+  if(_dec->pp_frame_data==NULL||_dec->variances==NULL){
     size_t frame_sz;
     size_t c_sz;
     int    c_w;
@@ -1279,7 +1281,7 @@ static int oc_dec_postprocess_init(oc_dec_ctx *_dec){
        them; this simplifies allocation state management, though it may waste
        memory on the few systems that don't overcommit pages.*/
     frame_sz+=c_sz<<1;
-    _dec->pp_frame_data=(unsigned char *)_ogg_malloc(
+    if(_dec->pp_frame_data==NULL)_dec->pp_frame_data=(unsigned char *)_ogg_malloc(
      frame_sz*sizeof(_dec->pp_frame_data[0]));
     if(_dec->variances==NULL)_dec->variances=(int *)_ogg_malloc(
      _dec->state.nfrags*sizeof(_dec->variances[0]));
@@ -2944,7 +2946,8 @@ int th_decode_packetin(th_dec_ctx *_dec,const ogg_packet *_op,
     oc_dec_init_dummy_frame(_dec,refi);
   }
   /*If this was an inter frame with no coded blocks...*/
-  if(_dec->state.ntotal_coded_fragis<=0){
+  if(_dec->state.ntotal_coded_fragis<=0
+   &&!(_dec->adv_whole_empty&&_op->bytes!=0)){
     /*Just update the granule position and return.*/
     _dec->state.granpos=(_dec->state.keyframe_num+_dec->state.granpos_bias<<
      _dec->state.info.keyframe_granule_shift)

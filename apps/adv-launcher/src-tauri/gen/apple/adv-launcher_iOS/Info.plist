@@ -34,10 +34,21 @@
 		<string>_hitode-sync._tcp</string>
 		<string>_smb._tcp</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>hitode-pair</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan a pairing QR code on another Hitode device to sync saves over your local network.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Verify your identity before revealing, copying or exporting saved API keys.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.</string>
+	<string>Use the local network for JIT through a local loopback VPN, game save sync, games on your own server and translation services you configure.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

@@ -98,6 +98,38 @@ fn version(size: u64, modified: smb2::pack::FileTime) -> Version {
 }
 
 impl Smb {
+    /// A repository is pinned to one configured share. DFS redirection and
+    /// replay on a new session would invalidate a conditional writer's lock.
+    pub(crate) fn for_repository(
+        address: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Self, Failure> {
+        let mut smb = Self::new(address, username, password)?;
+        smb.config.dfs_enabled = false;
+        Ok(smb)
+    }
+
+    /// Keep a repository operation on one session, including the comparison,
+    /// rename and handle close. Discard its session on an incomplete operation.
+    pub(crate) fn repository<T>(
+        &self,
+        share: &str,
+        work: impl AsyncFnOnce(&mut SmbClient, &mut Tree) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.runtime
+            .block_on(self.on_share(share, async |client, tree, _| {
+                if tree.is_dfs {
+                    return Err(Failure::Unsupported);
+                }
+                work(client, tree).await.map_err(Failure::Unreachable)
+            }))
+            .map_err(|e| match e {
+                Failure::Unreachable(message) => message,
+                other => String::from(other),
+            })
+    }
+
     pub fn new(address: &str, username: &str, password: &str) -> Result<Self, Failure> {
         // Shares are chosen later, so a pasted link gives its server only.
         let address = address.trim().trim_start_matches("smb://");

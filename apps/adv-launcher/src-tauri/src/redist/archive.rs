@@ -362,7 +362,7 @@ pub(super) mod tests {
         root
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn unpacks_long_names_folders_and_files_with_their_digests() {
         let root = folder("good");
@@ -393,7 +393,7 @@ pub(super) mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn members_that_only_describe_others_count_toward_the_limits() {
         let root = folder("meta");
@@ -436,7 +436,7 @@ pub(super) mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn folders_and_the_end_of_an_archive_hold_no_contents() {
         let root = folder("empty");
@@ -479,7 +479,7 @@ pub(super) mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    // spec: HOST-LIB-15
+    // spec: HOST-LIB-17
     #[test]
     fn refuses_unsafe_oversized_and_damaged_archives() {
         let root = folder("bad");

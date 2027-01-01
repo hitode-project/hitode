@@ -61,7 +61,7 @@ pub(crate) fn content_type(name: &str) -> Option<&'static str> {
     }
 }
 
-fn extension_for_mime(mime: &str) -> Option<&'static str> {
+pub(crate) fn extension_for_mime(mime: &str) -> Option<&'static str> {
     match mime {
         "image/jpeg" => Some("jpg"),
         "image/png" => Some("png"),

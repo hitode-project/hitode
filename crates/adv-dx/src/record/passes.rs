@@ -102,6 +102,13 @@ impl Plan {
             .draw_bounds
             .is_some_and(|r| r.clipped(clip).empty())
     }
+    pub fn draw_bounds(&self, n: usize) -> Option<adv_device::surface::Rect> {
+        self.effects[n].draw_bounds
+    }
+    /// Reorders live draws, whose dead-write marks and clear masks are equal.
+    pub fn reorder(&mut self, start: usize, order: &[usize]) {
+        super::planner::permute(&mut self.effects[start..start + order.len()], order);
+    }
     pub fn clear_mask(&self, n: usize) -> u8 {
         self.clear_masks.get(n).copied().unwrap_or(7)
     }

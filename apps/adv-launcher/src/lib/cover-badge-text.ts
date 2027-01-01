@@ -10,7 +10,7 @@ import type { Game } from "./types";
 /** What a badge says about `game`; null without anything to say. */
 export function badgeText(kind: BadgeKind, game: Game): string | null {
   switch (kind) {
-    case "source": return game.external ? t("外部") : t("本地");
+    case "source": return game.offline === "unlinked" ? null : game.external ? t("外部") : t("本地");
     case "lastPlayed": return game.lastPlayed === null ? null : lastPlayedLabel(game.lastPlayed, library.now);
     case "playTime": return game.playMinutes > 0 ? playTimeLabel(game.playMinutes) : null;
     case "favorite": return game.favorite ? t("收藏") : null;
@@ -25,7 +25,7 @@ export function storageIcon(external: boolean): IconName {
 
 /** The icon a badge shows instead of its text. */
 export function badgeIcon(kind: BadgeKind, game: Game): IconName | null {
-  if (kind === "source") return storageIcon(game.external);
+  if (kind === "source") return game.offline === "unlinked" ? null : storageIcon(game.external);
   return kind === "favorite" ? "star" : null;
 }
 

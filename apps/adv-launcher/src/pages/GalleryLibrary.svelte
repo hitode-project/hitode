@@ -42,11 +42,11 @@ import { library, type LibraryView } from "../lib/library.svelte";
   import { columnsFor } from "../lib/arrange";
   import { gridZoom } from "../lib/grid-zoom";
   import { adjacentCard } from "../lib/card-drag";
-  import type { Game, LibraryFilter } from "../lib/types";
+  import type { Game, LibraryFilter, PlayabilityFilter } from "../lib/types";
   import { motionMs, reduced } from "../lib/reduced-motion";
 
   let { view, filter }: { view: LibraryView; filter: LibraryFilter } = $props();
-  const inlineSearch = new MediaQuery("(min-width: 1280px)");
+  const inlineSearch = new MediaQuery("(min-width: 1480px)");
   const phone = $derived(device.phone);
   const collage = $derived(appearance.skin.layout === "collage");
   const desktop = new CardSize("cardWide", 96, 260);
@@ -88,6 +88,15 @@ import { library, type LibraryView } from "../lib/library.svelte";
     headerEl.classList.toggle("scrolled", value > 0.001);
   }
   const items = $derived(library.visible(filter, query, preview));
+  const playCounts = $derived(library.playabilityCounts(filter, query));
+  const playLabel = $derived(
+    prefs.libraryPlayability === "playable"
+      ? t("可玩 {0}", playCounts.playable)
+      : prefs.libraryPlayability === "unplayable"
+        ? t("不可玩 {0}", playCounts.unplayable)
+        : t("可玩 {0}/{1}", playCounts.playable, playCounts.all),
+  );
+  const unlinkedCount = $derived(library.games.reduce((count, g) => count + (g.offline === "unlinked" ? 1 : 0), 0));
   const selected = $derived(items.find((g) => g.id === view.selectedId));
   // A featured cover is a preview, not an implicit selection in the grid.
   const feature = $derived(!collage && !overview ? (selected ?? items.find((g) => g.id === lastGame.id) ?? items[0]) : undefined);
@@ -278,9 +287,71 @@ import { library, type LibraryView } from "../lib/library.svelte";
         {#if home || collapsible}
           <button class="tool" aria-label={t("搜索")} onclick={search}><Icon name="search" size={18} /></button>
         {/if}
+        {#if home}
+          {#if prefs.libraryPlayability !== "all"}
+            <label class="tool play-tool active" title={playLabel}>
+              <span class="play-icon">
+                <Icon name="filter" size={16} />
+                <span class="filter-dot" aria-hidden="true"></span>
+              </span>
+              <span class="sort">{playLabel}</span>
+              <span class="play-chev"><Icon name="chevron-down" /></span>
+              <select
+                value={prefs.libraryPlayability}
+                onchange={(e) => setPref("libraryPlayability", e.currentTarget.value as PlayabilityFilter)}
+                aria-label={t("可玩状态")}
+              >
+                <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
+                <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
+                <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
+              </select>
+            </label>
+          {/if}
+          {#if unlinkedCount > 0}
+            <button
+              class="tool"
+              aria-label={t("扫描文件夹并关联游戏…")}
+              title={t("关联 {0} 款", unlinkedCount)}
+              onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}
+            ><Icon name="folder" size={16} /></button>
+          {/if}
+        {/if}
         {#if !home}
           {#if collage}<StickerSize compact onsize={(value) => setPref("stickerScale", value)} />{/if}
-          <button class="tool" aria-label={t("排列")} title={t("排列")} onclick={() => (sorting = true)}>
+          <label class="tool play-tool" class:active={prefs.libraryPlayability !== "all"} title={playLabel}>
+            <span class="play-icon">
+              <Icon name="filter" size={16} />
+              {#if prefs.libraryPlayability !== "all"}<span class="filter-dot" aria-hidden="true"></span>{/if}
+            </span>
+            <span class="sort">{playLabel}</span>
+            <span class="play-chev"><Icon name="chevron-down" /></span>
+            <select
+              value={prefs.libraryPlayability}
+              onchange={(e) => setPref("libraryPlayability", e.currentTarget.value as PlayabilityFilter)}
+              aria-label={t("可玩状态")}
+            >
+              <option value="all">{t("全部状态（{0}）", playCounts.all)}</option>
+              <option value="playable">{t("可玩（{0}）", playCounts.playable)}</option>
+              <option value="unplayable">{t("不可玩（{0}）", playCounts.unplayable)}</option>
+            </select>
+          </label>
+          <button
+            class="tool refresh-tool"
+            class:spinning={library.refreshing}
+            disabled={library.refreshing}
+            aria-label={t("刷新可玩状态")}
+            title={t("刷新可玩状态")}
+            onclick={() => void library.refreshAvailability()}
+          ><Icon name="refresh" size={16} /></button>
+          {#if unlinkedCount > 0}
+            <button
+              class="tool"
+              aria-label={t("扫描文件夹并关联游戏…")}
+              title={t("关联 {0} 款", unlinkedCount)}
+              onclick={() => nav.go({ name: "save-sync" }, { matchUnlinked: true })}
+            ><Icon name="folder" size={16} /></button>
+          {/if}
+          <button class="tool arrange-tool" aria-label={t("排列")} title={t("排列")} onclick={() => (sorting = true)}>
             <span class="sort"
               >{t(
                 { recent: "最近游玩", custom: "自定义", title: "标题", brand: "品牌", year: "发行年份" }[
@@ -288,6 +359,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
                 ],
               )}</span
             ><Icon name="chevron-down" />
+            {#if prefs.libraryPlayability !== "all"}<span class="arrange-dot" aria-hidden="true"></span>{/if}
           </button>
           {#if collage}
             <button
@@ -310,7 +382,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
           >
           <button
             class="tool settings-tool"
-            aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+            aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档与同步")})` : t("设置")}
             title={cloudSync.attentionTone === "danger" ? t("凭据异常") : cloudSync.attentionTone === "warn" ? t("待上传") : undefined}
             onclick={() => nav.go({ name: "settings" })}
           >
@@ -609,6 +681,17 @@ import { library, type LibraryView } from "../lib/library.svelte";
   .settings-tool .sync-dot.danger {
     background: var(--danger);
   }
+  .arrange-tool .arrange-dot {
+    display: none;
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    pointer-events: none;
+  }
   .tool:hover,
   .tool[aria-pressed="true"] {
     box-shadow: 0 0 0 2px var(--accent-fill);
@@ -690,6 +773,53 @@ import { library, type LibraryView } from "../lib/library.svelte";
     padding: calc(var(--head-size, 78px) + 20px) var(--edge) calc(var(--safe-bottom) + 40px);
     scroll-padding-top: calc(var(--head-size, 78px) + 20px);
     --cover-radius: 16px;
+  }
+  .tool.play-tool {
+    width: auto;
+    padding: 0 12px;
+    gap: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tool.play-tool.active {
+    color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+  }
+  .play-tool .play-icon {
+    position: relative;
+    display: none;
+    place-items: center;
+  }
+  .play-tool .filter-dot {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .play-tool .play-chev {
+    display: inline-flex;
+    align-items: center;
+  }
+  .play-tool select {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .play-tool:has(select:focus-visible) {
+    outline: 3px solid var(--accent);
+  }
+  .refresh-tool:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .refresh-tool.spinning :global(svg) {
+    animation: gal-spin 0.75s linear infinite;
+  }
+  @keyframes gal-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .refresh-tool.spinning :global(svg) { animation: none; }
   }
   .collage {
     background: linear-gradient(180deg, var(--sky-top), var(--sky-bottom, var(--sky-top)));
@@ -917,7 +1047,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
     width: 100%;
     z-index: 1;
   }
-  @media (max-width: 1279px) {
+  @media (max-width: 1479px) {
     .collage .commands {
       display: flex;
       align-items: center;
@@ -947,9 +1077,28 @@ import { library, type LibraryView } from "../lib/library.svelte";
       }
     }
   }
+  @media (max-width: 1220px) {
+    .collage .play-tool .sort,
+    .collage .play-tool .play-chev {
+      display: none;
+    }
+    .collage .play-tool .play-icon {
+      display: grid;
+    }
+    .collage .tool.play-tool {
+      width: var(--tool-height);
+      padding: 0;
+    }
+  }
   @media (max-width: 1020px) {
     .sort {
       display: none;
+    }
+    .play-tool .play-chev {
+      display: none;
+    }
+    .play-tool .play-icon {
+      display: grid;
     }
     .tool:has(.sort) {
       width: var(--tool-height);
@@ -1011,6 +1160,13 @@ import { library, type LibraryView } from "../lib/library.svelte";
       flex-wrap: wrap;
       gap: 4px;
       --tool-height: clamp(36px, calc((100vw - 60px) / 7), 44px);
+    }
+    .collage .play-tool,
+    .collage .refresh-tool {
+      display: none;
+    }
+    .collage .arrange-tool .arrange-dot {
+      display: block;
     }
     .collage header {
       padding-bottom: 10px;

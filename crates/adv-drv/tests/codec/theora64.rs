@@ -49,8 +49,10 @@ fn packet_preserves_guest_planes_and_granule_above_four_gib() {
         m.write(offset + 8, &sizes.to_le_bytes()).unwrap();
         m.write(offset + 16, &matrices.to_le_bytes()).unwrap();
     }
-    let setup = super::super::theora::read_setup(d, setup, 8, |at, n| Ok(read(&m, at, n).unwrap()))
-        .unwrap();
+    let setup = super::super::theora::read_setup(d, setup, 8, None, Default::default(), |at, n| {
+        Ok(read(&m, at, n).unwrap())
+    })
+    .unwrap();
     let decoder = Decoder::with_run_ahead(&setup).unwrap();
     let (info, bias) = decoder.initialized_info();
     m.write(d, &info).unwrap();

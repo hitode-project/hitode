@@ -177,6 +177,7 @@ export const saveContract = {
     ResolvedPickedLocation: fields<ResolvedPickedLocation>()(["anchor", "kind", "path"]),
     SaveProfileView: fields<SaveProfileView>()([
       "candidates",
+      "discovery",
       "gameId",
       "ignored",
       "locations",
@@ -208,7 +209,7 @@ export const saveContract = {
       "updatedAt",
     ]),
     SaveSetsOverview: fields<SaveSetsOverview>()(["games", "orphans", "pendingTxCount", "totalBytes"]),
-    TrackedCandidate: fields<TrackedCandidate>()(["anchor", "kind", "lastSeenAt", "path", "reason"]),
+    TrackedCandidate: fields<TrackedCandidate>()(["anchor", "existingBytes", "existingFiles", "existingTruncated", "kind", "lastSeenAt", "path", "reason", "resolvedPath"]),
     TrackedRegistryKey: fields<TrackedRegistryKey>()([
       "enabled",
       "lastSeenAt",
@@ -222,10 +223,12 @@ export const saveContract = {
     Anchor: values<Anchor>()(["driveCRoot", "gameDir", "programData", "programFiles", "userProfile"]),
     CandidateReason: values<CandidateReason>()([
       "auxProgram",
+      "gameWrite",
       "largeDirectory",
       "largeFile",
       "nonSaveDirectory",
       "overflowedDirectory",
+      "sessionChange",
       "staticProbe",
     ]),
     ImportMode: values<ImportMode>()(["merge", "replace"]),

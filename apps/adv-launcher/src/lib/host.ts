@@ -1,3 +1,4 @@
+import { globalLocaleEmulator } from "./windows-tools";
 import { playback } from "./playback";
 import { gameFilter } from "./upscaling.svelte";
 import { call } from "./bridge";
@@ -36,7 +37,7 @@ export interface LibraryGame {
   id: string; title: string; folder: string; exe: string; codepage: Codepage;
   addedAt: number; lastPlayed: number | null; playSeconds: number;
   favorite: boolean; nsfw: boolean; sessions: PlaySession[];
-  offline: "disk" | "missing" | null;
+  offline: "disk" | "missing" | "unlinked" | null;
   /** Sent with the list and with replies that can change the folder; false elsewhere. */
   external: boolean;
   daily: Record<string, number>; lastRun: LastRun | null;
@@ -62,6 +63,7 @@ export interface ExeCandidate {
 export interface FolderInspection {
   folder: string; title: string; exes: ExeCandidate[];
   suggested: number | null; inLibrary: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null; linkGameExe?: string | null;
   registryFiles?: string[];
 }
 export interface RegistryImportResult {
@@ -70,6 +72,7 @@ export interface RegistryImportResult {
 export interface ScanFound {
   folder: string; relative: string; depth: number; title: string;
   exe: ExeCandidate | null; exes: ExeCandidate[]; setup: boolean; inLibrary: string | null;
+  linkGameId?: string | null; linkGameTitle?: string | null; linkGameExe?: string | null;
 }
 export interface GamePatch {
   title?: string; codepage?: Codepage; favorite?: boolean; nsfw?: boolean;
@@ -86,6 +89,11 @@ export interface RunSummary {
   perf: import("./report").ReportPerf | null;
   /** Missing in summaries saved before API gaps were recorded. */
   api_gaps?: import("./report").ReportApiGaps | null;
+}
+export interface NativeFinished {
+  gameId: string;
+  exitCode: number;
+  summary: null;
 }
 export type GameFinished =
   | { gameId: string; exitCode: number; summary: RunSummary; registry?: RegistryImportResult; missingFonts?: string[] }
@@ -107,8 +115,14 @@ export function libraryInspect(folder: string): Promise<FolderInspection | null>
 export function libraryScan(root: string, depth: number): Promise<ScanFound[]> {
   return call("library_scan", { root, depth }, []);
 }
-export function libraryAdd(folder: string, exe: string, codepage: Codepage, title: string): Promise<LibraryGame | null> {
-  return call("library_add", { folder, exe, codepage, title }, null);
+export function libraryAdd(
+  folder: string,
+  exe: string,
+  codepage: Codepage,
+  title: string,
+  linkGameId?: string | null,
+): Promise<LibraryGame | null> {
+  return call("library_add", { folder, exe, codepage, title, ...(linkGameId !== undefined ? { linkGameId } : {}) }, null);
 }
 export function libraryInspectDisc(path: string): Promise<DiscInspection | null> {
   return call("library_inspect_disc", { path }, null);
@@ -149,6 +163,19 @@ export function libraryDeleteRecord(id: string): Promise<void> {
 export function scriptInput(line: string): Promise<void> {
   return call("script_input", { line }, undefined);
 }
+export async function startNativeGame(id: string, main: string, exe?: string): Promise<void> {
+  const setup = loadGameSetup(id, 932);
+  const file = exe ?? main;
+  const options = setup.nativeLaunch?.[file];
+  return call("start_game", {
+    id, exe,
+    launchArguments: setup.launchArguments?.[file],
+    workingDirectory: options?.workingDirectory || undefined,
+    localeEmulator: options?.localeEmulator || (options?.useGlobalLocale ? await globalLocaleEmulator() : undefined),
+    localeProfile: options?.localeProfile || undefined,
+  }, undefined);
+}
+
 export function startGame(id: string, exe?: string): Promise<void> {
   const launchArguments = exe ? undefined : loadGameSetup(id, 932).launchArguments;
   return call("start_game", { id, filter: gameFilter(id), playback: { ...playback(id, exe), launchArguments } }, undefined);

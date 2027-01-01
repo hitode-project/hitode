@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
   import { onMount } from "svelte";
   import { cloudSync, lanSync } from "../lib/save-sync.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -15,15 +16,13 @@
       .catch(console.error);
   });
 
+  const offer = $derived(!device.windowsNative && lanSync.enabled && lanSync.computers.find(peer =>
+    lanSync.isOnline(peer.deviceId) && lanSync.presence[peer.deviceId]?.offered && !lanSync.dismissedOffers[peer.deviceId]));
+
   const dotTone = $derived.by((): "none" | "ok" | "warn" | "danger" | "muted" => {
     if (cloudSync.enabled) {
-      if (
-        cloudSync.health === "auth_error" ||
-        cloudSync.pending.some((p) => p.reason === "auth" || p.reason === "conflict")
-      ) {
-        return "danger";
-      }
-      if (cloudSync.pending.length > 0) return "warn";
+      if (cloudSync.health === "paused") return "muted";
+      if (cloudSync.attentionTone !== "none") return cloudSync.attentionTone;
       if (cloudSync.health === "connected") return "ok";
       if (cloudSync.health === "offline") return "muted";
     }
@@ -42,19 +41,14 @@
       }
     }
     if (cloudSync.enabled && cloudSync.backendLabel) {
-      if (cloudSync.health === "auth_error") {
-        parts.push(`${cloudSync.backendLabel} ${t("凭据异常")}`);
-      } else if (cloudSync.pending.some((p) => p.reason === "conflict")) {
-        parts.push(cloudSync.backendLabel);
-        parts.push(t("处理"));
-      } else if (cloudSync.pending.length > 0) {
-        parts.push(cloudSync.backendLabel);
-        parts.push(t("{0} 项待上传", cloudSync.pending.length));
-      } else if (cloudSync.health === "offline") {
-        parts.push(`${cloudSync.backendLabel} ${t("离线")}`);
-      } else {
-        parts.push(cloudSync.backendLabel);
-      }
+      const count = cloudSync.repositories.length + 1;
+      parts.push(count > 1 ? t("{0} 个同步位置", count) : cloudSync.backendLabel);
+      if (cloudSync.health === "paused") parts.push(t("已暂停"));
+      else if (cloudSync.health === "auth_error") parts.push(t("凭据异常"));
+      else if (cloudSync.health === "degraded") parts.push(t("部分同步位置离线"));
+      else if (cloudSync.health === "offline") parts.push(t("离线"));
+      if (cloudSync.pending.some((p) => p.reason === "conflict")) parts.push(t("有同步冲突"));
+      else if (cloudSync.pending.length > 0) parts.push(t("{0} 项待上传", cloudSync.pending.length));
     }
     if (parts.length > 0) return parts.join(" · ");
     if (!lanSync.enabled && !cloudSync.enabled) return t("已关闭");
@@ -64,7 +58,7 @@
 
 <div class="row">
   <span class="t">
-    <span>{t("存档同步")}</span>
+    <span>{t("存档与同步")}</span>
   </span>
   {#if summary}
     <span class="meta">
@@ -74,12 +68,36 @@
       <span>{summary}</span>
     </span>
   {/if}
-  <button class="quiet" aria-label={t("存档同步")} onclick={() => nav.go({ name: "save-sync" })}>
+  <button class="quiet" aria-label={t("存档与同步")} onclick={() => nav.go({ name: "save-sync" })}>
     {t("打开")}
   </button>
 </div>
 
+{#each lanSync.cloudOffers as peer (peer.deviceId)}
+  <div class="row offer">
+    <span class="t" role="status">{t("「{0}」发来了云同步配置和密钥", peer.deviceName)}</span>
+    <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { cloudOffer: peer.deviceId })}>
+      {t("查看并接收…")}
+    </button>
+  </div>
+{/each}
+
+{#if offer}
+  {@const peer = offer}
+  <div class="row offer">
+    <span class="t" role="status">{t("来自 {0} 的游戏等待接收", peer.deviceName)}</span>
+    <button class="quiet" onclick={() => {
+      lanSync.dismissedOffers[peer.deviceId] = true;
+      nav.go({ name: "network" }, { receivePeer: peer.deviceId });
+    }}>{t("查看")}</button>
+    <button class="quiet" onclick={() => (lanSync.dismissedOffers[peer.deviceId] = true)}>{t("隐藏")}</button>
+  </div>
+{/if}
+
 <style>
+  .offer .t { font-size: var(--text-body); overflow-wrap: anywhere; }
+  .offer .quiet { min-height: var(--action-height-lg); }
+  .offer button:first-of-type { color: var(--accent); }
   .row {
     min-height: var(--row-height);
     display: flex;
@@ -116,12 +134,16 @@
   .dot.muted { background: var(--fg3); opacity: 0.55; }
   .quiet {
     box-sizing: border-box;
-    height: var(--action-height);
-    padding: 0 var(--action-padding);
-    display: flex;
+    min-height: var(--action-height);
+    height: auto;
+    padding: 5px var(--action-padding);
+    display: inline-flex;
     align-items: center;
+    justify-content: center;
     border-radius: var(--radius-pill);
     font-size: var(--action-size);
-    white-space: nowrap;
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
   }
 </style>

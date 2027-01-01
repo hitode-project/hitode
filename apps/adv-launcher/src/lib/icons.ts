@@ -9,6 +9,7 @@ export const icons = {
   unlock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0M8 10v1"/>',
   corner: '<path d="M12 12L4.5 4.5M4.5 10V4.5H10"/>',
   refresh: '<path d="M13.5 6a5.7 5.7 0 1 0 0 4M13.5 2.5V6H10"/>',
+  filter: '<path d="M2.2 3.2h11.6L9.5 8.2v4l-3 1.4V8.2z"/>',
   resize: '<path d="M3 13 13 3M9 13l4-4"/>',
   camera: '<path d="M2 5.2h2.7l1.2-1.7h4.2l1.2 1.7H14v7.3H2z"/><circle cx="8" cy="8.8" r="2.3"/>',
   image: '<rect x="2" y="2.8" width="12" height="10.4" rx="1.6"/><circle cx="5.6" cy="6.2" r="1.1"/><path d="M2.6 11.4l3.3-3.2 2.4 2.3 1.7-1.7 3.4 3"/>',

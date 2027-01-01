@@ -5,6 +5,8 @@ mod device;
 mod extension;
 #[cfg(any(target_os = "ios", test))]
 mod gdb;
+#[cfg(any(target_os = "ios", test))]
+mod wireguard;
 
 /// The error followed by its causes. idevice's messages leave the cause out:
 /// every transport failure reads only "device socket io failed".
