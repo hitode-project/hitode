@@ -375,14 +375,29 @@ impl Lower<'_> {
         }
         if matches!(op, M::Movsx | M::Movsxd) && bits >= 32 {
             let dst = abi::pinned(gpr(i.op0_register()).index);
-            let (src, lsb, from) = if i.op1_kind() == K::Memory {
-                self.source(i, 1, r(1));
-                (r(1), 0, i.memory_size().size() as u32 * 8)
+            if i.op1_kind() == K::Memory {
+                let bytes = i.memory_size().size() as u32;
+                self.operand(i);
+                if bytes * 8 == bits {
+                    self.memory(dst, bytes, false, self.proven(i, bytes));
+                } else {
+                    self.transfer(
+                        a::ldr_signed(size, bytes, dst, PTR),
+                        bytes,
+                        false,
+                        self.proven(i, bytes),
+                    );
+                }
             } else {
                 let src = gpr(i.op1_register());
-                (abi::pinned(src.index), src.shift, src.bits)
-            };
-            self.a.emit(a::sbfx(size, dst, src, lsb, from));
+                self.a.emit(a::sbfx(
+                    size,
+                    dst,
+                    abi::pinned(src.index),
+                    src.shift,
+                    src.bits,
+                ));
+            }
             return;
         }
         if matches!(op, M::Movzx | M::Movsx | M::Movsxd) {

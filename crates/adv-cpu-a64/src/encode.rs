@@ -516,6 +516,19 @@ pub const fn ldr(size: Size, rt: Reg, rn: Reg, offset: u32) -> u32 {
     }
 }
 
+/// Sign-extending load of a byte, halfword or word.
+pub const fn ldr_signed(size: Size, bytes: u32, rt: Reg, rn: Reg) -> u32 {
+    let base = match (size, bytes) {
+        (Size::W, 1) => 0x39c0_0000,
+        (Size::W, 2) => 0x79c0_0000,
+        (Size::X, 1) => 0x3980_0000,
+        (Size::X, 2) => 0x7980_0000,
+        (Size::X, 4) => 0xb980_0000,
+        _ => panic!("invalid signed load width"),
+    };
+    base | rn.number() << 5 | rt.number()
+}
+
 /// `str rt, [rn, #offset]`; `rn` 31 is SP.
 pub const fn str(size: Size, rt: Reg, rn: Reg, offset: u32) -> u32 {
     match size {
