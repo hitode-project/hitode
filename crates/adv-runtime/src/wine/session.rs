@@ -771,6 +771,17 @@ impl Progress for Shared {
     ) -> Option<Result<adv_nt::memory::amd64::BasicInformation64, u32>> {
         self.driver.borrow_mut().peers.query(pid, address)
     }
+    fn change_memory(
+        &mut self,
+        pid: u32,
+        change: &mut adv_nt::server::MemoryChange<'_>,
+    ) -> Result<(), u32> {
+        let mut driver = self.driver.borrow_mut();
+        let Some(family::Task::Native(s)) = driver.peers.process(pid) else {
+            return Err(adv_nt::status::NOT_SUPPORTED);
+        };
+        change(&mut s.process, &mut s.machine.vm)
+    }
     fn interrupt_pending(&self) -> bool {
         !self.driver.borrow().signals.is_empty()
     }

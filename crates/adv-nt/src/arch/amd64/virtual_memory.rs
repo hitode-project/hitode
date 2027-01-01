@@ -70,6 +70,51 @@ pub(super) fn remote(
     a: &Args,
 ) -> Result<(), Error> {
     match name {
+        "NtAllocateVirtualMemory" | "NtProtectVirtualMemory" => {
+            const PROCESS_VM_OPERATION: u32 = 0x0008;
+            let allocate = name == "NtAllocateVirtualMemory";
+            let size_ptr = if allocate { a[3] } else { a[2] };
+            let base = in_out(mem, a[1])?;
+            let size = in_out(mem, size_ptr)?;
+            if !allocate {
+                output(mem, a[4], 4)?;
+            }
+            let info = env.request(&mut crate::protocol::GetObjectInfoRequest {
+                handle: a[0] as u32,
+                ..Default::default()
+            })?;
+            status::check(info.header.error)?;
+            if info.access & PROCESS_VM_OPERATION == 0 {
+                return Err(0xc000_0022.into());
+            }
+            env.ext
+                .get_mut::<server::Link>()
+                .progress
+                .change_memory(target, &mut |peer, vm| {
+                    let (range, old) = if allocate {
+                        let range = peer.nt_allocate_virtual_memory(
+                            vm,
+                            base,
+                            size,
+                            a[2],
+                            a[4] as u32,
+                            a[5] as u32,
+                        )?;
+                        (range, None)
+                    } else {
+                        let (range, old) =
+                            peer.nt_protect_virtual_memory(vm, base, size, a[3] as u32)?;
+                        (range, Some(old))
+                    };
+                    process.write_guest(mem, a[1], &range.start.to_le_bytes())?;
+                    process.write_guest(mem, size_ptr, &(range.end - range.start).to_le_bytes())?;
+                    if let Some(old) = old {
+                        process.write_guest(mem, a[4], &old.to_le_bytes())?;
+                    }
+                    Ok(())
+                })?;
+            return Ok(());
+        }
         "NtQueryVirtualMemory" => {
             let [_, addr, class, buffer, length, returned, ..] = *a;
             if class as u32 != 0 {

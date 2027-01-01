@@ -87,6 +87,10 @@ pub const MACHINE_I386: u16 = 0x014c;
 /// it decides that none is coming.
 const PATIENCE: u32 = 4;
 
+/// A synchronous VM operation on a parked AMD64 guest.
+pub type MemoryChange<'a> = dyn FnMut(&mut crate::process::amd64::Process64, &mut adv_machine::amd64::Vm64) -> Result<(), u32>
+    + 'a;
+
 /// Lets the server handle what its clients have sent so far, and the
 /// timeouts that have passed by `time`.
 pub trait Progress {
@@ -99,6 +103,9 @@ pub trait Progress {
         _address: u64,
     ) -> Option<Result<crate::memory::amd64::BasicInformation64, u32>> {
         None
+    }
+    fn change_memory(&mut self, _pid: u32, _change: &mut MemoryChange<'_>) -> Result<(), u32> {
+        Err(crate::status::NOT_SUPPORTED)
     }
     fn interrupt_pending(&self) -> bool {
         false
@@ -194,7 +201,11 @@ impl Thread {
     /// slots. Returns `true` when `self.wake` should be signaled for a normal wait.
     fn drain(&mut self) -> Result<bool, Error> {
         let mut signal_wake = false;
-        while let Some(wake_up) = self.channel.wake_up()? {
+        // kill_thread closes the writer immediately after its final wake.
+        // Leave that wake available even if deliver drains before poll_wake.
+        while self.pending.is_none_or(|wake| wake.cookie != 0)
+            && let Some(wake_up) = self.channel.wake_up()?
+        {
             if wake_up.cookie == 0 {
                 if self.suspend_waiting {
                     self.suspend_pending = Some(wake_up);
@@ -1614,7 +1625,9 @@ mod wake_tests {
 
         // Case 3: kill wake-up (cookie 0) reaches both active wait slots.
         write_wake(wait_w.as_raw_fd(), 0, 7);
+        drop(wait_w);
         assert!(thread.drain().unwrap());
+        assert!(!thread.drain().unwrap());
         assert_eq!(thread.suspend_pending.take().unwrap().cookie, 0);
         let kill = thread.pending.take().unwrap();
         assert_eq!((kill.cookie, kill.signaled), (0, 7));

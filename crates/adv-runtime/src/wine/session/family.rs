@@ -399,13 +399,9 @@ impl Peers {
         }
     }
 
-    pub(super) fn query(
-        &mut self,
-        pid: u32,
-        address: u64,
-    ) -> Option<Result<adv_nt::memory::amd64::BasicInformation64, u32>> {
+    pub(super) fn process(&mut self, pid: u32) -> Option<Task<'_>> {
         let parked = self.parked()?;
-        let mut target = parked
+        parked
             .root
             .iter_mut()
             .map(|(_, root)| root.reborrow())
@@ -413,15 +409,22 @@ impl Peers {
             .find(|task| match task {
                 Task::I386(m) => m.sys.pid == pid,
                 Task::Native(s) => s.process.pid == pid,
-            })?;
-        Some(match &mut target {
+            })
+    }
+
+    pub(super) fn query(
+        &mut self,
+        pid: u32,
+        address: u64,
+    ) -> Option<Result<adv_nt::memory::amd64::BasicInformation64, u32>> {
+        Some(match self.process(pid)? {
             Task::I386(m) => adv_nt::memory::basic_information64(&mut service_env(m, 0), address),
             Task::Native(s) => s.process.nt_query_virtual_memory(&s.machine.vm, address),
         })
     }
 }
 
-enum Task<'a> {
+pub(super) enum Task<'a> {
     I386(&'a mut Machine<Cpu>),
     Native(&'a mut Session64),
 }
