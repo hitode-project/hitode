@@ -142,10 +142,11 @@ fn shared(
     args: &[u64],
 ) -> Result<ServiceOutcome, Error> {
     let call = super::TABLE[number].ok_or(status::NOT_IMPLEMENTED)?;
-    let body = call.direct.ok_or_else(|| {
-        Error::Unsupported(format!("unsupported AMD64 syscall {}", SYSCALLS[number].0))
-    })?;
-    let io = status_block(SYSCALLS[number].0).map(|index| args[index]);
+    let name = SYSCALLS[number].0;
+    let body = call
+        .direct
+        .ok_or_else(|| Error::Unsupported(format!("unsupported AMD64 syscall {name}")))?;
+    let io = status_block(name).map(|index| args[index]);
     if let Some(io) = io {
         // The server may finish the request before anything is written here.
         vm.memory
@@ -153,7 +154,10 @@ fn shared(
             .map_err(|_| status::ACCESS_VIOLATION)?;
     }
     let outcome = env.run(process, vm, |env| body(env, args));
+    // A directory notification notes its own request, whose status block
+    // other requests may share.
     if let Some(io) = io
+        && name != "NtNotifyChangeDirectoryFile"
         && matches!(
             outcome,
             ServiceOutcome::Block { .. } | ServiceOutcome::Return(status::PENDING)
@@ -170,6 +174,7 @@ fn status_block(name: &str) -> Option<usize> {
         "NtFlushBuffersFile"
         | "NtCancelIoFile"
         | "NtUnlockFile"
+        | "NtQueryEaFile"
         | "NtQueryInformationFile"
         | "NtQueryVolumeInformationFile"
         | "NtSetInformationFile" => 1,

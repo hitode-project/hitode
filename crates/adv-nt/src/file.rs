@@ -295,6 +295,7 @@ pub fn create<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         sharing,
         disposition,
         options,
+        creates: true,
     };
     status::finish(open.run(env))
 }
@@ -314,6 +315,7 @@ pub fn open<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         sharing,
         disposition: FILE_OPEN,
         options,
+        creates: false,
     };
     status::finish(open.run(env))
 }
@@ -418,6 +420,8 @@ struct Open {
     sharing: u32,
     disposition: u32,
     options: u32,
+    /// The call may create the file, so it takes a security descriptor.
+    creates: bool,
 }
 
 impl Open {
@@ -438,7 +442,11 @@ impl Open {
 
     /// Opens the file and returns the Information value.
     fn open(&self, env: &mut impl Host) -> Result<u32, Error> {
-        let mut attributes = Attributes::read_open(env, self.attributes)?;
+        let mut attributes = if self.creates {
+            Attributes::read(env, self.attributes)?
+        } else {
+            Attributes::read_open(env, self.attributes)?
+        };
         let name = attributes
             .name
             .as_deref()

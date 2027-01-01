@@ -30,7 +30,8 @@ pub(crate) struct View {
     pub pages: BTreeMap<u64, u32>,
     pub private: BTreeSet<u64>,
     /// The guest pages are the file's own pages. They need no `files`: every
-    /// other view, process and descriptor sees a store as it happens.
+    /// other view, process and descriptor sees a store as it happens. Only
+    /// code already translated from them needs [`Process64::execute`]'s refresh.
     pub live: Option<Live>,
 }
 
@@ -526,10 +527,14 @@ impl Process64 {
 
     /// Retry a store to an aliased page for one instruction with its guest
     /// permissions restored. Publish it before the next instruction can read.
-    /// Refresh anonymous shared sections after another owner has run. Local
-    /// stores are already published through store() and propagate().
+    /// Refresh anonymous shared sections, and code that runs from live views,
+    /// after another owner has run. Local stores are already published
+    /// through store() and propagate().
     pub fn execute(&mut self, m: &mut Machine64, refresh_shared: bool) -> Result<Stop64, Status> {
         use adv_cpu::backend::SharedReadView;
+        if refresh_shared {
+            m.vm.memory.refresh_shared_code();
+        }
         // A new alias or writable page requires a map, commit or protection
         // change. External writers still require a refresh on an owner switch.
         let key = (m.vm.memory.id(), m.vm.memory.mapping_generation());

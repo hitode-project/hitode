@@ -121,6 +121,7 @@ fn native_services() {
         ext: &mut ext,
     };
     native_io(&root, &mut env, first.pid);
+    native_files(&root, &mut env, first.pid);
     let mut invoke = |m: &mut Machine64, name: &str| {
         let number = crate::syscalls::SYSCALLS
             .iter()
@@ -591,6 +592,196 @@ fn native_io(root: &std::path::Path, env: &mut crate::dispatch::amd64::NtCtx<'_>
         assert_eq!(iosb[8..], expected);
     }
     close(env, event).unwrap();
+}
+
+/// System calls of an AMD64 process, whose memory holds their operands.
+struct Calls<'a, 'b> {
+    env: &'a mut crate::dispatch::amd64::NtCtx<'b>,
+    m: adv_machine::amd64::Machine64,
+    process: crate::process::amd64::Process64,
+    thread: crate::process::amd64::Thread64,
+}
+
+impl Calls<'_, '_> {
+    fn call(&mut self, name: &str, args: &[u64]) -> u32 {
+        use crate::dispatch::amd64::{Action, syscall};
+        let number = crate::syscalls::SYSCALLS
+            .iter()
+            .position(|&(n, _)| n == name)
+            .unwrap();
+        for (&register, &value) in [10, 2, 8, 9].iter().zip(args) {
+            self.m.state.regs[register] = value;
+        }
+        let stack = self.m.state.regs[adv_machine::amd64::RSP] + 40;
+        self.words(stack, args.get(4..).unwrap_or_default());
+        let (m, process) = (&mut self.m, &mut self.process);
+        let action = syscall(m, process, &mut self.thread, number as u32, self.env);
+        let action = action.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(matches!(action, Action::Resume), "{name}");
+        self.m.state.regs[0] as u32
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) {
+        self.m.vm.memory.write(at, bytes).unwrap();
+    }
+
+    fn words(&mut self, at: u64, words: &[u64]) {
+        for (at, word) in (at..).step_by(8).zip(words) {
+            self.write(at, &word.to_le_bytes());
+        }
+    }
+
+    fn read(&self, at: u64) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        self.m.vm.memory.read(at, &mut bytes).unwrap();
+        bytes
+    }
+
+    /// The system APC that ends the directory notification `user`.
+    fn notified(&mut self, user: u64, io: u64) -> u32 {
+        let mut done = [0; 64];
+        done[..4].copy_from_slice(&2u32.to_le_bytes());
+        done[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        done[8..16].copy_from_slice(&user.to_le_bytes());
+        done[16..24].copy_from_slice(&io.to_le_bytes());
+        let result = self
+            .env
+            .within(&mut self.process, &mut self.m.vm, |env| {
+                crate::file::complete_async(env, &done)
+            })
+            .unwrap();
+        u32::from_le_bytes(result[4..8].try_into().unwrap())
+    }
+}
+
+// spec: NT-SEC-2, NT-FILE-1, WINE-SYS-20
+fn native_files(root: &std::path::Path, env: &mut crate::dispatch::amd64::NtCtx<'_>, pid: u32) {
+    use crate::status;
+    use std::os::unix::fs::PermissionsExt;
+    const UNTOUCHED: [u8; 32] = [0xcc; 32];
+    const CANCELLED: u32 = 0xc000_0120;
+
+    let (m, process, thread) = crate::process::amd64::tests::syscall_fixture(pid);
+    let stack = m.state.regs[adv_machine::amd64::RSP];
+    let c = &mut Calls {
+        env,
+        m,
+        process,
+        thread,
+    };
+    let (handle, io, attributes, string) = (stack + 256, stack + 272, stack + 320, stack + 384);
+    let (descriptor, acl, text) = (stack + 448, stack + 512, stack + 1024);
+
+    c.env.ext.insert(crate::file::Files {
+        dosdevices: root.join("prefix/dosdevices"),
+    });
+
+    // Everyone may read: a DACL with one ACE for S-1-1-0.
+    let mut list = vec![2, 0, 28, 0, 1, 0, 0, 0, 0, 0, 20, 0];
+    list.extend(0x12_0089u32.to_le_bytes());
+    list.extend([1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    c.write(acl, &list);
+    c.words(descriptor, &[1 | 4 << 16, 0, 0, 0, acl]);
+    let name = |c: &mut Calls<'_, '_>, path: &std::path::Path, security: u64| {
+        let path = path.to_str().unwrap().replace('/', "\\");
+        let name: Vec<u8> = format!(r"\??\unix{path}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        c.write(text, &name);
+        let length = name.len() as u64;
+        c.words(string, &[length | length << 16, text]);
+        c.words(attributes, &[48, 0, string, 0x40, security, 0]);
+    };
+    // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_CREATE,
+    // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+    let create = [
+        handle,
+        0xc010_0000,
+        attributes,
+        io,
+        0,
+        0x80,
+        7,
+        2,
+        0x60,
+        0,
+        0,
+    ];
+    let (plain, secured, refused) = (root.join("plain"), root.join("secured"), root.join("bad"));
+    for (path, security, expected) in [
+        (&plain, 0, 0),
+        (&secured, descriptor, 0),
+        (&refused, 8, status::ACCESS_VIOLATION),
+    ] {
+        name(c, path, security);
+        assert_eq!(c.call("NtCreateFile", &create), expected, "{path:?}");
+        if expected == 0 {
+            close(c.env, c.read(handle)[0].into()).unwrap();
+        }
+    }
+    let writable = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o222 != 0;
+    assert!(writable(&plain));
+    assert!(!writable(&secured));
+    assert!(!refused.exists());
+    // Opening takes no descriptor.
+    name(c, &secured, 8);
+    let open = [handle, 0x8010_0000, attributes, io, 7, 0x60];
+    assert_eq!(c.call("NtOpenFile", &open), 0);
+
+    // An EA query checks its status block before it clears the buffer.
+    let file = u32::from_le_bytes(c.read(handle)[..4].try_into().unwrap());
+    let buffer = stack + 2048;
+    c.write(buffer, &UNTOUCHED);
+    let query = |io| [file.into(), io, buffer, 16, 0, 0, 0, 0, 0];
+    assert_eq!(c.call("NtQueryEaFile", &query(8)), status::ACCESS_VIOLATION);
+    assert_eq!(c.read(buffer), UNTOUCHED);
+    assert_eq!(c.call("NtQueryEaFile", &query(io)), 0xc000_0052);
+    assert_eq!(c.read(buffer)[..16], [0; 16]);
+    assert_eq!(c.read(buffer)[16..], UNTOUCHED[16..]);
+    close(c.env, file).unwrap();
+
+    // Two requests of one thread share a status block. When it ends, neither
+    // may write, in whatever order another thread runs their completions.
+    name(c, root, 0);
+    let open = [handle, 0x10_0001, attributes, io, 7, 1];
+    assert_eq!(c.call("NtOpenFile", &open), 0);
+    let directory = u32::from_le_bytes(c.read(handle)[..4].try_into().unwrap());
+    let buffers = [stack + 2048, stack + 2560];
+    let watch = |c: &mut Calls<'_, '_>, buffer| {
+        let args = [directory.into(), 0, 0, 0, io, buffer, 256, 1, 0];
+        assert_eq!(
+            c.call("NtNotifyChangeDirectoryFile", &args),
+            status::PENDING
+        );
+    };
+    // The requests have consecutive tokens above the user addresses.
+    let mut token = 1 << 63;
+    for swapped in [false, true] {
+        for at in [io, buffers[0], buffers[1]] {
+            c.write(at, &UNTOUCHED);
+        }
+        for buffer in buffers {
+            watch(c, buffer);
+        }
+        crate::file::abandon(c.env, 0);
+        // A later request on the same block belongs to a live thread.
+        watch(c, 0);
+        let mut ended = [token, token + 1];
+        if swapped {
+            ended.reverse();
+        }
+        for user in ended {
+            assert_eq!(c.notified(user, io), CANCELLED);
+            for at in [io, buffers[0], buffers[1]] {
+                assert_eq!(c.read(at), UNTOUCHED);
+            }
+        }
+        assert_eq!(c.notified(token + 2, io), 0x10c);
+        assert_eq!(c.read(io)[..4], 0x10cu32.to_le_bytes());
+        token += 3;
+    }
+    close(c.env, directory).unwrap();
 }
 
 fn fixture() -> (std::path::PathBuf, Config) {

@@ -485,7 +485,8 @@ pub(super) fn server_ioctl<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
 struct AsyncReads(std::collections::HashMap<u64, (u64, u32)>);
 
 /// The requests of AMD64 threads the server still holds, by status block. A
-/// thread that ended leaves `None`.
+/// thread that ended leaves `None`. Directory notifications can share one
+/// status block, so [`DirectoryChanges`] keeps the owner of each.
 #[derive(Default)]
 struct Owners(std::collections::HashMap<u64, Option<adv_machine::CtxId>>);
 
@@ -507,6 +508,13 @@ pub fn abandon(env: &mut impl Caller, context: adv_machine::CtxId) {
             *owner = None;
         }
     }
+    if let Some(changes) = env.ext_mut().try_get_mut::<DirectoryChanges>() {
+        for change in changes.pending.values_mut() {
+            if change.owner == Some(context) {
+                change.owner = None;
+            }
+        }
+    }
 }
 
 /// The system APC completing server-side I/O or a directory notification.
@@ -516,11 +524,17 @@ pub fn complete_async(env: &mut impl Host, call: &[u8; 64]) -> Result<[u8; 40], 
     let user = u64::from_le_bytes(call[8..16].try_into().unwrap());
     let iosb = u64::from_le_bytes(call[16..24].try_into().unwrap());
     let mut total = word(24);
-    let owner = env
+    let change = env
         .ext_mut()
-        .try_get_mut::<Owners>()
-        .and_then(|owners| owners.0.remove(&iosb));
-    let abandoned = owner == Some(None);
+        .try_get_mut::<DirectoryChanges>()
+        .and_then(|changes| changes.pending.remove(&user));
+    let (owner, abandoned) = if let Some(change) = &change {
+        (None, change.owner.is_none())
+    } else {
+        let owners = env.ext_mut().try_get_mut::<Owners>();
+        let owner = owners.and_then(|owners| owners.0.remove(&iosb));
+        (owner, owner == Some(None))
+    };
     if abandoned {
         const CANCELLED: u32 = 0xc000_0120;
         status = CANCELLED;
@@ -528,15 +542,10 @@ pub fn complete_async(env: &mut impl Host, call: &[u8; 64]) -> Result<[u8; 40], 
     if let Some((code, count)) = socket::complete(env, user, status)? {
         status = code;
         total = count;
-    } else if let Some((handle, buffer, length)) = env
-        .ext_mut()
-        .get_or_default::<DirectoryChanges>()
-        .pending
-        .remove(&user)
-    {
+    } else if let Some(change) = change {
         total = 0;
         if status == 0x101 {
-            (status, total) = read_changes(env, handle, buffer, length)?;
+            (status, total) = read_changes(env, change.handle, change.buffer, change.length)?;
         }
     } else {
         let read = env.ext_mut().get_or_default::<AsyncReads>().0.remove(&user);
@@ -937,10 +946,16 @@ pub fn notify_change<H: Host>(env: &mut H, args: &[u64]) -> Reply<H> {
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         if reply.header.error == PENDING {
+            let change = DirectoryChange {
+                handle: args[0] as u32,
+                buffer: args[5],
+                length: args[6] as u32,
+                owner: Some(env.context()),
+            };
             env.ext_mut()
                 .get_or_default::<DirectoryChanges>()
                 .pending
-                .insert(user, (args[0] as u32, args[5], args[6] as u32));
+                .insert(user, change);
         }
         status::check(reply.header.error)
     })();
@@ -953,7 +968,16 @@ const DIRECTORY_TOKEN: u64 = 1 << 63;
 #[derive(Default)]
 struct DirectoryChanges {
     next: u64,
-    pending: std::collections::HashMap<u64, (u32, u64, u32)>,
+    /// By the token that names the request to the server.
+    pending: std::collections::HashMap<u64, DirectoryChange>,
+}
+
+struct DirectoryChange {
+    handle: u32,
+    buffer: u64,
+    length: u32,
+    /// The calling thread, or `None` once it ended.
+    owner: Option<adv_machine::CtxId>,
 }
 
 fn read_changes(

@@ -386,18 +386,28 @@ impl Process64 {
         {
             return Err(status::ACCESS_VIOLATION);
         }
-        if self
+        let live = self
             .views
             .get(&allocation)
-            .is_some_and(|view| view.live.is_some())
-        {
-            let copy = protection & (super::PAGE_WRITECOPY | super::PAGE_EXECUTE_WRITECOPY) != 0;
+            .is_some_and(|view| view.live.is_some());
+        let copy = protection & (super::PAGE_WRITECOPY | super::PAGE_EXECUTE_WRITECOPY) != 0;
+        let size = range.end - range.start;
+        let source = |vm: &mut Vm64| {
             vm.memory
-                .set_copy_on_write(range.start, range.end - range.start, copy)
-                .map_err(|_| status::NOT_COMMITTED)?;
+                .set_copy_on_write(range.start, size, copy)
+                .map_err(|_| status::NOT_COMMITTED)
+        };
+        // A page that stops copying may have read-only storage, which it
+        // reaches only once it permits no more writes.
+        let last = !copy && !perm.write;
+        if live && !last {
+            source(vm)?;
         }
-        vm.protect_guarded(start, range.end - range.start, perm, guard)
+        vm.protect_guarded(start, size, perm, guard)
             .map_err(|_| status::NOT_COMMITTED)?;
+        if live && last {
+            source(vm)?;
+        }
         if let Some(view) = self.views.get_mut(&allocation) {
             view.set(range.clone(), protection);
         }

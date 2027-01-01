@@ -666,56 +666,50 @@ fn hand_over(env: &mut ServiceEnv<'_>, lock: u64, owner: u64) -> Result<(), Stri
 
 /// Win32 [`adv_nt::process::Desktop`] callback wrapping [`start_desktop_service`].
 pub(crate) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
-    struct PendingStarted(Option<Started>);
-    env.ext.insert(PendingStarted(Some(then)));
     let outcome = crate::run_service_with(env, |senv| {
-        start_desktop_service(senv, Box::new(|_| ServiceOutcome::Return(u32::MAX)))
+        start_desktop_service(senv, Box::new(|_| ServiceOutcome::Return(DESKTOP_STARTED)))
     });
-    fn intercept(outcome: Outcome) -> Outcome {
-        match outcome {
-            Outcome::Return(u32::MAX) => Outcome::Defer {
-                then: Box::new(|env| {
-                    let then = env
-                        .ext
-                        .get_mut::<PendingStarted>()
-                        .0
-                        .take()
-                        .expect("desktop start continuation");
-                    then(env)
-                }),
-            },
-            Outcome::Call {
-                target,
-                args,
-                then,
-                stack,
-                unwindable,
-            } => Outcome::Call {
-                target,
-                args,
-                stack,
-                unwindable,
-                then: Box::new(move |env, resume| intercept(then(env, resume))),
-            },
-            Outcome::Block {
-                wait,
-                then,
-                allow_time_skip,
-            } => Outcome::Block {
-                wait,
-                allow_time_skip,
-                then: Box::new(move |env, resume| intercept(then(env, resume))),
-            },
-            Outcome::Defer { then } => Outcome::Defer {
-                then: Box::new(move |env| intercept(then(env))),
-            },
-            Outcome::HostRequest { then } => Outcome::HostRequest {
-                then: Box::new(move |env| intercept(then(env))),
-            },
-            other => other,
-        }
+    after_desktop(outcome, then)
+}
+
+/// What [`start_desktop_service`] returns to [`start_desktop`] at its end.
+const DESKTOP_STARTED: u32 = u32::MAX;
+
+/// Runs `started` where `outcome` ends with [`DESKTOP_STARTED`]. Each call
+/// carries its own continuation, as several threads may start the desktop.
+fn after_desktop(outcome: Outcome, started: Started) -> Outcome {
+    match outcome {
+        Outcome::Return(DESKTOP_STARTED) => Outcome::Defer { then: started },
+        Outcome::Call {
+            target,
+            args,
+            then,
+            stack,
+            unwindable,
+        } => Outcome::Call {
+            target,
+            args,
+            stack,
+            unwindable,
+            then: Box::new(move |env, resume| after_desktop(then(env, resume), started)),
+        },
+        Outcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| after_desktop(then(env, resume), started)),
+        },
+        Outcome::Defer { then } => Outcome::Defer {
+            then: Box::new(move |env| after_desktop(then(env), started)),
+        },
+        Outcome::HostRequest { then } => Outcome::HostRequest {
+            then: Box::new(move |env| after_desktop(then(env), started)),
+        },
+        other => other,
     }
-    intercept(outcome)
 }
 
 /// Explorer's desktop startup: a thread of its own creates the desktop, as
@@ -1199,5 +1193,58 @@ mod tests {
         assert!(!recorded.visible);
         assert_eq!(client_geometry(&m.ext, desktop), Some(((0, 0), false)));
         assert!(m.ext.try_get::<Order>().is_none());
+    }
+
+    // spec: WINE-GFX-5
+    #[test]
+    fn threads_that_start_the_desktop_together_each_continue() {
+        let mut m = Machine::new(
+            JitCpu::new(PARK_ADDR, false).unwrap(),
+            Registry::default(),
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let mut env = Env {
+            context: m.sys.current,
+            cpu: &mut m.cpu,
+            sys: &mut m.sys,
+            ext: &mut m.ext,
+            thunk: 0,
+        };
+        // The service calls the guest, waits for the thread, then returns.
+        let start = |id: u32| {
+            let wait = Outcome::Block {
+                wait: adv_machine::Wait::Until(0),
+                allow_time_skip: false,
+                then: Box::new(|_, _| Outcome::Return(DESKTOP_STARTED)),
+            };
+            let call = Outcome::Call {
+                target: 0x1000,
+                args: vec![],
+                then: Box::new(move |_, _| wait),
+                stack: None,
+                unwindable: false,
+            };
+            after_desktop(call, Box::new(move |_| Outcome::Return(id)))
+        };
+        let mut advance = |outcome| match outcome {
+            Outcome::Call { then, .. } | Outcome::Block { then, .. } => {
+                then(&mut env, adv_machine::Resume::Returned(0))
+            }
+            Outcome::Defer { then } => then(&mut env),
+            other => other,
+        };
+        let mut calls = [1, 2].map(start);
+        for _ in 0..3 {
+            calls = calls.map(&mut advance);
+        }
+        assert!(matches!(calls, [Outcome::Return(1), Outcome::Return(2)]));
+
+        // A start that fails does not continue.
+        let failed = after_desktop(
+            Outcome::Return(5),
+            Box::new(|_| unreachable!("the desktop did not start")),
+        );
+        assert!(matches!(failed, Outcome::Return(5)));
     }
 }

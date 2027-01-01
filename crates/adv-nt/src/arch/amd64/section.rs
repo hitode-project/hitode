@@ -841,6 +841,118 @@ fn live_views_share_file_pages_and_suspend_read_ahead() {
     assert!(!written_directly(fd));
 }
 
+/// A process with a free granule of its page limit, and that much room.
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+fn roomy(pid: u32) -> (Machine64, Process64) {
+    let (mut machine, mut process, _) = crate::process::amd64::tests::syscall_fixture(pid);
+    let second = machine.state.regs[adv_machine::amd64::RSP] + GRANULE;
+    process
+        .nt_free_virtual_memory(&mut machine.vm, second, GRANULE, memory::MEM_RELEASE)
+        .unwrap();
+    (machine, process)
+}
+
+/// A file of one page that starts with `bytes`.
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+fn page_file(name: &str, bytes: &[u8], writable: bool) -> (File, File) {
+    use std::os::unix::fs::FileExt;
+    let path = std::env::temp_dir().join(format!("adv-section-{name}-{}", std::process::id()));
+    let file = File::create_new(&path).unwrap();
+    file.set_len(PAGE).unwrap();
+    file.write_all_at(bytes, 0).unwrap();
+    let view = File::options().read(true).write(writable).open(&path);
+    std::fs::remove_file(path).unwrap();
+    (file, view.unwrap())
+}
+
+// spec: WINE-SYS-3, WINE-SYS-20, A64-CTL-10
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+#[test]
+fn code_in_a_live_view_follows_what_another_process_stores() {
+    use adv_machine::amd64::Stop64;
+    // mov eax,1; int3
+    let code = [0xb8, 1, 0, 0, 0, 0xcc];
+    for protection in [
+        memory::PAGE_EXECUTE_READ,
+        memory::PAGE_EXECUTE_READWRITE,
+        memory::PAGE_EXECUTE_WRITECOPY,
+    ] {
+        let (file, view) = page_file("code", &code, true);
+        let map = |pid, protection: u32| {
+            let (mut machine, mut process) = roomy(pid);
+            let copy = protection == memory::PAGE_EXECUTE_WRITECOPY;
+            let perms = permissions(protection).unwrap();
+            let base = machine.vm.reserve(Placement::BottomUp, PAGE).unwrap();
+            let fd = view.as_raw_fd();
+            assert!(map_live(&mut machine.vm, base, PAGE, perms, fd, 0, copy).unwrap());
+            let mut view = View::new(protection, 0, 0, PAGE);
+            let id = crate::journal::fd_file_id(fd);
+            view.live = Some(Live::new(id, perms.write && !copy));
+            process.views.insert(base, view);
+            (machine, process, base.0)
+        };
+        let (mut runner, mut running, at) = map(1, protection);
+        let (mut writer, mut writing, target) = map(2, memory::PAGE_READWRITE);
+        let mut run = |refresh| {
+            runner.state.rip = at;
+            let stop = running.execute(&mut runner, refresh).unwrap();
+            assert!(matches!(stop, Stop64::Breakpoint), "{stop:?}");
+            runner.state.regs[0]
+        };
+        assert_eq!(run(true), 1);
+        // The writer stores from its own code: mov byte [rcx+1],2; int3
+        let stub = writer.vm.reserve(Placement::BottomUp, PAGE).unwrap();
+        let rwx = permissions(memory::PAGE_EXECUTE_READWRITE).unwrap();
+        writer.vm.commit(stub, PAGE, rwx).unwrap();
+        let store = [0xc6, 0x41, 1, 2, 0xcc];
+        writer.vm.memory.write(stub.0, &store).unwrap();
+        writer.state.rip = stub.0;
+        writer.state.regs[1] = target;
+        let stop = writing.execute(&mut writer, true).unwrap();
+        assert!(matches!(stop, Stop64::Breakpoint), "{stop:?}");
+        assert_eq!(run(true), 2, "{protection:#x}");
+        assert_eq!(run(false), 2);
+        // So does a write that goes past every view.
+        std::os::unix::fs::FileExt::write_all_at(&file, &[3], 1).unwrap();
+        assert_eq!(run(true), 3, "{protection:#x}");
+    }
+}
+
+// spec: WINE-SYS-3, NT-SYS-2
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+#[test]
+fn a_copied_view_of_a_read_only_file_changes_its_protection_both_ways() {
+    let (_, view) = page_file("copy", b"file", false);
+    let (mut machine, mut process) = roomy(1);
+    let vm = &mut machine.vm;
+    let base = vm.reserve(Placement::BottomUp, PAGE).unwrap();
+    assert!(map_live(vm, base, PAGE, RW, view.as_raw_fd(), 0, true).unwrap());
+    let mut live = View::new(memory::PAGE_WRITECOPY, 0, 0, PAGE);
+    live.live = Some(Live::new(None, false));
+    process.views.insert(base, live);
+    let mut protect = |vm: &mut Vm64, protection| {
+        process
+            .nt_protect_virtual_memory(vm, base.0, PAGE, protection)
+            .map(|(_, old)| old)
+    };
+    assert_eq!(
+        protect(vm, memory::PAGE_READONLY),
+        Ok(memory::PAGE_WRITECOPY)
+    );
+    assert!(vm.memory.write(base.0, b"no").is_err());
+    assert!(protect(vm, memory::PAGE_READWRITE).is_err());
+    assert!(vm.memory.write(base.0, b"no").is_err());
+    assert_eq!(
+        protect(vm, memory::PAGE_WRITECOPY),
+        Ok(memory::PAGE_READONLY)
+    );
+    vm.memory.write(base.0, b"mine").unwrap();
+    assert_eq!(&read::<4>(&vm.memory, base.0).unwrap(), b"mine");
+    let mut bytes = [0; 4];
+    std::os::unix::fs::FileExt::read_exact_at(&view, &mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"file");
+}
+
 // spec: A64-AMD64-2, NT-PROC-2
 #[cfg(all(test, unix))]
 #[test]
