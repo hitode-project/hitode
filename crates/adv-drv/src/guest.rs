@@ -172,7 +172,8 @@ pub(crate) fn module_named(env: &ServiceEnv<'_>, module: &str) -> Option<u64> {
     if env.is_64() {
         win64::module_base_mem(env.mem(), peb(env), module)
     } else {
-        module_base_mem(env.mem(), narrow(peb(env)).ok()?, module).map(u64::from)
+        // DirectX can request a user32 call outside a driver CallFrame.
+        module_base_mem(env.mem(), env.services.peb, module).map(u64::from)
     }
 }
 
