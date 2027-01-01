@@ -30,6 +30,159 @@ fn promote(e: &mut Amd64Executor, fuel: u64) {
     assert!(e.code.native.optimized(G));
 }
 
+// spec: A64-AMD64-1, EXEC-CORE-6
+#[test]
+fn known_boundaries_skip_the_native_search_and_keep_live_state() {
+    use crate::translate::front::amd64::TRACES;
+    // syscall; int 0x2d; int1; int 0x29; int3
+    let code = [0x0f, 5, 0xcd, 0x2d, 0xf1, 0xcd, 0x29, 0xcc];
+    let mut e = executor(&code);
+    let mut reference = executor(&code);
+    for at in [0, 2, 4, 5, 7] {
+        let before = TRACES.get();
+        for round in 0..1000u64 {
+            for state in [&mut e.state, &mut reference.state] {
+                state.rip = G + at;
+                state.regs[1] = round;
+                state.rflags = 0x202 | (round & 1);
+                state.gs_base = DATA + round;
+            }
+            let expected = reference
+                .tier0
+                .step(&mut reference.state, &mut reference.memory);
+            assert!(expected.is_some());
+            assert_eq!(e.run_slice(), expected);
+            assert_eq!(e.state, reference.state);
+        }
+        assert_eq!(TRACES.get() - before, 1, "boundary {at}");
+    }
+    assert_eq!(
+        e.observed_entries(),
+        [0, 2, 4, 5, 7].map(|at| (GuestVa(G + at), 1000))
+    );
+    assert_eq!(e.interpreter_fallbacks(), 0);
+
+    // A write on a third page must not hide unrelated native observations
+    // when the final dispatch goes straight to a cached system call.
+    for rip in [G + 0x1000, G + 0x2000] {
+        e.memory.write(rip, &[0x90, 0xcc]).unwrap();
+        e.state.rip = rip;
+        assert_eq!(e.step(), None);
+    }
+    e.memory.write(G + 0x2000, &[0xcc]).unwrap();
+    e.state.rip = G;
+    assert!(matches!(e.step(), Some(Exit64::Syscall { .. })));
+    assert!(e.observed_entries().contains(&(GuestVa(G + 0x1000), 1)));
+    assert!(!e.observed_entries().contains(&(GuestVa(G + 0x2000), 1)));
+}
+
+// spec: A64-AMD64-1, EXEC-CORE-6
+#[test]
+fn known_boundaries_follow_code_writes_bindings_and_permissions() {
+    let breakpoint = Some(Exit64::Fault(Fault64 {
+        rip: GuestVa(G),
+        kind: FaultKind64::Breakpoint,
+    }));
+    let arrive = |e: &mut Amd64Executor| {
+        e.state.rip = G;
+        e.dispatch(1)
+    };
+    // call G + 16
+    let call = [0xe8, 11, 0, 0, 0];
+    let mut e = executor(&call);
+    e.memory
+        .protect(G, 0x4000, (Prot::READ | Prot::EXEC).into())
+        .unwrap();
+    assert_eq!(arrive(&mut e), None);
+    assert_eq!(e.state.rip, G + 16);
+    e.memory.bind_call(G, call);
+    for _ in 0..3 {
+        assert_eq!(arrive(&mut e), breakpoint);
+    }
+    // Writable code drops the binding although no byte changes.
+    e.memory.protect(G, 0x4000, Prot::RWX.into()).unwrap();
+    assert_eq!(arrive(&mut e), None);
+    assert_eq!(e.state.rip, G + 16);
+
+    e.memory.write(G, &[0xcc]).unwrap();
+    for _ in 0..3 {
+        assert_eq!(arrive(&mut e), breakpoint);
+    }
+    e.memory.write(G, &[0xff, 0xc0]).unwrap(); // inc eax
+    assert_eq!(arrive(&mut e), None);
+    assert!(e.code.native.completed);
+    assert_eq!((e.state.rip, e.state.regs[0]), (G + 2, 1));
+    e.memory.write(G, &[0x0f, 5]).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(arrive(&mut e), Some(Exit64::Syscall { .. })));
+    }
+    e.memory.protect(G, 0x4000, Prot::RW.into()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            arrive(&mut e),
+            Some(Exit64::Fault(Fault64 {
+                rip: GuestVa(G),
+                kind: FaultKind64::Fetch(GuestVa(G)),
+            }))
+        );
+    }
+    e.memory.protect(G, 0x4000, Prot::RWX.into()).unwrap();
+    assert!(matches!(arrive(&mut e), Some(Exit64::Syscall { .. })));
+
+    // Both pages of a SYSCALL that crosses them are dependencies.
+    let crossing = G + 0xfff;
+    e.memory.write(crossing, &[0x0f, 5]).unwrap();
+    for _ in 0..3 {
+        e.state.rip = crossing;
+        assert!(matches!(e.dispatch(1), Some(Exit64::Syscall { .. })));
+    }
+    e.memory.write(crossing + 1, &[0x0b]).unwrap(); // ud2
+    e.state.rip = crossing;
+    assert_eq!(
+        e.dispatch(1),
+        Some(Exit64::Fault(Fault64 {
+            rip: GuestVa(crossing),
+            kind: FaultKind64::InvalidInstruction,
+        }))
+    );
+}
+
+// spec: A64-AMD64-1
+#[test]
+fn known_boundaries_still_wait_for_interrupts_and_budgets() {
+    use adv_cpu_core::amd64::Backend64;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+        time::Duration,
+    };
+    let mut cpu = crate::Amd64Cpu::new(SparseMemory::new(1));
+    cpu.executor = executor(&[0x0f, 5]);
+    let syscall = Exit64::Syscall {
+        rip: GuestVa(G),
+        next_rip: GuestVa(G + 2),
+    };
+    for _ in 0..3 {
+        cpu.executor.state.rip = G;
+        assert_eq!(cpu.run(None), syscall);
+    }
+    let flag = Arc::new(AtomicU32::new(adv_sync::pending::INTERRUPT));
+    cpu.set_host_interrupt_flag(flag.clone());
+    cpu.set_host_interrupts(true);
+    cpu.executor.state.rip = G;
+    let before = cpu.executor.state.clone();
+    assert_eq!(cpu.run(None), Exit64::Interrupted { rip: GuestVa(G) });
+    assert_eq!(cpu.executor.state, before);
+    flag.store(0, Ordering::Release);
+    cpu.set_execution_budget(Some(Duration::ZERO));
+    assert!(matches!(cpu.run(None), Exit64::BudgetExceeded { .. }));
+    assert_eq!(cpu.executor.state, before);
+    cpu.set_execution_budget(None);
+    assert_eq!(cpu.run(None), syscall);
+}
+
 // spec: A64-AMD64-4, A64-AMD64-1
 #[test]
 fn asynchronous_promotion_rejects_a_rewritten_head() {

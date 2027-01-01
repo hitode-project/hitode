@@ -2550,6 +2550,29 @@ mod tests {
         }
     }
 
+    /// The counterpart of the AMD64 `known_boundaries` tests.
+    // spec: A64-CTL-10
+    #[test]
+    fn known_boundaries_are_translated_once_until_their_bytes_change() {
+        const ENTRY: u32 = 0x1_0000;
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        memory.map(ENTRY, 4096, 7).unwrap();
+        memory.write(ENTRY, &[0xcc, 0xcc, 0xcc]).unwrap();
+        let mut arrive = |memory: &mut Memory| {
+            let mut cpu = resident_cpu(ENTRY, 0);
+            let run = enter(&mut native, memory, ENTRY + 1, &mut cpu);
+            (cpu.eip, run.retired, run.translated != 0)
+        };
+        assert_eq!(arrive(&mut memory), (ENTRY, 1, true));
+        for _ in 0..1000 {
+            assert_eq!(arrive(&mut memory), (ENTRY, 1, false));
+        }
+        memory.write(ENTRY, &[0x40]).unwrap(); // inc eax
+        assert_eq!(arrive(&mut memory), (ENTRY + 1, 1, true));
+        assert_eq!(arrive(&mut memory), (ENTRY + 1, 1, false));
+    }
+
     // spec: A64-CTL-15, A64-OPT-8
     #[test]
     fn spin_back_edges_stay_in_tier1_and_yield() {

@@ -165,7 +165,7 @@ impl Amd64Executor {
         let result = if self.state.rflags & 0x10100 == 0 {
             self.code
                 .native
-                .run(&mut self.memory, &mut self.state, fuel.into())
+                .run(&mut self.memory, &mut self.state, fuel.into(), &self.tier0)
         } else {
             Run::Interpret
         };

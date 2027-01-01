@@ -19,7 +19,7 @@ use crate::{
 };
 use adv_cpu_core::{
     HostFeatures,
-    amd64::{Amd64State, LegacyValue, SimdValue, SparseMemory},
+    amd64::{Amd64State, LegacyValue, SimdValue, SparseMemory, Tier0},
     fault_recovery,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -822,6 +822,7 @@ impl Store {
         memory: &mut SparseMemory,
         state: &mut Amd64State,
         limit: Option<u64>,
+        tier0: &Tier0,
     ) -> Run {
         if self.unavailable {
             return Run::Interpret;
@@ -849,6 +850,10 @@ impl Store {
             return Run::Complete;
         }
         let Some(entry) = self.entries.get_mut(&rip) else {
+            // Tier 0 already watches the bytes of known host boundaries.
+            if tier0.boundary(rip, memory) {
+                return Run::Interpret;
+            }
             return self.serial(memory, state, fuel);
         };
         let counter = entry.counter;
@@ -1126,14 +1131,14 @@ fn rollover_retires_old_targets_and_runs_the_new_body() {
     let mut state = Amd64State::new(4096);
     let mut store = Store::default();
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     let cache = store.cache.as_mut().unwrap();
     cache.select(CHUNK - 4, CHUNK);
     state.rip = 4098;
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     assert_eq!((state.rip, state.regs[0]), (4101, 1));
@@ -1170,7 +1175,7 @@ fn rollover_keeps_independent_code_and_its_fault_sites() {
     state.regs[1] = 0xc000;
     let mut run = |store: &mut Store, state: &mut Amd64State, rip| {
         state.rip = rip;
-        store.run(&mut memory, state, Some(1))
+        store.run(&mut memory, state, Some(1), &Tier0::default())
     };
     assert!(matches!(run(&mut store, &mut state, 0x1000), Run::Complete));
     store.cache_mut().unwrap().select(CHUNK, 2 * CHUNK);
@@ -1216,7 +1221,7 @@ fn a_rewritten_latch_leaves_no_backedge_in_the_new_head() {
     };
     let mut state = Amd64State::new(0x2000);
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     assert!(store.incoming[&0x1000][0].backedge.is_some());
@@ -1224,33 +1229,43 @@ fn a_rewritten_latch_leaves_no_backedge_in_the_new_head() {
     store.cache_mut().unwrap().select(CHUNK, 2 * CHUNK);
     state.rip = 0x2000;
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     let replacement = store.entries[&0x2000].root;
     state.rip = 0x1000;
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(TRACE as u64)),
+        store.run(
+            &mut memory,
+            &mut state,
+            Some(TRACE as u64),
+            &Tier0::default()
+        ),
         Run::Complete
     ));
     assert!(store.entries[&0x1000].back.is_empty());
     store.cache_mut().unwrap().select(2 * CHUNK - 4, 2 * CHUNK);
     state.rip = 0x3000;
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     assert_eq!(store.entries[&0x2000].root, replacement);
     for _ in 0..tier2::HOT {
         state.rip = 0x1000;
         assert!(matches!(
-            store.run(&mut memory, &mut state, Some(TRACE as u64)),
+            store.run(
+                &mut memory,
+                &mut state,
+                Some(TRACE as u64),
+                &Tier0::default()
+            ),
             Run::Complete
         ));
     }
     state.rip = 0x3000;
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     assert_eq!(state.rip, 0x3001);
@@ -1276,7 +1291,7 @@ fn patching_a_cross_page_target_retires_its_callers_only() {
     for rip in [0x5000, 0x3ffe, 0x2000, 0x1000] {
         state.rip = rip;
         assert!(matches!(
-            store.run(&mut memory, &mut state, Some(1)),
+            store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
             Run::Complete
         ));
     }
@@ -1285,7 +1300,7 @@ fn patching_a_cross_page_target_retires_its_callers_only() {
     memory.write(0x4000, &[2]).unwrap();
     state.rip = 0x5000;
     assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1)),
+        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
     assert_eq!(store.entries[&0x5000].root, root);
@@ -1293,7 +1308,7 @@ fn patching_a_cross_page_target_retires_its_callers_only() {
     state.rip = 0x1000;
     for _ in 0..3 {
         assert!(matches!(
-            store.run(&mut memory, &mut state, Some(1)),
+            store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
             Run::Complete
         ));
     }

@@ -198,9 +198,17 @@ pub(crate) fn decode(bytes: &[u8], ip: u64) -> Instruction {
     Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Searches for a native unit on this thread.
+    pub(crate) static TRACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) const TRACE: usize = 32;
 
 pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
+    #[cfg(test)]
+    TRACES.set(TRACES.get() + 1);
     trace_until(memory, start, TRACE, u64::MAX)
 }
 

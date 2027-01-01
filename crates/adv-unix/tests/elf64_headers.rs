@@ -676,6 +676,94 @@ fn failed_init_is_retryable_and_bottom_up_loads_run_constructors_once() {
     assert_eq!(m.state.regs[0], 42);
 }
 
+// spec: WINE-UNIX-2
+#[test]
+fn current_teb_import_stays_in_guest_code_and_follows_the_running_thread() {
+    use adv_cpu::GuestVa;
+    use adv_machine::amd64::{Machine64, PAGE, Placement, RSP, RW, RX, Stop64};
+    use adv_unix::Elf64Session;
+
+    const CALLS: u32 = 1000;
+    // Near the code, so that several libraries fit the address space.
+    const SLOT: u64 = BASE + 0x10000;
+    let mut file = image_fixture();
+    field(&mut file, LOAD + 40, 4096u64.to_le_bytes());
+    field(&mut file, DYNAMIC + 56 + 4, 6u32.to_le_bytes());
+    field(&mut file, DYNAMIC + 56 + 16, SLOT.to_le_bytes());
+    // The longer name needs the bytes of the TLS symbol's name.
+    field(&mut file, STRINGS + 1, *b"NtCurrentTeb\0");
+    field(&mut file, SYMBOLS + 48, 0u32.to_le_bytes());
+    file[SYMBOLS + 52] = 0;
+    field(&mut file, SYMBOLS + 54, 0u16.to_le_bytes());
+    relocation(&mut file, 0, R_X86_64_JUMP_SLOT, 1, 0);
+    field(&mut file, RELA, SLOT.to_le_bytes());
+
+    let mut m = Machine64::new(64);
+    let mut session = Elf64Session::default();
+    let mut thunks = std::collections::HashMap::<u64, String>::new();
+    let mut entry = None;
+    for name in ["first.so", "second.so"] {
+        let base = session
+            .load_unixlib(&mut m, name, &file, &mut thunks)
+            .unwrap();
+        let mut slot = [0; 8];
+        m.vm.memory.read(base.0 + SLOT, &mut slot).unwrap();
+        let bound = u64::from_le_bytes(slot);
+        assert_eq!(*entry.get_or_insert(bound), bound);
+    }
+    let entry = entry.unwrap();
+    assert!(thunks.is_empty());
+    assert_eq!(m.vm.memory.page_permissions(entry), Some(RX));
+
+    // mov ebx,CALLS; L: call r12; add r13,rax; dec ebx; jnz L; ret
+    let mut body = vec![0xbb];
+    body.extend(CALLS.to_le_bytes());
+    body.extend([
+        0x41, 0xff, 0xd4, 0x49, 0x01, 0xc5, 0xff, 0xcb, 0x75, 0xf6, 0xc3,
+    ]);
+    let code = m.vm.install_code(&body).unwrap();
+    let gate = m.vm.install_thunks(&[7]).unwrap();
+    let stack = m.vm.allocate(Placement::TopDown, PAGE).unwrap();
+    m.vm.protect(stack, PAGE, RW).unwrap();
+    // TEB.Self stays zero. The Unix thread key must not depend on it.
+    let threads = [0; 2].map(|_| {
+        let teb = m.vm.allocate(Placement::TopDown, PAGE).unwrap().0;
+        m.state.gs_base = teb;
+        let tls = session.init_thread(&mut m).unwrap();
+        (teb, tls)
+    });
+    m.vm.unmap(GuestVa(threads[1].0)).unwrap();
+    for &(teb, ref tls) in [&threads[0], &threads[1], &threads[0]] {
+        m.state.fs_base = tls.fs.0;
+        let rsp = stack.0 + PAGE - 8;
+        m.vm.memory.write(rsp, &gate.0.to_le_bytes()).unwrap();
+        m.state.regs[RSP] = rsp;
+        m.state.regs[12] = entry;
+        m.state.regs[13] = 0;
+        m.state.gs_base = teb;
+        m.state.rip = code.0;
+        // No call stops, and each costs exactly its two instructions of fuel.
+        assert_eq!(m.run(1 + 3 * 6), Stop64::Budget);
+        assert_eq!(m.state.rip, code.0 + 5);
+        assert_eq!(m.state.regs[13], teb.wrapping_mul(3));
+        assert_eq!(m.run(2), Stop64::Budget);
+        assert_eq!(m.state.rip, entry + 9);
+        assert_eq!(m.run_until_exit(), Stop64::HostCall(7));
+        assert_eq!(m.state.regs[0], teb);
+        assert_eq!(m.state.regs[13], teb.wrapping_mul(u64::from(CALLS)));
+    }
+
+    // A loaded object's own definition still comes first.
+    let own = GuestVa(code.0);
+    session.define(b"NtCurrentTeb", own);
+    let base = session
+        .load_unixlib(&mut m, "third.so", &file, &mut thunks)
+        .unwrap();
+    let mut slot = [0; 8];
+    m.vm.memory.read(base.0 + SLOT, &mut slot).unwrap();
+    assert_eq!(u64::from_le_bytes(slot), own.0);
+}
+
 // spec: WINE-SYS-9
 #[test]
 fn guest_aggregate_returns_cross_both_abis() {

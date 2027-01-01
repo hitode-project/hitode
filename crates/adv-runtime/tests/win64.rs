@@ -690,6 +690,7 @@ fn parked_dispatch_survives_repeated_native_and_unix_thread_retirement() {
         m.vm.memory.write(block, &[9]).unwrap();
         let fs = tls.fs.0;
         assert_eq!(m.state.fs_base, fs);
+        assert_eq!(word(&m, fs + 64), teb);
         assert_eq!(word(&m, word(&m, fs + 8) + 16), fs - 64);
         assert_eq!(word(&m, fs - 64), 23);
         m.vm.memory.write(fs - 64, &[7]).unwrap();

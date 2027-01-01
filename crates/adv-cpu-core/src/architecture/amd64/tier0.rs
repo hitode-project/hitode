@@ -139,6 +139,18 @@ impl Tier0 {
                 .is_some_and(|entry| entry.valid(space))
     }
 
+    /// Whether a valid cached decode shows that this entry leaves guest code
+    /// with a system call or a trap. No native unit can begin there.
+    pub fn boundary(&self, rip: u64, space: &SparseMemory) -> bool {
+        self.owner == space.id()
+            && self.entries.get(&rip).is_some_and(|entry| {
+                matches!(
+                    entry.decoded.operation,
+                    Operation::Syscall | Operation::Int1 | Operation::Trap(_)
+                ) && entry.valid(space)
+            })
+    }
+
     /// Prepare an executable entry without simulating a call or a retirement.
     pub fn warm(&mut self, rip: u64, space: &mut SparseMemory) -> bool {
         !self.visited(rip, space) && self.lookup(rip, space).is_ok()

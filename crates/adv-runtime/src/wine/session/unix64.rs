@@ -545,7 +545,6 @@ impl Session64 {
                     String::from_utf8_lossy(&reason)
                 ));
             }
-            "NtCurrentTeb" => m.state.gs_base,
             "ntdll_add_syscall_debug_info" | "ntdll_get_build_dir" => 0,
             "wine_server_call" => adv_nt::unix::call64(
                 &mut nt(&mut self.host, self.current as u32),

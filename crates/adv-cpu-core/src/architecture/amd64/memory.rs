@@ -1275,11 +1275,13 @@ impl GuestAddressSpace {
             {
                 window.protect(base, permissions, watched)?;
             }
-            if watched && !permissions.execute {
-                self.changed(base);
-            }
-            if permissions.write && !self.call_sites.is_empty() {
+            let bound = self.call_sites.len();
+            if permissions.write {
                 self.call_sites.retain(|&at, _| at & !PAGE_MASK != base);
+            }
+            // A dropped call binding changes what the same bytes decode to.
+            if watched && (!permissions.execute || self.call_sites.len() != bound) {
+                self.changed(base);
             }
             self.page_mut(base).permissions = permissions;
         }

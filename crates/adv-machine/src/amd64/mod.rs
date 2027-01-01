@@ -92,16 +92,20 @@ struct Thunk64 {
 pub struct ThunkTable64(FxHashMap<u64, Thunk64>);
 
 impl Vm64 {
-    pub fn install_thunks(&mut self, ids: &[u32]) -> Result<GuestVa, MemoryError> {
-        let size = ids.len() as u64 * 2;
+    /// Place position-independent guest code on executable pages of its own.
+    pub fn install_code(&mut self, code: &[u8]) -> Result<GuestVa, MemoryError> {
+        let size = code.len() as u64;
         let base = self.allocate(Placement::ApertureTopDown, size)?;
-        for i in 0..ids.len() {
-            self.memory.write(base.0 + i as u64 * 2, &[0xcc, 0xc3])?;
-        }
-        if let Err(error) = self.protect(base, size, RX) {
+        let ready = self.memory.write(base.0, code);
+        if let Err(error) = ready.and_then(|()| self.protect(base, size, RX)) {
             self.unmap(base)?;
             return Err(error);
         }
+        Ok(base)
+    }
+
+    pub fn install_thunks(&mut self, ids: &[u32]) -> Result<GuestVa, MemoryError> {
+        let base = self.install_code(&[0xcc, 0xc3].repeat(ids.len()))?;
         for (i, &id) in ids.iter().enumerate() {
             self.thunks.0.insert(
                 base.0 + i as u64 * 2,

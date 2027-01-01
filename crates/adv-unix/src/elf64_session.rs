@@ -60,8 +60,13 @@ struct Template {
     data: Vec<u8>,
 }
 
+// The Unix TEB key lives after the TCB and before the DTV header.
+const TEB: u8 = 64;
+const DTV: u64 = TEB as u64 + 32;
+
 #[derive(Default)]
 pub struct Elf64Session {
+    current_teb: Option<GuestVa>,
     modules: BTreeMap<String, GuestVa>,
     symbols: BTreeMap<GuestVa, BTreeMap<Vec<u8>, GuestVa>>,
     exports: BTreeMap<Vec<u8>, Definition>,
@@ -113,8 +118,8 @@ impl Elf64Session {
         self.load_image(machine, name, elf64_image::load(file)?, placement, lookup)
     }
 
-    /// Resolve undefined imports through per-symbol SysV thunks. The guest
-    /// objects already loaded retain priority over the host adapters.
+    /// Resolve undefined imports through guest bodies or per-symbol SysV
+    /// thunks. The guest objects already loaded retain priority over both.
     pub fn load_unixlib<C: Cpu64, S: std::hash::BuildHasher>(
         &mut self,
         machine: &mut Machine64<C>,
@@ -126,13 +131,28 @@ impl Elf64Session {
             return Ok(base);
         }
         let image = elf64_image::load(file)?;
-        let undefined: Vec<_> = image
+        let mut undefined: Vec<_> = image
             .symbols
             .iter()
             .filter(|s| s.section == 0 && s.binding == 1 && !self.exports.contains_key(s.name))
             .map(|s| s.name)
             .collect();
         let mut imports = BTreeMap::new();
+        if undefined.contains(&b"NtCurrentTeb".as_slice()) {
+            // mov rax, fs:[TEB]; ret. Wine's Unix getter reads a thread key.
+            let at = match self.current_teb {
+                Some(at) => at,
+                None => {
+                    let at = machine
+                        .vm
+                        .install_code(&[0x64, 0x48, 0x8b, 0x04, 0x25, TEB, 0, 0, 0, 0xc3])?;
+                    self.current_teb = Some(at);
+                    at
+                }
+            };
+            imports.insert(b"NtCurrentTeb".as_slice(), Definition::Address(at.0));
+            undefined.retain(|&symbol| symbol != b"NtCurrentTeb");
+        }
         if !undefined.is_empty() {
             let base = machine.vm.install_thunks(&vec![0; undefined.len()])?;
             for (i, symbol) in undefined.into_iter().enumerate() {
@@ -351,7 +371,7 @@ impl Elf64Session {
     /// Install a private variant-II TLS area and DTV after loading the
     /// thread's modules. FS:0 and FS:16 both reference the TCB.
     pub fn init_thread<C>(&self, machine: &mut Machine64<C>) -> Result<Elf64Thread, MemoryError> {
-        let thread = self.allocate_tls(&mut machine.vm)?;
+        let thread = self.allocate_tls(&mut machine.vm, machine.state.gs_base)?;
         machine.state.fs_base = thread.fs.0;
         Ok(thread)
     }
@@ -365,27 +385,28 @@ impl Elf64Session {
         if !context.belongs_to(vm) || context.state.fs_base.0 != 0 {
             return Err(MemoryError::InvalidPageRange);
         }
-        let thread = self.allocate_tls(vm)?;
+        let thread = self.allocate_tls(vm, context.state.gs_base.0)?;
         context.bind_fs(vm, thread.fs);
         Ok(thread)
     }
 
-    fn allocate_tls(&self, vm: &mut Vm64) -> Result<Elf64Thread, MemoryError> {
+    fn allocate_tls(&self, vm: &mut Vm64, teb: u64) -> Result<Elf64Thread, MemoryError> {
         let size = self.templates.last().map_or(0, |t| t.distance);
         let align = self.alignment.max(16);
         let total = size
             .checked_add(align)
-            .and_then(|n| n.checked_add(64 + 16 * self.templates.len() as u64))
+            .and_then(|n| n.checked_add(DTV + 16 * (1 + self.templates.len() as u64)))
             .ok_or(MemoryError::AddressOverflow)?;
         let base = vm.allocate(Placement::ApertureTopDown, total)?;
         let fs = (base.0 + size).next_multiple_of(align);
-        let dtv = fs + 48;
+        let dtv = fs + DTV;
         let init = (|| {
             let memory = &mut vm.memory;
             for (at, value) in [
                 (fs, fs),
                 (fs + 8, dtv),
                 (fs + 16, fs),
+                (fs + u64::from(TEB), teb),
                 (dtv - 16, self.templates.len() as u64),
                 (dtv, 1),
             ] {

@@ -235,7 +235,7 @@ Most calls have one body for both architectures. It takes the caller's memory an
 **Rule**: An undefined symbol MUST bind to another loaded library first, then to `ntdll.dll`'s export, then to a host function. System call imports from `ntdll.so` MUST bind directly to the host dispatcher instead of `ntdll.dll`. Unix libraries call every function as cdecl, so a stdcall export MUST bind through a trampoline.
 **Verification**: Test
 
-An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero. Direct binding keeps user-mode PE hooks on `ntdll.dll` from intercepting Unix libraries, matching Wine's `ntdll.so` and Windows's kernel calls.
+An AMD64 import of `NtCurrentTeb` binds to guest code if no loaded library exports the function. One body serves every thread. It reads the TEB address saved in the thread’s ELF TLS. An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero. Direct binding keeps user-mode PE hooks on `ntdll.dll` from intercepting Unix libraries, matching Wine's `ntdll.so` and Windows's kernel calls.
 
 ### WINE-UNIX-3 win32k calls and callbacks
 
