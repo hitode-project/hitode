@@ -246,35 +246,48 @@ impl Emitter<'_> {
         self.recipe_bit(self.flags[n as usize], bit);
     }
 
-    pub(super) fn recipe_bit(&mut self, r: FlagRecipe, bit: u32) {
-        let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
+    pub(super) fn recipe_bit(&mut self, mut r: FlagRecipe, bit: u32) {
         use FlagKind::*;
-        if matches!(kind, Increment | Decrement) && bit == 0
-            || matches!(kind, MulSigned | MulUnsigned | Rol | Ror) && !matches!(bit, 0 | 11)
-            || kind == CarryBit && bit != 0
-            || kind == Zero && bit != 6
-            || matches!(kind, Sahf | X87CompareFold) && bit == 11
-        {
-            self.prior_bit(prior, bit);
-            return;
+        // A single unchanged bit can span the entire loop, e.g. carry
+        // through a chain of increments. Only its producer needs code.
+        while match r.kind {
+            Increment | Decrement => bit == 0,
+            MulSigned | MulUnsigned => !matches!(bit, 0 | 11),
+            Rol | Ror => {
+                !matches!(bit, 0 | 11)
+                    || r.immediate.is_some_and(|count| {
+                        let count = count & u64::from(Self::count_mask(r.width));
+                        count == 0 || bit == 11 && count != 1
+                    })
+            }
+            CarryBit => bit != 0,
+            Zero => bit != 6,
+            Sahf | X87CompareFold => bit == 11,
+            DoubleShift => matches!(bit, 4 | 11),
+            Shl | Shr | Sar => bit == 4,
+            Logic => bit == 4 && self.func.arch == Arch::Amd64,
+            _ => false,
+        } {
+            let Some(Host::Flags(n)) = r.prior else {
+                self.prior_bit(r.prior, bit);
+                return;
+            };
+            r = self.flags[n as usize];
         }
+        let (kind, width, a, b) = (r.kind, r.width, r.a, r.b);
         if kind == Sahf {
             let ar = self.gp_at(a, T);
             self.asm.emit(ubfx(W, T, ar, bit, 1));
             return;
         }
         if kind == DoubleShift {
-            match bit {
-                0 => {
-                    let br = self.gp_at(b, T);
-                    self.asm.emit(ubfx(W, T, br, width.into(), 1));
-                }
-                4 | 11 => self.prior_bit(prior, bit),
-                _ => {
-                    let ar = self.gp_at(a, T);
-                    self.asm.emit(ubfx(W, T, ar, 0, 32));
-                    self.result_bit(32, bit);
-                }
+            if bit == 0 {
+                let br = self.gp_at(b, T);
+                self.asm.emit(ubfx(W, T, br, width.into(), 1));
+            } else {
+                let ar = self.gp_at(a, T);
+                self.asm.emit(ubfx(W, T, ar, 0, 32));
+                self.result_bit(32, bit);
             }
             return;
         }
@@ -294,8 +307,6 @@ impl Emitter<'_> {
         }
         if bit == 4 {
             match kind {
-                Shl | Shr | Sar => self.prior_bit(prior, bit),
-                Logic if self.func.arch == Arch::Amd64 => self.prior_bit(prior, bit),
                 Logic | UnorderedCompare | OrderedCompare => self.imm(T, 0),
                 X87CompareFold => self.imm(T, u64::from(width & 1)),
                 _ => {
@@ -419,13 +430,7 @@ impl Emitter<'_> {
         let size = size(r.width);
         let old = self.asm.label();
         let done = self.asm.label();
-        if let Some(count) = r.immediate {
-            let count = count & u64::from(Self::count_mask(r.width));
-            if count == 0 || bit == 11 && count != 1 {
-                self.prior_bit(r.prior, bit);
-                return;
-            }
-        } else {
+        if r.immediate.is_none() {
             let count = self.gp_at(r.b, U);
             self.asm
                 .emit(and_imm(W, U, count, Self::count_mask(r.width).into()));

@@ -248,28 +248,33 @@ fn warm_long_loop(e: &mut Amd64Executor) {
 #[test]
 fn a_full_length_loop_compiles_and_preserves_short_budgets() {
     use crate::policy::tier1::LOOP_LIMIT;
-    let mut code = [0x83, 0xc0, 1].repeat(LOOP_LIMIT - 2); // add eax,1
-    code.extend([0xff, 0xc9, 0x0f, 0x85]); // dec ecx; jne head
-    code.extend((-(code.len() as i32 + 4)).to_le_bytes());
-    let mut e = executor(&code);
-    e.state.regs[1] = 1000;
-    for _ in 0..super::tier2::HOT {
-        loop {
-            assert_eq!(e.dispatch(None), None);
-            if e.state.rip == G {
-                break;
+    // ADD builds a deep value chain. INC also carries the incoming CF
+    // through every instruction, including the decrement at the end.
+    for op in [&[0x83, 0xc0, 1][..], &[0xff, 0xc0]] {
+        let mut code = op.repeat(LOOP_LIMIT - 2);
+        code.extend([0xff, 0xc9, 0x0f, 0x85]); // dec ecx; jne head
+        code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+        let mut e = executor(&code);
+        e.state.regs[1] = 1000;
+        e.state.rflags |= 1;
+        for _ in 0..super::tier2::HOT {
+            loop {
+                assert_eq!(e.dispatch(None), None);
+                if e.state.rip == G {
+                    break;
+                }
             }
         }
-    }
-    e.code.native.finish_compilation();
-    assert!(e.code.native.optimized(G));
-    let mut oracle = executor(&code);
-    let head = e.state.clone();
-    let len = LOOP_LIMIT as u64;
-    for fuel in [65, 96, 97, len - 1, len] {
-        e.state = head.clone();
-        oracle.state = head.clone();
-        compare_dispatch(&mut e, &mut oracle, fuel, fuel);
+        e.code.native.finish_compilation();
+        assert!(e.code.native.optimized(G));
+        let mut oracle = executor(&code);
+        let head = e.state.clone();
+        let len = LOOP_LIMIT as u64;
+        for fuel in [65, 96, 97, len - 1, len] {
+            e.state = head.clone();
+            oracle.state = head.clone();
+            compare_dispatch(&mut e, &mut oracle, fuel, fuel);
+        }
     }
 }
 
