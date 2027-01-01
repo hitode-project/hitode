@@ -578,9 +578,7 @@ pub(super) fn count_indirect(
             arguments: DispatchArguments::Direct([1, 1, 1]),
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads,
             writes: &[],
             retained_bytes: 0,
@@ -685,9 +683,7 @@ pub(super) fn gate_arguments(
             arguments: DispatchArguments::Direct([1, 1, 1]),
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads,
             writes: &[],
             retained_bytes: 0,

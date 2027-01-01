@@ -8,7 +8,7 @@ mod queries;
 use crate::d3d11::{
     desc::{Bind, Texture, Usage},
     object::{PendingStaging, PreReadback, StagingImage},
-    recording::{Boundary, Command, Effects, Recording, ResourceKey},
+    recording::{Boundary, Command, DEPTH, Effects, Recording, ResourceKey, STENCIL},
     resource::{self, Backing, GuestRows, Pixels},
 };
 use adv_abi::types::D3D11_BOX;
@@ -73,6 +73,7 @@ impl Execution {
     }
 
     pub(super) fn new(gpu: Gpu) -> Self {
+        let verify_frames = std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1");
         Self {
             #[cfg(feature = "d3d9-counters")]
             initial_creations: gpu.device().resource_creations(),
@@ -83,7 +84,7 @@ impl Execution {
             events: Vec::new(),
             present_waits: Vec::new(),
             map_waits: Vec::new(),
-            recording: Recording::default(),
+            recording: Recording::new(verify_frames),
             active_queries: BTreeMap::new(),
             zero_constants: None,
             readback_pool: Vec::new(),
@@ -91,7 +92,7 @@ impl Execution {
             present_surface: None,
             present_gamma: None,
             gamma: None,
-            verify_frames: std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1"),
+            verify_frames,
             other_presentations: None,
             #[cfg(feature = "d3d9-counters")]
             variants: Default::default(),
@@ -251,32 +252,28 @@ impl Execution {
     fn append(
         &mut self,
         command: Command,
-        extent: Rect,
-        read: Option<ResourceKey>,
-        write: ResourceKey,
-    ) -> Result<(), Error> {
-        self.append_region(command, extent, extent, read, write)
-    }
-
-    fn append_region(
-        &mut self,
-        command: Command,
-        extent: Rect,
         bounds: Rect,
         read: Option<ResourceKey>,
         write: ResourceKey,
     ) -> Result<(), Error> {
-        let writes = [(write, false)];
-        let key = 0;
+        self.append_region(command, bounds, read, (write, false))
+    }
+
+    /// `write` says whether the command replaces the whole allocation.
+    fn append_region(
+        &mut self,
+        command: Command,
+        bounds: Rect,
+        read: Option<ResourceKey>,
+        write: (ResourceKey, bool),
+    ) -> Result<(), Error> {
         self.recording.append(
             &mut self.gpu,
             command,
             Effects {
-                extent,
                 bounds,
-                key,
                 reads: read.as_slice(),
-                writes: &writes,
+                writes: &[write],
                 retained_bytes: 0,
             },
         )?;
@@ -1218,6 +1215,7 @@ pub(super) fn staging_access(
             source: rb.transfer.clone(),
             destination: resource::region(image, texture, subresource),
         })?;
+        execution.recording.replaced(key.0);
         rb.image = StagingImage::UploadQueued;
         object.mapping().unwrap().staging_gpu_overwrite(subresource);
     }
@@ -1253,7 +1251,9 @@ pub(super) fn staging_access(
                     text,
                 },
                 parts,
-            )
+            )?;
+            self::execution(env.ext)?.recording.replaced(key.0);
+            Ok(())
         })();
         result.map_err(|error| {
             transfer_error = Some(error);
@@ -1369,6 +1369,7 @@ impl Location {
                 && !self.resource.bind().contains(Bind::CONSTANT)
             {
                 let text = shadow_text(env, self.pointer, self.subresource);
+                let key = key(env, self.pointer, self.subresource);
                 let table = table(env);
                 let shadow = table
                     .get_mut(&mut env.services.objects, self.pointer)
@@ -1390,7 +1391,9 @@ impl Location {
                             text,
                         },
                         parts,
-                    )
+                    )?;
+                    execution(env.ext)?.recording.replaced(key.0);
+                    Ok::<_, Error>(())
                 })?;
             } else {
                 staging_access(
@@ -1691,7 +1694,6 @@ fn submit_copy(
     let write = key(env, destination.pointer, destination.subresource);
     execution(env.ext)?.append_region(
         Command::Transfer(transfer),
-        extent_rect(destination.extent()),
         Rect {
             x: at[0],
             y: at[1],
@@ -1699,7 +1701,7 @@ fn submit_copy(
             h: size[1],
         },
         Some(read),
-        write,
+        (write, whole && destination.resource.subresources() == 1),
     )?;
     destination.written(env, &dest, whole)
 }
@@ -2143,7 +2145,6 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
         let write = key(env, destination.pointer, destination.subresource);
         execution(env.ext)?.append_region(
             Command::Transfer(transfer),
-            extent_rect(extent),
             Rect {
                 x: origin[0],
                 y: origin[1],
@@ -2151,7 +2152,7 @@ fn upload(env: &mut ServiceEnv<'_>, update: Update, source: Source<'_>) -> Resul
                 h: size[1],
             },
             None,
-            write,
+            (write, whole && destination.resource.subresources() == 1),
         )?;
         destination.invalidate_indices(env);
         Ok(())
@@ -2235,15 +2236,22 @@ pub(super) fn clear_color_args(
     }
     let (view, key) = image_view(env, pointer, ViewKind::RenderTarget)?;
     let extent = view_rect(&view);
+    let whole = attaches_whole(&view);
     for view in clear_slices(env, pointer, view)? {
         let command = Command::Transfer(ModernTransfer::ClearColor {
             value: color_clear_value(&view, value.map(f64::from)),
             view,
             area: None,
         });
-        execution(env.ext)?.append(command, extent, None, key)?;
+        execution(env.ext)?.append_region(command, extent, None, (key, whole))?;
     }
     Ok(())
+}
+
+/// Whether the attachment is everything its image holds.
+fn attaches_whole(view: &ImageView) -> bool {
+    let desc = view.image().desc();
+    desc.mips == 1 && desc.size.depth_or_layers == 1
 }
 
 fn clear_slices(
@@ -2281,8 +2289,17 @@ pub(super) fn clear_depth_args(
     if null_device(env)? {
         return Ok(());
     }
-    let (view, key) = image_view(env, pointer, ViewKind::DepthStencil)?;
+    let (view, mut key) = image_view(env, pointer, ViewKind::DepthStencil)?;
+    let split = view.image().desc().format.has_stencil();
+    let flags = flags & if split { 3 } else { 1 };
+    if flags == 0 {
+        return Ok(());
+    }
     let extent = view_rect(&view);
+    let whole = attaches_whole(&view);
+    if split {
+        key.2 = [0, DEPTH, STENCIL, DEPTH | STENCIL][flags as usize];
+    }
     for view in clear_slices(env, pointer, view)? {
         let command = Command::Transfer(ModernTransfer::ClearDepth {
             view,
@@ -2290,7 +2307,7 @@ pub(super) fn clear_depth_args(
             stencil: (flags & 2 != 0).then_some(stencil & 255),
             area: None,
         });
-        execution(env.ext)?.append(command, extent, None, key)?;
+        execution(env.ext)?.append_region(command, extent, None, (key, whole))?;
     }
     Ok(())
 }
@@ -2356,8 +2373,9 @@ pub(super) fn resolve_args(
     let caps = execution(env.ext)?.gpu.device().caps();
     if let Some(maxima) = resource::packed_resolve(caps, dxgi, format) {
         use adv_device::gpu::{ModernDraw, SlotBindings};
+        let whole = attaches_whole(&destination);
         let draw = ModernDraw::packed_resolve(destination, maxima)?;
-        return execution(env.ext)?.append(
+        return execution(env.ext)?.append_region(
             Command::Draw(Box::new(crate::d3d11::recording::Draw {
                 draw,
                 vertex: SlotBindings::default(),
@@ -2366,10 +2384,11 @@ pub(super) fn resolve_args(
                     ..Default::default()
                 },
                 statistics: None,
+                placement: None,
             })),
             extent,
             Some(read),
-            write,
+            (write, whole),
         );
     }
     if cfg!(target_vendor = "apple") && resource::image_filter_needed(caps, format) {
@@ -2377,14 +2396,15 @@ pub(super) fn resolve_args(
         let pipeline = Arc::new(execution.gpu.prepare_image_filter(format, false, true)?);
         return filter_image(execution, pipeline, source_view, destination, read, write);
     }
-    execution(env.ext)?.append(
+    let whole = attaches_whole(&destination);
+    execution(env.ext)?.append_region(
         Command::Resolve {
             source: source_view,
             destination,
         },
         extent,
         Some(read),
-        write,
+        (write, whole),
     )
 }
 
@@ -2618,12 +2638,16 @@ pub(super) fn present(
     {
         Some(Region::whole(size))
     } else {
-        execution.recording.damage(key, size)
+        execution.recording.damage(&execution.gpu, key, size)
     };
     let pixels = damage.as_ref().map_or(0, Region::area);
     let publish = damage.is_some();
     if publish {
         execution.gpu.try_admit_present()?;
+        #[cfg(test)]
+        {
+            execution.recording.presented += 1;
+        }
     }
     if let Some(curve) = gamma_update {
         let pass = gamma::Pass::new(&execution.gpu, size, curve).map_err(error)?;
@@ -2727,10 +2751,7 @@ pub(super) fn present(
         execution.present_gamma = revision;
     }
     execution.other_presentations = completed.or(other_presentations);
-    let serial = completed.unwrap_or(serial);
-    execution
-        .recording
-        .presented(key, size, serial, pixels, submitted);
+    execution.recording.presented(key, size, pixels, submitted);
     ops::object(env, table(env), device)
         .map_err(error)?
         .device_state()
@@ -2768,8 +2789,10 @@ pub(super) fn copy_capture(
     let Backing::Image(image) = &dest else {
         return Err(Error::InvalidArgument);
     };
+    let key = key(env, pointer, 0);
     let execution = execution(env.ext)?;
     execution.recording.submit(&mut execution.gpu)?;
+    execution.recording.replaced(key.0);
     let gpu = &mut execution.gpu;
     let source = gpu.image(frame.width, frame.height)?;
     let source_rect = extent_rect([frame.width, frame.height, 1]);
@@ -2847,24 +2870,12 @@ pub(super) fn clear_view_args(
     let execution = execution(env.ext)?;
     for rect in rectangles.into_iter().filter(|rect| !rect.empty()) {
         for view in &views {
-            let writes = [(key, false)];
             let command = Command::Transfer(ModernTransfer::ClearColor {
                 view: view.clone(),
                 value: color_clear_value(view, value),
                 area: Some(rect.into()),
             });
-            execution.recording.append(
-                &mut execution.gpu,
-                command,
-                Effects {
-                    extent,
-                    bounds: rect,
-                    key: 0,
-                    reads: &[],
-                    writes: &writes,
-                    retained_bytes: 0,
-                },
-            )?;
+            execution.append(command, rect, None, key)?;
         }
     }
     Ok(())

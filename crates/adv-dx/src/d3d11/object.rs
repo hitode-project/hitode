@@ -1153,7 +1153,11 @@ impl Table {
                 result.forgotten.push(shared.identity)
             }
             Some(_) => {}
-            None if destroyed.value.resource().is_some() => result.forgotten.push(key),
+            None if destroyed.value.resource().is_some()
+                || (destroyed.value.view()).is_some_and(|(_, view)| view.has_counter()) =>
+            {
+                result.forgotten.push(key)
+            }
             None => {}
         }
         #[cfg(feature = "gpu")]

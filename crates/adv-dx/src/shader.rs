@@ -22,6 +22,8 @@ pub mod dxbc;
 pub mod expand;
 pub mod ir;
 mod parser;
+#[cfg(feature = "gpu")]
+pub mod placement;
 pub mod sm;
 pub mod tessellator;
 #[cfg(test)]

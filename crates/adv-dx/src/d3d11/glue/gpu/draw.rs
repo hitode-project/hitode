@@ -7,6 +7,7 @@ use super::{resource::storage_format, *};
 use crate::{
     d3d11::{
         desc::{Aspects, Bind, InputRate, Misc, TextureKind},
+        recording::{Placement, Sampled},
         state::{RENDER_TARGETS, STREAMS, Snapshot, Stage, VIEWPORTS, ViewSlot},
     },
     shader::{
@@ -300,9 +301,7 @@ pub(in crate::d3d11::glue) fn draw_auto_args(env: &mut ServiceEnv<'_>) -> Result
             arguments: DispatchArguments::Direct([1, 1, 1]),
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads: &[key],
             writes: &[(key, false)],
             retained_bytes: 0,
@@ -368,22 +367,6 @@ fn pipeline<'a>(env: &'a ServiceEnv<'_>, pointer: u32) -> Option<&'a PipelineSta
     table(env).get(&env.services.objects, pointer)?.pipeline()
 }
 
-#[derive(Default)]
-struct IaCapture {
-    hash: xxhash_rust::xxh3::Xxh3,
-    bytes: usize,
-}
-
-impl IaCapture {
-    fn record(&mut self, pointer: u32, range: &Range<u32>, bytes: &[u8]) {
-        for word in [pointer, range.start, range.end] {
-            self.hash.update(&word.to_le_bytes());
-        }
-        self.hash.update(bytes);
-        self.bytes += bytes.len();
-    }
-}
-
 pub(in crate::d3d11) type BufferCaptures =
     HashMap<(ResourceKey, Range<u32>), (u64, CapturedWindow)>;
 
@@ -424,7 +407,7 @@ fn ensure_index(
     state: &Snapshot,
     args: &mut DrawRange,
     strip: bool,
-    capture: &mut IaCapture,
+    captured: &mut usize,
 ) -> Result<CapturedIndex, Error> {
     let binding = state.ia.indices;
     let (format, stride) = match binding.format {
@@ -453,7 +436,7 @@ fn ensure_index(
     {
         let range =
             binding.offset + vertices.start * stride..binding.offset + vertices.end * stride;
-        let window = capture_buffer(env, binding.buffer, range, capture)?;
+        let window = capture_buffer(env, binding.buffer, range, captured)?;
         let BufferWindow::Captured(captured) = &window else {
             unreachable!()
         };
@@ -470,7 +453,7 @@ fn ensure_index(
             vertices: Some(fetched),
         });
     }
-    let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), capture)?;
+    let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), captured)?;
     // The native index binding stays on the GPU. Bound only dynamic
     // vertex snapshots, using the bytes that originally populated it.
     let vertices = if let DrawRange::Direct {
@@ -562,7 +545,7 @@ fn capture_buffer(
     env: &mut ServiceEnv<'_>,
     pointer: u32,
     range: Range<u32>,
-    capture: &mut IaCapture,
+    captured: &mut usize,
 ) -> Result<BufferWindow, Error> {
     let desc = description(env, pointer)?;
     let Resource::Buffer(buffer) = desc else {
@@ -570,9 +553,7 @@ fn capture_buffer(
     };
     if captures_shadow(env, pointer, desc) {
         let window = capture_shadow(env, pointer, key(env, pointer, 0), range.clone())?;
-        // IA captures are bound for GPU reads only.
-        let bytes = unsafe { window.bytes() };
-        capture.record(pointer, &range, &bytes[..range.len()]);
+        *captured += range.len();
         return Ok(BufferWindow::Captured(window));
     }
     let Backing::Buffer(native) = backing(env, pointer, desc)? else {
@@ -677,6 +658,7 @@ fn slots_for(
     stage: Stage,
     (reflection, locations, counters): (&Reflection, &[BindingLocation], &[(u32, u32)]),
     reads: &mut Vec<ResourceKey>,
+    writes: &mut Vec<(ResourceKey, bool)>,
     retained_bytes: &mut usize,
 ) -> Result<SlotBindings, Error> {
     let state = &snapshot.stages[stage as usize];
@@ -723,21 +705,27 @@ fn slots_for(
                             buffer.slice(offset..offset + length)
                         } else {
                             let execution = execution(env.ext)?;
+                            let source = buffer.slice(offset..offset + available);
+                            let known = source.bytes();
                             let padded = execution.gpu.uniform_window(length as u32, |out| {
-                                out[available as usize..].fill(0);
+                                let (out, padding) = out.split_at_mut(available as usize);
+                                if let Some(known) = known {
+                                    out.copy_from_slice(known);
+                                }
+                                padding.fill(0);
                                 Ok::<_, Error>(())
                             })?;
-                            execution.append(
-                                Command::Transfer(ModernTransfer::CopyBufferWindow {
-                                    source: BufferWindow::Uniform(
-                                        buffer.slice(offset..offset + available),
-                                    ),
-                                    destination: BufferWindow::Uniform(padded.clone()),
-                                }),
-                                extent_rect([length as u32, 1, 1]),
-                                Some(key),
-                                key,
-                            )?;
+                            if known.is_none() {
+                                execution.append(
+                                    Command::Transfer(ModernTransfer::CopyBufferWindow {
+                                        source: BufferWindow::Uniform(source),
+                                        destination: BufferWindow::Uniform(padded.clone()),
+                                    }),
+                                    extent_rect([length as u32, 1, 1]),
+                                    Some(key),
+                                    key,
+                                )?;
+                            }
                             padded
                         });
                     }
@@ -900,6 +888,7 @@ fn slots_for(
         .and_then(|slot| snapshot.view(slot))
         .ok_or(Error::InvalidArgument)?;
         let counter = counter_buffer(env, view.pointer)?;
+        writes.push((key(env, view.pointer, 0), false));
         slots.storage.set(
             binding as usize,
             StorageBinding::Buffer(BufferRange {
@@ -1647,6 +1636,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
     let mut color_slots = 0;
     let mut alpha_targets = 0;
     let mut writes = Vec::new();
+    let mut reads = Vec::new();
     for slot in 0..RENDER_TARGETS {
         let Some(bound) = snapshot.view(ViewSlot::rtv(slot).unwrap()) else {
             continue;
@@ -1664,13 +1654,21 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         .view(ViewSlot::DSV)
         .map(|bound| {
             let (view, key) = image_view(env, bound.pointer, ViewKind::DepthStencil)?;
-            writes.push((key, false));
-            Ok::<_, Error>(depth_stencil(
-                depth,
-                view,
-                bound.desc.writable_aspects(),
-                bias,
-            ))
+            let split = view.image().desc().format.has_stencil();
+            let depth = depth_stencil(depth, view, bound.desc.writable_aspects(), bias);
+            let mut uses = |aspect, writes_it| {
+                let key = ResourceKey(key.0, key.1, aspect);
+                if writes_it {
+                    writes.push((key, false));
+                } else {
+                    reads.push(key);
+                }
+            };
+            uses(if split { DEPTH } else { 0 }, depth.state.depth_write);
+            if split && depth.state.stencil.is_some() {
+                uses(STENCIL, depth.state.stencil_write_mask != 0);
+            }
+            Ok::<_, Error>(depth)
         })
         .transpose()?;
     let (viewport_index, layer_index) = raster_stream
@@ -1819,14 +1817,13 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
     } else {
         u32::MAX
     };
-    let mut reads = Vec::new();
-    let mut capture = IaCapture::default();
+    let mut captured = 0;
     let (index, indices, index_offset, index_len, vertices) = if indexed {
         let strip = matches!(
             topology,
             p::Topology::LineStrip | p::Topology::TriangleStrip
         );
-        let index = ensure_index(env, &snapshot, &mut args, strip, &mut capture)?;
+        let index = ensure_index(env, &snapshot, &mut args, strip, &mut captured)?;
         reads.push(key(env, snapshot.ia.indices.buffer, 0));
         (
             Some(index.binding),
@@ -1853,6 +1850,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         fetches,
         alpha_to_coverage,
         inexact_sample_mask,
+        placement,
     ) = {
         let execution = env
             .ext
@@ -1987,13 +1985,15 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             ..facts
         };
         let variant = Variant::select(reflection, &facts, caps);
+        let views = ShaderViews::new(env, &snapshot, Stage::Vertex, reflection)?;
+        views.writes(env, &mut writes);
         let vertex_input = StageInput {
             shader: ShaderIdentity::new(&snapshot, Stage::Vertex, vertex_shader),
             variant,
             options: StageOptions {
                 raster_samples: samples,
                 sampling: Sampling::new(env, &snapshot, Stage::Vertex, reflection),
-                views: ShaderViews::new(env, &snapshot, Stage::Vertex, reflection)?.options,
+                views: views.options,
                 ..Default::default()
             },
         };
@@ -2299,6 +2299,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         let hull_reflection;
         let domain_reflection;
         let mut tessellation_bindings = None;
+        let mut placement = None;
         let (vertex, vertex_slots, gs_slots) = if let Some((programs, ..)) = &expanded {
             vertex_reflection = vertex_shader.reflection_handle();
             geometry_reflection =
@@ -2356,6 +2357,33 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
                 .map_err(shader_error)?;
                 Translated::new(code, adv_gpu::shader::Stage::Vertex).map(std::rc::Rc::new)
             })?;
+            if execution.recording.observes()
+                && vertex_shader.specialization.is_none()
+                && let DrawRange::Direct { instances, .. } = &args
+                && instances.len() == 1
+                && let Some(vertices) = vertices.clone()
+                && vertices.len() <= Placement::VERTICES
+                && let Some(program) = vertex_shader.placement(false)
+            {
+                let sampled = pixel_shader
+                    .map(|shader| sampled_targets(env, &snapshot, vertex_shader, shader))
+                    .unwrap_or_default();
+                let varyings = (!sampled.is_empty())
+                    .then(|| vertex_shader.placement(true).cloned())
+                    .flatten();
+                placement = Some(Placement {
+                    sampled,
+                    varyings,
+                    program: program.clone(),
+                    vertices,
+                    instance: instances.start,
+                    fetches: fetches.iter().copied().collect(),
+                    constants: (vertex_code.code.locations.iter())
+                        .filter(|location| location.register == Register::ConstantBuffer)
+                        .map(|location| (location.slot, location.binding))
+                        .collect(),
+                });
+            }
             (
                 Some(vertex_code.shader.clone()),
                 bindings(&vertex_code.code),
@@ -2370,7 +2398,8 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
                 stage,
                 layout,
                 &mut reads,
-                &mut capture.bytes,
+                &mut writes,
+                &mut captured,
             )
         };
         let vertex_bindings = bind(Stage::Vertex, vertex_slots)?;
@@ -2401,6 +2430,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             fetches,
             alpha_to_coverage && metal_mask & active_samples != 0,
             inexact_sample_mask,
+            placement,
         )
     };
     if let DrawRange::Indirect(args, resource, _) = &args {
@@ -2424,7 +2454,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             env,
             pointer,
             captures[stream].clone().unwrap_or(0..0),
-            &mut capture,
+            &mut captured,
         )?;
         reads.push(key(env, pointer, 0));
         let window = match window {
@@ -2655,6 +2685,7 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
             vertex: vertex_bindings,
             fragment: fragment_bindings,
             statistics,
+            placement,
         }))
     };
     let execution = execution(env.ext)?;
@@ -2662,18 +2693,70 @@ fn render(env: &mut ServiceEnv<'_>, indexed: bool, mut args: DrawRange) -> Resul
         &mut execution.gpu,
         command,
         Effects {
-            extent,
             bounds: scissor,
-            key: capture.hash.digest128(),
             reads: &reads,
             writes: &writes,
-            retained_bytes: capture.bytes,
+            retained_bytes: captured,
         },
     )?;
     // The recorder has no affine map for a D3D11 draw's samples.
     let draw = adv_machine::text_records::MoveKind::Draw;
     crate::text::drew_service(env, draw, scissor, &writes, &reads, |_| None);
     Ok(())
+}
+
+/// The render targets a pixel shader samples at interpolated inputs alone.
+fn sampled_targets(
+    env: &ServiceEnv<'_>,
+    snapshot: &Snapshot,
+    vertex: &crate::d3d11::desc::Shader,
+    shader: &crate::d3d11::desc::Shader,
+) -> smallvec::SmallVec<[Sampled; 1]> {
+    let samples = shader.samples();
+    let mut sampled = smallvec::SmallVec::new();
+    let mut other = Vec::new();
+    if samples.is_empty() {
+        return sampled;
+    }
+    for binding in &shader.reflection().bindings {
+        let view = (binding.register == Register::Resource)
+            .then(|| ViewSlot::srv(Stage::Pixel, binding.slot as usize))
+            .flatten()
+            .and_then(|slot| snapshot.view(slot));
+        let Some(view) = view else { continue };
+        let Ok(desc) = description(env, view.resource) else {
+            continue;
+        };
+        if !desc.bind().contains(Bind::RENDER_TARGET) {
+            continue;
+        }
+        let allocation = key(env, view.resource, 0).0;
+        let size = match desc {
+            Resource::Texture(texture) if desc.subresources() == 1 => texture.extent(0),
+            _ => [0; 3],
+        };
+        let linked: Option<Vec<_>> = (samples.iter())
+            .filter(|sample| sample.slot == binding.slot)
+            .map(|sample| {
+                sample.linked(
+                    &vertex.reflection().signatures.output,
+                    &shader.reflection().signatures.input,
+                )
+            })
+            .collect();
+        match linked {
+            Some(linked) if size[0] != 0 && !linked.is_empty() => {
+                sampled.extend(linked.into_iter().map(|at| Sampled {
+                    allocation,
+                    size: [size[0], size[1]],
+                    at,
+                }));
+            }
+            _ => other.push(allocation),
+        }
+    }
+    sampled.retain(|read| !other.contains(&read.allocation));
+    sampled
 }
 
 pub(super) fn attachment_layer(
@@ -2895,6 +2978,7 @@ fn compute(
         Stage::Compute,
         bindings(&code.code),
         &mut reads,
+        &mut writes,
         &mut retained_bytes,
     )?;
     let mut arguments = arguments;
@@ -2943,9 +3027,7 @@ fn compute(
             arguments,
         })),
         Effects {
-            extent,
             bounds: extent,
-            key: 0,
             reads: &reads,
             writes: &writes,
             retained_bytes,
