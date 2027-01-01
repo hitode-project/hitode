@@ -4916,291 +4916,6 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
-}
-
-#[cfg(test)]
-mod input_tests {
-    use super::*;
-
-    // spec: WINE-IN-1, AND-APP-14, AND-APP-21
-    #[test]
-    fn input_sequencer_separates_direct_tap_move_and_press_until_injected_and_settled() {
-        let mut seq = InputSequencer::default();
-        let t0 = Instant::now();
-        let mut sent = Vec::new();
-        let record = |sent: &mut Vec<(u32, u32)>, input: SequencedInput| -> Result<bool, ()> {
-            sent.push((input.message, input.lparam));
-            Ok(true)
-        };
-        let point = 100 | (200 << 16);
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x200,
-                wparam: 0,
-                lparam: point,
-            },
-            t0,
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x201,
-                wparam: 1,
-                lparam: point,
-            },
-            t0,
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        // Move was queued immediately; Press is held behind the hover barrier.
-        assert_eq!(sent, vec![(0x200, point)]);
-        assert!(seq.has_pending());
-
-        // While ProcessEvents has not drained WM_MOUSEMOVE, Press stays held
-        // even if frames advance or 20 ms pass (e.g. slow A12 frame / JIT compile).
-        seq.advance(
-            GuestProgress {
-                now: t0 + Duration::from_millis(20),
-                move_pending: true,
-                button_pending: false,
-                presented_frames: 5,
-                idle_waits: 0,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x200, point)]);
-
-        // ProcessEvents drains WM_MOUSEMOVE -> enters Settling at frame 5.
-        let t_inject = t0 + Duration::from_millis(22);
-        seq.advance(
-            GuestProgress {
-                now: t_inject,
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 5,
-                idle_waits: 0,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x200, point)]);
-
-        // A 1000-FPS frame 1 ms later is not enough for a 60 Hz logic tick.
-        seq.advance(
-            GuestProgress {
-                now: t_inject + Duration::from_millis(1),
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 6,
-                idle_waits: 0,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x200, point)]);
-
-        // Once both a guest frame and 16 ms elapsed, Press is dispatched.
-        seq.advance(
-            GuestProgress {
-                now: t_inject + Duration::from_millis(16),
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 6,
-                idle_waits: 0,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x200, point), (0x201, point)]);
-        assert!(!seq.has_pending());
-    }
-
-    // spec: WINE-IN-1, AND-APP-14
-    #[test]
-    fn input_sequencer_releases_still_screen_press_on_idle_and_keeps_same_spot_zero_delay() {
-        let mut seq = InputSequencer::default();
-        let t0 = Instant::now();
-        let mut sent = Vec::new();
-        let record = |sent: &mut Vec<(u32, u32)>, input: SequencedInput| -> Result<bool, ()> {
-            sent.push((input.message, input.lparam));
-            Ok(true)
-        };
-        let point = 40 | (80 << 16);
-
-        // First direct tap at a new point settles as soon as a 0-FPS guest goes idle.
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x200,
-                wparam: 0,
-                lparam: point,
-            },
-            t0,
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x201,
-                wparam: 1,
-                lparam: point,
-            },
-            t0,
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.advance(
-            GuestProgress {
-                now: t0 + Duration::from_millis(2),
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 1,
-                idle_waits: 10,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.advance(
-            GuestProgress {
-                now: t0 + Duration::from_millis(3),
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 1,
-                idle_waits: 11,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x200, point), (0x201, point)]);
-
-        // Complete the Press barrier, release, then verify a same-spot second tap
-        // (or trackpad click with unchanged cursor) incurs zero barrier delay.
-        seq.advance(
-            GuestProgress {
-                now: t0 + Duration::from_millis(5),
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 1,
-                idle_waits: 11,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.advance(
-            GuestProgress {
-                now: t0 + Duration::from_millis(6),
-                move_pending: false,
-                button_pending: false,
-                presented_frames: 1,
-                idle_waits: 12,
-            },
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x202,
-                wparam: 0,
-                lparam: point,
-            },
-            t0 + Duration::from_millis(10),
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        sent.clear();
-
-        // Second tap at the exact same point dispatches Move + Press immediately.
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x200,
-                wparam: 0,
-                lparam: point,
-            },
-            t0 + Duration::from_millis(20),
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x201,
-                wparam: 1,
-                lparam: point,
-            },
-            t0 + Duration::from_millis(20),
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x200, point), (0x201, point)]);
-        assert!(!seq.has_pending());
-    }
-
-    // spec: WINE-IN-1, AND-APP-14
-    #[test]
-    fn input_sequencer_never_blocks_continuous_moves_and_prevents_zero_ms_click_collapse() {
-        let mut seq = InputSequencer::default();
-        let t0 = Instant::now();
-        let mut sent = Vec::new();
-        let record = |sent: &mut Vec<(u32, u32)>, input: SequencedInput| -> Result<bool, ()> {
-            sent.push((input.message, input.lparam));
-            Ok(true)
-        };
-        // Smooth trackpad/mouse motion dispatches every move immediately.
-        for x in 1..=4u32 {
-            seq.push(
-                SequencedInput {
-                    target: PointerTarget::Frame,
-                    message: 0x200,
-                    wparam: 0,
-                    lparam: x,
-                },
-                t0,
-                |i| record(&mut sent, i),
-            )
-            .unwrap();
-        }
-        assert_eq!(sent, vec![(0x200, 1), (0x200, 2), (0x200, 3), (0x200, 4)]);
-        assert!(!seq.has_pending());
-
-        // A Press+Release arriving back-to-back after a stall never collapses to 0 ms.
-        sent.clear();
-        seq.reset();
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x201,
-                wparam: 1,
-                lparam: 4,
-            },
-            t0,
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        seq.push(
-            SequencedInput {
-                target: PointerTarget::Frame,
-                message: 0x202,
-                wparam: 0,
-                lparam: 4,
-            },
-            t0,
-            |i| record(&mut sent, i),
-        )
-        .unwrap();
-        assert_eq!(sent, vec![(0x201, 4)]);
-        assert!(seq.has_pending());
-
-        // Reset on pause/focus loss drops queued clicks cleanly.
-        seq.reset();
-        assert!(!seq.has_pending());
-    }
 
     #[test]
     #[ignore = "subprocess entry for persistent code-index test"]
@@ -6488,5 +6203,290 @@ mod input_tests {
                 "{report}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    // spec: WINE-IN-1, AND-APP-14, AND-APP-21
+    #[test]
+    fn input_sequencer_separates_direct_tap_move_and_press_until_injected_and_settled() {
+        let mut seq = InputSequencer::default();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+        let record = |sent: &mut Vec<(u32, u32)>, input: SequencedInput| -> Result<bool, ()> {
+            sent.push((input.message, input.lparam));
+            Ok(true)
+        };
+        let point = 100 | (200 << 16);
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x200,
+                wparam: 0,
+                lparam: point,
+            },
+            t0,
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x201,
+                wparam: 1,
+                lparam: point,
+            },
+            t0,
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        // Move was queued immediately; Press is held behind the hover barrier.
+        assert_eq!(sent, vec![(0x200, point)]);
+        assert!(seq.has_pending());
+
+        // While ProcessEvents has not drained WM_MOUSEMOVE, Press stays held
+        // even if frames advance or 20 ms pass (e.g. slow A12 frame / JIT compile).
+        seq.advance(
+            GuestProgress {
+                now: t0 + Duration::from_millis(20),
+                move_pending: true,
+                button_pending: false,
+                presented_frames: 5,
+                idle_waits: 0,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x200, point)]);
+
+        // ProcessEvents drains WM_MOUSEMOVE -> enters Settling at frame 5.
+        let t_inject = t0 + Duration::from_millis(22);
+        seq.advance(
+            GuestProgress {
+                now: t_inject,
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 5,
+                idle_waits: 0,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x200, point)]);
+
+        // A 1000-FPS frame 1 ms later is not enough for a 60 Hz logic tick.
+        seq.advance(
+            GuestProgress {
+                now: t_inject + Duration::from_millis(1),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 6,
+                idle_waits: 0,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x200, point)]);
+
+        // Once both a guest frame and 16 ms elapsed, Press is dispatched.
+        seq.advance(
+            GuestProgress {
+                now: t_inject + Duration::from_millis(16),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 6,
+                idle_waits: 0,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x200, point), (0x201, point)]);
+        assert!(!seq.has_pending());
+    }
+
+    // spec: WINE-IN-1, AND-APP-14
+    #[test]
+    fn input_sequencer_releases_still_screen_press_on_idle_and_keeps_same_spot_zero_delay() {
+        let mut seq = InputSequencer::default();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+        let record = |sent: &mut Vec<(u32, u32)>, input: SequencedInput| -> Result<bool, ()> {
+            sent.push((input.message, input.lparam));
+            Ok(true)
+        };
+        let point = 40 | (80 << 16);
+
+        // First direct tap at a new point settles as soon as a 0-FPS guest goes idle.
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x200,
+                wparam: 0,
+                lparam: point,
+            },
+            t0,
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x201,
+                wparam: 1,
+                lparam: point,
+            },
+            t0,
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.advance(
+            GuestProgress {
+                now: t0 + Duration::from_millis(2),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 1,
+                idle_waits: 10,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.advance(
+            GuestProgress {
+                now: t0 + Duration::from_millis(3),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 1,
+                idle_waits: 11,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x200, point), (0x201, point)]);
+
+        // Complete the Press barrier, release, then verify a same-spot second tap
+        // (or trackpad click with unchanged cursor) incurs zero barrier delay.
+        seq.advance(
+            GuestProgress {
+                now: t0 + Duration::from_millis(5),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 1,
+                idle_waits: 11,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.advance(
+            GuestProgress {
+                now: t0 + Duration::from_millis(6),
+                move_pending: false,
+                button_pending: false,
+                presented_frames: 1,
+                idle_waits: 12,
+            },
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x202,
+                wparam: 0,
+                lparam: point,
+            },
+            t0 + Duration::from_millis(10),
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        sent.clear();
+
+        // Second tap at the exact same point dispatches Move + Press immediately.
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x200,
+                wparam: 0,
+                lparam: point,
+            },
+            t0 + Duration::from_millis(20),
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x201,
+                wparam: 1,
+                lparam: point,
+            },
+            t0 + Duration::from_millis(20),
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x200, point), (0x201, point)]);
+        assert!(!seq.has_pending());
+    }
+
+    // spec: WINE-IN-1, AND-APP-14
+    #[test]
+    fn input_sequencer_never_blocks_continuous_moves_and_prevents_zero_ms_click_collapse() {
+        let mut seq = InputSequencer::default();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+        let record = |sent: &mut Vec<(u32, u32)>, input: SequencedInput| -> Result<bool, ()> {
+            sent.push((input.message, input.lparam));
+            Ok(true)
+        };
+        // Smooth trackpad/mouse motion dispatches every move immediately.
+        for x in 1..=4u32 {
+            seq.push(
+                SequencedInput {
+                    target: PointerTarget::Frame,
+                    message: 0x200,
+                    wparam: 0,
+                    lparam: x,
+                },
+                t0,
+                |i| record(&mut sent, i),
+            )
+            .unwrap();
+        }
+        assert_eq!(sent, vec![(0x200, 1), (0x200, 2), (0x200, 3), (0x200, 4)]);
+        assert!(!seq.has_pending());
+
+        // A Press+Release arriving back-to-back after a stall never collapses to 0 ms.
+        sent.clear();
+        seq.reset();
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x201,
+                wparam: 1,
+                lparam: 4,
+            },
+            t0,
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        seq.push(
+            SequencedInput {
+                target: PointerTarget::Frame,
+                message: 0x202,
+                wparam: 0,
+                lparam: 4,
+            },
+            t0,
+            |i| record(&mut sent, i),
+        )
+        .unwrap();
+        assert_eq!(sent, vec![(0x201, 4)]);
+        assert!(seq.has_pending());
+
+        // Reset on pause/focus loss drops queued clicks cleanly.
+        seq.reset();
+        assert!(!seq.has_pending());
     }
 }
