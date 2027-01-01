@@ -244,6 +244,35 @@ fn warm_long_loop(e: &mut Amd64Executor) {
     );
 }
 
+// spec: A64-AMD64-1, A64-AMD64-3, A64-AMD64-4
+#[test]
+fn a_full_length_loop_compiles_and_preserves_short_budgets() {
+    use crate::policy::tier1::LOOP_LIMIT;
+    let mut code = [0x83, 0xc0, 1].repeat(LOOP_LIMIT - 2); // add eax,1
+    code.extend([0xff, 0xc9, 0x0f, 0x85]); // dec ecx; jne head
+    code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+    let mut e = executor(&code);
+    e.state.regs[1] = 1000;
+    for _ in 0..super::tier2::HOT {
+        loop {
+            assert_eq!(e.dispatch(None), None);
+            if e.state.rip == G {
+                break;
+            }
+        }
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(G));
+    let mut oracle = executor(&code);
+    let head = e.state.clone();
+    let len = LOOP_LIMIT as u64;
+    for fuel in [65, 96, 97, len - 1, len] {
+        e.state = head.clone();
+        oracle.state = head.clone();
+        compare_dispatch(&mut e, &mut oracle, fuel, fuel);
+    }
+}
+
 // spec: A64-AMD64-1, A64-AMD64-4
 #[test]
 fn a_backedge_inside_a_forward_chain_promotes_short_visits() {
@@ -304,6 +333,31 @@ fn a_cold_second_backedge_does_not_hide_the_hot_latch() {
     assert_eq!(e.state.rip, HEAD);
     for _ in 1..super::tier2::HOT {
         assert_eq!(e.dispatch(None), None);
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(HEAD));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-4
+#[test]
+fn a_rejected_hot_edge_keeps_the_later_loop_candidate() {
+    let mut e = long_loop();
+    let other = HEAD + 600;
+    e.memory.write(other, &[0xe9]).unwrap();
+    e.memory.write(other + 1, &(-605i32).to_le_bytes()).unwrap();
+    for _ in 0..4 {
+        assert_eq!(e.dispatch(None), None);
+    }
+    // The second edge lies beyond the loop's own backward branch. Make
+    // only that edge and the head hot, then run the loop itself.
+    for _ in 0..super::tier2::HOT {
+        e.state.rip = other;
+        assert_eq!(e.dispatch(1), None);
+        assert_eq!(e.dispatch(32), None);
+    }
+    e.state.rip = HEAD;
+    for _ in 0..super::tier2::HOT {
+        assert_eq!(e.dispatch(LENGTH), None);
     }
     e.code.native.finish_compilation();
     assert!(e.code.native.optimized(HEAD));

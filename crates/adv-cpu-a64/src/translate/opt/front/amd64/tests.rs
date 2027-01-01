@@ -94,6 +94,17 @@ fn a_slice_holds_exactly_the_bytes_of_its_iterations() {
 
 // spec: A64-MEM-14
 #[test]
+fn repeated_operands_in_a_table_address_share_their_linear_form() {
+    let mut code = vec![0x48, 0x89, 0xd8]; // mov rax,rbx
+    code.extend([0x48, 0x01, 0xc0].repeat(32)); // add rax,rax
+    code.extend([0x8b, 0x14, 0x06, 0xff, 0xc9, 0x75, 0]); // mov edx,[rsi+rax]; dec ecx; jne
+    let form = form(&code).unwrap();
+    let slice = admit(&form, &[(1, 8), (3, 1), (6, DATA - (1 << 32))]).unwrap();
+    assert_eq!(slice.grants, [(DATA..DATA + 4, false)]);
+}
+
+// spec: A64-MEM-14
+#[test]
 fn a_slice_ends_where_the_view_or_the_arithmetic_does() {
     let up = indexed(&[0x48, 0xff, 0xc1]);
     let end = WINDOW.end;

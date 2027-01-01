@@ -167,10 +167,9 @@ pub(crate) struct Slice64 {
 struct Finder<'a> {
     func: &'a Func,
     defs: Vec<Option<Op>>,
-    /// Block 0's parameters and loads.
-    entry: BTreeMap<Value, Linear>,
-    /// The parameters of the loop head that advance by a constant.
-    params: BTreeMap<Value, Linear>,
+    /// Entry values and induction variables seed the analysis. A cached
+    /// failure is distinct from a value we have not visited.
+    known: BTreeMap<Value, Option<Linear>>,
     facts: Vec<Fact>,
 }
 
@@ -204,8 +203,7 @@ impl<'a> Finder<'a> {
         let mut finder = Self {
             func,
             defs: super::super::passes::definitions(func),
-            entry: BTreeMap::new(),
-            params: BTreeMap::new(),
+            known: BTreeMap::new(),
             facts: Vec::new(),
         };
         for (&source, &param) in func.entry.iter().zip(&func.blocks[0].params) {
@@ -215,7 +213,7 @@ impl<'a> Finder<'a> {
                 Source::GsBase => Atom::GsBase,
                 _ => continue,
             };
-            finder.entry.insert(param, Linear::atom(atom, 0));
+            finder.known.insert(param, Some(Linear::atom(atom, 0)));
         }
         for &(result, op) in &func.blocks[0].insts {
             if let (Some(r), Op::Load { width, addr, .. }) = (result, op)
@@ -224,17 +222,26 @@ impl<'a> Finder<'a> {
             {
                 let atom = Atom::Fact(finder.facts.len());
                 finder.facts.push(Fact::Loaded { at, width });
-                finder.entry.insert(r, Linear::atom(atom, 0));
+                finder.known.insert(r, Some(Linear::atom(atom, 0)));
             }
         }
         if let Some(l) = around {
-            let steps: Vec<_> = l.params.iter().zip(l.latch).collect();
-            for (i, (&p, &latch)) in steps.into_iter().enumerate() {
-                if let Some(step) = finder.step(l.params, p, latch)
+            let mut symbolic = Self {
+                func,
+                defs: finder.defs.clone(),
+                known: l
+                    .params
+                    .iter()
+                    .map(|&p| (p, Some(Linear::atom(Atom::Param(p), 0))))
+                    .collect(),
+                facts: Vec::new(),
+            };
+            for (i, (&p, &latch)) in l.params.iter().zip(l.latch).enumerate() {
+                if let Some(step) = symbolic.step(p, latch)
                     && let Some(first) = finder.linear(l.first[i])
                 {
                     let at = finder.induction(first, step);
-                    finder.params.insert(p, at);
+                    finder.known.insert(p, Some(at));
                 }
             }
         }
@@ -243,25 +250,16 @@ impl<'a> Finder<'a> {
 
     /// How the head's parameter `p` advances: by a constant at its width, or
     /// as an extended 32-bit value.
-    fn step(&self, params: &[Value], p: Value, latch: Value) -> Option<(u64, Option<bool>)> {
-        let mut symbolic = Self {
-            func: self.func,
-            defs: self.defs.clone(),
-            entry: BTreeMap::new(),
-            params: params
-                .iter()
-                .map(|&p| (p, Linear::atom(Atom::Param(p), 0)))
-                .collect(),
-            facts: Vec::new(),
-        };
+    fn step(&mut self, p: Value, latch: Value) -> Option<(u64, Option<bool>)> {
+        let op = self.defs[latch.0 as usize];
         let mut from = |v| {
-            let at = symbolic.linear(v)?;
+            let at = self.linear(v)?;
             (at.terms == [(Atom::Param(p), 1)]).then_some(at.offset)
         };
         if let Some(step) = from(latch) {
             return Some((step, None));
         }
-        match self.defs[latch.0 as usize]? {
+        match op? {
             Op::IntUnary(IntUnary::Widen, x) => Some((from(x)?, Some(false))),
             Op::IntUnary(IntUnary::SignWiden, x) => Some((from(x)?, Some(true))),
             _ => None,
@@ -294,19 +292,23 @@ impl<'a> Finder<'a> {
     /// The base and largest byte offset of a lookup by an unsigned byte.
     /// Only split 64-bit sums. An address-size override can wrap the whole
     /// sum before the segment base is added.
-    fn lookup(&mut self, v: Value) -> Option<(Linear, u64)> {
-        if self.func.ty(v) != Type::I64 {
-            return None;
-        }
-        if let Some(Op::Int(IntOp::Add, a, b)) = self.defs[v.0 as usize] {
-            for (base, index) in [(a, b), (b, a)] {
-                if let Some(base) = self.linear(base)
-                    && let Some((at, last)) = self.lookup(index)
-                {
-                    return Some((base.plus(at), last));
-                }
+    fn lookup(&mut self, mut v: Value) -> Option<(Linear, u64)> {
+        let mut base = Linear::default();
+        // The whole address is non-linear, so at most one addend is linear.
+        loop {
+            if self.func.ty(v) != Type::I64 {
+                return None;
             }
-            return None;
+            let Some(Op::Int(IntOp::Add, a, b)) = self.defs[v.0 as usize] else {
+                break;
+            };
+            if let Some(at) = self.linear(a) {
+                base = base.plus(at);
+                v = b;
+            } else {
+                base = base.plus(self.linear(b)?);
+                v = a;
+            }
         }
         let (index, shift) = match self.defs[v.0 as usize] {
             Some(Op::Int(IntOp::Shl, index, by)) => {
@@ -318,13 +320,39 @@ impl<'a> Finder<'a> {
             _ => (v, 0),
         };
         let last = byte_offset(&self.defs, index, 1 << shift)?;
-        Some((Linear::default(), u64::from(last)))
+        Some((base, u64::from(last)))
     }
 
-    fn linear(&mut self, v: Value) -> Option<Linear> {
-        if let Some(at) = self.entry.get(&v).or_else(|| self.params.get(&v)) {
-            return Some(at.clone());
+    /// Walk the SSA graph once per analysis. A full loop can have thousands
+    /// of dependencies, with both operands referring to the same subgraph.
+    fn linear(&mut self, root: Value) -> Option<Linear> {
+        let mut parents = Vec::new();
+        let mut v = root;
+        loop {
+            if !self.known.contains_key(&v) {
+                let mut missing = None;
+                let at = self.evaluate(v, &mut missing);
+                if let Some(input) = missing {
+                    parents.push(v);
+                    v = input;
+                    continue;
+                }
+                self.known.insert(v, at);
+            }
+            let Some(parent) = parents.pop() else {
+                return self.known[&root].clone();
+            };
+            v = parent;
         }
+    }
+
+    fn evaluate(&mut self, v: Value, missing: &mut Option<Value>) -> Option<Linear> {
+        let mut input = |v| {
+            self.known.get(&v).cloned().unwrap_or_else(|| {
+                *missing = Some(v);
+                None
+            })
+        };
         let constant = |defs: &[Option<Op>], v: Value| match defs[v.0 as usize] {
             Some(Op::Constant(_, n)) => Some(n as u64),
             _ => None,
@@ -334,20 +362,20 @@ impl<'a> Finder<'a> {
                 offset: n as u64,
                 ..Linear::default()
             },
-            Op::Int(IntOp::Add, a, b) => self.linear(a)?.plus(self.linear(b)?),
-            Op::Int(IntOp::Sub, a, b) => self.linear(a)?.plus(self.linear(b)?.scaled(u64::MAX)),
+            Op::Int(IntOp::Add, a, b) => input(a)?.plus(input(b)?),
+            Op::Int(IntOp::Sub, a, b) => input(a)?.plus(input(b)?.scaled(u64::MAX)),
             Op::Int(IntOp::Shl, a, b) => {
                 let bits = if self.func.ty(a) == Type::I64 { 63 } else { 31 };
                 let by = 1 << (constant(&self.defs, b)? & bits);
-                self.linear(a)?.scaled(by)
+                input(a)?.scaled(by)
             }
             Op::Int(IntOp::Mul, a, b) => {
                 let by = constant(&self.defs, b)?;
-                self.linear(a)?.scaled(by)
+                input(a)?.scaled(by)
             }
-            Op::IntUnary(IntUnary::Low32, a) => self.linear(a)?,
+            Op::IntUnary(IntUnary::Low32, a) => input(a)?,
             Op::IntUnary(kind @ (IntUnary::Widen | IntUnary::SignWiden), a) => {
-                let value = self.linear(a)?;
+                let value = input(a)?;
                 self.extend(value, kind == IntUnary::SignWiden, false)
             }
             _ => return None,

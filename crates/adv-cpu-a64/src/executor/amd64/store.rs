@@ -778,17 +778,32 @@ impl Store {
                 return;
             }
             let insns = latches.find_map(|latch| tier2::recover(memory, rip, latch));
+            let rejected = insns.is_none();
             let entry = self.entries.get_mut(&rip).unwrap();
             if insns.is_some() && self.compiler.is_none() {
                 self.compiler = Compiler64::new().ok();
             }
             let Some(insns) = insns.filter(|_| self.compiler.is_some()) else {
                 let cache = self.cache.as_mut().unwrap();
-                for patch in std::mem::take(&mut entry.back) {
-                    link(cache, patch, entry.body);
+                let body = entry.body;
+                let mut back = std::mem::take(&mut entry.back);
+                // Only hot edges were tried. A cold one may later reveal
+                // a different loop at the same head.
+                for patch in back.extract_if(.., |patch| {
+                    !rejected
+                        || patch.backedge.is_none_or(|(source, _, _)| {
+                            self.counters[self.entries[&source].counter] >= hot
+                        })
+                }) {
+                    link(cache, patch, body);
                 }
                 cache.sync();
-                entry.promotion = Promotion::None;
+                let entry = self.entries.get_mut(&rip).unwrap();
+                if back.is_empty() {
+                    entry.promotion = Promotion::None;
+                } else {
+                    entry.back = back;
+                }
                 return;
             };
             // A forward edge can skip bytes that Tier 1 never placed.
