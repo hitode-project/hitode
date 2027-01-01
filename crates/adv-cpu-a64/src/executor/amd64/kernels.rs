@@ -22,7 +22,7 @@ use crate::{
         Shift::Lsl,
         Size::{W, X},
     },
-    translate::front::amd64::{FlowControl, Instruction, K, M, gpr, trace, width},
+    translate::front::amd64::{FlowControl, Instruction, K, M, TRACE, gpr, trace, width},
 };
 use adv_cpu_core::amd64::{Access, Amd64State, GuestVa, SparseMemory};
 use std::{arch::aarch64::*, ops::Range};
@@ -37,8 +37,6 @@ const MIN_PACK: u64 = 24;
 /// Iterations in one batch of the pack kernel.
 const PACK: u64 = 8;
 const MAX_STREAMS: usize = 12;
-/// Unrolled filters fill one trace and end in the next.
-const LONG_TRACE: usize = 32;
 
 struct Latch {
     counter: usize,
@@ -522,15 +520,15 @@ unsafe extern "C" fn enter(
 }
 
 impl Kernel {
-    /// Trace an entry. A loop beyond the trace limit stays whole, with its
-    /// forward branches, so Tier 2 and kernels see the complete body.
+    /// Short loops and unrolled filters spanning two traces can run a kernel
+    /// immediately. Longer loops wait for a hot link to the entry.
     pub fn discover(memory: &mut SparseMemory, rip: u64) -> (Vec<Instruction>, Option<Self>) {
         let insns = trace(memory, rip);
         if tier2::candidate(&insns) {
             let kernel = Self::detect(&insns);
             return (insns, kernel);
         }
-        if insns.len() < LONG_TRACE
+        if insns.len() < TRACE
             || match insns[insns.len() - 1].flow_control() {
                 FlowControl::Next => false,
                 // A backward branch ends its trace on purpose.

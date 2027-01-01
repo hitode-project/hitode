@@ -229,6 +229,19 @@ impl CodeCache {
         start..(start + CHUNK).min(self.len)
     }
 
+    /// A neighbor can exit while we are recycling. Resume appending above
+    /// the last live chunk before considering a move to another lease.
+    pub fn resume_growth(&mut self, bytes: usize) -> bool {
+        let tail = CHUNK - self.high % CHUNK;
+        let next = self.high + if tail < bytes { tail } else { 0 };
+        if self.order.is_empty() || !self.extend_to(next + bytes) {
+            return false;
+        }
+        self.used = next;
+        self.limit = self.max_len;
+        true
+    }
+
     /// New chunks are appended in address order, even after a previous
     /// rollover. The owner unlinks the victim before selecting it for reuse.
     pub fn reclaim_index(&mut self, count: usize) -> usize {
@@ -841,6 +854,31 @@ mod tests {
         assert_eq!(cache.used(), 2 * page);
         assert!(cache.len() >= 3 * page);
         assert!(cache.append(&[NOP]).is_some());
+    }
+
+    // spec: A64-CTL-1, A64-CTL-13
+    #[test]
+    fn a_recycled_lease_can_grow_again_after_its_neighbor_exits() {
+        let backing = CodeCache::new(3 * CHUNK).unwrap();
+        let pool = CodePool::new(backing.len(), page_size().unwrap()).unwrap();
+        let mut cache = CodeCache {
+            storage: Storage::Lease(pool.lease(2 * CHUNK).unwrap()),
+            len: 2 * CHUNK,
+            ..backing
+        };
+        let neighbor = pool.lease(CHUNK).unwrap();
+        let base = cache.base();
+        cache.select(2 * CHUNK - 4, 2 * CHUNK);
+        cache.append(&[NOP]).unwrap();
+        assert_eq!(cache.reclaim_index(2), 0);
+        cache.select(0, CHUNK);
+        assert!(!cache.resume_growth(4));
+        drop(neighbor);
+        assert!(cache.resume_growth(4));
+        assert_eq!(cache.append(&[NOP]), Some(base + 2 * CHUNK));
+        assert_eq!(cache.reclaim_index(3), 1);
+        assert_eq!(cache.reclaim_index(3), 0);
+        assert_eq!(cache.reclaim_index(3), 2);
     }
 
     // spec: A64-CTL-2

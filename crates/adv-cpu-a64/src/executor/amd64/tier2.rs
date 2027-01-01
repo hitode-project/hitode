@@ -8,10 +8,23 @@ use super::{
 };
 use crate::{
     encode::{self as a, Index, Size::X},
-    translate::front::amd64::{Instruction, K, M, R, gpr},
+    policy::tier1::LOOP_LIMIT,
+    translate::front::amd64::{Instruction, K, M, R, gpr, trace_until},
 };
 
 pub(super) const HOT: u8 = 8;
+
+/// Only an observed backedge pays for decoding across cold trace boundaries.
+/// Use a single decoder walk so forward joins survive those boundaries and
+/// instruction-specific stops still end the path.
+pub(super) fn recover(
+    memory: &mut adv_cpu_core::amd64::SparseMemory,
+    head: u64,
+    latch: u64,
+) -> Option<Vec<Instruction>> {
+    let insns = trace_until(memory, head, LOOP_LIMIT, latch);
+    (insns.last()?.ip() == latch && candidate(&insns)).then_some(insns)
+}
 
 pub(super) fn candidate(insns: &[Instruction]) -> bool {
     let Some((last, body)) = insns.split_last() else {

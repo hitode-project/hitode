@@ -130,6 +130,10 @@ impl Asm {
     /// Finds out-of-range bit tests. Re-emit with those branches widened
     /// so all users of code offsets see the same layout.
     pub fn widen_bit_tests(&mut self) -> bool {
+        // Even a branch to the label just past the buffer fits.
+        if self.bit_tests == 0 || self.words.len() < 8192 {
+            return false;
+        }
         let mut changed = false;
         for &(at, label, fixup) in &self.fixups {
             if let Fixup::Tbz(_, _, _, index) = fixup {

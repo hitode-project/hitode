@@ -1,6 +1,6 @@
 //! Only immutable translation inputs cross the queue. The owner publishes
 //! code and recovery sites together, after checking the entry's ticket.
-use super::{lower::Window, offload::OffloadPlan, ssa, tier1};
+use super::{kernels::Kernel, lower::Window, offload::OffloadPlan, ssa, tier1};
 use crate::translate::front::amd64::Instruction;
 use adv_cpu_core::HostFeatures;
 use std::{
@@ -18,6 +18,7 @@ pub(super) struct Job {
     pub rip: u64,
     pub identity: (u64, u64),
     pub insns: Vec<Instruction>,
+    pub extended: bool,
     pub window: Option<Window>,
     pub features: HostFeatures,
     pub counter: usize,
@@ -31,6 +32,8 @@ pub(super) struct Compiled {
     pub identity: (u64, u64),
     pub ticket: u64,
     pub unit: tier1::Unit,
+    pub count: u64,
+    pub kernel: Option<Kernel>,
     pub plan: Option<OffloadPlan>,
     pub ssa: Option<ssa::Compiled>,
 }
@@ -85,6 +88,12 @@ impl Compiler64 {
                             identity: job.identity,
                             ticket,
                             unit,
+                            count: job.insns.len() as u64,
+                            kernel: if job.extended {
+                                Kernel::detect(&job.insns)
+                            } else {
+                                None
+                            },
                             plan: OffloadPlan::classify(&job.insns),
                             ssa: ssa::Compiled::new(
                                 &job.insns,

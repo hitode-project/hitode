@@ -198,10 +198,24 @@ pub(crate) fn decode(bytes: &[u8], ip: u64) -> Instruction {
     Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode()
 }
 
+pub(crate) const TRACE: usize = 32;
+
 pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
+    trace_until(memory, start, TRACE, u64::MAX)
+}
+
+pub(crate) fn trace_until(
+    memory: &mut SparseMemory,
+    start: u64,
+    limit: usize,
+    last: u64,
+) -> Vec<Instruction> {
     let mut rip = start;
     let mut insns = Vec::new();
-    for _ in 0..32 {
+    for _ in 0..limit {
+        if rip > last {
+            break;
+        }
         let Ok(i) = memory.with_executable_bytes(rip, |bytes| {
             Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE).decode()
         }) else {

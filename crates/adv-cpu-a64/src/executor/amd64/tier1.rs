@@ -209,11 +209,39 @@ pub(super) fn compile_site(
     checked: bool,
     calls: Option<shadow::CallLoop>,
 ) -> Unit {
+    let mut layout = Asm::new();
+    loop {
+        match emit_site(
+            insns,
+            window,
+            features,
+            (layout, optimize),
+            counter,
+            checked,
+            calls.as_ref(),
+        ) {
+            Ok(unit) => return unit,
+            Err(mut a) => {
+                a.rewind();
+                layout = a;
+            }
+        }
+    }
+}
+
+fn emit_site(
+    insns: &[Instruction],
+    window: Option<Window>,
+    features: adv_cpu_core::HostFeatures,
+    (mut a, optimize): (Asm, bool),
+    counter: usize,
+    checked: bool,
+    calls: Option<&shadow::CallLoop>,
+) -> Result<Unit, Asm> {
     let mut proof = Proof::new(
         insns,
         window.is_some() && !checked && tier2::balanced_joins(insns),
     );
-    let mut a = Asm::new();
     let exit = a.label();
     let end = a.label();
     let indirect = a.label();
@@ -675,7 +703,12 @@ pub(super) fn compile_site(
     } else {
         None
     };
-    Unit {
+    // Long loops can put a checked store more than 32 KiB from its
+    // continuation. Rebuild the offsets and recovery sites together.
+    if l.a.widen_bit_tests() {
+        return Err(l.a);
+    }
+    Ok(Unit {
         strip,
         words: l.a.finish(),
         #[cfg(test)]
@@ -683,5 +716,5 @@ pub(super) fn compile_site(
         entry,
         sites: l.sites,
         links,
-    }
+    })
 }

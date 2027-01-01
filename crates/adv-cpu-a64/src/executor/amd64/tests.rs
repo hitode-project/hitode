@@ -58,6 +58,160 @@ fn asynchronous_promotion_rejects_a_rewritten_head() {
     assert_eq!(e.interpreter_fallbacks(), 0);
 }
 
+// The head fills three cold traces on one page. The latch and a faulting
+// load live on the next, outside the head's initial decode.
+const HEAD: u64 = G + 4096 - 96 * 3;
+const LENGTH: u64 = 118;
+
+fn long_loop() -> Amd64Executor {
+    let mut code = [0x83, 0xc0, 1].repeat(115); // add eax,1
+    code.extend([0x8b, 0x16, 0xff, 0xc9, 0x0f, 0x85]); // mov edx,[rsi]; dec ecx; jne head
+    code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+    let mut e = executor(&[]);
+    e.memory.write(HEAD, &code).unwrap();
+    e.state.rip = HEAD;
+    e.state.regs[1] = 1000;
+    e.state.regs[6] = DATA;
+    e
+}
+
+fn warm_long_loop(e: &mut Amd64Executor) {
+    for offset in [96, 192, 288, 0] {
+        assert_eq!(e.dispatch(None), None);
+        assert_eq!(e.state.rip, HEAD + offset);
+    }
+    for _ in 1..super::tier2::HOT {
+        assert_eq!(e.dispatch(None), None);
+        assert_eq!(e.state.rip, HEAD);
+    }
+    let hits = u32::from(super::tier2::HOT);
+    assert_eq!(
+        e.observed_entries(),
+        [0, 96, 192, 288].map(|at| (GuestVa(HEAD + at), hits))
+    );
+}
+
+// spec: A64-AMD64-1, A64-AMD64-4
+#[test]
+fn a_cold_second_backedge_does_not_hide_the_hot_latch() {
+    let mut e = long_loop();
+    let other = HEAD + 600;
+    e.memory.write(other, &[0xe9]).unwrap();
+    e.memory.write(other + 1, &(-605i32).to_le_bytes()).unwrap();
+    for offset in [96, 192, 288, 0] {
+        assert_eq!(e.dispatch(None), None);
+        assert_eq!(e.state.rip, HEAD + offset);
+    }
+    e.state.rip = other;
+    assert_eq!(e.dispatch(1), None);
+    assert_eq!(e.state.rip, HEAD);
+    for _ in 1..super::tier2::HOT {
+        assert_eq!(e.dispatch(None), None);
+    }
+    e.code.native.finish_compilation();
+    assert!(e.code.native.optimized(HEAD));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-3, A64-AMD64-4
+#[test]
+fn hot_link_promotes_four_cold_traces_and_preserves_the_tail() {
+    let mut e = long_loop();
+    warm_long_loop(&mut e);
+    e.code.native.finish_compilation();
+    assert_eq!(e.async_tier2_compilations(), 1);
+    let mut oracle = long_loop();
+    oracle.state = e.state.clone();
+    let work = LENGTH * 32;
+    compare_dispatch(&mut e, &mut oracle, work + 17, work);
+    assert_eq!(e.optimized_iterations(), 32);
+    assert_eq!(
+        e.observed_entries()[0],
+        (GuestVa(HEAD), 32 + u32::from(super::tier2::HOT))
+    );
+    for (_, hits) in &e.observed_entries()[1..] {
+        assert_eq!(*hits, u32::from(super::tier2::HOT));
+    }
+    let head = e.state.clone();
+    for fuel in [1, 31, 32, 64, 96, LENGTH - 1, LENGTH] {
+        e.state = head.clone();
+        oracle.state = head.clone();
+        compare_dispatch(&mut e, &mut oracle, fuel, fuel);
+    }
+    e.state = head;
+    e.state.regs[6] = SP;
+    oracle.state = e.state.clone();
+    for _ in 0..115 {
+        assert_eq!(
+            oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
+            None
+        );
+    }
+    let exit = oracle.tier0.step(&mut oracle.state, &mut oracle.memory);
+    assert!(matches!(exit, Some(Exit64::Fault(_))));
+    assert_eq!(e.dispatch(LENGTH), exit);
+    assert_eq!(e.state, oracle.state);
+    assert_eq!(e.interpreter_fallbacks(), 0);
+}
+
+// spec: A64-AMD64-1, A64-AMD64-4
+#[test]
+fn rewriting_the_last_trace_cancels_a_pending_loop() {
+    let mut e = long_loop();
+    warm_long_loop(&mut e);
+    e.memory.write(G + 4096 + 2, &[2]).unwrap();
+    assert_eq!(e.dispatch(1), None);
+    e.code.native.finish_compilation();
+    assert_eq!(e.async_tier2_compilations(), 0);
+    assert!(!e.code.native.optimized(HEAD));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-3, A64-AMD64-4
+#[test]
+fn a_hot_forward_join_spans_unplaced_traces() {
+    // test edx,edx; jz tail; 64 adds; tail: stc; 15 adds; dec ecx; jne head
+    let mut code = vec![0x85, 0xd2, 0x0f, 0x84, 192, 0, 0, 0];
+    code.extend([0x83, 0xc0, 1].repeat(64));
+    let tail = G + code.len() as u64;
+    code.push(0xf9);
+    code.extend([0x83, 0xc0, 1].repeat(15));
+    code.extend([0xff, 0xc9, 0x0f, 0x85]);
+    code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+    let mut e = executor(&code);
+    e.state.regs[1] = 1000;
+    // Start in the tail, so its patch waits for an unplaced head.
+    e.state.rip = tail;
+    assert_eq!(e.dispatch(None), None);
+    promote(&mut e, 84);
+    assert!(e.code.native.joined(G));
+    let mut oracle = executor(&code);
+    oracle.state = e.state.clone();
+    compare_dispatch(&mut e, &mut oracle, 3 * 84, 3 * 20);
+    // The original tail now links straight into the whole region.
+    e.state.rip = tail;
+    e.state.regs[2] = 1;
+    oracle.state = e.state.clone();
+    compare_dispatch(&mut e, &mut oracle, 18 + 2 * 84, 18 + 2 * 84);
+}
+
+// spec: A64-AMD64-3, A64-TR-1
+#[test]
+fn long_loop_store_branches_reach_their_recovery_sites() {
+    let mut code = [0x89, 0x06].repeat(256); // mov [rsi],eax
+    code.extend([0xff, 0xc9, 0x0f, 0x85]); // dec ecx; jne head
+    code.extend((-(code.len() as i32 + 4)).to_le_bytes());
+    let mut e = executor(&code);
+    let insns = super::tier2::recover(&mut e.memory, G, G + 514).unwrap();
+    let unit = super::tier1::compile(
+        &insns,
+        e.memory.aperture().map(Into::into),
+        adv_cpu_core::HostFeatures::get(),
+        true,
+        0,
+        false,
+    );
+    assert_eq!(unit.sites.len(), 256);
+}
+
 // spec: A64-MEM-5, A64-MEM-10, A64-AMD64-1
 #[test]
 fn native_fault_restores_the_committed_prefix() {
