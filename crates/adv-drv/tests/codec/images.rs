@@ -42,7 +42,7 @@ fn distribution_images_are_not_scanned() {
         .keys()
         .next()
         .unwrap();
-    m.visit_context(None, |e| note_image(e, base, PAGE, &[]))
+    m.visit_context(None, |e| note_image(e, base, PAGE, &[], &[]))
         .unwrap();
     assert!(m.ext.get::<Images>().mapped.is_empty());
     assert!(stats(&m.ext).unwrap().last_rejection.is_none());
@@ -192,17 +192,17 @@ fn each_mapped_image_is_scanned_once_and_retirement_allows_remapping() {
         start: base,
         len: PAGE,
     }];
-    m.visit_context(None, |e| note_image(e, base, PAGE, &ranges))
+    m.visit_context(None, |e| note_image(e, base, PAGE, &ranges, &[]))
         .unwrap();
     assert_eq!(m.ext.get::<Images>().mapped.len(), 1);
     assert!(stats(&m.ext).unwrap().last_rejection.is_none());
     // An invalid second scan would record an executable-range rejection.
-    m.visit_context(None, |e| note_image(e, base, PAGE, &[]))
+    m.visit_context(None, |e| note_image(e, base, PAGE, &[], &[]))
         .unwrap();
     assert!(stats(&m.ext).unwrap().last_rejection.is_none());
     m.visit_context(None, |e| forget_image(e, base)).unwrap();
     assert!(m.ext.get::<Images>().mapped.is_empty());
-    m.visit_context(None, |e| note_image(e, base, PAGE, &ranges))
+    m.visit_context(None, |e| note_image(e, base, PAGE, &ranges, &[]))
         .unwrap();
     assert_eq!(m.ext.get::<Images>().mapped.len(), 1);
 }
@@ -211,7 +211,7 @@ fn each_mapped_image_is_scanned_once_and_retirement_allows_remapping() {
 #[test]
 fn guest_mode_does_not_scan_or_bind() {
     let mut m = machine(Mode::Guest);
-    m.visit_context(None, |e| note_image(e, 0x400000, PAGE, &[]))
+    m.visit_context(None, |e| note_image(e, 0x400000, PAGE, &[], &[]))
         .unwrap();
     assert!(m.ext.get::<Images>().mapped.is_empty());
     assert!(stats(&m.ext).unwrap().last_rejection.is_none());

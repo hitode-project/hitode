@@ -158,6 +158,8 @@ dependencies = [
  "adv-sync",
  "adv-unix",
  "adv-wineserver",
+ "iced-x86",
+ "memchr",
 ]
 
 [[package]]

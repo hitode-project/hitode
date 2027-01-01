@@ -15,7 +15,9 @@ mod ogg;
 mod readahead;
 mod rows;
 mod run_ahead;
+mod sandbox;
 mod theora;
+mod theora_proof;
 pub mod vorbisfile;
 
 pub use mdct::{BUNDLED_SIGNATURES, Stats};
@@ -70,7 +72,7 @@ pub fn install(ext: &mut Ext, mode: Mode) {
                     (len != 0).then_some(ExecutableRange { start, len })
                 })
                 .collect();
-            note_image(env, base, pe.size_of_image, &ranges)
+            note_image(env, base, pe.size_of_image, &ranges, &exports(base, pe))
         },
         unmapped: forget_image,
     });
@@ -93,7 +95,25 @@ pub fn host_fn(module: &str, name: &str) -> Option<HostFn> {
         .or_else(|| theora::host_fn(module, name))
 }
 
-fn note_image(env: &mut Env<'_>, base: u32, size: u32, ranges: &[ExecutableRange]) {
+/// The functions an image offers to others. A table too damaged to read only
+/// leaves fewer functions to recognize.
+fn exports(base: u32, pe: &adv_pe::Pe) -> Vec<u32> {
+    let exports = pe.exports().unwrap_or_default().into_iter();
+    exports
+        .filter_map(|export| match export.target {
+            adv_pe::ExportTarget::Rva(rva) => Some(base.wrapping_add(rva)),
+            adv_pe::ExportTarget::Forwarder(_) => None,
+        })
+        .collect()
+}
+
+fn note_image(
+    env: &mut Env<'_>,
+    base: u32,
+    size: u32,
+    ranges: &[ExecutableRange],
+    exports: &[u32],
+) {
     if mode(env.ext) == Mode::Guest
         || env
             .ext
@@ -105,14 +125,22 @@ fn note_image(env: &mut Env<'_>, base: u32, size: u32, ranges: &[ExecutableRange
         return;
     }
     env.ext.get_mut::<Images>().mapped.insert(base, size);
-    if let Err(error) = mdct::bind(env, base, size, ranges)
-        .and_then(|()| ogg::bind(env, ranges))
-        .and_then(|()| theora::bind(env, ranges))
-        .and_then(|()| match mode(env.ext) {
-            Mode::Native => inflate::bind(env, ranges),
+    let image = base..base.saturating_add(size);
+    let code: Vec<_> = ranges
+        .iter()
+        .map(|range| range.start..range.start.saturating_add(range.len))
+        .collect();
+    // No library depends on another one's admission.
+    let results = [
+        mdct::bind(env, base, size, ranges),
+        ogg::bind(env, ranges),
+        theora::bind(env, image.clone(), &code, exports),
+        match mode(env.ext) {
+            Mode::Native => inflate::bind(env, image, &code),
             Mode::Guest | Mode::Verify => Ok(()),
-        })
-    {
+        },
+    ];
+    if let Some(error) = results.into_iter().find_map(Result::err) {
         mdct::rejected(env.ext, error);
     }
 }

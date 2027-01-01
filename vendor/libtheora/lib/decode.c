@@ -422,6 +422,7 @@ static int oc_dec_init(oc_dec_ctx *_dec,const th_info *_info,
   _dec->adv_slots=1;
   _dec->adv_refs=refs;
   _dec->adv_reserved=0;
+  _dec->adv_whole_empty=0;
   memset(_dec->adv_dc_qis,0,sizeof(_dec->adv_dc_qis));
   memset(_dec->adv_pp_data,0,sizeof(_dec->adv_pp_data));
   _dec->stripe_cb.ctx=NULL;
@@ -2945,7 +2946,8 @@ int th_decode_packetin(th_dec_ctx *_dec,const ogg_packet *_op,
     oc_dec_init_dummy_frame(_dec,refi);
   }
   /*If this was an inter frame with no coded blocks...*/
-  if(_dec->state.ntotal_coded_fragis<=0){
+  if(_dec->state.ntotal_coded_fragis<=0
+   &&!(_dec->adv_whole_empty&&_op->bytes!=0)){
     /*Just update the granule position and return.*/
     _dec->state.granpos=(_dec->state.keyframe_num+_dec->state.granpos_bias<<
      _dec->state.info.keyframe_granule_shift)

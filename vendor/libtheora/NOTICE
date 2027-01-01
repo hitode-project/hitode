@@ -17,3 +17,5 @@ Residual decoding builds a flattened Huffman lookup from the imported setup
 and refills a 64-bit reservoir with the reference reader's cursor and EOF rules.
 Run-ahead reserves reference slots while staged frames are live. Each slot
 keeps its postprocessed output and DC quantizer history with its pixels.
+An option decodes a whole frame for a packet that codes no block, as releases
+before 1.2 do.
