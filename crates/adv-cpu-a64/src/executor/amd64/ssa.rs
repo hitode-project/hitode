@@ -1,6 +1,6 @@
-//! Private entry to the bodies of AMD64 optimizer forms. The owner calls one
-//! outside its linked code. No linked code, branch table or shadow slot ever
-//! names such a body.
+//! Private entry to the bodies of AMD64 optimizer forms. Neither a link nor
+//! a return slot names a private body. A linked backedge can ask the owner
+//! for the current body by RIP and run it under an existing proof.
 //!
 //! A lease of the direct view covers every unchecked access. A guarded
 //! body leases its frame cells and a mixed body leases proven streams and
@@ -18,7 +18,7 @@ use super::{
 use crate::{
     asm::Asm,
     translate::{
-        front::amd64::Instruction,
+        front::amd64::{FlowControl, Instruction},
         lower::fp_state,
         opt::{
             back::amd64::{Amd64Config, Guards64, Leave, lower_amd64},
@@ -50,6 +50,7 @@ pub(super) struct Compiled {
     pub words: Vec<u32>,
     /// By byte offsets in the words. A leased body has none.
     pub sites: Vec<Site>,
+    pub linkable: bool,
     entry: Entry,
 }
 
@@ -118,6 +119,7 @@ pub(super) struct Installed {
     len: usize,
     entry: Entry,
     proof: Option<Proof>,
+    reused: bool,
     /// Arrivals left to the ordinary body before the next attempt.
     skip: u32,
     refusals: u32,
@@ -157,14 +159,8 @@ fn combine(grants: &mut Vec<(Range<u64>, Access)>) {
 }
 
 impl Proof {
-    fn matches(
-        &self,
-        memory: &SparseMemory,
-        state: &Amd64State,
-        mut inputs: u16,
-        budget: u64,
-    ) -> bool {
-        if self.budget != budget || self.fs != state.fs_base || self.gs != state.gs_base {
+    fn matches(&self, memory: &SparseMemory, state: &Amd64State, mut inputs: u16) -> bool {
+        if self.fs != state.fs_base || self.gs != state.gs_base {
             return false;
         }
         while inputs != 0 {
@@ -276,6 +272,12 @@ impl Compiled {
         Some(Self {
             words: function.words,
             sites: function.sites,
+            // Only a single counted exit can bypass short-visit accounting.
+            linkable: !entry.masked
+                && matches!(&entry.access, Access64::Leased { admission, .. } if admission.counted())
+                && insns[..insns.len() - 1]
+                    .iter()
+                    .all(|i| i.flow_control() == FlowControl::Next),
             entry,
         })
     }
@@ -287,6 +289,7 @@ impl Compiled {
             len: self.words.len() * 4,
             entry: self.entry,
             proof: None,
+            reused: false,
             skip: 0,
             refusals: 0,
         }
@@ -340,6 +343,46 @@ impl Installed {
             return Attempt::Retired;
         }
         Attempt::Refused
+    }
+
+    pub fn can_link(&self, slice: &Slice) -> bool {
+        self.reused
+            && slice.charged >= LEAST
+            // A linked arrival has already spent at least one iteration.
+            && self.proof.as_ref().is_some_and(|p| p.fuel + self.entry.count <= u64::from(crate::policy::worker::COMPUTATION_SLICE))
+            && matches!(self.entry.access, Access64::Leased { .. })
+    }
+
+    /// A linked arrival may have less fuel than its original owner visit.
+    /// Run only if the entire approved slice still fits. Never build a
+    /// proof or switch forms while the caller has linked code on the stack.
+    pub fn cached(
+        &self,
+        root: usize,
+        memory: &SparseMemory,
+        state: &mut Amd64State,
+        fuel: u64,
+        runtime: &mut Runtime,
+    ) -> Option<(u64, u64)> {
+        let proof = self.proof.as_ref()?;
+        if self.refusals != 0
+            || proof.fuel > fuel
+            || !matches!(self.entry.access, Access64::Leased { .. })
+        {
+            return None;
+        }
+        let base = memory.direct_base(proof.lease)?;
+        if !proof.matches(memory, state, self.entry.inputs) {
+            return None;
+        }
+        // SAFETY: a linked call selects only a fully leased integer form.
+        // The same state inputs under the renewed lease authorize exactly
+        // the original fuel, independently of the caller's remaining fuel.
+        // This form does not touch FP control or depend on a TLB. Its
+        // segment bases and remaining fuel already belong to this chain.
+        unsafe { invoke(root + self.offset, state, runtime, base, proof.fuel) };
+        let charged = proof.fuel - runtime.remaining;
+        Some((charged, charged.div_ceil(self.entry.count)))
     }
 
     fn refuse(&mut self) {
@@ -401,19 +444,33 @@ impl Installed {
         state: &Amd64State,
         fuel: u64,
     ) -> Option<(usize, u64)> {
+        if let Some(proof) = &self.proof
+            && let Some(base) = memory.direct_base(proof.lease)
+            && proof.budget == fuel
+            && proof.matches(memory, state, self.entry.inputs)
+        {
+            self.reused = true;
+            return Some((base, proof.fuel));
+        }
+        self.refresh(memory, state, fuel)
+    }
+
+    // Keep range construction and its temporaries off the hit path.
+    #[inline(never)]
+    fn refresh(
+        &mut self,
+        memory: &mut SparseMemory,
+        state: &Amd64State,
+        fuel: u64,
+    ) -> Option<(usize, u64)> {
         let mut prior = self
             .proof
             .as_mut()
-            .and_then(|p| Some((memory.direct_base(p.lease)?, p)));
-        if let Some((base, proof)) = &prior
-            && proof.matches(memory, state, self.entry.inputs, fuel)
-        {
-            return Some((*base, proof.fuel));
-        }
+            .filter(|p| memory.direct_base(p.lease).is_some());
         let access = |write| if write { Access::Write } else { Access::Read };
         let mut check = |memory: &mut SparseMemory, mut grants: Vec<(Range<u64>, Access)>| {
             combine(&mut grants);
-            if let Some((_, proof)) = &mut prior
+            if let Some(proof) = &mut prior
                 && proof.covers(&grants)
             {
                 // Keep the full authorization even when this visit is shorter.
@@ -478,6 +535,7 @@ impl Installed {
                 admitted
             }
         };
+        self.reused = false;
         self.proof = Some(Proof {
             lease,
             grants,
@@ -583,13 +641,27 @@ pub(super) unsafe fn enter(
 ) -> (Leave, u64) {
     let mut runtime = Runtime::slice(state, std::ptr::null(), features);
     // SAFETY: the caller vouches for the code and its accesses.
-    let leave = unsafe {
-        let entry: unsafe extern "C" fn(*mut Amd64State, *mut Runtime, usize, u64) -> u64 =
-            std::mem::transmute(root);
-        entry(state, &mut runtime, base, fuel)
-    };
+    let leave = unsafe { invoke(root, state, &mut runtime, base, fuel) };
     runtime.fp.fold(state);
     (LEAVES[leave as usize], runtime.remaining)
+}
+
+/// # Safety
+/// The private entry and all accesses for this fuel must be covered by
+/// the current lease. The runtime must belong to this state.
+unsafe fn invoke(
+    root: usize,
+    state: &mut Amd64State,
+    runtime: &mut Runtime,
+    base: usize,
+    fuel: u64,
+) -> u64 {
+    // SAFETY: the caller supplies a matching live entry.
+    unsafe {
+        let entry: unsafe extern "C" fn(*mut Amd64State, *mut Runtime, usize, u64) -> u64 =
+            std::mem::transmute(root);
+        entry(state, runtime, base, fuel)
+    }
 }
 
 /// Runs a guarded function, whose accesses may fault in the direct view.

@@ -50,12 +50,19 @@ struct Region {
     strip: Option<Strip>,
     plan: Option<OffloadPlan>,
     ssa: Option<ssa::Installed>,
+    bridge: Bridge,
     /// What joins this region to its neighbors once the owner need not see
     /// every arrival: its linked entry and its exits.
     links: Option<(usize, Vec<tier1::Link>)>,
 }
 
-struct Entry {
+enum Bridge {
+    None,
+    Pending(usize),
+    Linked,
+}
+
+pub(super) struct Entry {
     /// The emission position of this entry's first placement. A checked
     /// rebuild keeps it, but a new translation after a code write does not.
     born: usize,
@@ -71,8 +78,10 @@ struct Entry {
     count: u64,
     checked: bool,
 }
+#[derive(Clone, Copy)]
 struct Patch {
     at: usize,
+    cold: usize,
     veneer: usize,
     call: bool,
     /// Tier-1 source entry and branch RIP for a possible multi-block loop.
@@ -83,6 +92,7 @@ impl tier1::Link {
     fn patch(&self, root: usize) -> Patch {
         Patch {
             at: root + self.offset,
+            cold: root + self.cold,
             veneer: root + self.veneer,
             call: self.call,
             backedge: None,
@@ -208,6 +218,16 @@ pub(super) enum Run {
     Replay,
 }
 
+/// Linked calls update these only when a loop runs. Ordinary dispatch
+/// lends one pointer instead of clearing and folding counters per slice.
+#[derive(Default)]
+pub(super) struct LoopCounts {
+    pub kernel_runs: u64,
+    pub kernel_iterations: u64,
+    pub ssa_runs: u64,
+    pub ssa_iterations: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Store {
     cache: Option<CodeCache>,
@@ -218,10 +238,7 @@ pub(super) struct Store {
     pub offloaded_iterations: u64,
     /// Guest instructions charged, summed from the fuel each slice spent.
     pub charged: u64,
-    pub kernel_runs: u64,
-    pub kernel_iterations: u64,
-    pub ssa_runs: u64,
-    pub ssa_iterations: u64,
+    pub counts: LoopCounts,
     pub ssa_recoveries: u64,
     pub features: Option<HostFeatures>,
     values: FxHashMap<u64, SimdValue>,
@@ -247,6 +264,41 @@ pub(super) struct Store {
     pub faults: usize,
     #[cfg(test)]
     pub rep_blocks: u64,
+}
+
+/// The table is frozen while a serial chain runs. Resolve the current
+/// installation, never an address captured before a checked rebuild.
+unsafe extern "C" fn cached_loop(
+    state: *mut Amd64State,
+    runtime: *mut super::shadow::Runtime,
+    fuel: u64,
+    rip: u64,
+) -> u64 {
+    // SAFETY: Store::serial lends the state and runtime to this invocation.
+    // No region or counter can be replaced before the chain returns.
+    let (state, run) = unsafe { (&mut *state, &mut *runtime) };
+    state.rip = rip;
+    let entries = unsafe { &*run.entries };
+    let Some(entry) = entries.get(&rip) else {
+        return fuel;
+    };
+    let Some(region) = &entry.region else {
+        return fuel;
+    };
+    let Some(form) = &region.ssa else { return fuel };
+    if !matches!(region.bridge, Bridge::Linked) {
+        return fuel;
+    }
+    let memory = unsafe { &*run.memory };
+    let Some((charged, iterations)) = form.cached(region.root, memory, state, fuel, run) else {
+        return fuel;
+    };
+    let counts = unsafe { &mut *run.counts };
+    counts.ssa_runs += 1;
+    counts.ssa_iterations += iterations;
+    let hits = unsafe { &mut *run.counters.add(entry.counter) };
+    *hits = hits.saturating_add(iterations as u32);
+    fuel - charged
 }
 
 impl Store {
@@ -393,7 +445,7 @@ impl Store {
     }
 
     fn drain(&mut self) {
-        while let Some(result) = self.compiler.as_mut().and_then(Compiler64::poll) {
+        while let Some(mut result) = self.compiler.as_mut().and_then(Compiler64::poll) {
             // A surviving ticket still owns the same watched instructions
             // even if a write changed another page in this address space.
             if result.identity.0 != self.identity.0 {
@@ -407,6 +459,20 @@ impl Store {
             if !matches!(entry.promotion, Promotion::Pending(ticket) if ticket == result.ticket) {
                 continue;
             }
+            let bridge = (result.ssa.as_ref().is_some_and(|s| s.linkable)
+                && !entry.back.is_empty()
+                && entry.kernel.is_none()
+                && result.kernel.is_none()
+                && result.plan.is_none()
+                && result.unit.strip.is_none())
+            .then(|| {
+                let offset = result.unit.words.len() * 4;
+                result.unit.words.extend(abi::cached_loop(
+                    result.rip,
+                    cached_loop as *const () as usize,
+                ));
+                offset
+            });
             // Both bodies live in the same chunk, including their recovery sites.
             let private = result.ssa.as_ref().map_or(0, |ssa| ssa.words.len());
             let bytes = (result.unit.words.len() + private) * 4;
@@ -462,6 +528,7 @@ impl Store {
                 strip: result.unit.strip,
                 plan: result.plan,
                 ssa,
+                bridge: bridge.map_or(Bridge::None, Bridge::Pending),
                 links: Some((result.unit.entry, result.unit.links)),
             }));
             cache.sync();
@@ -513,6 +580,14 @@ impl Store {
     pub fn joined(&self, rip: u64) -> bool {
         let region = self.entries[&rip].region.as_ref();
         region.is_some_and(|region| region.links.is_none())
+    }
+
+    #[cfg(test)]
+    pub fn linked_form(&self, rip: u64) -> bool {
+        matches!(
+            self.entries[&rip].region.as_ref().unwrap().bridge,
+            Bridge::Linked
+        )
     }
 
     /// The addresses of the region's private body.
@@ -926,8 +1001,8 @@ impl Store {
                 .kernels[kernel]
                 .run(memory, state, fuel)
         {
-            self.kernel_runs += 1;
-            self.kernel_iterations += iterations;
+            self.counts.kernel_runs += 1;
+            self.counts.kernel_iterations += iterations;
             self.counters[counter] =
                 self.counters[counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
             // Compiled code finishes scratch state and flags in this slice.
@@ -961,10 +1036,41 @@ impl Store {
                 sites: &self.chunks[(region.root - self.cache.as_ref().unwrap().base()) / CHUNK]
                     .sites,
             };
-            match ssa.run(region.root, memory, state, fuel, limit.is_none(), recovery) {
+            let attempt = ssa.run(region.root, memory, state, fuel, limit.is_none(), recovery);
+            // A full visit that needs new input proofs, guards or backoff
+            // ends the stable phase. Restore the original latch exits once.
+            if matches!(region.bridge, Bridge::Linked)
+                && limit.is_none()
+                && !matches!(&attempt, ssa::Attempt::Ran(slice) if ssa.can_link(slice))
+            {
+                let cache = self.cache.as_mut().unwrap();
+                for &patch in &entry.back {
+                    link(cache, patch, patch.cold);
+                }
+                cache.sync();
+                region.bridge = Bridge::None;
+            }
+            match attempt {
                 ssa::Attempt::Ran(slice) => {
-                    self.ssa_runs += 1;
-                    self.ssa_iterations += slice.iterations;
+                    // A chain saves a dispatch only if the exit also has
+                    // native code. Decide once on the first useful reuse.
+                    if let Bridge::Pending(offset) = region.bridge
+                        && ssa.can_link(&slice)
+                    {
+                        let exit = self.ibt[state.rip as usize & (SLOTS - 1)];
+                        if state.rip != rip && exit.rip == state.rip && exit.body != 0 {
+                            let cache = self.cache.as_mut().unwrap();
+                            region.bridge = Bridge::Linked;
+                            for &patch in &entry.back {
+                                link(cache, patch, region.root + offset);
+                            }
+                            cache.sync();
+                        } else {
+                            region.bridge = Bridge::None;
+                        }
+                    }
+                    self.counts.ssa_runs += 1;
+                    self.counts.ssa_iterations += slice.iterations;
                     self.charged += slice.charged;
                     self.counters[counter] =
                         self.counters[counter].saturating_add(slice.iterations as u32);
@@ -1045,6 +1151,8 @@ impl Store {
             self.features.unwrap_or_else(HostFeatures::get),
             self.counters.as_mut_ptr(),
         );
+        runtime.entries = &self.entries;
+        runtime.counts = &mut self.counts;
         let pointer = std::ptr::from_mut(&mut runtime).cast();
         let active = fault::Active {
             base: self.cache.as_ref().unwrap().base(),
@@ -1094,8 +1202,6 @@ impl Store {
         runtime.fp.fold(state);
         let remaining = runtime.remaining;
         self.charged += fuel - remaining;
-        self.kernel_runs += runtime.kernel_runs;
-        self.kernel_iterations += runtime.kernel_iterations;
         fiber.finish(runtime);
         if result == abi::GUARD {
             if !self.entries[&state.rip].checked {
@@ -1157,6 +1263,7 @@ fn cross_domain_bl_preserves_the_return_pc() {
         &mut cache,
         Patch {
             at: root + 4,
+            cold: root + 8,
             veneer: root + 12,
             call: true,
             backedge: None,

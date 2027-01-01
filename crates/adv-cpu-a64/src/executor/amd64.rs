@@ -248,7 +248,7 @@ impl Amd64Executor {
     pub fn kernel_runs(&self) -> u64 {
         #[cfg(native)]
         {
-            self.code.native.kernel_runs
+            self.code.native.counts.kernel_runs
         }
         #[cfg(not(native))]
         {
@@ -260,7 +260,7 @@ impl Amd64Executor {
     pub fn kernel_iterations(&self) -> u64 {
         #[cfg(native)]
         {
-            self.code.native.kernel_iterations
+            self.code.native.counts.kernel_iterations
         }
         #[cfg(not(native))]
         {
@@ -272,7 +272,7 @@ impl Amd64Executor {
     pub fn optimized_loop_runs(&self) -> u64 {
         #[cfg(native)]
         {
-            self.code.native.ssa_runs
+            self.code.native.counts.ssa_runs
         }
         #[cfg(not(native))]
         {
@@ -284,7 +284,7 @@ impl Amd64Executor {
     pub fn optimized_iterations(&self) -> u64 {
         #[cfg(native)]
         {
-            self.code.native.ssa_iterations
+            self.code.native.counts.ssa_iterations
         }
         #[cfg(not(native))]
         {

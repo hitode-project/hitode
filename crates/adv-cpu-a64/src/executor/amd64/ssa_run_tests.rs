@@ -549,6 +549,66 @@ fn prepare_lookups(e: &mut Amd64Executor) {
     e.state.regs[8] = DATA + 0xc000;
 }
 
+// spec: A64-AMD64-1, A64-AMD64-2, A64-AMD64-3, A64-AMD64-4
+#[test]
+fn linked_latch_uses_only_a_live_proof_that_fits() {
+    let mut code = lookups(&[]);
+    let next = G + code.len() as u64;
+    code.extend([0xff, 0xc3, 0x0f, 5]); // inc ebx; syscall
+    let mut pair = Pair::new(&code, |e| {
+        prepare_lookups(e);
+        e.state.regs[1] = 1023;
+        // Jump to the Tier 1 head. Its first iteration is already paid
+        // when the latch reaches the cached form.
+        e.memory
+            .write(G + 4096, &[0xe9, 0xfb, 0xef, 0xff, 0xff])
+            .unwrap();
+        e.memory.watch_code(G + 4096, 5);
+    });
+    pair.code.end = next;
+    let start = pair.native.state.clone();
+    // The successor must have an indirect slot before the second visit.
+    pair.native.state.rip = next;
+    assert_eq!(pair.native.dispatch(None), None);
+    for _ in 0..2 {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+        }
+        pair.finish(None, "warm");
+    }
+    let count = 9;
+    let pages = pair.native.memory.lease_page_checks;
+    for (trips, budget, watch, hit) in [
+        (1024, None, false, true),
+        (1023, None, false, false),
+        (1024, Some(4096), false, false),
+        (1024, Some(2 + count * 1024), false, true),
+        (1024, None, true, false),
+    ] {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+            e.state.rip = G + 4096;
+            e.state.regs[1] = trips;
+            if watch {
+                e.memory.watch_code(DATA + 0xa000, 1);
+            }
+        }
+        let before = pair.native.charged_instructions();
+        let runs = pair.native.optimized_loop_runs();
+        assert_eq!(pair.native.dispatch(budget), None);
+        let retired = 1 + count * if hit { trips } else { 1 } + u64::from(hit);
+        assert_eq!(pair.native.charged_instructions() - before, retired);
+        assert_eq!(pair.native.optimized_loop_runs() - runs, u64::from(hit));
+        assert_eq!(pair.native.memory.lease_page_checks, pages);
+        pair.retire(retired, "linked latch");
+        assert!(pair.native.code.native.linked_form(G));
+    }
+    // A rejected full visit withdraws the link. Explicitly bounded
+    // arrivals above did not retarget the latch.
+    assert_eq!(pair.native.dispatch(None), None);
+    assert!(!pair.native.code.native.linked_form(G));
+}
+
 // spec: A64-AMD64-2, A64-AMD64-3
 #[test]
 fn a_shorter_slice_can_leave_a_gap_in_a_combined_grant() {
@@ -565,6 +625,7 @@ fn a_shorter_slice_can_leave_a_gap_in_a_combined_grant() {
         pair.finish(None, "output before the slot");
         assert_eq!(pair.native.memory.lease_page_checks - checked, 6);
     }
+    assert_eq!(pair.native.optimized_loop_runs(), 3);
 }
 
 // spec: A64-AMD64-2, A64-AMD64-3

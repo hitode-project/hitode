@@ -231,6 +231,28 @@ pub(super) fn call(a: &mut Asm, f: usize, argument: u64) {
     reload_linked(a);
 }
 
+/// A Tier 1 latch has already committed the preceding iteration. A miss
+/// returns at its head. A hit continues from the exact exit of the form.
+pub(super) fn cached_loop(rip: u64, helper: usize) -> Vec<u32> {
+    let mut a = Asm::new();
+    let exit = a.label();
+    call(&mut a, helper, rip);
+    a.emit(a::ldr(X, NEXT, STATE, RIP));
+    a.b_cond(a::Cond::Eq, exit);
+    super::shadow::indirect(&mut a, exit);
+    a.bind(exit);
+    a.emit(a::str(
+        X,
+        FUEL,
+        RUN,
+        offset_of!(super::shadow::Runtime, remaining) as u32,
+    ));
+    super::fp::restore(&mut a);
+    imm(&mut a, r(0), 0);
+    leave(&mut a);
+    a.finish()
+}
+
 pub(super) fn leave(a: &mut Asm) {
     a.emit(a::ldp(X, Index::Post, STATE, Reg::ZR, SP, 16));
     transfer(a, false);

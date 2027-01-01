@@ -511,8 +511,9 @@ unsafe extern "C" fn enter(
     let Some(n) = kernel.run(memory, state, fuel) else {
         return fuel;
     };
-    run.kernel_runs += 1;
-    run.kernel_iterations += n;
+    let counts = unsafe { &mut *run.counts };
+    counts.kernel_runs += 1;
+    counts.kernel_iterations += n;
     // SAFETY: the owner freezes the table until native code has returned.
     let hits = unsafe { &mut *run.counters.add(kernel.counter) };
     *hits = hits.saturating_add(n.min(u32::MAX as u64) as u32);

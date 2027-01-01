@@ -76,8 +76,8 @@ pub(super) struct Runtime {
     pub gs_base: u64,
     pub fs_base: u64,
     ibt: *const Target,
-    pub kernel_runs: u64,
-    pub kernel_iterations: u64,
+    pub counts: *mut super::store::LoopCounts,
+    pub entries: *const rustc_hash::FxHashMap<u64, super::store::Entry>,
     #[cfg(test)]
     pub rep_blocks: u64,
 }
@@ -101,8 +101,8 @@ impl Runtime {
             gs_base: state.gs_base,
             fs_base: state.fs_base,
             ibt: std::ptr::null(),
-            kernel_runs: 0,
-            kernel_iterations: 0,
+            counts: std::ptr::null_mut(),
+            entries: std::ptr::null(),
             #[cfg(test)]
             rep_blocks: 0,
         }
