@@ -4,6 +4,34 @@ from check_modules import added_exceptions, arch_violations, dx_violations, viol
 
 
 class ModuleDependenciesTest(unittest.TestCase):
+    # spec: A64A-DEP-1, A64A-ROLE-6
+    def test_both_modes_must_use_shared_policy_outside_tests(self):
+        shared = {"policy::tier1::Heat": ("native::plan", "executor::amd64::plan")}
+        sources = {
+            "native/plan.rs": "use crate::policy::tier1::Heat as Seen; struct Plan { heat: Seen }",
+            "executor/amd64/plan.rs": """
+use crate::policy::tier1::Heat;
+#[cfg(test)] fn check() { let _ = Heat::default(); }
+struct Plan { heat: u8 }
+""",
+        }
+        self.assertEqual(violations(sources, set(), shared=shared), [
+            "executor::amd64::plan must use policy::tier1::Heat in production",
+        ])
+        sources["executor/amd64/plan.rs"] += "fn start() { let _ = Heat::default(); }"
+        self.assertEqual(violations(sources, set(), shared=shared), [])
+
+    # spec: A64A-DEP-1, A64A-ROLE-5
+    def test_a_local_link_table_does_not_satisfy_the_shared_dependency(self):
+        shared = {"cache::links::Links": ("native::store", "executor::amd64::store::links")}
+        sources = {
+            "native/store.rs": "use crate::cache::links::Links as Incoming; type T = Incoming<u32, X>;",
+            "executor/amd64/store/links.rs": "struct Links<K, V>(K, V); type T = Links<u64, X>;",
+        }
+        self.assertEqual(violations(sources, set(), shared=shared), [
+            "executor::amd64::store::links must use cache::links::Links in production",
+        ])
+
     # spec: A64A-DEP-1
     def test_test_only_copy_does_not_exempt_the_native_compiler(self):
         self.assertEqual(violations({

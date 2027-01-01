@@ -50,6 +50,8 @@ Every module MAY use `policy`. Modules other than policy and the two arbiters MA
 
 Shared policy, front-end, lowering and optimizer modules MUST NOT import a guest-specific implementation. The checker follows imports, aliases and qualified paths, including paths in inline modules. New long-mode modules directly under dispatch require a role. Execution and trace modules MUST use the policy definitions of named budgets.
 
+Both modes MUST use the shared dispatch heat counter, region budget, incoming link table, compiler result channel and SSA register allocator. The module check requires a production reference from each consumer. Imports alone and test-only references do not qualify.
+
 ## Modules
 
 ### A64A-ROLE-2 Front end
@@ -113,6 +115,8 @@ A failed key guard continues through its miss slot to the next checked version o
 **Applies to**: AArch64
 **Verification**: Test
 **Basis**: A64-OPT-12
+
+Both arbiters accumulate owner observations through `policy::tier1::Heat` until their threshold is reached. Each mode determines where an observation is available and when to restart discovery.
 
 The AMD64 arbiter in `executor::amd64::plan` decides promotion, withdrawal and relinking, short-visit backoff and the work per parallel round from owner observations. The store applies link changes. The execution path validates memory and runs the chosen form.
 

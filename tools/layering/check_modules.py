@@ -88,6 +88,17 @@ ROLES.update({
     )},
 })
 
+# A64A-DEP-1. Each side must use the shared implementation in production.
+# Merely importing it, or exercising it only in a test, does not count.
+SHARED = {
+    "policy::tier1::Heat": ("native::plan", PLAN),
+    "policy::region::Budget": ("translate::front::trace", f"{AMD64}::tier1"),
+    "cache::links::Links": ("native::store", f"{STORE}::links"),
+    "native::compile::workers::channel": ("native::compile::pool", COMPILER),
+    "translate::opt::back::alloc::allocate": ("translate::opt::back", "translate::opt::back::amd64"),
+}
+
+
 # (Current file, disallowed dependency or parent glob). Delete an entry
 # in the same change that removes its last occurrence.
 TRANSITIONAL: set[tuple[str, str]] = {
@@ -240,7 +251,7 @@ def external(path: tuple[str, ...]) -> str | None:
     return None
 
 
-def inspect(source: str, module: tuple[str, ...], *, dx=False):
+def inspect(source: str, module: tuple[str, ...], *, dx=False, shared=()):
     """Collect imports and qualified paths with their module and test scopes."""
     tokens, lines = lex(source)
     ends = delimiters(tokens)
@@ -250,6 +261,7 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False):
     # and `mod name { ... }` begins an isolated module alias scope.
     block_aliases: list[dict[str, tuple[tuple[str, ...], bool]]] = [{}]
     block_parent: list[int | None] = [None]
+    references = []
 
     def new_block(parent: int | None) -> int:
         block_id = len(block_aliases)
@@ -320,10 +332,18 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False):
                 path = tuple(tokens[i:j + 1:2])
                 imports.append((scope, block_id, path, i, in_test or only_test, absolute))
                 i = j
+            elif shared and token.isidentifier() and not (in_test or only_test):
+                # Bare type names and direct calls can use a local alias.
+                if tokens[i + 1:i + 2] in (["<"], ["("]) or (i > start and tokens[i - 1] == ":"):
+                    references.append((scope, block_id, i))
             i += 1
 
     walk(0, len(tokens), module, False, 0)
     paths = []
+    for scope, block_id, i in references:
+        path, absolute = resolve_alias((tokens[i],), False, block_id, block_aliases, block_parent)
+        if import_path(scope, path) in shared:
+            paths.append((scope, path, lines[i], False, absolute, False))
     for scope, block_id, path, i, in_test, absolute in imports:
         if not dx:
             path, absolute = resolve_alias(path, absolute, block_id, block_aliases, block_parent)
@@ -408,8 +428,15 @@ def disallowed(source: str, scope: tuple[str, ...], path: tuple[str, ...],
     return None
 
 
-def violations(sources: dict[str, str], transitional=TRANSITIONAL) -> list[str]:
-    parsed = {file: inspect(text, module_path(file)) for file, text in sources.items()}
+def violations(sources: dict[str, str], transitional=TRANSITIONAL, *, shared=None) -> list[str]:
+    required: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+    for item, users in (shared or {}).items():
+        for user in users:
+            required.setdefault(tuple(user.split("::")), set()).add(tuple(item.split("::")))
+    parsed = {}
+    for file, text in sources.items():
+        module = module_path(file)
+        parsed[file] = inspect(text, module, shared=required.get(module, ()))
     tests = set().union(*(modules for _, modules, _ in parsed.values()))
     # An emulator test can load the same module as a native production build.
     tests.difference_update(path for _, _, items in parsed.values()
@@ -439,8 +466,14 @@ def violations(sources: dict[str, str], transitional=TRANSITIONAL) -> list[str]:
             found[(file, source, f"interpreter form {match[1]}")] = line
         for scope, path, line, in_test, _, is_import in imports:
             owner = role(scope) or source
+            if not (in_test or test_file or is_import) and scope in required:
+                target = import_path(scope, path)
+                required[scope].difference_update(target[:i] for i in range(1, len(target) + 1))
             if dep := disallowed(owner, scope, path, in_test or test_file, is_import):
                 found.setdefault((file, owner, dep), line)
+    for scope, missing in required.items():
+        for item in missing:
+            errors.append(f"{'::'.join(scope)} must use {'::'.join(item)} in production")
     for (file, owner, dep), line in found.items():
         if (file, dep) not in transitional:
             errors.append(f"{file}:{line}: {owner} -> {dep}: disallowed")
@@ -588,7 +621,7 @@ def main() -> int:
     parser.add_argument("--base", help="revision whose transitional edges may remain")
     args = parser.parse_args()
     sources = a64_sources(args.staged)
-    errors = violations(sources)
+    errors = violations(sources, shared=SHARED)
     if args.base:
         errors.extend(added_exceptions(git("show", f"{args.base}:tools/layering/check_modules.py")))
     for error in errors:
