@@ -131,8 +131,8 @@ impl Memory {
             PAGE_NOACCESS => Prot(0),
             PAGE_READONLY => Prot::READ,
             PAGE_READWRITE | PAGE_WRITECOPY => Prot::RW,
-            PAGE_EXECUTE => Prot::EXEC,
-            PAGE_EXECUTE_READ => Prot::RX,
+            // x86 page tables have no read bit, so execute-only code stays readable.
+            PAGE_EXECUTE | PAGE_EXECUTE_READ => Prot::RX,
             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => Prot::RWX,
             _ => return Err(status::INVALID_PAGE_PROTECTION),
         };
@@ -2193,6 +2193,36 @@ mod volume_tests {
             Ok(())
         );
         assert!(prot_rx.contains(Prot::EXEC));
+    }
+
+    // spec: NT-SYS-2
+    #[test]
+    fn execute_only_pages_stay_readable_and_report_their_protection() {
+        // Measured on Windows 11 for a WoW64 process: reads succeed, writes
+        // fault and VirtualQuery reports PAGE_EXECUTE.
+        let mut cpu = Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
+        let mut vm = Vm::new();
+        let mut memory = Memory::default();
+        let protection = section_protection(0x2000_0000);
+        assert_eq!(protection, PAGE_EXECUTE);
+        let base = vm.reserve(PAGE).unwrap();
+        map_view(
+            &mut cpu,
+            &mut vm,
+            &mut memory,
+            &[0xc3],
+            PAGE,
+            protection,
+            base,
+        )
+        .unwrap();
+        let mut byte = [0];
+        cpu.read(base, &mut byte).unwrap();
+        assert_eq!(byte, [0xc3]);
+        assert!(cpu.accessible(base, PAGE, Prot::RX));
+        assert!(!cpu.accessible(base, 1, Prot::WRITE));
+        let (_, region) = memory.region_of(base).unwrap();
+        assert_eq!(region.pages, [Some(PAGE_EXECUTE)]);
     }
 }
 
