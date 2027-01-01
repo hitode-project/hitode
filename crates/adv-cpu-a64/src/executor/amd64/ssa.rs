@@ -74,7 +74,11 @@ struct Entry {
 /// How the owner makes the accesses of a body safe.
 enum Access64 {
     /// A lease of all of them.
-    Leased(Admission64),
+    Leased {
+        admission: Admission64,
+        /// A profitable guarded body for a table that may be partly mapped.
+        guarded: Option<Box<(usize, Entry)>>,
+    },
     /// A lease of the proven accesses and recovery for the rest.
     Mixed(Admission64),
     /// A lease of the promoted cells, from RSP. The body checks the others.
@@ -138,26 +142,51 @@ impl Compiled {
             frame: None,
             leased: Vec::new(),
         };
-        let (function, access) = if let Some(form) = front::leased(insns, pointer) {
-            let access = Access64::Leased(form.admission);
-            (compile(&form.func, features, None)?, access)
-        } else if let Some(form) = front::guarded(insns, pointer) {
+        let entry = |access, masked| Entry {
+            access,
+            count: insns.len() as u64,
+            features,
+            masked,
+        };
+        let guarded = |form: front::Guarded64, mut guards: Guards64| {
             guards.frame = Some(form.isolation);
             let access = Access64::Guarded {
                 cells: form.cells,
                 pointer: form.pointer,
             };
-            (compile(&form.func, features, Some(&guards))?, access)
+            let body = compile(&form.func, features, Some(&guards))?;
+            let entry = entry(access, body.masked);
+            Some((body, entry))
+        };
+        let (function, entry) = if let Some(form) = front::leased(insns, pointer) {
+            let mut body = compile(&form.func, features, None)?;
+            let mut alternate = None;
+            if form.admission.has_lookup()
+                && let Some(other) = front::guarded(insns, pointer)
+                && let Some((checked, entry)) = guarded(other, guards)
+            {
+                let offset = body.words.len() * 4;
+                body.words.extend(checked.words);
+                body.sites.extend(checked.sites.into_iter().map(|mut site| {
+                    site.offset += offset;
+                    site.resume += offset;
+                    site
+                }));
+                alternate = Some(Box::new((offset, entry)));
+            }
+            let access = Access64::Leased {
+                admission: form.admission,
+                guarded: alternate,
+            };
+            let entry = entry(access, body.masked);
+            (body, entry)
+        } else if let Some(form) = front::guarded(insns, pointer) {
+            guarded(form, guards)?
         } else {
             let form = front::mixed(insns, &mut guards.leased)?;
-            let access = Access64::Mixed(form.admission);
-            (compile(&form.func, features, Some(&guards))?, access)
-        };
-        let entry = Entry {
-            access,
-            count: insns.len() as u64,
-            features,
-            masked: function.masked,
+            let body = compile(&form.func, features, Some(&guards))?;
+            let entry = entry(Access64::Mixed(form.admission), body.masked);
+            (body, entry)
         };
         Some(Self {
             words: function.words,
@@ -232,7 +261,7 @@ impl Installed {
     }
 
     fn slice(
-        &self,
+        &mut self,
         root: usize,
         memory: &mut SparseMemory,
         state: &mut Amd64State,
@@ -243,11 +272,9 @@ impl Installed {
         if entry.masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
             return None;
         }
-        match &entry.access {
-            Access64::Leased(admission) => self.leased(admission, root, memory, state, fuel, None),
-            Access64::Mixed(admission) => {
-                self.leased(admission, root, memory, state, fuel, Some(recovery))
-            }
+        let (admission, mixed) = match &entry.access {
+            Access64::Leased { admission, .. } => (admission, false),
+            Access64::Mixed(admission) => (admission, true),
             Access64::Guarded { cells, pointer } => {
                 let [rsp, rbp] = [state.regs[4], state.regs[5]];
                 if pointer.is_some_and(|delta| delta != rbp.wrapping_sub(rsp)) {
@@ -266,25 +293,14 @@ impl Installed {
                 // SAFETY: the words come from `wrap` with guards for this
                 // aperture, their sites are in `recovery`, and the cells
                 // are open.
-                Some(unsafe {
+                return Some(unsafe {
                     let Entry {
                         count, features, ..
                     } = *entry;
                     recover(root, memory, state, fuel, count, features, recovery)
-                })
+                });
             }
-        }
-    }
-
-    fn leased(
-        &self,
-        admission: &Admission64,
-        root: usize,
-        memory: &mut SparseMemory,
-        state: &mut Amd64State,
-        fuel: u64,
-        recovery: Option<Recovery<'_>>,
-    ) -> Option<Slice> {
+        };
         let features = self.entry.features;
         let window = memory.aperture()?;
         let start = window.guest_base().0;
@@ -303,14 +319,16 @@ impl Installed {
                     Some(u64::from_le_bytes(bytes))
                 },
             };
-            let slice = admission.admit(&entry, fuel, *limit)?;
+            let Some(slice) = admission.admit(&entry, fuel, *limit) else {
+                break;
+            };
             if slice.fuel < LEAST {
                 return None;
             }
             let grants: Vec<_> = (slice.grants.into_iter())
                 .map(|(span, write)| (span, if write { Access::Write } else { Access::Read }))
                 .collect();
-            if let Some(recovery) = recovery {
+            if mixed {
                 // As for frame cells, nothing can revoke these grants
                 // before the owner returns from the body.
                 // SAFETY: no code runs inside the lease.
@@ -348,6 +366,20 @@ impl Installed {
                     faults: 0,
                 });
             }
+        }
+        // Actual indices can stay inside a partial table. Switch once on
+        // failed admission, never for a short tail or unmasked exceptions.
+        if let Access64::Leased { guarded, .. } = &mut self.entry.access
+            && let Some(other) = guarded.take()
+        {
+            let (offset, entry) = *other;
+            self.offset += offset;
+            #[cfg(test)]
+            {
+                self.len -= offset;
+            }
+            self.entry = entry;
+            return self.slice(root + offset, memory, state, fuel, recovery);
         }
         None
     }

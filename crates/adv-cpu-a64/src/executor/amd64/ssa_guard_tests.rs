@@ -182,6 +182,27 @@ fn back(e: &mut Amd64Executor, page: u64, backing: Backing) {
 
 // spec: A64-AMD64-2, A64-OPT-6
 #[test]
+fn a_partially_mapped_lookup_still_uses_the_guarded_loop() {
+    // A full byte index reaches past the last mapped host page.
+    let code = around(&[0x0f, 0xb6, 0x44, 0x0e, 0xff, 0x8b, 0x04, 0x87]);
+    for index in [1, 255] {
+        let mut pair = Pair::new(&code, |e| {
+            tally(9000, 512, index)(e);
+            e.state.regs[7] = DATA + SIZE - 128 * 4;
+        });
+        let exit = pair.finish(None, "partially mapped table");
+        if index < 128 {
+            assert_eq!(exit, None);
+            assert_eq!(pair.native.optimized_iterations(), 9000);
+        } else {
+            assert!(matches!(exit, Some(Exit64::Fault(_))));
+            assert_eq!(pair.native.optimized_recoveries(), 1);
+        }
+    }
+}
+
+// spec: A64-AMD64-2, A64-OPT-6
+#[test]
 fn a_table_read_lease_does_not_cover_the_write_at_the_same_address() {
     // TALLY without stack slots. The table read is bounded, but the
     // read-modify-write still needs a writable page.

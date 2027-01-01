@@ -611,6 +611,46 @@ fn a_lookup_based_at_a_written_frame_cell_observes_every_store() {
     assert_eq!(pair.finish(None, "lookup in the frame"), None);
 }
 
+// spec: A64-AMD64-2, A64-OPT-5, A64-OPT-6
+#[test]
+fn a_lookup_as_wide_as_a_frame_cell_still_aliases_it() {
+    for (mask, load, add) in [
+        (3, &[0x0f, 0xb6, 0x14, 0x04][..], &[0x01, 0x14, 0x24][..]),
+        (7, &[0x0f, 0xb6, 0x14, 0x04], &[0x48, 0x01, 0x14, 0x24]),
+        (1, &[0x8b, 0x14, 0x84], &[0x48, 0x01, 0x14, 0x24]),
+    ] {
+        // movzx eax,bl; and eax,mask; load [rsp+index]; add [rsp],(e)dx
+        let mut code = [
+            &[0x0f, 0xb6, 0xc3, 0x83, 0xe0, mask],
+            load,
+            add,
+            &[0x48, 0xff, 0xc9, 0x75],
+        ]
+        .concat();
+        code.push((code.len() as u8 + 1).wrapping_neg());
+        let mut pair = Pair::new(&code, |e| {
+            e.state.regs[1] = 1000;
+            e.memory.write(SP, &1u64.to_le_bytes()).unwrap();
+        });
+        assert_eq!(pair.finish(None, "overlapping lookup"), None);
+    }
+}
+
+// spec: A64-AMD64-2, A64-OPT-6
+#[test]
+fn a_linear_read_modify_write_checks_each_page_once() {
+    // add [rdi+rcx*4-4],eax; dec rcx; jne head
+    let code = [0x01, 0x44, 0x8f, 0xfc, 0x48, 0xff, 0xc9, 0x75, 0xf7];
+    let mut pair = Pair::new(&code, |e| {
+        e.state.regs[0] = 3;
+        e.state.regs[1] = 8192;
+        e.state.regs[7] = DATA;
+    });
+    let pages = pair.native.memory.lease_page_checks;
+    assert_eq!(pair.finish(None, "linear update"), None);
+    assert_eq!(pair.native.memory.lease_page_checks - pages, 8);
+}
+
 // spec: A64-AMD64-1, A64-AMD64-2, A64-OPT-5, A64-OPT-6
 #[test]
 fn a_lookup_lease_protects_accesses_but_does_not_freeze_table_contents() {

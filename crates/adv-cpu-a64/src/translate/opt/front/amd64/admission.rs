@@ -88,6 +88,8 @@ enum Fact {
 #[derive(Clone, Debug)]
 struct Stream64 {
     at: Linear,
+    /// A bounded index may select any element, even within one frame cell.
+    lookup: bool,
     width: u64,
     write: bool,
     /// Loaded once before the loop, so that no store may reach it.
@@ -442,11 +444,11 @@ impl Admission64 {
                     }
                     _ => continue,
                 };
-                let (at, last) = if let Some(at) = finder.linear(addr) {
-                    (at, 0)
-                } else if !write && let Some(table) = finder.lookup(addr) {
+                let (at, last, lookup) = if let Some(at) = finder.linear(addr) {
+                    (at, 0, false)
+                } else if !write && let Some((base, last)) = finder.lookup(addr) {
                     lookups += 1;
-                    table
+                    (base, last, true)
                 } else if leased.is_some() {
                     unknown += 1;
                     continue;
@@ -458,6 +460,7 @@ impl Admission64 {
                 }
                 let stream = Stream64 {
                     at,
+                    lookup,
                     width: last + u64::from(width),
                     write,
                     entry: b == 0,
@@ -493,6 +496,10 @@ impl Admission64 {
             frame,
             frame_pointer,
         })
+    }
+
+    pub(crate) fn has_lookup(&self) -> bool {
+        self.streams.iter().any(|s| s.lookup)
     }
 
     /// Whether the loop's own condition bounds a slice.
@@ -584,9 +591,8 @@ impl Admission64 {
                 return None;
             }
             for (s, other) in self.streams.iter().zip(&spans) {
-                // A lookup can have the same base as this cell. Its full
-                // table is not the cell's initial load.
                 let own = s.entry
+                    && !s.lookup
                     && *other == span
                     && s.at.terms == [(Atom::Register(4), 1)]
                     && s.at.offset == cell.offset as i64 as u64;
@@ -644,7 +650,7 @@ fn add_stream(streams: &mut Vec<Stream64>, new: Stream64) {
     let near = streams.iter_mut().find_map(|s| {
         let same = s.at.terms == new.at.terms
             && s.at.step == new.at.step
-            && s.write == new.write
+            && s.lookup == new.lookup
             && s.entry == new.entry
             && !new.entry;
         let from = new.at.offset.wrapping_sub(s.at.offset) as i64;
@@ -659,6 +665,8 @@ fn add_stream(streams: &mut Vec<Stream64>, new: Stream64) {
     let start = from.min(0);
     s.at.offset = s.at.offset.wrapping_add_signed(start);
     s.width = (end - start) as u64;
+    // Direct writable pages are readable. Table streams are always reads.
+    s.write |= new.write;
 }
 
 fn trip(finder: &mut Finder<'_>, charge: Block) -> Option<Trip64> {
