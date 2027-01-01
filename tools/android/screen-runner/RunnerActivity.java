@@ -1,6 +1,7 @@
 package org.hitode.runner;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -13,7 +14,10 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.Arrays;
 import java.util.Locale;
@@ -23,6 +27,8 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
     private static final long HUD_MS = 500;
     private SurfaceView surface;
     private TextView hud;
+    private AlertDialog dialog;
+    private String[] shown;
     // A configuration change replaces the window, not the running session.
     private static boolean started;
     private final Runnable refreshHud = this::refresh;
@@ -35,6 +41,10 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
     private static native void nativeActive(boolean active);
     /** Milliseconds between the presents of the last second. */
     private static native float[] nativeFrames();
+    /** The guest dialog's window and title, then a window and text per control, or null. */
+    private static native String[] nativeDialog();
+    /** Presses the button with this window, or closes the dialog given its own. */
+    private static native void nativeAnswer(long window);
     /** Why the game ended, or null while it runs. */
     private static native String nativeEnded();
 
@@ -73,6 +83,7 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
     @Override
     protected void onDestroy() {
         hud.removeCallbacks(refreshHud);
+        if (dialog != null) dialog.dismiss();
         super.onDestroy();
     }
 
@@ -83,6 +94,7 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
             endSession();
             return;
         }
+        showDialog(started ? nativeDialog() : null);
         float[] frames = started ? nativeFrames() : new float[0];
         if (frames.length == 0) {
             hud.setText("- fps");
@@ -95,6 +107,36 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
             hud.setText(String.format(Locale.ROOT, "%5.1f fps\n%5.1f ms\n%5.1f p99", 1000 / mean, mean, p99));
         }
         hud.postDelayed(refreshHud, HUD_MS);
+    }
+
+    /** Mirrors the front guest dialog; its buttons answer the guest. */
+    private void showDialog(String[] guest) {
+        if (Arrays.equals(guest, shown)) return;
+        shown = guest;
+        if (dialog != null) dialog.dismiss();
+        dialog = null;
+        if (guest == null) return;
+        Log.i("adv-run", "guest dialog: " + String.join(" | ", guest));
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setPadding(48, 24, 48, 24);
+        for (int n = 2; n + 1 < guest.length; n += 2) {
+            TextView control = guest[n].isEmpty() ? new TextView(this) : new Button(this);
+            control.setText(guest[n + 1]);
+            if (!guest[n].isEmpty()) {
+                long window = Long.parseLong(guest[n]);
+                control.setOnClickListener(view -> nativeAnswer(window));
+            }
+            controls.addView(control);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(controls);
+        long window = Long.parseLong(guest[0]);
+        dialog = new AlertDialog.Builder(this).setTitle(guest[1]).setView(scroll).setCancelable(false)
+                .setNegativeButton("\u2715", null).create();
+        dialog.show();
+        // The guest decides whether the dialog closes, so the button must not dismiss it.
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(view -> nativeAnswer(window));
     }
 
     @Override
