@@ -282,6 +282,21 @@ fn an_address_outside_the_aperture_never_reaches_the_host() {
     }
 }
 
+/// A word on the process's initial stack. Linux keeps that stack above its
+/// mappings, which hold the aperture and may hold this thread's stack and
+/// heap below it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn initial_stack() -> *const u64 {
+    // SAFETY: AT_RANDOM names 16 bytes there, so an aligned word fits.
+    let random = unsafe { libc::getauxval(libc::AT_RANDOM) } as usize;
+    std::ptr::with_exposed_provenance(random.next_multiple_of(8))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn initial_stack() -> *const u64 {
+    std::ptr::null()
+}
+
 // spec: A64-OPT-6, A64-AMD64-2
 #[test]
 fn a_host_address_behind_the_aperture_is_not_the_guests() {
@@ -298,11 +313,14 @@ fn a_host_address_behind_the_aperture_is_not_the_guests() {
     // SAFETY: only the number is used.
     let base = unsafe { pair.native.memory.with_direct_lease(&grant, |base| base) }.unwrap();
     let (stack, heap) = ([0x55u64; 4], vec![0x55u64; 4]);
-    let host = [&stack[..], &heap]
+    let host = [stack.as_ptr(), heap.as_ptr(), initial_stack()]
         .into_iter()
-        .find(|h| h.as_ptr().addr() > base.wrapping_add(DATA as usize));
+        .find(|h| h.addr() > base.wrapping_add(DATA as usize));
     let host = std::hint::black_box(host.expect("memory above the aperture"));
-    let place = host.as_ptr().addr().wrapping_sub(base) as u64;
+    // SAFETY: each candidate is an aligned, initialized word that outlives the test.
+    let word = || unsafe { host.read_volatile() };
+    let before = word();
+    let place = host.addr().wrapping_sub(base) as u64;
     both(&mut pair, |e| {
         e.memory
             .write(DATA + 8 * 300, &place.to_le_bytes())
@@ -316,7 +334,7 @@ fn a_host_address_behind_the_aperture_is_not_the_guests() {
     assert_eq!(pair.native.optimized_recoveries(), 1);
     // The check failed, not the access.
     assert_eq!(pair.native.code.native.faults, 0);
-    assert_eq!(host, [0x55; 4]);
+    assert_eq!(word(), before);
 }
 
 // spec: A64-OPT-5, A64-OPT-6
