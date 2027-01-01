@@ -419,8 +419,9 @@ fn spawn(env: &mut Env<'_>, name: &str, id: u32) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))
 }
 
-/// A worker for `graph`'s asynchronous Run, as quartz's thread pool work.
-pub(super) fn spawn_async_run(
+/// A worker finishing `graph`'s asynchronous Pause or Run, as quartz's thread
+/// pool work.
+pub(super) fn spawn_cue(
     env: &mut Env<'_>,
     graph: u32,
     generation: u64,
@@ -428,10 +429,10 @@ pub(super) fn spawn_async_run(
 ) -> Outcome {
     let id = state(env).next_session;
     state(env).next_session += 1;
-    state(env).async_runs.insert(id, (graph, generation));
+    state(env).cues.insert(id, (graph, generation));
     let done = move |env: &mut Env<'_>, hr| {
         if hr != S_OK {
-            state(env).async_runs.remove(&id);
+            state(env).cues.remove(&id);
         }
         then(env, hr)
     };
@@ -443,10 +444,10 @@ pub(super) fn spawn_async_run(
             Box::new(move |env, results| done(env, results[0])),
         );
     }
-    match spawn(env, "dshow-run", id) {
+    match spawn(env, "dshow-cue", id) {
         Ok(()) => done(env, S_OK),
         Err(error) => {
-            log::warn!("DirectShow: graph run thread: {error}");
+            log::warn!("DirectShow: graph cue thread: {error}");
             done(env, E_FAIL)
         }
     }
@@ -490,8 +491,8 @@ pub(crate) fn thread_failed(env: &mut Env<'_>, id: u32, hr: u32) {
 
 pub(crate) fn thread_entry(env: &mut Env<'_>) -> Outcome {
     let id = env.arg(0);
-    if let Some((graph, generation)) = state(env).async_runs.remove(&id) {
-        return graph::async_run(env, graph, generation);
+    if let Some((graph, generation)) = state(env).cues.remove(&id) {
+        return graph::finish_cue(env, graph, generation);
     }
     if state(env).audio_feeds.contains_key(&id) {
         return feed(env, id);

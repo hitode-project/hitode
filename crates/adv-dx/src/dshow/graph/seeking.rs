@@ -414,7 +414,7 @@ fn set_positions(
                     then,
                 );
             }
-            super::pause(
+            super::pause_quietly(
                 env,
                 graph,
                 Box::new(move |env, _| {

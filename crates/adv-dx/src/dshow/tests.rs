@@ -322,9 +322,10 @@ fn event_timeouts_leave_no_event_code() {
 }
 
 #[test]
-// spec: MEDIA-GRAPH-21, MEDIA-GRAPH-22
+// spec: MEDIA-GRAPH-21, MEDIA-GRAPH-22, MEDIA-GRAPH-29
 fn completion_and_disabled_notification_follow_quartz() {
     const EC_COMPLETE: u32 = 1;
+    const EC_PAUSED: u32 = 14;
     const EC_STATUS: u32 = 0x8000;
     const E_ABORT: u32 = 0x8000_4004;
     let mut m = machine();
@@ -378,6 +379,8 @@ fn completion_and_disabled_notification_follow_quartz() {
     );
     assert_eq!(method(&mut m, "IMediaControl::Pause", &[control]), S_OK);
     assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
+    assert_eq!(get_event(&mut m), S_OK);
+    assert_eq!(m.cpu.read_u32(DATA).unwrap(), EC_PAUSED);
     assert_eq!(wait(&mut m), E_ABORT);
     m.ext
         .get_mut::<State>()
@@ -393,6 +396,8 @@ fn completion_and_disabled_notification_follow_quartz() {
     assert_eq!(method(&mut m, "IMediaControl::Pause", &[control]), S_OK);
     notify(&mut m, EC_STATUS);
     assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
+    assert_eq!(get_event(&mut m), S_OK);
+    assert_eq!(m.cpu.read_u32(DATA).unwrap(), EC_PAUSED);
     assert_eq!(get_event(&mut m), S_OK);
     assert_eq!(m.cpu.read_u32(DATA).unwrap(), EC_STATUS);
     assert_eq!(get_event(&mut m), E_ABORT);
@@ -1614,6 +1619,17 @@ fn dmo_graph_forwards_seeks_orders_controls_and_ignores_decommit_aborts() {
         ),
         S_OK
     );
+
+    // The completed pause is reported first.
+    assert_eq!(
+        method(
+            &mut m,
+            "IMediaEventEx::GetEvent",
+            &[events, DATA, DATA + 4, DATA + 8, 0]
+        ),
+        S_OK
+    );
+    assert_eq!(m.cpu.read_u32(DATA).unwrap(), 14);
 
     // Genuine stream failure (E_FAIL) while running delivers EC_ERRORABORT.
     assert_eq!(

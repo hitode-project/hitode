@@ -152,6 +152,8 @@ Withdrawn: MEDIA-GRAPH-19
 
 Pause and Stop cancel earlier Run requests even during a guest callback. A canceled request MUST neither call further members nor publish a new running state. Failed asynchronous startup MUST abort the completion wait and leave Run retryable.
 
+While a worker waits for members to pause, IMediaControl::Run and Pause MUST return S_FALSE, call no member and only decide whether the members run afterwards.
+
 ### MEDIA-GRAPH-21 Event notification
 
 **Rule**: Default handling MUST consume only EC_COMPLETE and EC_REPAINT, and every other event MUST be queued. While AM_MEDIAEVENT_NONOTIFY is set, events MUST be dropped, and setting it MUST discard the queue and reset the event handle.
@@ -190,6 +192,11 @@ Pause and Stop cancel earlier Run requests even during a guest callback. A cance
 ### MEDIA-GRAPH-28 Memory the application frees
 
 **Rule**: Task memory and strings that the application frees MUST come from the guest's own allocator. Blocks that guest objects return to the host MUST go back to that allocator.
+**Verification**: Test
+
+### MEDIA-GRAPH-29 Pause notification
+
+**Rule**: A successful Pause, even of a paused graph, MUST queue one EC_PAUSED with S_OK once every member has paused or one cannot cue. Run from Stopped MUST queue it before it runs the members, but only when their pause returned S_FALSE. Stop, IMediaFilter::Run, IMediaControl::StopWhenReady and seeks MUST NOT queue it, and the first two MUST cancel one still due.
 **Verification**: Test
 
 ### MEDIA-STREAM-1 Pull delivery

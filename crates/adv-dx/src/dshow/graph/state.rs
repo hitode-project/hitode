@@ -38,27 +38,26 @@ pub(super) fn get(env: &mut Env<'_>, graph: u32, timeout: u32, output: u32) -> O
         graph,
         target,
         end,
-        run: None,
+        cue: None,
     };
     poll.start(env, Box::new(|_, hr| Outcome::Return(hr)))
 }
 
-/// Wait until every member has paused for a pending IMediaControl::Run; S_OK
-/// when they have, otherwise the failing member result. Ends early when the
-/// graph no longer waits to run.
+/// Wait until every member has finished pausing; S_OK when they have, otherwise
+/// the failing member result. Ends early when the graph no longer waits.
 pub(super) fn settle(env: &mut Env<'_>, graph: u32, generation: u64, then: Settled) -> Outcome {
     let poll = Poll {
         graph,
         target: PAUSED,
         end: None,
-        run: Some(generation),
+        cue: Some(generation),
     };
     poll.start(env, then)
 }
 
-/// After IMediaControl::Run paused the members: whether to wait for them
-/// asynchronously. A member answering GetState(0) with anything other than
-/// S_OK or VFW_S_STATE_INTERMEDIATE (VFW_S_CANT_CUE) means quartz runs at once.
+/// After IMediaControl::Pause or Run paused the members: whether to wait for
+/// them asynchronously. A member answering GetState(0) with anything other than
+/// S_OK or VFW_S_STATE_INTERMEDIATE (VFW_S_CANT_CUE) means quartz goes on at once.
 pub(super) fn cue(env: &mut Env<'_>, graph: u32, then: Decided) -> Outcome {
     let mut cued = true;
     let mut guests = VecDeque::new();
@@ -148,8 +147,8 @@ struct Poll {
     target: u32,
     /// Milliseconds clock deadline; none waits as long as members change.
     end: Option<u64>,
-    /// The asynchronous Run that is waiting for preroll, if any.
-    run: Option<u64>,
+    /// The transition waiting for its members to finish pausing, if any.
+    cue: Option<u64>,
 }
 
 impl Poll {
@@ -190,13 +189,13 @@ impl Poll {
         scratch: u32,
         then: Settled,
     ) -> Outcome {
-        if let Some(generation) = self.run
+        if let Some(generation) = self.cue
             && env
                 .ext
                 .get::<State>()
                 .graphs
                 .get(&self.graph)
-                .is_none_or(|g| g.pending_run != Some(generation))
+                .is_none_or(|g| g.cueing != Some(generation))
         {
             free(env, scratch);
             return then(env, S_FALSE);
