@@ -220,6 +220,7 @@ Runs require equal effective scissors and fit within the existing neutral draw l
 **Rule**: A D3D11 command MAY be omitted only when the GPU already holds its results.
 It MUST repeat the previous frame's command on inputs with the same contents.
 Commands MUST be compared field by field and byte by byte, never by a digest alone.
+A readback of contents that were already read back MUST publish the same bytes.
 Frame verification MUST execute every command.
 **Verification**: Test
 

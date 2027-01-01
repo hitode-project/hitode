@@ -5,7 +5,7 @@ mod observer;
 use self::observer::{Allocation, Entry, Observer};
 pub(super) use self::{
     damage::{Placement, Sampled},
-    observer::{DEPTH, STENCIL},
+    observer::{DEPTH, STENCIL, Version},
 };
 use crate::record;
 pub use crate::record::ResourceKey;
@@ -237,8 +237,7 @@ impl Recording {
 
     /// Names the contents the recorded commands leave in an allocation. Equal
     /// versions name equal contents. `None` while contents are not followed.
-    #[cfg(test)]
-    pub(super) fn version(&mut self, allocation: Allocation) -> Option<observer::Version> {
+    pub(super) fn version(&mut self, allocation: Allocation) -> Option<Version> {
         self.observer.version(allocation)
     }
 

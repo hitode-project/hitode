@@ -1228,6 +1228,44 @@ fn a_repeated_structure_count_copy_reads_the_counter_shaders_moved() {
 
 // spec: GFX-REC-14
 #[test]
+fn a_repeated_readback_replaces_what_the_guest_wrote_over_it() {
+    let mut r = Raster::new();
+    let (target, view, _) = r.target(1, 28);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 1,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: 28,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: 3,
+        CPUAccessFlags: 0x30000,
+        ..Default::default()
+    };
+    let staging = r.image(desc, 0);
+    let copy = r.texture(1, 1, 28, Bind::SHADER, 0);
+    let other = r.texture(1, 1, 28, 0, 0);
+    for red in [1., 1., 0., 0., 1.] {
+        r.clear(view, [red, 0., 0., 1.]);
+        let expected = u32::from_le_bytes([red as u8 * 255, 0, 0, 255]);
+        for _ in 0..3 {
+            assert_eq!(r.read(target, staging, 1, 4), [expected]);
+            // The guest's texel reaches the GPU, and not the next readback.
+            let mapped = map(&mut r.machine, r.context, staging, 3);
+            write_value(&mut r.machine, mapped.pData, 0x1234_5678u32);
+            r.call(15, &[staging, 0]);
+            r.call(47, &[copy, staging]);
+            assert_eq!(r.read(copy, other, 1, 4), [0x1234_5678]);
+        }
+        end_frame(&mut r);
+    }
+}
+
+// spec: GFX-REC-14
+#[test]
 fn a_depth_clear_keeps_the_stencil_a_changed_copy_brought() {
     let mut r = Raster::new();
     let [source, target] = [(); 2].map(|()| r.texture(1, 1, 45, 0x40, 0));

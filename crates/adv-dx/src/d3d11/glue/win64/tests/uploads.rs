@@ -316,6 +316,15 @@ fn staging_map_rechecks_lifetime_and_access_and_reaps_abandoned_waits() {
     let mut f = fixture();
     let source = f.create("CreateTexture2D", image(2));
     let dest = f.create("CreateTexture2D", staging(image(2)));
+    // Only new contents are read back again.
+    let mut changed = 0u32;
+    let mut parked_map = |f: &mut Fixture, source, dest| {
+        changed += 1;
+        f.guest.put(WORDS, [changed; 4]);
+        let update = args![source, 0u32, 0u64, WORDS, 8u32, 0u32];
+        assert_eq!(f.on(f.context, "UpdateSubresource", update), 0);
+        parked_map(f, source, dest)
+    };
     let (event, then, send) = parked_map(&mut f, source, dest);
     drop(then);
     assert!(!pump_map(&mut f.guest));

@@ -146,7 +146,6 @@ impl Observer {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn version(&mut self, allocation: Allocation) -> Option<Version> {
         if self.resting() {
             return None;

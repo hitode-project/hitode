@@ -95,6 +95,9 @@ enum Kind {
         shared: Option<Arc<Shared>>,
         #[cfg(feature = "gpu")]
         pending: BTreeMap<u32, PendingStaging>,
+        /// The last finished readback of each subresource.
+        #[cfg(feature = "gpu")]
+        observed: BTreeMap<u32, PreReadback>,
     },
     View {
         desc: Arc<View>,
@@ -121,6 +124,16 @@ pub(super) struct PreReadback {
     pub(super) transfer: adv_device::gpu::TransferBuffer,
     pub(super) row: u32,
     pub(super) image: StagingImage,
+    pub(super) source: Option<Observed>,
+}
+
+/// The exact texels a readback copied. Equal versions name equal contents.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Observed {
+    pub(super) version: super::recording::Version,
+    pub(super) subresource: u32,
+    pub(super) origin: (u32, u32, u32),
 }
 
 #[cfg(feature = "gpu")]
@@ -353,6 +366,14 @@ impl Object {
     pub(super) fn pending(&mut self) -> &mut BTreeMap<u32, PendingStaging> {
         match &mut self.kind {
             Kind::Resource { pending, .. } => pending,
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn observed(&mut self) -> &mut BTreeMap<u32, PreReadback> {
+        match &mut self.kind {
+            Kind::Resource { observed, .. } => observed,
             _ => unreachable!(),
         }
     }
@@ -886,6 +907,8 @@ impl Table {
                 shared: None,
                 #[cfg(feature = "gpu")]
                 pending: BTreeMap::new(),
+                #[cfg(feature = "gpu")]
+                observed: BTreeMap::new(),
             },
         )
     }

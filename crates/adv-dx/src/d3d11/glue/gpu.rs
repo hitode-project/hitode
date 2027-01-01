@@ -7,7 +7,7 @@ mod gamma;
 mod queries;
 use crate::d3d11::{
     desc::{Bind, Texture, Usage},
-    object::{PendingStaging, PreReadback, StagingImage},
+    object::{Observed, PendingStaging, PreReadback, StagingImage},
     recording::{Boundary, Command, DEPTH, Effects, Recording, ResourceKey, STENCIL},
     resource::{self, Backing, GuestRows, Pixels},
 };
@@ -805,16 +805,21 @@ pub(super) fn map_staging(
     execution
         .gpu
         .count_readback(u64::from(rb.row) * u64::from(rb.transfer.rows));
+    let image = rb.image;
     // A queued upload still owns a GPU read beyond this completion.
-    if rb.image != StagingImage::UploadQueued {
-        execution.return_readback_buffer(rb.transfer.buffer);
+    if image != StagingImage::UploadQueued {
+        if rb.source.is_some() {
+            object.observed().insert(subresource, rb);
+        } else {
+            execution.return_readback_buffer(rb.transfer.buffer);
+        }
     }
     let resource = object.resource().unwrap();
     let storage = object.mapping().unwrap();
     storage.clear_needs_zero(subresource);
     // The whole shadow was just published. If the staging image missed
     // the copy, the next GPU access must upload even a read-only Map.
-    let access = if rb.image == StagingImage::Stale || access != map::Access::Read {
+    let access = if image == StagingImage::Stale || access != map::Access::Read {
         Access::Write
     } else {
         Access::Read
@@ -1464,6 +1469,7 @@ impl Location {
             && self.pre_readback(
                 env,
                 texture,
+                self,
                 resource::region(image, texture, self.subresource),
                 StagingImage::Current,
             )?
@@ -1478,6 +1484,7 @@ impl Location {
         self,
         env: &mut ServiceEnv<'_>,
         texture: Texture,
+        from: Self,
         source: adv_device::gpu::ImageRegion,
         image: StagingImage,
     ) -> Result<bool, Error> {
@@ -1500,6 +1507,38 @@ impl Location {
         if bytes > execution.gpu.device().caps().limits.max_buffer_size {
             return Ok(false);
         }
+        let table = table(env);
+        let allocation = key(env, from.pointer, from.subresource).0;
+        let execution = self::execution(env.ext)?;
+        let observed = execution
+            .recording
+            .version(allocation)
+            .map(|version| Observed {
+                version,
+                subresource: from.subresource,
+                origin: source.origin,
+            });
+        let object = table
+            .get_mut(&mut env.services.objects, self.pointer)
+            .unwrap();
+        let unread = object
+            .pending()
+            .get(&self.subresource)
+            .and_then(|pending| pending.readback.as_ref())
+            .is_some_and(|last| last.source == observed);
+        if observed.is_some() && unread {
+            return Ok(true);
+        }
+        let last = object.observed().remove(&self.subresource);
+        // The same contents were already read back, so their producers need
+        // not run for this copy.
+        if let Some(last) = last {
+            if observed.is_some() && last.source == observed {
+                self.pending(env, None, Some(PreReadback { image, ..last }));
+                return Ok(true);
+            }
+            execution.return_readback_buffer(last.transfer.buffer);
+        }
         execution.barrier(Boundary::Map)?;
         let transfer = TransferBuffer {
             buffer: execution.take_readback_buffer(bytes)?,
@@ -1517,6 +1556,7 @@ impl Location {
                 transfer,
                 row,
                 image,
+                source: observed,
             }),
         )?;
         Ok(true)
@@ -1530,18 +1570,21 @@ impl Location {
         let execution = execution(env.ext)?;
         let wake = readback.as_ref().and_then(|_| execution.wake.clone());
         let completion = execution.gpu.completion_with_wake(wake)?;
+        self.pending(env, Some(completion), readback);
+        Ok(())
+    }
+
+    fn pending(
+        self,
+        env: &mut ServiceEnv<'_>,
+        ready: Option<std::sync::mpsc::Receiver<()>>,
+        readback: Option<PreReadback>,
+    ) {
         table(env)
             .get_mut(&mut env.services.objects, self.pointer)
             .unwrap()
             .pending()
-            .insert(
-                self.subresource,
-                PendingStaging {
-                    ready: Some(completion),
-                    readback,
-                },
-            );
-        Ok(())
+            .insert(self.subresource, PendingStaging { ready, readback });
     }
 }
 
@@ -1609,7 +1652,13 @@ fn submit_copy(
             && let Backing::Image(image) = &src
             && resource::backing_format(execution(env.ext)?.gpu.device().caps(), to.format().format)
                 == Some(image.desc().format)
-            && destination.pre_readback(env, to, source_region(image, from), StagingImage::Stale)?
+            && destination.pre_readback(
+                env,
+                to,
+                source,
+                source_region(image, from),
+                StagingImage::Stale,
+            )?
         {
             return Ok(());
         }
