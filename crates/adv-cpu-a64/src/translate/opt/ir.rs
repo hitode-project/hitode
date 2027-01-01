@@ -938,6 +938,16 @@ impl Op {
             )
     }
 
+    /// Whether a form with masked floating-point exceptions can still
+    /// return to its region start under this partial memory lease.
+    pub(super) fn can_fail_under(&self, leased: &[(Value, u8, bool)]) -> bool {
+        match *self {
+            Op::Load { addr, width, .. } => !leased.contains(&(addr, width, false)),
+            Op::Store { addr, width, .. } => !leased.contains(&(addr, width, true)),
+            _ => self.can_fail() && !self.floating(),
+        }
+    }
+
     pub(crate) fn region_guard(&self) -> Option<RecordId> {
         match *self {
             Op::PageCross { record, .. } | Op::FrameDisjoint { record, .. } => Some(record),
@@ -1142,6 +1152,35 @@ pub(crate) struct Func {
 }
 
 impl Func {
+    /// The recovery record active at the start of each block, including
+    /// blocks that continue the region of a predecessor.
+    pub(super) fn regions(&self) -> Vec<RecordId> {
+        let mut regions = vec![None; self.blocks.len()];
+        regions[0] = Some(self.blocks[0].head.unwrap().record);
+        let mut work = vec![0];
+        while let Some(b) = work.pop() {
+            let data = &self.blocks[b];
+            let mut region = data.head.map_or(regions[b].unwrap(), |h| h.record);
+            regions[b] = Some(region);
+            for (_, op) in &data.insts {
+                if let Op::Store { after, .. } = op {
+                    region = *after;
+                }
+            }
+            for target in data.end.targets() {
+                let t = target.block.0 as usize;
+                if regions[t].is_none() {
+                    regions[t] = Some(self.blocks[t].head.map_or(region, |h| h.record));
+                    work.push(t);
+                }
+            }
+        }
+        regions
+            .into_iter()
+            .map(|r| r.unwrap_or(RecordId(0)))
+            .collect()
+    }
+
     pub(crate) fn block(&mut self, head: Option<Head>) -> Block {
         self.blocks.push(BlockData {
             params: Vec::new(),

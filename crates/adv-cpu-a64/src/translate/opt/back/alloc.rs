@@ -48,12 +48,12 @@ pub(super) struct Profile {
 
 impl Profile {
     /// The private wrapper has moved the runtime from x1 and saved LR.
-    /// x0, x2-x5, x16 and x17 are scratch, x9 counts, x18 is reserved,
+    /// x0, x2, x16 and x17 are scratch, x9 counts, x18 is reserved,
     /// and x27-x29 hold the aperture, state and runtime.
     #[cfg(native)]
-    pub fn amd64(recoverable: bool) -> Self {
+    pub fn amd64(recoverable: bool, scratch: u32) -> Self {
         Self {
-            reserved: 0x3d | 1 << 9 | 7 << 16 | 7 << 27,
+            reserved: scratch | 0x05 | 1 << 9 | 7 << 16 | 7 << 27,
             vectors: E.number() as u8,
             checks_inputs: false,
             shares: true,
@@ -143,30 +143,7 @@ pub(super) fn allocate(func: &Func, profile: Profile, batches: &[loops::Batch]) 
             }
         }
     }
-    let mut regions = vec![None; func.blocks.len()];
-    regions[0] = Some(func.blocks[0].head.unwrap().record);
-    let mut work = vec![0];
-    while let Some(b) = work.pop() {
-        let data = &func.blocks[b];
-        let mut region = data.head.map_or(regions[b].unwrap(), |h| h.record);
-        regions[b] = Some(region);
-        for (_, op) in &data.insts {
-            if let Op::Store { after, .. } = op {
-                region = *after;
-            }
-        }
-        for target in data.end.targets() {
-            let t = target.block.0 as usize;
-            if regions[t].is_none() {
-                regions[t] = Some(func.blocks[t].head.map_or(region, |h| h.record));
-                work.push(t);
-            }
-        }
-    }
-    let regions: Vec<_> = regions
-        .into_iter()
-        .map(|r| r.unwrap_or(RecordId(0)))
-        .collect();
+    let regions = func.regions();
     let depth = loop_depth(func);
     let mut weight = vec![0u64; n];
     let mut starts = vec![usize::MAX; n];

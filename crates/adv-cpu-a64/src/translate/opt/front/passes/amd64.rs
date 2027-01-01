@@ -26,7 +26,7 @@ pub(in crate::translate::opt::front) fn run_amd64(func: &mut Func, leased: bool)
     split_resident_checkpoints(func);
     let leased = leased && infallible(func);
     if leased {
-        forget_regions(func);
+        forget_regions(func, None);
         settle(func);
     }
     let demand = head_flags::prepare(func);
@@ -109,32 +109,52 @@ fn infallible(func: &Func) -> bool {
     })
 }
 
-/// Empties the records that only a failure would read, so that they hold no
-/// value live. The first head and every charged one still leave there.
-fn forget_regions(func: &mut Func) {
-    let mut charged = vec![false; func.blocks.len()];
-    charged[0] = true;
-    for t in func.blocks.iter().flat_map(|b| b.end.targets()) {
-        charged[t.block.0 as usize] |= t.charge > 0;
+/// A fully leased form can only leave at entry, fuel checks and exits.
+/// A partial lease must also retain every region that can still fail.
+fn forget_regions(func: &mut Func, leased: Option<&[(Value, u8, bool)]>) {
+    let mut needed = vec![false; func.records.len()];
+    let mut mark = |id: RecordId| needed[id.0 as usize] = true;
+    mark(func.blocks[0].head.unwrap().record);
+    for (block, mut region) in func.blocks.iter().zip(func.regions()) {
+        if let End::Exit(id) = block.end {
+            mark(id);
+        }
+        for t in block.end.targets().filter(|t| t.charge > 0) {
+            mark(func.blocks[t.block.0 as usize].head.unwrap().record);
+        }
+        let Some(leased) = leased else { continue };
+        for &(_, op) in &block.insts {
+            if op.can_fail_under(leased) {
+                mark(region);
+            }
+            if let Op::Store { after, .. } = op {
+                region = after;
+            }
+        }
     }
-    let mut unused = Vec::new();
-    for (block, charged) in func.blocks.iter().zip(charged) {
-        unused.extend(block.head.filter(|_| !charged).map(|head| head.record));
-        unused.extend(block.insts.iter().filter_map(|(_, op)| match *op {
-            Op::Store { after, .. } => Some(after),
-            _ => None,
-        }));
-    }
-    for RecordId(id) in unused {
-        let record = &mut func.records[id as usize];
+    for (record, keep) in func.records.iter_mut().zip(needed) {
+        if keep {
+            continue;
+        }
         record.regs = [None; 8];
         record.xmm = [None; 8];
         record.eflags = None;
+        record.flag_groups.clear();
         for location in record.upper.iter_mut().flat_map(|u| u.locations_mut()) {
             *location = None;
         }
         record.frame.clear();
     }
+}
+
+/// Admission has fixed the addresses. Only remove dead values so that
+/// the lease still names exactly the operations checked by the owner.
+pub(in crate::translate::opt::front) fn forget_covered(
+    func: &mut Func,
+    leased: &[(Value, u8, bool)],
+) {
+    forget_regions(func, Some(leased));
+    dead(func);
 }
 
 /// Replaces every flags parameter by the entry's flags where each observed

@@ -73,8 +73,8 @@ const STATE: Reg = Reg::new(28);
 /// the loop it is the first guest address that is too close to a cell.
 const FRAME: Reg = Reg::new(4);
 const RSP: u32 = 4;
-/// The status flags of the record being written.
-const STATUS: Reg = Reg::new(5);
+/// Recovery builds RFLAGS here before writing the reason for leaving.
+const STATUS: Reg = Reg::new(0);
 /// During the loop, where the aperture starts if that is not at zero.
 const APERTURE: Reg = Reg::new(5);
 const REGS: u32 = offset_of!(Amd64State, regs) as u32;
@@ -98,7 +98,7 @@ pub(crate) fn lower_amd64(
     debug_assert_eq!(verify(&selected), Ok(()));
     let allocation = alloc::allocate(
         &selected,
-        alloc::Profile::amd64(config.guards.is_some()),
+        alloc::Profile::amd64(config.guards.is_some(), scratch(&selected, config)),
         &[],
     );
     let status = speculative(&selected, &allocation.regions, config);
@@ -138,21 +138,53 @@ pub(crate) fn lower_amd64(
     })
 }
 
+/// Only reserve registers that this form can overwrite. The frame
+/// register also counts skipped instructions on paths with refunds.
+fn scratch(func: &Func, config: Amd64Config<'_>) -> u32 {
+    let mut mask = 0;
+    if config.guards.is_some_and(|g| g.base != 0) {
+        mask |= 1 << APERTURE.number();
+    }
+    if config.guards.is_some_and(|g| g.frame.is_some())
+        || func.entry.iter().any(|s| matches!(s, Source::Frame { .. }))
+        || func.records.iter().any(|r| !r.frame.is_empty())
+        || func
+            .blocks
+            .iter()
+            .any(|b| b.end.targets().any(|t| t.charge < 0))
+    {
+        mask |= 1 << FRAME.number();
+    }
+    // exit_flag_bit uses x3 to undo an arithmetic step.
+    fn adjusted(expr: &FlagExpr<Value>) -> bool {
+        matches!(expr, FlagExpr::Produce { adjust, prior, .. } if *adjust != 0 || adjusted(prior))
+    }
+    if func
+        .records
+        .iter()
+        .flat_map(|r| &r.flag_groups)
+        .any(|g| g.arms.iter().any(|(_, expr)| adjusted(expr)))
+    {
+        mask |= 1 << 3;
+    }
+    mask
+}
+
 /// The regions in which an operation may set a bit of FPSR and an access may
 /// fail. The ordinary code repeats such a region and reports for itself.
 fn speculative(func: &Func, regions: &[super::RecordId], config: Amd64Config<'_>) -> Vec<bool> {
-    let mut seen = vec![[config.guards.is_some(), false, false]; func.records.len()];
+    let mut seen = vec![[false; 2]; func.records.len()];
     for (block, &region) in func.blocks.iter().zip(regions) {
         let mut region = region.0 as usize;
         for (_, op) in &block.insts {
-            seen[region][1] |= op.floating();
-            seen[region][2] |= !op.floating() && op.can_fail();
+            seen[region][0] |= op.floating();
+            seen[region][1] |= config.guards.is_some_and(|g| op.can_fail_under(&g.leased));
             if let Op::Store { after, .. } = op {
                 region = after.0 as usize;
             }
         }
     }
-    seen.into_iter().map(|all| all == [true; 3]).collect()
+    seen.into_iter().map(|all| all == [true; 2]).collect()
 }
 
 /// Whether every part of the form has an AMD64 lowering.
@@ -294,13 +326,26 @@ impl Emitter<'_> {
         let refund = func.records[first.0 as usize].refund;
         self.charge(refund.into(), first, false);
         self.guarded();
+        // An unbroken path can enter a new recovery region without
+        // invalidating any checks of the same SSA address.
+        let mut fall = vec![true; func.blocks.len()];
+        fall[0] = false;
+        for (b, block) in func.blocks.iter().enumerate() {
+            for t in block.end.targets() {
+                fall[t.block.0 as usize] &= t.block.0 as usize == b + 1
+                    && matches!(block.end, End::Jump(_))
+                    && self.through(super::Block(b as u32)).is_none();
+            }
+        }
         for (b, data) in func.blocks.iter().enumerate() {
             if self.through(super::Block(b as u32)).is_some() {
                 continue;
             }
             self.asm.bind(self.blocks[b]);
             self.region = allocation.regions[b];
-            self.wide.checked.clear();
+            if !fall[b] {
+                self.wide.checked.clear();
+            }
             self.wide.entry = b == 0;
             // An empty block that starts the region has no code of its own.
             let starts = |(p, from): (usize, &super::BlockData)| {
@@ -359,27 +404,17 @@ impl Emitter<'_> {
                 (Leave::Deopt, self.cold[i]),
                 (Leave::Exit, exits[i]),
             ];
-            let entries: Vec<_> = entries
-                .into_iter()
-                .filter(|&(leave, label)| {
-                    self.asm.refers(label) || leave == Leave::Deopt && faults[i]
-                })
-                .collect();
-            let write = self.asm.label();
-            for (k, &(leave, label)) in entries.iter().enumerate() {
+            for (leave, label) in entries {
+                if !(self.asm.refers(label) || leave == Leave::Deopt && faults[i]) {
+                    continue;
+                }
                 self.asm.bind(label);
                 if leave == Leave::Deopt && self.wide.status[i] {
                     self.asm
                         .emit_all(&[ldr(X, T, SP, self.wide.kept), msr_fpsr(T)]);
                 }
-                self.asm.emit(movz(W, Reg::new(0), leave as u16, 0));
-                if k + 1 < entries.len() {
-                    self.asm.b(write);
-                }
-            }
-            if !entries.is_empty() {
-                self.asm.bind(write);
                 self.wide_exit(ir);
+                self.asm.emit(movz(W, Reg::new(0), leave as u16, 0));
                 self.asm.b(done);
             }
         }

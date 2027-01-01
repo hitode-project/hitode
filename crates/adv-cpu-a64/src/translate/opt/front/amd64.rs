@@ -118,16 +118,21 @@ pub(crate) fn region(insns: &[Instruction]) -> Option<(Func, bool)> {
         return None;
     }
     let back = target(insns.last()?) == Some(insns.first()?.ip());
-    let mut func = trace(insns, &Layout64::default(), &callers)?;
+    let mut func = trace(insns, &Layout64::default(), &callers, false)?;
     super::passes::amd64::run_amd64(&mut func, false).then_some((func, back))
 }
 
 /// The same form with the frame cells of `layout` in values.
 fn promoted(insns: &[Instruction], layout: &Layout64) -> Option<Func> {
-    trace(insns, layout, &[])
+    trace(insns, layout, &[], false)
 }
 
-fn trace(insns: &[Instruction], layout: &Layout64, callers: &[Option<usize>]) -> Option<Func> {
+fn trace(
+    insns: &[Instruction],
+    layout: &Layout64,
+    callers: &[Option<usize>],
+    precise: bool,
+) -> Option<Func> {
     let count = insns.len();
     let start = insns.first()?.ip();
     let mut joins = vec![false; count];
@@ -156,7 +161,8 @@ fn trace(insns: &[Instruction], layout: &Layout64, callers: &[Option<usize>]) ->
             if joins[n] {
                 Some(front.join())
             } else {
-                opens[n].then(|| front.func.block(None))
+                let access = precise && n != 0 && insns[n].op_kinds().any(|k| k == K::Memory);
+                (opens[n] || access).then(|| front.func.block(None))
             }
         })
         .collect();
@@ -175,6 +181,9 @@ fn trace(insns: &[Instruction], layout: &Layout64, callers: &[Option<usize>]) ->
                 front.adopt(block);
             } else if !open {
                 return None;
+            } else if precise {
+                let record = front.record(i.ip(), front.budget.owed(n));
+                front.func.blocks[block.0 as usize].head = Some(Head { record });
             }
             front.block = block;
             open = true;
@@ -245,7 +254,7 @@ fn trace(insns: &[Instruction], layout: &Layout64, callers: &[Option<usize>]) ->
 /// The form of a trace after the optimizer's passes, or nothing if it has no
 /// lowering. `leased` promises that no access of the form can fail.
 pub(crate) fn optimized(insns: &[Instruction], leased: bool) -> Option<Func> {
-    let mut func = build(insns)?;
+    let mut func = trace(insns, &Layout64::default(), &[], !leased)?;
     // Only admission can promise where an aligned access is.
     let mut ops = func.blocks.iter().flat_map(|b| &b.insts);
     let leased = leased && !ops.any(|(_, op)| matches!(op, Op::Aligned { .. }));
@@ -292,8 +301,11 @@ pub(crate) fn mixed(
     if target(insns.last()?) != Some(insns.first()?.ip()) {
         return None;
     }
-    let func = optimized(insns, false)?;
+    // Recover at the access itself. The instructions preceding it have
+    // already run and their results can replace the loop's incoming state.
+    let mut func = optimized(insns, false)?;
     let admission = Admission64::new(&func, insns.len(), Vec::new(), None, Some(leased))?;
+    super::passes::amd64::forget_covered(&mut func, leased);
     Some(Leased64 { func, admission })
 }
 
@@ -527,7 +539,11 @@ impl<'a> Front64<'a> {
         } else {
             n
         };
-        self.push(Op::Constant(ty, n.into()))
+        // Equal constants in different regions share the entry definition.
+        // The allocator rematerializes them when no register is free.
+        self.func
+            .push(Block(0), Op::Constant(ty, n.into()))
+            .unwrap()
     }
 
     fn int(&mut self, op: IntOp, a: Value, b: Value) -> Value {

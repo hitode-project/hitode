@@ -959,6 +959,26 @@ fn a_lookup_lease_protects_accesses_but_does_not_freeze_table_contents() {
 
 // spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6, A64-CTL-7
 #[test]
+fn a_mixed_loop_keeps_the_results_before_its_first_unleased_read() {
+    let mut code = lookups(INDIRECT);
+    // Put the dependent read before the first store. The preceding six
+    // operations replace both registers and flags without any store.
+    code[24..32].rotate_left(4);
+    let mut pair = Pair::new(&code, prepare_lookups);
+    for e in [&mut pair.native, &mut pair.oracle] {
+        e.state.regs[8] = DATA + SIZE;
+    }
+    let Some(Exit64::Fault(fault)) = pair.finish(None, "before store") else {
+        panic!("the dependent read should fault");
+    };
+    assert_eq!(fault.rip, GuestVa(G + 24));
+    // Returning to the loop head would have retired no part of the iteration.
+    assert_eq!(pair.native.optimized_iterations(), 1);
+    assert_eq!(pair.native.optimized_recoveries(), 1);
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6, A64-CTL-7
+#[test]
 fn a_dependent_load_recovers_after_the_committed_store() {
     let code = lookups(INDIRECT);
     for outside in [false, true] {
