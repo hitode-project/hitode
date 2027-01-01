@@ -298,6 +298,8 @@ struct ArmedGate {
     spec: FrameGateSpec,
     start_frame: u64,
     observed_frame: Option<u64>,
+    started: Instant,
+    check_start: Duration,
     deadline: Instant,
 }
 pub struct GateCompletion {
@@ -329,6 +331,8 @@ impl SceneGate {
         self.resume(now)?;
         self.arms += 1;
         self.pending = Some(ArmedGate {
+            started: now,
+            check_start: self.check_time,
             deadline: now + spec.timeout,
             spec,
             start_frame: frame,
@@ -345,10 +349,12 @@ impl SceneGate {
         }
         Ok(())
     }
-    pub fn close(&mut self, now: Instant) {
+    pub fn close(&mut self, frame: u64, now: Instant) -> Option<GateCompletion> {
+        let completion = self.abort("closed before target", frame, now);
         if let Some(since) = self.frozen_since.take() {
             self.frozen_wall += now.saturating_duration_since(since);
         }
+        completion
     }
     pub fn frozen(&self) -> bool {
         self.frozen_since.is_some()
@@ -357,7 +363,14 @@ impl SceneGate {
         self.pending.is_some()
     }
     pub fn needs_frame_pixels(&self, presented: u64, captured: u64) -> bool {
-        self.pending() && presented != 0 && presented != captured
+        presented != captured && self.wants_frame(presented)
+    }
+    pub fn wants_frame(&self, frame: u64) -> bool {
+        self.pending.as_ref().is_some_and(|gate| {
+            frame != 0
+                && gate.observed_frame != Some(frame)
+                && (gate.spec.current || frame > gate.start_frame)
+        })
     }
     pub fn frame_capture(&mut self, elapsed: Duration) {
         self.frame_captures += 1;
@@ -389,16 +402,13 @@ impl SceneGate {
         pixels: &[u8],
         now: Instant,
     ) -> Option<GateCompletion> {
-        let gate = self.pending.as_mut()?;
-        if now >= gate.deadline {
+        if now >= self.pending.as_ref()?.deadline {
             return self.abort("timeout", frame, now);
         }
-        if frame == 0
-            || gate.observed_frame == Some(frame)
-            || (!gate.spec.current && frame <= gate.start_frame)
-        {
+        if !self.wants_frame(frame) {
             return None;
         }
+        let gate = self.pending.as_mut()?;
         gate.observed_frame = Some(frame);
         let started = Instant::now();
         self.checks += 1;
@@ -432,8 +442,11 @@ impl SceneGate {
         Some(GateCompletion {
             release: gate.spec.release,
             result: Ok(format!(
-                "await-frame hash={:016x} frame={frame} start_frame={} frozen=true",
-                gate.spec.hash, gate.start_frame
+                "await-frame hash={:016x} frame={frame} start_frame={} frozen=true elapsed_us={} check_us={}",
+                gate.spec.hash,
+                gate.start_frame,
+                now.duration_since(gate.started).as_micros(),
+                (self.check_time - gate.check_start).as_micros()
             )),
         })
     }
@@ -874,6 +887,27 @@ mod tests {
         }
     }
     #[test]
+    // spec: WINE-UI-3
+    fn closing_an_armed_gate_releases_the_key_and_cannot_freeze_shutdown() {
+        let mut gate = SceneGate::default();
+        let spec = FrameGateSpec::parse("0000000000000001 100 hold 17").unwrap();
+        let now = Instant::now();
+        gate.arm(spec, 2, now).unwrap();
+        let completion = gate.close(2, now).unwrap();
+        assert_eq!(completion.release, Some(17));
+        assert!(
+            completion
+                .result
+                .unwrap_err()
+                .contains("closed before target")
+        );
+        assert!(
+            gate.observe(3, 1, &[0; 4], now + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(!gate.pending() && !gate.frozen());
+    }
+    #[test]
     fn frame_gate_requires_a_new_frame_and_freezes_before_acknowledging() {
         let pixels: [u8; 4] = [1, 2, 3, 255];
         let hash = pixels.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
@@ -885,13 +919,15 @@ mod tests {
         let mut gate = SceneGate::default();
         gate.arm(spec, 5, now).unwrap();
         assert!(gate.observe(5, 1, &pixels, now).is_none());
-        let latch = gate.observe(6, 1, &pixels, now).unwrap();
+        let latch = gate
+            .observe(6, 1, &pixels, now + Duration::from_millis(25))
+            .unwrap();
         assert_eq!(latch.release, Some(17));
         assert!(
             latch
                 .result
                 .unwrap()
-                .contains("frame=6 start_frame=5 frozen=true")
+                .contains("frame=6 start_frame=5 frozen=true elapsed_us=25000")
         );
         assert!(gate.frozen());
         assert_eq!(gate.hashes, 1);

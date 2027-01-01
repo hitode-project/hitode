@@ -1553,6 +1553,8 @@ struct Amd64ReportMetrics {
     interpreter_fallbacks: u64,
     /// The members of the report's `audio` object.
     audio: String,
+    scene_gate: String,
+    snapshot: Option<(u32, u32, u64)>,
 }
 
 /// The frames a Win64 session presented, seen after each slice.
@@ -1632,7 +1634,13 @@ fn report_amd64(
         ),
         format!("\"slices\": {}", metrics.slices),
         format!("\"audio\": {{{}}}", metrics.audio),
+        format!("\"scene_gate\": {}", metrics.scene_gate),
     ];
+    if let Some((width, height, hash)) = metrics.snapshot {
+        fields.push(format!(
+            "\"width\": {width}, \"height\": {height}, \"frame_fnv1a64\": \"{hash:016x}\""
+        ));
+    }
     fields.extend(host_features_report_fields());
     fields.push(code_index_report_field(code_index, metrics.warmed_entries));
     if let Some((live, peak)) = crate::heap::usage() {
@@ -1815,6 +1823,7 @@ fn run_amd64_session(
     let mut user_force_closed = false;
     let mut suspension = super::Suspension::default();
     let mut frames = Frames64::default();
+    let mut gate = control::SceneGate::default();
     let mut slices: u64 = 0;
     let mut close_at: Option<Instant> = None;
     let keys = &host.keys;
@@ -1957,21 +1966,73 @@ fn run_amd64_session(
             }
             worker.publish_dialogs(session.dialogs());
         }
+        let mut gate_wait = None;
         if let Some(controller) = control.as_mut() {
-            for command in controller.drain() {
+            for command in controller.drain_frozen(gate.frozen()) {
+                if let control::Command::AwaitFrame(spec) = command {
+                    arm_gate(
+                        &mut gate,
+                        spec,
+                        &mut session,
+                        keys,
+                        options.headless,
+                        frames.presented,
+                    );
+                    continue;
+                }
                 let close = matches!(command, control::Command::Close);
                 let result = match command {
                     control::Command::Capture(path) => session
-                        .capture(|frame| save_frame(&path, frame))
+                        .capture(|frame| {
+                            frames.observe(frame.frames);
+                            save_frame(&path, frame)
+                        })
                         .flatten()
                         .map(|_| format!("capture {}", path.display())),
-                    control::Command::Memory(..)
-                    | control::Command::Report(_)
-                    | control::Command::ResetMetrics
-                    | control::Command::AwaitFrame(_)
-                    | control::Command::Resume => Err("unsupported Win64 control command".into()),
+                    control::Command::Resume => {
+                        gate.resume(Instant::now()).map(|_| "resume".into())
+                    }
+                    control::Command::Report(path) => session
+                        .capture(|f| {
+                            frames.observe(f.frames);
+                            (f.width, f.height, super::checksum(&f.bgra))
+                        })
+                        .and_then(|snapshot| {
+                            let metrics = Amd64ReportMetrics {
+                                windowed: worker.is_some(),
+                                started,
+                                slices,
+                                warmed_entries: warmed_entries.load(Ordering::Relaxed),
+                                frames,
+                                interpreter_fallbacks: session.interpreter_fallbacks(),
+                                audio: audio.json_fields(),
+                                scene_gate: gate.json(),
+                                snapshot: Some(snapshot),
+                            };
+                            let tracker = tracker
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let report = report_amd64(
+                                options,
+                                meta,
+                                &metrics,
+                                &Outcome {
+                                    reason: "checkpoint",
+                                    ..Default::default()
+                                },
+                                &tracker.telemetry,
+                            );
+                            write_amd64_report(&path, &report)
+                                .map(|_| format!("report {}", path.display()))
+                        }),
+                    control::Command::Memory(..) | control::Command::ResetMetrics => {
+                        Err("unsupported Win64 control command".into())
+                    }
                     command => answer(&mut session, command, frames.presented),
                 };
+                if close && let Some(completion) = gate.close(frames.presented, Instant::now()) {
+                    complete_gate(completion, &mut session, keys);
+                }
                 control::acknowledge(result);
                 if close {
                     user_closed = true;
@@ -1988,6 +2049,39 @@ fn run_amd64_session(
                         break 'run;
                     }
                 }
+            }
+            if gate.pending() {
+                let serial = frames.presented;
+                let completion = if gate.wants_frame(serial) {
+                    let start = Instant::now();
+                    match session.capture(|frame| {
+                        gate.frame_capture(start.elapsed());
+                        frames.observe(frame.frames);
+                        gate.observe(frame.frames, frame.width, &frame.bgra, Instant::now())
+                    }) {
+                        Ok(completion) => completion,
+                        Err(error) => gate.abort(&error, serial, Instant::now()),
+                    }
+                } else {
+                    gate.observe(serial, 0, &[], Instant::now())
+                };
+                if let Some(completion) = completion {
+                    complete_gate(completion, &mut session, keys);
+                }
+                gate_wait = gate.remaining(Instant::now());
+            }
+            if gate.frozen() {
+                let remaining =
+                    wall_deadline.map(|limit| limit.saturating_duration_since(Instant::now()));
+                if remaining == Some(Duration::ZERO) {
+                    outcome.reason = "time_limit";
+                    break 'run;
+                }
+                if !controller.has_pending() {
+                    wake.wait(remaining)
+                        .map_err(|e| RunError::from_message(e.to_string(), started.elapsed()))?;
+                }
+                continue;
             }
         }
         if let Some(delay) = auto_delay {
@@ -2023,9 +2117,11 @@ fn run_amd64_session(
             None => SLICE,
         };
 
-        session.machine.set_execution_budget(Some(slice));
+        session
+            .machine
+            .set_execution_budget(Some(gate_wait.map_or(slice, |wait| slice.min(wait))));
         let rip_before = session.machine.state.rip;
-        let stop = if options.frames.is_some() {
+        let stop = if options.frames.is_some() || gate_wait.is_some() {
             session.run_ui()
         } else {
             session.run()
@@ -2053,6 +2149,13 @@ fn run_amd64_session(
         }
     }
 
+    if let Some(completion) = gate.abort(
+        "guest stopped before target",
+        frames.presented,
+        Instant::now(),
+    ) {
+        complete_gate(completion, &mut session, keys);
+    }
     let mut missing_runtime = false;
     if !user_closed
         && !user_force_closed
@@ -2087,6 +2190,8 @@ fn run_amd64_session(
             frames,
             interpreter_fallbacks: session.interpreter_fallbacks(),
             audio: audio.json_fields(),
+            scene_gate: gate.json(),
+            snapshot: None,
         };
         let snapshot = report_amd64(
             options,
@@ -2417,7 +2522,39 @@ impl Metrics {
     }
 }
 
-fn complete_gate(completion: control::GateCompletion, session: &mut Session, keys: &KeyState) {
+fn arm_gate(
+    gate: &mut control::SceneGate,
+    spec: control::FrameGateSpec,
+    session: &mut impl ControlSession,
+    keys: &KeyState,
+    headless: bool,
+    presented: u64,
+) {
+    let hold = spec.hold;
+    let result = if !headless {
+        Err("await-frame requires headless execution".into())
+    } else if hold.is_some() && session.input_view().top == 0 {
+        Err("await-frame hold has no guest target window".into())
+    } else {
+        gate.arm(spec, presented, Instant::now())
+    };
+    if let Err(error) = result {
+        control::acknowledge(Err(error));
+    } else if let Some(key) = hold {
+        keys.set(key, true);
+        if let Err(error) = session.input(0x100, key, 1)
+            && let Some(completion) = gate.abort(&error, presented, Instant::now())
+        {
+            complete_gate(completion, session, keys);
+        }
+    }
+}
+
+fn complete_gate(
+    completion: control::GateCompletion,
+    session: &mut impl ControlSession,
+    keys: &KeyState,
+) {
     let release = completion.release.map(|key| {
         keys.set(key, false);
         (
@@ -3284,25 +3421,15 @@ fn drive(
                 };
                 for command in commands {
                     if let control::Command::AwaitFrame(spec) = command {
-                        let hold = spec.hold;
-                        let result = if !options.headless {
-                            Err("await-frame requires headless execution".into())
-                        } else if hold.is_some() && session.input_view().top == 0 {
-                            Err("await-frame hold has no guest target window".into())
-                        } else {
-                            metrics
-                                .gate
-                                .arm(spec, session.presented_frames(), Instant::now())
-                        };
-                        match result {
-                            Err(error) => control::acknowledge(Err(error)),
-                            Ok(()) => {
-                                if let Some(key) = hold {
-                                    keys.set(key, true);
-                                    session.input(0x100, key, 1)?;
-                                }
-                            }
-                        }
+                        let presented = session.presented_frames();
+                        arm_gate(
+                            &mut metrics.gate,
+                            spec,
+                            &mut session,
+                            keys,
+                            options.headless,
+                            presented,
+                        );
                         continue;
                     }
                     let close = matches!(command, control::Command::Close);
@@ -3350,12 +3477,18 @@ fn drive(
                             answer(&mut session, command, frames)
                         }
                     };
+                    if close
+                        && let Some(completion) = metrics
+                            .gate
+                            .close(session.presented_frames(), Instant::now())
+                    {
+                        complete_gate(completion, &mut session, keys);
+                    }
                     control::acknowledge(result);
                     if close {
                         suspension.apply(&mut metrics.audio, None, Some(false), |paused| {
                             session.set_suspended(paused);
                         });
-                        metrics.gate.close(Instant::now());
                         close_at.get_or_insert_with(Instant::now);
                         if let Some(worker) = worker.as_mut() {
                             worker.hide();
@@ -6207,6 +6340,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    // spec: WINE-UI-3, WINE-UI-5
     #[test]
     fn report_amd64_emits_consistent_schema_for_headless_and_windowed() {
         let meta = crate::inspect_pe_bytes(&synthetic_pe64_executable(1, 0)).unwrap();
@@ -6263,6 +6397,8 @@ mod tests {
                 frames,
                 interpreter_fallbacks: 3,
                 audio: "\"enabled\": false".into(),
+                scene_gate: control::SceneGate::default().json(),
+                snapshot: Some((4, 2, 123)),
             },
             &outcome,
             &telemetry,
@@ -6278,11 +6414,16 @@ mod tests {
                 frames,
                 interpreter_fallbacks: 3,
                 audio: "\"enabled\": false".into(),
+                scene_gate: control::SceneGate::default().json(),
+                snapshot: None,
             },
             &outcome,
             &telemetry,
         );
 
+        assert!(headless.contains("\"frame_fnv1a64\": \"000000000000007b\""));
+        assert!(!windowed.contains("frame_fnv1a64"));
+        assert!(headless.contains("\"scene_gate\": {"));
         let expected_features = format!(
             "\"host_features\": {}",
             json(&adv_runtime::HostFeatures::get().to_string())
