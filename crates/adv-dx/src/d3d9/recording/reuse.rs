@@ -119,7 +119,7 @@ fn signature<'a>(
             d.frame.core.damage.tracked_source(c),
         ));
     }
-    for c in &bindings.samples {
+    for c in bindings.samples.iter() {
         reads.push((
             d.frame.core.contents.get(c).copied(),
             d.frame.core.damage.tracked_source(c),

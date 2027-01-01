@@ -2589,6 +2589,13 @@ unsafe impl std::alloc::GlobalAlloc for DrawAllocator {
 #[test]
 // spec: GFX-REC-3 GFX-REC-8 GFX-REC-11
 fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
+    // Zero draws untextured; a full mip chain makes each draw read every level.
+    for levels in [0, 1, 6] {
+        warmed_fixed_draws_allocate_nothing(levels);
+    }
+}
+
+fn warmed_fixed_draws_allocate_nothing(levels: u32) {
     let mut f = fixture();
     let d = f.device;
     let owner = id(&mut f);
@@ -2610,6 +2617,18 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
     f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
     f.okay("IDirect3DDevice9::SetRenderState", &[d, 7, 0]);
     f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
+    if levels != 0 {
+        f.m.ext
+            .get_mut::<State>()
+            .tables
+            .insert("IDirect3DTexture9", 0);
+        f.okay(
+            "IDirect3DDevice9::CreateTexture",
+            &[d, 32, 32, levels, 0, 21, 1, output, 0],
+        );
+        let texture = f.m.cpu.read_u32(output).unwrap();
+        f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    }
     let admit = |f: &mut Fixture, bound_stream| {
         let mut e = env(f);
         let result = if bound_stream {
@@ -2632,14 +2651,16 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
         clear(&mut f, 0xff000000);
         frame(&mut env(&mut f), owner).reuse.invalidate();
         let before = f.m.ext.get::<State>().frames.fast_path_draws;
+        // The first draw of a frame retains the read set the others share.
+        admit(&mut f, bound_stream);
         if n >= 3 {
             DRAW_ALLOCATIONS.set(Some(0));
         }
-        for _ in 0..96 {
+        for _ in 1..96 {
             admit(&mut f, bound_stream);
         }
         if n >= 3 {
-            assert_eq!(DRAW_ALLOCATIONS.replace(None), Some(0));
+            assert_eq!(DRAW_ALLOCATIONS.replace(None), Some(0), "{levels} levels");
             assert_eq!(f.m.ext.get::<State>().frames.fast_path_draws - before, 96);
         }
         f.okay("IDirect3DDevice9::EndScene", &[d]);
