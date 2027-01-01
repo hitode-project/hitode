@@ -16,7 +16,7 @@ use crate::{
     },
     policy::region::Budget,
     translate::front::amd64::{
-        ConditionCode as C, Instruction, K, M, R, RflagsBits as F, gpr, gpr_facts, width,
+        ConditionCode as C, Instruction, K, M, R, RflagsBits as F, gpr, register_facts, width,
     },
 };
 use std::mem::offset_of;
@@ -353,7 +353,7 @@ fn emit_site(
         features,
     };
     let mut recoveries = Vec::new();
-    let (writes, zero_upper) = gpr_facts(insns);
+    let (writes, zero_upper) = register_facts(insns);
     let plan = flags::analyze(insns, &writes, optimize);
     if optimize {
         l.a.emit(a::str(X, FUEL, RUN, REMAINING));
@@ -421,7 +421,7 @@ fn emit_site(
         }
         l.a.bind(labels[n]);
         l.rip = i.ip();
-        l.zero_upper = zero_upper[n];
+        l.zero_upper = zero_upper[n].gpr;
         l.elide = proof.elide[n];
         l.stack_offset = proof.stack[n];
         if let Some(pairs) = &pairs {
@@ -687,7 +687,7 @@ fn emit_site(
             _ if adv_cpu_core::amd64::SimdValue::decode(i).is_some() => {
                 let exact = l.a.label();
                 let discards = l.fp_discards.len();
-                l.simd(i, exact);
+                l.simd(i, exact, zero_upper[n]);
                 if l.fp_discards.len() != discards || l.a.refers(exact) {
                     stops.push((
                         exact,

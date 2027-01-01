@@ -236,7 +236,7 @@ pub(crate) fn call_target(
     let changed = if body.is_empty() {
         0
     } else {
-        gpr_facts(body).0.into_iter().fold(0, |all, w| all | w)
+        register_facts(body).0.into_iter().fold(0, |all, w| all | w)
     };
     let input = |reg| {
         let index = gpr(reg).index;
@@ -351,33 +351,107 @@ pub(crate) fn registers(insns: &[Instruction]) -> u16 {
     all
 }
 
-/// Track full-register clobbers (including implicit writes) separately
-/// from definite dword definitions. Intersect facts at forward joins.
-/// Return the clobbers of each instruction and the facts in front of it.
-pub(crate) fn gpr_facts(insns: &[Instruction]) -> (Vec<u16>, Vec<u16>) {
+/// For each register, bits above the indicated width are known zero.
+#[derive(Clone, Copy)]
+pub(crate) struct Upper {
+    pub gpr: u16,
+    single: u16,
+    double: u16,
+}
+
+impl Upper {
+    const fn all(mask: u16) -> Self {
+        Self {
+            gpr: mask,
+            single: mask,
+            double: mask,
+        }
+    }
+    fn intersect(&mut self, other: Self) {
+        self.gpr &= other.gpr;
+        self.single &= other.single;
+        self.double &= other.double;
+    }
+
+    pub fn scalar(self, reg: R, double: bool) -> bool {
+        let mask = if double { self.double } else { self.single };
+        mask & (1 << reg.number()) != 0
+    }
+
+    fn define(&mut self, i: &Instruction, input: Self) {
+        let dst = i.op0_register();
+        let src = i.op1_register();
+        let bit = 1 << dst.number();
+        let memory = i.op1_kind() == K::Memory;
+        let width = match i.mnemonic() {
+            M::Movd => 4,
+            M::Movq => 8,
+            M::Movss if memory => 4,
+            M::Movsd if memory => 8,
+            M::Xorps | M::Xorpd | M::Pxor if src == dst => 4,
+            M::Movaps | M::Movapd | M::Movups | M::Movupd | M::Movdqa | M::Movdqu | M::Cvtdq2ps
+                if src.is_xmm() =>
+            {
+                if input.scalar(src, false) {
+                    4
+                } else if input.scalar(src, true) {
+                    8
+                } else {
+                    return;
+                }
+            }
+            M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss | M::Movss
+                if input.scalar(dst, false) =>
+            {
+                4
+            }
+            M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Sqrtsd | M::Movsd
+                if input.scalar(dst, true) =>
+            {
+                8
+            }
+            _ => return,
+        };
+        if width == 4 {
+            self.single |= bit;
+        }
+        self.double |= bit;
+    }
+}
+
+/// Include implicit clobbers and intersect known upper zeros at forward joins.
+pub(crate) fn register_facts(insns: &[Instruction]) -> (Vec<u16>, Vec<Upper>) {
     use iced_x86::{InstructionInfoFactory, OpAccess};
     let mut written = vec![0; insns.len()];
-    let mut zero = 0;
-    let mut before = vec![u16::MAX; insns.len()];
+    let mut zero = Upper::all(0);
+    let mut before = vec![Upper::all(u16::MAX); insns.len()];
     let mut factory = InstructionInfoFactory::new();
     for (n, i) in insns.iter().enumerate() {
-        zero &= before[n];
+        zero.intersect(before[n]);
         before[n] = zero;
         let info = factory.info(i);
         for used in info.used_registers() {
-            if used.register().is_gpr()
-                && matches!(
-                    used.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-            {
-                let bit = 1 << gpr(used.register()).index;
-                written[n] |= bit;
-                zero &= !bit;
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) {
+                let reg = used.register();
+                if reg.is_gpr() {
+                    let bit = 1 << gpr(reg).index;
+                    written[n] |= bit;
+                    zero.gpr &= !bit;
+                } else if reg.is_xmm() && reg.number() < 16 {
+                    let bit = 1 << reg.number();
+                    zero.single &= !bit;
+                    zero.double &= !bit;
+                }
             }
+        }
+        if i.op0_kind() == K::Register && i.op0_register().is_xmm() {
+            zero.define(i, before[n]);
         }
         for op in 0..i.op_count() {
             let r = i.op_register(op);
@@ -386,7 +460,7 @@ pub(crate) fn gpr_facts(insns: &[Instruction]) -> (Vec<u16>, Vec<u16>) {
                 && !matches!(i.mnemonic(), M::Bsf | M::Bsr)
                 && matches!(info.op_access(op), OpAccess::Write | OpAccess::ReadWrite)
             {
-                zero |= 1 << gpr(r).index;
+                zero.gpr |= 1 << gpr(r).index;
             }
         }
         if (i.is_jcc_short_or_near() || i.mnemonic() == M::Jmp)
@@ -395,7 +469,7 @@ pub(crate) fn gpr_facts(insns: &[Instruction]) -> (Vec<u16>, Vec<u16>) {
                 .position(|j| j.ip() == i.near_branch_target())
                 .filter(|&to| to > n)
         {
-            before[to] &= zero;
+            before[to].intersect(zero);
         }
     }
     (written, before)

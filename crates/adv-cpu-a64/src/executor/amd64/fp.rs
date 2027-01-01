@@ -162,18 +162,18 @@ pub(super) fn needs_control(i: &Instruction) -> bool {
 }
 
 pub(super) fn preheader(a: &mut Asm, unmasked: Option<Label>) {
-    if let Some(stop) = unmasked {
-        a.emit(a::ldr(W, r(4), RUN, ALLOWED));
-        a.cbz(W, false, r(4), stop);
-    }
-    arm(a);
-}
-
-fn arm(a: &mut Asm) {
     let ready = a.label();
     let same = a.label();
+    // Bit zero marks an active masked environment. A checked entry can
+    // also arm an unmasked one, where each operation tests ALLOWED.
     a.emit(a::ldr(W, r(4), RUN, ACTIVE));
-    a.cbz(W, true, r(4), ready);
+    if let Some(stop) = unmasked {
+        a.tbz(true, r(4), 0, ready);
+        a.emit(a::ldr(W, r(4), RUN, ALLOWED));
+        a.cbz(W, false, r(4), stop);
+    } else {
+        a.cbz(W, true, r(4), ready);
+    }
     a.emit_all(&[
         a::mrs_fpcr(r(4)),
         a::mrs_fpsr(r(5)),
@@ -186,7 +186,12 @@ fn arm(a: &mut Asm) {
     a.cbz(W, false, r(4), same);
     a.emit(a::msr_fpcr(r(5)));
     a.bind(same);
-    a.emit_all(&[a::movz(W, r(4), 1, 0), a::str(W, r(4), RUN, ACTIVE)]);
+    if unmasked.is_some() {
+        a.emit(a::movz(W, r(4), 1, 0));
+    } else {
+        a.emit_all(&[a::ldr(W, r(4), RUN, ALLOWED), a::orr_imm(W, r(4), r(4), 2)]);
+    }
+    a.emit(a::str(W, r(4), RUN, ACTIVE));
     a.bind(ready);
 }
 
@@ -387,7 +392,12 @@ impl Lower<'_> {
         }
     }
 
-    pub fn simd(&mut self, i: &Instruction, exact: Label) {
+    pub fn simd(
+        &mut self,
+        i: &Instruction,
+        exact: Label,
+        upper: crate::translate::front::amd64::Upper,
+    ) {
         let op = i.mnemonic();
         let dst = xmm(i.op0_register().number());
         if self.mmx(i, exact) || self.packed(i) {
@@ -593,7 +603,13 @@ impl Lower<'_> {
             commit(a, dst, V2, double, packed);
             return;
         }
-        let out = if packed && afp { dst } else { V2 };
+        // An ARM scalar result clears the high lanes. When they are
+        // already zero, merging it back into the old vector is redundant.
+        let out = if afp && (packed || upper.scalar(i.op0_register(), double)) {
+            dst
+        } else {
+            V2
+        };
         if !afp {
             a.emit(a::mrs_fpsr(r(5)));
         }
@@ -692,7 +708,9 @@ impl Lower<'_> {
             a.b(exact);
             a.bind(ready);
         }
-        commit(a, dst, out, double, packed);
+        if dst != out {
+            commit(a, dst, out, double, packed);
+        }
     }
 
     /// Unmasked exceptions need the exact owner.
