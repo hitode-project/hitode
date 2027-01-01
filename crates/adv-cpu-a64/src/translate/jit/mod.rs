@@ -1072,6 +1072,12 @@ impl Translator<'_> {
         if let Next::Edge(edge) = inst.next {
             self.x87_before_edge();
             self.follow(edge);
+        } else if inst.next == Next::Fall && inst.taken.is_some() {
+            // The taken arm may have more work before the join.
+            let refund = self.trace.unused(index) - self.trace.owed(index + 1);
+            if refund != 0 {
+                self.emit(add_imm(X, X9, X9, refund, false));
+            }
         }
         self.x87_end_integer();
     }
@@ -1384,7 +1390,10 @@ impl Translator<'_> {
         }
         let point = self.asm.label();
         let source = self.trace.insts[from];
-        let count = source.resident_backedge(eip).then(|| self.asm.label());
+        let count = self
+            .trace
+            .discovery_edge(from, to)
+            .then(|| self.asm.label());
         if inline {
             self.asm.bind(point);
         }

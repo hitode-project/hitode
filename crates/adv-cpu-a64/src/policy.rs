@@ -2,16 +2,35 @@
 //! Prices for generated code are AArch64 instruction words. The offload
 //! actuator additionally needs nanoseconds to predict a scheduling deadline.
 
-#[cfg(native)]
 pub(crate) mod region;
 
 pub(crate) mod tier1 {
+    /// Dispatch observations stop accumulating once the owner can decide.
+    #[cfg(native)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Heat(pub u8);
+
+    #[cfg(native)]
+    impl Heat {
+        pub fn arrive(&mut self, threshold: u8) -> bool {
+            if self.0 < threshold {
+                self.0 += 1;
+            }
+            self.0 >= threshold
+        }
+    }
+
     pub const MAX_INSTRUCTIONS: usize = 96;
     pub const LOOP_LIMIT: usize = 1024;
     pub const WIDE_WEIGHT: usize = 4;
     pub const MAX_DEPTH: u8 = 8;
-    pub const COLD_MAX_DEPTH: u8 = 1;
-    pub const INLINE_ROOM: usize = 24;
+    /// The weighted instructions of an i386 leaf and its continuation.
+    const INLINE_ROOM: usize = 24;
+
+    pub fn inline_call(depth: u8, room: usize, stop: impl FnOnce() -> bool) -> bool {
+        depth < MAX_DEPTH && room > INLINE_ROOM && !stop()
+    }
+
     pub const INLINE_BODY_BYTES: u32 = 64;
     pub const NATIVE_REGION_MIN: u32 = 128;
     pub const NATIVE_REGION_MAX: u32 = 1024;
@@ -206,4 +225,19 @@ pub(crate) mod worker {
     /// A helper's wake latency before sampling its actual claims.
     #[cfg(native)]
     pub const WAKE_NS: u64 = 50_000;
+}
+
+#[cfg(all(native, test))]
+mod tests {
+    use super::tier1;
+
+    // spec: A64A-ROLE-9
+    #[test]
+    fn i386_reserves_space_for_an_inlined_call() {
+        // I386 keeps 24 weighted instructions free beyond the call.
+        assert!(tier1::inline_call(0, 25, || false));
+        assert!(!tier1::inline_call(0, 24, || false));
+        assert!(!tier1::inline_call(0, 25, || true));
+        assert!(tier1::inline_call(1, 25, || false));
+    }
 }

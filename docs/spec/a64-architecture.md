@@ -19,16 +19,36 @@ Instruction-level contracts are in [a64.md](a64.md). The shared execution contra
 | `runtime` | `asm`, `encode` |
 | `facts` | `runtime`, `asm`, `encode` |
 | `translate::front` | `encode` operation types |
+| `translate::context` | `translate::front` |
 | `translate::lower` | `translate::front`, `facts`, `runtime`, `asm`, `encode` |
-| `translate::jit`, `translate::opt` | `translate::lower`, `translate::front`, `facts`, `runtime`, `asm`, `encode` |
+| `translate::jit`, `translate::opt` | `translate::context`, `translate::lower`, `translate::front`, `facts`, `runtime`, `asm`, `encode` |
 | `native::store` | `cache`, `encode`, `facts`, `runtime`, `translate::front`, `translate::lower` |
-| `native::compile` | `translate::jit`, `translate::opt`, `translate::front`, `translate::lower`, `facts` |
+| `native::diagnostics` | `runtime` |
+| `native::compile::workers` | none |
+| `native::compile` | `native::compile::workers`, `translate::jit`, `translate::opt`, `translate::front`, `translate::lower`, `facts` |
 | `native::plan` | `native::store`, `native::compile`, `facts` |
-| `native::offload` | `native::store`, `native::plan`, `runtime`, `translate::opt` |
-| `native::run`, `executor` | every row above |
-| `cpu` | `executor` |
+| `native::offload` | `native::diagnostics`, `native::store`, `native::plan`, `runtime`, `translate::opt` |
+| `native::run` | every row above |
+| `executor` | every row above |
+| `cpu` | `executor`, `executor::amd64` |
 
-Every module MAY use `policy` and MAY use `jit_map` behind its enable switch. Only `translate::front` MAY use `iced_x86`. Only `executor` and `native::offload` MAY use `adv_cpu_core::interpreter`.
+The following roles are relative to `executor::amd64`. The public records are `ShadowReturn` and `Prepared`. Lowering includes Tier-1, Tier-2, the linked ABI, shadow returns and instruction emitters. Kernels include dataflow analysis.
+
+| Role | May use |
+|---|---|
+| Public records, `plan` | none |
+| Lowering | public records, `asm`, `encode`, `translate::front`, `translate::lower` |
+| `fault` | lowering, `cache::CHUNK` |
+| `kernels` | lowering, `translate::front`, `asm`, `encode` |
+| `offload` | lowering, `plan`, `translate::front`, `translate::lower` |
+| `ssa` | lowering, `fault`, `plan`, `asm`, `translate::front`, `translate::lower`, `translate::opt` |
+| `compile` | lowering, `kernels`, `ssa`, `offload`, `translate::front`, `native::compile::workers` |
+| `store` | every role above, `cache`, `encode`, `translate::front` |
+| Dispatch | public records, `store` |
+
+Every module MAY use `policy`. Modules other than policy and the two arbiters MAY use `jit_map` behind its enable switch. Only `translate::front` MAY use `iced_x86`. Only `executor` and `native::offload` MAY use `adv_cpu_core::interpreter`.
+
+Shared policy, front-end, lowering and optimizer modules MUST NOT import a guest-specific implementation. The checker follows imports, aliases and qualified paths, including paths in inline modules. New long-mode modules directly under dispatch require a role. Execution and trace modules MUST use the policy definitions of named budgets.
 
 ## Modules
 
@@ -70,7 +90,7 @@ Range guards over page facts use the Memory permission tables and stay outside t
 **Applies to**: AArch64
 **Verification**: Test
 
-AMD64 keeps the selected callee path and continuation below the trace limit. The owner freezes its runs for later bounded entries.
+I386 and AMD64 share the Tier-1 call budget check, prepaid instruction arithmetic, integer identities on typed values, SSA branch layout and parallel moves. I386 prices the caller in weighted instructions. AMD64 keeps the selected callee path and continuation below the trace limit. The owner freezes its runs for later bounded entries. Each front end proves its own call and return semantics. Each backend supplies its exit records. The owner compares the live register inputs of a cached proof before reusing it. Each mode validates the memory on which its proof depends.
 
 ### A64A-ROLE-5 Code store
 
@@ -78,6 +98,8 @@ AMD64 keeps the selected callee path and continuation below the trace limit. The
 **Applies to**: AArch64
 **Verification**: Test
 **Basis**: A64-OPT-11
+
+Both guest modes keep incoming branches in the same reusable link table. The store for each mode decides which branches to restore and which dependencies retire code. The table preserves newest-first order when it removes dead links.
 
 The chain has a resident prefix and a Tier-1 suffix. Dispatch, indirect slots, and same-head, countdown and REP continuations enter the checked Tier-1 suffix. Eligible backward links and outside direct arrivals enter the checked resident prefix. An empty key has no guards.
 
@@ -92,9 +114,9 @@ A failed key guard continues through its miss slot to the next checked version o
 **Verification**: Test
 **Basis**: A64-OPT-12
 
-Plan events include discovery, version misses, sensor triggers, compile completion, cold exits, faults, invalidation and probation end.
-
 The AMD64 arbiter in `executor::amd64::plan` decides promotion, withdrawal and relinking, short-visit backoff and the work per parallel round from owner observations. The store applies link changes. The execution path validates memory and runs the chosen form.
+
+Plan events include discovery, version misses, sensor triggers, compile completion, cold exits, faults, invalidation and probation end.
 
 ### A64A-ROLE-8 Plan events
 
@@ -108,7 +130,7 @@ Events that may invalidate an active continuation MUST leave with their identity
 
 **Rule**: Translation policy MUST assign each optimization to the evidence gate it needs. Static code prices MUST use AArch64 instruction words. Worker pacing MUST compare elapsed execution and wake costs in the same time unit.
 **Applies to**: AArch64
-**Verification**: Review — generated-code cost estimates and evidence ownership are checked at the decision sites.
+**Verification**: Test — linked Tier-1 paths have instruction-word budgets in both modes. The longest admitted AMD64 caller MUST cost fewer words through its continuation than the same path compiled separately.
 **Basis**: A64-OPT-12
 
 | Gate | Evidence | Permitted work |

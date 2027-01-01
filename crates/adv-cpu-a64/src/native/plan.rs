@@ -29,7 +29,7 @@ use crate::policy::proved::{ROW_PROBE_WORDS, RowPrice};
 pub(super) use crate::policy::resident::{
     CHECKED_FAULTS, HOT, MAX_RETRY_DOUBLINGS, MISSES, PROBATION, PROBES, SAMPLE, VERSIONS,
 };
-use crate::policy::tier1::{CHAIN_LEN, CHECK_AFTER};
+use crate::policy::tier1::{CHAIN_LEN, CHECK_AFTER, Heat};
 use crate::policy::worker::RESPECIALIZE;
 pub(super) use crate::policy::worker::{REOFFER, WAKE_NS};
 
@@ -555,7 +555,7 @@ const MAX_VALIDATION_REPROBES: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct SitePlan {
-    samples: u8,
+    samples: Heat,
     sample_epoch: u64,
     promoted: bool,
     strikes: u32,
@@ -644,13 +644,12 @@ impl Arbiter {
         }
         if plan.sample_epoch != epoch {
             plan.sample_epoch = epoch;
-            plan.samples = 0;
+            plan.samples = Heat::default();
         }
-        plan.samples += 1;
-        if plan.samples < threshold {
+        if !plan.samples.arrive(threshold) {
             return false;
         }
-        plan.samples = 0;
+        plan.samples = Heat::default();
         plan.promoted = true;
         true
     }

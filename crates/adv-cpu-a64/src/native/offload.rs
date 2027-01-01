@@ -15,6 +15,7 @@ use adv_cpu_core::{CpuState, Memory};
 use adv_sync::WakeEvent;
 use rustc_hash::FxHashMap;
 
+use super::diagnostics::{FpDiagnostics, RegionSpeculation};
 use super::plan::{Arbiter, JobPlan, REOFFER};
 #[cfg(test)]
 use super::plan::{WAKE_NS, helpers};
@@ -24,10 +25,10 @@ use crate::runtime::SCOPE_CELLS;
 use crate::runtime::{
     COMPUTATION_SLICE, Enter, ExecutionContext, Exit, Runtime, alias_base, record_branch,
 };
-use crate::translate::opt::Assumed;
 use crate::translate::opt::computation::{Evaluation, Plan, Proof, Range, ScopeCell};
 use crate::translate::opt::recovery;
 use crate::translate::opt::recovery::{FlagRecipe, Host, Record};
+use crate::translate::opt::{Assumed, same_inputs};
 use crate::translate::opt::{back::Lowered, front::Built, ir::Source};
 
 #[derive(Default)]
@@ -167,7 +168,7 @@ struct Done {
     /// Whether the optimized form admitted the entry state, if there is one.
     admitted: Option<bool>,
     fp: crate::runtime::FpCounters,
-    speculation: super::RegionSpeculation,
+    speculation: RegionSpeculation,
 }
 
 struct Scope {
@@ -309,7 +310,7 @@ fn run_scoped(
     let mut execution = Duration::ZERO;
     let (mut retired, mut optimized, mut rows, mut mmx, mut gpr) = (0, 0, 0, 0, 0);
     let mut fp = crate::runtime::FpCounters::default();
-    let mut speculation = super::RegionSpeculation::default();
+    let mut speculation = RegionSpeculation::default();
     let mut size = batch.size.unwrap_or(1);
     loop {
         let left = batch.rows - rows;
@@ -390,7 +391,7 @@ fn execute(
     optimized: Option<&Optimized>,
     scratch: &mut ExecuteScratch,
     execution: Option<&mut Duration>,
-) -> (Exit, u64, bool, super::RegionSpeculation) {
+) -> (Exit, u64, bool, RegionSpeculation) {
     let host = |addr: u32| entry.alias.wrapping_add(u64::from(addr)) as *mut u8;
     let entry_esp = cpu.regs[ESP];
     let scoped_mmx = code.scoped_mmx;
@@ -464,7 +465,7 @@ fn execute(
     }
     // An optimized form may leave with a negative countdown.
     let mut retired = countdown.wrapping_sub(returned.remaining);
-    let mut speculation = super::RegionSpeculation::default();
+    let mut speculation = RegionSpeculation::default();
     if exit == Exit::Optimized {
         let o = optimized.expect("optimized entry");
         let recovery = &runtime.recovery;
@@ -566,7 +567,7 @@ struct Drained {
     mmx: MmxJoin,
     gpr: Option<Box<GprJoin>>,
     fp: crate::runtime::FpCounters,
-    speculation: super::RegionSpeculation,
+    speculation: RegionSpeculation,
 }
 
 impl Drained {
@@ -1201,17 +1202,10 @@ impl Admission {
         active: &[ActiveTask],
     ) -> Option<&'a [Range]> {
         let cache = self.sites.entry(key).or_default();
-        let regs = std::array::from_fn(|i| {
-            if job.entry_registers & (1 << i) != 0 {
-                cpu.regs[i]
-            } else {
-                0
-            }
-        });
         let alias = alias_base(memory);
         let generation = (memory.identity(), memory.map_generation());
         if cache.generation != Some(generation)
-            || cache.regs != regs
+            || !same_inputs(&cache.regs, &cpu.regs, job.entry_registers.into())
             || !cache
                 .words
                 .iter()
@@ -1222,7 +1216,7 @@ impl Admission {
                 cache.evaluations += 1;
             }
             cache.generation = Some(generation);
-            cache.regs = regs;
+            cache.regs = cpu.regs;
             cache.words.clear();
             cache.split = None;
             cache.admitted = job
@@ -1338,8 +1332,8 @@ pub(super) struct Session<'a, U, R> {
     runtime: Runtime,
     pace: Option<Pace>,
     counts: &'a mut SplitCounts,
-    fp: &'a mut super::FpDiagnostics,
-    region_speculation: &'a mut std::collections::BTreeMap<u32, super::RegionSpeculation>,
+    fp: &'a mut FpDiagnostics,
+    region_speculation: &'a mut std::collections::BTreeMap<u32, RegionSpeculation>,
     wake_estimate: &'a mut WakeEstimate,
     scratch: &'a mut ExecuteScratch,
     scope_updates: Vec<u32>,
@@ -1360,8 +1354,8 @@ impl<'a, U, R> Session<'a, U, R> {
         (pace, counts, fp, region_speculation): (
             Option<Pace>,
             &'a mut SplitCounts,
-            &'a mut super::FpDiagnostics,
-            &'a mut std::collections::BTreeMap<u32, super::RegionSpeculation>,
+            &'a mut FpDiagnostics,
+            &'a mut std::collections::BTreeMap<u32, RegionSpeculation>,
         ),
     ) -> Option<Self> {
         let pool = Pool::get()?;
@@ -1640,7 +1634,7 @@ impl<'a, U, R> Session<'a, U, R> {
             self.region_speculation
                 .entry(eip)
                 .or_default()
-                .merge(super::RegionSpeculation {
+                .merge(RegionSpeculation {
                     failures: done.fp.strip_bails,
                     replays: done.fp.strip_bails,
                     replayed_instructions: done.fp.strip_replays,

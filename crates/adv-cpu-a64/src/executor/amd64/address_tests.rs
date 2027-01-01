@@ -390,12 +390,12 @@ fn common_accesses_cost_few_words() {
         (
             "fields",
             [load(0, 3, 16), load(1, 3, 20), load(2, 3, 24)].concat(),
-            &[4, 3, 3],
+            &[2, 2, 2],
         ),
         (
             "fields around a spill",
             [load(0, 3, 16), store(0, 4, 8), load(2, 3, 24)].concat(),
-            &[4, 1, 3],
+            &[2, 1, 2],
         ),
         (
             "stack table",
@@ -453,19 +453,15 @@ fn long_loops_guard_their_streams_once() {
         alignment: 32,
         inherited: 0,
     };
-    assert_eq!((sizes.len(), found), (180, expected));
+    assert_eq!(sizes.len(), 180);
+    assert_eq!(found, expected);
     // At a displacement of zero the first load of the stream needs no address.
     assert_eq!(sizes[..11], [1, 2, 2, 3, 3, 2, 2, 4, 4, 1, 4]);
     for step in sizes[11..176].chunks(11) {
         assert_eq!(step, [2, 2, 2, 4, 3, 2, 2, 4, 4, 1, 4]);
     }
-    // Without a loop entry to check them, only neighbors share a test.
+    // The same ranges are valid for a single pass through the body.
     let (_, found) = costs(&code, false);
-    let expected = Guards {
-        aperture: 144,
-        alignment: 0,
-        inherited: 16,
-    };
     assert_eq!(found, expected);
 }
 

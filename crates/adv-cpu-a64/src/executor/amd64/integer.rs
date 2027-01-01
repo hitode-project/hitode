@@ -114,7 +114,6 @@ impl Lower<'_> {
         let bits = width(i);
         let op = i.mnemonic();
         if self.want == 0
-            && self.keep.is_none()
             && bits >= 32
             && matches!(op, M::Shl | M::Shr | M::Sar)
             && i.op0_kind() == K::Register
@@ -123,6 +122,7 @@ impl Lower<'_> {
             let dst = pinned(gpr(i.op0_register()).index);
             if !matches!(i.op1_kind(), K::Register | K::Memory) {
                 let count = (i.immediate(1) as u32) & (bits - 1);
+                self.keep_result(dst);
                 let word = match op {
                     M::Shl => a::lsl_imm(size, dst, dst, count),
                     M::Sar => a::asr_imm(size, dst, dst, count),
@@ -259,10 +259,18 @@ impl Lower<'_> {
 
     /// The count is not zero and stays below the operand width.
     fn constant_shift(&mut self, i: &Instruction, bits: u32, count: u32) {
-        let op = i.mnemonic();
-        let want = self.want;
         self.source(i, 0, r(0));
         self.stage_flags(i);
+        if bits >= 32 && i.op0_kind() == K::Register {
+            self.keep_result(r(0));
+        }
+        self.shift_result(i.mnemonic(), bits, count);
+        self.keep_result(r(2));
+        self.commit_result(i);
+    }
+
+    pub fn shift_result(&mut self, op: M, bits: u32, count: u32) {
+        let want = self.want;
         let a = &mut self.a;
         a.emit(match op {
             M::Shl => a::lsl_imm(X, r(2), r(0), count),
@@ -275,10 +283,10 @@ impl Lower<'_> {
             } else {
                 count - 1
             };
-            a.emit_all(&[
-                a::ubfx(X, r(3), r(0), last, 1),
-                a::bfi(X, FLAGS, r(3), 0, 1),
-            ]);
+            a.emit(a::ubfx(X, r(3), r(0), last, 1));
+            if want & F::CF != 0 {
+                a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+            }
         }
         if want & F::OF != 0 && count == 1 {
             match op {
@@ -289,15 +297,28 @@ impl Lower<'_> {
             a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
         }
         self.result_flags(bits);
-        self.keep_result(r(2));
-        self.commit_result(i);
+    }
+
+    /// A signed dword product overflows exactly when sign extension
+    /// of its low half does not recover the full product in x2.
+    pub fn product_flags(&mut self) {
+        self.a.emit_all(&[
+            a::sbfx(X, r(3), r(2), 0, 32),
+            a::cmp(X, r(2), r(3), Lsl, 0),
+            a::cset(W, r(3), Cond::Ne),
+        ]);
+        for (mask, bit) in [(F::CF, 0), (F::OF, 11)] {
+            if self.want & mask != 0 {
+                self.a.emit(a::bfi(X, FLAGS, r(3), bit, 1));
+            }
+        }
     }
 
     pub fn multiply(&mut self, i: &Instruction) {
         let bits = width(i);
         let signed = i.mnemonic() == M::Imul;
         let wide = i.op_count() == 1;
-        if !wide && bits >= 32 && self.want == 0 {
+        if !wide && (bits == 32 || bits == 64 && self.want == 0) {
             let size = if bits == 64 { X } else { W };
             let last = i.op_count() - 1;
             let mut inputs = [r(1), r(0)];
@@ -309,7 +330,16 @@ impl Lower<'_> {
                 }
             }
             let dst = pinned(gpr(i.op0_register()).index);
-            self.a.emit(a::mul(size, dst, inputs[1], inputs[0]));
+            if self.want == 0 && self.keep.is_none() {
+                self.a.emit(a::mul(size, dst, inputs[1], inputs[0]));
+            } else {
+                self.a.emit(a::smull(r(2), inputs[1], inputs[0]));
+                self.keep_result(r(2));
+                if self.want != 0 {
+                    self.product_flags();
+                }
+                self.a.emit(a::mov(W, dst, r(2)));
+            }
             return;
         }
         if wide {

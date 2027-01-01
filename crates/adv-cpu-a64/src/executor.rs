@@ -436,6 +436,10 @@ impl Executor {
         0
     }
 
+    pub(crate) fn exhaustive_budget_exceeded(&self) -> u64 {
+        crate::translate::opt::front::passes::exhaustive_budget_exceeded()
+    }
+
     /// Diagnostic counts of the translated runs, as `name: value` pairs.
     pub fn diagnostics(&self) -> String {
         #[cfg(native)]

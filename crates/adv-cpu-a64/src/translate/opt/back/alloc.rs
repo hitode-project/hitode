@@ -47,12 +47,13 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    /// Seventeen general and twenty-seven vector registers. x0-x5, x16 and
-    /// x17 are scratch, x9 counts, and the owner keeps x18 and x27-x30.
+    /// The private wrapper has moved the runtime from x1 and saved LR.
+    /// x0, x2-x5, x16 and x17 are scratch, x9 counts, x18 is reserved,
+    /// and x27-x29 hold the aperture, state and runtime.
     #[cfg(native)]
     pub fn amd64(recoverable: bool) -> Self {
         Self {
-            reserved: 0x3f | 1 << 9 | 7 << 16 | 0xf << 27,
+            reserved: 0x3d | 1 << 9 | 7 << 16 | 7 << 27,
             vectors: E.number() as u8,
             checks_inputs: false,
             shares: true,

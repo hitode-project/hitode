@@ -179,6 +179,56 @@ fn loop_units_keep_alternating_arms_and_their_nested_paths() {
     }
 }
 
+// spec: A64-CTL-4, A64-AMD64-1, A64-FLAG-1, A64-VER-1
+#[test]
+fn direct_leaf_carries_the_return_address_and_flags_in_both_modes() {
+    use crate::amd64::{Amd64Executor, GuestVa, Prot, SparseMemory};
+
+    // The same bytes read the low 32 bits of the return address at either stack width.
+    let mut p = fixture(|a| {
+        let mut leaf = a.create_label();
+        a.call(leaf).unwrap();
+        a.adc(edx, 0).unwrap();
+        a.int3().unwrap();
+        a.set_label(&mut leaf).unwrap();
+        a.mov(edx, dword_ptr(esp)).unwrap();
+        a.add(eax, 1).unwrap();
+        a.ret().unwrap();
+    });
+    p.stop = pc(&p, 2);
+    let config = (Features::default(), false, Checks::Adaptive);
+    for input in [0, u32::MAX] {
+        p.state.regs[0] = input;
+        let mut native = executor(&p, config, false);
+        let mut oracle = executor(&p, config, true);
+        assert_eq!(
+            compare(&mut native, &mut oracle, &p, 5),
+            RunOutcome::ReachedStop
+        );
+        assert_eq!(units(&p, &native), 1);
+        assert_eq!(native.stats.interpreter_entries, 0);
+
+        let mut memory = SparseMemory::with_aperture(2, GuestVa(0), 1 << 20).unwrap();
+        memory
+            .map_zeroed(CODE.into(), 4096, Prot::RWX.into())
+            .unwrap();
+        memory
+            .map_zeroed(u64::from(STACK_TOP) - 4096, 4096, Prot::RW.into())
+            .unwrap();
+        memory.write(CODE.into(), &p.code).unwrap();
+        let mut wide = Amd64Executor::new(memory);
+        wide.state.rip = CODE.into();
+        wide.state.regs[..8].copy_from_slice(&p.state.regs.map(u64::from));
+        wide.state.rflags = p.state.eflags.into();
+        assert_eq!(wide.run_chunk(5), None);
+        assert_eq!(wide.interpreter_fallbacks(), 0);
+        assert_eq!(wide.observed_entries(), [(GuestVa(CODE.into()), 1)]);
+        assert_eq!(wide.state.rip, u64::from(oracle.state.eip));
+        assert_eq!(wide.state.regs[..8], oracle.state.regs.map(u64::from));
+        assert_eq!(wide.state.rflags, u64::from(oracle.state.eflags));
+    }
+}
+
 // spec: A64-TR-3
 #[test]
 fn loop_units_inline_two_calls_in_a_long_nested_loop() {

@@ -7,7 +7,7 @@ use super::{
     fault,
     kernels::Kernel,
     offload::{OffloadPlan, Outcome, Pool},
-    plan::{self, Bridge, Heat, Relink},
+    plan::{self, Bridge, Relink},
     shadow::{Fiber, LoopCounts, Runtime, SLOTS, Target, slot},
     ssa, tier1, tier2,
 };
@@ -15,8 +15,8 @@ use crate::{
     cache::{CHUNK, CodeCache},
     encode as a,
     policy::{
-        amd64::TRACE,
-        tier1::{LOOP_LIMIT, MAX_CACHE_LEN, MAX_INSTRUCTIONS},
+        amd64::{HOT, TRACE},
+        tier1::{Heat, LOOP_LIMIT, MAX_CACHE_LEN, MAX_INSTRUCTIONS},
     },
     translate::front::amd64::{
         FlowControl, Instruction, M, call_target, decode_path, orient_branches, paths, trace_until,
@@ -1083,7 +1083,7 @@ impl Store {
                     .push((rip, entry.born));
             }
             entry.promotion = Promotion::Counting {
-                heat: Heat::HOT,
+                heat: Heat(HOT),
                 insns,
             };
         } else if !matches!(entry.promotion, Promotion::Counting { .. }) {
@@ -1091,7 +1091,7 @@ impl Store {
         }
         let entry = self.entries.get_mut(&rip).unwrap();
         if let Promotion::Counting { heat, insns } = &mut entry.promotion
-            && heat.arrive()
+            && heat.arrive(HOT)
             && let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
                 rip,
                 identity: self.identity,
@@ -1140,7 +1140,7 @@ impl Store {
             if tier0.boundary(rip, memory) {
                 return Run::Interpret;
             }
-            return self.serial(memory, state, fuel);
+            return self.serial(memory, state, fuel, limit.is_none());
         };
         if limit.is_none()
             && matches!(entry.promotion, Promotion::MonoSha256)
@@ -1180,7 +1180,10 @@ impl Store {
                         if fuel == 0 {
                             break;
                         }
-                        assert!(matches!(self.serial(memory, state, fuel), Run::Complete));
+                        assert!(matches!(
+                            self.serial(memory, state, fuel, limit.is_none()),
+                            Run::Complete
+                        ));
                     }
                 }
             }
@@ -1198,7 +1201,7 @@ impl Store {
             // Compiled code finishes scratch state and flags in this slice.
             let used = iterations * entry.count;
             self.charged += used;
-            return self.serial(memory, state, fuel - used);
+            return self.serial(memory, state, fuel - used, false);
         }
         // Bytes that one lease refused do not go to another one.
         let refused = (entry.region.as_ref())
@@ -1248,7 +1251,7 @@ impl Store {
                     // The ordinary code repeats the failed region, whose
                     // instructions the rest covers.
                     self.ssa_recoveries += 1;
-                    return self.serial(memory, state, rest);
+                    return self.serial(memory, state, rest, false);
                 }
                 ssa::Attempt::Refused => {}
                 ssa::Attempt::Retired => {
@@ -1259,7 +1262,7 @@ impl Store {
                 }
             }
         }
-        self.serial(memory, state, fuel)
+        self.serial(memory, state, fuel, limit.is_none())
     }
 
     /// The first placement creates what an entry into native code needs.
@@ -1270,7 +1273,13 @@ impl Store {
         self.ibt.resize(SLOTS, Target::default());
     }
 
-    fn serial(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
+    fn serial(
+        &mut self,
+        memory: &mut SparseMemory,
+        state: &mut Amd64State,
+        fuel: u64,
+        sample: bool,
+    ) -> Run {
         let rip = state.rip;
         let ready = self.entries.get(&rip);
         let mut entry = if let Some(entry) = ready {
@@ -1389,19 +1398,20 @@ impl Store {
                     .expect("guarded executable entry");
             }
             return if remaining == fuel {
-                self.serial(memory, state, fuel)
+                self.serial(memory, state, fuel, sample)
             } else {
                 Run::Complete
             };
         }
         if result == 0 {
             if remaining < MAX_INSTRUCTIONS as u64
-                && fuel == u64::from(crate::policy::worker::COMPUTATION_SLICE) - self.sample_offset
+                && sample
                 && self.identity.1 == memory.code_generation()
             {
                 // The same budget can stop on the same edge indefinitely.
                 // Move the next sample before the last completed unit.
-                self.sample_offset = (self.sample_offset + remaining + 1) % MAX_INSTRUCTIONS as u64;
+                self.sample_offset =
+                    (self.sample_offset + remaining + 1) % (MAX_INSTRUCTIONS as u64 + 1);
                 self.grow(memory, state);
             }
             if state.rip == rip

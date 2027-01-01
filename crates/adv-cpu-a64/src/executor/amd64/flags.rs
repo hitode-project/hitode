@@ -208,7 +208,11 @@ fn recipe(i: &Instruction) -> (u32, Option<u16>) {
     match i.mnemonic() {
         M::Cmp | M::Test => (ALL, direct.then(|| bit(dst) | source.map_or(0, bit))),
         M::And | M::Or | M::Xor => (ALL, register.then(|| bit(dst))),
+        M::Shl | M::Shr | M::Sar if constant_shift(i) && register && width(i) >= 32 => {
+            (definitions(i).1, Some(bit(dst)))
+        }
         M::Shl | M::Shr | M::Sar if constant_shift(i) => (RESULT, register.then(|| bit(dst))),
+        M::Imul if i.op_count() > 1 && width(i) == 32 => (F::CF | F::OF, None),
         M::Inc | M::Dec | M::Neg => (ALL, register.then(|| bit(dst))),
         M::Add | M::Sub => (
             ALL,
@@ -531,7 +535,9 @@ impl Analysis<'_> {
                 slot,
                 carried: false,
             },
-            lost: slot.is_none() && recipe(&self.insns[at]).1.is_none(),
+            lost: slot.is_none()
+                && (recipe(&self.insns[at]).1.is_none()
+                    || constant_shift(&self.insns[at]) && bits & (F::CF | F::OF) != 0),
         }
     }
 
@@ -806,6 +812,16 @@ impl Lower<'_> {
         self.keep = None;
         let slot = slot.map(|s| a::VReg::new(KEPT.start + s));
         let short = alu_immediate(i);
+        if let Some(v) = slot {
+            if op == M::Imul {
+                self.a.emit(a::fmov_from_v(X, r(2), v));
+                return self.product_flags();
+            }
+            if constant_shift(i) && bits_wide >= 32 && i.op0_kind() == K::Register {
+                self.a.emit(a::fmov_from_v(X, r(0), v));
+                return self.shift_result(op, bits_wide, i.immediate(1) as u32 & (bits_wide - 1));
+            }
+        }
         if slot.is_none() && i.op0_kind() == K::Register && bits_wide >= 32 && zero_test(i) {
             // A direct zero branch needs neither a result nor NZCV.
             let z = abi::pinned(gpr(i.op0_register()).index);

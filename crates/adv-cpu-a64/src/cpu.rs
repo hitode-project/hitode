@@ -940,7 +940,7 @@ impl Engine for Cpu {
             json(&format!(
                 "{} fp_exhaustive_budget_exceeded: {} owner_retired: {} retired: {} worker_retired: {} whole_worker_jobs: {}",
                 self.inner.diagnostics(),
-                crate::translate::opt::front::passes::exhaustive_budget_exceeded(),
+                self.inner.exhaustive_budget_exceeded(),
                 self.retired - self.inner.worker_retired(),
                 self.retired,
                 self.inner.worker_retired(),

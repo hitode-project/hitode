@@ -6,7 +6,7 @@
 //! Every exit has written the whole guest state, including RIP, has returned
 //! the instructions it did not retire to x9, and leaves a [`Leave`] in w0.
 //! The upper half of x0 counts skipped instructions at forward joins.
-//! The body keeps x18 and x27-x30. x27 plus a guest address is the host address
+//! The body keeps x18 and x27-x29. x27 plus a guest address is the host address
 //! that every access uses. The wrapper saves the other registers that the
 //! host's callers keep.
 

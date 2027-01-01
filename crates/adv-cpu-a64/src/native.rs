@@ -57,9 +57,11 @@ use crate::translate::lower::Stubs;
 use crate::translate::lower::resident::ResidentCold;
 use crate::translate::opt;
 
+use diagnostics::{FpDiagnostics, RegionSpeculation};
 use store::{EMPTY, FaultCapture, Faults, InterpreterCause, on_fault};
 
 pub(crate) mod compile;
+mod diagnostics;
 mod offload;
 mod plan;
 mod reload;
@@ -126,88 +128,6 @@ fn features() -> Features {
         frintts: host.contains(adv_cpu_core::HostFeatures::FRINTTS),
         afp: host.contains(adv_cpu_core::HostFeatures::AFP),
         rpres: host.contains(adv_cpu_core::HostFeatures::RPRES),
-    }
-}
-
-/// Per-region speculative failure and replay counts (keyed by region head EIP).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RegionSpeculation {
-    /// Speculative guard or validation failures observed for this region.
-    pub failures: u64,
-    /// Rollbacks that replayed guest work (Tier-1, interpreter, or scalar tail).
-    pub replays: u64,
-    /// Guest instructions or strip lanes rolled back for speculative replay.
-    pub replayed_instructions: u64,
-    /// Failures specifically attributed to FP/numerical validation.
-    pub validation_failures: u64,
-}
-
-impl RegionSpeculation {
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.failures += other.failures;
-        self.replays += other.replays;
-        self.replayed_instructions += other.replayed_instructions;
-        self.validation_failures += other.validation_failures;
-    }
-}
-
-/// Floating-point protocol, speculation, versioning, spill, and fast-path
-/// counters reported inside `Diagnostics`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FpDiagnostics {
-    /// Host `msr fpcr` writes performed by translated code.
-    pub fpcr_writes: u64,
-    /// Host `mrs fpsr` reads performed by translated code.
-    pub fpsr_reads: u64,
-    /// FPSR sticky-bit folds into `CpuState::mxcsr`.
-    pub fpsr_folds: u64,
-    /// Host-call or cross-domain FPSR isolations.
-    pub fpsr_isolations: u64,
-    /// Speculative failures across regions (cold exits, domain misses, strip bailouts).
-    pub fp_speculation_failures: u64,
-    /// Speculative rollbacks that replayed guest work.
-    pub fp_speculation_replays: u64,
-    /// Guest instructions or strip lanes rolled back for speculative replay.
-    pub fp_replayed_instructions: u64,
-    /// Speculative failures attributed to FP/numerical validation.
-    pub fp_validation_failures: u64,
-    /// Specialized versions built across Tier-1 fact chains and optimized forms.
-    pub fp_versions: u64,
-    /// Version guard misses across Tier-1 fact chains and resident forms.
-    pub fp_version_misses: u64,
-    /// Tier-1 fact-version joins (key widenings on chain overflow).
-    pub fp_version_joins: u64,
-    /// Register-pressure spills in lowered optimized forms (excluding `Op::Snapshot`).
-    pub fp_opt_spills: u64,
-    /// Vector/FP (`F64`/`V128`) register-pressure spills in lowered optimized forms.
-    pub fp_opt_vector_spills: u64,
-    /// Total 16-byte spill cells allocated across lowered optimized forms.
-    pub fp_opt_spill_cells: u64,
-    /// Floating-point fast-path completions (vector strips and native FP fast paths).
-    pub fp_fast_completions: u64,
-    /// Completed FP vector strips (past admission and pre-store validation).
-    pub fp_vector_strips: u64,
-}
-
-impl FpDiagnostics {
-    pub(crate) fn absorb_runtime(&mut self, counters: runtime::FpCounters) {
-        self.fpcr_writes += counters.fpcr_writes;
-        self.fpsr_reads += counters.fpsr_reads;
-        self.fpsr_folds += counters.fpsr_folds;
-        self.fpsr_isolations += counters.fpsr_isolations;
-        self.fp_fast_completions += counters.fast_completions;
-        self.fp_vector_strips += counters.vector_strips;
-        self.fp_speculation_failures += counters.strip_bails;
-        self.fp_speculation_replays += counters.strip_bails;
-        self.fp_replayed_instructions += counters.strip_replays;
-        self.fp_validation_failures += counters.strip_bails;
-    }
-
-    pub(crate) fn record_speculation(&mut self, speculation: RegionSpeculation) {
-        self.fp_speculation_failures += speculation.failures;
-        self.fp_speculation_replays += speculation.replays;
-        self.fp_replayed_instructions += speculation.replayed_instructions;
-        self.fp_validation_failures += speculation.validation_failures;
     }
 }
 
@@ -1178,8 +1098,7 @@ impl Native {
                 value_counts: FxHashMap::default(),
                 pages: FxHashMap::default(),
                 pages_by_unit: FxHashMap::default(),
-                links: FxHashMap::default(),
-                linked: Vec::new(),
+                links: Default::default(),
                 points: Vec::new(),
                 back_points: FxHashMap::default(),
                 direct_points: FxHashMap::default(),
@@ -1832,7 +1751,7 @@ mod tests {
     fn reload_preserves_hot_placements_and_replaces_cold_ones() {
         let (mut memory, mut native) = native();
         native.first_visits = false;
-        const CAP: u32 = reload::LIMIT as u32;
+        const CAP: u32 = store::reload::LIMIT as u32;
         const COUNT: u32 = CAP + CAP / 2;
         let stop = HEAD + 0x4000;
         native.observe_stop(stop);
@@ -2170,15 +2089,9 @@ mod tests {
         assert_eq!(native.code.resident(HEAD).unwrap().sample.get(), 1);
     }
 
-    fn outside_link(native: &Native, head: u32) -> &Linked {
-        let mut next = native.code.links[&head];
-        loop {
-            let edge = &native.code.linked[next as usize];
-            if !edge.back {
-                return edge;
-            }
-            next = edge.next;
-        }
+    fn outside_link(native: &Native, head: u32) -> Linked {
+        let links = native.code.links.of(head);
+        *links.iter().find(|edge| !edge.back).unwrap()
     }
 
     // spec: A64-OPT-11 A64-OPT-12 A64-OPT-14
@@ -5003,6 +4916,75 @@ mod tests {
         }));
     }
 
+    // spec: A64-CTL-4 A64-CTL-7 A64-CTL-10 A64-MEM-5 A64-TR-3 A64A-PLACE-3
+    #[test]
+    fn nested_calls_and_joining_arms_share_the_entry_reservation() {
+        for longer in [false, true] {
+            let (mut memory, mut native) = native();
+            native.first_visits = false;
+            let stop = HEAD + 8;
+            native.observe_stop(stop);
+            // call wrapper; dec ecx; jnz HEAD
+            let mut code = vec![0xe8, 27, 0, 0, 0, 0x49, 0x75, 0xf8];
+            code.resize(32, 0x90);
+            code.extend([0xe8, 27, 0, 0, 0, 0xc3]); // call leaf; ret
+            code.resize(64, 0x90);
+            // test edx,edx; jnz other; mov eax,[esi]; jmp join; join: ret
+            code.extend([0x85, 0xd2, 0x75, 5, 0x8b, 6, 0xeb, 0, 0xc3]);
+            if longer {
+                code.push(0x42); // inc edx
+            }
+            code.extend([0x8b, 7, 0xeb, 0xfb - u8::from(longer)]); // mov eax,[edi]; jmp join
+            load_code(&mut memory, &code, WRITE);
+            memory.map(DATA, 0x4000, READ | WRITE).unwrap();
+            let key = crate::facts::Key::default();
+            native.translate(&mut memory, HEAD + 64, key).unwrap();
+            native.translate(&mut memory, HEAD + 32, key).unwrap();
+            let entry = native.translate(&mut memory, HEAD, key).unwrap();
+            assert_eq!(entry.retired, 10);
+            native.drop_unit(HEAD);
+            native.promotion = 0;
+            let entry = native.translate(&mut memory, HEAD, key).unwrap();
+            let price = 10 + u32::from(longer);
+            assert_eq!(entry.retired, price);
+            // The entry and latch each emit one SUB x9, x9, #price.
+            let sub = sub_imm(X, Reg::new(9), Reg::new(9), 0, false);
+            let words = native.compiler.tier1.words();
+            assert_eq!(words.iter().filter(|&&w| w & !0x3ffc00 == sub).count(), 2);
+            assert_eq!(
+                native
+                    .compiler
+                    .tier1
+                    .internal_links()
+                    .iter()
+                    .filter(|edge| edge.counter.is_some())
+                    .count(),
+                1
+            );
+            for arm in [0, 1] {
+                let mut state = cpu(HEAD, DATA + 4096, 2);
+                state.regs[2] = arm;
+                state.regs[6] = DATA;
+                state.regs[7] = DATA;
+                let run = native
+                    .run(&mut state, &mut memory, stop, 1, std::ptr::null_mut())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(state.eip, HEAD);
+                assert_eq!(run.retired, if arm == 0 { 10 } else { price });
+                state.regs[7] = 0;
+                state.regs[2] = 1;
+                let run = enter(&mut native, &mut memory, stop, &mut state);
+                assert_eq!(run.exit, Exit::Event(runtime::Event::Replay));
+                assert_eq!(state.eip, HEAD + 73 + u32::from(longer));
+                assert_eq!(run.retired, 4 + u32::from(longer));
+            }
+            memory.write(HEAD + 64, &[0x90]).unwrap();
+            native.invalidate(&mut memory);
+            assert!(native.code.tier1(HEAD).is_none());
+        }
+    }
+
     // spec: A64-TR-2 A64-TR-3
     #[test]
     fn translate_caps_eager_main_path_successors() {
@@ -5011,7 +4993,7 @@ mod tests {
         let (mut memory, mut native) = native();
         native.first_visits = false;
         let code = HEAD;
-        let helper = HEAD + 0x100;
+        let helper = HEAD + 8 * u32::from(crate::policy::tier1::MAX_DEPTH);
         let targets: Vec<u32> = (0..7).map(|i| HEAD + 0x400 + i * 0x40).collect();
         memory.map(code, 0x4000, READ | EXEC).unwrap();
         memory.map(DATA, 0x4000, READ | WRITE).unwrap();
@@ -5019,13 +5001,12 @@ mod tests {
             let rel = to.wrapping_sub(from + 5).to_le_bytes();
             [0xe8, rel[0], rel[1], rel[2], rel[3]]
         };
-        // HEAD inlines `helper` (depth 1 == COLD_MAX_DEPTH), so every call
-        // inside `helper` becomes an out-of-line main-path link point.
-        let mut entry_bytes = Vec::new();
-        entry_bytes.extend_from_slice(&call_rel(code, helper));
-        let stop = code + entry_bytes.len() as u32;
-        entry_bytes.push(0xcc);
-        memory.write(code, &entry_bytes).unwrap();
+        // Reach the inline depth limit so each call in helper is a link.
+        for from in (code..helper).step_by(8) {
+            memory.write(from, &call_rel(from, from + 8)).unwrap();
+            memory.write(from + 5, &[0xc3]).unwrap();
+        }
+        let stop = code + 5;
         native.observe_stop(stop);
 
         let mut helper_bytes = Vec::new();

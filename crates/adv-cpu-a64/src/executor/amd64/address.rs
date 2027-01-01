@@ -423,7 +423,8 @@ struct Operand {
 }
 
 /// Mark the operands that one guard covers and return those guards. The
-/// stack guard covers operands relative to RSP. Only a loop can repay others.
+/// stack guard covers operands relative to RSP. Other guards can cover a
+/// loop or several accesses with the same base and index.
 pub(super) fn prove(
     l: &Lower<'_>,
     insns: &[Instruction],
@@ -459,20 +460,27 @@ pub(super) fn prove(
             continue;
         } else if sum.same_registers(Sum::entry(RSP)) && proof.cover(sum.low, optimize) {
             proof.elide[at] = true;
-        } else if optimize {
+        } else {
             operands.push(Operand { at, sum, end });
         }
     }
     operands.sort_by_key(|o| (o.sum.base, o.sum.index, o.sum.low));
     let mut lowest: Vec<Sum> = Vec::new();
-    for o in operands {
-        let near = lowest
-            .last()
-            .is_some_and(|first| first.same_registers(o.sum) && o.end - first.low <= slack);
-        if !near {
-            lowest.push(o.sum);
+    let mut rest = operands.as_slice();
+    while let Some(first) = rest.first() {
+        let sum = first.sum;
+        let count = rest
+            .iter()
+            .take_while(|o| sum.same_registers(o.sum) && o.end - sum.low <= slack)
+            .count();
+        let (covered, next) = rest.split_at(count);
+        if optimize || count > 1 {
+            lowest.push(sum);
+            for o in covered {
+                proof.elide[o.at] = true;
+            }
         }
-        proof.elide[o.at] = true;
+        rest = next;
     }
     let steps = |reg: u8| {
         lowest.iter().any(|sum| sum.uses(reg))

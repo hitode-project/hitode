@@ -4,12 +4,14 @@
 //! guest entry. The store publishes their code, links and watches together.
 //! Detached worker placements retain their own fault sites.
 
+pub(super) mod reload;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::cache::CodeCache;
+use crate::cache::{CodeCache, links::Links};
 use crate::encode::{NOP, Reg, Size, add_imm, b, bl, br};
 use crate::facts::Key;
 use adv_cpu_core::{CpuState, Memory};
@@ -81,7 +83,6 @@ pub(super) struct VersionStats {
 pub(super) struct Linked {
     pub(super) point: usize,
     pub(super) original: u32,
-    pub(super) next: u32,
     pub(super) back: bool,
     pub(super) direct: Option<usize>,
 }
@@ -388,7 +389,7 @@ pub(super) fn page_line_mask(page: u32, start: u32, len: u64) -> u64 {
 }
 
 pub(super) struct CodeStore<R> {
-    pub(super) reload: super::reload::Reloads,
+    pub(super) reload: reload::Reloads,
     pub(super) resident_exit: usize,
     /// Switch-table slots by guest target: source entry, host slot and
     /// original shared stub. Dispatch looks targets up on every miss.
@@ -414,10 +415,8 @@ pub(super) struct CodeStore<R> {
     pub(super) pages: FxHashMap<u32, Vec<(u32, u64)>>,
     pub(super) pages_by_unit: FxHashMap<u32, Vec<u32>>,
     /// Patched link points, with the words they held, by the unit they
-    /// branch to: the head of a list in `linked`.
-    pub(super) links: FxHashMap<u32, u32>,
-    /// Link point, the word it held, and the next point to the same unit.
-    pub(super) linked: Vec<Linked>,
+    /// branch to.
+    pub(super) links: Links<u32, Linked>,
     /// Link points of the units the current translation placed.
     pub(super) points: Vec<(usize, u32, bool)>,
     /// Original first sensor instruction, retained across target retirement.
@@ -1276,9 +1275,8 @@ impl<R> CodeStore<R> {
         self.repoint_resident_fallback(eip, checked);
         let resident = self.resident(eip).and_then(ResidentSite::entry);
         let gate = self.offer(eip).filter(|_| offer).map(|(entry, _)| entry);
-        let mut next = self.links.get(&eip).copied().unwrap_or(u32::MAX);
-        while let Some(link) = self.linked.get(next as usize).copied() {
-            next = link.next;
+        let mut next = self.links.walk(eip);
+        while let Some(link) = self.links.next(&mut next) {
             let target = self.linked_target(link.point, eip, checked);
             if link.back {
                 self.repoint(link.point + runtime::BACK_UNIT, target);
@@ -1314,15 +1312,14 @@ impl<R> CodeStore<R> {
         let gate = self.offer(eip);
         let offer = gate.filter(|_| offer).map(|(entry, _)| entry);
         self.repoint_internal_edges(eip, resident, offer);
-        let mut next = self.links.get(&eip).copied().unwrap_or(u32::MAX);
+        let mut next = self.links.walk(eip);
         let Some(tier1) = self
             .resident_fallback(eip)
             .or_else(|| gate.map(|(_, fallback)| fallback))
         else {
             return;
         };
-        while let Some(edge) = self.linked.get(next as usize).copied() {
-            next = edge.next;
+        while let Some(edge) = self.links.next(&mut next) {
             if edge.back || edge.direct.is_some() || gate.is_some() {
                 let target = self.linked_target(edge.point, eip, tier1);
                 let resident = self.resident_target(eip, edge.point, edge.back, resident);
@@ -1418,9 +1415,8 @@ impl<R> CodeStore<R> {
 
     pub(super) fn stop_counting(&mut self, eip: u32) {
         let _w = crate::cache::write_batch();
-        let mut next = self.links.get(&eip).copied().unwrap_or(u32::MAX);
-        while let Some(link) = self.linked.get(next as usize).copied() {
-            next = link.next;
+        let mut next = self.links.walk(eip);
+        while let Some(link) = self.links.next(&mut next) {
             if link.back {
                 self.repoint(
                     link.point + runtime::BACK_COUNT,
@@ -1467,11 +1463,10 @@ impl<R> CodeStore<R> {
         {
             edge.link
         } else {
-            let mut next = self.links[&eip];
-            while self.linked[next as usize].point != point {
-                next = self.linked[next as usize].next;
-            }
-            self.linked[next as usize]
+            let mut next = self.links.walk(eip);
+            std::iter::from_fn(|| self.links.next(&mut next))
+                .find(|link| link.point == point)
+                .expect("sampled link")
                 .direct
                 .map_or(point, |transition| transition + 4)
         };
@@ -1650,20 +1645,7 @@ impl<R> CodeStore<R> {
             edges.retain(|edge| !victim.contains(&edge.point));
             !edges.is_empty()
         });
-        let previous = std::mem::take(&mut self.linked);
-        self.links.retain(|_, head| {
-            let mut cursor = *head;
-            *head = u32::MAX;
-            while let Some(mut link) = previous.get(cursor as usize).copied() {
-                cursor = link.next;
-                if !victim.contains(&link.point) {
-                    link.next = *head;
-                    *head = self.linked.len() as u32;
-                    self.linked.push(link);
-                }
-            }
-            *head != u32::MAX
-        });
+        self.links.retain(|link| !victim.contains(&link.point));
         self.generation += 1;
         self.select_chunk(index);
     }
@@ -1680,7 +1662,6 @@ impl<R> CodeStore<R> {
         self.table_sources.clear();
         self.uses_permissions = false;
         self.links.clear();
-        self.linked.clear();
         self.back_points.clear();
         self.direct_points.clear();
         self.point_facts.clear();
@@ -1697,14 +1678,10 @@ impl<R> CodeStore<R> {
         let link = Linked {
             point,
             original: self.cache.word(point),
-            next: self
-                .links
-                .insert(eip, self.linked.len() as u32)
-                .unwrap_or(u32::MAX),
             back: self.back_points.contains_key(&point),
             direct: self.direct_points.get(&point).copied(),
         };
-        self.linked.push(link);
+        self.links.push(eip, link);
         link
     }
 
@@ -1782,10 +1759,9 @@ impl<R> CodeStore<R> {
             self.cache.patch(point, stub as u32);
             self.cache.patch(point + 4, ((stub as u64) >> 32) as u32);
         }
-        let mut next = self.links.remove(&eip).unwrap_or(u32::MAX);
-        while let Some(link) = self.linked.get(next as usize) {
+        let mut links = self.links.take(eip);
+        while let Some(link) = self.links.pop(&mut links) {
             self.cache.patch(link.point, link.original);
-            next = link.next;
         }
         self.tier1_words.remove(&eip);
         dropped
@@ -2404,6 +2380,8 @@ mod tests {
         code.back_points.insert(point, load);
         code.patch_link(head, point, target, true, false);
         code.stop_counting(head);
+        code.repoint_resident_edges(head, None, false, false);
+        assert_eq!(code.cache.word(point), branch(point, target));
         assert_eq!(
             code.cache.word(point + runtime::BACK_COUNT),
             b(runtime::SENSOR_BYTES as i32)
@@ -2414,6 +2392,26 @@ mod tests {
         code.patch_link(head, point, target, true, false);
         assert_eq!(code.cache.word(point), b(runtime::BACK_COUNT as i32));
         assert_eq!(code.cache.word(point + runtime::BACK_COUNT), load);
+    }
+
+    // spec: A64-CTL-4, A64-CTL-9
+    #[test]
+    fn a_point_linked_twice_gets_its_first_word_back_after_a_recycled_chunk() {
+        let mut native = crate::native::Native::with_lease(0, 2 * CHUNK, 2 * CHUNK).unwrap();
+        let code = &mut native.code;
+        place_test_unit(code, 1);
+        assert!(code.grow_chunk());
+        let target = place_test_unit(code, 2);
+        let point = place_test_unit(code, 3);
+        let original = code.cache.word(point);
+        code.patch_link(2, point, target, false, false);
+        code.patch_link(2, point, target, false, false);
+        native.reclaim_chunk();
+        let code = &mut native.code;
+        assert_eq!(code.cache.word(point), branch(point, target));
+        assert!(code.invalidate_unit(2));
+        assert_eq!(code.cache.word(point), original);
+        assert!(code.links.is_empty());
     }
 
     // spec: A64-CTL-4, A64-MEM-10
@@ -2526,7 +2524,7 @@ mod tests {
         assert!(code.faults.site(target.unit).is_none());
         assert_eq!(code.faults.site(source.unit).unwrap().eip, caller);
         assert_eq!(code.cache.word(point), bl(4));
-        assert!(code.linked.is_empty() && code.links.is_empty());
+        assert!(code.links.is_empty());
         assert_eq!(code.table[runtime::table_slot(callee)], EMPTY);
         let new = code
             .cache

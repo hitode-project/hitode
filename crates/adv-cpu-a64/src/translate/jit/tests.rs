@@ -1636,6 +1636,45 @@ fn j1_unit(code: &[u8]) -> Workspace {
     work
 }
 
+// spec: A64-CTL-4, A64-CTL-7, A64-CTL-9, A64-MEM-1
+#[test]
+fn tier1_linked_path_word_budgets() {
+    // The target is a stop, so the call needs a real continuation.
+    let caller = j1_unit(&bytes(|a| {
+        a.call(u64::from(CODE + 6)).unwrap();
+        a.ret().unwrap();
+    }));
+    let [call] = &caller.code.links[..] else {
+        panic!("{:?}", caller.code.links);
+    };
+    let call_words = call.offset / 4 + 1;
+    assert_eq!(
+        caller.words()[call_words - 1] >> 26,
+        crate::encode::bl(0) >> 26
+    );
+    assert!(call_words <= 8, "entry through BL: {call_words} words");
+    let hit = caller.words()[call_words..]
+        .iter()
+        .position(|&w| w == ret(Reg::LR))
+        .unwrap()
+        + 1;
+    assert!(hit <= 8, "predicted return: {hit} words");
+
+    let copy = j1_unit(&bytes(|a| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }));
+    let [edge] = &copy.code.links[..] else {
+        panic!("{:?}", copy.code.links);
+    };
+    let words = edge.offset / 4 + 1;
+    assert_eq!(copy.sites().len(), 2);
+    assert!(
+        words <= 5,
+        "entry, load, store and linked branch: {words} words"
+    );
+}
+
 // spec: A64A-FALL-5, A64F-FP-5 A64-REG-4 A64-REG-5
 #[cfg(native)]
 #[test]

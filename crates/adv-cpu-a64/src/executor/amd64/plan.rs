@@ -3,24 +3,11 @@
 use crate::policy::amd64::{
     HOT, LEAST, MAX_BACKOFF, MAX_ROUND_WORK, MIN_LANE_WORK, MIN_OFFLOAD_WORK, REFUSALS,
 };
+use crate::policy::tier1::Heat;
 
 /// Whether the owner saw enough arrivals to look for a loop.
 pub(super) fn hot(count: u64) -> bool {
     count >= u64::from(HOT)
-}
-
-/// Arrivals that the owner saw itself, up to the threshold.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Heat(u8);
-
-impl Heat {
-    pub const HOT: Self = Self(HOT);
-
-    /// Counts an arrival and says whether the threshold is reached.
-    pub fn arrive(&mut self) -> bool {
-        self.0 = (self.0 + 1).min(HOT);
-        *self == Self::HOT
-    }
 }
 
 /// How linked backedges reach an optimizer form, by its stub's offset.
@@ -69,7 +56,7 @@ impl Bridge {
         let offset = match self {
             Self::Pending(offset) => *offset,
             Self::Probing { offset, heat } => {
-                if !heat.arrive() {
+                if !heat.arrive(HOT) {
                     return None;
                 }
                 *offset

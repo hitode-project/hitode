@@ -577,6 +577,19 @@ fn propagate(func: &mut Func) -> bool {
     }
     for (block, arrivals) in func.blocks.iter().zip(&arrivals).skip(1) {
         for (p, &param) in block.params.iter().enumerate() {
+            // Two parameters with the same value on every incoming
+            // edge need only one register, including at recovery points.
+            if let Some(q) = (0..p).find(|&q| {
+                func.ty(block.params[q]) == func.ty(param)
+                    && arrivals.iter().all(|args| args[q] == args[p])
+            }) {
+                let shared = resolve(block.params[q], &alias);
+                if shared != param {
+                    alias[param.0 as usize] = shared;
+                    changed = true;
+                    continue;
+                }
+            }
             let arrivals = arrivals.iter().map(|args| resolve(args[p], &alias));
             let mut others = arrivals.filter(|&v| v != param);
             if let Some(first) = others.next()

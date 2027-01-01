@@ -513,9 +513,9 @@ fn common_prefixed_syscalls_continue_at_the_decoded_next_instruction() {
     }
 }
 
+// spec: A64-TR-4, A64-CTL-12
 #[test]
-#[ignore = "before/after counter and syscall helper census"]
-fn common_counter_conversion_counts() {
+fn counter_and_syscall_retire_without_fallback() {
     struct Counter;
     impl ExecutionTrap for Counter {
         fn guest_time_us(&mut self) -> Option<u64> {
@@ -535,11 +535,7 @@ fn common_counter_conversion_counts() {
                 .unwrap(),
             RunOutcome::ReachedStop
         );
-        let counts = cpu.retired_forms().unwrap();
-        println!(
-            "CENSUS {name} {} {} {} ReachedStop",
-            counts[1], counts[2], counts[3]
-        );
+        assert_eq!(cpu.retired_forms(), Some([1, 0, 0, 0, 0]), "{name}");
     }
 }
 

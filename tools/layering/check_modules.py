@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
+import ast
 from bisect import bisect_right
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 SRCDIR = Path(__file__).resolve().parents[2] / "crates/adv-cpu-a64/src"
@@ -27,19 +30,47 @@ RULES = {
     "runtime": {"asm", "encode"},
     "facts": EMIT,
     "translate::front": {"encode"},
+    "translate::context": {"translate::front"},
     "translate::lower": LOWER,
-    "translate::jit": LOWER | {"translate::lower"},
-    "translate::opt": LOWER | {"translate::lower"},
+    "translate::jit": LOWER | {"translate::lower", "translate::context"},
+    "translate::opt": LOWER | {"translate::lower", "translate::context"},
     "native::store": {"cache", "encode", "facts", "runtime", "translate::front", "translate::lower"},
-    "native::compile": {"translate::jit", "translate::opt", "translate::front", "translate::lower", "facts"},
+    "native::diagnostics": {"runtime"},
+    "native::compile::workers": set(),
+    "native::compile": {"native::compile::workers", "translate::jit", "translate::opt", "translate::front", "translate::lower", "facts"},
     "native::plan": {"native::store", "native::compile", "facts"},
-    "native::offload": {"native::store", "native::plan", "runtime", "translate::opt"},
+    "native::offload": {"native::diagnostics", "native::store", "native::plan", "runtime", "translate::opt"},
     "cpu": {"executor"},
 }
 RULES["native::run"] = set(RULES) - {"cpu"}
-RULES["executor"] = RULES["native::run"]
+RULES["executor"] = RULES["native::run"] | {"native::run"}
+# A long-mode worker can build immutable units but cannot see the owner's
+# cache. Only the owner may publish a build, link an exit or retire an entry.
+AMD64 = "executor::amd64"
+CONTRACT = f"{AMD64}::contract"
+PLAN = f"{AMD64}::plan"
+CODEGEN = f"{AMD64}::lower"
+FAULT = f"{AMD64}::fault"
+COMPILER = f"{AMD64}::compile"
+SSA = f"{AMD64}::ssa"
+OFFLOAD = f"{AMD64}::offload"
+STORE = f"{AMD64}::store"
+KERNELS = f"{AMD64}::kernels"
+RULES.update({
+    CONTRACT: set(),
+    PLAN: set(),
+    FAULT: {CODEGEN},
+    CODEGEN: {CONTRACT, "asm", "encode", "translate::front", "translate::lower"},
+    KERNELS: {CODEGEN, "translate::front", "asm", "encode"},
+    OFFLOAD: {CODEGEN, PLAN, "translate::front", "translate::lower"},
+    SSA: {CODEGEN, FAULT, PLAN, "asm", "translate::front", "translate::lower", "translate::opt"},
+    COMPILER: {CODEGEN, KERNELS, SSA, OFFLOAD, "translate::front", "native::compile::workers"},
+    STORE: {CONTRACT, CODEGEN, FAULT, PLAN, COMPILER, KERNELS, SSA, OFFLOAD, "cache", "encode", "translate::front"},
+    AMD64: {CONTRACT, STORE},
+})
+RULES["cpu"].add(AMD64)
 # lib.rs exposes the crate's public entry points.
-RULES["lib"] = {"cache", "cpu", "executor"}
+RULES["lib"] = {"cache", "cpu", "executor", AMD64, CONTRACT}
 # The translation root exposes its public types from their owning modules.
 RULES["translate"] = {"translate::front", "translate::jit", "translate::lower"}
 
@@ -48,6 +79,13 @@ RULES["translate"] = {"translate::front", "translate::jit", "translate::lower"}
 ROLES = {tuple(role.split("::")): role for role in RULES if role != "lib"}
 ROLES.update({
     ("native",): "native::run",
+    ("executor", "amd64", "ShadowReturn"): CONTRACT,
+    ("executor", "amd64", "Prepared"): CONTRACT,
+    ("executor", "amd64", "dataflow"): KERNELS,
+    **{("executor", "amd64", name): CODEGEN for name in (
+        "abi", "address", "flags", "fp", "integer", "memory", "packed",
+        "shadow", "strings", "tier1", "tier2",
+    )},
 })
 
 # (Current file, disallowed dependency or parent glob). Delete an entry
@@ -194,12 +232,6 @@ def use_tree_aliases(tokens: list[str], i: int) -> tuple[list[tuple[tuple[str, .
     return _use_tree_entries(tokens, i, (), False)
 
 
-def use_tree(tokens: list[str], i: int) -> tuple[list[tuple[str, ...]], int]:
-    """Flatten Rust's grouped import tree into its individual paths."""
-    entries, stop = use_tree_aliases(tokens, i)
-    return [path for path, _, _ in entries], stop
-
-
 def external(path: tuple[str, ...]) -> str | None:
     if path[0] == "iced_x86":
         return "iced_x86"
@@ -208,12 +240,12 @@ def external(path: tuple[str, ...]) -> str | None:
     return None
 
 
-def inspect(source: str, module: tuple[str, ...], *, dx=False, arch=False):
-    """Collect imports, qualified external paths and test scopes."""
+def inspect(source: str, module: tuple[str, ...], *, dx=False):
+    """Collect imports and qualified paths with their module and test scopes."""
     tokens, lines = lex(source)
     ends = delimiters(tokens)
-    imports, external_paths, test_modules = [], [], set()
-    # Lexical block alias stack/tree for arch isolation: each `{ ... }` block
+    imports, test_modules, declarations = [], set(), []
+    # Lexical block aliases: each `{ ... }` block
     # pushes a child scope inheriting its parent's aliases without mutating it,
     # and `mod name { ... }` begins an isolated module alias scope.
     block_aliases: list[dict[str, tuple[tuple[str, ...], bool]]] = [{}]
@@ -240,100 +272,64 @@ def inspect(source: str, module: tuple[str, ...], *, dx=False, arch=False):
                 continue
             if token == "mod" and tokens[i + 2] in {"{", ";"}:
                 name = scope + (tokens[i + 1],)
+                if not (in_test or only_test):
+                    declarations.append((token, name, lines[i]))
                 if tokens[i + 2] == "{":
                     stop = ends[i + 2]
-                    mod_block = new_block(None) if arch else block_id
-                    walk(i + 3, stop, name, in_test or only_test, mod_block)
+                    walk(i + 3, stop, name, in_test or only_test, new_block(None))
                     i = stop
                 else:
                     if in_test or only_test:
                         test_modules.add(name)
                     i += 2
                 only_test = False
+            elif (token == "const" and not (in_test or only_test)
+                  and tokens[i + 2:i + 3] == [":"] and tokens[i + 3] != "Self"):
+                declarations.append((token, scope + (tokens[i + 1],), lines[i]))
             elif token == "use" and tokens[i + 1] != "<":
-                if arch:
-                    entries, stop = use_tree_aliases(tokens, i + 1)
-                    scope_aliases = block_aliases[block_id]
-                    for path, binding, is_absolute in entries:
-                        imports.append((scope, block_id, path, lines[i], in_test or only_test, is_absolute))
-                        if binding and path:
-                            scope_aliases[binding] = (path, is_absolute)
-                else:
-                    paths, stop = use_tree(tokens, i + 1)
-                    imports.extend((scope, path, lines[i], in_test or only_test) for path in paths)
+                entries, stop = use_tree_aliases(tokens, i + 1)
+                for path, binding, is_absolute in entries:
+                    imports.append((scope, block_id, path, i, in_test or only_test, is_absolute))
+                    if binding and path:
+                        block_aliases[block_id][binding] = (path, is_absolute)
                 i = stop
                 only_test = False
-            elif token == "{":
+            elif token == "pub" and tokens[i + 1:i + 3] == ["(", "in"]:
+                # Visibility restrictions name ancestors without depending on them.
+                i = ends[i + 1]
+            elif token in CLOSE:
                 stop = ends[i]
-                child_block = new_block(block_id) if arch else block_id
+                child_block = new_block(block_id) if token == "{" else block_id
                 walk(i + 1, stop, scope, in_test or only_test, child_block)
                 i = stop
-                only_test = False
+                if token == "{":
+                    only_test = False
             elif token in {";", ","}:
                 only_test = False
-            elif dx and token in {"crate", "super", "adv_dx"} and tokens[i + 1:i + 2] == ["::"]:
-                path = ["crate" if token == "adv_dx" else token]
-                j = i + 2
-                while tokens[j + 1:j + 2] == ["::"]:
-                    path.append(tokens[j])
-                    j += 2
-                imports.append((scope, tuple(path + [tokens[j]]), lines[i], in_test))
-                i = j
             elif (
-                arch
-                and token == "::"
+                token.isidentifier()
                 and i + 2 < end
-                and tokens[i + 1].isidentifier()
-                and tokens[i + 2] == "::"
-                and (i == start or tokens[i - 1] not in {"::", "."})
+                and tokens[i + 1] == "::"
+                and tokens[i + 2].isidentifier()
+                and (i == start or tokens[i - 1] != ".")
             ):
-                path = [tokens[i + 1]]
-                j = i + 3
-                last_consumed = i + 1
-                while j < end and tokens[j] != "<":
-                    if not tokens[j].isidentifier() and tokens[j] != "*":
-                        break
-                    path.append(tokens[j])
-                    last_consumed = j
-                    if j + 1 < end and tokens[j + 1] == "::":
-                        j += 2
-                        continue
-                    break
-                imports.append((scope, block_id, tuple(path), lines[i], in_test, True))
-                i = last_consumed
-            elif (
-                arch
-                and token.isidentifier()
-                and tokens[i + 1:i + 2] == ["::"]
-                and tokens[i + 2:i + 3] != ["<"]
-                and (i == start or tokens[i - 1] not in {"::", "."})
-            ):
-                path = [token]
+                absolute = i > start and tokens[i - 1] == "::"
                 j = i + 2
-                last_consumed = i
-                while j < end and tokens[j] != "<":
-                    if not tokens[j].isidentifier() and tokens[j] != "*":
-                        break
-                    path.append(tokens[j])
-                    last_consumed = j
-                    if j + 1 < end and tokens[j + 1] == "::":
-                        j += 2
-                        continue
-                    break
-                imports.append((scope, block_id, tuple(path), lines[i], in_test, False))
-                i = last_consumed
-            elif tokens[i:i + 4] == ["crate", "::", "encode", "::"]:
-                if role(module) == "translate::front":
-                    imports.append((scope, ("crate", "encode", tokens[i + 4]), lines[i], in_test))
-            elif tokens[i + 1:i + 2] == ["::"]:
-                if dep := external(tuple(tokens[i:i + 3:2])):
-                    external_paths.append((dep, lines[i], in_test or only_test))
+                while j + 2 < end and tokens[j + 1] == "::" and tokens[j + 2].isidentifier():
+                    j += 2
+                path = tuple(tokens[i:j + 1:2])
+                imports.append((scope, block_id, path, i, in_test or only_test, absolute))
+                i = j
             i += 1
 
     walk(0, len(tokens), module, False, 0)
-    if arch:
-        return imports, block_aliases, block_parent
-    return imports, external_paths, test_modules
+    paths = []
+    for scope, block_id, path, i, in_test, absolute in imports:
+        if not dx:
+            path, absolute = resolve_alias(path, absolute, block_id, block_aliases, block_parent)
+        if path:
+            paths.append((scope, path, lines[i], in_test, absolute, tokens[i] == "use"))
+    return paths, test_modules, declarations
 
 
 def module_path(file: str) -> tuple[str, ...]:
@@ -362,7 +358,7 @@ def import_path(scope: tuple[str, ...], path: tuple[str, ...]) -> tuple[str, ...
 
 
 def disallowed(source: str, scope: tuple[str, ...], path: tuple[str, ...],
-               modules: set[tuple[str, ...]], in_test: bool) -> str | None:
+               in_test: bool, is_import: bool) -> str | None:
     if dep := external(path):
         if dep == "iced_x86":
             allowed = source == "translate::front"
@@ -371,47 +367,84 @@ def disallowed(source: str, scope: tuple[str, ...], path: tuple[str, ...],
         return None if allowed else dep + (" (tests)" if in_test else "")
     if in_test:
         return None
+    if source in {PLAN, "policy"} and path[0].startswith("adv_"):
+        return path[0]
+    if source == "native::plan" and path[0] == "adv_cpu_core":
+        if path[1:2] == ("backend",):
+            if len(path) < 3 or path[2] not in {"Completion", "OfferGate", "Pace", "host_tick_hz"}:
+                return "::".join(path[:3])
+        elif path[1:] != ("PROCESSORS",):
+            return "::".join(path[:2])
     target = import_path(scope, path)
+    # lib.rs exposes these dispatch types both directly and via its amd64 facade.
+    if target[:1] == ("amd64",):
+        target = ("executor", *target)
+    elif target[:1] in {("Amd64Executor",), ("Amd64Cpu",)}:
+        target = ("executor", "amd64", *target)
+    if source == FAULT and target == ("cache", "CHUNK"):
+        return None
+    if source in {"cache", "policy", "native::compile::workers", "translate::front",
+                  "translate::context", "translate::opt", "translate::lower"}:
+        # Selected front ends and backends may depend on shared algorithms.
+        # A shared algorithm must not select a guest implementation.
+        if not arch_of(scope) and (arch := arch_of(target)):
+            return f"{arch} implementation"
     if source == "translate::front" and target[:1] == ("encode",):
-        if len(target) != 2 or target[1] not in FRONT_ENCODER_TYPES:
+        # Expressions can name variants such as Same::Add. Import only the type.
+        if len(target) < 2 or target[1] not in FRONT_ENCODER_TYPES or (is_import and len(target) != 2):
             return "encode (operation types only)"
     if path[-1] == "*" and len(target) <= len(scope) and scope[:len(target) - 1] == target[:-1]:
         return f"parent glob {'::'.join(('crate', *target))}"
-    for length in range(len(target), 0, -1):
-        if target[:length] in modules:
-            dest = role(target[:length])
-            if dest and dest != source and dest not in {"jit_map", "policy"} and dest not in RULES[source]:
-                return dest
-            break
+    # The longest role prefix also covers inline modules and items in a parent.
+    dest = role(target) if target else None
+    if (not dest and source in {PLAN, "native::plan", "policy"}
+            and path[0] in {"crate", "super", "self"} and target
+            and not (source == "native::plan" and target[0] == "ExecutionContext")):
+        return "::".join(target[:2])
+    if dest == "jit_map":
+        return dest if source in {PLAN, "native::plan", "policy"} else None
+    if dest and dest not in {source, "policy"} and dest not in RULES[source]:
+        return dest
     return None
 
 
 def violations(sources: dict[str, str], transitional=TRANSITIONAL) -> list[str]:
-    modules = {module_path(file) for file in sources}
     parsed = {file: inspect(text, module_path(file)) for file, text in sources.items()}
-    tests = set().union(*(result[2] for result in parsed.values()))
-    found: dict[tuple[str, str], int] = {}
+    tests = set().union(*(modules for _, modules, _ in parsed.values()))
+    # An emulator test can load the same module as a native production build.
+    tests.difference_update(path for _, _, items in parsed.values()
+                            for kind, path, _ in items if kind == "mod")
+    prices = {path[-1] for _, _, items in parsed.values() for kind, path, _ in items
+              if kind == "const" and path[0] == "policy"}
+    found: dict[tuple[str, str, str], int] = {}
     errors = []
-    for file, (imports, external_paths, _) in parsed.items():
+    for file, (imports, _, declarations) in parsed.items():
         module = module_path(file)
         test_file = any(module[:len(test)] == test for test in tests)
         source = role(module) or "test"
         if source == "test" and not test_file:
             errors.append(f"{file}: no module role in tools/layering/check_modules.py")
             continue
+        if not test_file:
+            for kind, path, line in declarations:
+                if kind == "mod" and path[:-1] == ("executor", "amd64") and path not in ROLES:
+                    errors.append(f"{file}:{line}: no module role for {'::'.join(path)}")
+                # Reserve policy names in the execution owners and trace builders.
+                # Encoder and layout modules can have unrelated names such as WINDOW.
+                if (kind == "const" and path[-1] in prices
+                        and (path[0] in {"executor", "native"} or path[:2] == ("translate", "front"))):
+                    errors.append(f"{file}:{line}: {path[-1]} already belongs to policy")
         for match in INTERPRETER_FORM.finditer(sources[file]):
-            found[(file, f"interpreter form {match[1]}")] = sources[file].count("\n", 0, match.start()) + 1
-        for scope, path, line, in_test in imports:
-            if dep := disallowed(source, scope, path, modules, in_test or test_file):
-                found.setdefault((file, dep), line)
-        for dep, line, in_test in external_paths:
-            path = tuple(dep.split("::"))
-            if dep := disallowed(source, module, path, modules, in_test or test_file):
-                found.setdefault((file, dep), line)
-    for (file, dep), line in found.items():
+            line = sources[file].count("\n", 0, match.start()) + 1
+            found[(file, source, f"interpreter form {match[1]}")] = line
+        for scope, path, line, in_test, _, is_import in imports:
+            owner = role(scope) or source
+            if dep := disallowed(owner, scope, path, in_test or test_file, is_import):
+                found.setdefault((file, owner, dep), line)
+    for (file, owner, dep), line in found.items():
         if (file, dep) not in transitional:
-            errors.append(f"{file}:{line}: {role(module_path(file)) or 'test'} -> {dep}: disallowed")
-    for file, dep in transitional - found.keys():
+            errors.append(f"{file}:{line}: {owner} -> {dep}: disallowed")
+    for file, dep in transitional - {(file, dep) for file, _, dep in found}:
         errors.append(f"{file} -> {dep}: transitional edge is gone; drop it")
     return sorted(errors)
 
@@ -423,7 +456,7 @@ def dx_violations(sources: dict[str, str]) -> list[str]:
         if not module or module[0] not in DX_SHARED:
             continue
         imports, _, _ = inspect(source, module, dx=True)
-        for scope, path, line, _ in imports:
+        for scope, path, line, _, _, _ in imports:
             if path[0] == "adv_dx":
                 path = ("crate", *path[1:])
             target = import_path(scope, path)
@@ -500,17 +533,12 @@ def arch_violations(sources: dict[str, str], crate_name: str | None = None) -> l
     errors = set()
     for file, source in sources.items():
         module = module_path(file)
-        imports, block_aliases, block_parent = inspect(source, module, arch=True)
-        for scope, block_id, path, line, _, is_absolute in imports:
+        imports, _, _ = inspect(source, module)
+        for scope, resolved, line, _, resolved_abs, _ in imports:
             src_arch = arch_of(scope, crate_name)
-            if src_arch is None or not path:
+            if src_arch is None:
                 continue
             other_arch = "amd64" if src_arch == "x86" else "x86"
-            resolved, resolved_abs = resolve_alias(
-                path, is_absolute, block_id, block_aliases, block_parent
-            )
-            if not resolved:
-                continue
             head = resolved[0]
             if not resolved_abs and head in {"crate", "self", "super"}:
                 target = import_path(scope, resolved)
@@ -530,10 +558,39 @@ def arch_violations(sources: dict[str, str], crate_name: str | None = None) -> l
     return sorted(errors)
 
 
+def added_exceptions(previous: str, current=TRANSITIONAL) -> list[str]:
+    """Read the base revision's literal without running its code."""
+    for node in ast.parse(previous).body:
+        if (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                and node.target.id == "TRANSITIONAL"):
+            old = ast.literal_eval(node.value)
+            return [f"{file} -> {dep}: new transitional edge" for file, dep in sorted(current - old)]
+    raise ValueError("Missing TRANSITIONAL declaration in base revision")
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=SRCDIR, encoding="utf-8")
+
+
+def a64_sources(staged: bool) -> dict[str, str]:
+    if not staged:
+        return {path.relative_to(SRCDIR).as_posix(): path.read_text(encoding="utf-8")
+                for path in SRCDIR.rglob("*.rs")}
+    # Only partially staged files need a separate read from the index.
+    dirty = set(git("diff", "--relative", "--name-only", "--no-renames", "-z", "--", "*.rs").split("\0"))
+    return {name: git("show", f":./{name}") if name in dirty else (SRCDIR / name).read_text(encoding="utf-8")
+            for name in git("ls-files", "-z", "--", "*.rs").split("\0") if name}
+
+
 def main() -> int:
-    sources = {path.relative_to(SRCDIR).as_posix(): path.read_text(encoding="utf-8")
-               for path in SRCDIR.rglob("*.rs")}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--staged", action="store_true", help="check the staged A64 sources")
+    parser.add_argument("--base", help="revision whose transitional edges may remain")
+    args = parser.parse_args()
+    sources = a64_sources(args.staged)
     errors = violations(sources)
+    if args.base:
+        errors.extend(added_exceptions(git("show", f"{args.base}:tools/layering/check_modules.py")))
     for error in errors:
         print(error)
     print("a64 module dependencies:", "FAILED" if errors else "ok")
@@ -549,7 +606,7 @@ def main() -> int:
         src_dir = crate_dir / "src"
         if not src_dir.is_dir():
             continue
-        crate_sources = {
+        crate_sources = sources if src_dir == SRCDIR else {
             path.relative_to(src_dir).as_posix(): path.read_text(encoding="utf-8")
             for path in src_dir.rglob("*.rs")
         }

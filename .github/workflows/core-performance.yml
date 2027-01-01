@@ -72,12 +72,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-workspace-crates: true
       - name: Lint execution layer
-        run: cargo clippy --release --locked -p adv-cpu --all-targets -- -D warnings
+        run: cargo clippy --release --locked -p adv-cpu -p adv-cpu-a64 --all-targets -- -D warnings
       - name: Test execution layer
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          cargo test --release --locked -p adv-cpu --no-fail-fast --lib --tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/core-tests.txt"
+          cargo test --release --locked -p adv-cpu -p adv-cpu-a64 --no-fail-fast --lib --tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/core-tests.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -125,6 +125,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Check formatting
         run: |
           rustup toolchain install --no-self-update
@@ -132,11 +133,12 @@ jobs:
       - name: Test runtime comparison gates
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s tools/performance -v
-      - name: Check crate layering
+      - name: Check crate and module layering
         if: ${{ !cancelled() }}
         run: |
           python3 -m unittest discover -s tools/layering -v
           python3 tools/layering/check_layers.py
+          python3 tools/layering/check_modules.py --base HEAD^1
       - name: Check TLS roots on Android
         if: ${{ !cancelled() }}
         run: |
