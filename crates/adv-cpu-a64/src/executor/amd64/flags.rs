@@ -287,7 +287,7 @@ struct Analysis<'a> {
     stored: Vec<u32>,
     /// The same for a fused latch, on its way to the next iteration.
     repeated: Vec<u32>,
-    slots: u8,
+    slots: Vec<u8>,
     carry: Vec<Pending>,
     changed: bool,
 }
@@ -336,7 +336,7 @@ pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> 
         ops: vec![Demand::default(); len],
         stored: vec![0; len],
         repeated: vec![0; len],
-        slots: 0,
+        slots: vec![0; len],
         carry: vec![],
         changed: false,
     };
@@ -454,14 +454,51 @@ impl Analysis<'_> {
             .then_some(cond)
     }
 
+    /// Reserve inputs only while the definition can reach a recovery.
+    /// A store can still fault after it has saved its new inputs, so its
+    /// predecessor must keep its own slot through that instruction.
+    fn reserve(&mut self, at: usize) -> bool {
+        if self.ops[at].keep.is_some() {
+            return true;
+        }
+        let len = self.insns.len();
+        let limit = if self.edges[len - 1] == Edge::Head {
+            at + len
+        } else {
+            len
+        };
+        let mut live = definitions(&self.insns[at]).1;
+        let mut end = at + 1;
+        let mut used = self.slots[at];
+        while end < limit && live != 0 {
+            let n = end % len;
+            if self.joins[n] {
+                break;
+            }
+            let i = &self.insns[n];
+            live &= !definitions(i).0;
+            if live == 0 && !stores(i) {
+                break;
+            }
+            used |= self.slots[n];
+            end += 1;
+        }
+        let width = kept(&self.insns[at]);
+        let mask = (1u8 << width) - 1;
+        let Some(slot) = (0..=SLOTS - width).find(|s| used & (mask << s) == 0) else {
+            return false;
+        };
+        for n in at..end {
+            self.slots[n % len] |= mask << slot;
+        }
+        self.ops[at].keep = Some(slot);
+        self.changed = true;
+        true
+    }
+
     /// Something observes bits whose inputs are gone.
     fn lose(&mut self, owed: Owed) {
-        self.changed = true;
-        let need = kept(&self.insns[owed.at]);
-        if self.slots + need <= SLOTS {
-            self.ops[owed.at].keep = Some(self.slots);
-            self.slots += need;
-        } else {
+        if !self.reserve(owed.at) {
             self.store(owed);
         }
     }
@@ -551,7 +588,7 @@ impl Analysis<'_> {
                     }
                     Edge::Head => {
                         let mut own = own;
-                        if own.lost && self.slots + kept(&self.insns[from]) > SLOTS {
+                        if own.lost && !self.reserve(from) {
                             self.changed |= self.repeated[from] != bits;
                             self.repeated[from] = bits;
                             own.lost = false;
