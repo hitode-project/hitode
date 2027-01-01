@@ -1,7 +1,7 @@
 //! Integer SIMD and data movement. Read register sources in place. Stage
 //! only destructive permutations and operations whose inputs can alias.
 use super::{
-    abi::{ADJUST, CARRY, FLAGS, OVERFLOW, PARITY, SIGN, ZERO, imm, pinned, r, xmm},
+    abi::{ADJUST, CARRY, FLAGS, OVERFLOW, PARITY, PTR, SIGN, ZERO, imm, pinned, r, xmm},
     lower::Lower,
 };
 use crate::{
@@ -244,8 +244,15 @@ impl Lower<'_> {
     fn extract(&mut self, i: &Instruction, s: VReg, log: u32, lane: u32) {
         if i.op0_kind() == K::Memory {
             self.operand(i);
-            self.a.emit(a::vumov(log, r(1), s, lane));
-            self.memory(r(1), 1 << log, true, self.proven(i, 1 << log));
+            let bytes = 1 << log;
+            let proven = self.proven(i, bytes);
+            if lane == 0 {
+                let size = [a::VMem::B, a::VMem::H, a::VMem::S, a::VMem::D][log as usize];
+                self.transfer(a::vstr(size, s, PTR, 0), bytes, true, proven);
+            } else {
+                self.a.emit(a::vumov(log, r(1), s, lane));
+                self.memory(r(1), bytes, true, proven);
+            }
             self.accesses.last_mut().unwrap().next = Some(i.next_ip());
         } else {
             self.a
@@ -296,11 +303,14 @@ impl Lower<'_> {
                         d,
                         pinned(gpr(i.op1_register()).index),
                     ));
+                } else if i.op1_kind() == K::Memory
+                    && matches!(op, M::Movd | M::Movq | M::Movss | M::Movsd)
+                {
+                    // A scalar ARM load clears the rest of the vector.
+                    self.vector_load(i, 1 << log, false, d);
                 } else {
                     let s = self.vector_source(i, 1 << log, false);
-                    if matches!(op, M::Movd | M::Movq)
-                        || (i.op1_kind() == K::Memory && matches!(op, M::Movss | M::Movsd))
-                    {
+                    if matches!(op, M::Movd | M::Movq) {
                         self.a.emit(a::vmov(false, d, s));
                     } else {
                         self.a.emit(a::vins(

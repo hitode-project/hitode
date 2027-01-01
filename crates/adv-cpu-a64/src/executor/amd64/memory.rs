@@ -569,6 +569,10 @@ impl Lower<'_> {
         aligned: Option<Label>,
     ) {
         let place = std::mem::take(&mut self.place);
+        if place.origin.register() == Some(super::abi::RSP) && self.frame_access(word, bytes, write)
+        {
+            return;
+        }
         let mut access = self.entry(word, bytes, write, Address::Pointer);
         access.place = place;
         access.aligned = aligned;
@@ -643,23 +647,31 @@ impl Lower<'_> {
     }
 
     pub fn frame(&mut self, reg: Reg, bytes: u32, write: bool) -> bool {
-        let Some(d) = self.stack_offset else {
-            return false;
-        };
-        if !matches!(bytes, 4 | 8) || d % i64::from(bytes) != 0 {
+        if !matches!(bytes, 4 | 8) {
             return false;
         }
         let size = if bytes == 8 { X } else { a::Size::W };
         let op = if write { a::str } else { a::ldr };
-        let word = if (0..4096 * i64::from(bytes)).contains(&d) {
-            op(size, reg, STACK, d as u32)
-        } else if (-256..0).contains(&d) {
-            let op = if write { a::stur } else { a::ldur };
-            op(size, reg, STACK, d as i32)
-        } else {
+        self.frame_access(op(size, reg, PTR, 0), bytes, write)
+    }
+
+    fn frame_access(&mut self, op: u32, bytes: u32, write: bool) -> bool {
+        let Some(d) = self.stack_offset else {
             return false;
         };
-        let access = self.entry(op(size, reg, PTR, 0), bytes, write, Address::Stack(d));
+        let aligned = if bytes == 16 {
+            self.stack_alignment == Some(d & 15)
+        } else {
+            bytes <= 8 && d % i64::from(bytes) == 0
+        };
+        if !aligned || op & 0x3b3f_ffe0 != UNSIGNED | PTR.number() << 5 {
+            return false;
+        }
+        let Some(word) = offset(op, d) else {
+            return false;
+        };
+        let word = word & !(31 << 5) | STACK.number() << 5;
+        let access = self.entry(op, bytes, write, Address::Stack(d));
         self.a.bind(access.direct);
         self.access(word, bytes);
         self.publish(access);

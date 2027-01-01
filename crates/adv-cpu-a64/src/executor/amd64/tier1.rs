@@ -84,6 +84,8 @@ pub(super) struct Proof {
     pub elide: Vec<bool>,
     pub stack: Vec<Option<i64>>,
     range: Option<(i64, i64)>,
+    /// Required low four bits of the incoming stack pointer.
+    alignment: Option<i64>,
 }
 
 impl Proof {
@@ -92,6 +94,7 @@ impl Proof {
             elide: vec![false; insns.len()],
             stack: vec![None; insns.len()],
             range: None,
+            alignment: None,
         };
         let mut delta = enabled.then_some(0i64);
         for (n, i) in insns.iter().enumerate() {
@@ -128,6 +131,21 @@ impl Proof {
                 );
                 proof.elide[n] = true;
                 proof.stack[n] = Some(lo);
+                if width == 16
+                    && lo & 7 == 0
+                    && matches!(
+                        i.mnemonic(),
+                        M::Movaps
+                            | M::Movapd
+                            | M::Movdqa
+                            | M::Movntps
+                            | M::Movntpd
+                            | M::Movntdq
+                            | M::Movntdqa
+                    )
+                {
+                    proof.alignment.get_or_insert(lo & 15);
+                }
             }
             delta = stack_delta(i, sp);
         }
@@ -171,14 +189,24 @@ impl Proof {
             }
             r(4)
         };
-        if lo & 7 == 0 && hi - lo == w.width as i128 - 8 {
+        if self.alignment.is_none() && lo & 7 == 0 && hi - lo == w.width as i128 - 8 {
             // A single aligned slot fits exactly when the offset has
             // neither bits above the aperture nor any low alignment bits.
             l.a.emit(a::tst_imm(X, offset, !(w.width as u64 - 1) | 7));
             l.a.b_cond(Cond::Ne, l.slow);
         } else {
             imm(&mut l.a, r(5), (hi - lo) as u64);
-            l.a.emit_all(&[a::tst_imm(X, RSP, 7), a::ccmp(X, offset, r(5), 2, Cond::Eq)]);
+            let base = if self.alignment == Some(8) {
+                l.a.emit(a::sub_imm(X, r(6), RSP, 8, false));
+                r(6)
+            } else {
+                RSP
+            };
+            let mask = if self.alignment.is_some() { 15 } else { 7 };
+            l.a.emit_all(&[
+                a::tst_imm(X, base, mask),
+                a::ccmp(X, offset, r(5), 2, Cond::Eq),
+            ]);
             l.a.b_cond(Cond::Hi, l.slow);
         }
         l.a.emit(a::add(X, abi::STACK, abi::BASE, RSP, Lsl, 0));
@@ -315,6 +343,7 @@ fn emit_site(
         fp_bounds: false,
         fp_discards: vec![],
         stack_offset: None,
+        stack_alignment: proof.alignment,
         place: Default::default(),
         reuse: Default::default(),
         want: flags::ALL,

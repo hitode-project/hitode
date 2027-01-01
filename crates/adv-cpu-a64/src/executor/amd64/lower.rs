@@ -45,6 +45,7 @@ pub(super) struct Lower<'a> {
     pub fp_bounds: bool,
     pub fp_discards: Vec<(Label, Label)>,
     pub stack_offset: Option<i64>,
+    pub stack_alignment: Option<i64>,
     /// The operand of the next access, which resets this to x12.
     pub place: super::memory::Place,
     pub reuse: super::memory::Reuse,
@@ -311,16 +312,12 @@ impl Lower<'_> {
                     self.source(i, 1, r(1));
                     r(1)
                 };
-                if !self.frame(src, bytes, true) {
-                    self.operand(i);
-                    self.memory(src, bytes, true, self.proven(i, bytes));
-                }
+                self.operand(i);
+                self.memory(src, bytes, true, self.proven(i, bytes));
                 self.accesses.last_mut().unwrap().next = Some(i.next_ip());
             } else {
                 let dst = abi::pinned(gpr(i.op0_register()).index);
-                if i.op1_kind() != K::Memory || !self.frame(dst, bytes, false) {
-                    self.source(i, 1, dst);
-                }
+                self.source(i, 1, dst);
             }
             return;
         }

@@ -566,7 +566,7 @@ fn common_accesses_cost_few_words() {
         (
             "movdqa load",
             mem(&[0x66], &[0x0f, 0x6f], false, 0, (6, None, 0)),
-            &[4],
+            &[3],
         ),
         (
             "movdqa store",

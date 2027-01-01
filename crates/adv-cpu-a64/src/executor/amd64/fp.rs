@@ -326,23 +326,27 @@ impl Lower<'_> {
         }
     }
 
+    pub fn vector_load(&mut self, i: &Instruction, bytes: u32, aligned: bool, dst: VReg) {
+        self.operand(i);
+        let size = match bytes {
+            2 => a::VMem::H,
+            4 => a::VMem::S,
+            8 => a::VMem::D,
+            _ => a::VMem::Q,
+        };
+        let word = a::vldr(size, dst, PTR, 0);
+        let proven = self.proven(i, bytes);
+        if aligned {
+            assert_eq!(bytes, 16);
+            self.transfer_aligned(word, false, proven);
+        } else {
+            self.transfer(word, bytes, false, proven);
+        }
+    }
+
     pub fn vector_source(&mut self, i: &Instruction, bytes: u32, aligned: bool) -> VReg {
         if i.op1_kind() == K::Memory {
-            self.operand(i);
-            let size = match bytes {
-                2 => a::VMem::H,
-                4 => a::VMem::S,
-                8 => a::VMem::D,
-                _ => a::VMem::Q,
-            };
-            let word = a::vldr(size, V1, PTR, 0);
-            let proven = self.proven(i, bytes);
-            if aligned {
-                assert_eq!(bytes, 16);
-                self.transfer_aligned(word, false, proven);
-            } else {
-                self.transfer(word, bytes, false, proven);
-            }
+            self.vector_load(i, bytes, aligned, V1);
             V1
         } else {
             xmm(i.op1_register().number())
@@ -422,9 +426,11 @@ impl Lower<'_> {
                     self.transfer(word, 16, true, proven);
                 }
                 self.accesses.last_mut().unwrap().next = Some(i.next_ip());
+            } else if i.op1_kind() == K::Memory {
+                self.vector_load(i, 16, aligned, dst);
             } else {
-                let src = self.vector_source(i, 16, aligned);
-                self.a.emit(a::vmov(true, dst, src));
+                self.a
+                    .emit(a::vmov(true, dst, xmm(i.op1_register().number())));
             }
             return;
         }
