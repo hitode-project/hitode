@@ -1,6 +1,6 @@
 //! Fixed-register lowering. No architectural destination is changed until
 //! every faulting input and the complete store have been accepted.
-use super::abi::{self, EA, FLAGS, PTR, RUN, Site, imm, r};
+use super::abi::{self, ADJUST, CARRY, EA, FLAGS, OVERFLOW, PTR, RUN, SIGN, Site, ZERO, imm, r};
 use crate::{
     asm::{Asm, Label},
     encode::{
@@ -49,6 +49,8 @@ pub(super) struct Lower<'a> {
     pub place: super::memory::Place,
     /// Flags the current instruction has to define.
     pub want: u32,
+    /// Flags whose value in FLAGS no longer matters behind it.
+    pub spare: u32,
     /// Where it keeps its inputs, to define the others at a stop.
     pub keep: Option<u8>,
     pub zero_upper: u16,
@@ -237,13 +239,26 @@ impl Lower<'_> {
         }
     }
 
+    /// The bit of FLAGS that decides a condition on its own, and whether it
+    /// has to be set.
+    pub fn flag_bit(c: ConditionCode) -> Option<(u32, bool)> {
+        use ConditionCode as C;
+        Some(match c {
+            C::o | C::no => (OVERFLOW, c == C::o),
+            C::b | C::ae => (CARRY, c == C::b),
+            C::e | C::ne => (ZERO, c == C::e),
+            C::s | C::ns => (SIGN, c == C::s),
+            _ => return None,
+        })
+    }
+
     pub fn condition(&mut self, c: ConditionCode) -> Cond {
         use ConditionCode as C;
-        let bit = match c {
-            C::o | C::no => 11,
-            C::b | C::ae => 0,
-            C::e | C::ne => 6,
-            C::s | C::ns => 7,
+        if let Some((bit, set)) = Self::flag_bit(c) {
+            self.a.emit(a::tst_imm(X, FLAGS, 1 << bit));
+            return if set { Cond::Ne } else { Cond::Eq };
+        }
+        match c {
             C::p | C::np => {
                 self.a.emit_all(&[
                     a::ubfx(X, r(5), FLAGS, abi::PARITY, 8),
@@ -252,31 +267,27 @@ impl Lower<'_> {
                     a::eor(W, r(5), r(5), r(5), Lsr, 1),
                     a::tst_imm(W, r(5), 1),
                 ]);
-                return if c == C::p { Cond::Eq } else { Cond::Ne };
+                if c == C::p { Cond::Eq } else { Cond::Ne }
             }
             C::be | C::a => {
-                self.a.emit(a::orr(X, r(5), FLAGS, FLAGS, Lsr, 6));
-                0
+                self.a.emit(a::tst_imm(X, FLAGS, 1 << CARRY | 1 << ZERO));
+                if c == C::be { Cond::Ne } else { Cond::Eq }
             }
-            C::l | C::ge | C::le | C::g => {
-                self.a.emit(a::eor(X, r(5), FLAGS, FLAGS, Lsr, 4));
-                if matches!(c, C::le | C::g) {
-                    self.a.emit(a::orr(X, r(5), r(5), FLAGS, Lsl, 1))
+            _ => {
+                if self.features.contains(adv_cpu_core::HostFeatures::FLAGM) {
+                    self.a.emit(a::rmif(FLAGS, 0, 15));
+                } else {
+                    self.a
+                        .emit_all(&[a::lsl_imm(W, r(5), FLAGS, NZCV), a::msr_nzcv(r(5))]);
                 }
-                7
+                match c {
+                    C::l => Cond::Lt,
+                    C::ge => Cond::Ge,
+                    C::le => Cond::Le,
+                    C::g => Cond::Gt,
+                    _ => unreachable!(),
+                }
             }
-            C::None => unreachable!(),
-        };
-        let from = if matches!(c, C::be | C::a | C::l | C::ge | C::le | C::g) {
-            r(5)
-        } else {
-            FLAGS
-        };
-        self.a.emit(a::tst_imm(X, from, 1 << bit));
-        if matches!(c, C::o | C::b | C::e | C::be | C::s | C::l | C::le) {
-            Cond::Ne
-        } else {
-            Cond::Eq
         }
     }
 
@@ -429,14 +440,14 @@ impl Lower<'_> {
             return;
         }
         if bits >= 32 && i.op0_kind() == K::Register && matches!(op, M::And | M::Or | M::Xor) {
-            self.fast_alu(i, self.want & F::ZF != 0);
+            let set = self.want & (F::ZF | F::SF) != 0 && nibble(self.want) != 1 << SIGN;
+            self.fast_alu(i, set);
             return self.logic_flags(op, bits, abi::pinned(gpr(i.op0_register()).index), true);
         }
         let immediate = super::flags::alu_immediate(i);
-        // The bit above a narrow sum or difference holds its carry. The
+        // The bit above a narrow sum with a carry holds the next one. All
         // other flags and the destination only depend on the low bits.
-        let narrow = (self.want & F::CF != 0 || self.keep.is_some())
-            && !matches!(op, M::And | M::Or | M::Xor | M::Test);
+        let narrow = self.want & F::CF != 0 && matches!(op, M::Adc | M::Sbb);
         let y = if immediate.is_none() && i.op_count() > 1 {
             self.alu_input(i, 1, narrow)
         } else {
@@ -460,11 +471,8 @@ impl Lower<'_> {
                 self.a.emit(a::csel(X, r(2), y, x, c));
             }
             _ => {
-                let direct = store
-                    && bits >= 32
-                    && i.op0_kind() == K::Register
-                    && self.keep.is_none()
-                    && self.want & F::AF == 0;
+                let direct =
+                    store && bits >= 32 && i.op0_kind() == K::Register && self.keep.is_none();
                 let z = if direct { x } else { r(2) };
                 self.alu_operand(op, bits, [x, y, z], immediate);
                 if direct {
@@ -511,20 +519,36 @@ impl Lower<'_> {
         immediate: Option<(u32, bool)>,
     ) {
         let size = if bits == 64 { X } else { W };
-        let sub = matches!(op, M::Sub | M::Sbb | M::Cmp | M::Dec);
+        let sub = subtracts(op);
+        let mut inputs = None;
+        if z == x && self.want & F::AF != 0 && !logical(op) {
+            self.mix(r(2), x, y, immediate);
+            inputs = Some(r(2));
+        }
         let flagm = self.features.contains(adv_cpu_core::HostFeatures::FLAGM);
         let a = &mut self.a;
-        if let Some((v, shift)) = immediate {
-            let emit = if sub { a::subs_imm } else { a::adds_imm };
+        if op == M::Cmp
+            && bits < 32
+            && self.want & (F::PF | F::AF) == 0
+            && self.want & (F::CF | F::OF) != 0
+        {
+            // Nothing needs the difference itself.
+        } else if let Some((v, shift)) = immediate {
+            let emit = match (sub, bits < 32) {
+                (true, true) => a::sub_imm,
+                (false, true) => a::add_imm,
+                (true, false) => a::subs_imm,
+                _ => a::adds_imm,
+            };
             a.emit(emit(size, z, x, v, shift));
         } else if matches!(op, M::Adc | M::Sbb) {
             if flagm {
-                a.emit(a::rmif(FLAGS, 63, 2));
+                a.emit(a::rmif(FLAGS, 0, 2));
                 if sub {
                     a.emit(a::CFINV)
                 }
             } else {
-                a.emit(a::and_imm(X, r(3), FLAGS, 1));
+                a.emit(a::and_imm(X, r(3), FLAGS, 1 << CARRY));
                 if sub {
                     a.emit(a::subs(X, Reg::ZR, Reg::ZR, r(3), Lsl, 0))
                 } else {
@@ -546,100 +570,214 @@ impl Lower<'_> {
             };
             a.emit(emit(size, z, x, y, Lsl, 0))
         }
-        self.alu_flags(op, bits, [x, y, z], immediate);
+        self.define_flags(op, bits, [x, y, z], immediate, inputs);
     }
 
+    /// Combine the operands so that the result completes AF in bit 4.
+    fn mix(&mut self, to: Reg, x: Reg, y: Reg, immediate: Option<(u32, bool)>) {
+        self.a.emit(match immediate {
+            Some((v, false)) if v & 16 != 0 => a::eor_imm(W, to, x, 16),
+            Some(_) => a::mov(W, to, x),
+            None => a::eor(W, to, x, y, Lsl, 0),
+        });
+    }
+
+    /// The flags of the operation that has just left `z` and, from 32 bits
+    /// up, NZCV.
     pub fn alu_flags(
+        &mut self,
+        op: M,
+        bits: u32,
+        operands: [Reg; 3],
+        immediate: Option<(u32, bool)>,
+    ) {
+        self.define_flags(op, bits, operands, immediate, None);
+    }
+
+    fn define_flags(
         &mut self,
         op: M,
         bits: u32,
         [x, y, z]: [Reg; 3],
         immediate: Option<(u32, bool)>,
+        inputs: Option<Reg>,
     ) {
-        let sub = matches!(op, M::Sub | M::Sbb | M::Cmp | M::Dec);
-        if matches!(op, M::And | M::Or | M::Xor | M::Test) {
+        if logical(op) {
             return self.logic_flags(op, bits, z, bits >= 32 && matches!(op, M::And | M::Test));
         }
-        let a = &mut self.a;
-        let want = self.want;
-        if want & F::CF != 0 && !matches!(op, M::Inc | M::Dec) {
-            if bits < 32 {
-                a.emit(a::lsr_imm(W, r(3), z, bits))
+        let sub = subtracts(op);
+        if bits >= 32 {
+            self.pack(sub);
+        } else if self.want & (F::CF | F::OF) == 0 {
+            self.sign_and_zero(bits, z, false);
+        } else if matches!(op, M::Adc | M::Sbb) {
+            self.narrow_carry(sub, bits, [x, y, z]);
+        } else {
+            // The same operation at the top of a word gives exact NZCV.
+            let up = 32 - bits;
+            let a = &mut self.a;
+            let x = if x == Reg::ZR {
+                x
             } else {
-                a.emit(a::cset(W, r(3), if sub { Cond::Lo } else { Cond::Hs }))
-            }
-            a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+                a.emit(a::lsl_imm(W, r(3), x, up));
+                r(3)
+            };
+            let emit = if sub { a::subs } else { a::adds };
+            let (y, shift) = if let Some((v, shift)) = immediate {
+                let v = (v << if shift { 12 } else { 0 }) << up;
+                a.emit(a::movz(W, r(4), (v >> 16) as u16, 16));
+                (r(4), 0)
+            } else {
+                (y, up)
+            };
+            a.emit(emit(W, Reg::ZR, x, y, Lsl, shift));
+            self.pack(sub);
         }
-        if immediate.is_none() && (want & F::AF != 0 || bits < 32 && want & F::OF != 0) {
-            a.emit(a::eor(X, r(3), x, y, Lsl, 0));
-        }
-        if want & F::OF != 0 {
-            if bits < 32 {
-                if let Some((v, shift)) = immediate {
-                    // Only one direction of sign change can overflow.
-                    let negative = (v << if shift { 12 } else { 0 }) >> (bits - 1) & 1 != 0;
-                    let (one, zero) = if negative != sub { (x, z) } else { (z, x) };
-                    a.emit(a::bic(W, r(4), one, zero, Lsl, 0));
-                } else {
-                    a.emit(a::eor(X, r(4), x, z, Lsl, 0));
-                    let emit = if sub { a::and } else { a::bic };
-                    a.emit(emit(W, r(4), r(4), r(3), Lsl, 0));
+        if self.want & F::AF != 0 {
+            let inputs = inputs.unwrap_or_else(|| {
+                match immediate {
+                    // The result can take a clear bit 4 as it is.
+                    Some((v, shift)) if shift || v & 16 == 0 => return x,
+                    _ => self.mix(r(3), x, y, immediate),
                 }
-                a.emit(a::lsr_imm(W, r(4), r(4), bits - 1));
+                r(3)
+            });
+            self.a.emit_all(&[
+                a::eor(W, r(3), inputs, z, Lsl, 0),
+                a::bfi(X, FLAGS, r(3), ADJUST, 8),
+            ]);
+        }
+        self.parity(z);
+    }
+
+    /// The bit above a narrow ADC or SBB of extended operands is its carry.
+    fn narrow_carry(&mut self, sub: bool, bits: u32, [x, y, z]: [Reg; 3]) {
+        if self.want & F::CF != 0 {
+            self.a.emit_all(&[
+                a::lsr_imm(W, r(3), z, bits),
+                a::bfi(X, FLAGS, r(3), CARRY, 1),
+            ]);
+        }
+        if self.want & F::OF != 0 {
+            let emit = if sub { a::and } else { a::bic };
+            self.a.emit_all(&[
+                a::eor(W, r(3), x, y, Lsl, 0),
+                a::eor(W, r(4), x, z, Lsl, 0),
+                emit(W, r(4), r(4), r(3), Lsl, 0),
+                a::lsr_imm(W, r(4), r(4), bits - 1),
+                a::bfi(X, FLAGS, r(4), OVERFLOW, 1),
+            ]);
+        }
+        let (want, spare) = (self.want, self.spare);
+        self.want &= F::ZF | F::SF;
+        self.spare = 0;
+        self.sign_and_zero(bits, z, false);
+        (self.want, self.spare) = (want, spare);
+    }
+
+    /// Move the wanted flags from NZCV to FLAGS. C has the inverted sense of
+    /// a subtraction if `sub` is set.
+    pub fn pack(&mut self, sub: bool) {
+        let want = nibble(self.want);
+        if want == 0 {
+            return;
+        }
+        if want.is_power_of_two() {
+            let cond = match want.trailing_zeros() {
+                OVERFLOW => Cond::Vs,
+                CARRY if sub => Cond::Lo,
+                CARRY => Cond::Hs,
+                ZERO => Cond::Eq,
+                _ => Cond::Mi,
+            };
+            return self.a.emit_all(&[
+                a::cset(W, r(3), cond),
+                a::bfi(X, FLAGS, r(3), want.trailing_zeros(), 1),
+            ]);
+        }
+        self.a.emit(a::mrs_nzcv(r(3)));
+        if sub && want & 1 << CARRY != 0 {
+            self.a.emit(a::eor_imm(W, r(3), r(3), 1 << (NZCV + CARRY)));
+        }
+        self.insert_flags(r(3));
+    }
+
+    /// Copy the wanted flags from bits 28 to 31 of `from`. They may take
+    /// neighbors along whose value in FLAGS no longer matters.
+    pub fn insert_flags(&mut self, from: Reg) {
+        let want = nibble(self.want);
+        let free = want | nibble(self.spare);
+        let mut at = 0;
+        while want >> at != 0 {
+            at += (want >> at).trailing_zeros();
+            // A field from the bottom needs no shift.
+            if free & ((1 << at) - 1) == (1 << at) - 1 {
+                at = 0;
+            }
+            let width = (free >> at).trailing_ones();
+            // Leave out what lies above the last wanted bit.
+            let width = width.min(u32::BITS - want.leading_zeros() - at);
+            if at == 0 {
+                self.a.emit(a::bfxil(X, FLAGS, from, NZCV, width));
             } else {
-                a.emit(a::cset(W, r(4), Cond::Vs))
+                self.a.emit_all(&[
+                    a::lsr_imm(W, r(4), from, NZCV + at),
+                    a::bfi(X, FLAGS, r(4), at, width),
+                ]);
             }
-            a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
+            at += width;
         }
-        if want & F::AF != 0 {
-            // AF = bit 4 of (left ^ right ^ result).
-            a.emit(a::eor(
-                W,
-                r(3),
-                if immediate.is_some() { x } else { r(3) },
-                z,
-                Lsl,
-                0,
-            ));
-            if let Some((v, false)) = immediate
-                && v & 16 != 0
-            {
-                a.emit(a::eor_imm(W, r(3), r(3), 16));
-            }
-            a.emit_all(&[a::lsr_imm(W, r(3), r(3), 4), a::bfi(X, FLAGS, r(3), 4, 1)]);
-        }
-        self.define_result(bits, z, bits >= 32);
     }
 
     pub fn logic_flags(&mut self, op: M, bits: u32, z: Reg, compared: bool) {
         // A comparison against zero also clears AF. Logical operations preserve it.
-        let clear = u16::from(self.want & F::CF != 0)
-            | u16::from(op == M::Cmp && self.want & F::AF != 0) << 4
-            | u16::from(self.want & F::OF != 0) << 11;
-        if clear.is_power_of_two() {
-            self.a
-                .emit(a::bfi(X, FLAGS, Reg::ZR, clear.trailing_zeros(), 1));
-        } else if clear != 0 {
-            self.a.emit_all(&[
-                a::movz(W, r(3), clear, 0),
-                a::bic(X, FLAGS, FLAGS, r(3), Lsl, 0),
+        if op == M::Cmp && self.want & F::AF != 0 {
+            self.a.emit(a::bfi(X, FLAGS, Reg::ZR, ADJUST, 8));
+        }
+        if self.want & (F::ZF | F::SF) != 0 {
+            self.sign_and_zero(bits, z, compared);
+        } else {
+            match nibble(self.want) {
+                0 => {}
+                want => {
+                    let width = want.count_ones();
+                    self.a
+                        .emit(a::bfi(X, FLAGS, Reg::ZR, want.trailing_zeros(), width));
+                }
+            }
+        }
+        self.parity(z);
+    }
+
+    /// ZF, SF and PF of a shift result.
+    pub fn result_flags(&mut self, bits: u32) {
+        let (want, spare) = (self.want, self.spare);
+        self.want &= F::ZF | F::SF | F::PF;
+        self.spare &= !want;
+        self.sign_and_zero(bits, r(2), false);
+        self.parity(r(2));
+        (self.want, self.spare) = (want, spare);
+    }
+
+    pub fn parity(&mut self, z: Reg) {
+        if self.want & F::PF != 0 {
+            self.a.emit(a::bfi(X, FLAGS, z, abi::PARITY, 8));
+        }
+    }
+
+    /// The flags of a result that can neither carry nor overflow. NZCV
+    /// already has them if `compared` is set.
+    fn sign_and_zero(&mut self, bits: u32, z: Reg, compared: bool) {
+        let size = if bits == 64 { X } else { W };
+        if nibble(self.want) == 1 << SIGN {
+            return self.a.emit_all(&[
+                a::lsr_imm(size, r(3), z, bits - 1),
+                a::bfi(X, FLAGS, r(3), SIGN, 1),
             ]);
         }
-        self.define_result(bits, z, compared);
-    }
-
-    pub fn result_flags(&mut self, bits: u32) {
-        self.define_result(bits, r(2), false);
-    }
-
-    fn define_result(&mut self, bits: u32, z: Reg, compared: bool) {
-        let size = if bits == 64 { X } else { W };
-        let want = self.want;
-        let a = &mut self.a;
-        let nz = want & (F::ZF | F::SF);
-        if want & F::ZF != 0 && !compared {
+        if nibble(self.want) != 0 && !compared {
             // Align the guest sign bit with N, dropping any higher bits.
-            a.emit(a::adds(
+            self.a.emit(a::adds(
                 size,
                 Reg::ZR,
                 Reg::ZR,
@@ -648,23 +786,30 @@ impl Lower<'_> {
                 32u32.saturating_sub(bits),
             ));
         }
-        if nz == F::ZF | F::SF {
-            // N and Z have the same order as SF and ZF.
-            a.emit_all(&[
-                a::mrs_nzcv(r(3)),
-                a::lsr_imm(W, r(3), r(3), 30),
-                a::bfi(X, FLAGS, r(3), 6, 2),
-            ]);
-        } else if nz == F::ZF {
-            a.emit_all(&[a::cset(W, r(3), Cond::Eq), a::bfi(X, FLAGS, r(3), 6, 1)]);
-        } else if nz == F::SF {
-            a.emit_all(&[
-                a::lsr_imm(size, r(3), z, bits - 1),
-                a::bfi(X, FLAGS, r(3), 7, 1),
-            ]);
-        }
-        if want & F::PF != 0 {
-            a.emit(a::bfi(X, FLAGS, z, abi::PARITY, 8));
-        }
+        self.pack(false);
     }
+}
+
+/// The lowest bit of NZCV in its system register.
+pub(super) const NZCV: u32 = 28;
+
+fn logical(op: M) -> bool {
+    matches!(op, M::And | M::Or | M::Xor | M::Test)
+}
+
+fn subtracts(op: M) -> bool {
+    matches!(op, M::Sub | M::Sbb | M::Cmp | M::Dec)
+}
+
+/// Where FLAGS holds SF, ZF, CF and OF.
+pub(super) fn nibble(flags: u32) -> u32 {
+    [
+        (F::OF, OVERFLOW),
+        (F::CF, CARRY),
+        (F::ZF, ZERO),
+        (F::SF, SIGN),
+    ]
+    .iter()
+    .filter(|(flag, _)| flags & flag != 0)
+    .fold(0, |all, (_, bit)| all | 1 << bit)
 }

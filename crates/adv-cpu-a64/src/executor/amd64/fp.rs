@@ -1,7 +1,7 @@
 //! SSE arithmetic accumulates masked exceptions in FPSR. A value exit first
 //! restores the host environment, then executes the predecoded SIMD operation.
 use super::{
-    abi::{FLAGS, PARITY, PTR, RUN, imm, r, xmm},
+    abi::{ADJUST, CARRY, FLAGS, PARITY, PTR, RUN, ZERO, imm, r, xmm},
     lower::Lower,
     shadow::Runtime,
 };
@@ -358,32 +358,31 @@ impl Lower<'_> {
             (false, false) => a::fcmps(dst, src),
         });
         if self.features.contains(H::FLAGM2) {
-            // AXFLAG packs unordered as C=0,Z=1. XAFLAG recovers its
-            // distinct V bit for the guest parity flag.
+            // AXFLAG packs unordered as C=0,Z=1 and clears N and V. XAFLAG
+            // recovers its distinct V bit for the guest parity flag.
             a.emit_all(&[
                 a::AXFLAG,
-                a::cset(W, r(1), Cond::Lo),
-                a::cset(W, r(2), Cond::Eq),
+                a::mrs_nzcv(r(1)),
                 a::XAFLAG,
-                a::cset(W, r(3), Cond::Vs),
+                a::lsr_imm(W, r(1), r(1), 28),
+                a::eor_imm(W, r(1), r(1), 1 << CARRY),
             ]);
         } else {
             a.emit_all(&[
-                a::cset(W, r(1), Cond::Lo),
+                // Both conditions include unordered operands.
+                a::cset(W, r(1), Cond::Lt),
                 a::cset(W, r(2), Cond::Eq),
-                a::cset(W, r(3), Cond::Vs),
-                a::orr(W, r(1), r(1), r(3), Lsl, 0),
-                a::orr(W, r(2), r(2), r(3), Lsl, 0),
+                a::csinc(W, r(2), r(2), Reg::ZR, Cond::Vc),
+                a::lsl_imm(W, r(1), r(1), CARRY),
+                a::bfi(W, r(1), r(2), ZERO, 1),
             ]);
         }
-        imm(a, r(4), 0x8d5);
         a.emit_all(&[
-            a::bic(X, FLAGS, FLAGS, r(4), Lsl, 0),
-            a::bfi(X, FLAGS, r(1), 0, 1),
-            a::bfi(X, FLAGS, r(2), 6, 1),
-            // PF reports unordered operands: zero has even parity.
-            a::eor_imm(W, r(3), r(3), 1),
-            a::bfi(X, FLAGS, r(3), PARITY, 8),
+            a::bfi(X, FLAGS, r(1), 0, 4),
+            // PF reports unordered operands: zero has even parity. The bits
+            // above its byte clear AF.
+            a::cset(W, r(3), Cond::Vc),
+            a::bfi(X, FLAGS, r(3), PARITY, ADJUST + 8 - PARITY),
         ]);
     }
 

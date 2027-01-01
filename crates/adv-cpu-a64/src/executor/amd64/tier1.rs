@@ -310,6 +310,7 @@ fn emit_site(
         stack_offset: None,
         place: Default::default(),
         want: flags::ALL,
+        spare: 0,
         keep: None,
         zero_upper: 0,
         features,
@@ -408,6 +409,7 @@ fn emit_site(
             l.stack_offset = proof.stack[n];
         }
         l.want = demand.write;
+        l.spare = demand.spare;
         l.keep = demand.keep;
         let fusion = plan.ops.get(n + 1).filter(|d| d.condition.is_some());
         let direct = demand.write == 0
@@ -437,22 +439,24 @@ fn emit_site(
                     taken_edges.push((cold, n, to));
                     cold
                 };
-                let condition = demand
-                    .condition
-                    .unwrap_or_else(|| l.condition(i.condition_code()));
                 if demand.zero_branch {
                     let reg = gpr(insns[n - 1].op0_register());
                     l.a.cbz(
                         if reg.bits == 64 { X } else { W },
-                        condition == Cond::Ne,
+                        demand.condition == Some(Cond::Ne),
                         abi::pinned(reg.index),
                         dest,
                     );
+                } else if let Some(condition) = demand.condition {
+                    l.a.b_cond(condition, dest);
+                } else if let Some((bit, set)) = Lower::flag_bit(i.condition_code()) {
+                    l.a.tbz(set, abi::FLAGS, bit, dest);
                 } else {
+                    let condition = l.condition(i.condition_code());
                     l.a.b_cond(condition, dest);
                 }
                 if demand.settle != 0 {
-                    l.compute(&insns[n - 1], demand.settle, None, true);
+                    l.compute(&insns[n - 1], demand.settle, None, !demand.zero_branch);
                 }
             }
             _ if let Some(cond) = demand.condition => {
@@ -561,6 +565,7 @@ fn emit_site(
                     let mask = adv_cpu_core::amd64::apply_popf(0, u64::MAX, bytes as usize);
                     imm(&mut l.a, r(0), mask);
                     l.a.emit_all(&[
+                        a::bfxil(X, abi::FLAGS, abi::FLAGS, abi::LOW, 4),
                         a::bic(X, abi::FLAGS, abi::FLAGS, r(0), Lsl, 0),
                         a::and(X, r(0), NEXT, r(0), Lsl, 0),
                         a::orr(X, abi::FLAGS, abi::FLAGS, r(0), Lsl, 0),
@@ -720,15 +725,22 @@ fn emit_site(
         l.a.bind(cold);
         if let Some(to) = to {
             if plan.ops[n].taken != 0 {
-                l.compute(&insns[n - 1], plan.ops[n].taken, None, true);
+                let demand = &plan.ops[n];
+                l.spare = demand.spare;
+                l.compute(&insns[n - 1], demand.taken, None, !demand.zero_branch);
             }
             if !optimize {
                 refund_tail(&mut l.a, to as u32, n + 1);
             }
             l.a.b(if to == 0 { head } else { labels[to] })
         } else {
-            let fused = plan.ops[n].condition.is_some();
-            l.settle(insns, &plan.ops[n].after, fused.then(|| n - 1));
+            let demand = &plan.ops[n];
+            let fused = demand.condition.is_some();
+            l.settle(
+                insns,
+                &demand.after,
+                fused.then(|| (n - 1, !demand.zero_branch)),
+            );
             if optimize {
                 count_iterations(&mut l.a, count, counter);
             } else {

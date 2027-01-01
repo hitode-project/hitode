@@ -61,7 +61,7 @@ fn instruction(r: &mut Random) -> Vec<u8> {
         }
         code
     };
-    match r.below(24) {
+    match r.below(28) {
         0..=4 => {
             // ADD, OR, ADC, SBB, AND, SUB, XOR and CMP in both directions.
             let op = r.below(8) << 3 | r.below(2) << 1;
@@ -91,11 +91,11 @@ fn instruction(r: &mut Random) -> Vec<u8> {
             group(r, 0xf6, ext, false)
         }
         11 | 12 => {
-            let ext = r.pick(&[0, 1, 4, 5, 7, 4, 5, 7]);
+            let ext = r.pick(&[0, 1, 2, 3, 4, 5, 7, 4, 5, 7]);
             group(r, 0xc0, ext, true)
         }
         13 => {
-            let ext = r.pick(&[4, 5, 7]);
+            let ext = r.pick(&[0, 1, 2, 3, 4, 5, 7, 4, 5, 7]);
             group(r, 0xd2, ext, false)
         }
         14 if wide != 0 => {
@@ -132,6 +132,39 @@ fn instruction(r: &mut Random) -> Vec<u8> {
         }
         21 => vec![0x48, 0x8d, 0x44 | reg << 3, 0x40 | reg, 4], // lea reg,[rax+reg*2+4]
         22 => vec![0x0f, 0x2e, 0xc0 | r.below(4) << 3 | r.below(4)], // ucomiss
+        // popcnt, tzcnt, lzcnt, bsf and bsr
+        23 if wide != 0 => {
+            let (rep, op) = r.pick(&[
+                (true, 0xb8),
+                (true, 0xbc),
+                (true, 0xbd),
+                (false, 0xbc),
+                (false, 0xbd),
+            ]);
+            let mut code = [if rep { &[0xf3][..] } else { &[] }, prefix, &[0x0f, op]].concat();
+            code.extend(operand(r, reg, memory));
+            code
+        }
+        // shld and shrd by an immediate or CL
+        24 if wide != 0 => {
+            let op = r.pick(&[0xa4, 0xa5, 0xac, 0xad]);
+            let mut code = [prefix, &[0x0f, op]].concat();
+            code.extend(operand(r, reg, memory));
+            if op & 1 == 0 {
+                code.push(r.pick(&[1, 4, 15]));
+            }
+            code
+        }
+        // xadd and cmpxchg
+        25 => {
+            let op = r.pick(&[0xb0, 0xc0]);
+            let mut code = [prefix, &[0x0f, op | wide]].concat();
+            code.extend(operand(r, reg, memory));
+            code
+        }
+        // The whole image: pushfq; pop reg, or push imm8; popfq.
+        26 if memory => vec![0x6a, r.below(128) & 0xd5, 0x9d],
+        26 => vec![0x9c, 0x58 | reg],
         _ => r
             .pick::<&[u8]>(&[&[0xf9], &[0xf8], &[0xf5], &[0x9f], &[0x9e], &[0x90]])
             .to_vec(),
@@ -278,5 +311,50 @@ fn generated_loops_match_the_reference_at_every_stop() {
     let seeds = std::env::var("ADV_FLAG_SEEDS").map_or(4000, |n| n.parse().unwrap());
     for seed in 1..=seeds {
         check(seed * 0x9e37_79b9);
+    }
+}
+
+// spec: A64-FLAG-2, A64-FLAG-3
+#[test]
+fn every_flag_image_crosses_native_code_with_all_its_readers() {
+    let mut code = vec![];
+    for n in 0..16 {
+        code.extend([0x0f, 0x90 | n, 0x47, n]); // setcc [rdi+n]
+    }
+    code.extend([0x9c, 0x5b, 0x9f]); // pushfq; pop rbx; lahf
+    code.extend([0x11, 0xd1, 0x9e]); // adc ecx,edx; sahf
+    code.extend([0xeb, 0u8.wrapping_sub(code.len() as u8 + 2)]);
+    let steps = 16 + 6;
+    for features in [HostFeatures::EMPTY, HostFeatures::get()] {
+        let (mut native, mut reference) = (cpu(&code), cpu(&code));
+        native.code.native.features = Some(features);
+        for image in 0..64u64 {
+            // CF, PF, AF, ZF, SF and OF. DF and IF are neighbors.
+            let status = [0, 2, 4, 6, 7, 11]
+                .iter()
+                .enumerate()
+                .fold(0, |all, (n, bit)| all | (image >> n & 1) << bit);
+            let mut state = Amd64State::new(CODE);
+            state.rflags = 0x200 | (image & 0x2a) | status | (image & 1) << 10;
+            (state.regs[4], state.regs[7]) = (STACK, DATA);
+            native.state = state.clone();
+            reference.state = state;
+            // A budget of one leaves before the first flag changes.
+            for fuel in [1, steps - 1, steps] {
+                assert_eq!(native.dispatch(fuel), None);
+                let mut left = [0; 16];
+                let mut right = [0; 16];
+                for _ in 0..fuel {
+                    if reference.state != native.state {
+                        reference.state.step(&mut reference.memory).unwrap();
+                    }
+                }
+                assert_eq!(native.state, reference.state, "{image:#x} {features}");
+                native.memory.read(DATA, &mut left).unwrap();
+                reference.memory.read(DATA, &mut right).unwrap();
+                assert_eq!(left, right, "{image:#x} {features}");
+            }
+        }
+        assert_eq!(native.interpreter_fallbacks(), 0);
     }
 }

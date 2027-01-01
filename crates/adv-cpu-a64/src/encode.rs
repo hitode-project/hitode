@@ -429,6 +429,12 @@ pub const fn ubfx(size: Size, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
     bitfield(0x5300_0000, size, rd, rn, lsb, lsb + width - 1)
 }
 
+/// `bfxil rd, rn, #lsb, #width`.
+pub const fn bfxil(size: Size, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
+    assert!(width > 0 && lsb + width <= size.bits());
+    bitfield(0x3300_0000, size, rd, rn, lsb, lsb + width - 1)
+}
+
 /// `bfi rd, rn, #lsb, #width`.
 pub const fn bfi(size: Size, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
     assert!(width > 0 && lsb + width <= size.bits());
@@ -813,6 +819,11 @@ pub const fn csinc(size: Size, rd: Reg, rn: Reg, rm: Reg, cond: Cond) -> u32 {
 /// `cset rd, cond`.
 pub const fn cset(size: Size, rd: Reg, cond: Cond) -> u32 {
     csinc(size, rd, Reg::ZR, Reg::ZR, cond.invert())
+}
+
+/// `csetm rd, cond`.
+pub const fn csetm(size: Size, rd: Reg, cond: Cond) -> u32 {
+    0x5a9f_03e0 | size.sf() | (cond.invert() as u32) << 12 | rd.number()
 }
 
 /// `csel rd, rn, rm, cond`.

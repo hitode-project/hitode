@@ -1,8 +1,11 @@
 //! The memory commit precedes all register and flag effects of a locked op.
 //! Private memory has a single writer. Sparse locked stores use checked word atomics.
 use super::{
-    abi::{EA, FLAGS, PARITY, PTR, accept_flags, imm, pinned, publish_flags, r},
-    lower::Lower,
+    abi::{
+        ADJUST, CARRY, EA, FLAGS, OVERFLOW, PARITY, PTR, ZERO, accept_flags, imm, pinned,
+        publish_flags, r,
+    },
+    lower::{Lower, NZCV, nibble},
 };
 use crate::{
     encode::{
@@ -70,7 +73,7 @@ impl Lower<'_> {
             self.a
                 .emit_all(&[a::mov(X, pinned(0), r(0)), a::mov(X, pinned(2), r(1))]);
         }
-        self.a.emit(a::bfi(X, FLAGS, r(4), 6, 1));
+        self.a.emit(a::bfi(X, FLAGS, r(4), ZERO, 1));
     }
 
     pub fn atomic(&mut self, i: &Instruction) {
@@ -154,45 +157,50 @@ impl Lower<'_> {
         {
             return self.constant_shift(i, bits, count);
         }
+        if matches!(op, M::Shl | M::Shr | M::Sar) && bits >= 32 && i.op0_kind() == K::Register {
+            return self.variable_shift(i, bits);
+        }
         self.source(i, 0, r(0));
-        self.source(i, 1, r(1));
+        // The count comes from CL or an immediate. Only its low bits matter.
+        let count = self.alu_input(i, 1, false);
         self.stage_flags(i);
         let a = &mut self.a;
         let finish = a.label();
         let many = a.label();
         a.emit_all(&[
             a::mov(X, r(2), r(0)),
-            a::and_imm(X, r(1), r(1), if bits == 64 { 63 } else { 31 }),
+            a::and_imm(X, r(1), count, if bits == 64 { 63 } else { 31 }),
         ]);
         a.cbz(X, false, r(1), finish);
         if matches!(op, M::Rcl | M::Rcr) {
             let again = a.label();
-            a.emit(a::mov(X, r(4), r(1)));
+            // Nothing in the loop changes NZCV.
+            a.emit(a::cmp_imm(X, r(1), 1, false));
             a.bind(again);
             if op == M::Rcl {
                 a.emit_all(&[
                     a::lsr_imm(X, r(3), r(2), bits - 1),
                     a::lsl_imm(X, r(2), r(2), 1),
-                    a::bfi(X, r(2), FLAGS, 0, 1),
+                    a::bfxil(X, r(2), FLAGS, CARRY, 1),
                 ]);
             } else {
                 a.emit_all(&[
+                    a::ubfx(X, r(4), FLAGS, CARRY, 1),
                     a::mov(X, r(3), r(2)),
                     a::lsr_imm(X, r(2), r(2), 1),
-                    a::bfi(X, r(2), FLAGS, bits - 1, 1),
+                    a::bfi(X, r(2), r(4), bits - 1, 1),
                 ]);
             }
             a.emit_all(&[
-                a::bfi(X, FLAGS, r(3), 0, 1),
-                a::sub_imm(X, r(4), r(4), 1, false),
+                a::bfi(X, FLAGS, r(3), CARRY, 1),
+                a::sub_imm(X, r(1), r(1), 1, false),
             ]);
-            a.cbz(X, true, r(4), again);
-            a.emit(a::cmp_imm(X, r(1), 1, false));
+            a.cbz(X, true, r(1), again);
             a.b_cond(Cond::Ne, finish);
             a.emit_all(&[
                 a::eor(X, r(3), r(0), r(2), Lsl, 0),
                 a::lsr_imm(X, r(3), r(3), bits - 1),
-                a::bfi(X, FLAGS, r(3), 11, 1),
+                a::bfi(X, FLAGS, r(3), OVERFLOW, 1),
             ]);
             a.bind(finish);
             self.commit_result(i);
@@ -239,15 +247,19 @@ impl Lower<'_> {
                 a.emit(a::lsr_imm(X, r(3), r(3), bits - 1))
             }
         }
-        a.emit_all(&[a::bfi(X, FLAGS, r(3), 0, 1), a::cmp_imm(X, r(1), 1, false)]);
+        a.emit_all(&[
+            a::bfi(X, FLAGS, r(3), CARRY, 1),
+            a::cmp_imm(X, r(1), 1, false),
+        ]);
         a.b_cond(Cond::Ne, many);
+        let mut overflow = r(4);
         match op {
-            M::Sar => a.emit(a::mov(X, r(4), Reg::ZR)),
+            M::Sar => overflow = Reg::ZR,
             M::Shr => a.emit(a::lsr_imm(X, r(4), r(0), bits - 1)),
             M::Ror => a.emit(a::eor(X, r(4), r(3), r(2), Lsr, bits - 2)),
             _ => a.emit(a::eor(X, r(4), r(3), r(2), Lsr, bits - 1)),
         }
-        a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
+        a.emit(a::bfi(X, FLAGS, overflow, OVERFLOW, 1));
         a.bind(many);
         if !rotate {
             self.result_flags(bits)
@@ -257,61 +269,183 @@ impl Lower<'_> {
         self.commit_result(i);
     }
 
+    /// Shift a register in place. A count of zero keeps every flag, and only
+    /// a count of one defines OF.
+    fn variable_shift(&mut self, i: &Instruction, bits: u32) {
+        let op = i.mnemonic();
+        let size = if bits == 64 { X } else { W };
+        let reg = gpr(i.op0_register());
+        let z = pinned(reg.index);
+        let count = self.alu_input(i, 1, false);
+        let done = self.a.label();
+        self.a.emit(a::and_imm(W, r(1), count, u64::from(bits - 1)));
+        // A dword result extends even if the count is zero.
+        self.read(reg, z);
+        let shift = match op {
+            M::Shl => Lsl,
+            M::Sar => Asr,
+            _ => Lsr,
+        };
+        self.a.cbz(W, false, r(1), done);
+        // The last step leaves the carry.
+        self.a.emit_all(&[
+            a::sub_imm(W, r(2), r(1), 1, false),
+            a::shiftv(size, shift, r(2), z, r(2)),
+        ]);
+        self.last_step(op, bits, r(2), z);
+        let want = self.want;
+        self.want &= !F::OF;
+        self.insert_flags(r(3));
+        self.parity(z);
+        self.want = want;
+        if want & F::OF != 0 {
+            self.a.emit(a::sub_imm(W, r(1), r(1), 1, false));
+            self.a.cbz(W, true, r(1), done);
+            self.a.emit_all(&[
+                a::lsr_imm(W, r(3), r(3), NZCV + OVERFLOW),
+                a::bfi(X, FLAGS, r(3), OVERFLOW, 1),
+            ]);
+        }
+        self.a.bind(done);
+    }
+
+    /// Shift `x` by one into `z`, and leave the flags of a shift by one in
+    /// the NZCV layout in x3.
+    fn last_step(&mut self, op: M, bits: u32, x: Reg, z: Reg) {
+        let size = if bits == 64 { X } else { W };
+        if op == M::Shl {
+            return self
+                .a
+                .emit_all(&[a::adds(size, z, x, x, Lsl, 0), a::mrs_nzcv(r(3))]);
+        }
+        self.a.emit_all(&[
+            if op == M::Sar {
+                a::asr_imm(size, z, x, 1)
+            } else {
+                a::lsr_imm(size, z, x, 1)
+            },
+            a::adds(size, Reg::ZR, Reg::ZR, z, Lsl, 0),
+            a::mrs_nzcv(r(3)),
+            a::bfi(W, r(3), x, NZCV + CARRY, 1),
+        ]);
+        if op == M::Shr && self.want & F::OF != 0 {
+            self.a.emit_all(&[
+                a::lsr_imm(size, r(4), x, bits - 1),
+                a::bfi(W, r(3), r(4), NZCV + OVERFLOW, 1),
+            ]);
+        }
+    }
+
     /// The count is not zero and stays below the operand width.
     fn constant_shift(&mut self, i: &Instruction, bits: u32, count: u32) {
-        self.source(i, 0, r(0));
+        let x = self.alu_input(i, 0, false);
         self.stage_flags(i);
+        let op = i.mnemonic();
         if bits >= 32 && i.op0_kind() == K::Register {
-            self.keep_result(r(0));
+            self.keep_result(x);
+            return self.shift_result(op, bits, count, x, x);
         }
-        self.shift_result(i.mnemonic(), bits, count);
+        self.shift_result(op, bits, count, x, r(2));
         self.keep_result(r(2));
         self.commit_result(i);
     }
 
-    pub fn shift_result(&mut self, op: M, bits: u32, count: u32) {
-        let want = self.want;
-        let a = &mut self.a;
-        a.emit(match op {
-            M::Shl => a::lsl_imm(X, r(2), r(0), count),
-            M::Sar => a::sbfx(X, r(2), r(0), count, bits - count),
-            _ => a::ubfx(X, r(2), r(0), count, bits - count),
-        });
-        if want & (F::CF | F::OF) != 0 {
-            let last = if op == M::Shl {
-                bits - count
+    /// Shift `x` into `z` and define the wanted flags. Clobbers x1.
+    pub fn shift_result(&mut self, op: M, bits: u32, count: u32, x: Reg, z: Reg) {
+        let size = if bits == 64 { X } else { W };
+        let result = self.want & (F::ZF | F::SF) != 0;
+        if op == M::Shl {
+            if result || self.want & F::OF != 0 {
+                // Doubling the last step but one at the top of a word or
+                // doubleword gives all of NZCV.
+                let up = 32u32.saturating_sub(bits) + count - 1;
+                let (last, to) = if bits < 32 {
+                    (r(3), Reg::ZR)
+                } else {
+                    (r(1), z)
+                };
+                if bits < 32 {
+                    self.a.emit(a::lsl_imm(W, z, x, count));
+                }
+                let from = if up == 0 { x } else { last };
+                // A narrow destination never overlaps its source.
+                if up != 0 {
+                    self.a.emit(a::lsl_imm(size, last, x, up));
+                }
+                self.a.emit(a::adds(size, to, from, from, Lsl, 0));
+                self.pack(false);
             } else {
-                count - 1
-            };
-            a.emit(a::ubfx(X, r(3), r(0), last, 1));
-            if want & F::CF != 0 {
-                a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+                self.carry(x, bits - count);
+                self.a.emit(a::lsl_imm(size, z, x, count));
             }
+            return self.parity(z);
         }
-        if want & F::OF != 0 && count == 1 {
-            match op {
-                M::Shl => a.emit(a::eor(X, r(4), r(3), r(2), Lsr, bits - 1)),
-                M::Shr => a.emit(a::lsr_imm(X, r(4), r(0), bits - 1)),
-                _ => a.emit(a::mov(X, r(4), Reg::ZR)),
+        let signed = op == M::Sar;
+        let carry = self.want & F::CF != 0;
+        let alone = nibble(self.want) == 1 << CARRY;
+        if alone {
+            self.carry(x, count - 1);
+        } else if carry {
+            self.a.emit(a::ubfx(X, r(1), x, count - 1, 1));
+        }
+        self.a.emit(if signed {
+            a::sbfx(size, z, x, count, bits - count)
+        } else {
+            a::ubfx(size, z, x, count, bits - count)
+        });
+        // Only a logical shift by one can overflow.
+        let overflow = self.want & F::OF != 0 && !signed;
+        if nibble(self.want) != 0 && !alone {
+            let align = 32u32.saturating_sub(bits);
+            self.a.emit_all(&[
+                a::adds(size, Reg::ZR, Reg::ZR, z, Lsl, align),
+                a::mrs_nzcv(r(3)),
+            ]);
+            if carry {
+                self.a.emit(a::bfi(W, r(3), r(1), NZCV + CARRY, 1));
             }
-            a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
+            if overflow {
+                // The old sign bit has moved down by one.
+                self.a.emit_all(&[
+                    a::ubfx(X, r(4), z, bits - 2, 1),
+                    a::bfi(W, r(3), r(4), NZCV + OVERFLOW, 1),
+                ]);
+            }
+            self.insert_flags(r(3));
         }
-        self.result_flags(bits);
+        self.parity(z);
+    }
+
+    /// CF is bit `at` of `from`, if anything needs it.
+    fn carry(&mut self, from: Reg, at: u32) {
+        if self.want & F::CF != 0 {
+            self.a.emit_all(&[
+                a::ubfx(X, r(3), from, at, 1),
+                a::bfi(X, FLAGS, r(3), CARRY, 1),
+            ]);
+        }
     }
 
     /// A signed dword product overflows exactly when sign extension
     /// of its low half does not recover the full product in x2.
     pub fn product_flags(&mut self) {
+        self.a
+            .emit_all(&[a::sbfx(X, r(3), r(2), 0, 32), a::cmp(X, r(2), r(3), Lsl, 0)]);
+        self.product_overflow();
+    }
+
+    /// CF and OF are equal and adjacent.
+    fn product_overflow(&mut self) {
+        let (at, width) = match self.want & (F::CF | F::OF) {
+            0 => return,
+            F::CF => (CARRY, 1),
+            F::OF => (OVERFLOW, 1),
+            _ => (OVERFLOW, 2),
+        };
         self.a.emit_all(&[
-            a::sbfx(X, r(3), r(2), 0, 32),
-            a::cmp(X, r(2), r(3), Lsl, 0),
-            a::cset(W, r(3), Cond::Ne),
+            a::csetm(X, r(3), Cond::Ne),
+            a::bfi(X, FLAGS, r(3), at, width),
         ]);
-        for (mask, bit) in [(F::CF, 0), (F::OF, 11)] {
-            if self.want & mask != 0 {
-                self.a.emit(a::bfi(X, FLAGS, r(3), bit, 1));
-            }
-        }
     }
 
     pub fn multiply(&mut self, i: &Instruction) {
@@ -379,9 +513,8 @@ impl Lower<'_> {
                 a.emit(a::cmp_imm(X, r(3), 0, false))
             }
             a.emit_all(&[
-                a::cset(W, r(4), Cond::Ne),
-                a::bfi(X, FLAGS, r(4), 0, 1),
-                a::bfi(X, FLAGS, r(4), 11, 1),
+                a::csetm(X, r(4), Cond::Ne),
+                a::bfi(X, FLAGS, r(4), OVERFLOW, 2),
             ]);
         }
         if wide {
@@ -523,7 +656,7 @@ impl Lower<'_> {
                 let from = pinned(gpr(i.op0_register()).index);
                 self.a.emit_all(&[
                     a::ubfx(X, r(3), from, i.immediate(1) as u32 & (bits - 1), 1),
-                    a::bfi(X, FLAGS, r(3), 0, 1),
+                    a::bfi(X, FLAGS, r(3), CARRY, 1),
                 ]);
             }
             return;
@@ -570,7 +703,7 @@ impl Lower<'_> {
             }
         }
         if self.want != 0 {
-            self.a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+            self.a.emit(a::bfi(X, FLAGS, r(3), CARRY, 1));
         }
     }
 
@@ -583,14 +716,14 @@ impl Lower<'_> {
         let done = a.label();
         a.emit(a::cmp_imm(X, r(0), 0, false));
         if op == M::Popcnt {
-            imm(a, r(3), 0x8d5);
             let v = a::VReg::new(0);
             a.emit_all(&[
-                a::bic(X, FLAGS, FLAGS, r(3), Lsl, 0),
                 a::movz(W, r(3), 1, 0),
-                a::bfi(X, FLAGS, r(3), PARITY, 8),
+                // The bits above the byte clear AF.
+                a::bfi(X, FLAGS, r(3), PARITY, ADJUST + 8 - PARITY),
                 a::cset(W, r(3), Cond::Eq),
-                a::bfi(X, FLAGS, r(3), 6, 1),
+                a::lsl_imm(W, r(3), r(3), ZERO),
+                a::bfi(X, FLAGS, r(3), 0, 4),
                 a::fmov_to_v(X, v, r(0)),
                 0x0e20_5800, // cnt v0.8b,v0.8b
                 a::uaddlv(a::Arr::B8, v, v),
@@ -600,7 +733,7 @@ impl Lower<'_> {
             let count = matches!(op, M::Tzcnt | M::Lzcnt);
             a.emit_all(&[
                 a::cset(W, r(3), Cond::Eq),
-                a::bfi(X, FLAGS, r(3), if count { 0 } else { 6 }, 1),
+                a::bfi(X, FLAGS, r(3), if count { CARRY } else { ZERO }, 1),
             ]);
             if !count {
                 a.b_cond(Cond::Eq, done);
@@ -627,7 +760,7 @@ impl Lower<'_> {
                 a.emit_all(&[
                     a::cmp_imm(W, r(2), 0, false),
                     a::cset(W, r(3), Cond::Eq),
-                    a::bfi(X, FLAGS, r(3), 6, 1),
+                    a::bfi(X, FLAGS, r(3), ZERO, 1),
                 ]);
             }
         }
@@ -638,17 +771,17 @@ impl Lower<'_> {
     pub fn flag_control(&mut self, i: &Instruction) {
         let a = &mut self.a;
         match i.mnemonic() {
-            M::Stc => a.emit(a::orr_imm(X, FLAGS, FLAGS, 1)),
-            M::Clc => a.emit(a::and_imm(X, FLAGS, FLAGS, !1)),
-            M::Cmc => a.emit(a::eor_imm(X, FLAGS, FLAGS, 1)),
+            M::Stc => a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << CARRY)),
+            M::Clc => a.emit(a::and_imm(X, FLAGS, FLAGS, !(1 << CARRY))),
+            M::Cmc => a.emit(a::eor_imm(X, FLAGS, FLAGS, 1 << CARRY)),
             M::Std => a.emit(a::orr_imm(X, FLAGS, FLAGS, 1 << 10)),
             M::Cld => a.emit(a::and_imm(X, FLAGS, FLAGS, !(1 << 10))),
             M::Lahf | M::Sahf => {
-                if i.mnemonic() == M::Lahf {
-                    publish_flags(a, r(0));
-                }
+                // SAHF keeps OF, so it needs the other flags in place too.
+                let lahf = i.mnemonic() == M::Lahf;
+                publish_flags(a, if lahf { r(0) } else { FLAGS });
                 imm(a, r(1), 0xd5);
-                if i.mnemonic() == M::Lahf {
+                if lahf {
                     a.emit_all(&[
                         a::and(W, r(0), r(0), r(1), Lsl, 0),
                         a::orr_imm(W, r(0), r(0), 2),
@@ -750,12 +883,15 @@ impl Lower<'_> {
                 a.emit(a::lsr_imm(size, r(3), r(3), bits - 1));
             }
         }
-        a.emit_all(&[a::bfi(X, FLAGS, r(3), 0, 1), a::cmp_imm(W, r(4), 1, false)]);
+        a.emit_all(&[
+            a::bfi(X, FLAGS, r(3), CARRY, 1),
+            a::cmp_imm(W, r(4), 1, false),
+        ]);
         a.b_cond(Cond::Ne, many);
         a.emit_all(&[
             a::eor(X, r(3), r(0), r(2), Lsl, 0),
             a::lsr_imm(X, r(3), r(3), bits - 1),
-            a::bfi(X, FLAGS, r(3), 11, 1),
+            a::bfi(X, FLAGS, r(3), OVERFLOW, 1),
         ]);
         a.bind(many);
         self.result_flags(bits);
@@ -808,14 +944,13 @@ impl Lower<'_> {
                 ]);
             }
         }
+        // N and Z describe the result, V is clear and C comes from x3.
         a.emit_all(&[
-            a::bfi(X, FLAGS, r(3), 0, 1),
-            a::bfi(X, FLAGS, Reg::ZR, 11, 1),
             a::cmp_imm(size, r(2), 0, false),
-            a::cset(W, r(3), Cond::Eq),
-            a::cset(W, r(4), Cond::Mi),
-            a::bfi(X, FLAGS, r(3), 6, 1),
-            a::bfi(X, FLAGS, r(4), 7, 1),
+            a::mrs_nzcv(r(4)),
+            a::lsr_imm(W, r(4), r(4), 28),
+            a::bfi(W, r(4), r(3), CARRY, 1),
+            a::bfi(X, FLAGS, r(4), 0, 4),
         ]);
         self.write(gpr(i.op0_register()), r(2));
     }

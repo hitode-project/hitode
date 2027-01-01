@@ -51,9 +51,19 @@ pub(super) const STACK: Reg = r(30);
 pub(super) const RSP: Reg = r(22);
 /// Vector registers for the inputs of deferred flags within one unit.
 pub(super) const KEPT: std::ops::Range<u8> = 8..16;
-/// While translated code runs, this byte of FLAGS has the parity that PF
-/// reports. Bit 2 is stale until the flags are published.
+/// While translated code runs, the low four bits of FLAGS hold the guest's
+/// SF, ZF, CF and OF in the order of NZCV. CF keeps its x86 sense.
+pub(super) const OVERFLOW: u32 = 0;
+pub(super) const CARRY: u32 = 1;
+pub(super) const ZERO: u32 = 2;
+pub(super) const SIGN: u32 = 3;
+/// This byte has the parity that PF reports.
 pub(super) const PARITY: u32 = 32;
+/// Bit 4 of this byte is AF. The architectural positions of all six flags
+/// are stale until the flags are published.
+pub(super) const ADJUST: u32 = 40;
+/// Preserve the other bits displaced by the NZCV field.
+pub(super) const LOW: u32 = 48;
 const SP: Reg = Reg::ZR;
 const STATE: Reg = r(6);
 const RIP: u32 = offset_of!(Amd64State, rip) as u32;
@@ -108,25 +118,43 @@ fn transfer(a: &mut Asm, state: Reg, load: bool) {
     }
 }
 
-/// Take PF from its architectural bit. NZCV and other registers stay.
+/// Take the flags from their architectural bits. NZCV and the registers
+/// other than `scratch` stay.
 pub(super) fn accept_flags(a: &mut Asm, scratch: Reg) {
     a.emit_all(&[
+        a::bfi(X, FLAGS, FLAGS, LOW, 4),
         a::mvn(W, scratch, FLAGS),
         a::ubfx(W, scratch, scratch, 2, 1),
         a::bfi(X, FLAGS, scratch, PARITY, 8),
+        // AF is bit 4 of either byte.
+        a::bfi(X, FLAGS, FLAGS, ADJUST, 8),
+        // SF and ZF are bits 7 and 6, CF is bit 0 and OF is bit 11.
+        a::ubfx(W, scratch, FLAGS, 4, 4),
+        a::bfi(W, scratch, FLAGS, CARRY, 1),
+        a::bfxil(X, scratch, FLAGS, 11, 1),
+        a::bfi(X, FLAGS, scratch, 0, 4),
     ]);
 }
 
-/// Write the architectural flags to `to`. This uses x4 and keeps NZCV.
+/// Write the architectural flags to `to`, which may be FLAGS itself. This
+/// uses x3 and x4 and keeps NZCV.
 pub(super) fn publish_flags(a: &mut Asm, to: Reg) {
-    let t = r(4);
+    let (from, t) = (r(3), r(4));
     a.emit_all(&[
         a::ubfx(X, t, FLAGS, PARITY, 8),
         a::eor(W, t, t, t, Lsr, 4),
         a::eor(W, t, t, t, Lsr, 2),
         a::eon(W, t, t, t, Lsr, 1),
+        a::mov(X, from, FLAGS),
         a::mov(W, to, FLAGS),
+        a::bfxil(X, to, from, LOW, 4),
         a::bfi(W, to, t, 2, 1),
+        a::bfxil(X, to, from, CARRY, 1),
+        a::bfi(W, to, from, 11, 1),
+        a::lsr_imm(X, from, from, ZERO),
+        a::bfi(W, to, from, 6, 2),
+        a::lsr_imm(X, from, from, ADJUST + 4 - ZERO),
+        a::bfi(W, to, from, 4, 1),
     ]);
 }
 

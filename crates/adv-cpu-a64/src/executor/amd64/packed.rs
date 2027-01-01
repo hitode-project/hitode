@@ -1,7 +1,7 @@
 //! Integer SIMD and data movement. Read register sources in place. Stage
 //! only destructive permutations and operations whose inputs can alias.
 use super::{
-    abi::{FLAGS, PARITY, imm, pinned, r, xmm},
+    abi::{ADJUST, CARRY, FLAGS, OVERFLOW, PARITY, SIGN, ZERO, imm, pinned, r, xmm},
     lower::Lower,
 };
 use crate::{
@@ -614,7 +614,7 @@ impl Lower<'_> {
             M::Ptest => {
                 let s = self.vector_source(i, 16, true);
                 clear_flags(&mut self.a);
-                for (logic, bit) in [(Logic::And, 6), (Logic::Bic, 0)] {
+                for (logic, bit) in [(Logic::And, ZERO), (Logic::Bic, CARRY)] {
                     self.a.emit_all(&[
                         a::vlogic(logic, true, A, s, d),
                         a::umaxv(B, A),
@@ -658,11 +658,11 @@ fn mask_bits(a: &mut Asm, src: VReg, words: bool, dst: Reg) {
 }
 
 fn clear_flags(a: &mut Asm) {
-    imm(a, r(0), 0x8d5);
     a.emit_all(&[
-        a::bic(X, FLAGS, FLAGS, r(0), Lsl, 0),
+        a::bfi(X, FLAGS, Reg::ZR, 0, 4),
         a::movz(W, r(0), 1, 0),
-        a::bfi(X, FLAGS, r(0), PARITY, 8),
+        // The bits above the byte clear AF.
+        a::bfi(X, FLAGS, r(0), PARITY, ADJUST + 8 - PARITY),
     ]);
 }
 
@@ -690,7 +690,7 @@ fn compare_strings(a: &mut Asm, i: &Instruction, x: VReg, y: VReg) {
         a.emit(a::vins_general(3, positions, half, r(0)));
     }
     // Each valid lane has all bits set. SF and ZF indicate short inputs.
-    for (data, valid, len, flag) in [(x, va, pinned(0), 7), (y, vb, pinned(2), 6)] {
+    for (data, valid, len, flag) in [(x, va, pinned(0), SIGN), (y, vb, pinned(2), ZERO)] {
         if explicit {
             let size = if wide { X } else { W };
             a.emit_all(&[
@@ -783,8 +783,8 @@ fn compare_strings(a: &mut Asm, i: &Instruction, x: VReg, y: VReg) {
     a.emit_all(&[
         a::cmp_imm(W, r(0), 0, false),
         a::cset(W, r(1), Cond::Ne),
-        a::bfi(X, FLAGS, r(1), 0, 1),
-        a::bfi(X, FLAGS, r(0), 11, 1),
+        a::bfi(X, FLAGS, r(1), CARRY, 1),
+        a::bfi(X, FLAGS, r(0), OVERFLOW, 1),
     ]);
     if matches!(i.mnemonic(), M::Pcmpestri | M::Pcmpistri) {
         if ctl & 64 == 0 {

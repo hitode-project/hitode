@@ -70,6 +70,9 @@ pub(super) struct Owed {
 pub(super) struct Demand {
     /// Bits the instruction leaves in FLAGS.
     pub write: u32,
+    /// Other bits it may leave there with any value. They are dead, or every
+    /// later observer computes them from this definition.
+    pub spare: u32,
     /// Where it keeps its inputs for later observers.
     pub keep: Option<u8>,
     /// Take the condition from the NZCV of the preceding instruction.
@@ -584,6 +587,9 @@ impl Analysis<'_> {
             }
             pending.retain(|p| p.owed.bits != 0);
             let (needed, owed) = self.behind[n];
+            // A fused consumer leaves the flags of its producer.
+            let from = n - usize::from(self.ops[n].condition.is_some());
+            self.ops[n].spare = definitions(&self.insns[from]).0 | ALL & !(needed | owed);
             let mut after = vec![];
             if self.ops[n].condition.is_some() {
                 // The producer takes effect on the edges behind its consumer.
@@ -777,11 +783,15 @@ impl Lower<'_> {
     }
 
     /// Compute what a cold observer needs. Nothing but FLAGS and scratch
-    /// registers change. `fresh` is a fused compare directly before it.
-    pub fn settle(&mut self, insns: &[Instruction], owed: &[Owed], fresh: Option<usize>) {
-        let fresh = |o: &Owed| fresh == Some(o.at) && !o.carried;
+    /// registers change. `fresh` is a fused producer directly before it, and
+    /// whether it has set NZCV.
+    pub fn settle(&mut self, insns: &[Instruction], owed: &[Owed], fresh: Option<(usize, bool)>) {
+        let set = fresh.is_some_and(|f| f.1);
+        let fresh = |o: &Owed| fresh.is_some_and(|f| f.0 == o.at) && !o.carried;
+        // The bits beside those of each definition belong to another one.
+        self.spare = 0;
         for o in owed.iter().filter(|o| fresh(o)) {
-            self.compute(&insns[o.at], o.bits, None, true);
+            self.compute(&insns[o.at], o.bits, None, set);
         }
         for o in owed.iter().filter(|o| !o.carried && !fresh(o)) {
             self.compute(&insns[o.at], o.bits, o.slot, false);
@@ -804,6 +814,8 @@ impl Lower<'_> {
         self.a.bind(first);
     }
 
+    /// `fresh` says that NZCV and the operands of a fused producer are still
+    /// in place.
     pub fn compute(&mut self, i: &Instruction, bits: u32, slot: Option<u8>, fresh: bool) {
         let op = i.mnemonic();
         let bits_wide = width(i);
@@ -819,20 +831,25 @@ impl Lower<'_> {
             }
             if constant_shift(i) && bits_wide >= 32 && i.op0_kind() == K::Register {
                 self.a.emit(a::fmov_from_v(X, r(0), v));
-                return self.shift_result(op, bits_wide, i.immediate(1) as u32 & (bits_wide - 1));
+                let count = i.immediate(1) as u32 & (bits_wide - 1);
+                return self.shift_result(op, bits_wide, count, r(0), r(2));
             }
         }
         if slot.is_none() && i.op0_kind() == K::Register && bits_wide >= 32 && zero_test(i) {
             // A direct zero branch needs neither a result nor NZCV.
             let z = abi::pinned(gpr(i.op0_register()).index);
-            return self.logic_flags(op, bits_wide, z, false);
+            return self.logic_flags(op, bits_wide, z, fresh && op == M::Test);
         }
         if fresh && matches!(op, M::Cmp | M::Test) {
             let input = |n| Self::alu_register(i, n, true);
             return self.alu_flags(op, bits_wide, [input(0), input(1), r(6)], short);
         }
+        if fresh && matches!(op, M::And | M::Or | M::Xor) {
+            let z = abi::pinned(gpr(i.op0_register()).index);
+            return self.logic_flags(op, bits_wide, z, true);
+        }
         let x = match op {
-            M::Cmp | M::Test if slot.is_none() => self.alu_input(i, 0, true),
+            M::Cmp | M::Test if slot.is_none() => self.alu_input(i, 0, false),
             M::And | M::Or | M::Xor | M::Test | M::Shl | M::Shr | M::Sar => {
                 let z = if let Some(v) = slot {
                     self.a.emit(a::fmov_from_v(X, r(0), v));
@@ -848,9 +865,6 @@ impl Lower<'_> {
                     None => {
                         self.read(gpr(i.op0_register()), r(1));
                         self.a.emit(a::sub(size, r(1), Reg::ZR, r(1), Lsl, 0));
-                        if bits_wide < 32 {
-                            self.a.emit(a::ubfx(W, r(1), r(1), 0, bits_wide));
-                        }
                     }
                 }
                 return self.alu_operand(M::Sub, bits_wide, [Reg::ZR, r(1), r(2)], None);
@@ -869,9 +883,13 @@ impl Lower<'_> {
                 .emit(a::fmov_from_v(X, r(1), a::VReg::new(v.number() as u8 + 1)));
             r(1)
         } else {
-            self.alu_input(i, 1, true)
+            self.alu_input(i, 1, false)
         };
         if slot.is_none() && matches!(op, M::Add | M::Sub | M::Inc | M::Dec) {
+            if fresh && bits & F::AF == 0 {
+                let z = abi::pinned(gpr(i.op0_register()).index);
+                return self.alu_flags(op, bits_wide, [x, y, z], short);
+            }
             if op == M::Sub && i.op1_register() == i.op0_register() {
                 return self.alu_operand(op, bits_wide, [Reg::ZR, Reg::ZR, r(2)], None);
             }
@@ -885,8 +903,8 @@ impl Lower<'_> {
                 let undo = if add { a::sub } else { a::add };
                 self.a.emit(undo(size, x, z, y, Lsl, 0));
             }
-            if bits_wide < 32 {
-                self.a.emit(a::ubfx(W, x, x, 0, bits_wide));
+            if fresh {
+                return self.alu_flags(op, bits_wide, [x, y, z], short);
             }
         }
         self.alu_operand(op, bits_wide, [x, y, r(2)], short);
