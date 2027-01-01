@@ -301,7 +301,15 @@ fn compile(
                 }
                 Err(front::Reject::Unsupported(index))
             }
-            (None, None) => build(unit, proof.as_ref()).map(|built| {
+            (None, None) => front::build_before_sliced(
+                unit,
+                proof.as_ref(),
+                &at,
+                &|pc| all_checked || checked.contains(&pc),
+                &|pc| refused.contains(&pc),
+                &|id| refused_domains.contains(&id),
+            )
+            .map(|built| {
                 let lower = |built: front::Built| {
                     let entry = &built.func.entry;
                     let lowered =
@@ -309,6 +317,11 @@ fn compile(
                     ResidentForm { built, lowered }
                 };
                 let form = lower(built);
+                // The guards pay only in a shorter iteration, and this form has
+                // none to shorten.
+                if form.lowered.iteration_words == 0 {
+                    return form;
+                }
                 // What a loop holds in registers changes much else, so only the
                 // finished code tells whether the guards pay.
                 let sliced = front::build_sliced(
@@ -318,6 +331,7 @@ fn compile(
                     &|pc| all_checked || checked.contains(&pc),
                     &|pc| refused.contains(&pc),
                     &|id| refused_domains.contains(&id),
+                    form.built.prospects.as_ref(),
                 );
                 let Ok(mut sliced) = sliced.map(lower) else {
                     return form;

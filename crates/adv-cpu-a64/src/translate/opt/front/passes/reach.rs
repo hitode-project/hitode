@@ -9,8 +9,8 @@ use std::collections::BinaryHeap;
 use std::collections::btree_map::{BTreeMap, Entry};
 
 use super::super::super::ir::{
-    Block, DomainGuardKind, Func, Head, Held, IntOp, MAX_DOMAIN_GUARDS, Op, SliceCheck, Source,
-    Type, Value,
+    Block, DomainGuardKind, Func, Head, Held, IntOp, MAX_DOMAIN_GUARDS, Op, RecordId, SliceCheck,
+    Source, Type, Value,
 };
 use super::{ESP, definitions, entry_register};
 use crate::policy::worker::COMPUTATION_SLICE;
@@ -437,6 +437,20 @@ pub(super) fn number_last(func: &mut Func, ids: &[u32]) {
     }
 }
 
+/// Whether all accesses but the stores `frame` stay within some distance of
+/// values at entry, which `keep_off_frame` needs.
+pub(super) fn bounded(func: &Func, frame: &[RecordId]) -> bool {
+    let mut reaches = Reaches::new(func);
+    let mut insts = func.blocks[1..].iter().flat_map(|b| &b.insts);
+    insts.all(|&(_, op)| match op {
+        Op::Store { after, .. } if frame.binary_search(&after).is_ok() => true,
+        Op::Load { addr, width, .. } | Op::Store { addr, width, .. } => {
+            reaches.bytes(addr, width).is_some()
+        }
+        _ => true,
+    })
+}
+
 /// Guards the entry so that no access of the form can touch the frame, from
 /// `lo` to `hi` past `esp`. Fails if an access may move too far to tell.
 pub(super) fn keep_off_frame(func: &mut Func, esp: Value, (lo, hi): (i32, i32), id: u32) -> bool {
@@ -481,15 +495,18 @@ struct Object {
     stores: Vec<Span>,
 }
 
-/// Guards the entry so that no store of the form can write what the loads it
-/// returns read.
-pub(super) fn keep_off_reads(
-    func: &mut Func,
-    repeated: &[Repeated],
-    id: u32,
-) -> std::collections::BTreeSet<Value> {
+/// Whether `keep_off_reads` would return any load.
+pub(super) fn keeps_off_reads(func: &Func, repeated: &[Repeated]) -> bool {
+    !objects(func, repeated).0.is_empty()
+}
+
+/// The loads a guard can keep all stores of the form off, and what they read.
+fn objects(func: &Func, repeated: &[Repeated]) -> (std::collections::BTreeSet<Value>, Vec<Object>) {
     let mut kept = std::collections::BTreeSet::new();
     let mut objects = Vec::<Object>::new();
+    if repeated.is_empty() {
+        return (kept, objects);
+    }
     let mut reaches = Reaches::new(func);
     for read in repeated {
         let Some(bytes) = reaches.bytes(read.addr, read.width) else {
@@ -535,6 +552,17 @@ pub(super) fn keep_off_reads(
             }
         }
     }
+    (kept, objects)
+}
+
+/// Guards the entry so that no store of the form can write what the loads it
+/// returns read.
+pub(super) fn keep_off_reads(
+    func: &mut Func,
+    repeated: &[Repeated],
+    id: u32,
+) -> std::collections::BTreeSet<Value> {
+    let (kept, objects) = objects(func, repeated);
     if !kept.is_empty() {
         let checks = objects
             .iter()

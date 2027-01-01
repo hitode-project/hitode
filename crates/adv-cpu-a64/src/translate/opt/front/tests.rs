@@ -2500,6 +2500,81 @@ fn resident_page_cross_checks_overlap_in_the_current_region() {
     }
 }
 
+// spec: A64-OPT-3, A64-OPT-5
+#[test]
+fn an_ordinary_form_foretells_the_sliced_one() {
+    type Body = fn(&mut CodeAssembler);
+    // Each loop, and whether frame writes may wait and reads could leave.
+    let loops: [(&str, Body, bool, bool); 5] = [
+        (
+            "registers alone",
+            |a| a.add(eax, edx).unwrap(),
+            false,
+            false,
+        ),
+        (
+            "a list walked over a store",
+            |a| {
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.mov(esi, dword_ptr(esi)).unwrap();
+            },
+            false,
+            false,
+        ),
+        (
+            "a read past a store",
+            |a| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+            },
+            false,
+            true,
+        ),
+        (
+            "a frame beside a list",
+            |a| {
+                a.mov(esi, dword_ptr(esi)).unwrap();
+                a.add(dword_ptr(esp - 4), esi).unwrap();
+            },
+            false,
+            false,
+        ),
+        (
+            "a frame beside a table",
+            |a| {
+                a.movzx(eax, byte_ptr(esi)).unwrap();
+                a.mov(edx, dword_ptr(edi + eax * 4)).unwrap();
+                a.add(dword_ptr(esp - 4), edx).unwrap();
+            },
+            true,
+            true,
+        ),
+    ];
+    let never = &|_| false;
+    let at = initial();
+    for (name, body, waits, reads) in loops {
+        let unit = resident_unit(&resident_loop(body));
+        let guards = slice_guards(unit.trace.insts[0].pc);
+        for refused in [[false; 2], [true, false], [false, true], [true; 2]] {
+            let domain = |id| guards.iter().zip(refused).any(|(&g, r)| r && g == id);
+            let form = build_before_sliced(&unit, None, &at, never, never, &domain).unwrap();
+            let plain = build_with_domains(&unit, None, &at, never, never, &domain).unwrap();
+            assert_eq!(form.func, plain.func, "{name} {refused:?}");
+            let found = form.prospects.unwrap();
+            assert_eq!(
+                (found.waits, found.reads),
+                (waits && !refused[0], reads && !refused[1]),
+                "{name} {refused:?}"
+            );
+            let build = |found| {
+                build_sliced(&unit, None, &at, never, never, &domain, found)
+                    .map(|built| (built.func, built.cuts))
+            };
+            assert_eq!(build(Some(&found)), build(None), "{name} {refused:?}");
+        }
+    }
+}
+
 // spec: A64-OPT-3, A64-OPT-6
 #[test]
 fn a_slice_keeps_the_entire_byte_indexed_table_off_the_frame() {
@@ -2511,7 +2586,7 @@ fn a_slice_keeps_the_entire_byte_indexed_table_off_the_frame() {
     let unit = resident_unit(&code);
     let mut at = initial();
     let never = &|_| false;
-    let built = build_sliced(&unit, None, &at, never, never, never).unwrap();
+    let built = build_sliced(&unit, None, &at, never, never, never, None).unwrap();
     assert_eq!(count(&built, |op| matches!(op, Op::Store { .. })), 0);
     let mut memory = resident_memory();
     memory.write(DATA, &[255]).unwrap();

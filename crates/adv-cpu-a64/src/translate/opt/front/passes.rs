@@ -31,6 +31,12 @@ pub(super) struct Resident<'a> {
     pub off_frame: Option<u32>,
     /// The entry guard that may keep stores off what loads read each time.
     pub off_reads: Option<u32>,
+    /// Where an ordinary form tells whether the latter would hoist anything.
+    pub hoists_reads: Option<&'a std::cell::Cell<Option<bool>>>,
+    /// Where an ordinary form clears that the former may hold.
+    pub may_wait: Option<&'a std::cell::Cell<bool>>,
+    /// The stores that write frame cells through, ascending.
+    pub frame_stores: &'a [RecordId],
     pub frame_reads: &'a BTreeMap<u32, Vec<(i32, u8)>>,
     pub plain_sites: &'a mut Vec<u32>,
 }
@@ -92,6 +98,12 @@ pub(super) fn run(
             .is_some_and(|(esp, frame)| reach::keep_off_frame(func, esp, frame, guard))
     {
         return Err(Reject::Frame);
+    }
+    if let Some(r) = &resident
+        && let Some(waits) = r.may_wait
+        && !reach::bounded(func, r.frame_stores)
+    {
+        waits.set(false);
     }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
     if resident.as_ref().is_some_and(|r| r.sliced) && func.slice.is_none() {
@@ -1690,12 +1702,12 @@ fn hoist(
     mut resident: Option<&mut Resident<'_>>,
 ) {
     let off_reads = resident.as_ref().and_then(|r| r.off_reads);
-    let early = per_iteration(func, resident.is_some(), true);
+    let hoists_reads = resident.as_ref().and_then(|r| r.hoists_reads);
+    let dom = dominators(func);
+    let early = per_iteration(func, &dom, resident.is_some(), true);
     // Where no store can write what a load reads, it may come after one.
-    let every = match off_reads {
-        Some(_) => per_iteration(func, true, false),
-        None => early.clone(),
-    };
+    let late = (off_reads.is_some() || hoists_reads.is_some())
+        .then(|| per_iteration(func, &dom, true, false));
     let mut available = vec![false; func.types.len()];
     for (&p, source) in func.blocks[0].params.iter().zip(&func.entry) {
         available[p.0 as usize] = resident.is_none() || matches!(source, Source::Reg(_));
@@ -1752,9 +1764,7 @@ fn hoist(
         })
     };
     // What could move, then what hoisted loads need.
-    let mut movable = available.clone();
-    let mut ops = BTreeMap::new();
-    loop {
+    let extend = |every: &[bool], movable: &mut [bool], ops: &mut BTreeMap<Value, Op>| loop {
         let mut changed = false;
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
             for &(r, op) in &block.insts {
@@ -1773,9 +1783,9 @@ fn hoist(
         if !changed {
             break;
         }
-    }
-    let mut kept = std::collections::BTreeSet::new();
-    if let (Some(id), Some(resident)) = (off_reads.filter(|_| !frame_commits), &resident) {
+    };
+    // The loads that every iteration repeats and only a guard lets out.
+    let repeated = |every: &[bool], movable: &[bool]| {
         let mut repeated = Vec::new();
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
             let mut before_effect = early[b];
@@ -1794,7 +1804,7 @@ fn hoist(
                     && every[b]
                     && !(before_effect && invariant(load, op))
                     && movable[addr.0 as usize]
-                    && !(resident.refused)(pc32(pc))
+                    && !resident.as_ref().is_some_and(|r| (r.refused)(pc32(pc)))
                     && let Some(&i) = loads.get(&load)
                 {
                     let stores = conflicts(i, addr, width).map(|&(addr, width, _)| (addr, width));
@@ -1808,6 +1818,24 @@ fn hoist(
                 before_effect &= !hoist_effect(op);
             }
         }
+        repeated
+    };
+    let mut movable = available.clone();
+    let mut ops = BTreeMap::new();
+    let every = late.as_ref().filter(|_| off_reads.is_some());
+    extend(every.unwrap_or(&early), &mut movable, &mut ops);
+    let mut kept = std::collections::BTreeSet::new();
+    if let (Some(found), Some(late)) = (hoists_reads, &late) {
+        found.set(Some(
+            !frame_commits && {
+                let mut movable = movable.clone();
+                extend(late, &mut movable, &mut BTreeMap::new());
+                reach::keeps_off_reads(func, &repeated(late, &movable))
+            },
+        ));
+    }
+    if let (Some(id), Some(late)) = (off_reads.filter(|_| !frame_commits), &late) {
+        let repeated = repeated(late, &movable);
         kept = reach::keep_off_reads(func, &repeated, id);
         available.resize(func.types.len(), false);
     }
@@ -2270,9 +2298,8 @@ fn hoist_frame_loads(
 /// loop head dominates them and they dominate one of its backedges.
 /// The blocks that every iteration runs, and in a resident form with `early`,
 /// before any effect.
-fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
+fn per_iteration(func: &Func, dom: &[Option<usize>], resident: bool, early: bool) -> Vec<bool> {
     let count = func.blocks.len();
-    let dom = dominators(func);
     if resident {
         let mut required = Vec::new();
         let mut has_backedge = false;
@@ -2280,24 +2307,24 @@ fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
             let backedge = block
                 .end
                 .targets()
-                .any(|t| dominates(&dom, t.block.0 as usize, b));
+                .any(|t| dominates(dom, t.block.0 as usize, b));
             has_backedge |= backedge;
             if backedge || early && block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
                 required.push(b);
             }
         }
         return (0..count)
-            .map(|b| has_backedge && required.iter().all(|&end| dominates(&dom, b, end)))
+            .map(|b| has_backedge && required.iter().all(|&end| dominates(dom, b, end)))
             .collect();
     }
     let mut every = vec![false; count];
     for (latch, data) in func.blocks.iter().enumerate() {
         for head in data.end.targets().map(|t| t.block.0 as usize) {
-            if !dominates(&dom, head, latch) {
+            if !dominates(dom, head, latch) {
                 continue;
             }
             for (b, every) in every.iter_mut().enumerate() {
-                *every |= dominates(&dom, head, b) && dominates(&dom, b, latch);
+                *every |= dominates(dom, head, b) && dominates(dom, b, latch);
             }
         }
     }
