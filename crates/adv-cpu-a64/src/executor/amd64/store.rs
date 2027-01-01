@@ -61,7 +61,12 @@ struct Region {
 enum Bridge {
     None,
     Pending(usize),
-    Linked,
+    Linked(usize),
+    /// After withdrawal, require a stable run before patching a second time.
+    Probing {
+        offset: usize,
+        hits: u8,
+    },
 }
 
 pub(super) struct Entry {
@@ -312,7 +317,7 @@ unsafe extern "C" fn cached_loop(
         return fuel;
     };
     let Some(form) = &region.ssa else { return fuel };
-    if !matches!(region.bridge, Bridge::Linked) {
+    if !matches!(region.bridge, Bridge::Linked(_)) {
         return fuel;
     }
     let memory = unsafe { &*run.memory };
@@ -613,7 +618,7 @@ impl Store {
     pub fn linked_form(&self, rip: u64) -> bool {
         matches!(
             self.entries[&rip].region.as_ref().unwrap().bridge,
-            Bridge::Linked
+            Bridge::Linked(_)
         )
     }
 
@@ -1067,38 +1072,47 @@ impl Store {
                     .sites,
             };
             let attempt = ssa.run(region.root, memory, state, fuel, limit.is_none(), recovery);
-            // A full visit that needs new input proofs, guards or backoff
-            // ends the stable phase. Restore the original latch exits once.
-            if matches!(region.bridge, Bridge::Linked)
-                && limit.is_none()
-                && !matches!(&attempt, ssa::Attempt::Ran(slice) if ssa.can_link(slice))
-            {
-                let cache = self.cache.as_mut().unwrap();
-                for &patch in &entry.back {
-                    link(cache, patch, patch.cold);
+            // A caller's partial budget says nothing about the next latch.
+            if limit.is_none() && !matches!(region.bridge, Bridge::None) {
+                let reusable = matches!(&attempt, ssa::Attempt::Ran(slice) if ssa.can_link(slice));
+                match &mut region.bridge {
+                    Bridge::Linked(offset) if !reusable => {
+                        let cache = self.cache.as_mut().unwrap();
+                        for &patch in &entry.back {
+                            link(cache, patch, patch.cold);
+                        }
+                        cache.sync();
+                        region.bridge = Bridge::Probing {
+                            offset: *offset,
+                            hits: 0,
+                        };
+                    }
+                    Bridge::Probing { offset, hits } => {
+                        *hits = if reusable { *hits + 1 } else { 0 };
+                        if *hits == tier2::HOT {
+                            region.bridge = Bridge::Pending(*offset);
+                        }
+                    }
+                    _ => {}
                 }
-                cache.sync();
-                region.bridge = Bridge::None;
+                // Require an exit that can actually continue in native code.
+                if reusable && let Bridge::Pending(offset) = region.bridge {
+                    let exit = self.ibt[slot(state.rip)];
+                    if state.rip != rip && exit.rip == state.rip && exit.body != 0 {
+                        let cache = self.cache.as_mut().unwrap();
+                        region.bridge = Bridge::Linked(offset);
+                        for &patch in &entry.back {
+                            link(cache, patch, region.root + offset);
+                        }
+                        cache.sync();
+                    } else {
+                        // The exit can be cold or displaced by another RIP.
+                        region.bridge = Bridge::Probing { offset, hits: 0 };
+                    }
+                }
             }
             match attempt {
                 ssa::Attempt::Ran(slice) => {
-                    // A chain saves a dispatch only if the exit also has
-                    // native code. Decide once on the first useful reuse.
-                    if let Bridge::Pending(offset) = region.bridge
-                        && ssa.can_link(&slice)
-                    {
-                        let exit = self.ibt[slot(state.rip)];
-                        if state.rip != rip && exit.rip == state.rip && exit.body != 0 {
-                            let cache = self.cache.as_mut().unwrap();
-                            region.bridge = Bridge::Linked;
-                            for &patch in &entry.back {
-                                link(cache, patch, region.root + offset);
-                            }
-                            cache.sync();
-                        } else {
-                            region.bridge = Bridge::None;
-                        }
-                    }
                     self.counts.ssa_runs += 1;
                     self.counts.ssa_iterations += slice.iterations;
                     self.charged += slice.charged;

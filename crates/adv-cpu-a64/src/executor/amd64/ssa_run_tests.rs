@@ -567,14 +567,39 @@ fn linked_latch_uses_only_a_live_proof_that_fits() {
     });
     pair.code.end = next;
     let start = pair.native.state.clone();
-    // The successor must have an indirect slot before the second visit.
-    pair.native.state.rip = next;
-    assert_eq!(pair.native.dispatch(None), None);
+    // The first two full visits have no cached exit.
     for _ in 0..2 {
         for e in [&mut pair.native, &mut pair.oracle] {
             e.state = start.clone();
         }
         pair.finish(None, "warm");
+    }
+    assert!(!pair.native.code.native.linked_form(G));
+    pair.native.state.rip = next;
+    assert_eq!(pair.native.dispatch(None), None);
+    for _ in 0..=HOT {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+        }
+        pair.finish(None, "warm exit");
+    }
+    // Moving inputs withdraw the link. A brief repeat must not patch a
+    // changing loop, but a later stable phase can earn the same latch again.
+    assert!(pair.native.code.native.linked_form(G));
+    for trips in [1022, 1022, 1023] {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+            e.state.regs[1] = trips;
+        }
+        pair.finish(None, "changing inputs");
+        assert!(!pair.native.code.native.linked_form(G));
+    }
+    for n in 1..=HOT {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+        }
+        pair.finish(None, "stable again");
+        assert_eq!(pair.native.code.native.linked_form(G), n == HOT);
     }
     let count = 9;
     let pages = pair.native.memory.lease_page_checks;
