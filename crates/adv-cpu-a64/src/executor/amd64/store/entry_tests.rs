@@ -64,9 +64,9 @@ fn first_root_reserves_shared_stubs_in_its_chunk() {
     let bytes = unit.words.len() * 4;
     // Only the unit would fit in the tail of a chunk of promoted code.
     cache.select(CHUNK - bytes, 2 * CHUNK);
-    let soft = FxHashSet::default();
-    let first = append(&mut cache, &mut chunks, &soft, &mut unit).unwrap();
-    let second = append(&mut cache, &mut chunks, &soft, &mut unit).unwrap();
+    let mut redirects = Redirects::default();
+    let first = append(&mut cache, &mut chunks, &mut redirects, &mut unit).unwrap();
+    let second = append(&mut cache, &mut chunks, &mut redirects, &mut unit).unwrap();
     assert_eq!(second, first + bytes);
     assert_eq!(chunks[0].stubs, None);
     let (enter, leave, memory) = chunks[1].stubs.unwrap();
@@ -190,4 +190,34 @@ fn a_call_chain_can_grow_at_slice_exhaustion_and_retire_with_its_callee() {
     let mut slot = [0; 8];
     e.memory.read(SP - 8, &mut slot).unwrap();
     assert_eq!(u64::from_le_bytes(slot), G + 5);
+}
+
+// spec: A64-AMD64-2
+#[test]
+fn an_access_can_return_to_the_window_without_oscillating() {
+    use super::super::ssa_run_tests::{DATA, G, executor};
+    if adv_cpu_core::virtual_memory::host_page_size().unwrap() == 4096 {
+        return;
+    }
+    let mut e = executor(&[0x8b, 0x06, 0xcc]); // mov eax,[rsi]; int3
+    e.memory
+        .protect(DATA + 4096, 4096, Default::default())
+        .unwrap();
+    let ordinary = DATA + 0x8000;
+    for (address, faults) in [
+        (DATA, 1),
+        (ordinary, 1),
+        (DATA, 2),
+        (ordinary + 4096, 2),
+        (DATA, 2),
+    ] {
+        e.memory
+            .write(address, &(address as u32).to_le_bytes())
+            .unwrap();
+        e.state.regs[6] = address;
+        e.state.rip = G;
+        assert_eq!(e.dispatch(1), None);
+        assert_eq!(e.state.regs[0], address as u32 as u64);
+        assert_eq!(e.code.native.faults, faults);
+    }
 }

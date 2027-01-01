@@ -1444,6 +1444,17 @@ impl GuestAddressSpace {
         Some(window.host.as_ptr().wrapping_add(start))
     }
 
+    /// Can a faulting native access use the aperture again for these bytes?
+    #[cfg(unix)]
+    pub fn directly_accessible(&self, at: u64, len: usize, write: bool) -> bool {
+        let access = if write {
+            crate::GuestAccess::Write
+        } else {
+            crate::GuestAccess::Read
+        };
+        self.direct_operand(at, len, access).is_some()
+    }
+
     /// Fill an open portion of the native view in one operation.
     #[cfg(unix)]
     pub fn try_fill_direct(&mut self, target: u64, value: u8, len: usize) -> bool {
@@ -1474,6 +1485,22 @@ impl GuestAddressSpace {
 
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
         if out.is_empty() {
+            return Ok(());
+        }
+        let offset = (address & PAGE_MASK) as usize;
+        if out.len() <= PAGE_SIZE - offset {
+            canonical(address)?;
+            let page = self.page(address).ok_or(MemoryError::Unmapped(address))?;
+            if !page.permissions.read {
+                return Err(MemoryError::PermissionDenied {
+                    address,
+                    access: Access::Read,
+                });
+            }
+            if page.bytes.external() {
+                self.witness_read(address, out.len());
+            }
+            page.bytes.read(offset, out);
             return Ok(());
         }
         self.check(address, out.len(), Access::Read)?;
@@ -1558,6 +1585,22 @@ impl GuestAddressSpace {
 
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         if bytes.is_empty() {
+            return Ok(());
+        }
+        // A private, unwatched store that fits its page needs only one
+        // lookup. The general path validates the entire span before writing.
+        let offset = (address & PAGE_MASK) as usize;
+        if bytes.len() <= PAGE_SIZE - offset
+            && self.witness.is_none()
+            && let Some(page) = self
+                .leaves
+                .get_mut(&(address & !CHUNK_MASK))
+                .and_then(|leaf| leaf[slot(address)].as_mut())
+            && page.permissions.write
+            && page.code_lines == 0
+            && !page.bytes.external()
+        {
+            page.bytes.write(offset, bytes);
             return Ok(());
         }
         self.check(address, bytes.len(), Access::Write)?;

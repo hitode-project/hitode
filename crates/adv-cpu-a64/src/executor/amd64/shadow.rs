@@ -91,6 +91,8 @@ pub(super) struct Runtime {
     pub fs_base: u64,
     ibt: *const Target,
     pub counts: *mut LoopCounts,
+    pub redirects: *mut super::memory::Redirects,
+    pub access_end: usize,
     #[cfg(test)]
     pub rep_blocks: u64,
 }
@@ -115,6 +117,8 @@ impl Runtime {
             fs_base: state.fs_base,
             ibt: std::ptr::null(),
             counts: std::ptr::null_mut(),
+            redirects: std::ptr::null_mut(),
+            access_end: 0,
             #[cfg(test)]
             rep_blocks: 0,
         }

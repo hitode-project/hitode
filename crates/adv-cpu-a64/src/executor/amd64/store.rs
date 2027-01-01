@@ -6,6 +6,7 @@ use super::{
     compile::{Compiler64, Job},
     fault,
     kernels::Kernel,
+    memory::Redirects,
     offload::{OffloadPlan, Outcome, Pool},
     plan::{self, Bridge, Relink},
     shadow::{Fiber, LoopCounts, Runtime, SLOTS, Target, slot},
@@ -28,7 +29,7 @@ use adv_cpu_core::{
     amd64::{Amd64State, LegacyValue, SimdValue, SparseMemory, Tier0},
     fault_recovery,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 
 mod links;
@@ -104,17 +105,20 @@ fn code_pages(insns: &[Instruction]) -> impl Iterator<Item = u64> {
     })
 }
 
-fn redirect_soft(cache: &mut CodeCache, site: Site) {
-    cache.patch(
-        cache.base() + site.offset,
-        a::b((site.resume - site.offset) as i32),
-    );
+impl Redirects {
+    fn redirect(&mut self, cache: &mut CodeCache, site: Site) {
+        let pc = cache.base() + site.offset;
+        self.originals
+            .entry(pc)
+            .or_insert_with(|| (site.tlb_rip.unwrap(), cache.word(pc)));
+        cache.patch(pc, a::b((site.resume - site.offset) as i32));
+    }
 }
 
 fn append(
     cache: &mut CodeCache,
     chunks: &mut Vec<Chunk>,
-    soft: &FxHashSet<u64>,
+    redirects: &mut Redirects,
     unit: &mut tier1::Unit,
 ) -> Result<usize, usize> {
     let bytes = unit.words.len() * 4;
@@ -161,8 +165,8 @@ fn append(
     chunk.sites.extend(unit.sites.iter().copied().map(|mut s| {
         s.offset += start;
         s.resume += start;
-        if s.tlb_rip.is_some_and(|rip| soft.contains(&rip)) {
-            redirect_soft(cache, s);
+        if s.tlb_rip.is_some_and(|rip| redirects.known.contains(&rip)) {
+            redirects.redirect(cache, s);
         }
         s
     }));
@@ -198,7 +202,7 @@ pub(super) struct Store {
     pages: FxHashMap<u64, (u64, Vec<Origin>)>,
     edges: Edges,
     prefixes: FxHashMap<(u64, u64), usize>,
-    soft: FxHashSet<u64>,
+    redirects: Redirects,
     counters: Vec<u64>,
     free_counters: Vec<usize>,
     ibt: Vec<Target>,
@@ -283,6 +287,7 @@ impl Store {
         self.values.clear();
         self.legacy.clear();
         self.chunks.clear();
+        self.redirects.originals.clear();
         self.warm.reset();
         self.reset_links();
         if let Some(cache) = &mut self.cache {
@@ -304,6 +309,10 @@ impl Store {
         }
         let index = cache.reclaim_index(self.chunks.len());
         let Range { start, end } = cache.chunk_range(index);
+        let base = cache.base();
+        self.redirects
+            .originals
+            .retain(|pc, _| !(start..end).contains(&(*pc - base)));
         let owners = std::mem::take(&mut self.chunks[index].owners);
         self.retire(owners);
         // Bounded prefixes have no owner in their chunk.
@@ -344,7 +353,8 @@ impl Store {
                 false
             });
         }
-        self.soft.clear();
+        self.redirects.known.clear();
+        self.redirects.restored.clear();
         self.retire(stale);
     }
 
@@ -392,7 +402,8 @@ impl Store {
     fn reset_links(&mut self) {
         self.ibt.fill(Target::default());
         self.prefixes.clear();
-        self.soft.clear();
+        self.redirects.known.clear();
+        self.redirects.restored.clear();
         self.reset_fibers();
     }
 
@@ -468,8 +479,13 @@ impl Store {
                 continue;
             };
             let cache = self.cache.as_mut().unwrap();
-            let root = append(cache, &mut self.chunks, &self.soft, &mut result.unit)
-                .expect("reserved optimized body");
+            let root = append(
+                cache,
+                &mut self.chunks,
+                &mut self.redirects,
+                &mut result.unit,
+            )
+            .expect("reserved optimized body");
             self.chunks[(root - cache.base()) / CHUNK]
                 .owners
                 .push((result.rip, entry.born));
@@ -910,7 +926,7 @@ impl Store {
             kernel
         });
         let cache = self.cache.as_mut()?;
-        let root = match append(cache, &mut self.chunks, &self.soft, &mut unit) {
+        let root = match append(cache, &mut self.chunks, &mut self.redirects, &mut unit) {
             Ok(root) => root,
             Err(bytes) => {
                 self.free_counters.extend(reserved);
@@ -1347,6 +1363,7 @@ impl Store {
             self.counters.as_mut_ptr(),
         );
         runtime.counts = &mut self.counts;
+        runtime.redirects = &mut self.redirects;
         let mut chain = Chain {
             runtime,
             entries: &self.entries,
@@ -1383,11 +1400,16 @@ impl Store {
         });
         let runtime = chain.runtime;
         // Patch all recorded sites once the owner has the cache back.
-        if active.soft[0].get().is_some() {
+        if active.soft[0].get().is_some() || !self.redirects.ready.is_empty() {
             let cache = self.cache.as_mut().unwrap();
+            for (pc, rip, word) in self.redirects.ready.drain(..) {
+                self.redirects.known.remove(&rip);
+                self.redirects.restored.insert(rip);
+                cache.patch(pc, word);
+            }
             for &site in active.soft.iter().map_while(|slot| slot.get()) {
-                self.soft.insert(site.tlb_rip.unwrap());
-                redirect_soft(cache, site);
+                self.redirects.known.insert(site.tlb_rip.unwrap());
+                self.redirects.redirect(cache, site);
             }
             cache.sync();
         }

@@ -144,8 +144,7 @@ impl Memory64<'_> {
         self.host.services
     }
 
-    /// Whether every byte of the range can be read or written.
-    pub fn check(&self, at: u64, length: usize, access: Access) -> Result<(), Stop> {
+    fn check_argument(&self, at: u64, length: usize, access: Access) -> Result<(), Stop> {
         if length == 0 {
             return Ok(());
         }
@@ -157,19 +156,23 @@ impl Memory64<'_> {
         if at == 0 || covers_return {
             return Err(Stop::Slow);
         }
+        Ok(())
+    }
+
+    /// Whether every byte of the range can be read or written.
+    pub fn check(&self, at: u64, length: usize, access: Access) -> Result<(), Stop> {
+        self.check_argument(at, length, access)?;
         self.space.check(at, length, access).map_err(|_| Stop::Slow)
     }
 
     pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Stop> {
-        if at == 0 && !bytes.is_empty() {
-            return Err(Stop::Slow);
-        }
+        self.check_argument(at, bytes.len(), Access::Read)?;
         self.space.read(at, bytes).map_err(|_| Stop::Slow)
     }
 
     /// Write every byte or none.
     pub fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Stop> {
-        self.check(at, bytes.len(), Access::Write)?;
+        self.check_argument(at, bytes.len(), Access::Write)?;
         self.space.write(at, bytes).map_err(|_| Stop::Slow)
     }
 

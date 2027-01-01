@@ -17,7 +17,32 @@ use crate::{
     translate::front::amd64::{Instruction, R, addr32, gpr},
 };
 use adv_cpu_core::amd64::{NativeTlb, TLB_BITS};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::mem::offset_of;
+
+/// A fault changes only the instruction that faulted. A later checked
+/// access to ordinary memory can restore that instruction between chains.
+#[derive(Default)]
+pub(super) struct Redirects {
+    pub known: FxHashSet<u64>,
+    /// A second fault after restoration identifies a mixed access. Keep it
+    /// on the sparse path until invalidation to avoid alternating patches.
+    pub restored: FxHashSet<u64>,
+    pub originals: FxHashMap<usize, (u64, u32)>,
+    pub ready: Vec<(usize, u64, u32)>,
+}
+
+impl Redirects {
+    pub fn checked(&mut self, pc: usize, direct: impl FnOnce() -> bool) {
+        if let std::collections::hash_map::Entry::Occupied(entry) = self.originals.entry(pc)
+            && !self.restored.contains(&entry.get().0)
+            && direct()
+        {
+            let (rip, word) = entry.remove();
+            self.ready.push((pc, rip, word));
+        }
+    }
+}
 
 /// The registers that locate an operand. While they keep their values, the
 /// operands with one origin differ only by their displacements.
@@ -811,6 +836,9 @@ impl Lower<'_> {
             if op.write {
                 a.emit(op.word);
             }
+            // The continuation immediately follows the faultable word.
+            a.adr(r(6), done);
+            a.emit(a::str(X, r(6), RUN, offset_of!(Runtime, access_end) as u32));
             imm(
                 a,
                 r(6),
@@ -971,6 +999,13 @@ unsafe extern "C" fn checked(run: *mut Runtime, addr: u64, op: usize) -> u64 {
         return 0;
     }
     memory.fill_tlb(addr);
+    // SAFETY: only a serial chain lends the owner's redirect table.
+    // The code itself stays immutable until that chain returns.
+    if let Some(redirects) = unsafe { run.redirects.as_mut() } {
+        redirects.checked(run.access_end - 4, || {
+            memory.directly_accessible(addr, op & 31, op & 32 != 0)
+        });
+    }
     if memory.code_generation() == generation {
         1
     } else {
