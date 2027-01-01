@@ -75,9 +75,18 @@ impl Compiler64 {
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
+                        let plan = OffloadPlan::classify(&job.insns);
+                        let mut window = job.window;
+                        if let Some(view) = &mut window
+                            && plan.is_some()
+                        {
+                            // Split workers have no fault recovery. A stream entering
+                            // sparse pages needs its own check before the first access.
+                            view.guard_end = view.width;
+                        }
                         let unit = tier1::compile(
                             &job.insns,
-                            job.window,
+                            window,
                             job.features,
                             true,
                             job.counter,
@@ -94,7 +103,7 @@ impl Compiler64 {
                             } else {
                                 None
                             },
-                            plan: OffloadPlan::classify(&job.insns),
+                            plan,
                             ssa: ssa::Compiled::new(
                                 &job.insns,
                                 job.pointer,

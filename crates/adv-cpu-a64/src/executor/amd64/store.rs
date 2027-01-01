@@ -283,7 +283,7 @@ pub(super) struct Store {
     prefixes: FxHashMap<(u64, u64), usize>,
     incoming: FxHashMap<u64, Vec<Patch>>,
     soft: FxHashSet<u64>,
-    counters: Vec<u32>,
+    counters: Vec<u64>,
     free_counters: Vec<usize>,
     ibt: Vec<Target>,
     fibers: Vec<Fiber>,
@@ -328,7 +328,7 @@ unsafe extern "C" fn cached_loop(
     counts.ssa_runs += 1;
     counts.ssa_iterations += iterations;
     let hits = unsafe { &mut *run.counters.add(entry.counter) };
-    *hits = hits.saturating_add(iterations as u32);
+    *hits += iterations;
     fuel - charged
 }
 
@@ -465,7 +465,7 @@ impl Store {
                 let native = self.counters[entry.counter];
                 if native != 0 {
                     let hits = counts.entry(rip).or_default();
-                    *hits = hits.saturating_add(native);
+                    *hits = hits.saturating_add(u32::try_from(native).unwrap_or(u32::MAX));
                 }
             }
         }
@@ -871,7 +871,7 @@ impl Store {
             return;
         };
         if let Promotion::Discover = entry.promotion {
-            let hot = u32::from(tier2::HOT);
+            let hot = u64::from(tier2::HOT);
             if self.counters[entry.counter] < hot || self.identity.1 != memory.code_generation() {
                 return;
             }
@@ -1013,7 +1013,7 @@ impl Store {
                     self.offloaded_loop_runs += 1;
                     self.offloaded_iterations += n;
                     self.charged += n * count;
-                    self.counters[counter] = self.counters[counter].saturating_add(n as u32);
+                    self.counters[counter] += n;
                 }
                 Outcome::Replay(round) => {
                     // A non-AFP value exit is possible only when no input
@@ -1038,8 +1038,7 @@ impl Store {
         {
             self.counts.kernel_runs += 1;
             self.counts.kernel_iterations += iterations;
-            self.counters[counter] =
-                self.counters[counter].saturating_add(iterations.min(u32::MAX as u64) as u32);
+            self.counters[counter] += iterations;
             // Compiled code finishes scratch state and flags in this slice.
             let used = iterations * entry.count;
             self.charged += used;
@@ -1055,8 +1054,7 @@ impl Store {
             match strip.run(region.root, memory, state, fuel) {
                 Ok(iterations) => {
                     self.charged += iterations * strip.count;
-                    self.counters[counter] = self.counters[counter]
-                        .saturating_add(iterations.min(u32::MAX as u64) as u32);
+                    self.counters[counter] += iterations;
                     return Run::Complete;
                 }
                 Err(refusal) => refused = refusal == Refusal::Lease,
@@ -1116,8 +1114,7 @@ impl Store {
                     self.counts.ssa_runs += 1;
                     self.counts.ssa_iterations += slice.iterations;
                     self.charged += slice.charged;
-                    self.counters[counter] =
-                        self.counters[counter].saturating_add(slice.iterations as u32);
+                    self.counters[counter] += slice.iterations;
                     #[cfg(test)]
                     {
                         self.faults += slice.faults;
@@ -1163,7 +1160,7 @@ impl Store {
         // A chain can start below a loop and take a backedge before
         // returning to the owner. The head's counter covers that arrival.
         if matches!(entry.promotion, Promotion::Discover)
-            && self.counters[entry.counter] >= u32::from(tier2::HOT)
+            && self.counters[entry.counter] >= u64::from(tier2::HOT)
         {
             self.promote(memory, state);
             entry = &self.entries[&rip];

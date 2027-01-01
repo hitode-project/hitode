@@ -2,6 +2,7 @@
 //! Pass two places guards, guest operations, then cold edges and landing pads.
 use super::{
     abi::{self, EA, FUEL, NEXT, RSP, RUN, imm, r},
+    address,
     fault::Site,
     flags,
     lower::{Lower, Window},
@@ -126,6 +127,20 @@ impl Proof {
         proof
     }
 
+    /// Include an address relative to the entry RSP in the stack guard. Tier 1
+    /// only widens a guard that already checks a range.
+    pub fn cover(&mut self, at: i64, optimize: bool) -> bool {
+        match &mut self.range {
+            Some((lo, hi)) if optimize || *hi - *lo >= 8 => {
+                *lo = at.min(*lo);
+                *hi = at.max(*hi);
+            }
+            range @ None if optimize => *range = Some((at, at)),
+            _ => return false,
+        }
+        true
+    }
+
     fn check(&self, l: &mut Lower<'_>) {
         let (Some(w), Some((min, max))) = (l.window, self.range) else {
             return;
@@ -163,6 +178,7 @@ impl Proof {
     }
 }
 
+/// Whether each instruction is the target of a branch in the unit.
 struct Edge {
     offset: usize,
     label: Label,
@@ -170,6 +186,34 @@ struct Edge {
     call: bool,
 }
 const REMAINING: u32 = offset_of!(shadow::Runtime, remaining) as u32;
+
+/// x4 holds the owner's counter table. Keep the same width as fuel and
+/// saturate only when exporting the code index. Clobbers x2 and x6.
+pub(super) fn increment(a: &mut Asm, counter: usize, delta: Option<a::Reg>) {
+    let bytes = counter as u64 * 8;
+    // The scaled load/store displacement covers the low 15 bits.
+    let high = bytes & !0x7fff;
+    let base = if high == 0 {
+        r(4)
+    } else {
+        if high >= 1 << 24 {
+            imm(a, r(2), high);
+            a.emit(a::add(X, r(2), r(4), r(2), Lsl, 0));
+        } else {
+            a.emit(a::add_imm(X, r(2), r(4), (high >> 12) as u32, true));
+        }
+        r(2)
+    };
+    let offset = (bytes & 0x7fff) as u32;
+    a.emit_all(&[
+        a::ldr(X, r(6), base, offset),
+        match delta {
+            Some(n) => a::add(X, r(6), r(6), n, Lsl, 0),
+            None => a::add_imm(X, r(6), r(6), 1, false),
+        },
+        a::str(X, r(6), base, offset),
+    ]);
+}
 
 /// Add the iterations since the last count to the slot of this entry. A
 /// worker has no counters, because its owner knows the whole split.
@@ -184,15 +228,7 @@ fn count_iterations(a: &mut Asm, count: u32, counter: usize) {
         a::udiv(X, r(3), r(3), r(2)),
     ]);
     a.cbz(X, false, r(4), done);
-    imm(a, r(2), counter as u64 * 4);
-    a.emit_all(&[
-        a::add(X, r(4), r(4), r(2), Lsl, 0),
-        a::ldr(W, r(2), r(4), 0),
-        a::adds(W, r(2), r(2), r(3), Lsl, 0),
-        a::mvn(W, r(3), a::Reg::ZR),
-        a::csel(W, r(2), r(3), r(2), Cond::Hs),
-        a::str(W, r(2), r(4), 0),
-    ]);
+    increment(a, counter, Some(r(3)));
     a.bind(done);
 }
 
@@ -256,10 +292,8 @@ fn emit_site(
     checked: bool,
     calls: Option<&shadow::CallLoop>,
 ) -> Result<Unit, Asm> {
-    let mut proof = Proof::new(
-        insns,
-        window.is_some() && !checked && tier2::balanced_joins(insns),
-    );
+    let provable = window.is_some() && !checked && tier2::balanced_joins(insns);
+    let mut proof = Proof::new(insns, provable);
     let exit = a.label();
     let end = a.label();
     let indirect = a.label();
@@ -284,6 +318,7 @@ fn emit_site(
         fp_bounds: false,
         fp_discards: vec![],
         stack_offset: None,
+        place: Default::default(),
         want: flags::ALL,
         keep: None,
         zero_upper: 0,
@@ -311,7 +346,13 @@ fn emit_site(
         l.a.emit(a::subs_imm(X, FUEL, FUEL, count, false));
         l.a.b_cond(Cond::Lo, refund);
     }
+    let guards = provable
+        .then(|| address::prove(&l, insns, &writes, optimize, &mut proof))
+        .flatten();
     proof.check(&mut l);
+    if let Some(guards) = guards {
+        guards.emit(&mut l);
+    }
     let written = writes.iter().fold(0, |all, w| all | w);
     let pairs = optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, checked, written));
     if insns.iter().any(super::fp::needs_control) {
@@ -333,22 +374,7 @@ fn emit_site(
             abi::RUN,
             offset_of!(shadow::Runtime, counters) as u32,
         ));
-        // Use the scaled load/store displacement for the low 14 bits.
-        let bytes = counter as u64 * 4;
-        let high = bytes & !0x3fff;
-        if high >= 1 << 24 {
-            imm(&mut l.a, r(5), high);
-            l.a.emit(a::add(X, r(4), r(4), r(5), Lsl, 0));
-        } else if high != 0 {
-            l.a.emit(a::add_imm(X, r(4), r(4), (high >> 12) as u32, true));
-        }
-        let offset = (bytes & 0x3fff) as u32;
-        l.a.emit_all(&[
-            a::ldr(W, r(5), r(4), offset),
-            a::adds_imm(W, r(6), r(5), 1, false),
-            a::csel(W, r(5), r(5), r(6), Cond::Hs),
-            a::str(W, r(5), r(4), offset),
-        ]);
+        increment(&mut l.a, counter, None);
     }
     let mut edges = Vec::new();
     let mut stops: Vec<(_, _, _, &[flags::Owed])> = Vec::new();
@@ -358,6 +384,8 @@ fn emit_site(
     let labels: Vec<_> = insns.iter().map(|_| l.a.label()).collect();
     #[cfg(test)]
     let mut offsets = Vec::new();
+    // The instruction whose own operand x6 describes, if any.
+    let mut lead = None;
     let mut skip = false;
     for (n, i) in insns.iter().enumerate() {
         #[cfg(test)]
@@ -382,6 +410,10 @@ fn emit_site(
         }
         let sites = l.sites.len();
         let accesses = l.accesses.len();
+        if let Some(access) = l.accesses.last_mut() {
+            access.follow =
+                lead.and_then(|from| address::distance(insns, &writes, &plan.joins, from, n));
+        }
         let dynamic = matches!(i.mnemonic(), M::Call | M::Jmp) && i.op0_kind() != K::NearBranch64;
         if dynamic {
             l.elide = false;
@@ -498,7 +530,7 @@ fn emit_site(
                 l.a.emit(a::sub_imm(X, RSP, RSP, bytes, false));
                 if call {
                     let continuation = l.a.label();
-                    shadow::push(&mut l.a, continuation);
+                    shadow::push(&mut l.a, continuation, i.next_ip());
                     if dynamic {
                         l.a.b(indirect)
                     } else {
@@ -514,15 +546,7 @@ fn emit_site(
                     l.memory(NEXT, bytes, false, l.elide);
                 }
                 if i.mnemonic() == M::Ret {
-                    l.a.emit_all(&[
-                        a::sbfx(X, r(0), NEXT, 0, 48),
-                        a::eor(X, r(0), NEXT, r(0), Lsl, 0),
-                    ]);
-                    l.a.cbz(X, true, r(0), l.slow);
-                    l.a.emit(a::mov(X, r(1), RSP));
-                    imm(&mut l.a, r(0), 8 + i.immediate16() as u64);
-                    l.a.emit(a::add(X, RSP, RSP, r(0), Lsl, 0));
-                    shadow::pop(&mut l.a, indirect);
+                    shadow::pop(&mut l.a, i.immediate16(), indirect, l.slow);
                 } else if matches!(i.mnemonic(), M::Popf | M::Popfq) {
                     let mask = adv_cpu_core::amd64::apply_popf(0, u64::MAX, bytes as usize);
                     imm(&mut l.a, r(0), mask);
@@ -636,6 +660,12 @@ fn emit_site(
             if access.next.is_some() {
                 access.owed.clone_from(&demand.after);
             }
+        }
+        if !l.accesses[accesses..]
+            .iter()
+            .all(super::memory::Access::passed)
+        {
+            lead = (!skip).then_some(n);
         }
         recoveries.extend((sites..l.sites.len()).map(|_| l.slow));
     }

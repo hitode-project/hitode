@@ -797,7 +797,7 @@ fn lookup_loops_check_each_table_once_per_slice() {
         let window = Some(super::lower::Window {
             base: 0,
             width: 1 << 33,
-            guard_end: 1 << 34,
+            guard_end: (1 << 33) + (128 << 10),
         });
         let ordinary = super::tier1::compile(&insns, window, features, true, 0, false);
         let before = &ordinary.words[ordinary.offsets[0]..*ordinary.offsets.last().unwrap()];
@@ -813,7 +813,19 @@ fn lookup_loops_check_each_table_once_per_slice() {
                 .count()
         };
         let remaining = usize::from(!tail.is_empty());
-        assert_eq!(checks(before), 7 + remaining);
+        // The input and output streams and both byte-indexed tables are in
+        // bounds from the entry. The store still tests its alignment.
+        let guards = super::address_tests::guards(before, 1 << 33);
+        let expected = super::address_tests::Guards {
+            aperture: remaining,
+            alignment: 1,
+            inherited: 0,
+        };
+        assert_eq!(guards, expected);
+        // The moves cost no more than their address and host access. What
+        // the additions cost besides depends on who reads their flags.
+        let words = |n: usize| ordinary.offsets[n + 1] - ordinary.offsets[n];
+        assert_eq!([0, 1, 2, 4, 6].map(words), [3, 2, 3, 3, 5]);
         assert_eq!(checks(after), remaining);
         assert_eq!(form.sites.len(), remaining);
         assert!(after.len() < before.len());

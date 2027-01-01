@@ -75,3 +75,21 @@ fn linked_entry_refunds_short_fuel_and_a_refused_stack_guard() {
         [(GuestVa(4096), 2), (GuestVa(4098), 2)]
     );
 }
+
+// spec: A64-AMD64-1
+#[test]
+fn linked_entry_counts_past_the_code_index_limit() {
+    let mut memory = SparseMemory::new(1);
+    memory.map_zeroed(4096, 4096, Prot::RWX.into()).unwrap();
+    memory.write(4096, &[0xeb, 0xfe]).unwrap(); // jmp self
+    let mut e = super::super::Amd64Executor::new(memory);
+    e.state.rip = 4096;
+    assert_eq!(e.dispatch(1), None);
+    let slot = e.code.native.entries[&4096].counter;
+    e.code.native.counters[slot] = u64::from(u32::MAX) - 1;
+    for _ in 0..3 {
+        assert_eq!(e.dispatch(1), None);
+    }
+    assert_eq!(e.code.native.counters[slot], u64::from(u32::MAX) + 2);
+    assert_eq!(e.observed_entries(), [(GuestVa(4096), u32::MAX)]);
+}

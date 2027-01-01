@@ -104,7 +104,7 @@ impl Lower<'_> {
             if i.op0_kind() == K::Memory {
                 let bytes = if op == M::Movd { 4 } else { 8 };
                 self.a.emit(a::ldur(size, r(1), REGS, from));
-                self.address(i);
+                self.operand(i);
                 self.memory(r(1), bytes, true, self.proven(i, bytes));
                 let access = self.accesses.last_mut().unwrap();
                 access.next = Some(i.next_ip());

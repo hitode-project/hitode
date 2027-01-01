@@ -516,7 +516,7 @@ unsafe extern "C" fn enter(
     counts.kernel_iterations += n;
     // SAFETY: the owner freezes the table until native code has returned.
     let hits = unsafe { &mut *run.counters.add(kernel.counter) };
-    *hits = hits.saturating_add(n.min(u32::MAX as u64) as u32);
+    *hits += n;
     fuel - n * kernel.count
 }
 

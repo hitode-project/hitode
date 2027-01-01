@@ -731,6 +731,53 @@ fn direct_calls_return_only_through_the_matching_fiber_and_slot() {
     }
 }
 
+// spec: A64-AMD64-1
+#[test]
+fn ret_cleanup_commits_once_with_or_without_a_complete_fiber_slot() {
+    for size in [7, 8] {
+        for cleanup in [0u16, 4088, 4095, u16::MAX] {
+            let [lo, hi] = cleanup.to_le_bytes();
+            let mut e = executor(&[0xe8, 1, 0, 0, 0, 0xcc, 0xc2, lo, hi]);
+            e.set_stack_bounds(SP - 8..SP - 8 + size);
+            assert_eq!(e.dispatch(1), None);
+            assert_eq!(e.code.native.depth(), usize::from(size == 8));
+            assert_eq!(e.dispatch(1), None);
+            assert_eq!(
+                (e.state.rip, e.state.regs[4]),
+                (G + 5, SP + u64::from(cleanup))
+            );
+            assert_eq!(e.code.native.depth(), 0);
+        }
+    }
+}
+
+// spec: A64-AMD64-1
+#[test]
+fn a_call_at_the_canonical_boundary_cannot_predict_a_faulting_return() {
+    let mut e = executor(&[]);
+    let hole = 1 << 47;
+    e.memory
+        .map_zeroed(hole - 4096, 4096, Prot::RWX.into())
+        .unwrap();
+    e.memory.write(hole - 16, &[0xc3]).unwrap();
+    e.memory
+        .write(hole - 5, &[0xe8, 0xf0, 0xff, 0xff, 0xff])
+        .unwrap();
+    e.state.rip = hole - 5;
+    assert_eq!(e.dispatch(1), None);
+    assert_eq!(e.code.native.depth(), 0);
+    assert_eq!(e.state.rip, hole - 16);
+    assert_eq!(
+        e.dispatch(1),
+        Some(Exit64::Fault(Fault64 {
+            rip: GuestVa(hole - 16),
+            kind: FaultKind64::GeneralProtection,
+        }))
+    );
+    assert_eq!(e.state.regs[4], SP - 8);
+    assert_eq!(e.fault_address(), Some(GuestVa(hole)));
+}
+
 // spec: A64-MEM-5, A64-MEM-7, A64-AMD64-2
 #[test]
 fn negative_segment_and_stack_displacements_cannot_enter_the_alias() {
@@ -788,6 +835,33 @@ fn crossing_stores_check_the_second_page_before_committing() {
             e.memory.read(SP - 3, &mut bytes).unwrap();
             assert_eq!(bytes, [0; 3]);
         }
+    }
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2
+#[test]
+fn sparse_simd_checks_alignment_before_access() {
+    for op in [0x28, 0x29] {
+        let mut memory = SparseMemory::new(2);
+        memory.map_zeroed(G, 4096, Prot::RWX.into()).unwrap();
+        memory.map_zeroed(DATA, 4096, Prot::RW.into()).unwrap();
+        memory.write(G, &[0x0f, op, 0]).unwrap(); // movaps load or store
+        let mut e = Amd64Executor::new(memory);
+        e.state.rip = G;
+        e.state.regs[0] = DATA + 1;
+        e.state.xmm[0] = [0xff; 16];
+        let before = e.state.clone();
+        assert_eq!(
+            e.dispatch(1),
+            Some(Exit64::Fault(Fault64 {
+                rip: GuestVa(G),
+                kind: FaultKind64::GeneralProtection,
+            }))
+        );
+        assert_eq!(e.state, before);
+        let mut bytes = [0; 16];
+        e.memory.read(DATA + 1, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 16]);
     }
 }
 
@@ -1662,7 +1736,7 @@ fn emitted_hot_path_costs() {
             );
             let body = |n: usize| &unit.words[unit.offsets[n]..unit.offsets[n + 1]];
             assert_eq!(body(0), [a::add_imm(W, pinned(0), pinned(0), 1, false)]);
-            assert_eq!(body(1), [a::cmp_imm(W, pinned(1), 3, false)]);
+            assert_eq!(body(1), [a::subs_imm(W, r(6), pinned(1), 3, false)]);
             assert_eq!(body(2).len(), 1);
             assert_eq!(body(2)[0] & 0xff00_001f, a::b_cond(Cond::Lt, 0));
             assert_eq!(body(5), [a::ldr(X, pinned(3), STACK, 8)]);
@@ -2155,6 +2229,31 @@ fn shared_site_can_later_offload_a_private_stream() {
     e.memory.read(OUTPUT, &mut bytes).unwrap();
     assert_eq!(bytes, [0x5a; 4096]);
     assert_eq!(shared.load_u8(0), 0x5a);
+}
+
+// spec: A64-AMD64-2, A64-AMD64-5
+#[test]
+fn split_adjacent_reads_can_straddle_the_aperture() {
+    let code = [
+        0x8b, 0x06, // mov eax,[rsi]
+        0x03, 0x46, 4, // add eax,[rsi+4]
+        0x89, 0x07, // mov [rdi],eax
+        0x48, 0x83, 0xc6, 4, 0x48, 0x83, 0xc7, 4, // advance both streams
+        0x48, 0xff, 0xc9, 0x75, 0xec, 0xcc, // dec rcx; jne head; int3
+    ];
+    let mut e = stream_executor(&code, 1 << 17, 80);
+    let initial = e.state.clone();
+    promote(&mut e, 7);
+    e.state = initial;
+    // Only the last read of the second stream needs the sparse page.
+    e.memory
+        .write(DATA + 4 * MAP_LEN - 4, &[2, 0, 0, 0, 3, 0, 0, 0])
+        .unwrap();
+    assert_eq!(e.dispatch(7 * MAP_LEN), None);
+    assert_eq!(e.offloaded_iterations(), MAP_LEN);
+    let mut bytes = [0; 4];
+    e.memory.read(OUTPUT + 4 * MAP_LEN - 4, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), 5);
 }
 
 // spec: A64-AMD64-5

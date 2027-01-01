@@ -1,6 +1,8 @@
 //! Sparse AMD64 guest pages with an optional bounded native aperture.
 //! The guest page table owns permissions even on hosts with larger pages.
 use crate::shared_memory::SharedAllocation;
+#[cfg(unix)]
+use crate::virtual_memory::WINDOW_GUARD;
 use adv_sync::shared::SharedReadView;
 use rustc_hash::FxHashSet;
 use std::rc::Rc;
@@ -95,7 +97,7 @@ pub struct DirectLease {
 }
 
 /// `[guest, guest + width)` translates to the direct view by subtraction.
-/// The inaccessible host granule after the view is never part of a chunk.
+/// The inaccessible guard after the view is never part of a chunk.
 /// Each committed chunk owns a separate checked RW alias.
 #[cfg(unix)]
 pub struct NativeAperture {
@@ -112,14 +114,17 @@ pub struct NativeAperture {
 #[cfg(unix)]
 impl NativeAperture {
     fn reserve(guest: GuestVa, width: usize) -> Result<Self, MemoryError> {
-        let guard =
+        let host_page =
             crate::virtual_memory::host_page_size().map_err(|_| MemoryError::HostMapping)?;
-        if !width.is_power_of_two() || width < guard || !guest.0.is_multiple_of(guard as u64) {
+        if !width.is_power_of_two()
+            || width < host_page
+            || !guest.0.is_multiple_of(host_page as u64)
+        {
             return Err(MemoryError::InvalidPageRange);
         }
         last_address(guest.0, width as u64)?;
         let len = width
-            .checked_add(guard)
+            .checked_add(WINDOW_GUARD)
             .filter(|size| *size <= isize::MAX as usize)
             .ok_or(MemoryError::AddressOverflow)?;
         // SAFETY: a fresh, inaccessible reservation. Only chunk ranges are replaced.
@@ -145,7 +150,7 @@ impl NativeAperture {
             guest,
             width,
             host,
-            host_page: guard,
+            host_page,
             chunks: BTreeMap::new(),
             generation: 0,
             #[cfg(test)]
@@ -159,9 +164,9 @@ impl NativeAperture {
     pub fn width(&self) -> usize {
         self.width
     }
-    /// Byte offsets of the permanently inaccessible trailing host page.
+    /// Byte offsets available for bounded overrun into the inaccessible guard.
     pub fn guard_offsets(&self) -> Range<usize> {
-        self.width..self.width + self.host_page
+        self.width..self.width + WINDOW_GUARD
     }
 
     fn host_base(&self) -> usize {
@@ -302,7 +307,7 @@ impl Drop for NativeAperture {
         self.chunks.clear();
         // SAFETY: all placed views have returned their ranges.
         unsafe {
-            libc::munmap(self.host.as_ptr().cast(), self.width + self.host_page);
+            libc::munmap(self.host.as_ptr().cast(), self.guard_offsets().end);
         }
     }
 }
@@ -2545,7 +2550,7 @@ mod tests {
             assert!(window.chunks.is_empty());
             let base = window.host_base();
             let guard = window.guard_offsets();
-            assert_eq!(guard, width..width + host);
+            assert_eq!(guard, width..width + WINDOW_GUARD);
             m.map_zeroed(g, host as u64, RW).unwrap();
             m.map_zeroed(end - PAGE, 2 * PAGE, RW).unwrap();
             m.map_zeroed(!PAGE_MASK, PAGE, RW).unwrap();

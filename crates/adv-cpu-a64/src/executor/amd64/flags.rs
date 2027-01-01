@@ -7,7 +7,7 @@
 //! not survive until the stop wait in a scratch vector register.
 //! Undefined bits are preserved by the reference CPU, so never kill them.
 use super::{
-    abi::{self, FUEL, KEPT, RUN, imm, r},
+    abi::{self, FUEL, KEPT, RUN, r},
     lower::Lower,
     shadow::Runtime,
 };
@@ -33,6 +33,24 @@ pub(super) fn immediate(value: u64) -> Option<(u32, bool)> {
         Some(((value >> 12) as u32, true))
     } else {
         None
+    }
+}
+
+pub(super) fn alu_immediate(i: &Instruction) -> Option<(u32, bool)> {
+    match i.mnemonic() {
+        M::Inc | M::Dec => Some((1, false)),
+        M::Add | M::Sub | M::Cmp if !matches!(i.op1_kind(), K::Register | K::Memory) => {
+            immediate(i.immediate(1))
+        }
+        _ => None,
+    }
+}
+
+fn zero_test(i: &Instruction) -> bool {
+    match i.mnemonic() {
+        M::Test => i.op1_register() == i.op0_register(),
+        M::Cmp => alu_immediate(i) == Some((0, false)),
+        _ => false,
     }
 }
 
@@ -69,6 +87,8 @@ pub(super) struct Demand {
 }
 
 pub(super) struct Plan {
+    /// A forward branch can bypass the preceding instructions.
+    pub joins: Vec<bool>,
     pub ops: Vec<Demand>,
     /// Owed on the edge behind the last instruction.
     pub end: Vec<Owed>,
@@ -331,7 +351,11 @@ pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> 
             break end;
         }
     };
-    Plan { ops: a.ops, end }
+    Plan {
+        joins: a.joins,
+        ops: a.ops,
+        end,
+    }
 }
 
 impl Analysis<'_> {
@@ -551,14 +575,7 @@ impl Analysis<'_> {
                         && self.insns[n].is_jcc_short_or_near()
                         && i.op0_kind() == K::Register
                         && width(i) >= 32
-                        && match i.mnemonic() {
-                            M::Cmp => {
-                                !matches!(i.op1_kind(), K::Register | K::Memory)
-                                    && i.immediate(1) == 0
-                            }
-                            M::Test => i.op1_register() == i.op0_register(),
-                            _ => true,
-                        };
+                        && (!matches!(i.mnemonic(), M::Cmp | M::Test) || zero_test(i));
                 let rest = bits & owed & !settle;
                 if rest != 0 {
                     pending.push(self.pending(from, rest));
@@ -617,21 +634,18 @@ impl Lower<'_> {
             .emit(a::fmov_to_v(X, a::VReg::new(KEPT.start + slot), from));
     }
 
-    /// Keep x0 and x1 of an arithmetic instruction, or the result in x2.
-    pub fn keep(&mut self, op: M, immediate: bool) {
-        let Some(slot) = self.keep.take() else {
-            return;
-        };
-        match op {
-            M::Add | M::Sub | M::Cmp => {
-                self.hold(slot, r(0));
-                if !immediate {
-                    self.hold(slot + 1, r(1));
-                }
+    pub fn keep_result(&mut self, z: Reg) {
+        if let Some(slot) = self.keep.take() {
+            self.hold(slot, z);
+        }
+    }
+
+    pub fn keep_inputs(&mut self, i: &Instruction, x: Reg, y: Reg) {
+        if let Some(slot) = self.keep.take() {
+            self.hold(slot, x);
+            if kept(i) == 2 {
+                self.hold(slot + 1, y);
             }
-            M::Inc | M::Dec => self.hold(slot, r(0)),
-            M::Neg => self.hold(slot, r(1)),
-            _ => self.hold(slot, r(2)),
         }
     }
 
@@ -641,48 +655,18 @@ impl Lower<'_> {
         let op = i.mnemonic();
         let size = if width(i) == 64 { X } else { W };
         let compare = matches!(op, M::Cmp | M::Test);
-        let memory = i.op_kinds().any(|k| k == K::Memory);
-        let constant =
-            matches!(op, M::Inc | M::Dec) || !matches!(i.op1_kind(), K::Register | K::Memory);
-        let value = match op {
-            M::Inc | M::Dec => Some(1),
-            _ if constant => Some(i.immediate(1)),
-            _ => None,
-        };
+        let short = alu_immediate(i);
         let arithmetic = matches!(op, M::Add | M::Sub | M::Cmp | M::Inc | M::Dec);
-        let short = value.filter(|_| arithmetic).and_then(immediate);
-        let (x, y);
-        if compare && (memory || width(i) < 32) {
-            // Observers right behind the branch use these two registers.
-            if short.is_none() {
-                self.source(i, 1, r(1));
-            }
-            self.source(i, 0, r(0));
-            (x, y) = (r(0), r(1));
-        } else {
-            x = abi::pinned(gpr(i.op0_register()).index);
-            if compare && !set && self.keep.is_none() {
-                return;
-            }
-            y = if short.is_some() {
-                r(1)
-            } else if i.op1_kind() == K::Register {
-                abi::pinned(gpr(i.op1_register()).index)
-            } else {
-                self.source(i, 1, r(1));
-                r(1)
-            };
+        if compare && !set && self.keep.is_none() && !i.op_kinds().any(|k| k == K::Memory) {
+            return;
         }
-        let z = if compare { Reg::ZR } else { x };
-        let slot = self.keep.take();
-        if let Some(slot) = slot.filter(|_| arithmetic) {
-            self.hold(slot, x);
-            if !constant {
-                self.hold(slot + 1, y);
-            }
-        }
+        let x = self.alu_input(i, 0, true);
+        // A fused select can use x2. Keep the comparison result in x6
+        // until its immediate observers have read it and NZCV.
+        let z = if compare { r(6) } else { x };
         let sub = matches!(op, M::Sub | M::Dec | M::Cmp);
         if let Some((v, shift)) = short {
+            self.keep_inputs(i, x, r(1));
             let f = match (sub, set) {
                 (true, true) => a::subs_imm,
                 (false, true) => a::adds_imm,
@@ -694,30 +678,52 @@ impl Lower<'_> {
             }
             return;
         }
-        let z = if op == M::Test && slot.is_some() {
-            r(2)
+        let mask = if !arithmetic && !matches!(i.op1_kind(), K::Register | K::Memory) {
+            let value = i.immediate(1);
+            let mask = if size == W {
+                value as u32 as u64
+            } else {
+                value
+            };
+            a::bitmask(size, mask).map(|_| mask)
         } else {
-            z
+            None
         };
-        let f = match op {
-            M::And | M::Test if set => a::ands,
-            M::And | M::Test => a::and,
-            M::Or => a::orr,
-            M::Xor => a::eor,
-            _ if sub && set => a::subs,
-            _ if sub => a::sub,
-            _ if set => a::adds,
-            _ => a::add,
-        };
-        if !compare || set || op == M::Test && slot.is_some() {
-            self.a.emit(f(size, z, x, y, Lsl, 0));
+        if let Some(mask) = mask {
+            let emit = match op {
+                M::And | M::Test if set => a::ands_imm,
+                M::And | M::Test => a::and_imm,
+                M::Or => a::orr_imm,
+                _ => a::eor_imm,
+            };
+            self.a.emit(emit(size, z, x, mask));
+        } else {
+            let y = if op == M::Test && i.op0_kind() == K::Register && zero_test(i) {
+                x
+            } else {
+                self.alu_input(i, 1, true)
+            };
+            if arithmetic {
+                self.keep_inputs(i, x, y);
+            }
+            let f = match op {
+                M::And | M::Test if set => a::ands,
+                M::And | M::Test => a::and,
+                M::Or => a::orr,
+                M::Xor => a::eor,
+                _ if sub && set => a::subs,
+                _ if sub => a::sub,
+                _ if set => a::adds,
+                _ => a::add,
+            };
+            if !compare || set || op == M::Test && self.keep.is_some() {
+                self.a.emit(f(size, z, x, y, Lsl, 0));
+            }
         }
         if set && matches!(op, M::Or | M::Xor) {
             self.a.emit(a::ands(size, Reg::ZR, z, z, Lsl, 0));
         }
-        if let Some(slot) = slot.filter(|_| !arithmetic) {
-            self.hold(slot, z);
-        }
+        self.keep_result(z);
     }
 
     /// Compute what a cold observer needs. Nothing but FLAGS and scratch
@@ -759,34 +765,27 @@ impl Lower<'_> {
         let size = if bits_wide == 64 { X } else { W };
         self.want = bits;
         self.keep = None;
-        let constant = i.op_count() > 1 && !matches!(i.op1_kind(), K::Register | K::Memory);
         let slot = slot.map(|s| a::VReg::new(KEPT.start + s));
-        let op = match op {
-            M::Cmp => {
-                if let Some(v) = slot {
-                    self.a.emit(a::fmov_from_v(X, r(0), v));
-                } else if i.op0_kind() == K::Register {
-                    self.read(gpr(i.op0_register()), r(0));
-                } else {
-                    assert!(fresh);
-                }
-                M::Cmp
-            }
-            M::Test if slot.is_none() => {
-                if i.op0_kind() == K::Register {
-                    self.read(gpr(i.op0_register()), r(0));
-                } else {
-                    assert!(fresh);
-                }
-                M::Test
-            }
+        let short = alu_immediate(i);
+        if slot.is_none() && i.op0_kind() == K::Register && bits_wide >= 32 && zero_test(i) {
+            // A direct zero branch needs neither a result nor NZCV.
+            let z = abi::pinned(gpr(i.op0_register()).index);
+            return self.logic_flags(op, bits_wide, z, false);
+        }
+        if fresh && matches!(op, M::Cmp | M::Test) {
+            let input = |n| Self::alu_register(i, n, true);
+            return self.alu_flags(op, bits_wide, [input(0), input(1), r(6)], short);
+        }
+        let x = match op {
+            M::Cmp | M::Test if slot.is_none() => self.alu_input(i, 0, true),
             M::And | M::Or | M::Xor | M::Test | M::Shl | M::Shr | M::Sar => {
-                match slot {
-                    Some(v) => self.a.emit(a::fmov_from_v(X, r(0), v)),
-                    None => self.read(gpr(i.op0_register()), r(0)),
-                }
-                self.a.emit(a::mov(X, r(1), r(0)));
-                return self.alu(M::Test, bits_wide);
+                let z = if let Some(v) = slot {
+                    self.a.emit(a::fmov_from_v(X, r(0), v));
+                    r(0)
+                } else {
+                    self.alu_input(i, 0, false)
+                };
+                return self.logic_flags(op, bits_wide, z, false);
             }
             M::Neg => {
                 match slot {
@@ -799,46 +798,42 @@ impl Lower<'_> {
                         }
                     }
                 }
-                self.a.emit(a::mov(X, r(0), Reg::ZR));
-                return self.alu(M::Sub, bits_wide);
+                return self.alu_operand(M::Sub, bits_wide, [Reg::ZR, r(1), r(2)], None);
             }
             _ => {
                 if let Some(v) = slot {
                     self.a.emit(a::fmov_from_v(X, r(0), v));
                 }
-                op
+                r(0)
             }
         };
-        if matches!(op, M::Inc | M::Dec) {
-            imm(&mut self.a, r(1), 1);
-        } else if constant {
-            self.source(i, 1, r(1));
-        } else if let Some(v) = slot {
+        let y = if short.is_some() {
+            r(1)
+        } else if let Some(v) = slot.filter(|_| kept(i) == 2) {
             self.a
                 .emit(a::fmov_from_v(X, r(1), a::VReg::new(v.number() as u8 + 1)));
-        } else if i.op1_kind() == K::Register {
-            self.read(gpr(i.op1_register()), r(1));
+            r(1)
         } else {
-            assert!(fresh);
-        }
+            self.alu_input(i, 1, true)
+        };
         if slot.is_none() && matches!(op, M::Add | M::Sub | M::Inc | M::Dec) {
-            if op == M::Sub && !constant && i.op1_register() == i.op0_register() {
-                self.a
-                    .emit_all(&[a::mov(X, r(0), Reg::ZR), a::mov(X, r(1), Reg::ZR)]);
+            if op == M::Sub && i.op1_register() == i.op0_register() {
+                return self.alu_operand(op, bits_wide, [Reg::ZR, Reg::ZR, r(2)], None);
+            }
+            // The result and the operand give the old destination.
+            let add = matches!(op, M::Add | M::Inc);
+            let z = self.alu_input(i, 0, false);
+            if let Some((v, shift)) = short {
+                let undo = if add { a::sub_imm } else { a::add_imm };
+                self.a.emit(undo(size, x, z, v, shift));
             } else {
-                // The result and the operand give the old destination.
-                let undo = if matches!(op, M::Add | M::Inc) {
-                    a::sub
-                } else {
-                    a::add
-                };
-                self.read(gpr(i.op0_register()), r(0));
-                self.a.emit(undo(size, r(0), r(0), r(1), Lsl, 0));
-                if bits_wide < 32 {
-                    self.a.emit(a::ubfx(W, r(0), r(0), 0, bits_wide));
-                }
+                let undo = if add { a::sub } else { a::add };
+                self.a.emit(undo(size, x, z, y, Lsl, 0));
+            }
+            if bits_wide < 32 {
+                self.a.emit(a::ubfx(W, x, x, 0, bits_wide));
             }
         }
-        self.alu(op, bits_wide);
+        self.alu_operand(op, bits_wide, [x, y, r(2)], short);
     }
 }

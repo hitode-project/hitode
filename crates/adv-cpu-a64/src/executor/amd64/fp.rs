@@ -1,7 +1,7 @@
 //! SSE arithmetic accumulates masked exceptions in FPSR. A value exit first
 //! restores the host environment, then executes the predecoded SIMD operation.
 use super::{
-    abi::{EA, FLAGS, PARITY, PTR, RUN, imm, r, xmm},
+    abi::{FLAGS, PARITY, PTR, RUN, imm, r, xmm},
     lower::Lower,
     shadow::Runtime,
 };
@@ -328,24 +328,21 @@ impl Lower<'_> {
 
     pub fn vector_source(&mut self, i: &Instruction, bytes: u32, aligned: bool) -> VReg {
         if i.op1_kind() == K::Memory {
-            self.address(i);
-            if aligned {
-                self.a.emit(a::and_imm(X, r(6), EA, 15));
-                self.a.cbz(X, true, r(6), self.slow);
-            }
-
+            self.operand(i);
             let size = match bytes {
                 2 => a::VMem::H,
                 4 => a::VMem::S,
                 8 => a::VMem::D,
                 _ => a::VMem::Q,
             };
-            self.transfer(
-                a::vldr(size, V1, PTR, 0),
-                bytes,
-                false,
-                self.proven(i, bytes),
-            );
+            let word = a::vldr(size, V1, PTR, 0);
+            let proven = self.proven(i, bytes);
+            if aligned {
+                assert_eq!(bytes, 16);
+                self.transfer_aligned(word, false, proven);
+            } else {
+                self.transfer(word, bytes, false, proven);
+            }
             V1
         } else {
             xmm(i.op1_register().number())
@@ -420,18 +417,14 @@ impl Lower<'_> {
                     | M::Movntdqa
             );
             if i.op0_kind() == K::Memory {
-                self.address(i);
+                self.operand(i);
+                let word = a::str_v(VSize::Q, xmm(i.op1_register().number()), PTR, 0);
+                let proven = self.proven(i, 16);
                 if aligned {
-                    self.a.emit(a::and_imm(X, r(6), EA, 15));
-                    self.a.cbz(X, true, r(6), self.slow);
+                    self.transfer_aligned(word, true, proven);
+                } else {
+                    self.transfer(word, 16, true, proven);
                 }
-
-                self.transfer(
-                    a::str_v(VSize::Q, xmm(i.op1_register().number()), PTR, 0),
-                    16,
-                    true,
-                    self.proven(i, 16),
-                );
                 self.accesses.last_mut().unwrap().next = Some(i.next_ip());
             } else {
                 let src = self.vector_source(i, 16, aligned);

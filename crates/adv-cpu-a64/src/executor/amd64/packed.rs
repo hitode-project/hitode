@@ -244,7 +244,7 @@ fn madd_bytes(a: &mut Asm, d: VReg, s: VReg) {
 impl Lower<'_> {
     fn extract(&mut self, i: &Instruction, s: VReg, log: u32, lane: u32) {
         if i.op0_kind() == K::Memory {
-            self.address(i);
+            self.operand(i);
             self.a.emit(a::vumov(log, r(1), s, lane));
             self.memory(r(1), 1 << log, true, self.proven(i, 1 << log));
             self.accesses.last_mut().unwrap().next = Some(i.next_ip());

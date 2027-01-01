@@ -19,6 +19,8 @@ const EMPTY: ShadowReturn = ShadowReturn {
 };
 pub(super) struct Fiber {
     pub bounds: Range<u64>,
+    /// Exclusive upper bound for the start of an eight-byte return slot.
+    slot_end: u64,
     entries: Box<[ShadowReturn; 129]>,
     top: usize,
 }
@@ -26,6 +28,7 @@ pub(super) struct Fiber {
 impl Fiber {
     pub fn new(bounds: Range<u64>) -> Self {
         Self {
+            slot_end: bounds.end.saturating_sub(7),
             bounds,
             entries: Box::new([EMPTY; 129]),
             top: 0,
@@ -42,14 +45,14 @@ impl Fiber {
         ibt: *const Target,
         tlb: *const adv_cpu_core::amd64::NativeTlb,
         features: adv_cpu_core::HostFeatures,
-        counters: *mut u32,
+        counters: *mut u64,
     ) -> Runtime {
         let base = self.entries.as_mut_ptr();
         Runtime {
             top: base.wrapping_add(self.top),
             limit: base.wrapping_add(self.entries.len() - 1),
             low: self.bounds.start,
-            high: self.bounds.end,
+            slot_end: self.slot_end,
             counters,
             ibt,
             ..Runtime::slice(state, tlb, features)
@@ -66,8 +69,8 @@ pub(super) struct Runtime {
     top: *mut ShadowReturn,
     limit: *const ShadowReturn,
     low: u64,
-    high: u64,
-    pub counters: *mut u32,
+    slot_end: u64,
+    pub counters: *mut u64,
     pub tlb: *const adv_cpu_core::amd64::NativeTlb,
     pub memory: *mut adv_cpu_core::amd64::SparseMemory,
     pub bytes: [u8; 16],
@@ -91,7 +94,7 @@ impl Runtime {
             top: std::ptr::null_mut(),
             limit: std::ptr::null(),
             low: 0,
-            high: 0,
+            slot_end: 0,
             counters: std::ptr::null_mut(),
             tlb,
             memory: std::ptr::null_mut(),
@@ -113,23 +116,21 @@ const TOP: u32 = offset_of!(Runtime, top) as u32;
 const LOW: u32 = offset_of!(Runtime, low) as u32;
 const STRIDE: u32 = size_of::<ShadowReturn>() as u32;
 
-/// x0 holds the return RIP. RSP already names the committed guest slot.
-pub(super) fn push(a: &mut Asm, continuation: Label) {
+/// x0 holds the return RIP. Only record canonical continuations so a
+/// matching RET can use the CALL's proof. The guest slot is already written.
+pub(super) fn push(a: &mut Asm, continuation: Label, rip: u64) {
+    if adv_cpu_core::amd64::check_target(rip).is_err() {
+        return;
+    }
     let skip = a.label();
     a.emit_all(&[
-        a::ldp(X, a::Index::Offset, r(1), r(2), RUN, TOP as i32),
-        a::cmp(X, r(1), r(2), Lsl, 0),
+        a::ldp(X, a::Index::Offset, r(1), r(4), RUN, TOP as i32),
+        a::ldp(X, a::Index::Offset, r(2), r(3), RUN, LOW as i32),
+        a::cmp(X, r(1), r(4), Lsl, 0),
+        a::ccmp(X, RSP, r(2), 0, Cond::Lo),
+        a::ccmp(X, RSP, r(3), 2, Cond::Hs),
     ]);
     a.b_cond(Cond::Hs, skip);
-    a.emit_all(&[
-        a::ldp(X, a::Index::Offset, r(2), r(3), RUN, LOW as i32),
-        a::cmp(X, RSP, r(2), Lsl, 0),
-        a::ccmp(X, r(3), RSP, 0, Cond::Hs),
-    ]);
-    a.b_cond(Cond::Lo, skip);
-    a.emit(a::sub(X, r(3), r(3), RSP, Lsl, 0));
-    a.emit(a::cmp_imm(X, r(3), 8, false));
-    a.b_cond(Cond::Lo, skip);
     a.adr(r(2), continuation);
     a.emit_all(&[
         a::stp(X, a::Index::Pre, r(2), r(0), r(1), STRIDE as i32),
@@ -139,24 +140,37 @@ pub(super) fn push(a: &mut Asm, continuation: Label) {
     a.bind(skip);
 }
 
-/// x5 holds the checked return RIP, x1 the pre-pop RSP.
-pub(super) fn pop(a: &mut Asm, miss: Label) {
+/// NEXT holds the return RIP. Neither stack changes until the target is valid.
+pub(super) fn pop(a: &mut Asm, cleanup: u16, indirect: Label, fault: Label) {
+    let advance = |a: &mut Asm| {
+        let bytes = 8 + u32::from(cleanup);
+        if bytes >= 4096 {
+            a.emit(a::add_imm(X, RSP, RSP, bytes >> 12, true));
+        }
+        if bytes & 4095 != 0 {
+            a.emit(a::add_imm(X, RSP, RSP, bytes & 4095, false));
+        }
+    };
+    let miss = a.label();
     a.emit_all(&[
         a::ldr(X, r(2), RUN, TOP),
-        a::ldp(X, a::Index::Offset, r(3), r(4), r(2), 0),
+        a::ldr(X, r(0), r(2), 16),
+        a::ldp(X, a::Index::Post, r(3), r(4), r(2), -(STRIDE as i32)),
     ]);
     a.cbz(X, false, r(3), miss);
     a.emit_all(&[
-        a::ldr(X, r(0), r(2), 16),
         a::cmp(X, r(4), NEXT, Lsl, 0),
-        a::ccmp(X, r(0), r(1), 0, Cond::Eq),
+        a::ccmp(X, r(0), RSP, 0, Cond::Eq),
     ]);
     a.b_cond(Cond::Ne, miss);
-    a.emit_all(&[
-        a::sub_imm(X, r(2), r(2), STRIDE, false),
-        a::str(X, r(2), RUN, TOP),
-        a::ret(r(3)),
-    ]);
+    advance(a);
+    a.emit_all(&[a::str(X, r(2), RUN, TOP), a::ret(r(3))]);
+    a.bind(miss);
+    a.emit(a::sbfx(X, r(0), NEXT, 0, 48));
+    a.emit(a::cmp(X, NEXT, r(0), Lsl, 0));
+    a.b_cond(Cond::Ne, fault);
+    advance(a);
+    a.b(indirect);
 }
 
 pub(super) const SLOTS: usize = 1 << u16::BITS;
@@ -317,9 +331,9 @@ impl CallLoop {
         l.a.emit_all(&[
             a::ldp(X, a::Index::Offset, r(1), r(2), RUN, LOW as i32),
             a::cmp(X, EA, r(1), Lsl, 0),
-            a::ccmp(X, r(2), RSP, 0, Cond::Hs),
+            a::ccmp(X, EA, r(2), 2, Cond::Hs),
         ]);
-        l.a.b_cond(Cond::Lo, fallback);
+        l.a.b_cond(Cond::Hs, fallback);
         l.aperture(fallback);
         imm(&mut l.a, r(0), call.next_ip());
         l.a.emit(a::add(X, PTR, BASE, EA, Lsl, 0));
@@ -335,19 +349,10 @@ impl CallLoop {
             a::csel(X, NEXT, NEXT, r(1), Cond::Lo),
             a::msub(X, FUEL, NEXT, r(0), FUEL),
             a::sub(size, ctr, ctr, NEXT, Lsl, 0),
-            a::ldr(X, r(1), RUN, offset_of!(Runtime, counters) as u32),
-            a::mvn(W, r(2), a::Reg::ZR),
+            a::ldr(X, r(4), RUN, offset_of!(Runtime, counters) as u32),
         ]);
         for index in self.counters {
-            imm(&mut l.a, r(3), index as u64 * 4);
-            l.a.emit_all(&[
-                a::add(X, r(3), r(1), r(3), Lsl, 0),
-                a::ldr(W, r(4), r(3), 0),
-                a::add(X, r(4), r(4), NEXT, Lsl, 0),
-                a::cmp(X, r(4), r(2), Lsl, 0),
-                a::csel(W, r(4), r(4), r(2), Cond::Lo),
-                a::str(W, r(4), r(3), 0),
-            ]);
+            super::tier1::increment(&mut l.a, index, Some(NEXT));
         }
         let head = l.a.label();
         l.a.bind(head);

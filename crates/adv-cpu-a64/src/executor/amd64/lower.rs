@@ -48,6 +48,8 @@ pub(super) struct Lower<'a> {
     pub fp_bounds: bool,
     pub fp_discards: Vec<(Label, Label)>,
     pub stack_offset: Option<i64>,
+    /// The operand of the next access, which resets this to x12.
+    pub place: super::memory::Place,
     /// Flags the current instruction has to define.
     pub want: u32,
     /// Where it keeps its inputs, to define the others at a stop.
@@ -143,6 +145,34 @@ impl Lower<'_> {
         }
     }
 
+    /// Where the operand starts. A register that holds the whole address
+    /// serves as it is, as long as the instruction leaves it alone.
+    fn place(&self, i: &Instruction) -> super::memory::Place {
+        let mut place = super::memory::Place::default();
+        let base = i.memory_base();
+        if matches!(i.memory_segment(), R::FS | R::GS) || i.memory_index() != R::None {
+            return place;
+        }
+        if base == R::None || i.is_ip_rel_memory_operand() {
+            place.fixed = Some(i.memory_displacement64());
+        } else if i.memory_displacement64() == 0
+            && (base.is_gpr64() || self.zero_upper & (1 << gpr(base).index) != 0)
+        {
+            place.reg = abi::pinned(gpr(base).index);
+        }
+        place
+    }
+
+    /// Locate the operand for the next access without copying a register.
+    /// Use `address` where the code reads x12 itself.
+    pub fn operand(&mut self, i: &Instruction) {
+        let place = self.place(i);
+        if place.reg == EA {
+            self.address(i);
+        }
+        self.place = place;
+    }
+
     pub fn proven(&self, i: &Instruction, bytes: u32) -> bool {
         let Some(window) = self.window else {
             return false;
@@ -198,7 +228,7 @@ impl Lower<'_> {
         match i.op_kind(n) {
             K::Register => self.read(gpr(i.op_register(n)), to),
             K::Memory => {
-                self.address(i);
+                self.operand(i);
                 let bytes = i.memory_size().size() as u32;
                 self.memory(to, bytes, false, self.proven(i, bytes))
             }
@@ -266,6 +296,7 @@ impl Lower<'_> {
         }
         // The load has succeeded, but a read-only destination can still
         // reject the store. Only the refusal edge needs the old flags.
+        self.place = self.place(i);
         self.memory(r(2), width(i) / 8, true, self.proven(i, width(i) / 8));
         let access = self.accesses.last_mut().unwrap();
         access.next = Some(i.next_ip());
@@ -300,24 +331,13 @@ impl Lower<'_> {
                     r(1)
                 };
                 if !self.frame(src, bytes, true) {
-                    self.address(i);
+                    self.operand(i);
                     self.memory(src, bytes, true, self.proven(i, bytes));
                 }
                 self.accesses.last_mut().unwrap().next = Some(i.next_ip());
             } else {
                 let dst = abi::pinned(gpr(i.op0_register()).index);
-                if i.op1_kind() == K::Memory
-                    && (self.elide || self.proven(i, bytes))
-                    && (i.memory_base().is_gpr64()
-                        || i.memory_base().is_gpr32()
-                            && self.zero_upper & (1 << gpr(i.memory_base()).index) != 0)
-                    && i.memory_index() == R::None
-                    && i.memory_displacement64() == 0
-                    && !matches!(i.memory_segment(), R::FS | R::GS)
-                    && self.stack_offset.is_none()
-                {
-                    self.indexed_load(dst, abi::pinned(gpr(i.memory_base()).index), bytes);
-                } else if i.op1_kind() != K::Memory || !self.frame(dst, bytes, false) {
+                if i.op1_kind() != K::Memory || !self.frame(dst, bytes, false) {
                     self.source(i, 1, dst);
                 }
             }
@@ -381,86 +401,105 @@ impl Lower<'_> {
         if op == M::Mov || (i.condition_code() != ConditionCode::None && i.op_count() == 1) {
             let mut value = r(1);
             if op == M::Mov {
-                // A narrow store ignores the rest of the register.
-                if i.op0_kind() == K::Memory
-                    && i.op1_kind() == K::Register
-                    && gpr(i.op1_register()).shift == 0
-                {
-                    value = abi::pinned(gpr(i.op1_register()).index);
-                } else {
-                    self.source(i, 1, value);
-                }
+                // Both a narrow store and BFI ignore the upper bits.
+                value = self.alu_input(i, 1, false);
             } else {
                 let c = self.condition(i.condition_code());
                 self.a.emit(a::cset(W, r(1), c));
             }
             if i.op0_kind() == K::Memory {
-                self.address(i);
+                self.operand(i);
                 self.memory(value, bits / 8, true, self.proven(i, bits / 8));
                 self.accesses.last_mut().unwrap().next = Some(i.next_ip());
             } else {
-                self.write(gpr(i.op0_register()), r(1));
+                self.write(gpr(i.op0_register()), value);
             }
             return;
         }
-        let immediate = if bits >= 32 && matches!(op, M::Inc | M::Dec) {
-            Some((1, false))
-        } else if bits >= 32
-            && matches!(op, M::Add | M::Sub | M::Cmp)
-            && !matches!(i.op1_kind(), K::Register | K::Memory)
-        {
-            super::flags::immediate(i.immediate(1))
-        } else {
-            None
-        };
-        if immediate.is_none() {
-            if i.op_count() > 1 {
-                self.source(i, 1, r(1));
-            } else if matches!(op, M::Inc | M::Dec) {
-                imm(&mut self.a, r(1), 1);
-            }
+        if bits >= 32 && i.op0_kind() == K::Register && matches!(op, M::And | M::Or | M::Xor) {
+            self.fast_alu(i, self.want & F::ZF != 0);
+            return self.logic_flags(op, bits, abi::pinned(gpr(i.op0_register()).index), true);
         }
-        self.source(i, 0, r(0));
+        let immediate = super::flags::alu_immediate(i);
+        // The bit above a narrow sum or difference holds its carry. The
+        // other flags and the destination only depend on the low bits.
+        let narrow = (self.want & F::CF != 0 || self.keep.is_some())
+            && !matches!(op, M::And | M::Or | M::Xor | M::Test);
+        let y = if immediate.is_none() && i.op_count() > 1 {
+            self.alu_input(i, 1, narrow)
+        } else {
+            r(1)
+        };
+        let x = self.alu_input(i, 0, narrow);
         let store = !matches!(op, M::Cmp | M::Test);
         if store {
             self.stage_flags(i);
         }
-        let constant = i.op_count() > 1 && !matches!(i.op1_kind(), K::Register | K::Memory);
+        if matches!(op, M::Add | M::Sub | M::Cmp | M::Inc | M::Dec | M::Neg) {
+            self.keep_inputs(i, x, y);
+        }
         match op {
-            M::Neg => {
-                self.a
-                    .emit_all(&[a::mov(X, r(1), r(0)), a::mov(X, r(0), Reg::ZR)]);
-                self.alu(M::Sub, bits);
-            }
-            M::Not => self.a.emit(a::mvn(X, r(2), r(0))),
+            M::Neg => self.alu_operand(M::Sub, bits, [Reg::ZR, x, r(2)], None),
+            M::Not => self.a.emit(a::mvn(X, r(2), x)),
             M::Bswap if bits == 16 => imm(&mut self.a, r(2), 0),
-            M::Bswap => self
-                .a
-                .emit(a::rev(if bits == 64 { X } else { W }, r(2), r(0))),
+            M::Bswap => self.a.emit(a::rev(size, r(2), x)),
             _ if i.condition_code() != ConditionCode::None => {
                 let c = self.condition(i.condition_code());
-                self.a.emit(a::csel(X, r(2), r(1), r(0), c));
+                self.a.emit(a::csel(X, r(2), y, x, c));
             }
-            _ => self.alu_operand(op, bits, immediate),
+            _ => {
+                let direct = store
+                    && bits >= 32
+                    && i.op0_kind() == K::Register
+                    && self.keep.is_none()
+                    && self.want & F::AF == 0;
+                let z = if direct { x } else { r(2) };
+                self.alu_operand(op, bits, [x, y, z], immediate);
+                if direct {
+                    return;
+                }
+            }
         }
-        self.keep(op, constant);
+        self.keep_result(r(2));
         if store {
             self.commit_result(i);
         }
     }
 
-    /// Inputs x0,x1, result x2. AF is undefined for logic and stays intact.
-    pub fn alu(&mut self, op: M, bits: u32) {
-        self.alu_operand(op, bits, None)
+    // Narrow operands need extraction for a comparison or a carry. Other
+    // users can read low bytes and words straight from their pinned GPR.
+    pub fn alu_register(i: &Instruction, n: u32, narrow: bool) -> Reg {
+        if i.op_kind(n) == K::Register {
+            let reg = gpr(i.op_register(n));
+            if reg.shift == 0 && (reg.bits >= 32 || !narrow) {
+                return abi::pinned(reg.index);
+            }
+        }
+        r(n as u8)
     }
 
-    fn alu_operand(&mut self, op: M, bits: u32, immediate: Option<(u32, bool)>) {
+    pub fn alu_input(&mut self, i: &Instruction, n: u32, narrow: bool) -> Reg {
+        let reg = Self::alu_register(i, n, narrow);
+        if reg == r(n as u8) {
+            self.source(i, n, reg);
+        }
+        reg
+    }
+
+    /// Inputs x0,x1, result x2. AF is undefined for logic and stays intact.
+    pub fn alu(&mut self, op: M, bits: u32) {
+        self.alu_operand(op, bits, [r(0), r(1), r(2)], None)
+    }
+
+    pub fn alu_operand(
+        &mut self,
+        op: M,
+        bits: u32,
+        [x, y, z]: [Reg; 3],
+        immediate: Option<(u32, bool)>,
+    ) {
         let size = if bits == 64 { X } else { W };
         let sub = matches!(op, M::Sub | M::Sbb | M::Cmp | M::Dec);
-        let logic = matches!(op, M::And | M::Or | M::Xor | M::Test);
-        let x = r(0);
-        let y = r(1);
-        let z = r(2);
         let flagm = self.features.contains(adv_cpu_core::HostFeatures::FLAGM);
         let a = &mut self.a;
         if let Some((v, shift)) = immediate {
@@ -495,87 +534,118 @@ impl Lower<'_> {
             };
             a.emit(emit(size, z, x, y, Lsl, 0))
         }
-        let want = self.want;
-        if want & super::flags::ALL == 0 {
-            return;
+        self.alu_flags(op, bits, [x, y, z], immediate);
+    }
+
+    pub fn alu_flags(
+        &mut self,
+        op: M,
+        bits: u32,
+        [x, y, z]: [Reg; 3],
+        immediate: Option<(u32, bool)>,
+    ) {
+        let sub = matches!(op, M::Sub | M::Sbb | M::Cmp | M::Dec);
+        if matches!(op, M::And | M::Or | M::Xor | M::Test) {
+            return self.logic_flags(op, bits, z, bits >= 32 && matches!(op, M::And | M::Test));
         }
-        if logic {
-            for (flag, bit) in [(F::CF, 0), (F::OF, 11)] {
-                if want & flag != 0 {
-                    a.emit(a::bfi(X, FLAGS, Reg::ZR, bit, 1));
-                }
+        let a = &mut self.a;
+        let want = self.want;
+        if want & F::CF != 0 && !matches!(op, M::Inc | M::Dec) {
+            if bits < 32 {
+                a.emit(a::lsr_imm(W, r(3), z, bits))
+            } else {
+                a.emit(a::cset(W, r(3), if sub { Cond::Lo } else { Cond::Hs }))
             }
-        } else {
-            if want & F::CF != 0 && !matches!(op, M::Inc | M::Dec) {
-                if bits < 32 {
-                    a.emit(a::lsr_imm(W, r(3), z, bits))
+            a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
+        }
+        if immediate.is_none() && (want & F::AF != 0 || bits < 32 && want & F::OF != 0) {
+            a.emit(a::eor(X, r(3), x, y, Lsl, 0));
+        }
+        if want & F::OF != 0 {
+            if bits < 32 {
+                if let Some((v, shift)) = immediate {
+                    // Only one direction of sign change can overflow.
+                    let negative = (v << if shift { 12 } else { 0 }) >> (bits - 1) & 1 != 0;
+                    let (one, zero) = if negative != sub { (x, z) } else { (z, x) };
+                    a.emit(a::bic(W, r(4), one, zero, Lsl, 0));
                 } else {
-                    a.emit(a::cset(W, r(3), if sub { Cond::Lo } else { Cond::Hs }))
-                }
-                a.emit(a::bfi(X, FLAGS, r(3), 0, 1));
-            }
-            if immediate.is_none() && want & (F::OF | F::AF) != 0 {
-                a.emit(a::eor(X, r(3), x, y, Lsl, 0));
-            }
-            if want & F::OF != 0 {
-                if bits < 32 {
                     a.emit(a::eor(X, r(4), x, z, Lsl, 0));
                     let emit = if sub { a::and } else { a::bic };
-                    a.emit_all(&[
-                        emit(W, r(4), r(4), r(3), Lsl, 0),
-                        a::lsr_imm(W, r(4), r(4), bits - 1),
-                    ]);
-                } else {
-                    a.emit(a::cset(W, r(4), Cond::Vs))
+                    a.emit(emit(W, r(4), r(4), r(3), Lsl, 0));
                 }
-                a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
+                a.emit(a::lsr_imm(W, r(4), r(4), bits - 1));
+            } else {
+                a.emit(a::cset(W, r(4), Cond::Vs))
             }
-            if want & F::AF != 0 {
-                // AF = bit 4 of (left ^ right ^ result).
-                a.emit(a::eor(
-                    W,
-                    r(3),
-                    if immediate.is_some() { x } else { r(3) },
-                    z,
-                    Lsl,
-                    0,
-                ));
-                if let Some((v, false)) = immediate
-                    && v & 16 != 0
-                {
-                    a.emit(a::eor_imm(W, r(3), r(3), 16));
-                }
-                a.emit_all(&[a::lsr_imm(W, r(3), r(3), 4), a::bfi(X, FLAGS, r(3), 4, 1)]);
-            }
+            a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
         }
-        // The operation itself set NZCV for its full-width result.
-        self.define_result(bits, bits >= 32 && !matches!(op, M::Or | M::Xor));
+        if want & F::AF != 0 {
+            // AF = bit 4 of (left ^ right ^ result).
+            a.emit(a::eor(
+                W,
+                r(3),
+                if immediate.is_some() { x } else { r(3) },
+                z,
+                Lsl,
+                0,
+            ));
+            if let Some((v, false)) = immediate
+                && v & 16 != 0
+            {
+                a.emit(a::eor_imm(W, r(3), r(3), 16));
+            }
+            a.emit_all(&[a::lsr_imm(W, r(3), r(3), 4), a::bfi(X, FLAGS, r(3), 4, 1)]);
+        }
+        self.define_result(bits, z, bits >= 32);
+    }
+
+    pub fn logic_flags(&mut self, op: M, bits: u32, z: Reg, compared: bool) {
+        // A comparison against zero also clears AF. Logical operations preserve it.
+        let clear = u16::from(self.want & F::CF != 0)
+            | u16::from(op == M::Cmp && self.want & F::AF != 0) << 4
+            | u16::from(self.want & F::OF != 0) << 11;
+        if clear.is_power_of_two() {
+            self.a
+                .emit(a::bfi(X, FLAGS, Reg::ZR, clear.trailing_zeros(), 1));
+        } else if clear != 0 {
+            self.a.emit_all(&[
+                a::movz(W, r(3), clear, 0),
+                a::bic(X, FLAGS, FLAGS, r(3), Lsl, 0),
+            ]);
+        }
+        self.define_result(bits, z, compared);
     }
 
     pub fn result_flags(&mut self, bits: u32) {
-        self.define_result(bits, false);
+        self.define_result(bits, r(2), false);
     }
 
-    fn define_result(&mut self, bits: u32, compared: bool) {
+    fn define_result(&mut self, bits: u32, z: Reg, compared: bool) {
         let size = if bits == 64 { X } else { W };
-        let z = r(2);
         let want = self.want;
         let a = &mut self.a;
-        if want & (F::ZF | F::SF) != 0 && !compared {
-            if bits < 32 && self.features.contains(adv_cpu_core::HostFeatures::FLAGM) {
-                // SETF8 / SETF16 computes Z from exactly the destination width.
-                a.emit(0x3a00_080d | u32::from(bits == 16) << 14 | z.number() << 5);
-            } else {
-                if bits < 32 {
-                    a.emit(a::ubfx(W, z, z, 0, bits));
-                }
-                a.emit(a::cmp_imm(size, z, 0, false));
-            }
+        let nz = want & (F::ZF | F::SF);
+        if want & F::ZF != 0 && !compared {
+            // Align the guest sign bit with N, dropping any higher bits.
+            a.emit(a::adds(
+                size,
+                Reg::ZR,
+                Reg::ZR,
+                z,
+                Lsl,
+                32u32.saturating_sub(bits),
+            ));
         }
-        if want & F::ZF != 0 {
+        if nz == F::ZF | F::SF {
+            // N and Z have the same order as SF and ZF.
+            a.emit_all(&[
+                a::mrs_nzcv(r(3)),
+                a::lsr_imm(W, r(3), r(3), 30),
+                a::bfi(X, FLAGS, r(3), 6, 2),
+            ]);
+        } else if nz == F::ZF {
             a.emit_all(&[a::cset(W, r(3), Cond::Eq), a::bfi(X, FLAGS, r(3), 6, 1)]);
-        }
-        if want & F::SF != 0 {
+        } else if nz == F::SF {
             a.emit_all(&[
                 a::lsr_imm(size, r(3), z, bits - 1),
                 a::bfi(X, FLAGS, r(3), 7, 1),

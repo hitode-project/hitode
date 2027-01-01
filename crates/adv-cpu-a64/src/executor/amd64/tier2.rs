@@ -108,7 +108,7 @@ pub(super) fn prepare(
             let bytes = i.memory_size().size() as u32;
             if bytes > 0 && !l.proven(i, bytes) {
                 l.address(i);
-                l.aperture(l.slow);
+                l.inside(super::abi::EA, l.slow);
                 proof.elide[n] = true;
             }
         }

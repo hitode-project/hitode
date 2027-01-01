@@ -10,6 +10,10 @@ use std::ops::Range;
 #[cfg(native)]
 mod abi;
 #[cfg(native)]
+mod address;
+#[cfg(all(native, test))]
+mod address_tests;
+#[cfg(native)]
 mod compile;
 #[cfg(native)]
 mod dataflow;

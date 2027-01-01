@@ -253,7 +253,7 @@ impl Lower<'_> {
             self.result_flags(bits)
         }
         self.a.bind(finish);
-        self.keep(op, true);
+        self.keep_result(r(2));
         self.commit_result(i);
     }
 
@@ -289,7 +289,7 @@ impl Lower<'_> {
             a.emit(a::bfi(X, FLAGS, r(4), 11, 1));
         }
         self.result_flags(bits);
-        self.keep(op, true);
+        self.keep_result(r(2));
         self.commit_result(i);
     }
 
