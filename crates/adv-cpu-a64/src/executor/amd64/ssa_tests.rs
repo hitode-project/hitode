@@ -36,6 +36,7 @@ const GUARDS: Guards64 = Guards64 {
     base: DATA.start,
     bits: 20,
     frame: None,
+    leased: Vec::new(),
 };
 const RECOVERABLE: Amd64Config<'_> = Amd64Config {
     guards: Some(&GUARDS),

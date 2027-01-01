@@ -1,11 +1,12 @@
-//! What the owner checks before it runs a form without access checks.
+//! What the owner checks before a form may omit access checks.
 //!
-//! In iteration `k` of a slice every address is a linear form of entry
-//! values plus `k` times a constant step. [`Admission64::admit`] computes the
-//! exact bytes that the iterations of one slice access. The owner then holds
-//! those bytes for the slice, and the fuel it gives covers no more
+//! In iteration `k` of a slice an admitted address is a linear form of entry
+//! values plus `k` times a constant step and an optional bounded table index.
+//! [`Admission64::admit`] covers every possible index, without sampling the
+//! table or its inputs. The fuel the owner gives covers no more
 //! iterations. How many a slice has decides only how much runs, so a wrong
 //! guess of the loop's own count costs time and never correctness.
+use super::super::passes::byte_offset;
 use crate::translate::front::tags::ConditionCode;
 use crate::translate::opt::ir::*;
 use std::{collections::BTreeMap, ops::Range};
@@ -83,7 +84,7 @@ enum Fact {
     },
 }
 
-/// Bytes that every iteration of a slice accesses, relative to its step.
+/// Bytes that cover an access in every iteration, relative to its step.
 #[derive(Clone, Debug)]
 struct Stream64 {
     at: Linear,
@@ -288,6 +289,36 @@ impl<'a> Finder<'a> {
         Linear::atom(Atom::Fact(i), step)
     }
 
+    /// The base and largest byte offset of a lookup by an unsigned byte.
+    /// Only split 64-bit sums. An address-size override can wrap the whole
+    /// sum before the segment base is added.
+    fn lookup(&mut self, v: Value) -> Option<(Linear, u64)> {
+        if self.func.ty(v) != Type::I64 {
+            return None;
+        }
+        if let Some(Op::Int(IntOp::Add, a, b)) = self.defs[v.0 as usize] {
+            for (base, index) in [(a, b), (b, a)] {
+                if let Some(base) = self.linear(base)
+                    && let Some((at, last)) = self.lookup(index)
+                {
+                    return Some((base.plus(at), last));
+                }
+            }
+            return None;
+        }
+        let (index, shift) = match self.defs[v.0 as usize] {
+            Some(Op::Int(IntOp::Shl, index, by)) => {
+                let Op::Constant(_, shift @ 0..=3) = self.defs[by.0 as usize]? else {
+                    return None;
+                };
+                (index, shift)
+            }
+            _ => (v, 0),
+        };
+        let last = byte_offset(&self.defs, index, 1 << shift)?;
+        Some((Linear::default(), u64::from(last)))
+    }
+
     fn linear(&mut self, v: Value) -> Option<Linear> {
         if let Some(at) = self.entry.get(&v).or_else(|| self.params.get(&v)) {
             return Some(at.clone());
@@ -384,15 +415,19 @@ pub(super) fn frame_accesses(func: &Func, pointer: Option<u64>) -> Vec<FrameAcce
 }
 
 impl Admission64 {
-    /// The facts under which no access of the form fails, or nothing if an
-    /// address is not linear. `count` is what an iteration charges.
+    /// With `leased`, record which accesses can omit their guards. This
+    /// requires a form with no promoted cells or hoisted loads: an unknown
+    /// address may alias anything. Otherwise every access must be proved.
     pub(super) fn new(
         func: &Func,
         count: usize,
         frame: Vec<Frame64>,
         frame_pointer: Option<u64>,
+        mut leased: Option<&mut Vec<(Value, u8, bool)>>,
     ) -> Option<Self> {
         let around = find_loop(func);
+        let mut lookups = 0;
+        let mut unknown = 0;
         let mut finder = Finder::new(func, around.as_ref());
         let mut streams = Vec::<Stream64>::new();
         let mut aligned = Vec::new();
@@ -401,20 +436,39 @@ impl Admission64 {
                 let (addr, width, write) = match op {
                     Op::Load { addr, width, .. } => (addr, width, false),
                     Op::Store { addr, width, .. } => (addr, width, true),
-                    Op::Aligned { addr, .. } => {
+                    Op::Aligned { addr, .. } if leased.is_none() => {
                         aligned.push(finder.linear(addr)?);
                         continue;
                     }
                     _ => continue,
                 };
+                let (at, last) = if let Some(at) = finder.linear(addr) {
+                    (at, 0)
+                } else if !write && let Some(table) = finder.lookup(addr) {
+                    lookups += 1;
+                    table
+                } else if leased.is_some() {
+                    unknown += 1;
+                    continue;
+                } else {
+                    return None;
+                };
+                if let Some(sites) = &mut leased {
+                    sites.push((addr, width, write));
+                }
                 let stream = Stream64 {
-                    at: finder.linear(addr)?,
-                    width: width.into(),
+                    at,
+                    width: last + u64::from(width),
                     write,
                     entry: b == 0,
                 };
                 add_stream(&mut streams, stream);
             }
+        }
+        // Pay for a recoverable form only when the lease removes more
+        // checks than remain, including at least one dynamic lookup.
+        if leased.is_some_and(|sites| lookups == 0 || sites.len() <= unknown) {
+            return None;
         }
         let mut needed = vec![false; finder.facts.len()];
         let addresses = streams.iter().map(|s| &s.at).chain(&aligned);
@@ -530,7 +584,10 @@ impl Admission64 {
                 return None;
             }
             for (s, other) in self.streams.iter().zip(&spans) {
+                // A lookup can have the same base as this cell. Its full
+                // table is not the cell's initial load.
                 let own = s.entry
+                    && *other == span
                     && s.at.terms == [(Atom::Register(4), 1)]
                     && s.at.offset == cell.offset as i64 as u64;
                 if !own && !apart(&span, other) {
@@ -587,6 +644,7 @@ fn add_stream(streams: &mut Vec<Stream64>, new: Stream64) {
     let near = streams.iter_mut().find_map(|s| {
         let same = s.at.terms == new.at.terms
             && s.at.step == new.at.step
+            && s.write == new.write
             && s.entry == new.entry
             && !new.entry;
         let from = new.at.offset.wrapping_sub(s.at.offset) as i64;
@@ -601,7 +659,6 @@ fn add_stream(streams: &mut Vec<Stream64>, new: Stream64) {
     let start = from.min(0);
     s.at.offset = s.at.offset.wrapping_add_signed(start);
     s.width = (end - start) as u64;
-    s.write |= new.write;
 }
 
 fn trip(finder: &mut Finder<'_>, charge: Block) -> Option<Trip64> {

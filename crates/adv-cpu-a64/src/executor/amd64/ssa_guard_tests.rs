@@ -180,6 +180,24 @@ fn back(e: &mut Amd64Executor, page: u64, backing: Backing) {
     }
 }
 
+// spec: A64-AMD64-2, A64-OPT-6
+#[test]
+fn a_table_read_lease_does_not_cover_the_write_at_the_same_address() {
+    // TALLY without stack slots. The table read is bounded, but the
+    // read-modify-write still needs a writable page.
+    let code = [&TALLY[..9], &[0x48, 0xff, 0xc9, 0x75, 0xf2]].concat();
+    let form = compiled(&code, HostFeatures::get()).unwrap();
+    assert_eq!(form.sites.len(), 1);
+    let mut pair = Pair::new(&code, tally(1000, 700, 255));
+    both(&mut pair, |e| back(e, UPPER, Backing::ReadOnly));
+    let Some(Exit64::Fault(fault)) = pair.finish(None, "write") else {
+        panic!("a read-only table entry");
+    };
+    assert_eq!(fault.rip, GuestVa(G + 5));
+    assert_eq!(fault.kind, FaultKind64::Write(GuestVa(TABLE + 4 * 255)));
+    assert_eq!(pair.native.optimized_recoveries(), 1);
+}
+
 // spec: A64-OPT-6, A64-MEM-14, A64-AMD64-1, A64-AMD64-2
 #[test]
 fn a_page_outside_the_direct_view_faults_into_the_ordinary_code() {
@@ -421,6 +439,7 @@ impl Placed {
             base: window.guest_base().0,
             bits: window.width().trailing_zeros(),
             frame: Some(form.isolation),
+            leased: Vec::new(),
         };
         let function = ssa::compile(&form.func, HostFeatures::get(), Some(&guards)).unwrap();
         fault_recovery::install_amd64(fault::redirect).unwrap();
@@ -666,7 +685,9 @@ fn random_loops(seed: u64, make: impl Fn(&[u8]) -> Amd64Executor) -> BTreeMap<&'
     let mut r = Random(seed);
     let mut seen = BTreeMap::new();
     let mut run = 0;
-    while run < 300 {
+    // Byte-indexed reads can get a full lease. Keep enough loops with
+    // unbounded addresses to exercise the same recovery cases.
+    while run < 360 {
         let mut code = Vec::new();
         let first = r.below(3);
         for n in 0..1 + r.below(5) {

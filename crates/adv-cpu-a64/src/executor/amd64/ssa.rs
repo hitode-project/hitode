@@ -2,12 +2,12 @@
 //! outside its linked code. No linked code, branch table or shadow slot ever
 //! names such a body.
 //!
-//! A lease of the direct view covers every access of a leased body, which
-//! has no checks. A guarded body checks its accesses against the aperture,
-//! and the others that its owner must see fault there: a page of shared,
-//! copied, sparse or device storage and watched code have no access in the
-//! direct view. Both failures continue at the record of their region. The
-//! ordinary code runs from there, without the form for the rest of the slice.
+//! A lease of the direct view covers every unchecked access. A guarded
+//! body leases its frame cells and a mixed body leases proven streams and
+//! tables. Both check their remaining accesses against the aperture. Shared,
+//! copied, sparse or device storage and watched writes fault in the direct
+//! view. Failed checks and faults continue at the record of their region.
+//! Ordinary code runs from there for the rest of the slice.
 use super::{
     abi,
     fault::{self, Site},
@@ -75,6 +75,8 @@ struct Entry {
 enum Access64 {
     /// A lease of all of them.
     Leased(Admission64),
+    /// A lease of the proven accesses and recovery for the rest.
+    Mixed(Admission64),
     /// A lease of the promoted cells, from RSP. The body checks the others.
     /// RBP less RSP must be as the form took it.
     Guarded {
@@ -130,20 +132,25 @@ impl Compiled {
         window: Option<Window>,
     ) -> Option<Self> {
         let window = window?;
+        let mut guards = Guards64 {
+            base: window.base,
+            bits: window.width.trailing_zeros(),
+            frame: None,
+            leased: Vec::new(),
+        };
         let (function, access) = if let Some(form) = front::leased(insns, pointer) {
             let access = Access64::Leased(form.admission);
             (compile(&form.func, features, None)?, access)
-        } else {
-            let form = front::guarded(insns, pointer)?;
-            let guards = Guards64 {
-                base: window.base,
-                bits: window.width.trailing_zeros(),
-                frame: Some(form.isolation),
-            };
+        } else if let Some(form) = front::guarded(insns, pointer) {
+            guards.frame = Some(form.isolation);
             let access = Access64::Guarded {
                 cells: form.cells,
                 pointer: form.pointer,
             };
+            (compile(&form.func, features, Some(&guards))?, access)
+        } else {
+            let form = front::mixed(insns, &mut guards.leased)?;
+            let access = Access64::Mixed(form.admission);
             (compile(&form.func, features, Some(&guards))?, access)
         };
         let entry = Entry {
@@ -237,14 +244,9 @@ impl Installed {
             return None;
         }
         match &entry.access {
-            Access64::Leased(admission) => {
-                let charged = self.leased(admission, root, memory, state, fuel)?;
-                Some(Slice {
-                    iterations: charged.div_ceil(entry.count),
-                    rest: None,
-                    #[cfg(test)]
-                    faults: 0,
-                })
+            Access64::Leased(admission) => self.leased(admission, root, memory, state, fuel, None),
+            Access64::Mixed(admission) => {
+                self.leased(admission, root, memory, state, fuel, Some(recovery))
             }
             Access64::Guarded { cells, pointer } => {
                 let [rsp, rbp] = [state.regs[4], state.regs[5]];
@@ -281,7 +283,8 @@ impl Installed {
         memory: &mut SparseMemory,
         state: &mut Amd64State,
         fuel: u64,
-    ) -> Option<u64> {
+        recovery: Option<Recovery<'_>>,
+    ) -> Option<Slice> {
         let features = self.entry.features;
         let window = memory.aperture()?;
         let start = window.guest_base().0;
@@ -307,12 +310,43 @@ impl Installed {
             let grants: Vec<_> = (slice.grants.into_iter())
                 .map(|(span, write)| (span, if write { Access::Write } else { Access::Read }))
                 .collect();
+            if let Some(recovery) = recovery {
+                // As for frame cells, nothing can revoke these grants
+                // before the owner returns from the body.
+                // SAFETY: no code runs inside the lease.
+                if unsafe { memory.with_direct_lease(&grants, |_| ()) }.is_none() {
+                    continue;
+                }
+                // SAFETY: the lease covers the unchecked operands for
+                // slice.fuel. All others have guards and recovery sites.
+                let mut result = unsafe {
+                    recover(
+                        root,
+                        memory,
+                        state,
+                        slice.fuel,
+                        self.entry.count,
+                        features,
+                        recovery,
+                    )
+                };
+                // Ordinary code also gets the fuel outside this lease.
+                if let Some(rest) = &mut result.rest {
+                    *rest += fuel - slice.fuel;
+                }
+                return Some(result);
+            }
             // SAFETY: the words come from `wrap`, and admission computed
             // from this state what the slice's fuel lets the body access.
             let left = unsafe { run(root, memory, state, &grants, slice.fuel, features) };
             if let Some((leave, left)) = left {
                 debug_assert_ne!(leave, Leave::Deopt);
-                return Some(slice.fuel - left);
+                return Some(Slice {
+                    iterations: (slice.fuel - left).div_ceil(self.entry.count),
+                    rest: None,
+                    #[cfg(test)]
+                    faults: 0,
+                });
             }
         }
         None
@@ -396,7 +430,8 @@ pub(super) unsafe fn enter(
 ///
 /// # Safety
 /// `root` must hold the function of [`compile`] with guards for the aperture
-/// of `memory`, at offsets that `recovery` lists. Its cells must be open.
+/// of `memory`, at offsets that `recovery` lists. A lease must cover all
+/// unchecked operands, including any frame cells, for `fuel`.
 /// `count` is what an iteration charges.
 pub(super) unsafe fn recover(
     root: usize,

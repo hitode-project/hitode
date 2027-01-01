@@ -175,7 +175,7 @@ pub(crate) fn optimized(insns: &[Instruction], leased: bool) -> Option<Func> {
     super::passes::run_amd64(&mut func, leased).then_some(func)
 }
 
-/// A form without access checks, and what must hold where it is entered.
+/// A form with a lease, and what must hold where it is entered.
 pub(crate) struct Leased64 {
     pub func: Func,
     pub admission: Admission64,
@@ -202,8 +202,22 @@ pub(crate) fn leased(insns: &[Instruction], pointer: u64) -> Option<Leased64> {
     let written = layout.cells.iter().zip(&layout.written);
     let written = written.filter(|(_, written)| **written).map(|(c, _)| *c);
     let pointer = pointer.filter(|_| layout.pointer);
-    let admission = Admission64::new(&func, insns.len(), written.collect(), pointer)?;
+    let admission = Admission64::new(&func, insns.len(), written.collect(), pointer, None)?;
     super::passes::drop_loads(&mut func).then_some(Leased64 { func, admission })
+}
+
+/// A lookup loop that can lease only some accesses. Leave all memory in
+/// place and keep the recovery records for the remaining accesses.
+pub(crate) fn mixed(
+    insns: &[Instruction],
+    leased: &mut Vec<(Value, u8, bool)>,
+) -> Option<Leased64> {
+    if target(insns.last()?) != Some(insns.first()?.ip()) {
+        return None;
+    }
+    let func = optimized(insns, false)?;
+    let admission = Admission64::new(&func, insns.len(), Vec::new(), None, Some(leased))?;
+    Some(Leased64 { func, admission })
 }
 
 /// A form that checks its accesses itself.

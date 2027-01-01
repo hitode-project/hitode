@@ -515,3 +515,169 @@ fn an_iteration_of_the_form_is_only_its_work() {
     // The rest are nine operations, three branches and two copies.
     assert!(words.len() <= 16, "{}: {words:08x?}", words.len());
 }
+
+/// Sum three dword lookups by bytes of a four-byte input, store the sum,
+/// then optionally use it as an index into a second table.
+fn lookups(tail: &[u8]) -> Vec<u8> {
+    let mut code = vec![
+        0x0f, 0xb6, 0x44, 0x8e, 0xfc, // movzx eax,byte [rsi+rcx*4-4]
+        0x8b, 0x04, 0x83, // mov eax,[rbx+rax*4]
+        0x0f, 0xb6, 0x54, 0x8e, 0xfd, // movzx edx,byte [rsi+rcx*4-3]
+        0x03, 0x04, 0x93, // add eax,[rbx+rdx*4]
+        0x0f, 0xb6, 0x54, 0x8e, 0xfe, // movzx edx,byte [rsi+rcx*4-2]
+        0x03, 0x04, 0x93, // add eax,[rbx+rdx*4]
+        0x89, 0x44, 0x8f, 0xfc, // mov [rdi+rcx*4-4],eax
+    ];
+    code.extend(tail);
+    code.extend([0x48, 0xff, 0xc9, 0x75]); // dec rcx; jne
+    code.push((code.len() as u8 + 1).wrapping_neg());
+    code
+}
+
+const TABLE: u64 = DATA + 0x4e00;
+const INDIRECT: &[u8] = &[0x41, 0x8b, 0x14, 0x80]; // mov edx,[r8+rax*4]
+
+fn prepare_lookups(e: &mut Amd64Executor) {
+    let bytes: Vec<_> = (0..4096).map(|i| (i * 37 + i / 7) as u8).collect();
+    let table: Vec<_> = (0..256u32).flat_map(u32::to_le_bytes).collect();
+    e.memory.write(DATA, &bytes).unwrap();
+    e.memory.write(TABLE, &table).unwrap();
+    e.state.regs[1] = 1024;
+    e.state.regs[3] = TABLE;
+    e.state.regs[6] = DATA;
+    e.state.regs[7] = DATA + 0xa000;
+    e.state.regs[8] = DATA + 0xc000;
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6, A64-CTL-7
+#[test]
+fn lookup_loops_check_each_table_once_per_slice() {
+    for tail in [&[][..], INDIRECT] {
+        let code = lookups(tail);
+        let insns = decoded(&code);
+        let features = HostFeatures::get();
+        let window = Some(super::lower::Window {
+            base: 0,
+            width: 1 << 33,
+            guard_end: 1 << 34,
+        });
+        let ordinary = super::tier1::compile(&insns, window, features, true, 0, false);
+        let before = &ordinary.words[ordinary.offsets[0]..*ordinary.offsets.last().unwrap()];
+        let form = ssa::Compiled::new(&insns, 64, features, window).unwrap();
+        let after = iteration(&form.words);
+        // Aperture check: lsr by the window width followed by cbnz.
+        use crate::encode::{Reg, Size::X, lsr_imm};
+        let shift = lsr_imm(X, Reg::new(0), Reg::new(0), 33);
+        let checks = |words: &[u32]| {
+            words
+                .windows(2)
+                .filter(|w| w[0] & !1023 == shift && w[1] >> 24 == 0xb5)
+                .count()
+        };
+        let remaining = usize::from(!tail.is_empty());
+        assert_eq!(checks(before), 7 + remaining);
+        assert_eq!(checks(after), remaining);
+        assert_eq!(form.sites.len(), remaining);
+        assert!(after.len() < before.len());
+
+        let mut pair = Pair::new(&code, prepare_lookups);
+        let count = insns.len() as u64;
+        let pages = pair.native.memory.lease_page_checks;
+        assert_eq!(pair.native.dispatch(count * 511 + 3), None);
+        pair.retire(count * 511, "budget");
+        assert_eq!(pair.native.optimized_iterations(), 511);
+        // One input page, two table pages and one output page.
+        assert_eq!(pair.native.memory.lease_page_checks - pages, 4);
+        pair.finish(None, "tail");
+        assert_eq!(pair.native.optimized_iterations(), 1024);
+        assert_eq!(pair.fallbacks(), 0);
+    }
+}
+
+// spec: A64-AMD64-2, A64-OPT-5, A64-OPT-6
+#[test]
+fn a_lookup_based_at_a_written_frame_cell_observes_every_store() {
+    let code = [
+        0x0f, 0xb6, 0xc3, // movzx eax,bl
+        0x8b, 0x14, 0x04, // mov edx,[rsp+rax]
+        0x01, 0x14, 0x24, // add [rsp],edx
+        0x48, 0xff, 0xc9, // dec rcx
+        0x75, 0xf2, // jne head
+    ];
+    let mut pair = Pair::new(&code, |e| {
+        e.state.regs[1] = 1000;
+        e.memory.write(SP, &1u32.to_le_bytes()).unwrap();
+    });
+    assert_eq!(pair.finish(None, "lookup in the frame"), None);
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2, A64-OPT-5, A64-OPT-6
+#[test]
+fn a_lookup_lease_protects_accesses_but_does_not_freeze_table_contents() {
+    let code = lookups(&[]);
+    let mut pair = Pair::new(&code, |e| {
+        prepare_lookups(e);
+        // The first stores change entries read by later iterations.
+        e.state.regs[7] = TABLE + 1024 - 4096;
+    });
+    pair.finish(None, "alias");
+    assert_eq!(pair.native.optimized_iterations(), 1024);
+
+    for watched in [false, true] {
+        let mut pair = Pair::new(&code, prepare_lookups);
+        for e in [&mut pair.native, &mut pair.oracle] {
+            if watched {
+                e.memory.watch_code(DATA + 0xa000, 1);
+            } else {
+                e.memory.unmap(DATA + 0x5000, 4096).unwrap();
+            }
+        }
+        let exit = pair.finish(None, "refused lease");
+        if watched {
+            assert_eq!(exit, None);
+        } else {
+            assert!(matches!(
+                exit,
+                Some(Exit64::Fault(Fault64 {
+                    kind: FaultKind64::Read(_),
+                    ..
+                }))
+            ));
+        }
+        assert_eq!(pair.native.optimized_loop_runs(), 0);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3, A64-OPT-6, A64-CTL-7
+#[test]
+fn a_dependent_load_recovers_after_the_committed_store() {
+    let code = lookups(INDIRECT);
+    for outside in [false, true] {
+        let mut pair = Pair::new(&code, prepare_lookups);
+        for e in [&mut pair.native, &mut pair.oracle] {
+            // All sums are zero until the first byte of one input selects
+            // entry 255. Only then does the dependent access leave its page.
+            let end = if outside { G + (1 << 20) } else { DATA + SIZE };
+            let index = ((end - DATA) / 4) as u32;
+            e.state.regs[8] = DATA;
+            e.memory
+                .write(TABLE + 255 * 4, &index.to_le_bytes())
+                .unwrap();
+            e.memory.write(DATA, &[0; 4096]).unwrap();
+            e.memory.write(DATA + 4 * 600, &[255]).unwrap();
+        }
+        let Some(Exit64::Fault(fault)) = pair.finish(Some(5003), "dependent") else {
+            panic!("the dependent load should fault");
+        };
+        assert_eq!(fault.rip, GuestVa(G + 28));
+        assert_eq!(pair.native.optimized_iterations(), 424);
+        assert_eq!(pair.native.optimized_recoveries(), 1);
+        assert_eq!(pair.native.code.native.faults != 0, !outside);
+    }
+
+    // cmp ecx,700; je out, after the last indirect read
+    let code = lookups(&[INDIRECT, &[0x81, 0xf9, 0xbc, 2, 0, 0, 0x74, 5]].concat());
+    let mut pair = Pair::new(&code, prepare_lookups);
+    pair.finish(None, "side exit");
+    assert_eq!(pair.native.optimized_iterations(), 325);
+}

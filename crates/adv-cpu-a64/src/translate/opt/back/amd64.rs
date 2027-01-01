@@ -53,6 +53,8 @@ pub(crate) struct Guards64 {
     pub base: u64,
     pub bits: u32,
     pub frame: Option<Isolation64>,
+    /// Address, width and direction of accesses covered by the slice lease.
+    pub leased: Vec<(Value, u8, bool)>,
 }
 
 /// Bytes that the form holds in registers, so that no access may reach them.
@@ -85,8 +87,8 @@ pub(super) struct Wide<'a> {
     guards: Option<&'a Guards64>,
     /// The offset, the region, the index register and the width of each.
     sites: Vec<(usize, super::RecordId, Reg, u8)>,
-    /// The address register and the width of the next one.
-    operand: Option<(Reg, u8)>,
+    /// The next address register, width and whether the access can fault.
+    operand: Option<(Reg, u8, bool)>,
     /// What this block has checked: an address, a width, and whether the
     /// bytes are in one page.
     checked: Vec<(Value, u8, bool)>,
@@ -438,8 +440,8 @@ impl Emitter<'_> {
 
     /// Lists the access that the next word makes, if it may fault.
     pub(super) fn wide_site(&mut self) {
-        let (index, width) = self.wide.operand.take().expect("an access is guarded");
-        if self.wide.guards.is_some() {
+        let (index, width, guarded) = self.wide.operand.take().expect("an access is guarded");
+        if guarded {
             let site = (self.asm.offset(), self.region, index, width);
             self.wide.sites.push(site);
         }
@@ -452,11 +454,15 @@ impl Emitter<'_> {
         if self.func.arch != Arch::Amd64 {
             return;
         }
-        self.wide.operand = Some((at, width));
-        let Some(guards) = self.wide.guards else {
+        let store = by.is_some_and(|(_, store)| store);
+        let guards = self
+            .wide
+            .guards
+            .filter(|g| !g.leased.contains(&(addr, width, store)));
+        self.wide.operand = Some((at, width, guards.is_some()));
+        let Some(guards) = guards else {
             return;
         };
-        let store = by.is_some_and(|(_, store)| store);
         // A store may start only if it can end, so it stays in one page.
         let crossing = store && width > 1;
         let known = |crossing: bool| {

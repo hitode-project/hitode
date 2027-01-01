@@ -2500,6 +2500,43 @@ fn resident_page_cross_checks_overlap_in_the_current_region() {
     }
 }
 
+// spec: A64-OPT-3, A64-OPT-6
+#[test]
+fn a_slice_keeps_the_entire_byte_indexed_table_off_the_frame() {
+    let code = resident_loop(|a| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(edx, dword_ptr(edi + eax * 4)).unwrap();
+        a.add(dword_ptr(esp - 4), edx).unwrap();
+    });
+    let unit = resident_unit(&code);
+    let mut at = initial();
+    let never = &|_| false;
+    let built = build_sliced(&unit, None, &at, never, never, never).unwrap();
+    assert_eq!(count(&built, |op| matches!(op, Op::Store { .. })), 0);
+    let mut memory = resident_memory();
+    memory.write(DATA, &[255]).unwrap();
+    for (table, apart) in [
+        (FRAME - 4 - 1024, true),
+        (FRAME - 3 - 1024, false),
+        (FRAME - 1, false),
+        (FRAME, true),
+    ] {
+        at.regs[7] = table;
+        let run = eval::run(
+            &built.func,
+            &params(&built.func, &at, &mut memory),
+            &mut memory,
+            1000,
+        );
+        assert_eq!(
+            matches!(run.outcome, eval::Outcome::Exit(_)),
+            apart,
+            "{table:x}: {:?}",
+            run.outcome
+        );
+    }
+}
+
 // spec: A64-OPT-3, A64-OPT-6, A64-OPT-9
 #[test]
 fn resident_frame_tiers_keep_cells_and_publish_write_through_stores() {

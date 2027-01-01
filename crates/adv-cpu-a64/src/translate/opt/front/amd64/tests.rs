@@ -270,3 +270,39 @@ fn cells_far_apart_are_not_one_frame() {
     // The distance of these cells has no signed dword.
     assert!(frame([i32::MIN, 8, 0x7fff_fff0]).is_none());
 }
+
+// spec: A64-AMD64-2, A64-OPT-3
+#[test]
+fn a_byte_index_covers_the_whole_table_and_only_the_table() {
+    // movzx eax,byte [rsi+rcx-1]; mov edx,[rbx+rax*4-8]; dec rcx; jne
+    let code = [
+        0x0f, 0xb6, 0x44, 0x0e, 0xff, 0x8b, 0x54, 0x83, 0xf8, 0x48, 0xff, 0xc9, 0x75, 0,
+    ];
+    let table = form(&code).unwrap();
+    let at = |start| admit(&table, &[(6, DATA), (1, 731), (3, start + 8)]);
+    let last = WINDOW.end - 1024;
+    let slice = at(last).unwrap();
+    assert_eq!(slice.trips, 731);
+    assert_eq!(
+        slice.grants,
+        [(DATA..DATA + 731, false), (last..WINDOW.end, false)]
+    );
+    assert!(at(last + 1).is_none());
+    assert!(at(DATA - 1).is_none());
+    let wrapping = [(6, DATA), (1, 731), (3, u64::MAX - 511 + 8)];
+    assert!(admit_in(&table, &wrapping, 0..u64::MAX, 1 << 20).is_none());
+
+    // A word index and a 32-bit address sum do not have that range.
+    let mut word = code;
+    word[1] = 0xb7;
+    assert!(form(&word).is_none());
+    assert!(form(&[&code[..5], &[0x67], &code[5..]].concat()).is_none());
+
+    // A delayed stack write may touch neither end of the table.
+    let slot = form(&[&code[..9], &[0x01, 0x54, 0x24, 8], &code[9..]].concat()).unwrap();
+    let at = |start| admit(&slot, &[(6, DATA), (1, 731), (3, start + 8)]);
+    assert!(at(RSP + 8 - 1024).is_some());
+    assert!(at(RSP + 9 - 1024).is_none());
+    assert!(at(RSP + 11).is_none());
+    assert!(at(RSP + 12).is_some());
+}

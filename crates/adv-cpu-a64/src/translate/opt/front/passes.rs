@@ -771,6 +771,14 @@ pub(in crate::translate::opt) fn significant(defs: &[Option<Op>], v: Value, dept
     }
 }
 
+/// Maximum offset of a scaled byte index, independent of the guest
+/// address width. The enclosing address proof accounts for wrap and adds
+/// the access width. A bound on the bits needs no assumption about memory.
+pub(super) fn byte_offset(defs: &[Option<Op>], index: Value, scale: u32) -> Option<u32> {
+    let bits = significant(defs, index, 8);
+    (bits <= 8 && matches!(scale, 1 | 2 | 4 | 8)).then(|| ((1 << bits) - 1) * scale)
+}
+
 fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
     // A mask or zero extension that keeps every bit its operand may set.
     let keeps = |a: Value, mask: u128| {

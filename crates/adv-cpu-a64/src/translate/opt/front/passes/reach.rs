@@ -210,7 +210,9 @@ impl<'a> Reaches<'a> {
                     hi: 0,
                 }
             } else {
-                return None;
+                let last = super::byte_offset(&self.defs, v, times)?;
+                sum.hi = sum.hi.saturating_add(i64::from(last));
+                continue;
             };
             sum.add(&term, times);
         }
