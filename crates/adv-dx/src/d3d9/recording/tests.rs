@@ -120,7 +120,7 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
             f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, other]);
             if read {
                 let owner = id(&mut f);
-                let source = Some(device_of(&f, d)).unwrap().chain.back_buffer.unwrap();
+                let source = device_of(&f, d).chain.back_buffer.unwrap();
                 let destination =
                     f.m.ext
                         .get::<State>()
@@ -672,8 +672,7 @@ fn verification_executes_repeats_async_and_counts_real_pixel_mismatches() {
     // than merely asserting that two copies of its own hash agree.
     let owner = id(&mut f);
     let pointer = f.device;
-    Some(device_of_mut(&mut f, pointer))
-        .unwrap()
+    device_of_mut(&mut f, pointer)
         .chain
         .verified
         .as_mut()
@@ -712,7 +711,7 @@ fn invalid_commands_return_synchronously_and_device_loss_is_sticky_until_reset()
     let outcome = f.call("IDirect3DDevice9::Present", &[f.device, 0, 0, 0, 0]);
     assert_eq!(f.finish(outcome), DEVICE_LOST);
     let pointer = f.device;
-    assert!(Some(device_of(&f, pointer)).unwrap().gpu_lost);
+    assert!(device_of(&f, pointer).gpu_lost);
     let outcome = f.call("IDirect3DDevice9::TestCooperativeLevel", &[f.device]);
     assert_eq!(f.finish(outcome), DEVICE_LOST);
 }
@@ -916,7 +915,7 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
     assert_eq!(old, original);
     f.okay("IDirect3DStateBlock9::Release", &[block]);
     f.okay("IDirect3DDevice9::EndScene", &[d]);
-    let parameters = Some(device_of(&f, d)).unwrap().chain.parameters;
+    let parameters = device_of(&f, d).chain.parameters;
     let parameters = f.packet(parameters);
     f.okay("IDirect3DDevice9::Reset", &[d, parameters]);
     changed(&mut f, &mut old);
@@ -2448,7 +2447,7 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
     f.m.cpu.write(locked.pBits, &[0x55u8; 64]).unwrap();
     f.okay("IDirect3DTexture9::UnlockRect", &[small, 0]);
     assert!(matches!(
-        f.m.with_service_env(|e| dirty::flush(e, small.into())),
+        f.m.with_service_env(|e| dirty::flush(e, small)),
         ServiceOutcome::Return(0)
     ));
     let small_key = frame_of(&mut f, owner)
@@ -2933,7 +2932,7 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
     f.okay("IDirect3DSurface9::UnlockRect", &[extra_back]);
     clear(&mut f, 0xff112233);
     f.okay("IDirect3DDevice9::Present", &[device, 0, 0, 0, 0]);
-    let implicit_front = Some(device_of_mut(&mut f, device)).unwrap().chain.submitted;
+    let implicit_front = device_of_mut(&mut f, device).chain.submitted;
 
     f.okay(
         "IDirect3DDevice9::SetRenderTarget",
@@ -2961,7 +2960,7 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
         INVALID
     );
     assert_eq!(
-        Some(device_of_mut(&mut f, device)).unwrap().chain.submitted,
+        device_of_mut(&mut f, device).chain.submitted,
         implicit_front
     );
 
@@ -3046,15 +3045,15 @@ fn additional_swap_chain_flip_rotates_buffers_preserving_identities() {
     assert_ne!(b0, b1);
     let before = f.m.with_service_env(|e| {
         (
-            resources::resource(e, b0.into()).unwrap().surface.unwrap(),
-            resources::resource(e, b1.into()).unwrap().surface.unwrap(),
+            resources::resource(e, b0).unwrap().surface.unwrap(),
+            resources::resource(e, b1).unwrap().surface.unwrap(),
         )
     });
     f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
     let after = f.m.with_service_env(|e| {
         (
-            resources::resource(e, b0.into()).unwrap().surface.unwrap(),
-            resources::resource(e, b1.into()).unwrap().surface.unwrap(),
+            resources::resource(e, b0).unwrap().surface.unwrap(),
+            resources::resource(e, b1).unwrap().surface.unwrap(),
         )
     });
     assert_ne!(before.0, after.0);

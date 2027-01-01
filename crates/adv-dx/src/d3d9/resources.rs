@@ -2445,7 +2445,7 @@ mod tests {
         assert_eq!(c.references(&env.sys.objects, texture_id), Some(0));
         assert!(c.get_identity(&env.sys.objects, surface_id).is_some());
         assert!(env.ext.get::<Heaps>().owner(env.cpu, base).is_some());
-        env.with_service_env(|e| super::super::readback::cancel_pending(e));
+        env.with_service_env(super::super::readback::cancel_pending);
         assert!(c.get_identity(&env.sys.objects, texture_id).is_none());
         assert!(c.get_identity(&env.sys.objects, surface_id).is_none());
         assert!(env.ext.get::<Heaps>().owner(env.cpu, base).is_none());

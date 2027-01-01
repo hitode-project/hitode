@@ -764,8 +764,7 @@ fn verification_checks_outside_changed_bounds_and_reads_presented_rotation_slot(
     assert_eq!(f.m.ext.get::<State>().frames.verification_mismatches, 0);
     // A pixel outside the changed quad's damage cell.
     let pointer = f.device;
-    Some(device_of_mut(&mut f, pointer))
-        .unwrap()
+    device_of_mut(&mut f, pointer)
         .chain
         .verified
         .as_mut()
@@ -1475,7 +1474,7 @@ fn intermittent_uploads_keep_texture_and_depth_composition_local() {
                 let mut textured = draw(f);
                 let device = f.device;
                 textured.target =
-                    f.m.with_service_env(|e| depth::attach(e, device.into(), textured.target))
+                    f.m.with_service_env(|e| depth::attach(e, device, textured.target))
                         .unwrap();
                 textured.image = Some(f.image(surface));
                 textured.state = DrawState::new(64, 48);
@@ -1593,7 +1592,7 @@ fn copy_presentation_preserves_local_damage_and_rebases_changed_rectangles() {
         let mut f = fixture();
         f.m.ext.get_mut::<State>().verify_frames = verify;
         let pointer = f.device;
-        let mut parameters = Some(device_of(&f, pointer)).unwrap().chain.parameters;
+        let mut parameters = device_of(&f, pointer).chain.parameters;
         parameters.SwapEffect = swap_effect;
         let parameters = f.packet(parameters);
         f.okay("IDirect3DDevice9::Reset", &[pointer, parameters]);
@@ -1729,7 +1728,7 @@ fn tested(f: &mut Fixture, target: u32, x: f32, z: f32, write: bool, color: [f32
     d.target = f.target(target);
     let device = f.device;
     d.target =
-        f.m.with_service_env(|e| depth::attach(e, device.into(), d.target))
+        f.m.with_service_env(|e| depth::attach(e, device, d.target))
             .unwrap();
     d.state.depth = Some(Compare::Less);
     d.state.depth_write = write;
@@ -1842,7 +1841,7 @@ fn attachment_damage_uses_the_prefix_seen_by_each_draw() {
             let mut d = draw(f);
             let device = f.device;
             d.target =
-                f.m.with_service_env(|e| depth::attach(e, device.into(), d.target))
+                f.m.with_service_env(|e| depth::attach(e, device, d.target))
                     .unwrap();
             d.state = DrawState::new(64, 48);
             d.state.topology = Topology::TriangleStrip;
@@ -2666,12 +2665,10 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
     let admit = |f: &mut Fixture, bound_stream| {
         let result = f.m.with_service_env(|e| {
             if bound_stream {
-                bound(e, d.into(), 4, 1, 1, |e| {
-                    fixed::prepare_bound(e, d.into(), 4, 1, 1, None)
-                })
+                bound(e, d, 4, 1, 1, |e| fixed::prepare_bound(e, d, 4, 1, 1, None))
             } else {
-                up(e, d.into(), 4, 1, u64::from(data), 20, |e| {
-                    fixed::prepare(e, d.into(), 4, 1, u64::from(data), 20, None)
+                up(e, d, 4, 1, u64::from(data), 20, |e| {
+                    fixed::prepare(e, d, 4, 1, u64::from(data), 20, None)
                 })
             }
         });

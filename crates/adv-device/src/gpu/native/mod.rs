@@ -128,6 +128,7 @@ impl Gpu {
         Self::start(fallback, None)
     }
     /// Clone the active execution's GPU device on this thread, if one is running.
+    #[cfg(feature = "media")]
     pub(crate) fn current_device() -> Option<adv_gpu::Device> {
         EXECUTION.with(|cached| cached.borrow().upgrade().map(|e| e.device.clone()))
     }

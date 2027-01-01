@@ -273,12 +273,11 @@ fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
         let pointer = create(&mut env, version).addr();
         assert_eq!(pointer != 0, supported, "SDK {version:#x}");
         if supported {
-            assert!(matches!(
-                env.with_service_env(|e| com(e)
+            assert!(env.with_service_env(|e| {
+                com(e)
                     .get::<Payload>(&e.services.objects, pointer.into())
-                    .is_some()),
-                true
-            ));
+                    .is_some()
+            }));
             assert!(matches!(
                 env.ext
                     .get::<State>()

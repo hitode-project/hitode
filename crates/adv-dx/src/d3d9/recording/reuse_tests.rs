@@ -49,26 +49,22 @@ fn reuse_fixture() -> (Fixture, u32) {
 fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
     let pointer = f.device;
     assert!(matches!(
-        f.m.with_service_env(|e| dirty::flush_bound(e, pointer.into(), |_| {
-            ServiceOutcome::Return(0)
-        })),
+        f.m.with_service_env(|e| dirty::flush_bound(e, pointer, |_| { ServiceOutcome::Return(0) })),
         ServiceOutcome::Return(0)
     ));
     let indices = &buffers::Indices::new(indices.iter().copied());
     let outcome = f.m.with_service_env(|e| {
-        indexed(e, pointer.into(), (4, 1, indices), |env| {
+        indexed(e, pointer, (4, 1, indices), |env| {
             builds.set(builds.get() + 1);
-            programmable::prepare(env, pointer.into(), 4, 1, None, Some(indices), 0)
+            programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
         })
     });
     assert!(matches!(outcome, ServiceOutcome::Return(0)));
     let owner = id(f);
     let cached = frame_of(f, owner).commands().last().unwrap().clone();
     let reference =
-        f.m.with_service_env(|e| {
-            programmable::prepare(e, pointer.into(), 4, 1, None, Some(indices), 0)
-        })
-        .unwrap();
+        f.m.with_service_env(|e| programmable::prepare(e, pointer, 4, 1, None, Some(indices), 0))
+            .unwrap();
     let a =
         f.m.with_service_env(|e| key::prepare(e, owner, cached))
             .unwrap();
@@ -166,11 +162,11 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
         let indices = &buffers::Indices::new([0, 1, 2].into_iter());
         for _ in 0..220 {
             let build = |env: &mut ServiceEnv<'_>| {
-                programmable::prepare(env, pointer.into(), 4, 1, None, Some(indices), 0)
+                programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
             };
             let outcome = f.m.with_service_env(|e| {
                 if cached {
-                    indexed(e, pointer.into(), (4, 1, indices), build)
+                    indexed(e, pointer, (4, 1, indices), build)
                 } else {
                     let draw = build(e).unwrap();
                     record(e, owner, Operation::Draw(draw))
@@ -368,7 +364,7 @@ fn d3d9_reuse_invalidates_all_draw_inputs() {
         let before = builds.get();
         if name == "SetStreamSource" {
             // Keep a valid stream while changing its stride and captured span.
-            let buffer = Some(device_of(&f, d)).unwrap().hot.borrow().buffers.streams[0]
+            let buffer = device_of(&f, d).hot.borrow().buffers.streams[0]
                 .buffer
                 .unwrap();
             let Some(Payload::Buffer(buffer)) =
@@ -461,12 +457,8 @@ fn d3d9_reuse_rebases_onto_a_rotated_back_buffer_image() {
         hash(key::target_key(&f.target(f.back)))
     );
     let back = f.back;
-    let surface = f.m.with_service_env(|e| {
-        resources::resource(e, back.into())
-            .unwrap()
-            .surface
-            .unwrap()
-    });
+    let surface =
+        f.m.with_service_env(|e| resources::resource(e, back).unwrap().surface.unwrap());
     let replace = f.m.ext.get::<State>().provider.replace;
     replace(&mut f.m.ext, surface, target).unwrap();
     f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
@@ -535,14 +527,11 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
             clear(&mut f, 0xff000000);
             for &n in sequence {
                 f.okay("IDirect3DStateBlock9::Capture", &[block]);
-                let fingerprints = Some(device_of(&f, d)).unwrap().hot.borrow().fingerprints();
+                let fingerprints = device_of(&f, d).hot.borrow().fingerprints();
                 f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 2]);
                 f.okay("IDirect3DStateBlock9::Apply", &[block]);
-                assert_eq!(
-                    Some(device_of(&f, d)).unwrap().hot.borrow().fingerprints(),
-                    fingerprints
-                );
+                assert_eq!(device_of(&f, d).hot.borrow().fingerprints(), fingerprints);
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 1]);
                 let owner = id(&mut f);
                 let outcome = crate::run_service_with(&mut env(&mut f), |e| {
@@ -551,7 +540,7 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
                     } else {
                         indexed(
                             e,
-                            d.into(),
+                            d,
                             (4, 1, &buffers::Indices::new(std::iter::once(n))),
                             |_| {
                                 builds.set(builds.get() + 1);
@@ -633,9 +622,9 @@ fn d3d9_reuse_signature_prefix_rechecks_locked_streams() {
     for _ in 0..2 {
         let indices = &buffers::Indices::new([0, 1, 2].into_iter());
         let outcome = f.m.with_service_env(|e| {
-            indexed(e, d.into(), (4, 1, indices), |env| {
+            indexed(e, d, (4, 1, indices), |env| {
                 builds.set(builds.get() + 1);
-                programmable::prepare(env, d.into(), 4, 1, None, Some(indices), 0)
+                programmable::prepare(env, d, 4, 1, None, Some(indices), 0)
             })
         });
         assert!(matches!(outcome, ServiceOutcome::Return(INVALID)));
@@ -657,12 +646,8 @@ fn d3d9_reuse_signature_prefix_rechecks_target_shape() {
     let spare = f.render_target(32, 24, 22);
     let target = f.target(spare);
     let back = f.back;
-    let surface = f.m.with_service_env(|e| {
-        resources::resource(e, back.into())
-            .unwrap()
-            .surface
-            .unwrap()
-    });
+    let surface =
+        f.m.with_service_env(|e| resources::resource(e, back).unwrap().surface.unwrap());
     let replace = f.m.ext.get::<State>().provider.replace;
     replace(&mut f.m.ext, surface, target).unwrap();
     reuse_draw(&mut f, &[0, 1, 2], &builds);
@@ -1024,7 +1009,7 @@ fn unlit_draws_ignore_material_and_light_changes_for_draw_keys_and_reuse() {
     f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, block_out]);
     let block = f.m.cpu.read_u32(block_out).unwrap();
     let unlit_key_a = draw_key(&mut env(&mut f), d);
-    let fp_a = Some(device_of(&f, d)).unwrap().hot.borrow().fingerprints();
+    let fp_a = device_of(&f, d).hot.borrow().fingerprints();
 
     clear(&mut f, 0xff000000);
     f.okay("IDirect3DDevice9::BeginScene", &[d]);
@@ -1036,10 +1021,7 @@ fn unlit_draws_ignore_material_and_light_changes_for_draw_keys_and_reuse() {
     // while still changing StateBlock fingerprints so Apply restores Material.
     f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
     assert_eq!(draw_key(&mut env(&mut f), d), unlit_key_a);
-    assert_ne!(
-        Some(device_of(&f, d)).unwrap().hot.borrow().fingerprints()[0],
-        fp_a[0]
-    );
+    assert_ne!(device_of(&f, d).hot.borrow().fingerprints()[0], fp_a[0]);
     let before = f.m.ext.get::<State>().frames;
     clear(&mut f, 0xff000000);
     f.okay("IDirect3DDevice9::BeginScene", &[d]);
@@ -1051,10 +1033,7 @@ fn unlit_draws_ignore_material_and_light_changes_for_draw_keys_and_reuse() {
 
     // StateBlock::Apply must still detect the material change and restore mat_a.
     f.okay("IDirect3DStateBlock9::Apply", &[block]);
-    assert_eq!(
-        Some(device_of(&f, d)).unwrap().hot.borrow().fingerprints()[0],
-        fp_a[0]
-    );
+    assert_eq!(device_of(&f, d).hot.borrow().fingerprints()[0], fp_a[0]);
     f.okay("IDirect3DStateBlock9::Release", &[block]);
 
     // When lighting is enabled, Material changes MUST change draw_key.
