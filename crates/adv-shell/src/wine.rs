@@ -2071,6 +2071,11 @@ fn run_amd64_session(
                 gate_wait = gate.remaining(Instant::now());
             }
             if gate.frozen() {
+                let closing = close_at.map(|at| CLOSE_GRACE.saturating_sub(at.elapsed()));
+                if closing == Some(Duration::ZERO) {
+                    outcome.reason = "host_window_closed";
+                    break 'run;
+                }
                 let remaining =
                     wall_deadline.map(|limit| limit.saturating_duration_since(Instant::now()));
                 if remaining == Some(Duration::ZERO) {
@@ -2078,7 +2083,7 @@ fn run_amd64_session(
                     break 'run;
                 }
                 if !controller.has_pending() {
-                    wake.wait(remaining)
+                    wake.wait(remaining.into_iter().chain(closing).min())
                         .map_err(|e| RunError::from_message(e.to_string(), started.elapsed()))?;
                 }
                 continue;
