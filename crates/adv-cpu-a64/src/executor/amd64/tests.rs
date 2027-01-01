@@ -2715,6 +2715,24 @@ fn split_scalar_maps_match_tier0() {
     );
 }
 
+// spec: A64-AMD64-5
+#[test]
+fn split_interleaved_fields_only_when_iterations_are_disjoint() {
+    for (offset, expected) in [(4, MAP_LEN), (8, 0)] {
+        check_map(
+            &[
+                0x89, 0x0f, // mov [rdi],ecx
+                0x89, 0x57, offset, // mov [rdi+offset],edx
+                0x48, 0x83, 0xc7, 8, // add rdi,8
+                0xff, 0xc9, // dec ecx
+            ],
+            0x75,
+            |_| {},
+            |_| expected,
+        );
+    }
+}
+
 // spec: A64-AMD64-5, A64F-FP-5
 #[test]
 fn split_vector_maps_merge_exceptions_and_recover_exceptional_lanes() {

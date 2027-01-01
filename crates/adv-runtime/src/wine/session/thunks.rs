@@ -4,7 +4,7 @@
 //! 32-bit shadow CPU involvement; the scheduler carries out any waits their
 //! calls ask for.
 use super::{Host64, Session64, fronts64::Direct};
-use adv_abi::guest::ms_x64::{DirectBody64, Invocation, direct};
+use adv_abi::guest::ms_x64::{DirectBody64, Gpr, Invocation, direct};
 use adv_cpu::{GuestVa, body::Stop};
 use adv_dx::win64::{self, Entry, Host, HostParts};
 use adv_machine::amd64::{MemoryError, Placement, RX, Vm64};
@@ -68,7 +68,13 @@ impl Session64 {
                 Err(stop) => Err(format!("AMD64 body {id}: {stop:?}")),
             }
         })?;
-        self.fronts.direct.insert(entry.0, Direct::Body(guest));
+        self.fronts.direct.insert(
+            entry.0,
+            Direct::Body {
+                guest,
+                takes_size: body.uses_gpr(Gpr::R8),
+            },
+        );
         Ok(entry)
     }
 

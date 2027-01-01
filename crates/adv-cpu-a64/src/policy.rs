@@ -90,6 +90,9 @@ pub(crate) mod amd64 {
     // Saving the registers and leasing the pages costs as much as a few dozen
     // compiled iterations. Shorter kernel runs stay in the compiled loop.
     pub const MIN_BLOCK_BYTES: u64 = 4096;
+    // A linked copy can return straight to the last iteration. Count only
+    // bytes the call itself copies, excluding the first and last iterations.
+    pub const MIN_LINKED_COPY_BYTES: u64 = 768;
     pub const MIN_ROWS: u64 = 28;
     pub const MIN_PACK: u64 = 24;
 

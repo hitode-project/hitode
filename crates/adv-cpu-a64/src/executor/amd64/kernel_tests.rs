@@ -685,6 +685,36 @@ fn block_kernels_match_the_interpreter() {
 
 // spec: A64-AMD64-2, A64-AMD64-3
 #[test]
+fn linked_copy_checks_the_remaining_span_and_keeps_the_last_iteration() {
+    let case = copy();
+    for (trips, overlap, copied) in [(7, false, 0), (8, false, 6), (8, true, 0)] {
+        let mut e = make(&case.code);
+        let mut oracle = make(&case.code);
+        for cpu in [&mut e, &mut oracle] {
+            (case.setup)(cpu);
+            cpu.state.regs[9] = trips * 128;
+            if overlap {
+                cpu.state.regs[7] = SRC + 128;
+            }
+        }
+        let fuel = trips * case.count;
+        while e.charged_instructions() < fuel {
+            assert_eq!(e.dispatch(fuel - e.charged_instructions()), None);
+        }
+        for _ in 0..fuel {
+            assert_eq!(
+                oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
+                None
+            );
+        }
+        assert_eq!(e.state, oracle.state);
+        compare_memory(&e, &oracle, case.name);
+        assert_eq!(e.kernel_iterations(), copied);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
 fn kernels_stop_at_the_view_and_at_shared_host_pages() {
     for case in [
         horizontal(true, false),

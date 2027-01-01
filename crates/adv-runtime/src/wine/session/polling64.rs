@@ -67,10 +67,9 @@ impl Poller {
             .body(u64::from(key) << 32 | u64::from(state), 0);
     }
 
-    /// The native body at `entry` ran with `size` as its third argument, which
-    /// is a length for all that take one.
+    /// A bound body reports its length argument or zero. Graphics commands
+    /// pass the raw third register, which may hold a pointer.
     pub fn body(&mut self, entry: u64, size: u64) {
-        // Otherwise it holds whatever the caller left, such as a pointer.
         const LONGEST: u64 = 1 << 28;
         self.progress
             .body(entry, if size < LONGEST { size } else { 0 });

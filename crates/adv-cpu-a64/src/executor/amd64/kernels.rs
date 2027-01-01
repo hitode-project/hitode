@@ -22,7 +22,7 @@ use crate::{
         Shift::Lsl,
         Size::{W, X},
     },
-    policy::amd64::{MIN_BLOCK_BYTES, MIN_PACK, MIN_ROWS, TRACE},
+    policy::amd64::{MIN_BLOCK_BYTES, MIN_LINKED_COPY_BYTES, MIN_PACK, MIN_ROWS, TRACE},
     translate::front::amd64::{FlowControl, Instruction, K, M, gpr, trace, width},
 };
 use adv_cpu_core::amd64::{Access, Amd64State, GuestVa, SparseMemory};
@@ -504,7 +504,7 @@ unsafe extern "C" fn enter(
     // invocation. The kernel lives as long as the code that names it.
     let (state, run, kernel) = unsafe { (&mut *state, &mut *run, &*kernel) };
     let memory = unsafe { &mut *run.memory };
-    let Some(n) = kernel.run(memory, state, fuel) else {
+    let Some(n) = kernel.batch(memory, state, fuel, kernel.linked_minimum()) else {
         return fuel;
     };
     let counts = unsafe { &mut *run.counts };
@@ -558,7 +558,7 @@ impl Kernel {
         };
         let base = unit.words.len() * 4;
         let step = self.latch.step;
-        let least = (self.least() + 1).saturating_mul(step);
+        let least = (self.linked_minimum() + 1).saturating_mul(step);
         let enough = match self.latch.floor {
             Some(floor) => floor.saturating_add(least - step),
             None => least,
@@ -584,6 +584,13 @@ impl Kernel {
         branch(&mut a, None, link.cold);
         unit.words[link.offset / 4] = a::b((base - link.offset) as i32);
         unit.words.extend(a.finish());
+    }
+
+    fn linked_minimum(&self) -> u64 {
+        match self.kind {
+            Kind::Copy { bytes, .. } => MIN_LINKED_COPY_BYTES.div_ceil(bytes),
+            _ => self.least(),
+        }
     }
 
     fn least(&self) -> u64 {
@@ -657,6 +664,16 @@ impl Kernel {
     /// Run whole iterations and return their number. The caller must still
     /// have fuel for the next one, which these checks cover as well.
     pub fn run(&self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Option<u64> {
+        self.batch(memory, state, fuel, self.least())
+    }
+
+    fn batch(
+        &self,
+        memory: &mut SparseMemory,
+        state: &mut Amd64State,
+        fuel: u64,
+        minimum: u64,
+    ) -> Option<u64> {
         let mut n = self
             .latch
             .trips(state)?
@@ -665,7 +682,7 @@ impl Kernel {
         if matches!(self.kind, Kind::Pack(_)) {
             n -= n % PACK;
         }
-        if n < self.least() {
+        if n < minimum {
             return None;
         }
         let regs = &state.regs;

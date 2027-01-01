@@ -375,6 +375,16 @@ impl OffloadPlan {
                         || can_bail
                         || (lo, hi, stride, s.bytes) != (a, b, delta, width))
                 {
+                    // Equal strides repeat the same byte intervals modulo
+                    // the pitch. Check both gaps, including the wrap into
+                    // the next iteration, even for descending streams.
+                    if stride != 0 && stride == delta {
+                        let pitch = stride.abs();
+                        let gap = (i128::from(lo) - i128::from(a)).rem_euclid(pitch);
+                        if gap >= width && gap + s.bytes <= pitch {
+                            continue;
+                        }
+                    }
                     return None;
                 }
             }

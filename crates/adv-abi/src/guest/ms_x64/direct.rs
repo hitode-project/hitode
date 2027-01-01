@@ -87,6 +87,14 @@ impl DirectBody64 {
         }
     }
 
+    /// Whether the bound prototype takes an argument in this integer register.
+    pub fn uses_gpr(&self, reg: Gpr) -> bool {
+        use super::Slot;
+        self.inputs.iter().flatten().any(
+            |input| matches!(input, Input::Argument(Slot::Gpr(r) | Slot::Both(_, r)) if *r == reg),
+        )
+    }
+
     /// Run at a reentrant thunk. A long memory operation can leave the
     /// remaining prefix at the same RIP so the scheduler can preempt it.
     pub fn run_step(&self, call: Invocation<'_>, host: Host<'_>) -> Result<(), Stop> {

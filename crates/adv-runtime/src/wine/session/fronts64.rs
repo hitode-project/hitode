@@ -14,7 +14,7 @@ const KEY_STATE: u32 = 0x5553_0000;
 /// The thunk address identifies the binding. Callers can reuse numeric IDs.
 #[derive(Clone, Copy)]
 pub(super) enum Direct {
-    Body(GuestVa),
+    Body { guest: GuestVa, takes_size: bool },
     KeyState(GuestVa),
 }
 
@@ -710,9 +710,11 @@ impl Session64 {
             return self.handle_thunk(id);
         }
         let first = self.machine.state.regs[1];
-        let guest = match self.fronts.direct.get(&entry).copied() {
+        let (guest, size) = match self.fronts.direct.get(&entry).copied() {
             None => return Ok(false),
-            Some(Direct::Body(guest)) => guest,
+            // A shorter prototype leaves unrelated caller data in R8.
+            // Never use it to extend the range of tracked views.
+            Some(Direct::Body { guest, takes_size }) => (guest, if takes_size { size } else { 0 }),
             Some(Direct::KeyState(guest)) => {
                 // MS x64 INT in ECX, SHORT in AX. The thunk's RET is still ahead.
                 let key = first as u32;
