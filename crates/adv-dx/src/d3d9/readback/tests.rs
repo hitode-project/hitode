@@ -3,6 +3,26 @@ use super::*;
 use adv_cpu::{JitCpu, backend::Guest};
 use adv_machine::{ObjectLimits, Objects};
 
+// spec: GFX-COPY-4
+#[test]
+fn planar_upload_reads_chroma_across_a_win64_chunk_boundary() {
+    use adv_cpu::amd64::SparseMemory;
+    let boundary = 0x1_0010_0000;
+    let mut memory = SparseMemory::new(2);
+    memory
+        .map_zeroed(boundary - 4096, 8192, Prot::RW.into())
+        .unwrap();
+    let address = boundary - 8;
+    let nv12 = u32::from_le_bytes(*b"NV12");
+    let planes = [81, 81, 41, 41, 81, 81, 41, 41, 90, 240, 240, 110];
+    memory.write(address, &planes).unwrap();
+    assert!(memory.shared_bytes(address, planes.len()).is_none());
+    assert_eq!(
+        planar_pixels(&memory, &mut Vec::new(), address, nv12, 4, 2).unwrap(),
+        crate::dshow::yuv420_to_bgra(nv12, 4, 2, &planes).unwrap()
+    );
+}
+
 fn fixture(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     let (device, owner, pointer, id) = super::super::tests::setup(env);
     if let Some(Payload::Device(d)) = env

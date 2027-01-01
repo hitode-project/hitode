@@ -850,6 +850,27 @@ pub(super) fn unlock_op(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
     }
     unlock_internal(env, this)
 }
+
+fn planar_pixels(
+    mem: &dyn GuestMem,
+    scratch: &mut Vec<u8>,
+    address: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    let len = format::length(format, width, height)? as usize;
+    // Adjacent guest planes can span several host allocations.
+    let bytes = if let Some(bytes) = mem.shared_bytes(address, len) {
+        bytes
+    } else {
+        scratch.resize(len, 0);
+        mem.read(address, scratch).ok()?;
+        scratch.as_slice()
+    };
+    crate::dshow::yuv420_to_bgra(format, width, height, bytes).ok()
+}
+
 pub(super) fn unlock_internal(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOutcome {
     if let Some((container, level)) = resources::container_level(env, this) {
         return resources::texture_unlock_internal(env, container, level);
@@ -926,14 +947,18 @@ pub(super) fn unlock_internal(env: &mut ServiceEnv<'_>, this: u32) -> ServiceOut
         else {
             return ServiceOutcome::Return(INVALID);
         };
-        let len = format::length(planar, width, height).unwrap() as usize;
-        let Some(bytes) = env.vm.mem().shared_bytes(storage_base, len) else {
+        let state = env.ext.get_mut::<State>();
+        let Some(pixels) = planar_pixels(
+            env.vm.mem(),
+            &mut state.upload_scratch,
+            storage_base,
+            planar,
+            width,
+            height,
+        ) else {
             return ServiceOutcome::Return(INVALID);
         };
-        let Ok(pixels) = crate::dshow::yuv420_to_bgra(planar, width, height, bytes) else {
-            return ServiceOutcome::Return(INVALID);
-        };
-        let key = UploadKey::Admission(env.ext.get_mut::<State>().admit_upload());
+        let key = UploadKey::Admission(state.admit_upload());
         return dispatch_uploads(
             env,
             id,
