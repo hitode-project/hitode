@@ -15,7 +15,7 @@ use crate::{
     cache::{CHUNK, CodeCache, DOMAIN},
     encode::{self as a, Reg, Size::X},
     policy::tier1::{LOOP_LIMIT, MAX_CACHE_LEN},
-    translate::front::amd64::{Instruction, TRACE, trace_until},
+    translate::front::amd64::{FlowControl, Instruction, TRACE, trace_until},
 };
 use adv_cpu_core::{
     HostFeatures,
@@ -24,6 +24,8 @@ use adv_cpu_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
+
+mod warm;
 
 /// One independently reusable range. An older body can still be linked
 /// after a checked rebuild, so record every placement, not just the last.
@@ -288,6 +290,7 @@ pub(super) struct Store {
     ibt: Vec<Target>,
     fibers: Vec<Fiber>,
     current: usize,
+    warm: warm::Warm,
     pub completed: bool,
     #[cfg(test)]
     pub exact_values: usize,
@@ -359,6 +362,7 @@ impl Store {
         self.legacy.clear();
         self.incoming.clear();
         self.chunks.clear();
+        self.warm.reset();
         self.reset_links();
         if let Some(cache) = &mut self.cache {
             cache.truncate(0);
@@ -368,6 +372,7 @@ impl Store {
     /// No generated frame or worker holds the cache here. A larger lease
     /// changes the base. Otherwise only reuse the oldest chunk, in order.
     fn rollover(&mut self, bytes: usize) {
+        self.stop_warming();
         let cache = self.cache.as_mut().unwrap();
         if cache.resume_growth(bytes) {
             return;
@@ -652,6 +657,51 @@ impl Store {
         self.cache.as_mut()
     }
 
+    /// Follow one local jump into a short, unplaced tail. Nothing can leave
+    /// before the jump, so the tail can share the head's fuel reservation.
+    fn stitch(&self, memory: &mut SparseMemory, insns: &mut Vec<Instruction>, fuel: u64) {
+        let Some((jump, body)) = insns.split_last() else {
+            return;
+        };
+        if !jump.is_jmp_short_or_near() || insns.len() as u64 >= fuel {
+            return;
+        }
+        let target = jump.near_branch_target();
+        if let Some(entry) = self.entries.get(&insns[0].ip()) {
+            // A prefix or checked rebuild follows the original path even
+            // if another caller has since placed the tail separately.
+            let count = entry.count.min(fuel) as usize;
+            if count > insns.len() {
+                insns.extend(trace_until(memory, target, count - insns.len(), u64::MAX));
+            }
+            return;
+        }
+        const SHORT: usize = 4;
+        if insns.len() > SHORT
+            || target.saturating_sub(jump.ip()) < jump.len() as u64
+            || target >> 12 != insns[0].ip() >> 12
+            || self.entries.contains_key(&target)
+            || body
+                .iter()
+                .any(|i| i.flow_control() != FlowControl::Next || super::flags::may_stop(i))
+        {
+            return;
+        }
+        // Leave loop heads, indirect call candidates and REP to their own entries.
+        let tail = trace_until(memory, target, SHORT + 1, u64::MAX);
+        if tail.len() <= SHORT
+            && tail.iter().all(|i| match i.flow_control() {
+                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                    i.near_branch_target() > i.ip()
+                }
+                FlowControl::IndirectCall => false,
+                _ => !i.is_string_instruction(),
+            })
+        {
+            insns.extend(tail);
+        }
+    }
+
     fn place(
         &mut self,
         memory: &mut SparseMemory,
@@ -663,7 +713,14 @@ impl Store {
         // Only the owner requests a bounded prefix. It can extend beyond
         // the original cold unit once the region has been installed.
         let prefix = fuel != u64::MAX;
-        let (insns, kernel) = if prefix {
+        let mut warm = if checked || prefix {
+            None
+        } else {
+            self.claim(memory, rip)
+        };
+        let (mut insns, kernel) = if let Some(ready) = &mut warm {
+            (std::mem::take(&mut ready.insns), ready.kernel.take())
+        } else if prefix {
             (trace_until(memory, rip, fuel as usize, u64::MAX), None)
         } else if checked && let Some(entry) = self.entries.get(&rip).filter(|e| e.region.is_some())
         {
@@ -678,6 +735,9 @@ impl Store {
         if insns.is_empty() {
             return None;
         }
+        if warm.is_none() {
+            self.stitch(memory, &mut insns, fuel);
+        }
         if self.cache.is_none() {
             self.cache = fault_recovery::install_amd64(fault::redirect)
                 .and_then(|()| CodeCache::with_limit(CHUNK, MAX_CACHE_LEN, CHUNK))
@@ -685,15 +745,12 @@ impl Store {
             self.unavailable = self.cache.is_none();
             self.cache.as_ref()?;
         }
-        let counter = self.entries.get(&rip).map_or_else(
-            || {
-                self.free_counters
-                    .last()
-                    .copied()
-                    .unwrap_or(self.counters.len())
-            },
-            |e| e.counter,
-        );
+        let reserved = warm.as_ref().map(|ready| ready.counter);
+        let existing = self.entries.get(&rip).map(|e| e.counter);
+        let counter = reserved.or(existing).unwrap_or_else(|| {
+            let free = self.free_counters.last().copied();
+            free.unwrap_or(self.counters.len())
+        });
         let mut promotion = Promotion::None;
         let calls = if !checked && !prefix && insns.len() == 1 {
             super::shadow::CallLoop::discover(memory, state, &insns[0], |leaf, continuation| {
@@ -715,15 +772,19 @@ impl Store {
         } else {
             None
         };
-        let mut unit = tier1::compile_site(
-            &insns,
-            memory.aperture().map(Into::into),
-            self.features.unwrap_or_else(HostFeatures::get),
-            false,
-            counter,
-            checked || prefix,
-            calls,
-        );
+        let mut unit = if let Some(ready) = warm {
+            ready.unit
+        } else {
+            tier1::compile_site(
+                &insns,
+                memory.aperture().map(Into::into),
+                self.features.unwrap_or_else(HostFeatures::get),
+                false,
+                counter,
+                checked || prefix,
+                calls,
+            )
+        };
         let kernel = kernel.map(|mut kernel| {
             kernel.counter = counter;
             let kernel = Box::new(kernel);
@@ -734,6 +795,7 @@ impl Store {
         let root = match append(cache, &mut self.chunks, &self.soft, &mut unit) {
             Ok(root) => root,
             Err(bytes) => {
+                self.free_counters.extend(reserved);
                 self.rollover(bytes);
                 if prefix && !self.entries.contains_key(&rip) {
                     self.place(memory, state, false, u64::MAX)?;
@@ -825,6 +887,9 @@ impl Store {
                 checked,
             },
         );
+        if reserved.is_some() {
+            self.warm.placed(rip, born);
+        }
         for l in &unit.links {
             // Leave the cold backedge with the owner until it earns a region.
             if l.target == rip && candidate {
@@ -959,6 +1024,17 @@ impl Store {
         }
     }
 
+    /// Retire what the guest changed since the last dispatch.
+    pub fn sync(&mut self, memory: &SparseMemory) {
+        let key = (memory.id(), memory.code_generation());
+        if self.identity.0 != key.0 {
+            self.clear();
+        } else if self.identity.1 != key.1 {
+            self.invalidate(memory);
+        }
+        self.identity = key;
+    }
+
     pub fn run(
         &mut self,
         memory: &mut SparseMemory,
@@ -969,13 +1045,7 @@ impl Store {
         if self.unavailable {
             return Run::Interpret;
         }
-        let key = (memory.id(), memory.code_generation());
-        if self.identity.0 != key.0 {
-            self.clear();
-        } else if self.identity.1 != key.1 {
-            self.invalidate(memory);
-        }
-        self.identity = key;
+        self.sync(memory);
         self.drain();
         let rip = state.rip;
         let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
@@ -1139,6 +1209,14 @@ impl Store {
         self.serial(memory, state, fuel)
     }
 
+    /// The first placement creates what an entry into native code needs.
+    fn ready_to_enter(&mut self) {
+        if self.fibers.is_empty() {
+            self.select(0..u64::MAX);
+        }
+        self.ibt.resize(SLOTS, Target::default());
+    }
+
     fn serial(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
         let rip = state.rip;
         let ready = self.entries.get(&rip).filter(|entry| {
@@ -1151,10 +1229,7 @@ impl Store {
             if self.place(memory, state, false, u64::MAX).is_none() {
                 return Run::Interpret;
             }
-            if self.fibers.is_empty() {
-                self.select(0..u64::MAX);
-            }
-            self.ibt.resize(SLOTS, Target::default());
+            self.ready_to_enter();
             &self.entries[&rip]
         };
         // A chain can start below a loop and take a backedge before

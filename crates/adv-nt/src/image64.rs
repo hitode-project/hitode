@@ -25,6 +25,9 @@ impl From<MemoryError> for Error {
 }
 
 pub struct View {
+    /// Distinguishes this mapping from every other one of the process, at
+    /// the same base too.
+    pub mapping: u64,
     pub base: GuestVa,
     pub entry: GuestVa,
     pub il_only: bool,
@@ -49,6 +52,7 @@ impl View {
 #[derive(Default)]
 pub struct Images64 {
     views: BTreeMap<GuestVa, View>,
+    mapped: u64,
     pub(crate) templates: Vec<Option<TlsTemplate>>,
 }
 
@@ -118,7 +122,7 @@ impl Images64 {
             .iter()
             .position(Option::is_none)
             .unwrap_or(self.templates.len());
-        let (view, template) = match map_view(vm, image, base, slot as u32, shared) {
+        let (mut view, template) = match map_view(vm, image, base, slot as u32, shared) {
             Ok(mapped) => mapped,
             Err(error) => {
                 vm.unmap(base)?;
@@ -132,6 +136,8 @@ impl Images64 {
                 self.templates[slot] = template;
             }
         }
+        self.mapped += 1;
+        view.mapping = self.mapped;
         Ok(self.views.entry(base).insert_entry(view).into_mut())
     }
 
@@ -318,6 +324,7 @@ fn map_view(
     }
     Ok((
         View {
+            mapping: 0,
             base,
             entry: GuestVa(base.0 + u64::from(headers.entry_rva)),
             il_only,

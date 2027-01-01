@@ -733,6 +733,18 @@ fn direct_calls_return_only_through_the_matching_fiber_and_slot() {
 
 // spec: A64-AMD64-1
 #[test]
+fn an_empty_shadow_stack_misses_even_at_zero_slot_and_rip() {
+    let mut e = executor(&[0xc3]);
+    e.memory.map_zeroed(0, 4096, Prot::RW.into()).unwrap();
+    e.state.regs[4] = 0;
+    assert_eq!(e.dispatch(1), None);
+    assert!(e.code.native.completed);
+    assert_eq!((e.state.rip, e.state.regs[4]), (0, 8));
+    assert_eq!(e.code.native.depth(), 0);
+}
+
+// spec: A64-AMD64-1
+#[test]
 fn ret_cleanup_commits_once_with_or_without_a_complete_fiber_slot() {
     for size in [7, 8] {
         for cleanup in [0u16, 4088, 4095, u16::MAX] {
@@ -1646,6 +1658,89 @@ fn forward_diamond_promotes_and_preserves_both_exits() {
             &[],
         );
     }
+}
+
+// spec: A64-AMD64-1, A64-AMD64-3, A64-FLAG-3
+#[test]
+fn a_short_jump_shares_fuel_and_recovers_flags_in_its_tail() {
+    let head = G + 4096 - 9;
+    let tail = head + 6;
+    let code = [
+        0x83, 0xc0, 1, 0xeb, 1, 0xcc, // add eax,1; jmp tail; int3
+        0x8b, 0x14, 0x24, 0x83, 0xeb, 1, 0xcc, // mov edx,[rsp]; sub ebx,1; int3
+    ];
+    let mut e = executor(&[]);
+    let mut oracle = executor(&[]);
+    for cpu in [&mut e, &mut oracle] {
+        cpu.memory.write(head, &code).unwrap();
+    }
+    let mut start = e.state.clone();
+    start.rip = head;
+    start.regs[0] = u64::from(u32::MAX);
+    start.regs[2] = 42;
+    start.regs[4] = SP - 8;
+    for fuel in [4, 1, 2, 3] {
+        e.state = start.clone();
+        oracle.state = start.clone();
+        let before = e.charged_instructions();
+        compare_dispatch(&mut e, &mut oracle, fuel, fuel);
+        assert_eq!(e.charged_instructions() - before, fuel);
+    }
+    assert_eq!(e.observed_entries(), [(GuestVa(head), 4)]);
+
+    // A separate arrival at the tail must not split the checked rebuild.
+    e.state.rip = tail;
+    assert_eq!(e.dispatch(2), None);
+    start.regs[4] -= 1;
+    e.state = start.clone();
+    oracle.state = start.clone();
+    compare_dispatch(&mut e, &mut oracle, 4, 4);
+
+    // A write on the second page retires both placements.
+    start.regs[4] = SP - 8;
+    for cpu in [&mut e, &mut oracle] {
+        cpu.memory.write(tail + 5, &[2]).unwrap();
+        cpu.state = start.clone();
+    }
+    compare_dispatch(&mut e, &mut oracle, 4, 4);
+    assert_eq!(e.observed_entries(), [(GuestVa(head), 1)]);
+    start.regs[4] = SP;
+    e.state = start.clone();
+    oracle.state = start;
+    for _ in 0..2 {
+        oracle.state.step(&mut oracle.memory).unwrap();
+    }
+    let exit = oracle.tier0.step(&mut oracle.state, &mut oracle.memory);
+    assert!(matches!(exit, Some(Exit64::Fault(_))));
+    assert_eq!(e.dispatch(4), exit);
+    assert_eq!(e.state.rip, tail);
+    assert_eq!(e.state, oracle.state);
+}
+
+// spec: A64-AMD64-1, A64-CTL-10
+#[test]
+fn a_stitched_tail_at_the_address_limit_still_watches_its_code() {
+    let mut m = SparseMemory::new(2);
+    for page in [0, u64::MAX - 4095] {
+        m.map_zeroed(page, 4096, Prot::RWX.into()).unwrap();
+    }
+    let head = u64::MAX - 3;
+    m.write(head, &[0xeb, 1, 0xcc, 0x90]).unwrap(); // jmp to last byte; nop
+    m.write(0, &[0x90, 0xcc]).unwrap();
+    let mut e = Amd64Executor::new(m);
+    e.state.rip = head;
+    e.dispatch(3);
+    assert!(e.code.native.ready(&e.memory, head));
+    e.memory.write(u64::MAX, &[0xcc]).unwrap();
+    assert!(!e.observed_entries().iter().any(|e| e.0 == GuestVa(head)));
+
+    // Reaching the trace limit exactly must not reopen the trace at zero.
+    const N: usize = crate::translate::front::amd64::TRACE;
+    let head = 0u64.wrapping_sub(N as u64);
+    e.memory.write(head, &[0x90; N]).unwrap();
+    e.memory.write(0, &[0xeb, (head - 2) as u8]).unwrap();
+    let (insns, _) = super::kernels::Kernel::discover(&mut e.memory, head);
+    assert_eq!(insns.len(), N);
 }
 
 // spec: A64-FLAG-2, A64-AMD64-3
@@ -4137,36 +4232,26 @@ fn promoted_mmx_conversion_loop_matches_the_interpreter() {
 // spec: A64-CTL-13, A64-AMD64-1, A64-MEM-5
 #[test]
 fn overflow_relocates_a_blocked_amd64_cache_and_preserves_fault_recovery() {
-    let start = || {
-        let mut e = executor(&[
-            0x48, 0x83, 0xc0, 0x01, // add rax, 1
-            0x48, 0x8b, 0x19, // mov rbx, [rcx]
-            0x90, // nop
-        ]);
-        e.state.regs[1] = DATA;
-        e.memory.write(DATA, &0x1234_5678u64.to_le_bytes()).unwrap();
-        assert_eq!(e.dispatch(1), None);
-        assert!(e.code.native.completed);
-        assert_eq!(e.state.regs[0], 1);
-        e
-    };
-    // Block in-place growth with an adjacent pool lease, mirroring a long-lived
-    // sibling process occupying the next slot in the shared prepared pool. A
-    // lease takes the first hole, which other tests may leave anywhere, so keep
-    // each pair that is apart and try the next place.
-    let mut apart = Vec::new();
-    let (mut e, initial_len, initial_base, _blocker) = loop {
-        let mut e = start();
-        let cache = e.code.native.cache_mut().unwrap();
-        let (len, base) = (cache.len(), cache.base());
-        let blocker = crate::cache::CodeCache::with_limit(len, len, len).expect("pool lease");
-        if blocker.base() == base + len {
-            break (e, len, base, blocker);
-        }
-        apart.push((e, blocker));
-        assert!(apart.len() < 16);
-    };
-    drop(apart);
+    if !crate::cache::tests::isolated_pool(
+        "executor::amd64::tests::overflow_relocates_a_blocked_amd64_cache_and_preserves_fault_recovery",
+    ) {
+        return;
+    }
+    let mut e = executor(&[
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1
+        0x48, 0x8b, 0x19, // mov rbx, [rcx]
+        0x90, // nop
+    ]);
+    e.state.regs[1] = DATA;
+    e.memory.write(DATA, &0x1234_5678u64.to_le_bytes()).unwrap();
+    assert_eq!(e.dispatch(1), None);
+    assert!(e.code.native.completed);
+    assert_eq!(e.state.regs[0], 1);
+    let cache = e.code.native.cache_mut().unwrap();
+    let (initial_len, initial_base) = (cache.len(), cache.base());
+    // A fixed-size lease deliberately takes the space next to the cache.
+    let blocker = crate::cache::CodeCache::new(initial_len).unwrap();
+    assert_eq!(blocker.base(), initial_base + initial_len);
 
     // Exhaust the current lease so the next placement must roll over.
     {

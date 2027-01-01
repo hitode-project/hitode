@@ -31,15 +31,40 @@ impl CodePool {
 
     /// None is a capability limit: the caller must use Tier 0 for this process.
     pub fn lease(&self, len: usize) -> Option<CodeLease> {
+        self.lease_growing(len, len)
+    }
+
+    /// Give a growing cache room on both sides of the split. Only `len`
+    /// bytes are leased. The preferred extent is neither reserved nor a cap.
+    pub fn lease_growing(&self, len: usize, preferred: usize) -> Option<CodeLease> {
         if len == 0 || !len.is_multiple_of(self.alignment) {
             return None;
         }
         let mut free = self.free.lock().unwrap();
-        let index = free.iter().position(|range| range.len() >= len)?;
-        let start = free[index].start;
-        free[index].start += len;
+        let index = if preferred > len {
+            free.iter()
+                .enumerate()
+                .max_by_key(|(_, hole)| hole.len())?
+                .0
+        } else {
+            free.iter().position(|range| range.len() >= len)?
+        };
+        let hole = free[index].clone();
+        let slack = hole.len().checked_sub(len)?;
+        // An owner immediately to the left can only grow forwards. Split the
+        // slack in whole units, up to the preferred extent on the right.
+        let start = if hole.start == 0 || preferred <= len {
+            hole.start
+        } else {
+            let right = (preferred - len).min(slack / 2);
+            hole.start + (slack - right) / len * len
+        };
+        free[index].start = start + len;
         if free[index].is_empty() {
             free.remove(index);
+        }
+        if start > hole.start {
+            free.insert(index, hole.start..start);
         }
         Some(CodeLease {
             pool: self.clone(),

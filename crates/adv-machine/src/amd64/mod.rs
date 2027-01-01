@@ -333,6 +333,17 @@ impl Machine64 {
         let entries: Vec<_> = entries.iter().copied().map(GuestVa).collect();
         self.with_memory(|executor| executor.warm_entries(&entries))
     }
+
+    /// Spend one bounded step, between two slices, on translating entries
+    /// that an earlier run reached. Return whether another step has work left.
+    pub fn prepare_entries(&mut self, next: impl FnMut() -> Option<u64>) -> bool {
+        self.with_memory(|executor| executor.prepare_entries(next))
+    }
+
+    /// What became of the prepared entries whose addresses are in `within`.
+    pub fn prepared_entries(&self, within: std::ops::Range<u64>) -> adv_cpu::amd64::Prepared {
+        self.cpu.executor.prepared_entries(within)
+    }
 }
 
 impl<C> Machine64<C> {

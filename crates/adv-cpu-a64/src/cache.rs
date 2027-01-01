@@ -121,7 +121,8 @@ impl CodeCache {
             ));
         }
         let pool = prepared_pool()?;
-        let (write, exec, storage, max_len) = match lease(&pool.ranges, initial, strict_pool()) {
+        let allocation = lease(&pool.ranges, initial, max_len, strict_pool());
+        let (write, exec, storage, max_len) = match allocation {
             Some(lease) => {
                 let offset = lease.range().start;
                 // SAFETY: this disjoint lease stays inside the process-lifetime pool.
@@ -413,10 +414,10 @@ enum Storage {
 /// Strict hosts halve the request down to `MIN_LEASE` before giving up:
 /// a smaller cache only resets more often, while Tier 0 is far slower.
 const MIN_LEASE: usize = 4 << 20;
-fn lease(pool: &CodePool, len: usize, strict: bool) -> Option<CodeLease> {
+fn lease(pool: &CodePool, len: usize, max_len: usize, strict: bool) -> Option<CodeLease> {
     let mut want = len;
     loop {
-        if let Some(lease) = pool.lease(want) {
+        if let Some(lease) = pool.lease_growing(want, max_len.min(DOMAIN)) {
             return Some(lease);
         }
         if !strict || want <= MIN_LEASE || !(want / 2).is_multiple_of(pool.alignment()) {
@@ -599,7 +600,7 @@ fn page_size() -> Result<usize, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::encode::Size::W;
     use crate::encode::*;
@@ -738,15 +739,35 @@ mod tests {
     fn strict_pools_shrink_leases_before_giving_up() {
         let pool = CodePool::new(64 << 20, page_size().unwrap()).unwrap();
         let _held = pool.lease(58 << 20).unwrap();
-        assert!(lease(&pool, 8 << 20, false).is_none());
-        let small = lease(&pool, 8 << 20, true).unwrap();
+        assert!(lease(&pool, 8 << 20, MAX_LEN, false).is_none());
+        let small = lease(&pool, 8 << 20, MAX_LEN, true).unwrap();
         assert_eq!(small.range().len(), MIN_LEASE);
-        assert!(lease(&pool, 8 << 20, true).is_none());
+        assert!(lease(&pool, 8 << 20, MAX_LEN, true).is_none());
     }
 
-    // spec: A64-CTL-1, A64-CTL-13, A64-ISA-3
+    // spec: A64-CTL-1, A64-CTL-13
     #[test]
-    fn pool_exhaustion_runs_tier_zero_without_new_mappings() {
+    fn interleaved_processes_grow_without_moving_live_code() {
+        let pool = CodePool::new(MAX_LEN, page_size().unwrap()).unwrap();
+        let mut main = lease(&pool, CHUNK, MAX_LEN, true).unwrap();
+        let base = main.range().start;
+        assert_eq!(main.extend(3 * CHUNK, CHUNK), 3 * CHUNK);
+        let mut child = lease(&pool, CHUNK, MAX_LEN, true).unwrap();
+        let child_base = child.range().start;
+        for extra in [4, 8, 16] {
+            assert_eq!(main.extend(extra * CHUNK, CHUNK), extra * CHUNK);
+            assert_eq!(child.extend(CHUNK, CHUNK), CHUNK);
+        }
+        assert_eq!(main.range().start, base);
+        assert_eq!(child.range().start, child_base);
+        let spare = pool.lease(DOMAIN).unwrap();
+        drop((child, spare));
+        assert_eq!(main.extend(MAX_LEN, CHUNK), MAX_LEN / 2);
+    }
+
+    // Tests requiring a particular neighbor or a fully exhausted pool must
+    // not share the process-wide mapping with concurrent native tests.
+    pub(crate) fn isolated_pool(test: &str) -> bool {
         if std::env::var_os("ADV_POOL_EXHAUSTION_CHILD").is_none() {
             let exe = std::env::current_exe().unwrap();
             let mut command =
@@ -759,19 +780,26 @@ mod tests {
                     None => std::process::Command::new(exe),
                 };
             let output = command
-                .args([
-                    "--exact",
-                    "cache::tests::pool_exhaustion_runs_tier_zero_without_new_mappings",
-                ])
+                .args(["--exact", test])
                 .env("ADV_POOL_EXHAUSTION_CHILD", "1")
                 .env("ADV_A64_CODE_POOL_MIB", "64")
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success(),
-                "{}",
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            return false;
+        }
+        true
+    }
+
+    // spec: A64-CTL-1, A64-CTL-13, A64-ISA-3
+    #[test]
+    fn pool_exhaustion_runs_tier_zero_without_new_mappings() {
+        if !isolated_pool("cache::tests::pool_exhaustion_runs_tier_zero_without_new_mappings") {
             return;
         }
         let pool = prepared_pool().unwrap();

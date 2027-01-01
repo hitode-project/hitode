@@ -3,7 +3,7 @@
 //! [`adv_machine::amd64::Vm64`] through [`adv_machine::ServiceEnv`], with zero
 //! 32-bit shadow CPU involvement; the scheduler carries out any waits their
 //! calls ask for.
-use super::{Host64, Session64};
+use super::{Host64, Session64, fronts64::Direct};
 use adv_abi::guest::ms_x64::{DirectBody64, Invocation, direct};
 use adv_cpu::{GuestVa, body::Stop};
 use adv_dx::win64::{self, Entry, Host, HostParts};
@@ -68,7 +68,7 @@ impl Session64 {
                 Err(stop) => Err(format!("AMD64 body {id}: {stop:?}")),
             }
         })?;
-        self.fronts.direct.insert(entry.0, guest);
+        self.fronts.direct.insert(entry.0, Direct::Body(guest));
         Ok(entry)
     }
 

@@ -95,6 +95,9 @@ impl Proof {
         for (n, i) in insns.iter().enumerate() {
             let Some(sp) = delta else { break };
             let operand = match i.mnemonic() {
+                // A terminal return slot alone can use the indexed access
+                // and its own aperture check without building a frame base.
+                M::Call | M::Ret if proof.range.is_none() => None,
                 M::Call | M::Push | M::Pushfq => Some((sp - 8, 8)),
                 M::Pop | M::Ret | M::Popfq => Some((sp, 8)),
                 M::Pushf => Some((sp - 2, 2)),
@@ -296,7 +299,6 @@ fn emit_site(
     let mut proof = Proof::new(insns, provable);
     let exit = a.label();
     let end = a.label();
-    let indirect = a.label();
     let slow = a.label();
     let guest = window.map_or(0, |w| w.base);
     if optimize {
@@ -377,6 +379,7 @@ fn emit_site(
         increment(&mut l.a, counter, None);
     }
     let mut edges = Vec::new();
+    let mut return_literal = None;
     let mut stops: Vec<(_, _, _, &[flags::Owed])> = Vec::new();
     if l.a.refers(slow) {
         stops.push((slow, l.rip, abi::GUARD, &[]));
@@ -499,7 +502,7 @@ fn emit_site(
                 stops.push((done, i.next_ip(), 0, &plan.ops[n + 1].before));
                 tier2::pair(&mut l, i, &insns[n + 1], done);
             }
-            M::Jmp if dynamic => l.a.b(indirect),
+            M::Jmp if dynamic => shadow::indirect(&mut l.a, exit),
             M::Jmp if optimize && i.near_branch_target() == insns[0].ip() => l.a.b(head),
             _ if optimize
                 && i.is_jcc_short_or_near()
@@ -511,7 +514,13 @@ fn emit_site(
             M::Push | M::Call | M::Pushf | M::Pushfq => {
                 let bytes = if i.mnemonic() == M::Pushf { 2 } else { 8 };
                 let call = i.mnemonic() == M::Call;
-                if call {
+                if call && n + 1 == insns.len() && i.next_ip() > u32::MAX as u64 {
+                    // The stack store and the unlinked continuation need
+                    // the same full-width return address.
+                    let label = l.a.label();
+                    l.a.ldr_literal(r(0), label);
+                    return_literal = Some((i.next_ip(), label));
+                } else if call {
                     imm(&mut l.a, r(0), i.next_ip())
                 } else if matches!(i.mnemonic(), M::Pushf | M::Pushfq) {
                     abi::publish_flags(&mut l.a, r(0));
@@ -532,7 +541,7 @@ fn emit_site(
                     let continuation = l.a.label();
                     shadow::push(&mut l.a, continuation, i.next_ip());
                     if dynamic {
-                        l.a.b(indirect)
+                        shadow::indirect(&mut l.a, exit);
                     } else {
                         edge(&mut l.a, &mut edges, i.near_branch_target(), true);
                     }
@@ -542,11 +551,11 @@ fn emit_site(
             M::Pop | M::Ret | M::Popf | M::Popfq => {
                 let bytes = if i.mnemonic() == M::Popf { 2 } else { 8 };
                 if !l.frame(NEXT, bytes, false) {
-                    l.a.emit(a::mov(X, EA, RSP));
+                    l.place.reg = RSP;
                     l.memory(NEXT, bytes, false, l.elide);
                 }
                 if i.mnemonic() == M::Ret {
-                    shadow::pop(&mut l.a, i.immediate16(), indirect, l.slow);
+                    shadow::pop(&mut l.a, i.immediate16(), exit, l.slow);
                 } else if matches!(i.mnemonic(), M::Popf | M::Popfq) {
                     let mask = adv_cpu_core::amd64::apply_popf(0, u64::MAX, bytes as usize);
                     imm(&mut l.a, r(0), mask);
@@ -578,7 +587,9 @@ fn emit_site(
                     .iter()
                     .position(|j| j.ip() == i.near_branch_target() && j.ip() > i.ip())
                 {
-                    l.a.b(labels[dest])
+                    if dest != n + 1 {
+                        l.a.b(labels[dest])
+                    }
                 } else {
                     edge(&mut l.a, &mut edges, i.near_branch_target(), false)
                 }
@@ -716,7 +727,11 @@ fn emit_site(
         l.a.bind(e.label);
         let offset = e.offset;
         let cold = l.a.offset();
-        imm(&mut l.a, NEXT, e.target);
+        if let Some((_, label)) = return_literal.filter(|&(rip, _)| rip == e.target) {
+            l.a.ldr_literal(NEXT, label);
+        } else {
+            imm(&mut l.a, NEXT, e.target);
+        }
         l.a.b(exit);
         let veneer = l.a.offset();
         l.a.emit_all(&[a::NOP; 3]);
@@ -727,6 +742,10 @@ fn emit_site(
             target: e.target,
             call: e.call,
         });
+    }
+    if let Some((rip, label)) = return_literal {
+        l.a.bind(label);
+        l.a.emit_all(&[rip as u32, (rip >> 32) as u32]);
     }
     for (label, rip, replay, owed) in stops {
         l.a.bind(label);
@@ -751,12 +770,6 @@ fn emit_site(
     l.cold_memory(insns, exit);
     for (site, label) in l.sites.iter_mut().zip(recoveries) {
         site.resume = l.a.position(site.checked.unwrap_or(label))
-    }
-    if insns.iter().any(|i| {
-        matches!(i.mnemonic(), M::Ret | M::Call | M::Jmp) && i.op0_kind() != K::NearBranch64
-    }) {
-        l.a.bind(indirect);
-        shadow::indirect(&mut l.a, exit);
     }
     l.a.bind(exit);
     imm(&mut l.a, r(0), 0);

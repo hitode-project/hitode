@@ -326,7 +326,7 @@ Launcher defaults are [separate](#runtime).
 | `--no-tiering` | Diagnostic | Absent. Set to stay at Tier 1 without optimized loops or worker jobs. |
 | `--no-region-linking` | Diagnostic | Absent. Set to return to the dispatcher between regions. |
 | `--sync-compilation` | Diagnostic | Absent. Set to compile on the execution thread. |
-| `--no-code-cache` | Diagnostic | Absent. Set to disable `adv-shell`'s persistent translation-index metadata cache (keyed by full executable SHA-256, `HostFeatures`, host page size and compact-window mode; no raw A64 machine code is persisted under A64-ISA-2). |
+| `--no-code-cache` | Diagnostic | Absent. Set to disable `adv-shell`'s persistent translation-index metadata cache (one index per program and, for Win64, per DLL, keyed by the file's SHA-256, `HostFeatures`, host page size and compact-window mode; no raw A64 machine code is persisted under A64-ISA-2). |
 | `--no-time-skip` | Diagnostic | Absent: startup clock polling and Ctrl time skip allowed when their conditions hold |
 | `--codepage` | Feature | `auto`: 936 for marked or mostly GB2312 executables, otherwise 932; `932`, `936` and `950` (Big5) override |
 | `--headless` | Fixture | Off: a host window is shown |

@@ -81,6 +81,15 @@ pub struct ShadowReturn {
     pub return_slot_rsp: GuestVa,
 }
 
+/// Entries translated ahead of the guest, and how many of them it reached.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prepared {
+    pub placed: usize,
+    pub used: usize,
+    /// Units discarded across the process because their bytes changed.
+    pub total_stale: usize,
+}
+
 #[derive(Default)]
 pub struct CodeStore {
     domains: Vec<CodeLease>,
@@ -127,9 +136,12 @@ impl Amd64Executor {
 
     /// Current executable entries, hottest first. Warming an address does
     /// not count as execution, and stale page versions contribute no hits.
-    pub fn observed_entries(&self) -> Vec<(GuestVa, u32)> {
+    /// A code write after the last dispatch retires only what it reaches.
+    pub fn observed_entries(&mut self) -> Vec<(GuestVa, u32)> {
         let counts: rustc_hash::FxHashMap<u64, u32> =
             self.tier0.observations(&self.memory).collect();
+        #[cfg(native)]
+        self.code.native.sync(&self.memory);
         #[cfg(native)]
         let counts = self.code.native.observe(&self.memory, counts);
         let mut entries: Vec<_> = counts
@@ -147,6 +159,35 @@ impl Amd64Executor {
             .iter()
             .filter(|rip| self.tier0.warm(rip.0, &mut self.memory))
             .count()
+    }
+
+    /// Spend one bounded step, between two slices, on translating entries
+    /// that an earlier run reached. `next` gives addresses in the current
+    /// address space. Return whether another step has work left. Tier 0
+    /// decodes on demand, so without native code there is none.
+    #[cfg_attr(not(native), allow(unused_variables))]
+    pub fn prepare_entries(&mut self, next: impl FnMut() -> Option<u64>) -> bool {
+        #[cfg(native)]
+        {
+            self.code.native.prepare_entries(&mut self.memory, next)
+        }
+        #[cfg(not(native))]
+        {
+            false
+        }
+    }
+
+    /// What became of the prepared entries whose addresses are in `within`.
+    #[cfg_attr(not(native), allow(unused_variables))]
+    pub fn prepared_entries(&self, within: Range<u64>) -> Prepared {
+        #[cfg(native)]
+        {
+            self.code.native.prepared(within)
+        }
+        #[cfg(not(native))]
+        {
+            Prepared::default()
+        }
     }
 
     pub fn execution_mode(&self) -> ExecutionMode {

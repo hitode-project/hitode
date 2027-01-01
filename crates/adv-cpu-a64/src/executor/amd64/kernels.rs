@@ -529,14 +529,15 @@ impl Kernel {
             let kernel = Self::detect(&insns);
             return (insns, kernel);
         }
-        if insns.len() < TRACE
-            || match insns[insns.len() - 1].flow_control() {
+        if insns.len() < TRACE {
+            return (insns, None);
+        }
+        let last = &insns[insns.len() - 1];
+        if last.next_ip() < rip
+            || match last.flow_control() {
                 FlowControl::Next => false,
                 // A backward branch ends its trace on purpose.
-                FlowControl::ConditionalBranch => {
-                    let last = &insns[insns.len() - 1];
-                    last.near_branch_target() <= last.ip()
-                }
+                FlowControl::ConditionalBranch => last.near_branch_target() <= last.ip(),
                 _ => true,
             }
         {
@@ -544,7 +545,7 @@ impl Kernel {
         }
         // Most paths run into this next unit anyway, so watching its bytes
         // early changes little.
-        let rest = trace(memory, insns[insns.len() - 1].next_ip());
+        let rest = trace(memory, last.next_ip());
         let whole = [&insns[..], &rest].concat();
         if tier2::candidate(&whole) {
             let kernel = Self::detect(&whole);

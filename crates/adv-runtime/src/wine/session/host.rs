@@ -267,6 +267,9 @@ impl Host {
                 .map_err(|e| e.to_string())?,
             hotpatch: Default::default(),
         };
+        if let Some(observe) = native_options.program_observer {
+            observe(&bytes);
+        }
         let mut session = Self::native_process(
             config,
             &drive,
@@ -279,6 +282,7 @@ impl Host {
             wake,
             native_options.graphics || has_gpu,
             native_options.frames,
+            native_options.image_observer,
             prepare,
         )?;
         session.time_skip = native_options.time_skip;
@@ -314,6 +318,7 @@ impl Host {
         wake: WakeEvent,
         graphics: bool,
         frames: Option<(crate::FrameProducer, WakeEvent)>,
+        image_observer: Option<ImageObserver64>,
         prepare: impl FnOnce(&mut Machine64, &mut Elf64Session) -> Result<(), String>,
     ) -> Result<Session64, String> {
         use adv_cpu::GuestVa;
@@ -632,6 +637,7 @@ impl Host {
             held_input: None,
             idle_until: None,
             round: Default::default(),
+            image_observer,
             processes_spawned: 1,
         };
         if graphics || frames.is_some() {
@@ -646,6 +652,7 @@ impl Host {
                 &bytes,
             )?;
         }
+        session.image_loaded(native_base.0, bytes);
         let deadline = session.deadline();
         for callback in callbacks {
             let entry = session.machine.state.clone();

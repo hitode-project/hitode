@@ -114,6 +114,12 @@ impl UserServices {
     }
 }
 
+/// NtUserGetKeyState on an existing queue. Wine creates a missing queue.
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub fn queue_key_state(tid: u32, key: u32) -> Option<u32> {
+    adv_wineserver::key_state(tid, key).map(|state| (state & 0x81) as i8 as i32 as u32)
+}
+
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod bodies {
     use super::*;
@@ -318,13 +324,13 @@ mod bodies {
     adv_cpu::body!(pub(crate) KEY_STATE = key_state, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);
 
     fn key_state<M: Mem>(mem: &mut M, [key, ..]: [u32; 7]) -> Result<Ret, Stop> {
-        let state = adv_wineserver::key_state(mem.services().thread, key).ok_or(Stop::Guest)?;
+        let state = queue_key_state(mem.services().thread, key).ok_or(Stop::Guest)?;
         if state & 0x80 == 0 {
             unsafe { adv_machine::service::event_read(mem.services()) };
         } else {
             unsafe { adv_machine::service::work(mem.services()) };
         }
-        Ok(Ret::from((state & 0x81) as i8 as i32 as u32))
+        Ok(Ret::from(state))
     }
 
     adv_cpu::body!(pub(crate) KEYBOARD_STATE = keyboard_state, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);

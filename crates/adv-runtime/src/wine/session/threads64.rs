@@ -354,6 +354,7 @@ impl Session64 {
             }
             Action::Image { base, path, bytes } => {
                 self.bind_image(base, &path, &bytes)?;
+                self.image_loaded(base.0, bytes);
                 return Ok(false);
             }
             Action::UnixLibrary {
@@ -1048,21 +1049,27 @@ impl Session64 {
                         self.threads[self.current].poller.ran(retired);
                         self.machine.set_execution_budget(budget);
                         let stop = stop.map_err(|s| format!("shared mapping: {s:#x}"))?;
-                        let (entry, size) = (self.machine.state.rip, self.machine.state.regs[8]);
-                        if let Stop64::HostCall(id) = stop
-                            && self.handle_direct(id)?
-                        {
-                            self.threads[self.current].poller.body(entry, size);
-                            refresh = false;
-                            if self.interruptible && self.wake.frontend_pending() {
-                                break Stop64::Budget;
+                        match stop {
+                            Stop64::HostCall(id) if self.handle_direct(id)? => (),
+                            Stop64::Syscall(number) => {
+                                self.refresh_time_at(Instant::now())?;
+                                if !amd64::try_counter(
+                                    &mut self.machine,
+                                    &self.process,
+                                    number,
+                                    &self.host.services.clock,
+                                    self.current as u32,
+                                ) {
+                                    break stop;
+                                }
+                                self.threads[self.current].poller.counter(number);
                             }
-                            continue;
+                            _ => break stop,
                         }
-                        if matches!(stop, Stop64::Syscall(_)) {
-                            self.refresh_time_at(Instant::now())?;
+                        refresh = false;
+                        if self.interruptible && self.wake.frontend_pending() {
+                            break Stop64::Budget;
                         }
-                        break stop;
                     };
                     (stop, false)
                 };

@@ -8,8 +8,8 @@
 //! `(cache_schema_version, guest_arch, image_identity_hash, host_features_bits,
 //!   host_page_size, compact_window_flag)`
 //! where `image_identity_hash` is the full streaming SHA-256 over the entire
-//! guest executable so switching devices, changing `ADV_HOST_FEATURES`,
-//! upgrading Hitode, or patching any byte anywhere in a game executable always
+//! program or DLL, so switching devices, changing `ADV_HOST_FEATURES`,
+//! upgrading Hitode, or patching any byte anywhere in that file always
 //! misses cleanly with zero stale-code risk.
 //!
 //! Files carry a versioned binary envelope with an embedded key digest and a

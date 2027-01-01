@@ -16,6 +16,8 @@ pub use fronts64::{Host64, Win64Options};
 mod family;
 mod host;
 mod hotpatch;
+mod images64;
+pub use images64::{ImageObserver64, MappedImage64};
 mod installed;
 mod interactive;
 mod locale;
@@ -230,6 +232,7 @@ pub struct Session64 {
     idle_until: Option<Option<u64>>,
     /// The polling round of its threads (PROC-CLOCK-7).
     round: polling64::Round,
+    image_observer: Option<ImageObserver64>,
     pub processes_spawned: u32,
     root: Option<Box<NativeRoot>>,
 }

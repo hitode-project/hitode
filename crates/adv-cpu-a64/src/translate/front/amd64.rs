@@ -221,7 +221,9 @@ pub(crate) fn trace_until(
     let mut rip = start;
     let mut insns = Vec::new();
     for _ in 0..limit {
-        if rip > last {
+        // Page dependencies cover a single ascending interval, even when
+        // the final instruction ends at the top of the address space.
+        if rip < start || rip > last {
             break;
         }
         let Ok(i) = memory.with_executable_bytes(rip, |bytes| {

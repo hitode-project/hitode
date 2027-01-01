@@ -313,6 +313,7 @@ pub(super) fn analyze(insns: &[Instruction], writes: &[u16], optimize: bool) -> 
                 return Edge::None;
             }
             match insns.iter().position(|j| j.ip() == i.near_branch_target()) {
+                Some(to) if to == n + 1 && i.mnemonic() == M::Jmp => Edge::None,
                 Some(to) if to > n => {
                     joins[to] = true;
                     Edge::Join(to)

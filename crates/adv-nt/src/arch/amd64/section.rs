@@ -1047,4 +1047,16 @@ fn relocatable_dll_prefers_aperture_then_falls_back_above_while_preserving_fixed
         image_placement(&m.vm, &reloc_dll, high_base, high_base, 0),
         Placement::Fixed(GuestVa(b)) if b == high_base
     ));
+
+    // The same file at the same base is still another mapping.
+    let at = Placement::Fixed(GuestVa(0x2_0000_0000));
+    let mut map = || {
+        let view = images.map(&mut m.vm, &reloc_dll, at).unwrap();
+        let (base, mapping) = (view.base, view.mapping);
+        images.unmap(&mut m.vm, base).unwrap();
+        (base, mapping)
+    };
+    let (first, again) = (map(), map());
+    assert_eq!(first.0, again.0);
+    assert_ne!(first.1, again.1);
 }

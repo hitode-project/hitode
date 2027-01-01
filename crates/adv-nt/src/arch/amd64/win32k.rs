@@ -206,7 +206,7 @@ fn dispatch(
         0x13d0 => adv_wineserver::user_service(tid, 0, [hwnd, 0, 0, 0], None)
             .map_or(0, |r| r[0] as i16 as i32 as u32),
         #[cfg(any(target_vendor = "apple", target_os = "android"))]
-        0x1410 => adv_wineserver::key_state(tid, hwnd).map_or(0, |v| v as i8 as i32 as u32),
+        0x1410 => crate::native::queue_key_state(tid, hwnd).unwrap_or(0),
         _ => 0,
     };
     Ok(u64::from(result))

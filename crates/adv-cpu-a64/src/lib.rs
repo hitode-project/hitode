@@ -8,7 +8,9 @@
 /// AMD64 execution and the shared long-mode guest interface.
 pub mod amd64 {
     pub use crate::cpu::amd64::Amd64Cpu;
-    pub use crate::executor::amd64::{Amd64Executor, CodeStore, ExecutionMode, ShadowReturn};
+    pub use crate::executor::amd64::{
+        Amd64Executor, CodeStore, ExecutionMode, Prepared, ShadowReturn,
+    };
     pub use adv_cpu_core::amd64::*;
 
     #[cfg(all(test, unix))]

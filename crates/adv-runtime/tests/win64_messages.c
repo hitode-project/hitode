@@ -20,5 +20,11 @@ int main(void)
     if (!PeekMessageW(&msg, hwnd, WM_APP, WM_APP, PM_REMOVE)) return 4;
     if (DispatchMessageW(&msg) != 42) return 5;
     if (PeekMessageW(&msg, hwnd, WM_APP, WM_APP, PM_REMOVE)) return 6;
+    // spec: NAT-BODY-12
+    BYTE keys[256] = {0};
+    keys['A'] = 0xff;
+    if (!SetKeyboardState(keys) || GetKeyState('A') != (SHORT)0xff81) return 8;
+    keys['A'] = 1;
+    if (!SetKeyboardState(keys) || GetKeyState('A') != 1) return 9;
     return DestroyWindow(hwnd) ? 0 : 7;
 }

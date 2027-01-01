@@ -15,7 +15,9 @@ use std::{
 const EMPTY: ShadowReturn = ShadowReturn {
     host_continuation: 0,
     guest_return_rip: GuestVa(0),
-    return_slot_rsp: GuestVa(0),
+    // A successful guest stack read can never start at a noncanonical
+    // address. The bottom entry therefore fails the ordinary slot check.
+    return_slot_rsp: GuestVa(1 << 47),
 };
 pub(super) struct Fiber {
     pub bounds: Range<u64>,
@@ -141,7 +143,7 @@ pub(super) fn push(a: &mut Asm, continuation: Label, rip: u64) {
 }
 
 /// NEXT holds the return RIP. Neither stack changes until the target is valid.
-pub(super) fn pop(a: &mut Asm, cleanup: u16, indirect: Label, fault: Label) {
+pub(super) fn pop(a: &mut Asm, cleanup: u16, exit: Label, fault: Label) {
     let advance = |a: &mut Asm| {
         let bytes = 8 + u32::from(cleanup);
         if bytes >= 4096 {
@@ -154,15 +156,19 @@ pub(super) fn pop(a: &mut Asm, cleanup: u16, indirect: Label, fault: Label) {
     let miss = a.label();
     a.emit_all(&[
         a::ldr(X, r(2), RUN, TOP),
-        a::ldr(X, r(0), r(2), 16),
-        a::ldp(X, a::Index::Post, r(3), r(4), r(2), -(STRIDE as i32)),
-    ]);
-    a.cbz(X, false, r(3), miss);
-    a.emit_all(&[
+        a::ldp(X, a::Index::Offset, r(4), r(0), r(2), 8),
         a::cmp(X, r(4), NEXT, Lsl, 0),
         a::ccmp(X, r(0), RSP, 0, Cond::Eq),
     ]);
     a.b_cond(Cond::Ne, miss);
+    // Only push can install a matching pair, always with a live continuation.
+    a.emit(a::ldr_indexed(
+        X,
+        a::Index::Post,
+        r(3),
+        r(2),
+        -(STRIDE as i32),
+    ));
     advance(a);
     a.emit_all(&[a::str(X, r(2), RUN, TOP), a::ret(r(3))]);
     a.bind(miss);
@@ -170,7 +176,7 @@ pub(super) fn pop(a: &mut Asm, cleanup: u16, indirect: Label, fault: Label) {
     a.emit(a::cmp(X, NEXT, r(0), Lsl, 0));
     a.b_cond(Cond::Ne, fault);
     advance(a);
-    a.b(indirect);
+    indirect(a, exit);
 }
 
 pub(super) const SLOTS: usize = 1 << u16::BITS;

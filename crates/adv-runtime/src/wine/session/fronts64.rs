@@ -8,6 +8,16 @@ use adv_pe::{ImportModule, ImportName};
 use adv_sync::background::{self, Priority, Task};
 use std::sync::mpsc;
 
+/// Direct USER service, with the same original-entry fallback as CRT bodies.
+const KEY_STATE: u32 = 0x5553_0000;
+
+/// The thunk address identifies the binding. Callers can reuse numeric IDs.
+#[derive(Clone, Copy)]
+pub(super) enum Direct {
+    Body(GuestVa),
+    KeyState(GuestVa),
+}
+
 /// Lightweight Win64 thunk name table, replacing 32-bit `Sys::thunks`.
 #[derive(Default)]
 pub(super) struct ThunkTable64 {
@@ -47,6 +57,9 @@ pub struct Host64 {
 /// Sets up the host services a Win64 process uses, before any runs.
 pub type Configure<'a> = Box<dyn FnOnce(&mut Host64) -> Result<(), String> + 'a>;
 
+/// Called once with the file buffer used to map the program.
+pub type ProgramObserver<'a> = Box<dyn FnOnce(&[u8]) + 'a>;
+
 /// A display endpoint is moved into its session. The ordinary SessionOptions
 /// remains usable by shells that construct it as a struct literal.
 pub struct Win64Options<'a> {
@@ -63,6 +76,9 @@ pub struct Win64Options<'a> {
     pub wake: Option<WakeEvent>,
     /// The host's display grid, capture and codecs, and settings of the fronts.
     pub configure: Option<Configure<'a>>,
+    pub program_observer: Option<ProgramObserver<'a>>,
+    /// Receive each DLL's original file bytes when the root process loads it.
+    pub image_observer: Option<ImageObserver64>,
 }
 
 impl From<SessionOptions> for Win64Options<'_> {
@@ -77,6 +93,8 @@ impl From<SessionOptions> for Win64Options<'_> {
             gpu: None,
             wake: None,
             configure: None,
+            program_observer: None,
+            image_observer: None,
         }
     }
 }
@@ -138,7 +156,7 @@ pub(super) struct Fronts {
     pub pointer_calls: BTreeMap<GuestVa, PointerCall>,
     pub comparators: FastMap<GuestVa>,
     pub ntdll: BTreeMap<String, GuestVa>,
-    pub(super) direct: BTreeMap<u64, GuestVa>,
+    pub(super) direct: BTreeMap<u64, Direct>,
     /// DirectX methods and exports by the address of their trap.
     pub(super) dx: FastMap<thunks::Front>,
     pub(super) bindings: BTreeMap<(String, String), GuestVa>,
@@ -426,7 +444,9 @@ impl Session64 {
             .to_string_lossy()
             .to_ascii_lowercase();
         let dx = is_front(&module);
+        let user = module == "win32u.dll" && !self.host.services.clock.is_virtual();
         if !dx
+            && !user
             && !matches!(
                 module.as_str(),
                 "msvcrt.dll" | "ucrtbase.dll" | "ntdll.dll" | "kernel32.dll" | "kernelbase.dll"
@@ -436,7 +456,9 @@ impl Session64 {
         }
         let table = self.fronts.identities.join(format!("{module}.tsv"));
         let exports = adv_nt::image64::exports(&table, bytes, |name| {
-            if dx {
+            if user {
+                name == "NtUserGetKeyState"
+            } else if dx {
                 adv_dx::win64::lookup(&module, name).is_some()
             } else {
                 !answers_differently(&module, name) && direct::lookup(name).is_some()
@@ -454,7 +476,17 @@ impl Session64 {
             {
                 continue;
             }
-            let target = if dx {
+            let target = if user {
+                let entry = self
+                    .machine
+                    .vm
+                    .install_thunks(&[KEY_STATE])
+                    .map_err(|e| format!("{module}!{name}: {e:?}"))?;
+                self.fronts
+                    .direct
+                    .insert(entry.0, Direct::KeyState(original));
+                entry
+            } else if dx {
                 let Some(target) = self.win64_import(&module, &name, None)? else {
                     continue;
                 };
@@ -667,20 +699,38 @@ impl Session64 {
     }
 
     pub(super) fn handle_direct(&mut self, id: u32) -> Result<bool, String> {
+        let entry = self.machine.state.rip - 1;
+        let size = self.machine.state.regs[8];
         #[cfg(feature = "gpu")]
         if id == adv_dx::vulkan::DIRECT {
-            // Recording commands is work even without a queue submission.
-            self.host.services.note_poll_work();
+            // A clock read can follow immediately, before the next scheduler stop.
+            self.host.services.clock.work();
+            self.threads[self.current].poller.command(entry + 1, size);
             return self.handle_thunk(id);
         }
-        let entry = self.machine.state.rip - 1;
+        let first = self.machine.state.regs[1];
+        let guest = match self.fronts.direct.get(&entry).copied() {
+            None => return Ok(false),
+            Some(Direct::Body(guest)) => guest,
+            Some(Direct::KeyState(guest)) => {
+                // MS x64 INT in ECX, SHORT in AX. The thunk's RET is still ahead.
+                let key = first as u32;
+                if let Some(state) = adv_nt::native::queue_key_state(self.thread.tid, key) {
+                    self.machine.state.regs[0] = state.into();
+                    self.threads[self.current]
+                        .poller
+                        .key_state(entry, key, state);
+                    self.host.services.clock.work();
+                } else {
+                    self.machine.state.rip = guest.0;
+                }
+                return Ok(true);
+            }
+        };
+        self.threads[self.current].poller.body(entry + 1, size);
         // Native bodies can write directly into the sparse memory. Run the
         // guest implementation when a destination needs view store traps.
-        let regs = &self.machine.state.regs;
-        let Some(&guest) = self.fronts.direct.get(&entry) else {
-            return Ok(false);
-        };
-        if self.process.tracks_store(regs[1], regs[8].max(40)) {
+        if self.process.tracks_store(first, size.max(40)) {
             self.machine.state.rip = guest.0;
             return Ok(true);
         }

@@ -4,7 +4,7 @@
 //! execution worker behind the same UI as the built-in stack. Either way the
 //! guest's windows reach the host natively: dialogs, the menu bar, IME text,
 //! focus, activation, minimizing and closing, and the control channel.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -18,6 +18,8 @@ use adv_runtime::{DebugTarget, DialogEvent, DialogSet, Engine};
 use adv_sync::WakeEvent;
 use adv_sync::background::LocalSender;
 use adv_sync::input::KeyState;
+
+mod modules;
 
 use super::{
     Finished, Options, RunError, control, frontend, json, record::Recorder, save_frame, window,
@@ -481,7 +483,7 @@ fn start(
     let skip = options.time_skip_source(&wake, keys);
     let codec_kernels = options.codec_kernels;
     let fonts = session_options(options);
-    let startup_code_index = prepare_session_code_index(options);
+    let startup_code_index = prepare_session_code_index(options, None);
     let warm_observer = options.warm_code_index_observer.clone();
     let started = environment.start(&config, wake.clone(), &fonts, move |machine| {
         if let Some(waker) = host.capture {
@@ -654,7 +656,7 @@ fn run_amd64(options: &Options, dist: &Path, meta: &crate::PeMetadata) -> Result
 }
 
 struct ActiveCodeIndex {
-    cache: crate::CodeIndexCache,
+    cache: Arc<crate::CodeIndexCache>,
     key: crate::CodeCacheKey,
     meta: crate::PeMetadata,
     target_name: Option<String>,
@@ -667,6 +669,36 @@ struct ActiveCodeIndex {
 }
 
 impl ActiveCodeIndex {
+    fn new(
+        cache: Arc<crate::CodeIndexCache>,
+        key: crate::CodeCacheKey,
+        meta: crate::PeMetadata,
+        target_name: Option<String>,
+        prior: Option<crate::TranslationIndex>,
+    ) -> Self {
+        Self {
+            cache,
+            key,
+            meta,
+            target_name,
+            prior,
+            target_pid: None,
+            observed: BTreeMap::new(),
+            dirty: false,
+            retired_finalized: false,
+            persisted_entries: None,
+        }
+    }
+
+    /// Whether this run reached enough entries that the stored index lacks.
+    /// Runs of the same scenes then stop rewriting the same files.
+    fn learned(&self, least: usize) -> bool {
+        let stored = self.prior.as_ref().map_or(&[][..], |prior| &prior.entries);
+        let known: HashSet<u64> = stored.iter().map(|entry| entry.rva).collect();
+        let new = self.observed.keys().filter(|rva| !known.contains(rva));
+        self.observed.len() >= least && new.count() > stored.len() / 64
+    }
+
     fn record(&mut self, rva: u64, kind: u8, flags: u8, count: u32) {
         let image_limit = u64::from(self.meta.size_of_image);
         if rva >= image_limit || count == 0 {
@@ -824,61 +856,42 @@ struct StartupCodeIndex {
     active: Option<ActiveCodeIndex>,
 }
 
-fn prepare_session_code_index(options: &Options) -> StartupCodeIndex {
-    if options.no_code_cache {
-        return StartupCodeIndex {
-            telemetry: crate::CodeIndexTelemetry {
-                status: crate::CodeIndexLoadStatus::Disabled,
-                key_digest: None,
-                warm_hints: None,
-                persisted_entries: None,
+fn prepare_session_code_index(options: &Options, program: Option<&[u8]>) -> StartupCodeIndex {
+    let inactive = || StartupCodeIndex {
+        telemetry: crate::CodeIndexTelemetry {
+            status: if options.no_code_cache {
+                crate::CodeIndexLoadStatus::Disabled
+            } else {
+                crate::CodeIndexLoadStatus::Unavailable
             },
-            active: None,
-        };
-    }
+            key_digest: None,
+            warm_hints: None,
+            persisted_entries: None,
+        },
+        active: None,
+    };
     let Some(cache) = options.open_code_cache() else {
-        return StartupCodeIndex {
-            telemetry: crate::CodeIndexTelemetry {
-                status: crate::CodeIndexLoadStatus::Unavailable,
-                key_digest: None,
-                warm_hints: None,
-                persisted_entries: None,
-            },
-            active: None,
-        };
+        return inactive();
     };
     let Some(path) = crate::arch::host_target_path(options) else {
-        return StartupCodeIndex {
-            telemetry: crate::CodeIndexTelemetry {
-                status: crate::CodeIndexLoadStatus::Unavailable,
-                key_digest: None,
-                warm_hints: None,
-                persisted_entries: None,
-            },
-            active: None,
-        };
+        return inactive();
     };
-    let Some(meta) = crate::arch::inspect_pe_file(path).ok().and_then(Result::ok) else {
-        return StartupCodeIndex {
-            telemetry: crate::CodeIndexTelemetry {
-                status: crate::CodeIndexLoadStatus::Unavailable,
-                key_digest: None,
-                warm_hints: None,
-                persisted_entries: None,
-            },
-            active: None,
+    // Win64 has the entire file in hand. A second open could name a
+    // different program from the one the loader is about to map.
+    let (meta, key) = if let Some(bytes) = program {
+        let Ok(meta) = crate::inspect_pe_bytes(bytes) else {
+            return inactive();
         };
-    };
-    let Some(key) = options.target_code_cache_key(meta.arch) else {
-        return StartupCodeIndex {
-            telemetry: crate::CodeIndexTelemetry {
-                status: crate::CodeIndexLoadStatus::Unavailable,
-                key_digest: None,
-                warm_hints: None,
-                persisted_entries: None,
-            },
-            active: None,
+        let key = crate::CodeCacheKey::current(meta.arch, crate::sha256_bytes(bytes));
+        (meta, key)
+    } else {
+        let Some(meta) = crate::arch::inspect_pe_file(path).ok().and_then(Result::ok) else {
+            return inactive();
         };
+        let Some(key) = options.target_code_cache_key(meta.arch) else {
+            return inactive();
+        };
+        (meta, key)
     };
     let key_digest = key.digest();
     let target_name = path
@@ -910,18 +923,13 @@ fn prepare_session_code_index(options: &Options) -> StartupCodeIndex {
             warm_hints,
             persisted_entries: None,
         },
-        active: Some(ActiveCodeIndex {
-            cache,
+        active: Some(ActiveCodeIndex::new(
+            Arc::new(cache),
             key,
             meta,
             target_name,
             prior,
-            target_pid: None,
-            observed: BTreeMap::new(),
-            dirty: false,
-            retired_finalized: false,
-            persisted_entries: None,
-        }),
+        )),
     }
 }
 
@@ -1394,15 +1402,12 @@ fn finalize_session_code_index(
 }
 
 fn observe_session64_code_index(
-    session: &mut Session64,
-    tracker: &Arc<Mutex<SessionCodeIndex>>,
+    session: &Session64,
+    tracker: &mut SessionCodeIndex,
     executed_start_rip: Option<u64>,
-    harvest_native: bool,
+    observed: &[(u64, u32)],
 ) {
-    let mut guard = tracker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(active) = &mut guard.active else {
+    let Some(active) = &mut tracker.active else {
         return;
     };
     if active.retired_finalized {
@@ -1422,7 +1427,6 @@ fn observe_session64_code_index(
     {
         return;
     }
-    let observed = harvest_native.then(|| session.observed_entries());
     let runtime_base = session.process.image_base.0;
     let runtime_end = runtime_base.saturating_add(image_limit);
     let is_exec_in_target = |addr: u64| -> bool {
@@ -1436,18 +1440,16 @@ fn observe_session64_code_index(
                 .is_some_and(|p| p.execute)
     };
 
-    if let Some(observed) = observed {
-        for (addr, hits) in observed {
-            if hits > 0 && is_exec_in_target(addr) {
-                active.record_addr(
-                    runtime_base,
-                    runtime_end,
-                    addr,
-                    crate::ENTRY_KIND_NATIVE,
-                    crate::ENTRY_FLAG_WARM_HINT,
-                    hits,
-                );
-            }
+    for &(addr, hits) in observed {
+        if hits > 0 && is_exec_in_target(addr) {
+            active.record_addr(
+                runtime_base,
+                runtime_end,
+                addr,
+                crate::ENTRY_KIND_NATIVE,
+                crate::ENTRY_FLAG_WARM_HINT,
+                hits,
+            );
         }
     }
 
@@ -1548,7 +1550,10 @@ struct Amd64ReportMetrics {
     windowed: bool,
     started: Instant,
     slices: u64,
+    /// Entries of the program's own image translated ahead of the guest.
     warmed_entries: usize,
+    /// The report's `module_index` object.
+    modules: String,
     frames: Frames64,
     interpreter_fallbacks: u64,
     /// The members of the report's `audio` object.
@@ -1643,6 +1648,7 @@ fn report_amd64(
     }
     fields.extend(host_features_report_fields());
     fields.push(code_index_report_field(code_index, metrics.warmed_entries));
+    fields.push(format!("\"module_index\": {}", metrics.modules));
     if let Some((live, peak)) = crate::heap::usage() {
         fields.push(format!("\"live_heap_bytes\": {live}"));
         fields.push(format!("\"peak_heap_bytes\": {peak}"));
@@ -1771,40 +1777,41 @@ fn run_amd64_session(
         cfg.exe = Some(exe);
     }
 
-    let startup_code_index = prepare_session_code_index(options);
-    let warm_hints_for_prepare = startup_code_index.telemetry.warm_hints.clone();
-    let warm_observer = options.warm_code_index_observer.clone();
-    let expected_base = meta.image_base;
-    let warmed_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let warmed_for_prepare = warmed_entries.clone();
-
     let wake = host.wake.clone();
+    let mut startup = None;
+    let mut native_options = host.options(options);
+    native_options.program_observer = Some(Box::new(|bytes| {
+        let index = prepare_session_code_index(options, Some(bytes));
+        if let Some(hints) = &index.telemetry.warm_hints
+            && let Some(consumer) = &options.warm_code_index_observer
+        {
+            consumer(hints);
+        }
+        startup = Some(index);
+    }));
+    let mut modules = modules::Modules::observe(&mut native_options, options.open_code_cache());
     let mut session = environment
-        .start_amd64_with_options(&cfg, host.options(options), move |machine, _elf| {
-            if let Some(hints) = &warm_hints_for_prepare {
-                let warm_addrs: Vec<u64> = hints
-                    .rvas()
-                    .iter()
-                    .filter_map(|&rva| expected_base.checked_add(rva))
-                    .collect();
-                let warmed = machine.warm_entries(&warm_addrs);
-                warmed_for_prepare.store(warmed, Ordering::Relaxed);
-                if let Some(consumer) = warm_observer.as_ref() {
-                    consumer(hints);
-                }
-            }
-            Ok(())
-        })
+        .start_amd64_with_options(&cfg, native_options, |_, _| Ok(()))
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    let mut startup_code_index = startup.expect("program observed before mapping");
+    let main = session.process.image_base.0;
+    let size = startup_code_index
+        .active
+        .as_ref()
+        .map_or(meta, |index| &index.meta)
+        .size_of_image;
+    let main = main..main.saturating_add(size.into());
+    if let Some(hints) = &startup_code_index.telemetry.warm_hints {
+        modules.add_program(&session, hints);
+    }
 
-    let mut startup_code_index = startup_code_index;
     if let Some(active) = &mut startup_code_index.active {
         active.target_pid = Some(session.process.pid);
     }
-    let tracker = Arc::new(Mutex::new(SessionCodeIndex {
+    let mut tracker = SessionCodeIndex {
         telemetry: startup_code_index.telemetry,
         active: startup_code_index.active,
-    }));
+    };
 
     let mut audio = super::audio::AudioOutput::from_stream(
         options.audio,
@@ -2002,16 +2009,14 @@ fn run_amd64_session(
                                 windowed: worker.is_some(),
                                 started,
                                 slices,
-                                warmed_entries: warmed_entries.load(Ordering::Relaxed),
+                                modules: modules.json(&session, main.clone()),
+                                warmed_entries: session.prepared_entries(main.clone()).placed,
                                 frames,
                                 interpreter_fallbacks: session.interpreter_fallbacks(),
                                 audio: audio.json_fields(),
                                 scene_gate: gate.json(),
                                 snapshot: Some(snapshot),
                             };
-                            let tracker = tracker
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let report = report_amd64(
                                 options,
                                 meta,
@@ -2125,6 +2130,7 @@ fn run_amd64_session(
         session
             .machine
             .set_execution_budget(Some(gate_wait.map_or(slice, |wait| slice.min(wait))));
+        modules.prepare(&mut session);
         let rip_before = session.machine.state.rip;
         let stop = if options.frames.is_some() || gate_wait.is_some() {
             session.run_ui()
@@ -2137,7 +2143,7 @@ fn run_amd64_session(
         slices = slices.saturating_add(1);
         frames.observe(session.frames_presented());
         let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
-        observe_session64_code_index(&mut session, &tracker, executed_start, false);
+        observe_session64_code_index(&session, &mut tracker, executed_start, &[]);
 
         match stop {
             Stop::Paused => continue,
@@ -2173,14 +2179,13 @@ fn run_amd64_session(
         missing_runtime = true;
     }
 
-    observe_session64_code_index(&mut session, &tracker, None, true);
-    let code_index_telemetry = {
-        let mut guard = tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.finalize_retired();
-        guard.telemetry.clone()
-    };
+    if tracker.active.is_some() || modules.has_indices() {
+        let observed = session.observed_entries();
+        observe_session64_code_index(&session, &mut tracker, None, &observed);
+        modules.finish(&observed, |base| session.image_mapping(base));
+        tracker.finalize_retired();
+    }
+    let code_index_telemetry = tracker.telemetry;
 
     outcome.screenshot_error = options.screenshot.as_ref().and_then(|path| {
         let saved = session.capture(|frame| save_frame(path, frame));
@@ -2191,7 +2196,8 @@ fn run_amd64_session(
             windowed: worker.is_some(),
             started,
             slices,
-            warmed_entries: warmed_entries.load(Ordering::Relaxed),
+            modules: modules.json(&session, main.clone()),
+            warmed_entries: session.prepared_entries(main.clone()).placed,
             frames,
             interpreter_fallbacks: session.interpreter_fallbacks(),
             audio: audio.json_fields(),
@@ -5391,7 +5397,9 @@ mod tests {
                 persisted_entries: None,
             },
             active: Some(ActiveCodeIndex {
-                cache: crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap(),
+                cache: crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES)
+                    .unwrap()
+                    .into(),
                 key,
                 meta,
                 target_name: Some("bootstrap_fail.exe".into()),
@@ -5496,7 +5504,9 @@ mod tests {
                 persisted_entries: None,
             },
             active: Some(ActiveCodeIndex {
-                cache: crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES).unwrap(),
+                cache: crate::CodeIndexCache::open(&dir, crate::DEFAULT_MAX_CACHE_BYTES)
+                    .unwrap()
+                    .into(),
                 key,
                 meta: meta.clone(),
                 target_name: Some("launcher.exe".into()),
@@ -5603,7 +5613,8 @@ mod tests {
                             &fail_dir,
                             crate::DEFAULT_MAX_CACHE_BYTES,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         key: fail_key,
                         meta: meta.clone(),
                         target_name: Some("launcher.exe".into()),
@@ -5757,7 +5768,7 @@ mod tests {
 
     const SYNTHETIC_PE64_BASE: u64 = 0x1_4000_0000;
 
-    fn synthetic_pe64_executable(loop_iters: u32, exit_code: u32) -> Vec<u8> {
+    pub(super) fn synthetic_pe64_executable(loop_iters: u32, exit_code: u32) -> Vec<u8> {
         let mut file = vec![0u8; 0x600];
         let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, b"MZ");
@@ -6109,6 +6120,12 @@ mod tests {
             "{report_text}"
         );
         assert!(report_text.contains("\"windowed\": false"), "{report_text}");
+        let modules = report_text.split("\"module_index\": ").nth(1).unwrap();
+        let module_count = |name: &str| -> u64 {
+            let value = modules.split(&format!("\"{name}\": ")).nth(1).unwrap();
+            let end = value.find([',', '}']).unwrap();
+            value[..end].parse().unwrap()
+        };
         // Real counters: this guest draws nothing and runs compiled throughout.
         assert!(
             report_text.contains("\"frames_presented\": 0,"),
@@ -6152,6 +6169,7 @@ mod tests {
                 );
                 assert_eq!(telemetry.status, crate::CodeIndexLoadStatus::ColdMiss);
                 assert!(observed_hints.is_empty());
+                assert_eq!(module_count("warm_hints"), 0);
                 assert!(
                     telemetry.persisted_entries.unwrap_or(0) >= 1,
                     "cold AMD64 launch must persist observed target RVAs"
@@ -6180,6 +6198,14 @@ mod tests {
                     .clone()
                     .expect("warm hints must be populated");
                 assert!(!hints.is_empty());
+                // DLL entries count apart from the program's own.
+                if dist
+                    .join("lib/wine/x86_64-windows/kernelbase.dll")
+                    .is_file()
+                {
+                    assert!(module_count("hinted_images") > 0, "{report_text}");
+                    assert!(module_count("warm_hints") > 0, "{report_text}");
+                }
                 assert!(
                     hints
                         .rvas()
@@ -6271,7 +6297,9 @@ mod tests {
             crate::DEFAULT_MAX_CACHE_BYTES,
         )
         .unwrap();
-        assert_eq!(cache.stats().unwrap().entries, 1);
+        // With a real Wine, the DLLs which ran have an index each.
+        let synthetic = unified != real;
+        assert_eq!(cache.stats().unwrap().entries == 1, synthetic);
         let key1 = crate::CodeCacheKey::current(
             crate::GuestArch::Amd64,
             crate::hash_image_file(&exe).unwrap(),
@@ -6316,9 +6344,10 @@ mod tests {
         let mut patched = std::fs::read(&exe).unwrap();
         patched[0x480] ^= 0x01;
         std::fs::write(&exe, patched).unwrap();
+        let before = cache.stats().unwrap().entries;
         let patched_key = run_child("patched");
         assert_ne!(patched_key, cold_key);
-        assert_eq!(cache.stats().unwrap().entries, 2);
+        assert_eq!(cache.stats().unwrap().entries, before + 1);
 
         // 5. Long-running loop honors `--seconds` and captures multi-site RIP + stack caller RVAs.
         std::fs::write(&exe, synthetic_pe64_executable(u32::MAX, 0)).unwrap();
@@ -6399,6 +6428,7 @@ mod tests {
                 started: Instant::now(),
                 slices: 4,
                 warmed_entries: 2,
+                modules: "{}".into(),
                 frames,
                 interpreter_fallbacks: 3,
                 audio: "\"enabled\": false".into(),
@@ -6416,6 +6446,7 @@ mod tests {
                 started: Instant::now(),
                 slices: 4,
                 warmed_entries: 2,
+                modules: "{}".into(),
                 frames,
                 interpreter_fallbacks: 3,
                 audio: "\"enabled\": false".into(),

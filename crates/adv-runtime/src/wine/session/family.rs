@@ -128,6 +128,7 @@ impl Factory<'_> {
                 self.wake.clone(),
                 true,
                 None,
+                None,
                 |_, _| Ok(()),
             )?);
             self.system

@@ -34,6 +34,25 @@ impl Poller {
         self.progress.ran(retired);
     }
 
+    pub fn counter(&mut self, number: u32) {
+        self.progress.call(number.into(), Some(Observation::Clock));
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn command(&mut self, entry: u64, size: u64) {
+        self.body(entry, size);
+        self.progress.new_work();
+    }
+
+    /// Key queries need the full repeat proof. A changed key or result
+    /// changes the interval even when the caller takes the same branch.
+    pub fn key_state(&mut self, entry: u64, key: u32, state: u32) {
+        self.progress.call(entry, Some(Observation::Event));
+        self.progress.new_work();
+        self.progress
+            .body(u64::from(key) << 32 | u64::from(state), 0);
+    }
+
     /// The native body at `entry` ran with `size` as its third argument, which
     /// is a length for all that take one.
     pub fn body(&mut self, entry: u64, size: u64) {

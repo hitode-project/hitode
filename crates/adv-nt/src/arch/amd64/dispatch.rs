@@ -108,6 +108,86 @@ fn output(mem: &SparseMemory, ptr: u64, len: usize) -> Result<(), Status> {
         .map_err(|_| ACCESS_VIOLATION)
 }
 
+const QPC: u32 = {
+    let mut i = 0;
+    while !matches!(SYSCALLS[i].0.as_bytes(), b"NtQueryPerformanceCounter") {
+        i += 1;
+    }
+    i as u32
+};
+
+/// Complete the single-output QPC syscall without entering the server or
+/// constructing a continuation. The caller records the clock observation.
+/// A decline leaves both memory and clock untouched for the ordinary call.
+#[inline]
+pub fn try_counter(
+    machine: &mut Machine64,
+    process: &Process64,
+    number: u32,
+    clock: &adv_machine::Clock,
+    context: u32,
+) -> bool {
+    if number != QPC {
+        return false;
+    }
+    let counter = machine.state.regs[10];
+    if machine.state.regs[2] != 0
+        || counter & 3 != 0
+        || clock.is_virtual()
+        || process.tracks_store(counter, 8)
+    {
+        return false;
+    }
+    let Some(out) = machine.vm.memory.writable_bytes(counter, 8) else {
+        return false;
+    };
+    // SAFETY: the execution owner holds the clock for the entire read.
+    let Some(us) =
+        (unsafe { adv_machine::Clock::body_poll(clock.body_pointer(), clock.epoch_us, context) })
+    else {
+        return false;
+    };
+    let ticks = us * (crate::system::TICKS_PER_SECOND / 1_000_000);
+    out.copy_from_slice(&ticks.to_le_bytes());
+    machine.state.regs[0] = 0;
+    true
+}
+
+// spec: PROC-CLOCK-3, NAT-BODY-2
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+#[test]
+fn counter_reentry_leaves_the_waiting_read_to_dispatch() {
+    use adv_machine::{Clock, Ext, Services, Wait, clock::POLL_STREAK};
+    let (mut m, mut process, mut thread) = crate::process::amd64::tests::syscall_fixture(1);
+    let at = m.state.regs[4];
+    m.state.regs[10] = at;
+    let clock = Clock::virtual_time();
+    let before = clock.now_us();
+    assert!(!try_counter(&mut m, &process, QPC, &clock, 0));
+    assert_eq!(clock.now_us(), before);
+
+    let mut clock = Clock::real();
+    clock.pause();
+    for _ in 1..POLL_STREAK {
+        assert!(try_counter(&mut m, &process, QPC, &clock, 0));
+    }
+    assert_eq!(wide(&m.vm.memory, at).unwrap(), clock.qpc());
+    write(&mut m.vm.memory, at, &[0; 8]).unwrap();
+    m.state.regs[0] = QPC.into();
+    assert!(!try_counter(&mut m, &process, QPC, &clock, 0));
+    assert_eq!(m.state.regs[0], u64::from(QPC));
+    let mut env = NtCtx {
+        context: 0,
+        services: &mut Services::new(clock),
+        ext: &mut Ext::default(),
+    };
+    assert!(matches!(
+        syscall(&mut m, &mut process, &mut thread, QPC, &mut env),
+        Ok(Action::Wait(Wait::ClockPoll(_), _, _))
+    ));
+    assert_eq!(wide(&m.vm.memory, at).unwrap(), 0);
+}
+
 /// Operations which consume or destroy a file-backed view require preceding
 /// shared stores to be visible first.
 pub fn observes_views(number: u32) -> bool {
