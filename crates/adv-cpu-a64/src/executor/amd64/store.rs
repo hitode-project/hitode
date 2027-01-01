@@ -14,6 +14,7 @@ use super::{
 use crate::{
     cache::CodeCache,
     encode::{self as a, Reg, Size::X},
+    policy::tier1::MAX_CACHE_LEN,
     translate::front::amd64::Instruction,
 };
 use adv_cpu_core::{
@@ -26,10 +27,6 @@ use std::ops::Range;
 
 const DOMAIN: usize = 128 << 20;
 const CHUNK: usize = 8 << 20;
-#[cfg(target_os = "ios")]
-const MAX_CACHE: usize = 32 << 20;
-#[cfg(not(target_os = "ios"))]
-const MAX_CACHE: usize = DOMAIN;
 
 enum Promotion {
     MonoSha256,
@@ -456,7 +453,7 @@ impl Store {
         }
         if self.cache.is_none() {
             self.cache = fault_recovery::install_amd64(fault::redirect)
-                .and_then(|()| CodeCache::with_limit(CHUNK, MAX_CACHE, CHUNK))
+                .and_then(|()| CodeCache::with_limit(CHUNK, MAX_CACHE_LEN, CHUNK))
                 .ok();
             self.unavailable = self.cache.is_none();
             self.cache.as_ref()?;
