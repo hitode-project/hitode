@@ -1,6 +1,6 @@
 /* Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O2 dshow_guest_renderer.c -o dshow_guest_renderer.exe -lstrmiids -lole32 -ldmoguids -luuid */
 /* A WMA stream decoded by the DMO wrapper reaches a guest DirectSound
- * renderer: the graph pauses with its preroll sample and runs to completion.
+ * renderer: the graph signals EC_PAUSED after preroll and runs to completion.
  * The guest AVI splitter pushes the compressed stream of tone.avi:
  * ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1
  *   -ac 2 -c:a wmav2 -b:a 64k -map_metadata -1 -fflags +bitexact
@@ -90,6 +90,17 @@ int main(void) {
     if (hr != S_OK || state != State_Paused) {
         CloseHandle(out);
         return 40;
+    }
+    /* GetState can see the renderer pause before the graph's worker finishes
+     * cueing. Run only after the graph has reported the completed pause. */
+    for (;;) {
+        LONG_PTR a, b;
+        if (IMediaEvent_GetEvent(events, &code, &a, &b, 5000) != S_OK) return 42;
+        IMediaEvent_FreeEventParams(events, code, a, b);
+        if (code == EC_PAUSED) {
+            if (a != S_OK || b != 0) return 43;
+            break;
+        }
     }
     step(13, IMediaControl_Run(control));
     hr = IMediaEvent_WaitForCompletion(events, 5000, &code);
