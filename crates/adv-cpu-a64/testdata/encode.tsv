@@ -396,3 +396,4 @@ f8706b60	ldr x0, [x27, x16]
 4f04e5e0	movi v0.16b, #0x8f
 0f118c20	rshrn v0.4h, v1.4s, #15
 4f118c20	rshrn2 v0.8h, v1.4s, #15
+8b223021	add x1, x1, w2, uxth #4

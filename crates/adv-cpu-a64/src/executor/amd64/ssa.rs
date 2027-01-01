@@ -24,7 +24,7 @@ use crate::{
             back::amd64::{Amd64Config, Guards64, Leave, lower_amd64},
             front::amd64::{
                 self as front,
-                admission::{Admission64, Entry64},
+                admission::{Admission64, Entry64, Slice64},
             },
             ir::Func,
         },
@@ -44,6 +44,9 @@ const REFUSALS: u32 = 8;
 /// The slices of a loop whose length admission cannot tell, when a longer one
 /// leaves the accessible memory.
 const PROBES: [u64; 3] = [u64::MAX, 1024, 256];
+/// The most ranges of pages kept across visits. Beyond it only those of the
+/// current visit stay, even if they alone are more.
+const HELD: usize = 16;
 
 /// A form that the compiler worker built from immutable inputs.
 pub(super) struct Compiled {
@@ -120,6 +123,9 @@ pub(super) struct Installed {
     entry: Entry,
     proof: Option<Proof>,
     reused: bool,
+    pages: Pages,
+    /// The storage that admissions share.
+    slice: Slice64,
     /// Arrivals left to the ordinary body before the next attempt.
     skip: u32,
     refusals: u32,
@@ -129,7 +135,6 @@ pub(super) struct Installed {
 /// alias checks, but those ranges may still lie on the same granted pages.
 struct Proof {
     lease: DirectLease,
-    grants: Vec<(Range<u64>, Access)>,
     regs: [u64; 16],
     fs: u64,
     gs: u64,
@@ -138,24 +143,92 @@ struct Proof {
     fuel: u64,
 }
 
+/// Bytes, and whether the form writes them.
+type Span = (Range<u64>, bool);
+
+/// The pages that the visits of a form were granted in one view. A moving
+/// pointer comes back to them or continues beside them, so a visit checks
+/// only the others. Nothing outlives the lease.
+#[derive(Default)]
+struct Pages {
+    lease: Option<DirectLease>,
+    /// Ordered and combined, as [`combine`] leaves them.
+    held: Vec<Span>,
+    missing: Vec<(Range<u64>, Access)>,
+}
+
 fn read(memory: &SparseMemory, at: u64, width: u8) -> Option<u64> {
     let mut bytes = [0; 8];
     memory.read(at, &mut bytes[..usize::from(width)]).ok()?;
     Some(u64::from_le_bytes(bytes))
 }
 
+fn page(at: u64) -> u64 {
+    at / PAGE_SIZE as u64
+}
+
 /// After byte-precise dependency and alias checks, permission is uniform
 /// on each guest page. Combine only contiguous pages of the same access.
-fn combine(grants: &mut Vec<(Range<u64>, Access)>) {
-    grants.sort_unstable_by_key(|(span, access)| (*access == Access::Write, span.start));
-    grants.dedup_by(|(next, b), (prev, a)| {
-        let page = |at| at / PAGE_SIZE as u64;
+fn combine(spans: &mut Vec<Span>) {
+    spans.sort_unstable_by_key(|(span, write)| (*write, span.start));
+    spans.dedup_by(|(next, b), (prev, a)| {
         if a != b || page(next.start) > page(prev.end - 1) + 1 {
             return false;
         }
         prev.end = prev.end.max(next.end);
         true
     });
+}
+
+/// The parts of `spans` on pages that `held` lacks for the same access. Both
+/// are combined, so one pass over them suffices.
+fn missing(held: &[Span], spans: &[Span], out: &mut Vec<(Range<u64>, Access)>) {
+    out.clear();
+    let mut held = held.iter().peekable();
+    for (span, write) in spans {
+        let access = if *write { Access::Write } else { Access::Read };
+        let mut at = span.start;
+        while at < span.end {
+            while held
+                .next_if(|(old, w)| (*w, page(old.end - 1)) < (*write, page(at)))
+                .is_some()
+            {}
+            let next = held.peek().filter(|(_, w)| w == write);
+            let start = next.map_or(u64::MAX, |(old, _)| old.start & !(PAGE_SIZE as u64 - 1));
+            if at < start {
+                out.push((at..span.end.min(start), access));
+            }
+            let Some((old, _)) = next.filter(|_| start < span.end) else {
+                break;
+            };
+            at = (page(old.end - 1) + 1).saturating_mul(PAGE_SIZE as u64);
+        }
+    }
+}
+
+impl Pages {
+    /// A lease of `spans`, which this combines.
+    fn grant(&mut self, memory: &mut SparseMemory, spans: &mut Vec<Span>) -> Option<DirectLease> {
+        combine(spans);
+        let live = (self.lease).filter(|&lease| memory.direct_base(lease).is_some());
+        if live.is_none() {
+            self.held.clear();
+        }
+        missing(&self.held, spans, &mut self.missing);
+        if self.missing.is_empty() && live.is_some() {
+            return live;
+        }
+        // The view has not changed since the held pages were checked, so the
+        // new lease stands for them as well.
+        let lease = memory.direct_lease(&self.missing)?;
+        self.lease = Some(lease);
+        self.held.extend_from_slice(spans);
+        combine(&mut self.held);
+        if self.held.len() > HELD {
+            self.held.clone_from(spans);
+        }
+        Some(lease)
+    }
 }
 
 impl Proof {
@@ -173,26 +246,6 @@ impl Proof {
         self.reads
             .iter()
             .all(|&(at, width, value)| read(memory, at, width) == Some(value))
-    }
-
-    fn covers(&self, grants: &[(Range<u64>, Access)]) -> bool {
-        let page = |at| at / PAGE_SIZE as u64;
-        // Both lists are ordered by access and address. A shorter slice
-        // may leave several disjoint spans inside one original grant.
-        let mut old = self.grants.iter().peekable();
-        for (span, access) in grants {
-            while old
-                .next_if(|(prior, a)| a != access || page(prior.end - 1) < page(span.start))
-                .is_some()
-            {}
-            let Some((prior, _)) = old.peek() else {
-                return false;
-            };
-            if page(prior.start) > page(span.start) || page(prior.end - 1) < page(span.end - 1) {
-                return false;
-            }
-        }
-        true
     }
 }
 
@@ -290,6 +343,8 @@ impl Compiled {
             entry: self.entry,
             proof: None,
             reused: false,
+            pages: Pages::default(),
+            slice: Slice64::default(),
             skip: 0,
             refusals: 0,
         }
@@ -463,38 +518,21 @@ impl Installed {
         state: &Amd64State,
         fuel: u64,
     ) -> Option<(usize, u64)> {
-        let mut prior = self
-            .proof
-            .as_mut()
-            .filter(|p| memory.direct_base(p.lease).is_some());
-        let access = |write| if write { Access::Write } else { Access::Read };
-        let mut check = |memory: &mut SparseMemory, mut grants: Vec<(Range<u64>, Access)>| {
-            combine(&mut grants);
-            if let Some(proof) = &mut prior
-                && proof.covers(&grants)
-            {
-                // Keep the full authorization even when this visit is shorter.
-                Some((proof.lease, std::mem::take(&mut proof.grants)))
-            } else {
-                Some((memory.direct_lease(&grants)?, grants))
-            }
-        };
-        let (lease, grants, reads, allowed) = match &self.entry.access {
+        let slice = &mut self.slice;
+        let (lease, allowed) = match &self.entry.access {
             Access64::Guarded { cells, pointer } => {
                 let [rsp, rbp] = [state.regs[4], state.regs[5]];
                 if pointer.is_some_and(|delta| delta != rbp.wrapping_sub(rsp)) {
                     return None;
                 }
-                let grants: Vec<_> = cells
-                    .iter()
-                    .map(|(span, write)| {
-                        let start = rsp.checked_add_signed(span.start.into())?;
-                        let end = start.checked_add(u64::from(span.end.abs_diff(span.start)))?;
-                        Some((start..end, access(*write)))
-                    })
-                    .collect::<Option<_>>()?;
-                let (lease, grants) = check(memory, grants)?;
-                (lease, grants, Vec::new(), fuel)
+                slice.reads.clear();
+                slice.grants.clear();
+                for (span, write) in cells {
+                    let start = rsp.checked_add_signed(span.start.into())?;
+                    let end = start.checked_add(u64::from(span.end.abs_diff(span.start)))?;
+                    slice.grants.push((start..end, *write));
+                }
+                (self.pages.grant(memory, &mut slice.grants)?, fuel)
             }
             Access64::Leased { admission, .. } | Access64::Mixed(admission) => {
                 let window = memory.aperture()?;
@@ -510,22 +548,17 @@ impl Installed {
                         window: window.clone(),
                         read: &|at, width| read(memory, at, width),
                     };
-                    let Some(slice) = admission.admit(&entry, fuel, *limit) else {
+                    if !admission.admit_into(&entry, fuel, *limit, slice) {
                         break;
-                    };
+                    }
                     if slice.fuel < LEAST {
                         if *limit == PROBES[0] {
                             return None;
                         }
                         break;
                     }
-                    let grants: Vec<_> = slice
-                        .grants
-                        .into_iter()
-                        .map(|(span, write)| (span, access(write)))
-                        .collect();
-                    if let Some((lease, grants)) = check(memory, grants) {
-                        admitted = Some((lease, grants, slice.reads, slice.fuel));
+                    if let Some(lease) = self.pages.grant(memory, &mut slice.grants) {
+                        admitted = Some((lease, slice.fuel));
                         break;
                     }
                 }
@@ -536,9 +569,10 @@ impl Installed {
             }
         };
         self.reused = false;
+        let reads = self.proof.take().map_or_else(Vec::new, |p| p.reads);
+        let reads = std::mem::replace(&mut slice.reads, reads);
         self.proof = Some(Proof {
             lease,
-            grants,
             regs: state.regs,
             fs: state.fs_base,
             gs: state.gs_base,
@@ -733,4 +767,85 @@ pub(super) unsafe fn run(
 ) -> Option<(Leave, u64)> {
     // SAFETY: the lease covers the grants, and execution is serial.
     unsafe { memory.with_direct_lease(grants, |base| enter(root, state, base, fuel, features)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::ssa_tests::Random, *};
+    use adv_cpu_core::amd64::{GuestVa, Prot};
+    use std::collections::BTreeSet;
+
+    const PAGE: u64 = PAGE_SIZE as u64;
+
+    // spec: A64-AMD64-2, A64-AMD64-3
+    #[test]
+    fn only_pages_without_the_same_grant_are_missing() {
+        let mut r = Random(0x5eed_0031);
+        let pages = |spans: &[Span]| -> BTreeSet<(u64, bool)> {
+            let all = spans.iter();
+            all.flat_map(|(s, write)| (page(s.start)..=page(s.end - 1)).map(|n| (n, *write)))
+                .collect()
+        };
+        let mut spans = |most: usize| {
+            let mut spans: Vec<Span> = (0..r.below(most))
+                .map(|_| {
+                    let start = r.below(40 * PAGE_SIZE) as u64;
+                    (start..start + 1 + r.below(12_000) as u64, r.below(2) == 0)
+                })
+                .collect();
+            let before = pages(&spans);
+            combine(&mut spans);
+            assert_eq!(pages(&spans), before);
+            spans
+        };
+        for _ in 0..5000 {
+            let (held, visit) = (spans(8), spans(6));
+            let mut out = Vec::new();
+            missing(&held, &visit, &mut out);
+            let out: Vec<Span> = (out.into_iter())
+                .map(|(span, access)| (span, access == Access::Write))
+                .collect();
+            for (span, write) in &out {
+                let inside =
+                    |(s, w): &Span| w == write && s.start <= span.start && span.end <= s.end;
+                assert!(span.start < span.end && visit.iter().any(inside));
+            }
+            let expected = &pages(&visit) - &pages(&held);
+            assert_eq!(pages(&out), expected, "{held:x?} {visit:x?}");
+        }
+    }
+
+    // spec: A64-AMD64-2, A64-AMD64-3
+    #[test]
+    fn held_pages_are_bounded_and_end_with_their_view() {
+        let mut memory = SparseMemory::with_aperture(128, GuestVa(0), 1 << 20).unwrap();
+        memory.map_zeroed(0, 96 * PAGE, Prot::RW.into()).unwrap();
+        let mut pages = Pages::default();
+        let mut visit = |memory: &mut SparseMemory, n: u64, write| {
+            let before = memory.lease_page_checks;
+            let mut spans = vec![(n * PAGE + 8..n * PAGE + 16, write)];
+            let granted = pages.grant(memory, &mut spans).is_some();
+            assert!(pages.held.len() <= HELD);
+            (granted, memory.lease_page_checks - before)
+        };
+        // Every other page, so that none of them combine.
+        for n in 0..HELD as u64 {
+            assert_eq!(visit(&mut memory, 2 * n, false), (true, 1));
+        }
+        for n in 0..HELD as u64 {
+            assert_eq!(visit(&mut memory, 2 * n, false), (true, 0));
+        }
+        // A read does not stand for a write.
+        assert_eq!(visit(&mut memory, 0, true), (true, 1));
+        // That was one too many, so only the latest visit is left.
+        assert_eq!(visit(&mut memory, 0, true), (true, 0));
+        assert_eq!(visit(&mut memory, 2, false), (true, 1));
+        // An unmapped page is refused and takes nothing with it.
+        assert_eq!(visit(&mut memory, 100, false), (false, 1));
+        assert_eq!(visit(&mut memory, 2, false), (true, 0));
+        // Any change of the view ends all of them.
+        memory.protect(0, PAGE, Prot::READ.into()).unwrap();
+        assert_eq!(visit(&mut memory, 0, true), (false, 1));
+        assert_eq!(visit(&mut memory, 2, false), (true, 1));
+    }
 }

@@ -630,6 +630,63 @@ fn a_shorter_slice_can_leave_a_gap_in_a_combined_grant() {
 
 // spec: A64-AMD64-2, A64-AMD64-3
 #[test]
+fn a_moving_input_checks_only_the_pages_it_adds() {
+    let mut pair = Pair::new(SUM, sum(800));
+    let start = pair.native.state.clone();
+    let mut visit = |input: u64, change: Option<u64>| {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+            e.state.regs[6] = DATA + input;
+            if let Some(at) = change {
+                e.memory.watch_code(DATA + at, 1);
+            }
+        }
+        let checked = pair.native.memory.lease_page_checks;
+        let runs = pair.native.optimized_loop_runs();
+        pair.finish(None, &format!("{input:x}"));
+        assert_eq!(pair.native.optimized_loop_runs(), runs + 1);
+        pair.native.memory.lease_page_checks - checked
+    };
+    // The input, the slot for its load and its store, and the output.
+    assert_eq!(visit(0, None), 4);
+    assert_eq!(visit(0x3000, None), 1);
+    assert_eq!(visit(4, None), 0);
+    // This one ends in the second page.
+    assert_eq!(visit(0x800, None), 1);
+    for input in [0x3004, 0x400, 0, 0x804] {
+        assert_eq!(visit(input, None), 0);
+    }
+    // A watch elsewhere still changes the view.
+    assert_eq!(visit(0, Some(0x4000)), 4);
+    assert_eq!(visit(0x3000, None), 1);
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2, A64-AMD64-3
+#[test]
+fn a_moving_input_still_faults_on_a_page_it_may_not_read() {
+    let mut pair = Pair::new(SUM, sum(800));
+    for e in [&mut pair.native, &mut pair.oracle] {
+        e.memory.unmap(DATA + 0x4000, 0x4000).unwrap();
+    }
+    let start = pair.native.state.clone();
+    // The refusal leaves the next two visits to the ordinary body. The form
+    // then returns to the pages that it held before.
+    for (input, runs, pages) in [(0, 1, 4), (0x3800, 0, 2), (0, 0, 0), (0, 0, 0), (0, 1, 0)] {
+        for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
+            e.state.regs[6] = DATA + input;
+        }
+        let before = pair.native.optimized_loop_runs();
+        let checked = pair.native.memory.lease_page_checks;
+        let exit = pair.finish(None, &format!("{input:x}"));
+        assert_eq!(exit.is_some(), input != 0);
+        assert_eq!(pair.native.optimized_loop_runs() - before, runs);
+        assert_eq!(pair.native.memory.lease_page_checks - checked, pages);
+    }
+}
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
 fn coalescing_page_grants_preserves_byte_alias_checks() {
     // The store and the promoted slot share a page without overlapping.
     let mut pair = Pair::new(SUM, |e| {

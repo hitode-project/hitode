@@ -1429,6 +1429,33 @@ fn workload(code: &[u8], setup: impl Fn(&mut Amd64Executor), pages: &[u64]) {
 
 // spec: A64-AMD64-1
 #[test]
+fn indirect_targets_at_equal_page_offsets_stay_linked() {
+    let mut e = executor(&[0xff, 0xe0]); // jmp rax
+    let targets = [G + 0x1000, G + 0x2000];
+    for target in targets {
+        e.memory.write(target, &[0x48, 0xff, 0xc3, 0xcc]).unwrap(); // inc rbx; int3
+    }
+    for target in targets {
+        e.state.rip = target;
+        assert_eq!(e.dispatch(1), None);
+    }
+    for target in targets {
+        e.state.rip = G;
+        e.state.regs[0] = target;
+        assert_eq!(e.dispatch(2), None);
+        assert_eq!(e.state.rip, target + 3);
+    }
+    // A different RIP with the same folded index must leave at the target.
+    let alias = G + 0x11010;
+    assert_eq!(super::shadow::slot(alias), super::shadow::slot(targets[0]));
+    e.state.rip = G;
+    e.state.regs[0] = alias;
+    assert_eq!(e.dispatch(2), None);
+    assert_eq!((e.state.rip, e.state.regs[3]), (alias, 4));
+}
+
+// spec: A64-AMD64-1
+#[test]
 fn indirect_vtable_switch_and_shadow_overflow() {
     workload(
         &[

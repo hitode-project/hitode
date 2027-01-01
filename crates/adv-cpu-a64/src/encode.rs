@@ -222,6 +222,7 @@ pub const fn cmn_imm(size: Size, rn: Reg, imm: u32, shift12: bool) -> u32 {
 /// Register extension of an extended-register operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extend {
+    Uxth = 1,
     Uxtw = 2,
     Uxtx = 3,
     Sxtw = 6,
@@ -1838,6 +1839,10 @@ mod tests {
             (
                 add_ext(X, r(0), r(27), r(1), Uxtw, 2),
                 "add x0, x27, w1, uxtw #2",
+            ),
+            (
+                add_ext(X, r(1), r(1), r(2), Uxth, 4),
+                "add x1, x1, w2, uxth #4",
             ),
             (mov_sp(r(16), SP), "mov x16, sp"),
             (mov_sp(SP, r(16)), "mov sp, x16"),

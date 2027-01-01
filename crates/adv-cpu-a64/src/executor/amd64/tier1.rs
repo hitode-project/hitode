@@ -27,7 +27,13 @@ pub(super) struct Link {
     pub call: bool,
 }
 
+pub(super) struct Stubs {
+    pub guest: u64,
+    pub exit: usize,
+}
+
 pub(super) struct Unit {
+    pub stubs: Option<Stubs>,
     pub words: Vec<u32>,
     pub strip: Option<super::strip::Strip>,
     #[cfg(test)]
@@ -132,15 +138,27 @@ impl Proof {
             l.a.b(l.slow);
             return;
         }
-        imm(&mut l.a, r(4), lo as u64);
-        imm(&mut l.a, r(5), (hi - lo) as u64);
-        l.a.emit_all(&[
-            a::sub(X, r(4), RSP, r(4), Lsl, 0),
-            a::cmp(X, r(4), r(5), Lsl, 0),
-        ]);
-        l.a.b_cond(Cond::Hi, l.slow);
-        l.a.emit(a::and_imm(X, r(4), RSP, 7));
-        l.a.cbz(X, true, r(4), l.slow);
+        let offset = if lo == 0 {
+            RSP
+        } else {
+            if lo < 4096 {
+                l.a.emit(a::sub_imm(X, r(4), RSP, lo as u32, false));
+            } else {
+                imm(&mut l.a, r(4), lo as u64);
+                l.a.emit(a::sub(X, r(4), RSP, r(4), Lsl, 0));
+            }
+            r(4)
+        };
+        if lo & 7 == 0 && hi - lo == w.width as i128 - 8 {
+            // A single aligned slot fits exactly when the offset has
+            // neither bits above the aperture nor any low alignment bits.
+            l.a.emit(a::tst_imm(X, offset, !(w.width as u64 - 1) | 7));
+            l.a.b_cond(Cond::Ne, l.slow);
+        } else {
+            imm(&mut l.a, r(5), (hi - lo) as u64);
+            l.a.emit_all(&[a::tst_imm(X, RSP, 7), a::ccmp(X, offset, r(5), 2, Cond::Eq)]);
+            l.a.b_cond(Cond::Hi, l.slow);
+        }
         l.a.emit(a::add(X, abi::STACK, abi::BASE, RSP, Lsl, 0));
     }
 }
@@ -246,7 +264,13 @@ fn emit_site(
     let end = a.label();
     let indirect = a.label();
     let slow = a.label();
-    abi::enter(&mut a, window.map_or(0, |w| w.base));
+    let guest = window.map_or(0, |w| w.base);
+    if optimize {
+        abi::enter(&mut a, guest);
+    } else {
+        // The owner binds the BL and exit B to this chunk's stubs.
+        a.emit_all(&[abi::SAVE_LINK, a::bl(0)]);
+    }
     let entry = a.offset();
     let mut l = Lower {
         a,
@@ -278,10 +302,15 @@ fn emit_site(
     // Taken edges which settle flags first, and their place in this unit.
     let mut taken_edges = Vec::new();
     let exhausted = l.a.label();
-    let loop_stop = l.a.label();
+    let refund = l.a.label();
     let count = insns.len() as u32;
-    l.a.emit(a::cmp_imm(X, FUEL, count, false));
-    l.a.b_cond(Cond::Lo, exhausted);
+    if optimize {
+        l.a.emit(a::cmp_imm(X, FUEL, count, false));
+        l.a.b_cond(Cond::Lo, exhausted);
+    } else {
+        l.a.emit(a::subs_imm(X, FUEL, FUEL, count, false));
+        l.a.b_cond(Cond::Lo, refund);
+    }
     proof.check(&mut l);
     let written = writes.iter().fold(0, |all, w| all | w);
     let pairs = optimize.then(|| tier2::prepare(&mut l, insns, &mut proof, checked, written));
@@ -294,9 +323,8 @@ fn emit_site(
     l.a.bind(head);
     if optimize {
         l.a.emit(a::subs_imm(X, FUEL, FUEL, count, false));
-        l.a.b_cond(Cond::Lo, loop_stop);
+        l.a.b_cond(Cond::Lo, refund);
     } else {
-        l.a.emit(a::sub_imm(X, FUEL, FUEL, count, false));
         // One slot per guest entry, shared by linked arrivals and both tiers.
         // The owner freezes the table until all native code has returned.
         l.a.emit(a::ldr(
@@ -305,13 +333,16 @@ fn emit_site(
             abi::RUN,
             offset_of!(shadow::Runtime, counters) as u32,
         ));
-        let offset = if counter < 4096 {
-            counter as u32 * 4
-        } else {
-            imm(&mut l.a, r(5), counter as u64 * 4);
+        // Use the scaled load/store displacement for the low 14 bits.
+        let bytes = counter as u64 * 4;
+        let high = bytes & !0x3fff;
+        if high >= 1 << 24 {
+            imm(&mut l.a, r(5), high);
             l.a.emit(a::add(X, r(4), r(4), r(5), Lsl, 0));
-            0
-        };
+        } else if high != 0 {
+            l.a.emit(a::add_imm(X, r(4), r(4), (high >> 12) as u32, true));
+        }
+        let offset = (bytes & 0x3fff) as u32;
         l.a.emit_all(&[
             a::ldr(W, r(5), r(4), offset),
             a::adds_imm(W, r(6), r(5), 1, false),
@@ -320,8 +351,10 @@ fn emit_site(
         ]);
     }
     let mut edges = Vec::new();
-    let mut stops: Vec<(_, _, _, &[flags::Owed])> =
-        vec![(slow, l.rip, abi::GUARD, &[]), (exhausted, l.rip, 0, &[])];
+    let mut stops: Vec<(_, _, _, &[flags::Owed])> = Vec::new();
+    if l.a.refers(slow) {
+        stops.push((slow, l.rip, abi::GUARD, &[]));
+    }
     let labels: Vec<_> = insns.iter().map(|_| l.a.label()).collect();
     #[cfg(test)]
     let mut offsets = Vec::new();
@@ -638,13 +671,16 @@ fn emit_site(
             edge(&mut l.a, &mut edges, insns[n].near_branch_target(), false)
         }
     }
+    // A failed reservation has not started a trace or iteration. REP
+    // exhaustion after committed elements skips this refund.
+    l.a.bind(refund);
+    l.a.emit(a::add_imm(X, FUEL, FUEL, count, false));
     if optimize {
-        l.a.bind(loop_stop);
-        // Refund the iteration that could not start.
-        l.a.emit(a::add_imm(X, FUEL, FUEL, count, false));
         l.settle(insns, &plan.ops[insns.len() - 1].after, None);
-        l.a.b(exhausted);
     }
+    l.a.bind(exhausted);
+    imm(&mut l.a, NEXT, insns[0].ip());
+    l.a.b(exit);
     let mut links = vec![];
     for e in edges {
         l.a.bind(e.label);
@@ -664,6 +700,10 @@ fn emit_site(
     }
     for (label, rip, replay, owed) in stops {
         l.a.bind(label);
+        if !optimize && label == slow {
+            // Retry a refused entry with all of its fuel and no hit.
+            l.a.emit(a::add_imm(X, FUEL, FUEL, count, false));
+        }
         l.settle(insns, owed, None);
         imm(&mut l.a, NEXT, rip);
         if replay != 0 {
@@ -691,13 +731,16 @@ fn emit_site(
     l.a.bind(exit);
     imm(&mut l.a, r(0), 0);
     l.a.bind(end);
-    if optimize {
+    let stubs = if optimize {
         count_iterations(&mut l.a, count, counter);
+        super::fp::restore(&mut l.a);
+        abi::leave(&mut l.a);
+        None
     } else {
-        l.a.emit(a::str(X, FUEL, RUN, REMAINING));
-    }
-    super::fp::restore(&mut l.a);
-    abi::leave(&mut l.a);
+        let exit = l.a.offset();
+        l.a.emit(a::b(0));
+        Some(Stubs { guest, exit })
+    };
     let strip = if optimize {
         super::strip::Strip::compile(&mut l, insns)
     } else {
@@ -709,6 +752,7 @@ fn emit_site(
         return Err(l.a);
     }
     Ok(Unit {
+        stubs,
         strip,
         words: l.a.finish(),
         #[cfg(test)]

@@ -208,6 +208,44 @@ fn a_store_that_may_reach_held_bytes_is_refused() {
 
 // spec: A64-OPT-3
 #[test]
+fn a_store_may_lie_between_two_held_cells() {
+    // add [rsp + 8], eax; add [rsp + 24], eax; mov [rdi + rcx * 4], eax;
+    // dec rcx; jnz
+    let frame = form(&[
+        0x01, 0x44, 0x24, 8, 0x01, 0x44, 0x24, 24, 0x89, 0x04, 0x8f, 0x48, 0xff, 0xc9, 0x75, 0,
+    ])
+    .unwrap();
+    assert_eq!(accesses(&frame), 1);
+    // Two stores cover eight bytes from rdi + 4.
+    let at = |start: u64| admit(&frame, &[(1, 2), (7, start - 4)]);
+    for (start, admitted) in [
+        (RSP, true),
+        (RSP + 1, false),
+        (RSP + 11, false),
+        (RSP + 12, true),
+        (RSP + 16, true),
+        (RSP + 17, false),
+        (RSP + 27, false),
+        (RSP + 28, true),
+    ] {
+        assert_eq!(at(start).is_some(), admitted, "{:x}", start - RSP);
+    }
+
+    // mov eax, [rsp + 8]; mov [rsp + 16], eax; mov [rdi + rcx * 4], eax;
+    // dec rcx; jnz: only the second cell is written, and the load of the
+    // first must not see the store either.
+    let once = form(&[
+        0x8b, 0x44, 0x24, 8, 0x89, 0x44, 0x24, 16, 0x89, 0x04, 0x8f, 0x48, 0xff, 0xc9, 0x75, 0,
+    ])
+    .unwrap();
+    let at = |start: u64| admit(&once, &[(1, 1), (7, start - 4)]).is_some();
+    for (start, admitted) in [(4, true), (5, false), (11, false), (12, true), (13, false)] {
+        assert_eq!(at(RSP + start), admitted, "{start}");
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
 fn a_pointer_may_come_from_the_frame_but_not_from_the_loop() {
     // mov rax, [rsp + 24]; mov edx, [rax + rcx * 4]; dec rcx; jnz
     let slot = form(&[

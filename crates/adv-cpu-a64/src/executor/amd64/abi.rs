@@ -61,7 +61,7 @@ pub(super) fn imm(a: &mut Asm, rd: Reg, value: u64) {
     }
 }
 
-fn transfer(a: &mut Asm, load: bool) {
+fn transfer(a: &mut Asm, state: Reg, load: bool) {
     let pair = if load { a::ldp } else { a::stp };
     let vectors = if load { a::ldp_v } else { a::stp_v };
     for i in (0..16).step_by(2) {
@@ -70,7 +70,7 @@ fn transfer(a: &mut Asm, load: bool) {
             Index::Offset,
             pinned(i),
             pinned(i + 1),
-            STATE,
+            state,
             i as i32 * 8,
         ));
         a.emit(vectors(
@@ -78,16 +78,16 @@ fn transfer(a: &mut Asm, load: bool) {
             Index::Offset,
             xmm(i),
             xmm(i + 1),
-            STATE,
+            state,
             (offset_of!(Amd64State, xmm) + i * 16) as i32,
         ));
     }
     if load {
-        a.emit(a::ldr(X, FLAGS, STATE, RFLAGS));
+        a.emit(a::ldr(X, FLAGS, state, RFLAGS));
         accept_flags(a, r(4));
     } else {
         publish_flags(a, FLAGS);
-        a.emit(a::str(X, FLAGS, STATE, RFLAGS));
+        a.emit(a::str(X, FLAGS, state, RFLAGS));
     }
 }
 
@@ -113,9 +113,11 @@ pub(super) fn publish_flags(a: &mut Asm, to: Reg) {
     ]);
 }
 
-/// Save the registers that the host's callers keep.
-fn save_host(a: &mut Asm) {
-    for n in (19..=29).step_by(2) {
+/// The owner return PC must be saved before a Tier 1 root calls its stub.
+pub(super) const SAVE_LINK: u32 = a::stp(X, Index::Pre, r(29), Reg::LR, SP, -16);
+
+fn save_rest(a: &mut Asm) {
+    for n in (19..29).step_by(2) {
         a.emit(a::stp(X, Index::Pre, r(n), r(n + 1), SP, -16));
     }
     for n in KEPT.step_by(2) {
@@ -141,16 +143,18 @@ fn restore_host(a: &mut Asm) {
             16,
         ));
     }
-    for n in (19..=29).step_by(2).rev() {
+    for n in (19..29).step_by(2).rev() {
         a.emit(a::ldp(X, Index::Post, r(n), r(n + 1), SP, 16));
     }
+    a.emit(a::ldp(X, Index::Post, r(29), Reg::LR, SP, 16));
 }
 
 /// Start `f(state, runtime, base, fuel) -> leave` around a body that owns the
 /// registers itself (`translate::opt::back::amd64`). `base` is the host
 /// address of the guest address `guest`.
 pub(super) fn enter_private(a: &mut Asm, guest: u64) {
-    save_host(a);
+    a.emit(SAVE_LINK);
+    save_rest(a);
     a.emit_all(&[
         a::mov(X, r(28), r(0)),
         a::mov(X, RUN, r(1)),
@@ -175,20 +179,24 @@ pub(super) fn leave_private(a: &mut Asm) {
 /// its address in x6. The owner's registers stay.
 fn publish_linked(a: &mut Asm) {
     a.emit(a::ldr(X, STATE, SP, 0));
-    transfer(a, false);
+    transfer(a, STATE, false);
 }
 
 /// Undo [`publish_linked`] with the state as it is now.
 fn reload_linked(a: &mut Asm) {
     a.emit(a::ldr(X, STATE, SP, 0));
-    transfer(a, true);
+    transfer(a, STATE, true);
 }
 
 pub(super) fn enter(a: &mut Asm, guest: u64) {
-    save_host(a);
+    a.emit(SAVE_LINK);
+    enter_body(a, guest);
+}
+
+fn enter_body(a: &mut Asm, guest: u64) {
+    save_rest(a);
     a.emit_all(&[
         a::stp(X, Index::Pre, r(0), Reg::ZR, SP, -16),
-        a::mov(X, STATE, r(0)),
         a::mov(X, RUN, r(1)),
         a::mov(X, FUEL, r(3)),
         a::str(
@@ -198,9 +206,30 @@ pub(super) fn enter(a: &mut Asm, guest: u64) {
             offset_of!(super::shadow::Runtime, memory) as u32,
         ),
     ]);
-    imm(a, BASE, guest);
-    a.emit(a::sub(X, BASE, r(2), BASE, Lsl, 0));
-    transfer(a, true);
+    if guest == 0 {
+        a.emit(a::mov(X, BASE, r(2)));
+    } else {
+        imm(a, BASE, guest);
+        a.emit(a::sub(X, BASE, r(2), BASE, Lsl, 0));
+    }
+    transfer(a, r(0), true);
+}
+
+/// The BL in the owner entry returns directly to the linked entry.
+pub(super) fn stubs(guest: u64) -> (Vec<u32>, usize) {
+    let mut a = Asm::new();
+    enter_body(&mut a, guest);
+    a.emit(a::ret(Reg::LR));
+    let exit = a.offset();
+    a.emit(a::str(
+        X,
+        FUEL,
+        RUN,
+        offset_of!(super::shadow::Runtime, remaining) as u32,
+    ));
+    super::fp::restore(&mut a);
+    leave(&mut a);
+    (a.finish(), exit)
 }
 
 /// Call `f(state, runtime, fuel, argument) -> remaining fuel` between two
@@ -255,7 +284,7 @@ pub(super) fn cached_loop(rip: u64, helper: usize) -> Vec<u32> {
 
 pub(super) fn leave(a: &mut Asm) {
     a.emit(a::ldp(X, Index::Post, STATE, Reg::ZR, SP, 16));
-    transfer(a, false);
+    transfer(a, STATE, false);
     a.emit(a::str(X, NEXT, STATE, RIP));
     restore_host(a);
     a.emit(a::ret(Reg::LR));

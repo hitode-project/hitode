@@ -6,7 +6,7 @@ use super::{
     fault::{self, Site},
     kernels::Kernel,
     offload::{OffloadPlan, Outcome, Pool},
-    shadow::{Fiber, SLOTS, Target},
+    shadow::{Fiber, SLOTS, Target, slot},
     ssa,
     strip::{Refusal, Strip},
     tier1, tier2,
@@ -29,6 +29,8 @@ use std::ops::Range;
 /// after a checked rebuild, so record every placement, not just the last.
 #[derive(Default)]
 pub(super) struct Chunk {
+    /// Tier 1 entry and exit addresses shared only within this chunk.
+    stubs: Option<(usize, usize)>,
     owners: Vec<(u64, usize)>,
     pub(super) sites: Vec<Site>,
     // Emitted code names each kernel by address.
@@ -111,18 +113,42 @@ fn append(
     cache: &mut CodeCache,
     chunks: &mut Vec<Chunk>,
     soft: &FxHashSet<u64>,
-    unit: &tier1::Unit,
-) -> Option<usize> {
-    if !cache.ensure_in_domain(unit.words.len() * 4, CHUNK) {
-        return None;
+    unit: &mut tier1::Unit,
+) -> Result<usize, usize> {
+    let bytes = unit.words.len() * 4;
+    if !cache.ensure_in_domain(bytes, CHUNK) {
+        return Err(bytes);
+    }
+    let mut index = cache.used() / CHUNK;
+    let mut stubs = chunks.get(index).and_then(|chunk| chunk.stubs);
+    if let Some(bind) = &unit.stubs {
+        let (enter, leave) = if let Some(pair) = stubs {
+            pair
+        } else {
+            // A promoted region can precede the first Tier 1 root. Reserve
+            // both pieces together even if that moves us to the next chunk.
+            let (words, exit) = abi::stubs(bind.guest);
+            let total = bytes + words.len() * 4;
+            if !cache.ensure_in_domain(total, CHUNK) {
+                return Err(total);
+            }
+            index = cache.used() / CHUNK;
+            let enter = cache.append(&words).expect("reserved Tier 1 stubs");
+            stubs = Some((enter, enter + exit));
+            (enter, enter + exit)
+        };
+        let root = cache.next();
+        let call = unit.entry - 4;
+        unit.words[call / 4] = a::bl((enter as isize - (root + call) as isize) as i32);
+        unit.words[bind.exit / 4] = a::b((leave as isize - (root + bind.exit) as isize) as i32);
     }
     let start = cache.used();
-    let root = cache.append(&unit.words)?;
-    let index = start / CHUNK;
+    let root = cache.append(&unit.words).expect("reserved AMD64 body");
     if index >= chunks.len() {
         chunks.resize_with(index + 1, Chunk::default);
     }
     let chunk = &mut chunks[index];
+    chunk.stubs = stubs;
     chunk.sites.extend(unit.sites.iter().copied().map(|mut s| {
         s.offset += start;
         s.resume += start;
@@ -131,7 +157,7 @@ fn append(
         }
         s
     }));
-    Some(root)
+    Ok(root)
 }
 
 fn link(cache: &mut CodeCache, patch: Patch, target: usize) {
@@ -370,6 +396,7 @@ impl Store {
             .retain(|ip, _| self.pages.contains_key(&(ip & !4095)));
         self.legacy
             .retain(|ip, _| self.pages.contains_key(&(ip & !4095)));
+        self.chunks[index].stubs = None;
         self.chunks[index].sites.clear();
         self.chunks[index].kernels.clear();
         self.cache.as_mut().unwrap().select(start, end);
@@ -486,7 +513,7 @@ impl Store {
                 continue;
             };
             let cache = self.cache.as_mut().unwrap();
-            let root = append(cache, &mut self.chunks, &self.soft, &result.unit)
+            let root = append(cache, &mut self.chunks, &self.soft, &mut result.unit)
                 .expect("reserved optimized body");
             self.chunks[(root - cache.base()) / CHUNK]
                 .owners
@@ -699,12 +726,15 @@ impl Store {
             kernel
         });
         let cache = self.cache.as_mut()?;
-        let Some(root) = append(cache, &mut self.chunks, &self.soft, &unit) else {
-            self.rollover(unit.words.len() * 4);
-            if prefix && !self.entries.contains_key(&rip) {
-                self.place(memory, state, false, u64::MAX)?;
+        let root = match append(cache, &mut self.chunks, &self.soft, &mut unit) {
+            Ok(root) => root,
+            Err(bytes) => {
+                self.rollover(bytes);
+                if prefix && !self.entries.contains_key(&rip) {
+                    self.place(memory, state, false, u64::MAX)?;
+                }
+                return self.place(memory, state, checked, fuel);
             }
-            return self.place(memory, state, checked, fuel);
         };
         let body = root + unit.entry;
         for i in &insns {
@@ -1057,7 +1087,7 @@ impl Store {
                     if let Bridge::Pending(offset) = region.bridge
                         && ssa.can_link(&slice)
                     {
-                        let exit = self.ibt[state.rip as usize & (SLOTS - 1)];
+                        let exit = self.ibt[slot(state.rip)];
                         if state.rip != rip && exit.rip == state.rip && exit.body != 0 {
                             let cache = self.cache.as_mut().unwrap();
                             region.bridge = Bridge::Linked;
@@ -1138,7 +1168,7 @@ impl Store {
             entry.region.as_ref().map_or(entry.root, |r| r.root)
         };
         if !matches!(entry.promotion, Promotion::MonoSha256) {
-            self.ibt[rip as usize & (SLOTS - 1)] = Target {
+            self.ibt[slot(rip)] = Target {
                 rip,
                 body: entry.body,
             };
@@ -1239,6 +1269,9 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+mod entry_tests;
+
 // spec: A64-CTL-1, A64-CTL-4
 #[cfg(test)]
 #[test]
@@ -1303,7 +1336,7 @@ fn rollover_retires_old_targets_and_runs_the_new_body() {
     ));
     assert_eq!((state.rip, state.regs[0]), (4101, 1));
     assert!(!store.ready(&memory, 4096));
-    assert_eq!(store.ibt[0].body, 0);
+    assert_eq!(store.ibt[slot(4096)].body, 0);
     assert!(store.ready(&memory, 4098));
 }
 

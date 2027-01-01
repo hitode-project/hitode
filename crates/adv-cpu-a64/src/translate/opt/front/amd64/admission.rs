@@ -2,13 +2,14 @@
 //!
 //! In iteration `k` of a slice an admitted address is a linear form of entry
 //! values plus `k` times a constant step and an optional bounded table index.
-//! [`Admission64::admit`] covers every possible index, without sampling the
+//! [`Admission64::admit_into`] covers every possible index, without sampling the
 //! table or its inputs. The fuel the owner gives covers no more
 //! iterations. How many a slice has decides only how much runs, so a wrong
 //! guess of the loop's own count costs time and never correctness.
 use super::super::passes::byte_offset;
 use crate::translate::front::tags::ConditionCode;
 use crate::translate::opt::ir::*;
+use adv_cpu_core::amd64::PAGE_SIZE;
 use std::{collections::BTreeMap, ops::Range};
 
 /// A quantity that is fixed when the form is entered.
@@ -94,6 +95,59 @@ struct Stream64 {
     write: bool,
     /// Loaded once before the loop, so that no store may reach it.
     entry: bool,
+    /// Whether its bytes miss every cell of the frame, or are those of one,
+    /// wherever the frame is.
+    settled: bool,
+}
+
+impl Stream64 {
+    /// Where it always lies from `base`, if that is its only entry value.
+    fn fixed(&self, base: Atom) -> Option<Range<i128>> {
+        let start = i128::from(self.at.offset as i64);
+        (self.at.step == 0 && self.at.terms == [(base, 1)])
+            .then(|| start..start + i128::from(self.width))
+    }
+
+    /// Whether two streams that share their entry values never meet. Both
+    /// lie in the window, where the difference of their offsets is exact.
+    fn never_meets(&self, other: &Self) -> bool {
+        let from = i128::from(other.at.offset.wrapping_sub(self.at.offset) as i64);
+        self.at.step == 0
+            && other.at.step == 0
+            && self.at.terms == other.at.terms
+            && (from >= i128::from(self.width) || -from >= i128::from(other.width))
+    }
+}
+
+/// Written cells so close that no page lies between them, wherever the frame
+/// is. One grant covers them, and one comparison clears most streams.
+#[derive(Clone, Debug)]
+struct Run64 {
+    /// From RSP at entry.
+    offset: i32,
+    width: u64,
+    /// In [`Admission64::frame`].
+    cells: Range<usize>,
+}
+
+fn runs(frame: &[Frame64]) -> Vec<Run64> {
+    let mut runs = Vec::<Run64>::new();
+    for (i, cell) in frame.iter().enumerate() {
+        if let Some(run) = runs.last_mut() {
+            let from = i64::from(cell.offset) - i64::from(run.offset);
+            if (from as u64).saturating_sub(run.width) < PAGE_SIZE as u64 {
+                run.width = run.width.max(from as u64 + u64::from(cell.width));
+                run.cells.end = i + 1;
+                continue;
+            }
+        }
+        runs.push(Run64 {
+            offset: cell.offset,
+            width: cell.width.into(),
+            cells: i..i + 1,
+        });
+    }
+    runs
 }
 
 /// The condition that continues the loop.
@@ -147,7 +201,12 @@ pub(crate) struct Admission64 {
     /// Addresses that instructions require to be multiples of 16.
     aligned: Vec<Linear>,
     trip: Option<Trip64>,
+    /// In the order of their offsets.
     frame: Vec<Frame64>,
+    runs: Vec<Run64>,
+    /// Entry loads and the stores that could reach them, by stream. What
+    /// the code alone decides is not among them.
+    once: Vec<(usize, usize)>,
     /// RBP less RSP, where the form takes both to address one frame.
     frame_pointer: Option<u64>,
 }
@@ -163,8 +222,9 @@ pub(crate) struct Entry64<'a> {
     pub read: &'a dyn Fn(u64, u8) -> Option<u64>,
 }
 
-/// What the owner may run: whole iterations within the granted bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the owner may run: whole iterations within the granted bytes. The
+/// owner keeps one to admit every visit in the same storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Slice64 {
     pub trips: u64,
     /// The instructions that these iterations charge.
@@ -173,6 +233,8 @@ pub(crate) struct Slice64 {
     pub grants: Vec<(Range<u64>, bool)>,
     /// Entry loads used to derive this proof, in dependency order.
     pub reads: Vec<(u64, u8, u64)>,
+    /// The values of the facts.
+    facts: Vec<u64>,
 }
 
 /// Finds linear forms in a loop. Both arrivals of its head are known.
@@ -463,7 +525,7 @@ impl Admission64 {
     pub(super) fn new(
         func: &Func,
         count: usize,
-        frame: Vec<Frame64>,
+        mut frame: Vec<Frame64>,
         frame_pointer: Option<u64>,
         mut leased: Option<&mut Vec<(Value, u8, bool)>>,
     ) -> Option<Self> {
@@ -504,6 +566,7 @@ impl Admission64 {
                     width: last + u64::from(width),
                     write,
                     entry: b == 0,
+                    settled: false,
                 };
                 add_stream(&mut streams, stream);
             }
@@ -546,6 +609,30 @@ impl Admission64 {
                 }
             }
         }
+        frame.sort_unstable_by_key(|cell| cell.offset);
+        // What does not depend on the entry is decided here, once.
+        let sp = Atom::Register(4);
+        let cell = |c: &Frame64| c.offset.into()..i128::from(c.offset) + i128::from(c.width);
+        let own = |s: &Stream64| {
+            let at = s.fixed(sp).filter(|_| s.entry && !s.lookup);
+            at.is_some_and(|at| frame.iter().any(|c| cell(c) == at))
+        };
+        for s in &mut streams {
+            let clear = |at: Range<i128>| {
+                let apart = |c: Range<i128>| at.end <= c.start || c.end <= at.start;
+                frame.iter().map(cell).all(apart)
+            };
+            s.settled = own(s) || s.fixed(sp).is_some_and(clear);
+        }
+        let mut once = Vec::new();
+        for (i, load) in streams.iter().enumerate().filter(|(_, s)| s.entry) {
+            for (j, store) in streams.iter().enumerate().filter(|(_, s)| s.write) {
+                // The cell of an own load is compared with the store already.
+                if !(own(load) && !store.entry || load.never_meets(store)) {
+                    once.push((i, j));
+                }
+            }
+        }
         Some(Self {
             count: count as u64,
             inputs,
@@ -553,6 +640,8 @@ impl Admission64 {
             streams,
             aligned,
             trip,
+            runs: runs(&frame),
+            once,
             frame,
             frame_pointer,
         })
@@ -567,18 +656,41 @@ impl Admission64 {
         self.trip.is_some()
     }
 
-    /// The largest slice of at most `limit` iterations from this state, or
-    /// nothing if the form may not run here.
+    /// [`Self::admit_into`] with storage of its own.
+    #[cfg(test)]
     pub(crate) fn admit(&self, entry: &Entry64<'_>, fuel: u64, limit: u64) -> Option<Slice64> {
+        let mut slice = Slice64::default();
+        self.admit_into(entry, fuel, limit, &mut slice)
+            .then_some(slice)
+    }
+
+    /// The largest slice of at most `limit` iterations from this state, or
+    /// false if the form may not run here. Then `slice` says nothing.
+    pub(crate) fn admit_into(
+        &self,
+        entry: &Entry64<'_>,
+        fuel: u64,
+        limit: u64,
+        slice: &mut Slice64,
+    ) -> bool {
+        self.slice(entry, fuel, limit, slice).is_some()
+    }
+
+    fn slice(&self, entry: &Entry64<'_>, fuel: u64, limit: u64, out: &mut Slice64) -> Option<()> {
         let from_frame = entry.regs[5].wrapping_sub(entry.regs[4]);
         if self.frame_pointer.is_some_and(|delta| delta != from_frame) {
             return None;
         }
-        let mut values = Values {
-            entry,
-            facts: Vec::with_capacity(self.facts.len()),
-        };
-        let mut reads = Vec::new();
+        let Slice64 {
+            grants,
+            reads,
+            facts,
+            ..
+        } = out;
+        grants.clear();
+        reads.clear();
+        facts.clear();
+        let values = Values { entry, facts };
         let mut trips = limit.min(fuel / self.count);
         for (fact, usage) in &self.facts {
             if *usage == Use::Unused {
@@ -616,12 +728,14 @@ impl Admission64 {
         if let Some(trip) = &self.trip {
             trips = trips.min(trip.count(&values));
         }
+        // The first address of each stream, until the trip count is known.
         let window = i128::from(entry.window.start)..=i128::from(entry.window.end);
         for s in &self.streams {
-            let first = i128::from(values.first(&s.at));
+            let first = values.first(&s.at);
             let last = *window.end() - i128::from(s.width);
-            let step = i128::from(s.at.step as i64);
-            trips = trips.min(within(first, step, *window.start()..=last));
+            let range = *window.start()..=last;
+            trips = trips.min(within(first.into(), s.at.step as i64, range));
+            grants.push((first..first, s.write));
         }
         if trips == 0 {
             return None;
@@ -632,69 +746,63 @@ impl Admission64 {
         if !self.aligned.iter().all(aligned) {
             return None;
         }
-        let mut spans = Vec::with_capacity(self.streams.len());
-        for s in &self.streams {
-            let first = values.first(&s.at);
+        for (s, (span, _)) in self.streams.iter().zip(&mut *grants) {
+            let first = span.start;
             let last = first.wrapping_add(s.at.step.wrapping_mul(trips - 1));
-            spans.push(first.min(last)..first.max(last) + s.width);
+            *span = first.min(last)..first.max(last) + s.width;
         }
-        let mut grants: Vec<_> = (self.streams.iter().zip(&spans))
-            .map(|(s, span)| (span.clone(), s.write))
-            .collect();
         let apart = |a: &Range<u64>, b: &Range<u64>| a.end <= b.start || b.end <= a.start;
         // A value loaded once must stay the memory's.
-        let stores = || self.streams.iter().zip(&spans).filter(|(s, _)| s.write);
-        for (_, once) in self.streams.iter().zip(&spans).filter(|(s, _)| s.entry) {
-            if !stores().all(|(_, span)| apart(once, span)) {
-                return None;
-            }
+        let meet = |&(load, store): &(usize, usize)| !apart(&grants[load].0, &grants[store].0);
+        if self.once.iter().any(meet) {
+            return None;
         }
         // Bytes the form writes late may be read only through their cells,
         // whose own first values the entry block loads.
-        for cell in &self.frame {
-            let start = entry.regs[4].wrapping_add_signed(cell.offset.into());
-            let span = start..start.checked_add(cell.width.into())?;
+        for run in &self.runs {
+            let start = entry.regs[4].wrapping_add_signed(run.offset.into());
+            let span = start..start.checked_add(run.width)?;
             if span.start < entry.window.start || span.end > entry.window.end {
                 return None;
             }
-            for (s, other) in self.streams.iter().zip(&spans) {
-                let own = s.entry
-                    && !s.lookup
-                    && *other == span
-                    && s.at.terms == [(Atom::Register(4), 1)]
-                    && s.at.offset == cell.offset as i64 as u64;
-                if !own && !apart(&span, other) {
+            for (s, (other, _)) in self.streams.iter().zip(&*grants) {
+                if s.settled || apart(&span, other) {
+                    continue;
+                }
+                // It may still lie between two cells.
+                let clear = |cell: &Frame64| {
+                    let start = entry.regs[4].wrapping_add_signed(cell.offset.into());
+                    apart(&(start..start + u64::from(cell.width)), other)
+                };
+                if !self.frame[run.cells.clone()].iter().all(clear) {
                     return None;
                 }
             }
             grants.push((span, true));
         }
-        Some(Slice64 {
-            trips,
-            fuel: trips * self.count,
-            grants,
-            reads,
-        })
+        out.trips = trips;
+        out.fuel = trips * self.count;
+        Some(())
     }
 }
 
 /// How many of `first`, `first + step`, … lie in the range before one does
-/// not.
-fn within(first: i128, step: i128, range: std::ops::RangeInclusive<i128>) -> u64 {
+/// not. No range is longer than 64 bits, so that one division does.
+fn within(first: i128, step: i64, range: std::ops::RangeInclusive<i128>) -> u64 {
     if !range.contains(&first) {
         return 0;
     }
     let left = match step.signum() {
-        1 => (range.end() - first) / step,
-        -1 => (first - range.start()) / -step,
+        1 => range.end() - first,
+        -1 => first - range.start(),
         _ => return u64::MAX,
     };
-    u64::try_from(left + 1).unwrap_or(u64::MAX)
+    (left as u64 / step.unsigned_abs()).saturating_add(1)
 }
 
 struct Values<'a> {
     entry: &'a Entry64<'a>,
-    facts: Vec<u64>,
+    facts: &'a mut Vec<u64>,
 }
 
 impl Values<'_> {
@@ -871,36 +979,37 @@ impl Trip64 {
             Some(signed) => extend(a, signed) - extend(b, signed),
             None => extend(result, true),
         };
-        let up = |n: i128, by: i128| (n + by - 1) / by;
+        // Neither exceeds 64 bits without its sign.
+        let (size, by) = (first.unsigned_abs() as u64, step.unsigned_abs() as u64);
         // The first iteration whose condition fails, counted from 0.
         let last = match (sign, step.signum()) {
             (Sign::NotZero, _) if first == 0 => 0,
             (Sign::NotZero, 0) => return u64::MAX,
             (Sign::NotZero, way) => {
                 // The distance to zero modulo the width.
-                let whole = extend(result, false);
-                let distance = if way < 0 || whole == 0 {
+                let whole = extend(result, false) as u64;
+                let distance = if way < 0 {
                     whole
                 } else {
-                    (1i128 << bits) - whole
+                    whole.wrapping_neg() & (u64::MAX >> (64 - bits))
                 };
-                if distance % step.abs() != 0 {
+                if !distance.is_multiple_of(by) {
                     return u64::MAX;
                 }
-                distance / step.abs()
+                distance / by
             }
             (Sign::Zero, 0) if first == 0 => return u64::MAX,
-            (Sign::Zero, _) => i128::from(first == 0),
+            (Sign::Zero, _) => u64::from(first == 0),
             (Sign::Less, _) if first >= 0 => 0,
-            (Sign::Less, 1) => up(-first, step),
+            (Sign::Less, 1) => size.div_ceil(by),
             (Sign::GreaterEqual, _) if first < 0 => 0,
-            (Sign::GreaterEqual, -1) => first / -step + 1,
+            (Sign::GreaterEqual, -1) => (size / by).saturating_add(1),
             (Sign::LessEqual, _) if first > 0 => 0,
-            (Sign::LessEqual, 1) => -first / step + 1,
+            (Sign::LessEqual, 1) => (size / by).saturating_add(1),
             (Sign::Greater, _) if first <= 0 => 0,
-            (Sign::Greater, -1) => up(first, -step),
+            (Sign::Greater, -1) => size.div_ceil(by),
             _ => return u64::MAX,
         };
-        u64::try_from(last + 1).unwrap_or(u64::MAX)
+        last.saturating_add(1)
     }
 }

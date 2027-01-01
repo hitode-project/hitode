@@ -159,7 +159,14 @@ pub(super) fn pop(a: &mut Asm, miss: Label) {
     ]);
 }
 
-pub(super) const SLOTS: usize = 4096;
+pub(super) const SLOTS: usize = 1 << u16::BITS;
+const PAGE_SHIFT: u32 = 12;
+
+/// Keep page-aligned destinations apart. The generated lookup uses UXTH
+/// to truncate the same hash while scaling it to the size of a target.
+pub(super) fn slot(rip: u64) -> usize {
+    ((rip ^ (rip >> PAGE_SHIFT)) as u16) as usize
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -172,8 +179,8 @@ pub(super) struct Target {
 pub(super) fn indirect(a: &mut Asm, miss: Label) {
     a.emit_all(&[
         a::ldr(X, r(1), RUN, offset_of!(Runtime, ibt) as u32),
-        a::and_imm(X, r(2), NEXT, (SLOTS - 1) as u64),
-        a::add(X, r(1), r(1), r(2), Lsl, 4),
+        a::eor(X, r(2), NEXT, NEXT, a::Shift::Lsr, PAGE_SHIFT),
+        a::add_ext(X, r(1), r(1), r(2), a::Extend::Uxth, 4),
         a::ldp(X, a::Index::Offset, r(2), r(3), r(1), 0),
         a::eor(X, r(2), NEXT, r(2), Lsl, 0),
     ]);
