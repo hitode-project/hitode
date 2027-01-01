@@ -238,9 +238,10 @@ impl Installed {
             return Attempt::Refused;
         }
         if let Some(slice) = self.slice(root + self.offset, memory, state, fuel, recovery) {
-            // A slice that failed early is worth no more than a refusal.
-            let short = (slice.rest).is_some_and(|rest| fuel - rest < LEAST);
-            if short {
+            // Admission bounds the work, but an uncounted loop can leave
+            // normally after only a few iterations. Price the work it did.
+            // A caller-imposed budget is not evidence of a short visit.
+            if slice.charged < LEAST && (whole || slice.rest.is_some()) {
                 self.refuse();
             } else {
                 self.refusals = 0;

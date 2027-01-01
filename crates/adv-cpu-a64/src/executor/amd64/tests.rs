@@ -301,6 +301,32 @@ fn a_backedge_inside_a_forward_chain_promotes_short_visits() {
     assert!(e.code.native.optimized(HEAD));
 }
 
+// spec: A64-AMD64-3, A64-AMD64-4
+#[test]
+fn short_successful_visits_stop_paying_for_private_loop_entry() {
+    let mut e = long_loop();
+    // The load controls the backedge, so admission cannot predict the trip
+    // count. Warm it with many iterations, then exit after a single one.
+    let test = HEAD + 115 * 3 + 2;
+    e.memory.write(test, &[0x84, 0xd2]).unwrap(); // test dl,dl
+    e.memory.write(DATA, &[1]).unwrap();
+    warm_long_loop(&mut e);
+    e.code.native.finish_compilation();
+    assert!(e.code.native.private(HEAD).is_some());
+    e.memory.write(DATA, &[0]).unwrap();
+    for _ in 0..512 {
+        e.state.rip = HEAD;
+        assert_eq!(e.dispatch(None), None);
+        assert_eq!(e.state.rip, test + 8);
+    }
+    assert!(e.optimized_loop_runs() > 0);
+    assert!(e.code.native.joined(HEAD));
+    let runs = e.optimized_loop_runs();
+    e.state.rip = HEAD;
+    assert_eq!(e.dispatch(None), None);
+    assert_eq!(e.optimized_loop_runs(), runs);
+}
+
 // spec: A64-AMD64-1, A64-AMD64-4
 #[test]
 fn a_checked_rebuild_keeps_the_external_latch() {
