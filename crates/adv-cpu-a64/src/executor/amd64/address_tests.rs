@@ -489,3 +489,21 @@ fn an_update_tests_its_operand_once() {
     };
     assert_eq!(found, expected);
 }
+
+// spec: A64-AMD64-2, A64-AMD64-3
+#[test]
+fn a_lower_address_arm_contributes_to_a_later_join() {
+    let mut code = vec![
+        0x85, 0xd2, // test edx,edx
+        0xe8, 6, 0, 0, 0, 0xcc, // call A; int3
+        0x48, 0x89, 0xd0, 0xeb, 14, // B: mov rax,rdx; jmp T
+        0x48, 0xb8, // A: mov rax,DATA
+    ];
+    code.extend(DATA.to_le_bytes());
+    code.extend([0x74, 2, 0xeb, 0xed, 0x8b, 0x08, 0xc3]); // jz T; jmp B; T: mov ecx,[rax]; ret
+    for pointer in [0, FAR] {
+        compare(WINDOWS[0], &code, None, "lower arm", |e| {
+            e.state.regs[2] = pointer
+        });
+    }
+}

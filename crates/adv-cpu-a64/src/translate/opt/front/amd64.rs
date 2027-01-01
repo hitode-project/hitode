@@ -4,7 +4,8 @@
 //! component that no instruction changes is the entry's own in every record,
 //! so [`release`] drops it from the records and marks it kept. Only the
 //! components a form uses then stay live.
-use crate::translate::front::amd64::{Gpr, Instruction, K, M, R, addr32, gpr, registers};
+use crate::policy::region::Budget;
+use crate::translate::front::amd64::{Code, Gpr, Instruction, K, M, R, addr32, gpr, registers};
 use crate::translate::opt::back::amd64::Isolation64;
 use crate::translate::opt::ir::*;
 use crate::translate::opt::recovery::{IrRecord, Location, Recipe, UpperBank};
@@ -37,6 +38,7 @@ struct Front64<'a> {
     block: Block,
     state: State64,
     insns: &'a [Instruction],
+    budget: Budget,
     /// The instruction being built.
     index: usize,
 }
@@ -78,17 +80,68 @@ pub(crate) fn build(insns: &[Instruction]) -> Option<Func> {
     promoted(insns, &Layout64::default())
 }
 
+/// Calls in execution order. Each invocation has its own forward joins, even
+/// when two calls reach the same code. A return at the end can leave to the
+/// caller without including any of its continuation.
+pub(crate) fn region(insns: &[Instruction]) -> Option<(Func, bool)> {
+    let mut callers = Vec::with_capacity(insns.len());
+    let mut caller = None;
+    for (n, i) in insns.iter().enumerate() {
+        callers.push(caller);
+        let next = insns.get(n + 1).map(Instruction::ip);
+        match i.mnemonic() {
+            M::Call => {
+                let to = next?;
+                adv_cpu_core::amd64::check_target(to).ok()?;
+                if !(i.code() == Code::Call_rm64
+                    || i.op0_kind() == K::NearBranch64 && i.near_branch_target() == to)
+                {
+                    return None;
+                }
+                caller = Some(n);
+            }
+            M::Ret => {
+                let call = caller?;
+                let to = insns[call].next_ip();
+                adv_cpu_core::amd64::check_target(to).ok()?;
+                if !matches!(i.code(), Code::Retnq | Code::Retnq_imm16)
+                    || next.is_some_and(|rip| rip != to)
+                {
+                    return None;
+                }
+                caller = callers[call];
+            }
+            _ => {}
+        }
+    }
+    if caller.is_some() {
+        return None;
+    }
+    let back = target(insns.last()?) == Some(insns.first()?.ip());
+    let mut func = trace(insns, &Layout64::default(), &callers)?;
+    super::passes::amd64::run_amd64(&mut func, false).then_some((func, back))
+}
+
 /// The same form with the frame cells of `layout` in values.
 fn promoted(insns: &[Instruction], layout: &Layout64) -> Option<Func> {
+    trace(insns, layout, &[])
+}
+
+fn trace(insns: &[Instruction], layout: &Layout64, callers: &[Option<usize>]) -> Option<Func> {
     let count = insns.len();
     let start = insns.first()?.ip();
     let mut joins = vec![false; count];
     let mut opens = vec![false; count + 1];
     let within = |n: usize| {
         let to = target(&insns[n])?;
-        (n + 1..count).find(|&k| insns[k].ip() == to)
+        (n + 1..count).find(|&k| insns[k].ip() == to && callers.get(k) == callers.get(n))
     };
     for (n, i) in insns.iter().enumerate() {
+        // A separate region keeps the return read observable and resumes a
+        // failed control transfer before changing the guest stack.
+        if n != 0 && !callers.is_empty() && matches!(i.mnemonic(), M::Call | M::Ret) {
+            joins[n] = true;
+        }
         opens[n + 1] = target(i).is_some();
         if let Some(to) = within(n) {
             joins[to] = true;
@@ -127,14 +180,38 @@ fn promoted(insns: &[Instruction], layout: &Layout64) -> Option<Func> {
             open = true;
         }
         front.func.blocks[front.block.0 as usize].pcs.push(i.ip());
+        match i.mnemonic() {
+            M::Call if !callers.is_empty() => {
+                front.call(insns[n + 1].ip())?;
+                continue;
+            }
+            M::Ret if !callers.is_empty() => {
+                let to = insns[callers[n]?].next_ip();
+                front.ret(to);
+                if n + 1 == count {
+                    let out = front.leave(to);
+                    front.jump(out);
+                    open = false;
+                }
+                continue;
+            }
+            _ => {}
+        }
         let Some(to) = target(i) else {
             front.instruction()?;
             continue;
         };
         let taken = if let Some(k) = within(n) {
-            front.edge(blocks[k]?, 0)
+            // A leased iteration has a fixed reservation. A guarded path
+            // can immediately refund the instructions skipped at a join.
+            let charge = if callers.is_empty() {
+                0
+            } else {
+                front.budget.net(n, k) as i32
+            };
+            front.edge(blocks[k]?, charge)
         } else if let Some(head) = head.filter(|_| n + 1 == count) {
-            front.edge(head, count as i32)
+            front.edge(head, front.budget.net(n, 0) as i32)
         } else {
             front.leave(to)
         };
@@ -172,7 +249,7 @@ pub(crate) fn optimized(insns: &[Instruction], leased: bool) -> Option<Func> {
     // Only admission can promise where an aligned access is.
     let mut ops = func.blocks.iter().flat_map(|b| &b.insts);
     let leased = leased && !ops.any(|(_, op)| matches!(op, Op::Aligned { .. }));
-    super::passes::run_amd64(&mut func, leased).then_some(func)
+    super::passes::amd64::run_amd64(&mut func, leased).then_some(func)
 }
 
 /// A form with a lease, and what must hold where it is entered.
@@ -195,15 +272,15 @@ pub(crate) fn leased(insns: &[Instruction], pointer: u64) -> Option<Leased64> {
     let pointer = near(pointer);
     let layout = layout(insns, pointer)?;
     let mut func = promoted(insns, &layout)?;
-    if !super::passes::run_amd64(&mut func, true) {
+    if !super::passes::amd64::run_amd64(&mut func, true) {
         return None;
     }
-    super::passes::hoist_loads(&mut func);
+    super::passes::amd64::hoist_loads(&mut func);
     let written = layout.cells.iter().zip(&layout.written);
     let written = written.filter(|(_, written)| **written).map(|(c, _)| *c);
     let pointer = pointer.filter(|_| layout.pointer);
     let admission = Admission64::new(&func, insns.len(), written.collect(), pointer, None)?;
-    super::passes::drop_loads(&mut func).then_some(Leased64 { func, admission })
+    super::passes::amd64::drop_loads(&mut func).then_some(Leased64 { func, admission })
 }
 
 /// A lookup loop that can lease only some accesses. Leave all memory in
@@ -264,7 +341,7 @@ pub(crate) fn guarded(insns: &[Instruction], pointer: u64) -> Option<Guarded64> 
         return None;
     }
     let mut func = promoted(insns, &layout)?;
-    if !super::passes::run_amd64(&mut func, false) {
+    if !super::passes::amd64::run_amd64(&mut func, false) {
         return None;
     }
     let others = func.blocks[1..].iter().flat_map(|b| &b.insts);
@@ -302,7 +379,7 @@ fn near(pointer: u64) -> Option<u64> {
 /// The cells of the frame that a form of the trace can hold in registers.
 fn layout(insns: &[Instruction], pointer: Option<u64>) -> Option<Layout64> {
     let mut plain = build(insns)?;
-    super::passes::split_amd64(&mut plain);
+    super::passes::amd64::split_amd64(&mut plain);
     let used = registers(insns).count_ones() as usize;
     Some(Layout64::new(&plain, pointer, used))
 }
@@ -331,9 +408,10 @@ impl<'a> Front64<'a> {
             block,
             state,
             insns,
+            budget: Budget::linear(insns.len()),
             index: 0,
         };
-        let record = front.record(first.ip(), insns.len());
+        let record = front.record(first.ip(), front.budget.owed(0));
         front.func.blocks[0].head = Some(Head { record });
         // Until the cells are loaded, memory holds all of them.
         for cell in &layout.cells {
@@ -372,7 +450,7 @@ impl<'a> Front64<'a> {
         };
         self.block = block;
         let rip = self.insns[self.index].ip();
-        let record = self.record(rip, self.insns.len() - self.index);
+        let record = self.record(rip, self.budget.owed(self.index));
         self.func.blocks[block.0 as usize].head = Some(Head { record });
     }
 
@@ -397,7 +475,7 @@ impl<'a> Front64<'a> {
     }
 
     /// The current state at `rip`, with `refund` charged instructions left.
-    fn record(&mut self, rip: u64, refund: usize) -> RecordId {
+    fn record(&mut self, rip: u64, refund: u32) -> RecordId {
         let State64 {
             regs,
             xmm,
@@ -411,7 +489,7 @@ impl<'a> Front64<'a> {
         };
         let record = IrRecord {
             eip: rip,
-            refund: refund as u32,
+            refund,
             regs: at(regs, 0),
             eflags: Some(Location::Recipe(Recipe::Eflags(*flags))),
             flag_groups: Vec::new(),
@@ -431,14 +509,9 @@ impl<'a> Front64<'a> {
         self.func.record(record)
     }
 
-    /// The instructions after the current one.
-    fn unused(&self) -> usize {
-        self.insns.len() - self.index - 1
-    }
-
     /// The edge that leaves to `rip` after the current instruction.
     fn leave(&mut self, rip: u64) -> Target {
-        let record = self.record(rip, self.unused());
+        let record = self.record(rip, self.budget.unused(self.index));
         let block = self.func.block(None);
         self.func.end(block, End::Exit(record));
         self.edge(block, 0)
@@ -622,7 +695,12 @@ impl<'a> Front64<'a> {
             }
             return;
         }
-        let after = self.record(next, self.unused());
+        self.store_bytes(addr, width, value, next);
+    }
+
+    fn store_bytes(&mut self, addr: Value, width: u8, value: Value, next: u64) {
+        let pc = self.insns[self.index].ip();
+        let after = self.record(next, self.budget.unused(self.index));
         self.func.push(
             self.block,
             Op::Store {
@@ -635,6 +713,39 @@ impl<'a> Front64<'a> {
                 scope: None,
             },
         );
+    }
+
+    fn expect(&mut self, value: Value, bits: u64) {
+        let pc = self.insns[self.index].ip();
+        self.func.push(self.block, Op::Expect { value, bits, pc });
+    }
+
+    fn call(&mut self, to: u64) -> Option<()> {
+        let i = self.insns[self.index];
+        if i.code() == Code::Call_rm64 {
+            // Resolve even [rsp - 8] before writing the return slot.
+            let target = self.place(0)?;
+            let actual = self.read(target);
+            self.expect(actual, to);
+        }
+        let ret = self.constant(Type::I64, i.next_ip());
+        let top = self.int_imm(IntOp::Sub, self.state.regs[4], 8);
+        self.state.regs[4] = top;
+        self.store_bytes(top, 8, ret, to);
+        Some(())
+    }
+
+    fn ret(&mut self, to: u64) {
+        let i = self.insns[self.index];
+        let top = self.state.regs[4];
+        let actual = self.load_bytes(Type::I64, 8, top);
+        self.expect(actual, to);
+        let extra = if i.code() == Code::Retnq_imm16 {
+            u64::from(i.immediate16())
+        } else {
+            0
+        };
+        self.state.regs[4] = self.int_imm(IntOp::Add, top, 8 + extra);
     }
 
     /// Operand `n` as a general register or as 1, 2, 4 or 8 bytes of memory.

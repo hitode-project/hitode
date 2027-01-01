@@ -603,6 +603,15 @@ fn linked_latch_uses_only_a_live_proof_that_fits() {
     }
     let count = 9;
     let pages = pair.native.memory.lease_page_checks;
+    // A bounded owner visit runs a prefix without shortening the proof
+    // that the next linked arrival must fit in full.
+    for e in [&mut pair.native, &mut pair.oracle] {
+        e.state = start.clone();
+    }
+    let before = pair.native.charged_instructions();
+    assert_eq!(pair.native.dispatch(4096), None);
+    assert_eq!(pair.native.charged_instructions() - before, 455 * count);
+    pair.retire(455 * count, "owner prefix");
     for (trips, budget, watch, hit) in [
         (1024, None, false, true),
         (1023, None, false, false),
@@ -953,13 +962,19 @@ fn a_lookup_lease_protects_accesses_but_does_not_freeze_table_contents() {
 fn a_dependent_load_recovers_after_the_committed_store() {
     let code = lookups(INDIRECT);
     for outside in [false, true] {
-        let mut pair = Pair::new(&code, prepare_lookups);
+        let mut pair = Pair::new(&code, |e| {
+            prepare_lookups(e);
+            e.state.regs[8] = DATA;
+        });
+        let start = pair.native.state.clone();
+        pair.finish(None, "full mixed proof");
+        assert_eq!(pair.native.optimized_iterations(), 1024);
         for e in [&mut pair.native, &mut pair.oracle] {
+            e.state = start.clone();
             // All sums are zero until the first byte of one input selects
             // entry 255. Only then does the dependent access leave its page.
             let end = if outside { G + (1 << 20) } else { DATA + SIZE };
             let index = ((end - DATA) / 4) as u32;
-            e.state.regs[8] = DATA;
             e.memory
                 .write(TABLE + 255 * 4, &index.to_le_bytes())
                 .unwrap();
@@ -978,7 +993,8 @@ fn a_dependent_load_recovers_after_the_committed_store() {
             (423 * 10 + 8..=424 * 10 + 1).contains(&charged),
             "{charged}"
         );
-        assert_eq!(pair.native.optimized_iterations(), 424);
+        assert!(pair.native.code.native.reused_proof(G));
+        assert_eq!(pair.native.optimized_iterations(), 1024 + 424);
         assert_eq!(pair.native.optimized_recoveries(), 1);
         assert_eq!(pair.native.code.native.faults != 0, !outside);
     }

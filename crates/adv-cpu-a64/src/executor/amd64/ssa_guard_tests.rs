@@ -83,7 +83,7 @@ fn an_iteration_with_guards_is_only_its_work() {
         assert!(site.tlb_rip.is_none() && site.checked.is_none());
         assert!(site.resume.is_multiple_of(4) && site.resume / 4 < form.words.len());
         assert_eq!(1 << (word >> 30), site.width);
-        matches!(site.address, fault::Address::Indexed(r) if r.number() == word >> 16 & 31)
+        matches!(site.address, abi::Address::Indexed(r) if r.number() == word >> 16 & 31)
     });
     assert!(sites.count() >= 3);
     assert!(form.sites.is_sorted_by_key(|site| site.offset));
@@ -94,19 +94,22 @@ fn an_iteration_with_guards_is_only_its_work() {
 fn a_guarded_loop_runs_without_a_fault() {
     let mut pair = Pair::new(TALLY, tally(9000, 1, 3));
     let mut trips = 0;
-    for extra in [0, 1, COUNT - 1] {
-        assert_eq!(pair.native.dispatch(4200 + extra), None);
-        trips += 4200 / COUNT;
-        pair.retire(4200, "slice");
+    // The guarded form takes the raw budget even when the last whole
+    // iteration ends below the admission threshold.
+    for fuel in [4200 + COUNT - 1, 4201, 4200, 2048] {
+        assert_eq!(pair.native.dispatch(fuel), None);
+        assert_eq!(pair.native.code.native.reused_proof(G), trips != 0);
+        trips += fuel / COUNT;
+        pair.retire(fuel / COUNT * COUNT, "slice");
         assert_eq!(pair.native.optimized_iterations(), trips);
     }
     // Less than the form is worth goes to the ordinary body.
     assert_eq!(pair.native.dispatch(1400), None);
     pair.retire(1400, "ordinary");
-    assert_eq!(pair.native.optimized_loop_runs(), 3);
+    assert_eq!(pair.native.optimized_loop_runs(), 4);
     pair.finish(None, "end");
     let e = &pair.native;
-    assert!(e.optimized_loop_runs() > 3);
+    assert!(e.optimized_loop_runs() > 4);
     assert_eq!((e.optimized_recoveries(), e.code.native.faults), (0, 0));
     assert_eq!(pair.fallbacks(), 0);
 }
@@ -449,7 +452,7 @@ const SPECULATE: &[u8] = &[
 struct Placed {
     cache: CodeCache,
     root: usize,
-    sites: Vec<fault::Site>,
+    sites: Vec<abi::Site>,
 }
 
 impl Placed {
@@ -470,7 +473,7 @@ impl Placed {
         let from = cache.used();
         let root = cache.append(&function.words).unwrap();
         cache.sync();
-        let sites = function.sites.into_iter().map(|site| fault::Site {
+        let sites = function.sites.into_iter().map(|site| abi::Site {
             offset: site.offset + from,
             resume: site.resume + from,
             ..site
@@ -974,4 +977,177 @@ fn a_new_cache_generation_recovers_at_its_own_sites() {
     pair.finish(None, "second");
     assert_eq!(pair.native.optimized_recoveries(), 2);
     assert_eq!(pair.native.interpreter_fallbacks(), warm);
+}
+
+/// Decoded runs in execution order, with the corresponding guest bytes in
+/// the interpreter. Compare exactly the prefix the optimized body retired.
+fn call_region(
+    runs: &[(u64, &[u8])],
+    prepare: impl Fn(&mut Amd64Executor),
+    fuel: u64,
+) -> (ssa::Slice, Amd64Executor) {
+    let mut e = executor(&[]);
+    let mut oracle = executor(&[]);
+    let mut insns = Vec::new();
+    for &(offset, bytes) in runs {
+        for machine in [&mut e, &mut oracle] {
+            machine.memory.write(G + offset, bytes).unwrap();
+        }
+        insns.extend(decoded_at(G + offset, bytes));
+    }
+    prepare(&mut e);
+    prepare(&mut oracle);
+    crate::translate::front::amd64::orient_branches(&mut insns);
+    let window = e.memory.aperture().map(Into::into);
+    let form = ssa::Compiled::new(&insns, 0, HostFeatures::get(), window).unwrap();
+    assert!(!form.sites.is_empty());
+    let mut cache = CodeCache::new(1 << 20).unwrap();
+    let root = cache.append(&form.words).unwrap();
+    cache.sync();
+    fault_recovery::install_amd64(fault::redirect).unwrap();
+    let sites = form.sites.clone();
+    let recovery = ssa::Recovery {
+        base: root,
+        sites: &sites,
+    };
+    let mut installed = form.install(0);
+    let ssa::Attempt::Ran(slice) =
+        installed.run(root, &mut e.memory, &mut e.state, fuel, false, recovery)
+    else {
+        panic!("a complete path fits");
+    };
+    assert!(slice.charged <= fuel);
+    for _ in 0..slice.charged {
+        assert_eq!(
+            oracle.tier0.step(&mut oracle.state, &mut oracle.memory),
+            None
+        );
+    }
+    assert_eq!(e.state, oracle.state);
+    let stack = |machine: &Amd64Executor| {
+        let mut slots = [0; 24];
+        machine.memory.read(SP - 16, &mut slots).unwrap();
+        slots
+    };
+    assert_eq!(stack(&e), stack(&oracle));
+    (slice, e)
+}
+
+// spec: A64-AMD64-1, A64-AMD64-3, A64-OPT-6
+#[test]
+fn nested_call_regions_refund_joins_and_side_exits() {
+    let runs: &[(u64, &[u8])] = &[
+        (0, &[0xe8, 27, 0, 0, 0]), // call outer
+        // test edx,edx; je join; inc eax; call [rsp+8]
+        (32, &[0x85, 0xd2, 0x74, 2, 0xff, 0xc0, 0xff, 0x54, 0x24, 8]),
+        (64, &[0x83, 0xc0, 3, 0xc3]), // add eax,3; ret
+        (42, &[0xc3]),
+        (5, &[0x83, 0xc0, 5, 0xff, 0xc9, 0x75, 0xf4]), // add eax,5; dec ecx; jne
+    ];
+    for edx in [0, 1] {
+        let prepare = |e: &mut Amd64Executor| {
+            e.state.regs[1] = 35;
+            e.state.regs[2] = edx;
+            e.memory.write(SP, &(G + 64).to_le_bytes()).unwrap();
+        };
+        let cost = 10 + edx;
+        for fuel in [11, 45, 512] {
+            let (slice, e) = call_region(runs, prepare, fuel);
+            let trips = (1 + (fuel - 11) / cost).min(35);
+            assert_eq!(slice.rest, None);
+            assert_eq!(slice.charged, trips * cost);
+            assert_eq!(e.state.rip, if trips == 35 { G + 12 } else { G });
+            assert_eq!(slice.iterations, trips);
+        }
+    }
+    let (slice, e) = call_region(
+        runs,
+        |e| {
+            // Same low half, different target.
+            e.memory
+                .write(SP, &(G + 64 + (1 << 32)).to_le_bytes())
+                .unwrap();
+        },
+        11,
+    );
+    assert_eq!(
+        (slice.charged, slice.rest, e.state.rip),
+        (3, Some(8), G + 38)
+    );
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2, A64-OPT-6
+#[test]
+fn call_regions_check_stack_and_targets_before_commit() {
+    let runs: &[(u64, &[u8])] = &[
+        (0, &[0xff, 0xd0]),                           // call rax
+        (32, &[0x48, 0x89, 0x14, 0x24, 0xc2, 16, 0]), // mov [rsp],rdx; ret 16
+        (2, &[0xff, 0xc3]),                           // inc ebx
+    ];
+    let prepare = |e: &mut Amd64Executor| {
+        e.state.regs[0] = G + 32;
+        e.state.regs[2] = G + 2;
+    };
+    let (slice, e) = call_region(runs, prepare, 4);
+    assert_eq!(
+        (slice.charged, slice.rest, e.state.regs[4]),
+        (4, None, SP + 16)
+    );
+    for reg in [0, 2] {
+        let (slice, e) = call_region(
+            runs,
+            |e| {
+                prepare(e);
+                e.state.regs[reg] += 1 << 32;
+            },
+            4,
+        );
+        assert_eq!(slice.charged, reg as u64);
+        assert_eq!(slice.rest, Some(4 - slice.charged));
+        assert_eq!(e.state.rip, if reg == 0 { G } else { G + 36 });
+    }
+    let (slice, _) = call_region(
+        runs,
+        |e| {
+            prepare(e);
+            e.memory.watch_code(SP - 8, 8);
+        },
+        4,
+    );
+    assert_eq!((slice.charged, slice.rest, slice.faults), (0, Some(4), 1));
+    let (slice, _) = call_region(
+        runs,
+        |e| {
+            prepare(e);
+            e.state.regs[4] = SP + 4;
+        },
+        4,
+    );
+    assert_eq!((slice.charged, slice.rest), (0, Some(4)));
+}
+
+// spec: A64-AMD64-1, A64-AMD64-2, A64-OPT-6
+#[test]
+fn call_regions_leave_inside_the_callee_after_a_committed_push() {
+    let runs: &[(u64, &[u8])] = &[
+        (0, &[0xff, 0x54, 0x24, 0xf8]),            // call [rsp-8]
+        (32, &[0x8b, 0x06, 0x85, 0xc0, 0x74, 10]), // mov eax,[rsi]; test eax,eax; je
+        (48, &[0xc3]),
+        (4, &[0xff, 0xc3]), // inc ebx
+    ];
+    for (address, value, charged, next) in
+        [(DATA, 0, 6, 6), (DATA, 1, 4, 38), (DATA + SIZE, 0, 1, 32)]
+    {
+        let (slice, e) = call_region(
+            runs,
+            |e| {
+                e.state.regs[6] = address;
+                e.memory.write(SP - 8, &(G + 32).to_le_bytes()).unwrap();
+                e.memory.write(DATA, &[value]).unwrap();
+            },
+            7,
+        );
+        assert_eq!((slice.charged, e.state.rip), (charged, G + next));
+        assert_eq!(slice.rest, (address != DATA).then_some(6));
+    }
 }

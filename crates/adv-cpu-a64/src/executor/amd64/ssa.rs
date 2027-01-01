@@ -9,14 +9,18 @@
 //! view. Failed checks and faults continue at the record of their region.
 //! Ordinary code runs from there for the rest of the slice.
 use super::{
-    abi,
-    fault::{self, Site},
-    fp,
+    abi::{self, Site},
+    fault, fp,
     lower::Window,
+    plan::{Arrival, Backoff},
     shadow::Runtime,
 };
 use crate::{
     asm::Asm,
+    policy::{
+        amd64::{HELD, LEAST, PROBES},
+        worker::COMPUTATION_SLICE,
+    },
     translate::{
         front::amd64::{FlowControl, Instruction},
         lower::fp_state,
@@ -27,6 +31,7 @@ use crate::{
                 admission::{Admission64, Entry64, Slice64},
             },
             ir::Func,
+            same_inputs,
         },
     },
 };
@@ -35,18 +40,6 @@ use adv_cpu_core::{
     amd64::{Access, Amd64State, DirectLease, PAGE_SIZE, SparseMemory},
 };
 use std::ops::Range;
-
-/// The fewest instructions that a slice must have. The owner and its lease
-/// cost more than the form saves on fewer.
-const LEAST: u64 = 2048;
-/// Refusals in a row after which the ordinary body takes over for good.
-const REFUSALS: u32 = 8;
-/// The slices of a loop whose length admission cannot tell, when a longer one
-/// leaves the accessible memory.
-const PROBES: [u64; 3] = [u64::MAX, 1024, 256];
-/// The most ranges of pages kept across visits. Beyond it only those of the
-/// current visit stay, even if they alone are more.
-const HELD: usize = 16;
 
 /// A form that the compiler worker built from immutable inputs.
 pub(super) struct Compiled {
@@ -78,6 +71,8 @@ struct Entry {
 
 /// How the owner makes the accesses of a body safe.
 enum Access64 {
+    /// A path across calls. Every memory access has a recovery site.
+    Region { looping: bool },
     /// A lease of all of them.
     Leased {
         admission: Admission64,
@@ -126,9 +121,7 @@ pub(super) struct Installed {
     pages: Pages,
     /// The storage that admissions share.
     slice: Slice64,
-    /// Arrivals left to the ordinary body before the next attempt.
-    skip: u32,
-    refusals: u32,
+    backoff: Backoff,
 }
 
 /// One successful admission. A changed input requires fresh ranges and
@@ -232,20 +225,35 @@ impl Pages {
 }
 
 impl Proof {
-    fn matches(&self, memory: &SparseMemory, state: &Amd64State, mut inputs: u16) -> bool {
-        if self.fs != state.fs_base || self.gs != state.gs_base {
-            return false;
+    fn prefix(&self, entry: &Entry, fuel: u64) -> Option<u64> {
+        if fuel == self.budget {
+            return Some(self.fuel);
         }
-        while inputs != 0 {
-            let i = inputs.trailing_zeros() as usize;
-            if state.regs[i] != self.regs[i] {
-                return false;
-            }
-            inputs &= inputs - 1;
+        if fuel > self.budget {
+            return None;
         }
-        self.reads
-            .iter()
-            .all(|&(at, width, value)| read(memory, at, width) == Some(value))
+        let admission = match &entry.access {
+            Access64::Guarded { .. } | Access64::Region { .. } => return Some(fuel),
+            Access64::Leased { admission, .. } | Access64::Mixed(admission) => admission,
+        };
+        // A prefix only narrows the streams covered by the alias and page checks.
+        let whole = fuel - fuel % entry.count;
+        if whole <= self.fuel {
+            return Some(whole);
+        }
+        // An uncounted loop may have needed a shorter probe. The new
+        // budget could admit more iterations than that probe did.
+        admission.counted().then_some(self.fuel)
+    }
+
+    fn matches(&self, memory: &SparseMemory, state: &Amd64State, inputs: u16) -> bool {
+        self.fs == state.fs_base
+            && self.gs == state.gs_base
+            && same_inputs(&self.regs, &state.regs, inputs)
+            && self
+                .reads
+                .iter()
+                .all(|&(at, width, value)| read(memory, at, width) == Some(value))
     }
 }
 
@@ -275,6 +283,7 @@ impl Compiled {
         let entry = |access, masked| Entry {
             inputs: match &access {
                 Access64::Leased { admission, .. } | Access64::Mixed(admission) => admission.inputs,
+                Access64::Region { .. } => 0,
                 Access64::Guarded { pointer, .. } => (1 << 4) | (u16::from(pointer.is_some()) << 5),
             },
             access,
@@ -292,7 +301,17 @@ impl Compiled {
             let entry = entry(access, body.masked);
             Some((body, entry))
         };
-        let (function, entry) = if let Some(form) = front::leased(insns, pointer) {
+        let (function, entry) = if insns.iter().any(|i| {
+            matches!(
+                i.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            )
+        }) {
+            let (func, looping) = front::region(insns)?;
+            let body = lower(&func, features, Some(&guards))?;
+            let entry = entry(Access64::Region { looping }, body.masked);
+            (body.private(guards.base), entry)
+        } else if let Some(form) = front::leased(insns, pointer) {
             let mut body = compile(&form.func, features, None)?;
             let mut alternate = None;
             if form.admission.has_lookup()
@@ -345,13 +364,17 @@ impl Compiled {
             reused: false,
             pages: Pages::default(),
             slice: Slice64::default(),
-            skip: 0,
-            refusals: 0,
+            backoff: Backoff::default(),
         }
     }
 }
 
 impl Installed {
+    #[cfg(test)]
+    pub fn reused_proof(&self) -> bool {
+        self.reused
+    }
+
     #[cfg(test)]
     pub fn span(&self, root: usize) -> Range<usize> {
         root + self.offset..root + self.offset + self.len
@@ -369,42 +392,38 @@ impl Installed {
         whole: bool,
         recovery: Recovery<'_>,
     ) -> Attempt {
-        if self.refusals == REFUSALS {
-            return Attempt::Retired;
+        match self.backoff.arrive() {
+            Arrival::Try => {}
+            Arrival::Skip => return Attempt::Refused,
+            Arrival::Retire => return Attempt::Retired,
         }
-        if self.skip != 0 {
-            self.skip -= 1;
-            return Attempt::Refused;
-        }
-        if fuel < LEAST {
+        let (minimum, price_short) = match self.entry.access {
+            Access64::Region { looping } => (self.entry.count, looping && whole),
+            _ => (LEAST, whole),
+        };
+        if fuel < minimum {
             return Attempt::Refused;
         }
         if let Some(slice) = self.slice(root, memory, state, fuel, recovery) {
-            // Admission bounds the work, but an uncounted loop can leave
-            // normally after only a few iterations. Price the work it did.
-            // A caller-imposed budget is not evidence of a short visit.
-            if slice.charged < LEAST && (whole || slice.rest.is_some()) {
-                self.refuse();
-            } else {
-                self.refusals = 0;
-            }
+            self.backoff
+                .completed(slice.charged, price_short, slice.rest.is_some());
             return Attempt::Ran(slice);
         }
         if !whole {
             return Attempt::Refused;
         }
-        self.refuse();
-        if self.refusals == REFUSALS {
-            return Attempt::Retired;
+        if self.backoff.refuse() {
+            Attempt::Retired
+        } else {
+            Attempt::Refused
         }
-        Attempt::Refused
     }
 
     pub fn can_link(&self, slice: &Slice) -> bool {
         self.reused
             && slice.charged >= LEAST
             // A linked arrival has already spent at least one iteration.
-            && self.proof.as_ref().is_some_and(|p| p.fuel + self.entry.count <= u64::from(crate::policy::worker::COMPUTATION_SLICE))
+            && self.proof.as_ref().is_some_and(|p| p.fuel + self.entry.count <= u64::from(COMPUTATION_SLICE))
             && matches!(self.entry.access, Access64::Leased { .. })
     }
 
@@ -420,7 +439,7 @@ impl Installed {
         runtime: &mut Runtime,
     ) -> Option<(u64, u64)> {
         let proof = self.proof.as_ref()?;
-        if self.refusals != 0
+        if !self.backoff.settled()
             || proof.fuel > fuel
             || !matches!(self.entry.access, Access64::Leased { .. })
         {
@@ -440,11 +459,6 @@ impl Installed {
         Some((charged, charged.div_ceil(self.entry.count)))
     }
 
-    fn refuse(&mut self) {
-        self.refusals += 1;
-        self.skip = 1 << self.refusals;
-    }
-
     fn slice(
         &mut self,
         root: usize,
@@ -457,23 +471,29 @@ impl Installed {
         if entry.masked && !fp_state::sse_exceptions_masked(state.mxcsr) {
             return None;
         }
-        let (base, allowed) = self.authorize(memory, state, fuel)?;
+        let allowed = if matches!(entry.access, Access64::Region { .. }) {
+            fuel
+        } else {
+            let (base, allowed) = self.authorize(memory, state, fuel)?;
+            let entry = &self.entry;
+            if matches!(entry.access, Access64::Leased { .. }) {
+                // SAFETY: the proof covers every access for this state and
+                // budget. No view change can intervene before the call.
+                let (leave, left) =
+                    unsafe { enter(root + self.offset, state, base, allowed, entry.features) };
+                debug_assert_ne!(leave, Leave::Deopt);
+                let charged = allowed - left;
+                return Some(Slice {
+                    iterations: charged.div_ceil(entry.count),
+                    charged,
+                    rest: None,
+                    #[cfg(test)]
+                    faults: 0,
+                });
+            }
+            allowed
+        };
         let entry = &self.entry;
-        if matches!(entry.access, Access64::Leased { .. }) {
-            // SAFETY: the proof covers every access for this state and
-            // budget. No view change can intervene before the call.
-            let (leave, left) =
-                unsafe { enter(root + self.offset, state, base, allowed, entry.features) };
-            debug_assert_ne!(leave, Leave::Deopt);
-            let charged = allowed - left;
-            return Some(Slice {
-                iterations: charged.div_ceil(entry.count),
-                charged,
-                rest: None,
-                #[cfg(test)]
-                faults: 0,
-            });
-        }
         // SAFETY: the same proof covers the unchecked operands. The
         // remaining sites have guards and recovery records in this unit.
         let mut result = unsafe {
@@ -501,11 +521,14 @@ impl Installed {
     ) -> Option<(usize, u64)> {
         if let Some(proof) = &self.proof
             && let Some(base) = memory.direct_base(proof.lease)
-            && proof.budget == fuel
+            && let Some(allowed) = proof.prefix(&self.entry, fuel)
             && proof.matches(memory, state, self.entry.inputs)
         {
+            if allowed < LEAST {
+                return None;
+            }
             self.reused = true;
-            return Some((base, proof.fuel));
+            return Some((base, allowed));
         }
         self.refresh(memory, state, fuel)
     }
@@ -520,6 +543,7 @@ impl Installed {
     ) -> Option<(usize, u64)> {
         let slice = &mut self.slice;
         let (lease, allowed) = match &self.entry.access {
+            Access64::Region { .. } => unreachable!("no lease"),
             Access64::Guarded { cells, pointer } => {
                 let [rsp, rbp] = [state.regs[4], state.regs[5]];
                 if pointer.is_some_and(|delta| delta != rbp.wrapping_sub(rsp)) {
@@ -538,7 +562,7 @@ impl Installed {
                 let window = memory.aperture()?;
                 let start = window.guest_base().0;
                 let window = start..start.checked_add(window.width() as u64)?;
-                let probes = if admission.counted() { 1 } else { 3 };
+                let probes = if admission.counted() { 1 } else { PROBES.len() };
                 let mut admitted = None;
                 for limit in &PROBES[..probes] {
                     let entry = Entry64 {
@@ -619,21 +643,44 @@ pub(super) fn compile(
     features: HostFeatures,
     guards: Option<&Guards64>,
 ) -> Option<Function> {
+    let body = lower(func, features, guards)?;
+    Some(body.private(guards.map_or(0, |guards| guards.base)))
+}
+
+impl Function {
+    fn private(&self, guest: u64) -> Self {
+        let (words, start) = wrap(&self.words, self.masked, guest);
+        let sites = self
+            .sites
+            .iter()
+            .map(|site| Site {
+                offset: start + site.offset,
+                resume: start + site.resume,
+                ..*site
+            })
+            .collect();
+        Self {
+            words,
+            sites,
+            masked: self.masked,
+        }
+    }
+}
+
+fn lower(func: &Func, features: HostFeatures, guards: Option<&Guards64>) -> Option<Function> {
     let body = lower_amd64(func, features, Amd64Config { guards })?;
-    let guest = guards.map_or(0, |guards| guards.base);
-    let (words, start) = wrap(&body.words, body.status, guest);
     let sites = body.sites.iter().map(|site| Site {
-        offset: start + site.offset,
+        offset: site.offset,
         width: site.width.into(),
-        resume: start + site.resume,
+        resume: site.resume,
         checked: None,
         // Its owner has no lookup to join.
         tlb_rip: None,
-        address: fault::Address::Indexed(site.index),
+        address: abi::Address::Indexed(site.index),
     });
     Some(Function {
         sites: sites.collect(),
-        words,
+        words: body.words,
         masked: body.status,
     })
 }
@@ -677,7 +724,7 @@ pub(super) unsafe fn enter(
     // SAFETY: the caller vouches for the code and its accesses.
     let leave = unsafe { invoke(root, state, &mut runtime, base, fuel) };
     runtime.fp.fold(state);
-    (LEAVES[leave as usize], runtime.remaining)
+    (LEAVES[leave as u32 as usize], runtime.remaining)
 }
 
 /// # Safety
@@ -740,9 +787,10 @@ pub(super) unsafe fn recover(
     });
     runtime.fp.fold(state);
     let left = runtime.remaining;
-    let deopt = LEAVES[leave as usize] == Leave::Deopt;
+    let skipped = leave >> 32;
+    let deopt = LEAVES[leave as u32 as usize] == Leave::Deopt;
     Slice {
-        iterations: (fuel - left).div_ceil(count),
+        iterations: (fuel - left + skipped).div_ceil(count),
         charged: fuel - left,
         rest: deopt.then_some(left),
         #[cfg(test)]
@@ -776,6 +824,29 @@ mod tests {
     use std::collections::BTreeSet;
 
     const PAGE: u64 = PAGE_SIZE as u64;
+
+    // spec: A64-AMD64-2, A64-AMD64-3
+    #[test]
+    fn a_short_probe_covers_prefixes_but_does_not_cap_a_new_budget() {
+        use super::super::ssa_run_tests::{DATA, SIZE, compiled, executor};
+
+        // mov eax,[rsi]; add [rsp+8],eax; add rsi,4; test eax,eax; jne
+        let code = [
+            0x8b, 0x06, 0x01, 0x44, 0x24, 8, 0x48, 0x83, 0xc6, 4, 0x85, 0xc0, 0x75, 0xf2,
+        ];
+        let mut e = executor(&code);
+        e.state.regs[6] = DATA + SIZE - 1536 * 4;
+        let mut form = compiled(&code, HostFeatures::get()).unwrap().install(0);
+        let mut visit = |fuel| {
+            let (_, allowed) = form.authorize(&mut e.memory, &e.state, fuel)?;
+            Some((allowed, form.reused))
+        };
+        assert_eq!(visit(2048 * 5), Some((1024 * 5, false)));
+        assert_eq!(visit(LEAST), None);
+        assert_eq!(visit(3003), Some((3000, true)));
+        assert_eq!(visit(2048 * 5), Some((1024 * 5, true)));
+        assert_eq!(visit(1500 * 5), Some((1500 * 5, false)));
+    }
 
     // spec: A64-AMD64-2, A64-AMD64-3
     #[test]

@@ -2,6 +2,9 @@
 //! Prices for generated code are AArch64 instruction words. The offload
 //! actuator additionally needs nanoseconds to predict a scheduling deadline.
 
+#[cfg(native)]
+pub(crate) mod region;
+
 pub(crate) mod tier1 {
     pub const MAX_INSTRUCTIONS: usize = 96;
     pub const LOOP_LIMIT: usize = 1024;
@@ -30,6 +33,56 @@ pub(crate) mod tier1 {
     /// Maximum ahead-of-time main-path successor units emitted in one `translate` call.
     #[cfg(native)]
     pub const MAX_EAGER_SUCCESSORS: usize = 4;
+}
+
+/// Static limits of the AMD64 tiers. `executor::amd64::plan` turns what the
+/// owner observes into decisions against them.
+#[cfg(native)]
+pub(crate) mod amd64 {
+    /// The most guest instructions that a cold unit decodes on one path. An
+    /// entry with exactly this many was cut short and can hide a longer loop.
+    pub const TRACE: usize = 32;
+    /// Arrivals before a loop goes to the optimizer, or before a withdrawn
+    /// link is offered again.
+    pub const HOT: u8 = 8;
+
+    /// The fewest instructions that a private slice must have. The owner and
+    /// its lease cost more than the form saves on fewer.
+    pub const LEAST: u64 = 2048;
+    /// Refusals in a row after which the ordinary body takes over for good.
+    pub const REFUSALS: u32 = 8;
+    /// The slices of a loop whose length admission cannot tell, when a longer
+    /// one leaves the accessible memory.
+    pub const PROBES: [u64; 3] = [u64::MAX, 1024, 256];
+    /// The most ranges of pages kept across visits. Beyond it only those of
+    /// the current visit stay, even if they alone are more.
+    pub const HELD: usize = 16;
+
+    // Count whole guest iterations. Reserve enough work to repay a wake
+    // even for a two-lane split, then limit the time between owner polls.
+    pub const MIN_OFFLOAD_WORK: u64 = 65_536;
+    pub const MIN_LANE_WORK: u64 = 32_768;
+    pub const MAX_ROUND_WORK: u64 = 512_000;
+    pub const MAX_BACKOFF: u16 = 1024;
+    pub const MAX_LANES: usize = 8;
+    /// Loops queued, compiling or waiting for the owner.
+    pub const MAX_JOBS: usize = 16;
+
+    // Saving the registers and leasing the pages costs as much as a few dozen
+    // compiled iterations. Shorter kernel runs stay in the compiled loop.
+    pub const MIN_BLOCK_BYTES: u64 = 4096;
+    pub const MIN_ROWS: u64 = 28;
+    pub const MIN_PACK: u64 = 24;
+
+    /// Entries compiled ahead of the guest.
+    pub mod warm {
+        /// Units compiling or waiting for the owner, including withdrawn ones.
+        /// This also bounds the decoding and placement of one step.
+        pub const WINDOW: usize = 512;
+        pub const BATCH: usize = 32;
+        /// Code for entries which may never run. Live code can use the rest.
+        pub const MAX_BYTES: usize = crate::policy::tier1::MAX_CACHE_LEN / 4;
+    }
 }
 
 pub(crate) mod resident {

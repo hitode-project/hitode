@@ -1170,35 +1170,10 @@ fn emit<'a>(
                 costs[b].body = ((edge - start) / 4) as u32;
             }
             End::Branch { cond, taken, fall } => {
-                let test = if let Some(Op::Test { flags, cond: cc }) = e.defs[cond.0 as usize]
-                    && branch_only[cond.0 as usize]
-                {
-                    e.branch_test(e.locations[flags.0 as usize], cc)
-                } else {
-                    flags::BranchTest::NonZero(W, e.gp(*cond, T), true)
-                };
-                // Branch straight to a target whose edge needs no code and
-                // place the other edge inline, so a charged backedge costs no
-                // extra taken branch.
-                let bare = |e: &Emitter, t: &Target| {
-                    e.moves(t).is_empty() && t.charge == 0 && e.through(t.block).is_none()
-                };
-                let (jump, inline, when) = if bare(&e, taken) {
-                    (taken, fall, true)
-                } else {
-                    (fall, taken, false)
-                };
-                let target = if bare(&e, jump) {
-                    e.blocks[jump.block.0 as usize]
-                } else {
-                    let label = e.asm.label();
-                    e.edges.push((label, jump.clone(), b, usize::from(!when)));
-                    label
-                };
-                test.branch(&mut e.asm, when, target);
+                let (inline, index) = e.branch(b, *cond, taken, fall, &branch_only);
                 let edge = e.asm.offset();
                 e.edge(inline, b + 1, b);
-                costs[b].edges[usize::from(when)] = e.words_since(edge);
+                costs[b].edges[index] = e.words_since(edge);
                 costs[b].body = ((edge - start) / 4) as u32;
             }
             End::Exit(id) => {
@@ -1452,6 +1427,54 @@ impl Leave {
     const ALL: [Self; 2] = [Self::Exit, Self::Checkpoint];
 }
 
+/// What a body checks before each access. A failed check leaves with the
+/// state at the start of the access's region.
+#[cfg(native)]
+#[derive(Clone, Debug)]
+pub(crate) struct Guards64 {
+    /// The guest addresses that the direct view reaches: from `base`,
+    /// `1 << bits` bytes. An access that starts there and ends behind them
+    /// faults.
+    pub base: u64,
+    pub bits: u32,
+    pub frame: Option<Isolation64>,
+    /// Address, width and direction of accesses covered by the slice lease.
+    pub leased: Vec<(Value, u8, bool)>,
+}
+
+/// Bytes that the form holds in registers, so that no access may reach them.
+#[cfg(native)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Isolation64 {
+    /// Where the last of them ends, from RSP at entry.
+    pub end: i32,
+    /// An access that starts less than `1 << bits` bytes before `end` may
+    /// reach one.
+    pub bits: u32,
+    /// The instructions, by whether they store, whose accesses in the loop
+    /// are known to reach none.
+    pub apart: Vec<(u64, bool)>,
+}
+
+/// The accesses of a body while it is emitted.
+#[cfg(native)]
+#[derive(Default)]
+struct Wide<'a> {
+    guards: Option<&'a Guards64>,
+    /// The offset, the region, the index register and the width of each.
+    sites: Vec<(usize, RecordId, Reg, u8)>,
+    /// The next address register, width and whether the access can fault.
+    operand: Option<(Reg, u8, bool)>,
+    /// What this block has checked: an address, a width, and whether the
+    /// bytes are in one page.
+    checked: Vec<(Value, u8, bool)>,
+    /// In the entry block only cells are loaded.
+    entry: bool,
+    /// The regions that restore FPSR when they fail, and where it is kept.
+    status: Vec<bool>,
+    kept: u32,
+}
+
 struct Emitter<'a> {
     func: &'a Func,
     asm: Asm,
@@ -1486,7 +1509,7 @@ struct Emitter<'a> {
     flags: Vec<FlagRecipe>,
     sites: Vec<(usize, Site)>,
     #[cfg(native)]
-    wide: amd64::Wide<'a>,
+    wide: Wide<'a>,
     marks: Vec<Mark>,
     region: RecordId,
     checkpoints: Vec<(Label, RecordId, Label)>,
@@ -1595,7 +1618,7 @@ impl<'a> Emitter<'a> {
             ),
             sites: Vec::new(),
             #[cfg(native)]
-            wide: amd64::Wide::default(),
+            wide: Wide::default(),
             marks: Vec::new(),
             region: RecordId(0),
             checkpoints: Vec::new(),
@@ -1841,7 +1864,40 @@ impl<'a> Emitter<'a> {
             _ => unreachable!("copies carry numeric values"),
         }
     }
-    fn moves(&self, target: &Target) -> Vec<(Host, Host, Type)> {
+    /// Jump straight to an edge that needs no code when possible. Keep the
+    /// other edge inline and return its index in the block's cost table.
+    fn branch<'t>(
+        &mut self,
+        block: usize,
+        cond: Value,
+        taken: &'t Target,
+        fall: &'t Target,
+        branch_only: &[bool],
+    ) -> (&'t Target, usize) {
+        let test = match self.defs[cond.0 as usize] {
+            Some(Op::Test { flags, cond: cc }) if branch_only[cond.0 as usize] => {
+                self.branch_test(self.locations[flags.0 as usize], cc)
+            }
+            _ => flags::BranchTest::NonZero(W, self.gp(cond, T), true),
+        };
+        let bare = |t: &Target| {
+            t.charge == 0 && self.through(t.block).is_none() && self.moves(t).next().is_none()
+        };
+        let when = bare(taken);
+        let (jump, inline) = if when { (taken, fall) } else { (fall, taken) };
+        let target = if when || bare(fall) {
+            self.blocks[jump.block.0 as usize]
+        } else {
+            let label = self.asm.label();
+            self.edges
+                .push((label, jump.clone(), block, usize::from(!when)));
+            label
+        };
+        test.branch(&mut self.asm, when, target);
+        (inline, usize::from(when))
+    }
+
+    fn moves(&self, target: &Target) -> impl Iterator<Item = (Host, Host, Type)> {
         self.func.blocks[target.block.0 as usize]
             .params
             .iter()
@@ -1854,7 +1910,6 @@ impl<'a> Emitter<'a> {
                 )
             })
             .filter(|(d, s, _)| d != s)
-            .collect()
     }
     fn parallel_moves(&mut self, moves: Vec<(Host, Host, Type)>) {
         for (dst, src, ty) in move_order(moves) {
@@ -1863,8 +1918,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn edge(&mut self, target: &Target, next: usize, from: usize) {
-        self.parallel_moves(self.moves(target));
+        self.parallel_moves(self.moves(target).collect());
         if target.charge != 0 {
+            #[cfg(native)]
+            if self.func.arch == Arch::Amd64 && target.charge < 0 {
+                self.skipped(target.charge.unsigned_abs());
+            }
             let record = self.func.blocks[target.block.0 as usize]
                 .head
                 .map_or(self.region, |h| h.record);
@@ -2706,10 +2765,11 @@ impl<'a> Emitter<'a> {
             }
             Op::Expect { value, bits, .. } => {
                 let fail = self.failure(self.region, ResidentCold::Unexpected);
+                let size = scalar_size(self.func.ty(value));
                 let value = self.gp(value, T);
-                self.imm(U, bits.into());
-                self.asm.emit(eor(W, T, value, U, Lsl, 0));
-                self.asm.cbz(W, true, T, fail);
+                self.imm(U, bits);
+                self.asm.emit(eor(size, T, value, U, Lsl, 0));
+                self.asm.cbz(size, true, T, fail);
             }
             Op::FrameDisjoint {
                 addr,

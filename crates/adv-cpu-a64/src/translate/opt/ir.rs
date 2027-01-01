@@ -586,11 +586,10 @@ pub(crate) enum Op {
         width: u8,
         pc: u64,
     },
-    /// Fails unless `value` is `bits`, as the target of the indirect call or
-    /// jump at `pc` was when the form was built.
+    /// Fails unless the control target at `pc` matches the predicted guest address.
     Expect {
         value: Value,
-        bits: u32,
+        bits: u64,
         pc: u64,
     },
     /// Recovers to the region start unless the guest address is a

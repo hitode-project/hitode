@@ -1,21 +1,27 @@
-//! Publish complete units at a quiescent owner boundary. Code writes retire
-//! changed pages and every direct path into them before the next dispatch.
+//! Publish complete units at a quiescent owner boundary. Before the next
+//! dispatch, code writes retire the units of changed pages and give every
+//! direct branch into them its exit to the owner back.
 use super::{
-    abi,
+    abi::{self, Site},
     compile::{Compiler64, Job},
-    fault::{self, Site},
+    fault,
     kernels::Kernel,
     offload::{OffloadPlan, Outcome, Pool},
-    shadow::{Fiber, SLOTS, Target, slot},
-    ssa,
-    strip::{Refusal, Strip},
-    tier1, tier2,
+    plan::{self, Bridge, Heat, Relink},
+    shadow::{Fiber, LoopCounts, Runtime, SLOTS, Target, slot},
+    ssa, tier1, tier2,
 };
 use crate::{
-    cache::{CHUNK, CodeCache, DOMAIN},
-    encode::{self as a, Reg, Size::X},
-    policy::tier1::{LOOP_LIMIT, MAX_CACHE_LEN},
-    translate::front::amd64::{FlowControl, Instruction, TRACE, trace_until},
+    cache::{CHUNK, CodeCache},
+    encode as a,
+    policy::{
+        amd64::TRACE,
+        tier1::{LOOP_LIMIT, MAX_CACHE_LEN, MAX_INSTRUCTIONS},
+    },
+    translate::front::amd64::{
+        FlowControl, Instruction, M, call_target, decode_path, orient_branches, paths, trace_until,
+        watch_path,
+    },
 };
 use adv_cpu_core::{
     HostFeatures,
@@ -25,16 +31,23 @@ use adv_cpu_core::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
+mod links;
 mod warm;
+
+use links::{Edges, Patch, link};
+
+/// A guest address and the emission position of its first placement. Together
+/// they tell an entry from a later translation at the same address.
+type Origin = (u64, usize);
 
 /// One independently reusable range. An older body can still be linked
 /// after a checked rebuild, so record every placement, not just the last.
 #[derive(Default)]
-pub(super) struct Chunk {
+struct Chunk {
     /// Tier 1 entry and exit addresses shared only within this chunk.
     stubs: Option<(usize, usize)>,
-    owners: Vec<(u64, usize)>,
-    pub(super) sites: Vec<Site>,
+    owners: Vec<Origin>,
+    sites: Vec<Site>,
     // Emitted code names each kernel by address.
     #[allow(clippy::vec_box)]
     kernels: Vec<Box<Kernel>>,
@@ -44,14 +57,17 @@ enum Promotion {
     MonoSha256,
     None,
     Discover,
-    Counting { hits: u8, insns: Vec<Instruction> },
-    Pending(u64),
-    AwaitCall { leaf: u64, continuation: u64 },
+    Counting {
+        heat: Heat,
+        insns: Vec<Instruction>,
+    },
+    Pending(u64, Box<[(u64, usize)]>),
+    /// Runs in execution order, frozen for checked and bounded rebuilds.
+    Stitched(Box<[(u64, usize)]>),
 }
 
 struct Region {
     root: usize,
-    strip: Option<Strip>,
     plan: Option<OffloadPlan>,
     ssa: Option<ssa::Installed>,
     bridge: Bridge,
@@ -60,25 +76,15 @@ struct Region {
     links: Option<(usize, Vec<tier1::Link>)>,
 }
 
-enum Bridge {
-    None,
-    Pending(usize),
-    Linked(usize),
-    /// After withdrawal, require a stable run before patching a second time.
-    Probing {
-        offset: usize,
-        hits: u8,
-    },
-}
-
-pub(super) struct Entry {
+struct Entry {
     /// The emission position of this entry's first placement. A checked
     /// rebuild keeps it, but a new translation after a code write does not.
     born: usize,
     root: usize,
     counter: usize,
     body: usize,
-    /// Backedges which wait for the region.
+    /// Backedges which wait for the region. One from another entry makes this
+    /// entry its dependent, so its source cannot retire first.
     back: Vec<Patch>,
     region: Option<Box<Region>>,
     promotion: Promotion,
@@ -86,27 +92,14 @@ pub(super) struct Entry {
     kernel: Option<usize>,
     count: u64,
     checked: bool,
-}
-#[derive(Clone, Copy)]
-struct Patch {
-    at: usize,
-    cold: usize,
-    veneer: usize,
-    call: bool,
-    /// Tier-1 source entry and branch RIP for a possible multi-block loop.
-    backedge: Option<(u64, u64, usize)>,
+    sampled: bool,
 }
 
-impl tier1::Link {
-    fn patch(&self, root: usize) -> Patch {
-        Patch {
-            at: root + self.offset,
-            cold: root + self.cold,
-            veneer: root + self.veneer,
-            call: self.call,
-            backedge: None,
-        }
-    }
+fn code_pages(insns: &[Instruction]) -> impl Iterator<Item = u64> {
+    paths(insns).flat_map(|part| {
+        let last = part.last().unwrap().next_ip().wrapping_sub(1);
+        (part[0].ip() >> 12..=last >> 12).map(|page| page << 12)
+    })
 }
 
 fn redirect_soft(cache: &mut CodeCache, site: Site) {
@@ -167,98 +160,10 @@ fn append(
     Ok(root)
 }
 
-fn link(cache: &mut CodeCache, patch: Patch, target: usize) {
-    let domain = |pc: usize| (pc - cache.base()) / DOMAIN;
-    let destination = if domain(patch.at) == domain(target) {
-        target
-    } else {
-        let pages = ((target >> 12) as isize - (patch.veneer >> 12) as isize) as u32 & 0x1f_ffff;
-        let ip = Reg::new(6);
-        cache.emit_at(
-            patch.veneer - cache.base(),
-            &[
-                0x9000_0006 | (pages & 3) << 29 | (pages >> 2) << 5,
-                a::add_imm(X, ip, ip, (target & 4095) as u32, false),
-                a::br(ip),
-            ],
-        );
-        patch.veneer
-    };
-    let branch = if patch.call { a::bl } else { a::b };
-    cache.patch(
-        patch.at,
-        branch((destination as isize - patch.at as isize) as i32),
-    );
-}
-
-impl Entry {
-    fn arrive(
-        &mut self,
-        cache: &mut CodeCache,
-        callers: &mut FxHashMap<u64, Vec<u64>>,
-        rip: u64,
-        patch: Patch,
-    ) {
-        if let Some((source, _, _)) = patch.backedge
-            && self.count == TRACE as u64
-            && self.region.is_none()
-            && !matches!(
-                self.promotion,
-                Promotion::AwaitCall { .. } | Promotion::MonoSha256
-            )
-        {
-            // The head retains a patch into the source until installation.
-            // Retiring that source must retire the head as well.
-            callers.entry(source).or_default().push(rip);
-            self.back.push(patch);
-            if matches!(self.promotion, Promotion::None) {
-                self.promotion = Promotion::Discover;
-            }
-        } else {
-            link(cache, patch, self.body);
-        }
-    }
-}
-
-/// Link an exit now, or as soon as its target is placed.
-fn connect(
-    cache: &mut CodeCache,
-    entries: &mut FxHashMap<u64, Entry>,
-    callers: &mut FxHashMap<u64, Vec<u64>>,
-    incoming: &mut FxHashMap<u64, Vec<Patch>>,
-    patch: Patch,
-    target: u64,
-) {
-    // Keep the backedge with the owner until the call has its
-    // counters. The retry links both old and new arrivals.
-    match entries.get_mut(&target) {
-        Some(Entry {
-            promotion: Promotion::MonoSha256,
-            ..
-        }) => {}
-        None
-        | Some(Entry {
-            promotion: Promotion::AwaitCall { .. },
-            ..
-        }) => incoming.entry(target).or_default().push(patch),
-        Some(entry) => entry.arrive(cache, callers, target, patch),
-    }
-}
-
 pub(super) enum Run {
     Complete,
     Interpret,
     Replay,
-}
-
-/// Linked calls update these only when a loop runs. Ordinary dispatch
-/// lends one pointer instead of clearing and folding counters per slice.
-#[derive(Default)]
-pub(super) struct LoopCounts {
-    pub kernel_runs: u64,
-    pub kernel_iterations: u64,
-    pub ssa_runs: u64,
-    pub ssa_iterations: u64,
 }
 
 #[derive(Default)]
@@ -272,6 +177,7 @@ pub(super) struct Store {
     /// Guest instructions charged, summed from the fuel each slice spent.
     pub charged: u64,
     pub counts: LoopCounts,
+    sample_offset: u64,
     pub ssa_recoveries: u64,
     pub features: Option<HostFeatures>,
     values: FxHashMap<u64, SimdValue>,
@@ -280,10 +186,9 @@ pub(super) struct Store {
     identity: (u64, u64),
     entries: FxHashMap<u64, Entry>,
     chunks: Vec<Chunk>,
-    pages: FxHashMap<u64, (u64, Vec<u64>)>,
-    callers: FxHashMap<u64, Vec<u64>>,
+    pages: FxHashMap<u64, (u64, Vec<Origin>)>,
+    edges: Edges,
     prefixes: FxHashMap<(u64, u64), usize>,
-    incoming: FxHashMap<u64, Vec<Patch>>,
     soft: FxHashSet<u64>,
     counters: Vec<u64>,
     free_counters: Vec<usize>,
@@ -300,20 +205,28 @@ pub(super) struct Store {
     pub rep_blocks: u64,
 }
 
+/// Linked code sees only the runtime prefix. Its loop helper borrows
+/// the frozen entry table for this one chain.
+#[repr(C)]
+struct Chain<'a> {
+    runtime: Runtime,
+    entries: &'a FxHashMap<u64, Entry>,
+}
+
 /// The table is frozen while a serial chain runs. Resolve the current
 /// installation, never an address captured before a checked rebuild.
 unsafe extern "C" fn cached_loop(
     state: *mut Amd64State,
-    runtime: *mut super::shadow::Runtime,
+    chain: *mut Chain<'_>,
     fuel: u64,
     rip: u64,
 ) -> u64 {
     // SAFETY: Store::serial lends the state and runtime to this invocation.
     // No region or counter can be replaced before the chain returns.
-    let (state, run) = unsafe { (&mut *state, &mut *runtime) };
+    let (state, chain) = unsafe { (&mut *state, &mut *chain) };
+    let run = &mut chain.runtime;
     state.rip = rip;
-    let entries = unsafe { &*run.entries };
-    let Some(entry) = entries.get(&rip) else {
+    let Some(entry) = chain.entries.get(&rip) else {
         return fuel;
     };
     let Some(region) = &entry.region else {
@@ -355,12 +268,11 @@ impl Store {
     fn clear(&mut self) {
         self.entries.clear();
         self.pages.clear();
-        self.callers.clear();
+        self.edges.clear();
         self.counters.clear();
         self.free_counters.clear();
         self.values.clear();
         self.legacy.clear();
-        self.incoming.clear();
         self.chunks.clear();
         self.warm.reset();
         self.reset_links();
@@ -383,23 +295,15 @@ impl Store {
         }
         let index = cache.reclaim_index(self.chunks.len());
         let Range { start, end } = cache.chunk_range(index);
-        let range = cache.base() + start..cache.base() + end;
-        self.incoming.retain(|_, pending| {
-            pending.retain(|patch| !range.contains(&patch.at));
-            !pending.is_empty()
-        });
         let owners = std::mem::take(&mut self.chunks[index].owners);
-        let stale = owners
-            .into_iter()
-            .filter_map(|(rip, born)| (self.entries.get(&rip)?.born == born).then_some(rip))
-            .collect();
-        self.retire(stale);
+        self.retire(owners);
+        // Bounded prefixes have no owner in their chunk.
+        self.reset_links();
+        // Every source with code in this chunk is gone, so no branch left in
+        // the tables can patch what comes next.
+        self.edges.forget_dead(&self.entries);
         self.pages.retain(|_, (_, users)| {
-            users.retain(|rip| self.entries.contains_key(rip));
-            !users.is_empty()
-        });
-        self.callers.retain(|_, users| {
-            users.retain(|rip| self.entries.contains_key(rip));
+            users.retain(|&origin| links::live(&self.entries, origin));
             !users.is_empty()
         });
         self.values
@@ -413,8 +317,8 @@ impl Store {
     }
 
     // Mono emits and patches new code while its native runtime stays hot.
-    // A changed page retires its traces, then all traces which could reach
-    // them without returning to the dispatcher. The cache owns the retired
+    // A changed page retires its traces and what depends on them. Branches
+    // from other traces go back to the owner. The cache owns the retired
     // bytes and their fault sites until their chunk rolls over.
     fn invalidate(&mut self, memory: &SparseMemory) {
         let mut stale = Vec::new();
@@ -431,29 +335,55 @@ impl Store {
                 false
             });
         }
+        self.soft.clear();
         self.retire(stale);
     }
 
-    fn retire(&mut self, mut stale: Vec<u64>) {
-        while let Some(rip) = stale.pop() {
-            let Some(entry) = self.entries.remove(&rip) else {
+    /// Nothing can reach a retired body afterwards: not a branch, a
+    /// prediction, an indirect target or a prefix.
+    fn retire(&mut self, mut stale: Vec<Origin>) {
+        let mut retired = Vec::new();
+        while let Some((rip, born)) = stale.pop() {
+            let std::collections::hash_map::Entry::Occupied(placed) = self.entries.entry(rip)
+            else {
                 continue;
             };
-            self.free_counters.push(entry.counter);
-            if let Some(callers) = self.callers.remove(&rip) {
-                stale.extend(callers);
+            if placed.get().born != born {
+                continue;
             }
+            let entry = placed.remove();
+            self.free_counters.push(entry.counter);
+            self.edges
+                .dependents(&self.entries, (rip, entry.born), &mut stale);
+            if let Some(target) = self.ibt.get_mut(slot(rip))
+                && target.rip == rip
+            {
+                *target = Target::default();
+            }
+            retired.push((rip, entry.back));
         }
-        self.reset_links();
+        if retired.is_empty() {
+            return;
+        }
+        let cache = self.cache.as_mut().unwrap();
+        self.edges.release(cache, &self.entries, retired);
+        cache.sync();
+        self.prefixes
+            .retain(|(rip, _), _| self.entries.contains_key(rip));
+        self.reset_fibers();
+    }
+
+    fn reset_fibers(&mut self) {
+        for f in &mut self.fibers {
+            *f = Fiber::new(f.bounds.clone())
+        }
     }
 
     fn reset_links(&mut self) {
         self.ibt.fill(Target::default());
         self.prefixes.clear();
         self.soft.clear();
-        for f in &mut self.fibers {
-            *f = Fiber::new(f.bounds.clone())
-        }
+        self.reset_fibers();
     }
 
     pub fn ready(&self, memory: &SparseMemory, rip: u64) -> bool {
@@ -493,15 +423,15 @@ impl Store {
             };
             // A checked rebuild or a rollover can replace the entry even
             // without a guest code write.
-            if !matches!(entry.promotion, Promotion::Pending(ticket) if ticket == result.ticket) {
+            if !matches!(entry.promotion, Promotion::Pending(ticket, _) if ticket == result.ticket)
+            {
                 continue;
             }
             let bridge = (result.ssa.as_ref().is_some_and(|s| s.linkable)
                 && !entry.back.is_empty()
                 && entry.kernel.is_none()
                 && result.kernel.is_none()
-                && result.plan.is_none()
-                && result.unit.strip.is_none())
+                && result.plan.is_none())
             .then(|| {
                 let offset = result.unit.words.len() * 4;
                 result.unit.words.extend(abi::cached_loop(
@@ -512,7 +442,12 @@ impl Store {
             });
             // Both bodies live in the same chunk, including their recovery sites.
             let private = result.ssa.as_ref().map_or(0, |ssa| ssa.words.len());
-            let bytes = (result.unit.words.len() + private) * 4;
+            let bytes = (result.unit.words.len() + private) * 4
+                + result
+                    .unit
+                    .stubs
+                    .as_ref()
+                    .map_or(0, |s| abi::stubs(s.guest).0.len() * 4);
             while !self.cache.as_mut().unwrap().ensure_in_domain(bytes, CHUNK) {
                 self.rollover(bytes);
                 if !self.entries.contains_key(&result.rip) {
@@ -547,10 +482,7 @@ impl Store {
                 entry.kernel = Some(kernels.len());
                 kernels.push(Box::new(kernel));
             }
-            let owned = entry.kernel.is_some()
-                || result.plan.is_some()
-                || result.unit.strip.is_some()
-                || ssa.is_some();
+            let owned = entry.kernel.is_some() || result.plan.is_some() || ssa.is_some();
             crate::jit_map::record64(
                 root,
                 &result.unit.words,
@@ -558,11 +490,16 @@ impl Store {
                 result.count as u32,
                 "a64-opt",
             );
-            entry.promotion = Promotion::None;
+            if let Some(runs) = result.runs {
+                entry.promotion = Promotion::Stitched(runs);
+                self.prefixes.retain(|&(head, _), _| head != result.rip);
+            } else {
+                entry.promotion = Promotion::None;
+                self.async_tier2_compilations += 1;
+            }
             entry.count = result.count;
             entry.region = Some(Box::new(Region {
                 root,
-                strip: result.unit.strip,
                 plan: result.plan,
                 ssa,
                 bridge: bridge.map_or(Bridge::None, Bridge::Pending),
@@ -572,12 +509,11 @@ impl Store {
             if !owned {
                 self.join(result.rip);
             }
-            self.async_tier2_compilations += 1;
         }
     }
 
     /// Runs a region between its neighbors without the owner. The owner
-    /// tries a kernel, a split, a strip or a private body at every arrival,
+    /// tries a kernel, a split or a private body at every arrival,
     /// so a region with one of these stays apart.
     fn join(&mut self, rip: u64) {
         let entry = self.entries.get_mut(&rip).unwrap();
@@ -588,28 +524,29 @@ impl Store {
         let root = region.root;
         let cache = self.cache.as_mut().unwrap();
         entry.body = root + start;
+        let origin = (rip, entry.born);
+        if matches!(entry.promotion, Promotion::Stitched(_)) {
+            let body = entry.body;
+            if self.ibt[slot(rip)].rip == rip {
+                self.ibt[slot(rip)].body = body;
+            }
+            let mut cursor = self.edges.linked.walk(rip);
+            while let Some(patch) = self.edges.linked.next(&mut cursor) {
+                if links::live(&self.entries, patch.source) {
+                    link(cache, patch, body);
+                }
+            }
+        }
+        let entry = self.entries.get_mut(&rip).unwrap();
         for patch in std::mem::take(&mut entry.back) {
-            link(cache, patch, entry.body);
+            self.edges.enter(cache, rip, patch, entry.body);
         }
         for l in &links {
-            self.callers.entry(l.target).or_default().push(rip);
-            connect(
-                cache,
-                &mut self.entries,
-                &mut self.callers,
-                &mut self.incoming,
-                l.patch(root),
-                l.target,
-            );
+            let patch = Patch::new(l, root, origin);
+            self.edges
+                .connect(cache, &mut self.entries, patch, l.target);
         }
         cache.sync();
-    }
-
-    /// Leave the region alone, to compare it with its kernel.
-    #[cfg(test)]
-    pub fn detach_kernel(&mut self, rip: u64) {
-        let entry = self.entries.get_mut(&rip).unwrap();
-        assert!(entry.kernel.take().is_some());
     }
 
     /// Whether the region runs between its neighbors without the owner.
@@ -625,6 +562,12 @@ impl Store {
             self.entries[&rip].region.as_ref().unwrap().bridge,
             Bridge::Linked(_)
         )
+    }
+
+    #[cfg(test)]
+    pub fn reused_proof(&self, rip: u64) -> bool {
+        let region = self.entries[&rip].region.as_ref().unwrap();
+        region.ssa.as_ref().unwrap().reused_proof()
     }
 
     /// The addresses of the region's private body.
@@ -657,49 +600,233 @@ impl Store {
         self.cache.as_mut()
     }
 
-    /// Follow one local jump into a short, unplaced tail. Nothing can leave
-    /// before the jump, so the tail can share the head's fuel reservation.
-    fn stitch(&self, memory: &mut SparseMemory, insns: &mut Vec<Instruction>, fuel: u64) {
-        let Some((jump, body)) = insns.split_last() else {
-            return;
+    /// Select callees, continuations and jumps with one instruction allowance.
+    /// Only complete frames are published. Branches not selected here remain
+    /// ordinary exits, with their original flags and stack.
+    fn extend(
+        &self,
+        memory: &mut SparseMemory,
+        insns: &mut Vec<Instruction>,
+        state: Option<&Amd64State>,
+        limit: usize,
+    ) {
+        let hits = |ip| {
+            self.entries
+                .get(&ip)
+                .map_or(0, |e| self.counters[e.counter])
         };
-        if !jump.is_jmp_short_or_near() || insns.len() as u64 >= fuel {
+        let start = insns.len();
+        let mut complete = start;
+        let mut returns = Vec::new();
+        while insns.len() < limit {
+            let last = insns.last().unwrap();
+            let target = match last.mnemonic() {
+                M::Call => {
+                    let to = if last.is_call_near() {
+                        last.near_branch_target()
+                    } else {
+                        let Some(to) = state.and_then(|s| call_target(memory, s, insns)) else {
+                            break;
+                        };
+                        if hits(to) == 0 {
+                            break;
+                        }
+                        to
+                    };
+                    if to == last.next_ip()
+                        || adv_cpu_core::amd64::check_target(last.next_ip()).is_err()
+                    {
+                        break;
+                    }
+                    returns.push(last.next_ip());
+                    to
+                }
+                M::Ret if last.op_count() == 0 => {
+                    let Some(to) = returns.pop() else { break };
+                    to
+                }
+                M::Jmp if last.is_jmp_short_or_near() => {
+                    let to = last.near_branch_target();
+                    if returns.is_empty()
+                        && limit < TRACE
+                        && (to <= last.ip()
+                            || (self.entries.contains_key(&to) || to >> 12 != insns[0].ip() >> 12)
+                                && !plan::hot(hits(to)))
+                    {
+                        break;
+                    }
+                    to
+                }
+                _ if last.is_jcc_short_or_near() && last.near_branch_target() > last.next_ip() => {
+                    last.near_branch_target()
+                }
+                _ => break,
+            };
+            if insns.iter().any(|i| i.ip() == target) {
+                break;
+            }
+            let room = limit - insns.len();
+            let mut part = decode_path(memory, target, room + 1, u64::MAX);
+            let Some(end) = part.last() else { break };
+            let blocked =
+                !returns.is_empty() && !matches!(end.mnemonic(), M::Call | M::Ret | M::Jmp);
+            if let Some(n) = part.iter().position(|i| {
+                i.is_jcc_short_or_near()
+                    && i.near_branch_target() > i.next_ip()
+                    && (blocked || hits(i.near_branch_target()) > hits(target) / 2)
+            }) {
+                part.truncate(n + 1);
+            }
+            if part.len() > room
+                || part.iter().any(|i| {
+                    i.is_string_instruction()
+                        || matches!(i.mnemonic(), M::Popf | M::Popfq | M::Ldmxcsr)
+                        || LegacyValue::supports(i)
+                        || insns.iter().any(|j| j.ip() == i.ip())
+                })
+            {
+                break;
+            }
+            insns.extend(part);
+            // The outer return can use the last instruction in the allowance.
+            if returns.is_empty()
+                || returns.len() == 1
+                    && insns
+                        .last()
+                        .is_some_and(|i| i.mnemonic() == M::Ret && i.op_count() == 0)
+            {
+                complete = insns.len();
+            }
+        }
+        insns.truncate(complete);
+        if complete == start {
             return;
         }
-        let target = jump.near_branch_target();
-        if let Some(entry) = self.entries.get(&insns[0].ip()) {
-            // A prefix or checked rebuild follows the original path even
-            // if another caller has since placed the tail separately.
-            let count = entry.count.min(fuel) as usize;
-            if count > insns.len() {
-                insns.extend(trace_until(memory, target, count - insns.len(), u64::MAX));
+        orient_branches(insns);
+        for path in paths(&insns[start..]) {
+            watch_path(memory, path);
+        }
+    }
+
+    /// A chain that runs out of fuel already identifies a busy entry and
+    /// supplies its registers. No branch poll or scan of the cache is needed.
+    fn grow(&mut self, memory: &mut SparseMemory, state: &Amd64State) {
+        let rip = state.rip;
+        let Some(entry) = self.entries.get_mut(&rip) else {
+            return;
+        };
+        if entry.sampled
+            || entry.region.is_some()
+            || entry.kernel.is_some()
+            || !matches!(entry.promotion, Promotion::None | Promotion::Stitched(_))
+            || self.counters[entry.counter] == 0
+        {
+            return;
+        }
+        entry.sampled = true;
+        let original = entry.count;
+        let mut path = decode_path(memory, rip, MAX_INSTRUCTIONS, u64::MAX);
+        if path.is_empty()
+            || path
+                .iter()
+                .any(|i| i.is_string_instruction() || LegacyValue::supports(i))
+        {
+            return;
+        }
+        self.extend(memory, &mut path, Some(state), MAX_INSTRUCTIONS);
+        if path.len() as u64 <= original && !path.iter().any(|i| i.mnemonic() == M::Call) {
+            return;
+        }
+        if self.compiler.is_none() {
+            self.compiler = Compiler64::new().ok();
+        }
+        let Some(compiler) = self.compiler.as_mut() else {
+            return;
+        };
+        let entry = self.entries.get_mut(&rip).unwrap();
+        let Some(ticket) = compiler.submit(|| Job {
+            rip,
+            identity: self.identity,
+            insns: path.clone(),
+            extended: false,
+            path: true,
+            window: memory.aperture().map(Into::into),
+            features: self.features.unwrap_or_else(HostFeatures::get),
+            counter: entry.counter,
+            checked: entry.checked,
+            pointer: state.regs[5].wrapping_sub(state.regs[4]),
+        }) else {
+            entry.sampled = false;
+            return;
+        };
+        for part in paths(&path) {
+            watch_path(memory, part);
+        }
+        for base in code_pages(&path) {
+            let users = &mut self
+                .pages
+                .entry(base)
+                .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
+                .1;
+            let origin = (rip, entry.born);
+            if users.last() != Some(&origin) {
+                users.push(origin);
+            }
+        }
+        for i in &path {
+            if let Some(value) = SimdValue::decode(i) {
+                self.values.insert(i.ip(), value);
+            }
+        }
+        let previous = match std::mem::replace(&mut entry.promotion, Promotion::None) {
+            Promotion::Stitched(runs) => runs,
+            _ => Box::default(),
+        };
+        entry.promotion = Promotion::Pending(ticket, previous);
+    }
+
+    fn stitch(
+        &self,
+        memory: &mut SparseMemory,
+        insns: &mut Vec<Instruction>,
+        fuel: u64,
+        state: Option<&Amd64State>,
+    ) {
+        let Some(first) = insns.first() else {
+            return;
+        };
+        if let Some(entry) = self.entries.get(&first.ip()) {
+            if let Promotion::Stitched(runs) | Promotion::Pending(_, runs) = &entry.promotion
+                && !runs.is_empty()
+            {
+                let count = entry.count.min(fuel) as usize;
+                insns.clear();
+                for &(start, len) in runs {
+                    if insns.len() == count {
+                        break;
+                    }
+                    insns.extend(trace_until(
+                        memory,
+                        start,
+                        len.min(count - insns.len()),
+                        u64::MAX,
+                    ));
+                }
+                orient_branches(insns);
             }
             return;
         }
-        const SHORT: usize = 4;
-        if insns.len() > SHORT
-            || target.saturating_sub(jump.ip()) < jump.len() as u64
-            || target >> 12 != insns[0].ip() >> 12
-            || self.entries.contains_key(&target)
-            || body
-                .iter()
-                .any(|i| i.flow_control() != FlowControl::Next || super::flags::may_stop(i))
+        let jump = insns.last().unwrap();
+        if !(jump.is_call_near()
+            || jump.flow_control() == FlowControl::IndirectCall
+            || jump.is_jmp_short_or_near())
         {
             return;
         }
-        // Leave loop heads, indirect call candidates and REP to their own entries.
-        let tail = trace_until(memory, target, SHORT + 1, u64::MAX);
-        if tail.len() <= SHORT
-            && tail.iter().all(|i| match i.flow_control() {
-                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
-                    i.near_branch_target() > i.ip()
-                }
-                FlowControl::IndirectCall => false,
-                _ => !i.is_string_instruction(),
-            })
-        {
-            insns.extend(tail);
+        if memory.mono_sha256_entry(insns[0].ip(), jump.next_ip().wrapping_sub(insns[0].ip())) {
+            return;
         }
+        self.extend(memory, insns, state, TRACE - 1);
     }
 
     fn place(
@@ -736,7 +863,7 @@ impl Store {
             return None;
         }
         if warm.is_none() {
-            self.stitch(memory, &mut insns, fuel);
+            self.stitch(memory, &mut insns, fuel, Some(state));
         }
         if self.cache.is_none() {
             self.cache = fault_recovery::install_amd64(fault::redirect)
@@ -752,37 +879,16 @@ impl Store {
             free.unwrap_or(self.counters.len())
         });
         let mut promotion = Promotion::None;
-        let calls = if !checked && !prefix && insns.len() == 1 {
-            super::shadow::CallLoop::discover(memory, state, &insns[0], |leaf, continuation| {
-                if let (Some(callee), Some(tail)) =
-                    (self.entries.get(&leaf), self.entries.get(&continuation))
-                {
-                    self.callers.entry(leaf).or_default().push(rip);
-                    self.callers.entry(continuation).or_default().push(rip);
-                    Some([counter, callee.counter, tail.counter])
-                } else {
-                    // Only the first placement can defer. A changed target on
-                    // the retry settles on an ordinary indirect call.
-                    if !self.entries.contains_key(&rip) {
-                        promotion = Promotion::AwaitCall { leaf, continuation };
-                    }
-                    None
-                }
-            })
-        } else {
-            None
-        };
         let mut unit = if let Some(ready) = warm {
             ready.unit
         } else {
-            tier1::compile_site(
+            tier1::compile(
                 &insns,
                 memory.aperture().map(Into::into),
                 self.features.unwrap_or_else(HostFeatures::get),
                 false,
                 counter,
                 checked || prefix,
-                calls,
             )
         };
         let kernel = kernel.map(|mut kernel| {
@@ -824,29 +930,23 @@ impl Store {
         let end = insns.last().unwrap();
         let latch = end.ip();
         let last = end.next_ip().wrapping_sub(1);
-        for page in (rip >> 12)..=(last >> 12) {
-            let base = page << 12;
-            self.pages
-                .entry(base)
-                .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
-                .1
-                .push(rip);
+        let stitched = paths(&insns).nth(1).is_some();
+        if stitched {
+            promotion = Promotion::Stitched(
+                paths(&insns)
+                    .map(|part| (part[0].ip(), part.len()))
+                    .collect(),
+            );
         }
-        let candidate = tier2::candidate(&insns);
+        let candidate = !stitched && tier2::candidate(&insns);
         if candidate && self.compiler.is_none() {
             self.compiler = Compiler64::new().ok();
         }
         let count = insns.len() as u64;
-        if candidate && self.compiler.is_some() {
-            promotion = Promotion::Counting { hits: 0, insns };
-        }
-        if memory.mono_sha256_entry(rip, last.wrapping_sub(rip) + 1) {
+        if !stitched && memory.mono_sha256_entry(rip, last.wrapping_sub(rip) + 1) {
             promotion = Promotion::MonoSha256;
         }
-        let waiting = matches!(
-            promotion,
-            Promotion::AwaitCall { .. } | Promotion::MonoSha256
-        );
+        let waiting = matches!(promotion, Promotion::MonoSha256);
         if counter == self.counters.len() {
             self.counters.push(0);
         } else if self.free_counters.last() == Some(&counter) {
@@ -858,15 +958,32 @@ impl Store {
         if let Some(old) = self.entries.get_mut(&rip) {
             born = old.born;
             // External latches still own live patches after a checked rebuild.
-            // Their reverse dependencies retire this head with the source.
+            // This head stays a dependent of each of them.
             back = std::mem::take(&mut old.back);
-            back.retain(|patch| patch.backedge.is_some());
+            back.retain(|patch| patch.latch.is_some());
             if !back.is_empty() && matches!(promotion, Promotion::None) {
                 promotion = Promotion::Discover;
             }
         }
+        let origin = (rip, born);
+        for base in code_pages(&insns) {
+            let users = &mut self
+                .pages
+                .entry(base)
+                .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
+                .1;
+            if users.last() != Some(&origin) {
+                users.push(origin);
+            }
+        }
+        if candidate && self.compiler.is_some() {
+            promotion = Promotion::Counting {
+                heat: Heat::default(),
+                insns,
+            };
+        }
         let chunk = &mut self.chunks[(root - cache.base()) / CHUNK];
-        chunk.owners.push((rip, born));
+        chunk.owners.push(origin);
         let kernel = kernel.map(|kernel| {
             let kernels = &mut chunk.kernels;
             kernels.push(kernel);
@@ -885,44 +1002,32 @@ impl Store {
                 kernel,
                 count,
                 checked,
+                sampled: false,
             },
         );
         if reserved.is_some() {
             self.warm.placed(rip, born);
         }
+        self.edges.sweep(&self.entries);
         for l in &unit.links {
+            let mut patch = Patch::new(l, root, origin);
             // Leave the cold backedge with the owner until it earns a region.
             if l.target == rip && candidate {
-                let entry = self.entries.get_mut(&rip).unwrap();
-                entry.back.push(l.patch(root));
+                self.entries.get_mut(&rip).unwrap().back.push(patch);
                 continue;
             }
-            self.callers.entry(l.target).or_default().push(rip);
-            let mut patch = l.patch(root);
-            if !l.call && l.target < rip && latch.wrapping_sub(l.target) < 15 * LOOP_LIMIT as u64 {
-                patch.backedge = Some((rip, latch, born));
+            if !stitched
+                && !l.call
+                && l.target < rip
+                && latch.wrapping_sub(l.target) < 15 * LOOP_LIMIT as u64
+            {
+                patch.latch = Some(latch);
             }
-            connect(
-                cache,
-                &mut self.entries,
-                &mut self.callers,
-                &mut self.incoming,
-                patch,
-                l.target,
-            );
+            self.edges
+                .connect(cache, &mut self.entries, patch, l.target);
         }
-        if !waiting && let Some(mut incoming) = self.incoming.remove(&rip) {
-            // A code write may retire the source before the head arrives.
-            // Never give the new head a backedge into that old placement.
-            incoming.retain(|patch| {
-                patch.backedge.is_none_or(|(source, _, born)| {
-                    self.entries.get(&source).is_some_and(|e| e.born == born)
-                })
-            });
-            let entry = self.entries.get_mut(&rip).unwrap();
-            for patch in incoming {
-                entry.arrive(cache, &mut self.callers, rip, patch);
-            }
+        if !waiting {
+            self.edges.arrive(cache, &mut self.entries, rip);
         }
         cache.sync();
         crate::jit_map::record64(root, &unit.words, rip, count as u32, "a64");
@@ -936,24 +1041,18 @@ impl Store {
             return;
         };
         if let Promotion::Discover = entry.promotion {
-            let hot = u64::from(tier2::HOT);
-            if self.counters[entry.counter] < hot || self.identity.1 != memory.code_generation() {
+            if !plan::hot(self.counters[entry.counter])
+                || self.identity.1 != memory.code_generation()
+            {
                 return;
             }
-            // A cold incoming edge must not hide an earlier hot latch.
-            let mut latches = entry
+            // These edges still return to the owner. Their sources can
+            // run entirely inside a chain and need no counters of their own.
+            let insns = entry
                 .back
                 .iter()
-                .filter_map(|patch| {
-                    let (source, latch, _) = patch.backedge?;
-                    (self.counters[self.entries.get(&source)?.counter] >= hot).then_some(latch)
-                })
-                .peekable();
-            if latches.peek().is_none() {
-                return;
-            }
-            let insns = latches.find_map(|latch| tier2::recover(memory, rip, latch));
-            let rejected = insns.is_none();
+                .filter_map(|patch| patch.latch)
+                .find_map(|latch| tier2::recover(memory, rip, latch));
             let entry = self.entries.get_mut(&rip).unwrap();
             if insns.is_some() && self.compiler.is_none() {
                 self.compiler = Compiler64::new().ok();
@@ -961,24 +1060,11 @@ impl Store {
             let Some(insns) = insns.filter(|_| self.compiler.is_some()) else {
                 let cache = self.cache.as_mut().unwrap();
                 let body = entry.body;
-                let mut back = std::mem::take(&mut entry.back);
-                // Only hot edges were tried. A cold one may later reveal
-                // a different loop at the same head.
-                for patch in back.extract_if(.., |patch| {
-                    !rejected
-                        || patch.backedge.is_none_or(|(source, _, _)| {
-                            self.counters[self.entries[&source].counter] >= hot
-                        })
-                }) {
-                    link(cache, patch, body);
+                for patch in std::mem::take(&mut entry.back) {
+                    self.edges.enter(cache, rip, patch, body);
                 }
                 cache.sync();
-                let entry = self.entries.get_mut(&rip).unwrap();
-                if back.is_empty() {
-                    entry.promotion = Promotion::None;
-                } else {
-                    entry.back = back;
-                }
+                entry.promotion = Promotion::None;
                 return;
             };
             // A forward edge can skip bytes that Tier 1 never placed.
@@ -994,33 +1080,32 @@ impl Store {
                     .entry(base)
                     .or_insert_with(|| (memory.page_version(base).unwrap(), Vec::new()))
                     .1
-                    .push(rip);
+                    .push((rip, entry.born));
             }
             entry.promotion = Promotion::Counting {
-                hits: tier2::HOT,
+                heat: Heat::HOT,
                 insns,
             };
         } else if !matches!(entry.promotion, Promotion::Counting { .. }) {
             return;
         }
         let entry = self.entries.get_mut(&rip).unwrap();
-        if let Promotion::Counting { hits, insns } = &mut entry.promotion {
-            *hits = (*hits + 1).min(tier2::HOT);
-            if *hits == tier2::HOT
-                && let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
-                    rip,
-                    identity: self.identity,
-                    insns: insns.clone(),
-                    extended: insns.len() as u64 > entry.count,
-                    window: memory.aperture().map(Into::into),
-                    features: self.features.unwrap_or_else(HostFeatures::get),
-                    counter: entry.counter,
-                    checked: entry.checked,
-                    pointer: state.regs[5].wrapping_sub(state.regs[4]),
-                })
-            {
-                entry.promotion = Promotion::Pending(ticket);
-            }
+        if let Promotion::Counting { heat, insns } = &mut entry.promotion
+            && heat.arrive()
+            && let Some(ticket) = self.compiler.as_mut().unwrap().submit(|| Job {
+                rip,
+                identity: self.identity,
+                insns: insns.clone(),
+                extended: insns.len() as u64 > entry.count,
+                path: false,
+                window: memory.aperture().map(Into::into),
+                features: self.features.unwrap_or_else(HostFeatures::get),
+                counter: entry.counter,
+                checked: entry.checked,
+                pointer: state.regs[5].wrapping_sub(state.regs[4]),
+            })
+        {
+            entry.promotion = Promotion::Pending(ticket, Box::default());
         }
     }
 
@@ -1048,7 +1133,8 @@ impl Store {
         self.sync(memory);
         self.drain();
         let rip = state.rip;
-        let fuel = limit.unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE));
+        let fuel = limit
+            .unwrap_or(u64::from(crate::policy::worker::COMPUTATION_SLICE) - self.sample_offset);
         let Some(entry) = self.entries.get_mut(&rip) else {
             // Tier 0 already watches the bytes of known host boundaries.
             if tier0.boundary(rip, memory) {
@@ -1070,7 +1156,7 @@ impl Store {
             && let Some(plan) = &mut region.plan
             && let count = plan.count
             && let Some(outcome) = plan.run(
-                (region.root, region.strip.as_ref().map(|s| s.offset)),
+                region.root,
                 memory,
                 state,
                 limit.unwrap_or(u64::MAX),
@@ -1115,21 +1201,8 @@ impl Store {
             return self.serial(memory, state, fuel - used);
         }
         // Bytes that one lease refused do not go to another one.
-        let mut refused = (entry.region.as_ref())
+        let refused = (entry.region.as_ref())
             .is_some_and(|r| r.plan.as_ref().is_some_and(OffloadPlan::lease_backoff));
-        if let Some(region) = &entry.region
-            && let Some(strip) = &region.strip
-            && !refused
-        {
-            match strip.run(region.root, memory, state, fuel) {
-                Ok(iterations) => {
-                    self.charged += iterations * strip.count;
-                    self.counters[counter] += iterations;
-                    return Run::Complete;
-                }
-                Err(refusal) => refused = refusal == Refusal::Lease,
-            }
-        }
         if let Some(region) = &mut entry.region
             && let Some(ssa) = &mut region.ssa
             && !refused
@@ -1143,40 +1216,20 @@ impl Store {
             // A caller's partial budget says nothing about the next latch.
             if limit.is_none() && !matches!(region.bridge, Bridge::None) {
                 let reusable = matches!(&attempt, ssa::Attempt::Ran(slice) if ssa.can_link(slice));
-                match &mut region.bridge {
-                    Bridge::Linked(offset) if !reusable => {
-                        let cache = self.cache.as_mut().unwrap();
-                        for &patch in &entry.back {
-                            link(cache, patch, patch.cold);
-                        }
-                        cache.sync();
-                        region.bridge = Bridge::Probing {
-                            offset: *offset,
-                            hits: 0,
-                        };
-                    }
-                    Bridge::Probing { offset, hits } => {
-                        *hits = if reusable { *hits + 1 } else { 0 };
-                        if *hits == tier2::HOT {
-                            region.bridge = Bridge::Pending(*offset);
-                        }
-                    }
-                    _ => {}
-                }
-                // Require an exit that can actually continue in native code.
-                if reusable && let Bridge::Pending(offset) = region.bridge {
+                let relink = region.bridge.visit(reusable, || {
                     let exit = self.ibt[slot(state.rip)];
-                    if state.rip != rip && exit.rip == state.rip && exit.body != 0 {
-                        let cache = self.cache.as_mut().unwrap();
-                        region.bridge = Bridge::Linked(offset);
-                        for &patch in &entry.back {
-                            link(cache, patch, region.root + offset);
-                        }
-                        cache.sync();
-                    } else {
-                        // The exit can be cold or displaced by another RIP.
-                        region.bridge = Bridge::Probing { offset, hits: 0 };
+                    state.rip != rip && exit.rip == state.rip && exit.body != 0
+                });
+                if let Some(relink) = relink {
+                    let cache = self.cache.as_mut().unwrap();
+                    for &patch in &entry.back {
+                        let to = match relink {
+                            Relink::Form(offset) => region.root + offset,
+                            Relink::Cold => patch.cold,
+                        };
+                        link(cache, patch, to);
                     }
+                    cache.sync();
                 }
             }
             match attempt {
@@ -1200,7 +1253,7 @@ impl Store {
                 ssa::Attempt::Refused => {}
                 ssa::Attempt::Retired => {
                     region.ssa = None;
-                    if entry.kernel.is_none() && region.plan.is_none() && region.strip.is_none() {
+                    if entry.kernel.is_none() && region.plan.is_none() {
                         self.join(rip);
                     }
                 }
@@ -1219,10 +1272,7 @@ impl Store {
 
     fn serial(&mut self, memory: &mut SparseMemory, state: &mut Amd64State, fuel: u64) -> Run {
         let rip = state.rip;
-        let ready = self.entries.get(&rip).filter(|entry| {
-            !matches!(entry.promotion, Promotion::AwaitCall { leaf, continuation }
-                if self.entries.contains_key(&leaf) && self.entries.contains_key(&continuation))
-        });
+        let ready = self.entries.get(&rip);
         let mut entry = if let Some(entry) = ready {
             entry
         } else {
@@ -1234,8 +1284,7 @@ impl Store {
         };
         // A chain can start below a loop and take a backedge before
         // returning to the owner. The head's counter covers that arrival.
-        if matches!(entry.promotion, Promotion::Discover)
-            && self.counters[entry.counter] >= u64::from(tier2::HOT)
+        if matches!(entry.promotion, Promotion::Discover) && plan::hot(self.counters[entry.counter])
         {
             self.promote(memory, state);
             entry = &self.entries[&rip];
@@ -1259,6 +1308,10 @@ impl Store {
                 body: entry.body,
             };
         }
+        let ordinary = entry.region.is_none()
+            || fuel < entry.count
+            || matches!(entry.promotion, Promotion::Stitched(_));
+        let counter = entry.counter;
         let fiber = &mut self.fibers[self.current];
         let mut runtime = fiber.begin(
             state,
@@ -1267,13 +1320,18 @@ impl Store {
             self.features.unwrap_or_else(HostFeatures::get),
             self.counters.as_mut_ptr(),
         );
-        runtime.entries = &self.entries;
         runtime.counts = &mut self.counts;
-        let pointer = std::ptr::from_mut(&mut runtime).cast();
+        let mut chain = Chain {
+            runtime,
+            entries: &self.entries,
+        };
+        let pointer = std::ptr::from_mut(&mut chain).cast();
         let active = fault::Active {
             base: self.cache.as_ref().unwrap().base(),
             runtime: pointer as usize,
-            sites: fault::Sites::Linked(&self.chunks),
+            sites: fault::Sites::Linked(&|index| {
+                self.chunks.get(index).map(|c| c.sites.as_slice())
+            }),
             soft: Default::default(),
             #[cfg(test)]
             faults: Default::default(),
@@ -1297,6 +1355,7 @@ impl Store {
                 fuel,
             )
         });
+        let runtime = chain.runtime;
         // Patch all recorded sites once the owner has the cache back.
         if active.soft[0].get().is_some() {
             let cache = self.cache.as_mut().unwrap();
@@ -1319,6 +1378,11 @@ impl Store {
         let remaining = runtime.remaining;
         self.charged += fuel - remaining;
         fiber.finish(runtime);
+        // Observe only the dispatched root. An entry guard can give the
+        // whole budget back, in which case the checked retry owns the visit.
+        if ordinary && remaining < fuel && !plan::hot(self.counters[counter]) {
+            self.counters[counter] += 1;
+        }
         if result == abi::GUARD {
             if !self.entries[&state.rip].checked {
                 self.place(memory, state, true, u64::MAX)
@@ -1331,9 +1395,18 @@ impl Store {
             };
         }
         if result == 0 {
+            if remaining < MAX_INSTRUCTIONS as u64
+                && fuel == u64::from(crate::policy::worker::COMPUTATION_SLICE) - self.sample_offset
+                && self.identity.1 == memory.code_generation()
+            {
+                // The same budget can stop on the same edge indefinitely.
+                // Move the next sample before the last completed unit.
+                self.sample_offset = (self.sample_offset + remaining + 1) % MAX_INSTRUCTIONS as u64;
+                self.grow(memory, state);
+            }
             if state.rip == rip
                 && matches!(
-                    entry.promotion,
+                    self.entries[&rip].promotion,
                     Promotion::Discover | Promotion::Counting { .. }
                 )
             {
@@ -1347,55 +1420,20 @@ impl Store {
                 && self.values[&state.rip].execute(state, memory).is_ok())
         {
             Run::Complete
-        } else if result & abi::COUNTED != 0 {
-            Run::Replay
         } else {
-            Run::Interpret
+            // Tier 0 charges the retried instruction itself.
+            self.charged -= 1;
+            if result & abi::COUNTED != 0 {
+                Run::Replay
+            } else {
+                Run::Interpret
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod entry_tests;
-
-// spec: A64-CTL-1, A64-CTL-4
-#[cfg(test)]
-#[test]
-fn cross_domain_bl_preserves_the_return_pc() {
-    let mut cache = CodeCache::new(DOMAIN + (64 << 10)).unwrap();
-    let saved = Reg::new(15);
-    let root = cache
-        .append(&[
-            a::mov(X, saved, Reg::LR),
-            a::NOP,
-            a::ret(saved),
-            a::NOP,
-            a::NOP,
-            a::NOP,
-        ])
-        .unwrap();
-    cache.select(DOMAIN, cache.len());
-    let target = cache
-        .append(&[a::movz(X, Reg::new(0), 42, 0), a::ret(Reg::LR)])
-        .unwrap();
-    link(
-        &mut cache,
-        Patch {
-            at: root + 4,
-            cold: root + 8,
-            veneer: root + 12,
-            call: true,
-            backedge: None,
-        },
-        target,
-    );
-    cache.sync();
-    assert_eq!(cache.word(root + 4), a::bl(8));
-    assert_eq!(cache.word(root + 20), a::br(Reg::new(6)));
-    // SAFETY: both sequences are synchronized AAPCS64 leaves in this lease.
-    let run = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> u64>(root) };
-    assert_eq!(unsafe { run() }, 42);
-}
 
 // spec: A64-AMD64-1
 #[cfg(test)]
@@ -1435,7 +1473,7 @@ fn rollover_keeps_independent_code_and_its_fault_sites() {
     let mut memory = SparseMemory::with_aperture(16, GuestVa(0), 1 << 20).unwrap();
     memory.map_zeroed(0x1000, 0x5000, Prot::RWX.into()).unwrap();
     memory.map_zeroed(0xc000, 0x4000, Prot::RW.into()).unwrap();
-    // A pending jump in the victim, and a linked jump back into the victim.
+    // A pending jump in the victim, and a jump from another chunk into it.
     for (from, to) in [(0x1000u64, 0x5000u64), (0x2000, 0x1000)] {
         memory.write(from, &[0xe9]).unwrap();
         memory
@@ -1463,11 +1501,15 @@ fn rollover_keeps_independent_code_and_its_fault_sites() {
     let kept = store.entries[&0x3000].root;
     store.cache_mut().unwrap().select(2 * CHUNK - 4, 2 * CHUNK);
     assert!(matches!(run(&mut store, &mut state, 0x4000), Run::Complete));
-    assert_eq!(store.entries.len(), 2);
+    assert_eq!(store.entries.len(), 3);
+    assert!(!store.entries.contains_key(&0x1000));
     assert_eq!(store.entries[&0x3000].root, kept);
-    assert!(!store.incoming.contains_key(&0x5000));
+    let jump = store.edges.pending.of(0x1000)[0];
+    let cache = store.cache.as_ref().unwrap();
+    assert_eq!(cache.word(jump.at), a::b((jump.cold - jump.at) as i32));
+    assert!(store.edges.pending.of(0x5000).is_empty());
     assert!(matches!(run(&mut store, &mut state, 0x5000), Run::Complete));
-    assert_eq!(store.counters.len(), 3);
+    assert_eq!(store.counters.len(), 4);
     // The later placement is at a lower host address. Faults in both
     // chunks must still reach their own recovery.
     let before = store.faults;
@@ -1479,81 +1521,10 @@ fn rollover_keeps_independent_code_and_its_fault_sites() {
     assert_eq!(store.faults - before, 2);
 }
 
-// spec: A64-AMD64-1, A64-CTL-1
-#[cfg(test)]
-#[test]
-fn a_rewritten_latch_leaves_no_backedge_in_the_new_head() {
-    use adv_cpu_core::amd64::Prot;
-
-    let mut memory = SparseMemory::new(4);
-    memory.map_zeroed(0x1000, 0x3000, Prot::RWX.into()).unwrap();
-    memory.write(0x1000, &[0x90; TRACE]).unwrap();
-    memory.write(0x1000 + TRACE as u64, &[0xcc]).unwrap();
-    memory
-        .write(0x2000, &[0xe9, 0xfb, 0xef, 0xff, 0xff])
-        .unwrap(); // jmp 0x1000
-    memory.write(0x3000, &[0x90, 0xcc]).unwrap();
-    fault_recovery::install_amd64(fault::redirect).unwrap();
-    let mut store = Store {
-        cache: Some(CodeCache::new(2 * CHUNK).unwrap()),
-        ..Store::default()
-    };
-    let mut state = Amd64State::new(0x2000);
-    assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
-        Run::Complete
-    ));
-    assert!(store.incoming[&0x1000][0].backedge.is_some());
-    memory.write(0x2000, &[0x90, 0xcc]).unwrap();
-    store.cache_mut().unwrap().select(CHUNK, 2 * CHUNK);
-    state.rip = 0x2000;
-    assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
-        Run::Complete
-    ));
-    let replacement = store.entries[&0x2000].root;
-    state.rip = 0x1000;
-    assert!(matches!(
-        store.run(
-            &mut memory,
-            &mut state,
-            Some(TRACE as u64),
-            &Tier0::default()
-        ),
-        Run::Complete
-    ));
-    assert!(store.entries[&0x1000].back.is_empty());
-    store.cache_mut().unwrap().select(2 * CHUNK - 4, 2 * CHUNK);
-    state.rip = 0x3000;
-    assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
-        Run::Complete
-    ));
-    assert_eq!(store.entries[&0x2000].root, replacement);
-    for _ in 0..tier2::HOT {
-        state.rip = 0x1000;
-        assert!(matches!(
-            store.run(
-                &mut memory,
-                &mut state,
-                Some(TRACE as u64),
-                &Tier0::default()
-            ),
-            Run::Complete
-        ));
-    }
-    state.rip = 0x3000;
-    assert!(matches!(
-        store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
-        Run::Complete
-    ));
-    assert_eq!(state.rip, 0x3001);
-}
-
 // spec: A64-AMD64-1
 #[cfg(test)]
 #[test]
-fn patching_a_cross_page_target_retires_its_callers_only() {
+fn patching_a_cross_page_target_keeps_its_callers() {
     use adv_cpu_core::amd64::Prot;
     let mut memory = SparseMemory::new(5);
     memory.map_zeroed(0x1000, 0x5000, Prot::RWX.into()).unwrap();
@@ -1574,7 +1545,8 @@ fn patching_a_cross_page_target_retires_its_callers_only() {
             Run::Complete
         ));
     }
-    let root = store.entries[&0x5000].root;
+    let others = [0x5000, 0x2000, 0x1000];
+    let roots = others.map(|rip| store.entries[&rip].root);
     assert_eq!(state.regs[0], 1);
     memory.write(0x4000, &[2]).unwrap();
     state.rip = 0x5000;
@@ -1582,8 +1554,8 @@ fn patching_a_cross_page_target_retires_its_callers_only() {
         store.run(&mut memory, &mut state, Some(1), &Tier0::default()),
         Run::Complete
     ));
-    assert_eq!(store.entries[&0x5000].root, root);
-    assert_eq!(store.entries.len(), 1);
+    assert!(!store.entries.contains_key(&0x3ffe));
+    assert_eq!(others.map(|rip| store.entries[&rip].root), roots);
     state.rip = 0x1000;
     for _ in 0..3 {
         assert!(matches!(

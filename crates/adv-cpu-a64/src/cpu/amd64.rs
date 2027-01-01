@@ -33,8 +33,8 @@ impl Amd64Cpu {
         self.executor.interpreter_fallbacks()
     }
 
-    /// Guest instructions charged so far (PROC-CLOCK-5). A native trace left
-    /// early counts in full.
+    /// Guest instructions charged so far (PROC-CLOCK-5). Optimized loops
+    /// may charge their final iteration in full.
     pub fn charged_instructions(&self) -> u64 {
         self.executor.charged_instructions()
     }

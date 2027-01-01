@@ -1,30 +1,13 @@
 //! Landing pads publish the resident register file at the faulting guest RIP.
-use super::abi::{BASE, PTR, RUN, STACK};
-use super::store::Chunk;
+use super::abi::{Address, BASE, PTR, RUN, STACK, Site};
 use crate::cache::CHUNK;
 use adv_cpu_core::execution_abi::HostContextSnapshot;
 use std::cell::Cell;
 
-#[derive(Clone, Copy)]
-pub(super) enum Address {
-    Pointer,
-    Stack(i64),
-    Indexed(crate::encode::Reg),
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Site {
-    pub offset: usize,
-    pub width: u32,
-    pub resume: usize,
-    pub checked: Option<crate::asm::Label>,
-    pub tlb_rip: Option<u64>,
-    pub address: Address,
-}
-
 /// Linked execution can cross chunks. A private optimizer body cannot.
 pub(super) enum Sites<'a> {
-    Linked(&'a [Chunk]),
+    /// The owner supplies the chunk lookup only for the fault path.
+    Linked(&'a dyn Fn(usize) -> Option<&'a [Site]>),
     Private(&'a [Site]),
 }
 
@@ -67,10 +50,10 @@ pub(super) unsafe fn redirect(pc: usize, address: usize, snapshot: &HostContextS
             let sites = match active.sites {
                 Sites::Private(sites) => sites,
                 Sites::Linked(chunks) => {
-                    let Some(chunk) = chunks.get(offset / CHUNK) else {
+                    let Some(sites) = chunks(offset / CHUNK) else {
                         return 0;
                     };
-                    &chunk.sites
+                    sites
                 }
             };
             let Ok(n) = sites.binary_search_by_key(&offset, |s| s.offset) else {

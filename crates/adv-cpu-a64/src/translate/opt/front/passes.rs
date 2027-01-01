@@ -1,6 +1,8 @@
 //! Propagation removes frame traffic and mode tests; liveness keeps only values
 //! read by execution or recovery. Floating operations remain until validation.
-mod amd64;
+#[cfg(native)]
+pub(super) mod amd64;
+mod bits;
 pub(in crate::translate::opt) mod fp_range;
 mod head_flags;
 mod reach;
@@ -15,7 +17,6 @@ use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
 use adv_cpu_core::integer::{self, CF, OF};
 use adv_cpu_core::memory::PAGE_SIZE;
-pub(super) use amd64::{drop_loads, hoist_loads, run_amd64, split_amd64};
 pub(crate) use fp_range::{exact_integer_facts, exhaustive_budget_exceeded};
 
 pub(super) struct Resident<'a> {
@@ -606,7 +607,7 @@ fn propagate(func: &mut Func) -> bool {
                 changed = true;
             }
             let same = identity(*op, &defs, &func.types);
-            if let Some(v) = same.or_else(|| wide.then(|| amd64::same(*op, &defs, &func.types))?) {
+            if let Some(v) = same.or_else(|| wide.then(|| bits::same(*op, &defs, &func.types))?) {
                 let v = resolve(v, &alias);
                 if r != v {
                     alias[r.0 as usize] = v;
@@ -618,11 +619,11 @@ fn propagate(func: &mut Func) -> bool {
                 *op = widened;
                 changed = true;
             }
-            if wide && let Some(simpler) = amd64::simplify(*op, &defs, &func.types) {
+            if wide && let Some(simpler) = bits::simplify(*op, &defs, &func.types) {
                 *op = simpler;
                 changed = true;
             }
-            if (!wide || amd64::folds(*op))
+            if (!wide || bits::folds(*op))
                 && let Some(bits) = fold(*op, &defs, &func.types)
             {
                 let constant = Op::Constant(func.types[r.0 as usize], bits);

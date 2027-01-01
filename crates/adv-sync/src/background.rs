@@ -13,6 +13,29 @@ use std::time::Instant;
 
 use crate::{WakeEvent, spsc};
 
+/// Nice value for background JIT compilation on Linux and Android:
+/// below the interactive owner (`-2`) and normal threads (`0`), above GPU
+/// background compilation (`10`), without core pinning or RT priority (AND-APP-8).
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const COMPILE_NICE: libc::c_int = 5;
+
+/// Set this dedicated translation or index worker below the execution,
+/// display and computation threads. Call once on its own thread.
+pub fn compilation_priority() {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: sets this thread's own QoS class so background JIT compilation
+    // does not preempt interactive execution or audio/GPU threads on P-cores.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    // SAFETY: lowers this thread's own scheduling priority (higher nice value);
+    // never pins cores or uses real-time scheduling (AND-APP-8).
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, COMPILE_NICE);
+    }
+}
+
 const MAX_PORTS: usize = 8;
 const MAX_CAPACITY: usize = 64;
 static NEXT_SERVICE: AtomicU64 = AtomicU64::new(1);
@@ -997,5 +1020,39 @@ mod tests {
         assert_eq!(completed.load(Ordering::Acquire), 1);
         assert_eq!(accepted.status(), Status::Completed);
         assert_eq!(service.stats(Priority::Urgent).queued, 0);
+    }
+
+    // spec: HOST-SES-13
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn compilation_uses_utility_qos() {
+        std::thread::spawn(|| {
+            compilation_priority();
+            unsafe extern "C" {
+                fn qos_class_self() -> libc::qos_class_t;
+            }
+            // SAFETY: reads the calling thread's own QoS class.
+            let class = unsafe { qos_class_self() };
+            assert_eq!(class as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+        })
+        .join()
+        .unwrap();
+    }
+
+    // spec: HOST-SES-13
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn compile_worker_lowers_nice_without_pinning() {
+        let nice = std::thread::spawn(|| {
+            compilation_priority();
+            // SAFETY: queries the calling thread's own nice value.
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+        })
+        .join()
+        .unwrap();
+        assert!(
+            nice >= COMPILE_NICE,
+            "expected nice >= {COMPILE_NICE}, got {nice}"
+        );
     }
 }

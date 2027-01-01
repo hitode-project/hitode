@@ -18,6 +18,7 @@
 
 use adv_cpu_core::code_pool::{CodeLease, CodePool};
 mod backend;
+pub(crate) mod links;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::ptr::NonNull;

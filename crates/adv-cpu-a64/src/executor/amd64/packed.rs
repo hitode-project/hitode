@@ -18,7 +18,6 @@ use crate::{
     translate::front::amd64::{Code, Instruction, K, M, gpr},
 };
 
-#[path = "mmx.rs"]
 mod mmx;
 
 const A: VReg = VReg::new(0);

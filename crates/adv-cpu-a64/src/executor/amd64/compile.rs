@@ -1,24 +1,25 @@
 //! Only immutable translation inputs cross the queue. The owner publishes
 //! code and recovery sites together, after checking the entry's ticket.
 use super::{kernels::Kernel, lower::Window, offload::OffloadPlan, ssa, tier1};
+use crate::native::compile::workers;
+use crate::policy::amd64::MAX_JOBS;
 use crate::translate::front::amd64::Instruction;
 use adv_cpu_core::HostFeatures;
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, channel, sync_channel},
+        mpsc::{SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
 };
-
-const CAPACITY: usize = 16;
 
 pub(super) struct Job {
     pub rip: u64,
     pub identity: (u64, u64),
     pub insns: Vec<Instruction>,
     pub extended: bool,
+    pub path: bool,
     pub window: Option<Window>,
     pub features: HostFeatures,
     pub counter: usize,
@@ -32,6 +33,7 @@ pub(super) struct Compiled {
     pub identity: (u64, u64),
     pub ticket: u64,
     pub unit: tier1::Unit,
+    pub runs: Option<Box<[(u64, usize)]>>,
     pub count: u64,
     pub kernel: Option<Kernel>,
     pub plan: Option<OffloadPlan>,
@@ -40,7 +42,7 @@ pub(super) struct Compiled {
 
 pub(super) struct Compiler64 {
     jobs: Option<SyncSender<(u64, Job)>>,
-    results: Receiver<Compiled>,
+    results: workers::Results<Compiled>,
     workers: Vec<JoinHandle<()>>,
     closing: Arc<AtomicBool>,
     serial: u64,
@@ -49,9 +51,9 @@ pub(super) struct Compiler64 {
 
 impl Compiler64 {
     pub fn new() -> std::io::Result<Self> {
-        let (jobs, requests) = sync_channel::<(u64, Job)>(CAPACITY);
+        let (jobs, requests) = sync_channel::<(u64, Job)>(MAX_JOBS);
         let requests = Arc::new(Mutex::new(requests));
-        let (send, results) = channel();
+        let (send, results) = workers::channel();
         let mut pool = Self {
             jobs: Some(jobs),
             results,
@@ -60,7 +62,7 @@ impl Compiler64 {
             serial: 0,
             outstanding: 0,
         };
-        let count = thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 2));
+        let count = workers::worker_count(2);
         for _ in 0..count {
             let requests = requests.clone();
             let stop = pool.closing.clone();
@@ -68,6 +70,7 @@ impl Compiler64 {
             let worker = thread::Builder::new()
                 .name("amd64-compile".into())
                 .spawn(move || {
+                    adv_sync::background::compilation_priority();
                     loop {
                         // Only consumers share this lock. Release it before translation.
                         let request = requests.lock().unwrap().recv();
@@ -75,7 +78,11 @@ impl Compiler64 {
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let plan = OffloadPlan::classify(&job.insns);
+                        let plan = if job.path {
+                            None
+                        } else {
+                            OffloadPlan::classify(&job.insns)
+                        };
                         let mut window = job.window;
                         if let Some(view) = &mut window
                             && plan.is_some()
@@ -88,11 +95,22 @@ impl Compiler64 {
                             &job.insns,
                             window,
                             job.features,
-                            true,
+                            !job.path,
                             job.counter,
                             job.checked,
                         );
+                        let ssa = if job.path {
+                            None
+                        } else {
+                            ssa::Compiled::new(&job.insns, job.pointer, job.features, job.window)
+                        };
+                        let runs = job.path.then(|| {
+                            crate::translate::front::amd64::paths(&job.insns)
+                                .map(|part| (part[0].ip(), part.len()))
+                                .collect()
+                        });
                         let result = Compiled {
+                            runs,
                             rip: job.rip,
                             identity: job.identity,
                             ticket,
@@ -104,12 +122,7 @@ impl Compiler64 {
                                 None
                             },
                             plan,
-                            ssa: ssa::Compiled::new(
-                                &job.insns,
-                                job.pointer,
-                                job.features,
-                                job.window,
-                            ),
+                            ssa,
                         };
                         if send.send(result).is_err() {
                             break;
@@ -123,7 +136,7 @@ impl Compiler64 {
 
     pub fn submit(&mut self, job: impl FnOnce() -> Job) -> Option<u64> {
         // Bound queued, in-flight and completed work together.
-        if self.outstanding == CAPACITY {
+        if self.outstanding == MAX_JOBS {
             return None;
         }
         self.serial += 1;
@@ -136,7 +149,7 @@ impl Compiler64 {
         if self.outstanding == 0 {
             return None;
         }
-        let result = self.results.try_recv().ok()?;
+        let result = self.results.next(false)?;
         self.outstanding -= 1;
         Some(result)
     }

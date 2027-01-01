@@ -1,10 +1,17 @@
 //! A split runs the same unlinked Tier-2 root with private register files.
 //! Its only exits are the latch, exact slice fuel and (for replayable
 //! out-of-place FP) an exceptional operand. No worker calls the memory owner.
-use super::{abi, shadow::Runtime};
-use crate::translate::{
-    front::amd64::{Instruction, K, M, R, addr32, gpr},
-    lower::fp_state,
+use super::{
+    abi,
+    plan::{self, Retry},
+    shadow::Runtime,
+};
+use crate::{
+    policy::amd64::MAX_LANES,
+    translate::{
+        front::amd64::{Instruction, K, M, R, addr32, gpr},
+        lower::fp_state,
+    },
 };
 use adv_cpu_core::{
     HostFeatures,
@@ -15,14 +22,6 @@ use std::{
     sync::mpsc::{Receiver, SyncSender, sync_channel},
     thread::{self, JoinHandle},
 };
-
-// Count whole guest iterations. Reserve enough work to repay a wake
-// even for a two-lane split, then limit the time between owner polls.
-const MIN_OFFLOAD_WORK: u64 = 65_536;
-const MIN_LANE_WORK: u64 = 32_768;
-const MAX_ROUND_WORK: u64 = 512_000;
-const MAX_BACKOFF: u16 = 1024;
-const MAX_LANES: usize = 8;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -63,8 +62,7 @@ pub(super) struct OffloadPlan {
     pub count: u64,
     fp: bool,
     mapping: u64,
-    delay: u16,
-    skip: u16,
+    retry: Retry,
     lease_refused: bool,
 }
 
@@ -261,8 +259,7 @@ impl OffloadPlan {
             count: insns.len() as u64,
             fp,
             mapping: 0,
-            delay: 0,
-            skip: 0,
+            retry: Retry::default(),
             lease_refused: false,
         })
     }
@@ -395,19 +392,13 @@ impl OffloadPlan {
         Some(grants)
     }
 
-    fn backoff(&mut self, delay: u16) {
-        self.delay = delay;
-        self.skip = delay;
-        self.lease_refused = false;
-    }
-
     pub fn lease_backoff(&self) -> bool {
-        self.lease_refused && self.skip != 0
+        self.lease_refused && self.retry.waiting()
     }
 
     pub fn run(
         &mut self,
-        (root, strip): (usize, Option<usize>),
+        root: usize,
         memory: &mut SparseMemory,
         state: &mut Amd64State,
         fuel: u64,
@@ -416,44 +407,26 @@ impl OffloadPlan {
     ) -> Option<Outcome> {
         if self.mapping != memory.mapping_generation() {
             self.mapping = memory.mapping_generation();
-            self.backoff(0);
+            self.retry = Retry::default();
+            self.lease_refused = false;
         }
-        if self.skip != 0 {
-            self.skip -= 1;
+        if !self.retry.arrive() {
             return None;
         }
         let trips = self.trips(state)?;
-        let iterations = trips.min(fuel.min(MAX_ROUND_WORK) / self.count);
-        if iterations * self.count < MIN_OFFLOAD_WORK {
-            return None;
-        }
+        let iterations = plan::split_iterations(trips, fuel, self.count)?;
         if !fp_state::sse_exceptions_masked(state.mxcsr) {
             return None;
         }
         let pool = pool.get_or_insert_with(Pool::new);
-        let lanes = (pool.workers.len() + 1)
-            .min((iterations / MIN_LANE_WORK.div_ceil(self.count)) as usize);
-        if lanes < 2 {
-            return None;
-        }
+        let lanes = plan::split_lanes(iterations, self.count, pool.workers.len() + 1)?;
         // Arm the delay before the fallible proof. A successful round
         // clears it, and a value exit defers the next attempt for longer.
-        self.backoff((self.delay * 2).clamp(1, MAX_BACKOFF));
+        self.retry.defer();
+        self.lease_refused = false;
         let can_bail = self.fp && !features.contains(HostFeatures::AFP);
         let steps = self.strides(state, trips)?;
         let grants = self.grants(state, &steps, iterations, memory, can_bail)?;
-        let (root, lanes) = if let Some(offset) = strip
-            && memory.aperture().is_some_and(|w| {
-                grants.iter().all(|(span, _)| {
-                    w.offset(GuestVa(span.start), (span.end - span.start) as usize)
-                        .is_some()
-                })
-            }) {
-            // Direct streams need fewer workers to amortize the handoff.
-            (root + offset, lanes.min(4))
-        } else {
-            (root, lanes)
-        };
         // SAFETY: every access is covered, aligned, private and either read-only
         // or disjoint across iterations. The pool drains before releasing the
         // frozen mappings or letting the owner patch this unlinked root.
@@ -484,12 +457,12 @@ impl OffloadPlan {
         // Only a refused lease also rules out the serial memory path.
         self.lease_refused = result.is_none();
         if let Some(last) = result? {
-            self.backoff(0);
+            self.retry = Retry::default();
             *state = last;
             return Some(Outcome::Complete(iterations));
         }
         assert!(can_bail);
-        self.backoff(MAX_BACKOFF);
+        self.retry = Retry::LONGEST;
         let reg = self.induction[self.counter].reg;
         Some(Outcome::Replay(Replay {
             reg,

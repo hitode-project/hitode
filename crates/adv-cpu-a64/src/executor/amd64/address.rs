@@ -355,7 +355,8 @@ impl Walk {
                 && i.op0_kind() == K::NearBranch64
                 && let Some(to) = insns
                     .iter()
-                    .position(|j| j.ip() == i.near_branch_target() && j.ip() > i.ip())
+                    .position(|j| j.ip() == i.near_branch_target())
+                    .filter(|&to| to > n)
             {
                 joins[to] = merge(joins[to], Some(now));
             }

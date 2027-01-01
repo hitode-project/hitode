@@ -1101,7 +1101,7 @@ fn step(
             0
         }
         Op::Expect { value, bits, .. } => {
-            if get(value) as u32 != bits {
+            if get(value) as u64 != bits {
                 return None;
             }
             0

@@ -400,7 +400,7 @@ fn typed_operands(func: &Func, op: &Op) -> bool {
         | Op::Host(addr)
         | Op::Aligned { addr, .. }
         | Op::Private { addr, .. } => is(addr, address),
-        Op::Expect { value, .. } => is(value, Type::I32),
+        Op::Expect { value, .. } => is(value, address),
         Op::FrameLoad { ty, base, .. } => (int_ty(ty) || ty == Type::F64) && is(base, Type::I64),
         Op::FrameStore { base, value, .. } => {
             (int(value) || is(value, Type::F64)) && is(base, Type::I64)

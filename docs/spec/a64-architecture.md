@@ -70,6 +70,8 @@ Range guards over page facts use the Memory permission tables and stay outside t
 **Applies to**: AArch64
 **Verification**: Test
 
+AMD64 keeps the selected callee path and continuation below the trace limit. The owner freezes its runs for later bounded entries.
+
 ### A64A-ROLE-5 Code store
 
 **Rule**: `native::store` MUST key owner code by entry EIP and fact key. It MUST be the only module that places, links, versions, watches and drops code. Resident forms and Tier-1 versions at an entry MUST share one chain.
@@ -91,6 +93,8 @@ A failed key guard continues through its miss slot to the next checked version o
 **Basis**: A64-OPT-12
 
 Plan events include discovery, version misses, sensor triggers, compile completion, cold exits, faults, invalidation and probation end.
+
+The AMD64 arbiter in `executor::amd64::plan` decides promotion, withdrawal and relinking, short-visit backoff and the work per parallel round from owner observations. The store applies link changes. The execution path validates memory and runs the chosen form.
 
 ### A64A-ROLE-8 Plan events
 
@@ -117,7 +121,9 @@ Events that may invalidate an active continuation MUST leave with their identity
 
 The gates describe the evidence for a transform. A proved region can be local to Tier-1, resident, or a worker job under the corresponding memory contract. A detached job can be admitted independently of owner residency. Native bodies use their signature and code identity under A64-CALL-1 through A64-CALL-8.
 
-The `policy` module owns static thresholds and budgets. `native::plan` owns feedback, break-even decisions and worker pacing. Lowering describes emitted costs and links the threshold operands. The code store binds code and retains counts for the owner.
+Both compilers signal pending results through a shared count. An owner with no results skips the channel. I386 coalesces queued requests at one EIP. AMD64 bounds outstanding tickets and checks them at placement.
+
+The `policy` module owns static thresholds and budgets. Each arbiter applies them to the feedback for its mode. Lowering describes emitted costs and links the threshold operands. The code store binds code and retains counts for the owner.
 
 ## Leaving a Tier-1 fast path
 

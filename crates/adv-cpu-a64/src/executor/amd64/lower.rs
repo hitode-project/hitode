@@ -1,9 +1,6 @@
 //! Fixed-register lowering. No architectural destination is changed until
 //! every faulting input and the complete store have been accepted.
-use super::{
-    abi::{self, EA, FLAGS, PTR, RUN, imm, r},
-    fault::Site,
-};
+use super::abi::{self, EA, FLAGS, PTR, RUN, Site, imm, r};
 use crate::{
     asm::{Asm, Label},
     encode::{
@@ -204,7 +201,7 @@ impl Lower<'_> {
             resume: 0,
             checked: None,
             tlb_rip: None,
-            address: super::fault::Address::Pointer,
+            address: abi::Address::Pointer,
         });
         self.a.emit(word)
     }

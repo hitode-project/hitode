@@ -81,6 +81,25 @@ use adv_cpu_core::CpuState;
 pub(crate) use crate::facts::Assumed;
 use ir::Source;
 
+/// Compare only the live register inputs of an existing admission. Each
+/// engine separately validates its mapping, segment state and memory reads.
+#[cfg(native)]
+#[inline]
+pub(crate) fn same_inputs<T: Eq, const N: usize>(
+    saved: &[T; N],
+    current: &[T; N],
+    mut inputs: u16,
+) -> bool {
+    while inputs != 0 {
+        let i = inputs.trailing_zeros() as usize;
+        if saved[i] != current[i] {
+            return false;
+        }
+        inputs &= inputs - 1;
+    }
+    true
+}
+
 /// Fills `out` with the entry cells of an optimized form when `cpu` meets the
 /// facts it assumes, returning whether it admitted. `frame` reads `width` guest
 /// bytes at an address.

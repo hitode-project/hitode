@@ -1,8 +1,7 @@
 //! A direct fault joins the sparse TLB path. Split operands, locked
 //! stores and misses use the checked memory owner.
 use super::{
-    abi::{BASE, EA, PTR, RUN, STACK, imm, r},
-    fault::Address,
+    abi::{Address, BASE, EA, PTR, RUN, STACK, imm, r},
     lower::Lower,
     shadow::Runtime,
 };
@@ -78,6 +77,7 @@ pub(super) struct Access {
     pub commit: Option<[u32; 3]>,
     /// Flags a stop at `next` still has to compute.
     pub owed: Vec<super::flags::Owed>,
+    pub completed: usize,
     pub restore_flags: bool,
     pub locked: bool,
     checked: Label,
@@ -253,6 +253,7 @@ impl Lower<'_> {
             next: None,
             commit: None,
             owed: vec![],
+            completed: 0,
             restore_flags: false,
             locked: false,
             checked: self.a.label(),
@@ -517,6 +518,7 @@ impl Lower<'_> {
                     a.emit_all(&words);
                 }
                 self.settle(insns, &op.owed, None);
+                super::tier1::refund_tail(&mut self.a, insns.len() as u32, op.completed);
                 imm(&mut self.a, super::abi::NEXT, next);
                 self.a.b(exit);
                 continue;

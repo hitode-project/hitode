@@ -12,7 +12,8 @@ use crate::{
     translate::front::amd64::{Instruction, K, M, R, gpr, trace_until},
 };
 
-pub(super) const HOT: u8 = 8;
+#[cfg(test)]
+pub(super) use crate::policy::amd64::HOT;
 
 /// Only an observed backedge pays for decoding across cold trace boundaries.
 /// Use a single decoder walk so forward joins survive those boundaries and

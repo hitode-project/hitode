@@ -6,8 +6,8 @@ use super::Store;
 use crate::{
     cache::CHUNK,
     executor::amd64::{Prepared, kernels::Kernel, lower::Window, tier1},
-    policy::tier1::MAX_CACHE_LEN,
-    translate::front::amd64::{Instruction, M},
+    policy::amd64::warm::{BATCH, MAX_BYTES, WINDOW},
+    translate::front::amd64::{FlowControl, Instruction},
 };
 use adv_cpu_core::{
     HostFeatures,
@@ -15,6 +15,7 @@ use adv_cpu_core::{
 };
 use rustc_hash::FxHashMap;
 use std::{
+    collections::VecDeque,
     ops::Range,
     sync::{
         Arc,
@@ -24,12 +25,6 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Units compiling or waiting for the owner, including withdrawn ones. This
-/// also bounds the decoding and placement of one step.
-const WINDOW: usize = 512;
-const BATCH: usize = 32;
-/// Code for entries which may never run. Live code can use the rest.
-const MAX_BYTES: usize = MAX_CACHE_LEN / 4;
 /// Room for a chunk's shared entry and exit and for a kernel's backedge.
 const SLACK: usize = 4096;
 
@@ -65,6 +60,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("amd64-warm".into())
             .spawn(move || {
+                adv_sync::background::compilation_priority();
                 for job in requests {
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -137,6 +133,9 @@ pub(super) struct Ready {
 #[derive(Default)]
 pub(super) struct Warm {
     drafts: FxHashMap<u64, Draft>,
+    // One worker finishes in ticket order. Drain this queue before admitting
+    // new drafts, skipping results already claimed by a cold miss.
+    ready: VecDeque<u64>,
     worker: Option<Worker>,
     /// Units sent and not collected, whether or not their draft survives.
     sent: usize,
@@ -156,11 +155,13 @@ impl Warm {
     /// The counters are gone. A result without its ticket is dropped.
     pub fn reset(&mut self) {
         self.drafts.clear();
+        self.ready.clear();
     }
 
     /// Results still in the channel go with the worker.
     fn dismiss(&mut self) {
         self.worker = None;
+        self.ready.clear();
         self.sent = 0;
     }
 }
@@ -195,7 +196,9 @@ impl Store {
         self.sync(memory);
         self.collect();
         self.place_ready(memory);
-        let more = self.submit(memory, next) || !self.warm.drafts.is_empty();
+        // A cold miss may withdraw the last draft before its job finishes.
+        // Drain that result on a later slice instead of joining a busy worker.
+        let more = self.submit(memory, next) || self.warm.sent != 0;
         if !more {
             self.warm.dismiss();
         }
@@ -223,6 +226,7 @@ impl Store {
                             && draft.ticket == done.ticket
                         {
                             draft.done = Some((done.insns, done.unit));
+                            self.warm.ready.push_back(done.rip);
                         }
                     }
                 }
@@ -256,20 +260,15 @@ impl Store {
     }
 
     fn place_ready(&mut self, memory: &mut SparseMemory) {
-        let drafts = self.warm.drafts.iter();
-        let mut ready: Vec<_> = drafts
-            .filter_map(|(&rip, draft)| {
-                let (_, unit) = draft.done.as_ref()?;
-                Some((draft.ticket, rip, unit.words.len() * 4))
-            })
-            .collect();
-        ready.sort_unstable();
+        if self.warm.ready.is_empty() {
+            return;
+        }
         let mut state = Amd64State::new(0);
-        for (_, rip, bytes) in ready {
-            // Placing a unit can stop all warming.
+        while let Some(rip) = self.warm.ready.pop_front() {
             let Some(draft) = self.warm.drafts.get(&rip) else {
-                return;
+                continue;
             };
+            let bytes = draft.done.as_ref().unwrap().1.words.len() * 4;
             if !draft.fresh(memory) {
                 self.claim(memory, rip);
                 continue;
@@ -297,8 +296,7 @@ impl Store {
         let mut units = Vec::new();
         let mut more = true;
         // Every unit in memory is either collected or still counted as sent.
-        let drafts = self.warm.drafts.values();
-        let collected = drafts.filter(|draft| draft.done.is_some()).count();
+        let collected = self.warm.ready.len();
         for _ in 0..8 * WINDOW {
             if self.warm.stopped || collected + self.warm.sent + units.len() >= WINDOW {
                 break;
@@ -315,14 +313,16 @@ impl Store {
             let [first, rest @ ..] = insns.as_slice() else {
                 continue;
             };
-            if rest.is_empty() && first.mnemonic() == M::Call {
+            if rest.is_empty() && first.flow_control() == FlowControl::IndirectCall {
                 continue;
             }
-            self.stitch(memory, &mut insns, u64::MAX);
-            let last = insns.last().unwrap().next_ip().wrapping_sub(1);
-            let pages = (rip >> 12..=last >> 12)
-                .map(|page| (page << 12, memory.page_version(page << 12).unwrap()))
-                .collect();
+            self.stitch(memory, &mut insns, u64::MAX, None);
+            let mut pages = Vec::new();
+            for base in super::code_pages(&insns) {
+                if !pages.iter().any(|&(page, _)| page == base) {
+                    pages.push((base, memory.page_version(base).unwrap()));
+                }
+            }
             let counter = self.free_counters.pop().unwrap_or(self.counters.len());
             if counter == self.counters.len() {
                 self.counters.push(0);

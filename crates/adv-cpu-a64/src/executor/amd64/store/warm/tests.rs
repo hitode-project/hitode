@@ -73,11 +73,63 @@ fn hinted_entries_run_without_another_translation_or_an_early_hit() {
     assert_eq!(TRACES.get(), traces);
     assert_eq!((e.state.regs[0], e.state.regs[3]), (1, 1));
     assert_eq!(e.state.rip, G + 0x1004);
-    assert_eq!(
-        e.observed_entries(),
-        [(GuestVa(G), 1), (GuestVa(G + 0x1000), 1)]
-    );
+    // Both bodies executed, but only the owner dispatch supplies a hint.
+    assert_eq!(e.observed_entries(), [(GuestVa(G), 1)]);
+    assert_eq!(e.prepared_entries(0..u64::MAX).used, 1);
+    run(&mut e, G + 0x1000, 2);
     assert_eq!(e.prepared_entries(0..u64::MAX).used, 2);
+}
+
+// spec: A64-AMD64-1, A64-AMD64-3
+#[test]
+fn a_direct_call_at_the_entry_can_warm_with_its_leaf() {
+    let mut e = executor(&[
+        (G, &[0xe8, 123, 0, 0, 0, 0x83, 0xe8, 7, 0xcc]), // call leaf; sub eax,7
+        (G + 128, &[0x83, 0xc0, 1, 0xc3]),               // add eax,1; ret
+    ]);
+    e.state.regs[4] = 0x8800;
+    assert!(prepare(&mut e, [G]));
+    compiled(&mut e);
+    assert!(!prepare(&mut e, []));
+    let before = TRACES.get();
+    run(&mut e, G, 4);
+    assert_eq!(TRACES.get(), before);
+    assert_eq!((e.state.regs[0], e.state.regs[4]), (0xffff_fffa, 0x8800));
+    assert_eq!(e.observed_entries(), [(GuestVa(G), 1)]);
+    assert_eq!(e.prepared_entries(G..G + 1).used, 1);
+}
+
+// spec: A64-AMD64-1, A64-CTL-10
+#[test]
+fn a_warm_call_tracks_the_selected_arm_across_pages() {
+    let mut e = executor(&[
+        (G, &[0xe8, 0xfa, 0x1f, 0, 0, 0x83, 0xe8, 7, 0xcc]), // call leaf; sub eax,7
+        // test edi,edi; je thunk; int3; thunk: jmp add
+        (
+            G + 0x1fff,
+            &[0x85, 0xff, 0x74, 1, 0xcc, 0xe9, 0xf7, 0xef, 0xff, 0xff],
+        ),
+        (G + 0x1000, &[0x83, 0xc0, 1, 0xc3]), // add eax,1; ret
+    ]);
+    e.state.regs[4] = 0x8800;
+    assert!(prepare(&mut e, [G]));
+    compiled(&mut e);
+    e.memory.write(G + 0x1002, &[2]).unwrap();
+    assert!(!prepare(&mut e, []));
+    assert_eq!(e.prepared_entries(G..G + 1).total_stale, 1);
+    assert!(!e.code.native.entries.contains_key(&G));
+    run(&mut e, G, 7);
+    assert_eq!(e.observed_entries(), [(GuestVa(G), 1)]);
+    assert_eq!(e.state.regs[0], 0xffff_fffb);
+    for (fuel, at) in [(3, G + 0x2004), (4, G + 0x1000), (5, G + 0x1003)] {
+        e.state.regs[4] = 0x8800;
+        run(&mut e, G, fuel);
+        assert_eq!(e.state.rip, at);
+    }
+    e.state.regs[4] = 0x8800;
+    e.state.regs[7] = 1;
+    run(&mut e, G, 3);
+    assert_eq!(e.state.rip, G + 0x2003);
 }
 
 // spec: A64-AMD64-1
@@ -183,6 +235,38 @@ fn one_step_decodes_a_bounded_window() {
     assert_eq!(placed, 1000 - WINDOW / 2);
     run(&mut e, G, 32);
     assert_eq!(e.state.rip, G + 32);
+}
+
+// spec: A64-AMD64-1
+#[test]
+fn a_withdrawn_last_job_drains_without_waiting_on_the_worker() {
+    let mut e = executor(&[(G, &[0x90, 0xcc])]);
+    // Drive one job by hand so the cold miss always arrives first.
+    let (jobs, requests) = channel();
+    let (done, results) = channel();
+    e.code.native.warm.worker = Some(Worker {
+        jobs: Some(jobs),
+        results,
+        closing: Arc::default(),
+        thread: None,
+    });
+    assert!(prepare(&mut e, [G]));
+    let job = requests.recv().unwrap();
+    run(&mut e, G, 1);
+    assert!(e.code.native.warm.drafts.is_empty());
+    assert!(prepare(&mut e, []));
+    let (rip, ticket, counter, insns) = job.units.into_iter().next().unwrap();
+    let unit = tier1::compile(&insns, job.window, job.features, false, counter, false);
+    done.send(vec![Done {
+        rip,
+        ticket,
+        insns,
+        unit,
+    }])
+    .unwrap();
+    assert!(!prepare(&mut e, []));
+    assert!(e.code.native.warm.worker.is_none());
+    assert_eq!(e.prepared_entries(0..u64::MAX), Prepared::default());
 }
 
 // spec: A64-AMD64-1

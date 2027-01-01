@@ -483,6 +483,12 @@ impl Analysis<'_> {
             used |= self.slots[n];
             end += 1;
         }
+        // A failing store must still see its own previous iteration's
+        // inputs. Its new inputs would overwrite that same slot.
+        if self.edges[len - 1] == Edge::Head && end == limit && live != 0 && stores(&self.insns[at])
+        {
+            return false;
+        }
         let width = kept(&self.insns[at]);
         let mask = (1u8 << width) - 1;
         let Some(slot) = (0..=SLOTS - width).find(|s| used & (mask << s) == 0) else {
@@ -790,11 +796,6 @@ impl Lower<'_> {
             self.compute(&insns[o.at], o.bits, o.slot, false);
         }
         self.a.bind(first);
-    }
-
-    /// Compute every flag of an instruction whose inputs are unchanged.
-    pub fn materialize(&mut self, i: &Instruction) {
-        self.compute(i, ALL, None, false);
     }
 
     pub fn compute(&mut self, i: &Instruction, bits: u32, slot: Option<u8>, fresh: bool) {

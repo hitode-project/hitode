@@ -4,18 +4,19 @@
 //! where the owner's wrapper continues. x28 holds the `Amd64State`, x9 the
 //! instructions the guest may still retire, and x29 the owner's run context.
 //! Every exit has written the whole guest state, including RIP, has returned
-//! the instructions it did not retire to x9, and leaves a [`Leave`] in x0. The
-//! body keeps x18 and x27-x30. x27 plus a guest address is the host address
+//! the instructions it did not retire to x9, and leaves a [`Leave`] in w0.
+//! The upper half of x0 counts skipped instructions at forward joins.
+//! The body keeps x18 and x27-x30. x27 plus a guest address is the host address
 //! that every access uses. The wrapper saves the other registers that the
 //! host's callers keep.
 
 use super::inline::numeric;
 use super::{
     A, Arch, Asm, B, Emitter, End, FlagKind, Func, Host, Index, Label, Lsl, Narrow, Op, Record,
-    Reg, SP, Source, T, Target, Type, U, VMem, VSize, Value, VecOp, VecUnary, W, X, add, add_imm,
-    alloc, and_imm, bic, branch_only, dfloat, flags, fp_float, ldr, lsr_imm, mem_size, mem_type,
-    movz, mrs_fpsr, msr_fpsr, offset_of, orr, scalar_size, select, sfloat, stp, stp_v, str,
-    str_narrow, str_reg, sub, vfloat, vfloat_2d, vldr, vstr, vstr_reg, with_x_index,
+    Reg, SP, Source, T, Type, U, VMem, VSize, Value, VecOp, VecUnary, W, Wide, X, add, add_imm,
+    alloc, and_imm, bic, branch_only, dfloat, fp_float, ldr, lsr_imm, mem_size, mem_type, movz,
+    mrs_fpsr, msr_fpsr, offset_of, orr, scalar_size, select, sfloat, stp, stp_v, str, str_narrow,
+    str_reg, sub, vfloat, vfloat_2d, vldr, vstr, vstr_reg, with_x_index,
 };
 use crate::translate::opt::recovery::{self, FlagExpr, FlagSelect, IrRecord, Location, Recipe};
 use crate::translate::opt::verify::verify;
@@ -43,32 +44,7 @@ pub(crate) struct Amd64Config<'a> {
     pub guards: Option<&'a Guards64>,
 }
 
-/// What a body checks before each access. A failed check leaves with the
-/// state at the start of the access's region.
-#[derive(Clone, Debug)]
-pub(crate) struct Guards64 {
-    /// The guest addresses that the direct view reaches: from `base`,
-    /// `1 << bits` bytes. An access that starts there and ends behind them
-    /// faults.
-    pub base: u64,
-    pub bits: u32,
-    pub frame: Option<Isolation64>,
-    /// Address, width and direction of accesses covered by the slice lease.
-    pub leased: Vec<(Value, u8, bool)>,
-}
-
-/// Bytes that the form holds in registers, so that no access may reach them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Isolation64 {
-    /// Where the last of them ends, from RSP at entry.
-    pub end: i32,
-    /// An access that starts less than `1 << bits` bytes before `end` may
-    /// reach one.
-    pub bits: u32,
-    /// The instructions, by whether they store, whose accesses in the loop
-    /// are known to reach none.
-    pub apart: Vec<(u64, bool)>,
-}
+pub(crate) use super::{Guards64, Isolation64};
 
 /// An access that may fault. Continuing at `resume` leaves with the state at
 /// the start of its region. Both are byte offsets in the body.
@@ -79,24 +55,6 @@ pub(crate) struct Site64 {
     /// The access is these bytes from x27 plus the register.
     pub index: Reg,
     pub width: u8,
-}
-
-/// The accesses of a body while it is emitted.
-#[derive(Default)]
-pub(super) struct Wide<'a> {
-    guards: Option<&'a Guards64>,
-    /// The offset, the region, the index register and the width of each.
-    sites: Vec<(usize, super::RecordId, Reg, u8)>,
-    /// The next address register, width and whether the access can fault.
-    operand: Option<(Reg, u8, bool)>,
-    /// What this block has checked: an address, a width, and whether the
-    /// bytes are in one page.
-    checked: Vec<(Value, u8, bool)>,
-    /// In the entry block only cells are loaded.
-    entry: bool,
-    /// The regions that restore FPSR when they fail, and where it is kept.
-    status: Vec<bool>,
-    kept: u32,
 }
 
 pub(crate) struct Lowered64 {
@@ -226,6 +184,7 @@ fn lowers(op: &Op, features: HostFeatures) -> bool {
         | Op::VecToInt(..)
         | Op::VecDeintLoad { .. }
         | Op::VecLoadBcast { .. }
+        | Op::Expect { .. }
         | Op::Aligned { .. }
         | Op::Host(_)
         | Op::FrameLoad { .. }
@@ -321,6 +280,17 @@ impl Emitter<'_> {
         self.wide_entry();
         let fuel: Vec<Label> = func.records.iter().map(|_| self.asm.label()).collect();
         let exits: Vec<Label> = func.records.iter().map(|_| self.asm.label()).collect();
+        // A path with variable charges has no promoted cells. Use the
+        // frame register to recover the number of iterations from the
+        // countdown, without instrumenting the latch.
+        let refunds = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.end.targets())
+            .any(|t| t.charge < 0);
+        if refunds {
+            self.asm.emit(movz(W, FRAME, 0, 0));
+        }
         let refund = func.records[first.0 as usize].refund;
         self.charge(refund.into(), first, false);
         self.guarded();
@@ -362,28 +332,7 @@ impl Emitter<'_> {
             match &data.end {
                 End::Jump(target) => self.edge(target, b + 1, b),
                 End::Branch { cond, taken, fall } => {
-                    let test = match self.defs[cond.0 as usize] {
-                        Some(Op::Test { flags, cond: cc }) if branch_only[cond.0 as usize] => {
-                            self.branch_test(self.locations[flags.0 as usize], cc)
-                        }
-                        _ => flags::BranchTest::NonZero(W, self.gp(*cond, T), true),
-                    };
-                    let bare = |e: &Self, t: &Target| {
-                        e.moves(t).is_empty() && t.charge == 0 && e.through(t.block).is_none()
-                    };
-                    let (jump, inline, when) = if bare(self, taken) {
-                        (taken, fall, true)
-                    } else {
-                        (fall, taken, false)
-                    };
-                    let target = if bare(self, jump) {
-                        self.blocks[jump.block.0 as usize]
-                    } else {
-                        let label = self.asm.label();
-                        self.edges.push((label, jump.clone(), b, 0));
-                        label
-                    };
-                    test.branch(&mut self.asm, when, target);
+                    let (inline, _) = self.branch(b, *cond, taken, fall, &branch_only);
                     self.edge(inline, b + 1, b);
                 }
                 End::Exit(id) => self.asm.b(exits[id.0 as usize]),
@@ -435,7 +384,15 @@ impl Emitter<'_> {
             }
         }
         self.asm.bind(done);
+        if refunds {
+            self.asm
+                .emit(orr(X, Reg::new(0), Reg::new(0), FRAME, Lsl, 32));
+        }
         self.stack_frame(bytes, false);
+    }
+
+    pub(super) fn skipped(&mut self, count: u32) {
+        self.asm.emit(add_imm(W, FRAME, FRAME, count, false));
     }
 
     /// Lists the access that the next word makes, if it may fault.

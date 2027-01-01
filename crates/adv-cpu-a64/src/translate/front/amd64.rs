@@ -204,7 +204,7 @@ thread_local! {
     pub(crate) static TRACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) const TRACE: usize = 32;
+pub(crate) use crate::policy::amd64::TRACE;
 
 pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
     #[cfg(test)]
@@ -214,6 +214,86 @@ pub(crate) fn trace(memory: &mut SparseMemory, start: u64) -> Vec<Instruction> {
 
 pub(crate) fn trace_until(
     memory: &mut SparseMemory,
+    start: u64,
+    limit: usize,
+    last: u64,
+) -> Vec<Instruction> {
+    let insns = decode_path(memory, start, limit, last);
+    watch_path(memory, &insns);
+    insns
+}
+
+/// The predicted address is only a selection hint. The native CALL still
+/// reads and checks its actual operand before writing the guest stack.
+pub(crate) fn call_target(
+    memory: &SparseMemory,
+    state: &adv_cpu_core::amd64::Amd64State,
+    insns: &[Instruction],
+) -> Option<u64> {
+    let (call, body) = insns.split_last()?;
+    // The owner observes the entry state, not the state at the CALL. A
+    // previously written register is no prediction of its later value.
+    let changed = if body.is_empty() {
+        0
+    } else {
+        gpr_facts(body).0.into_iter().fold(0, |all, w| all | w)
+    };
+    let input = |reg| {
+        let index = gpr(reg).index;
+        (changed & (1 << index) == 0).then_some(state.regs[index])
+    };
+    if call.op0_kind() == K::Register {
+        return input(call.op0_register());
+    }
+    let at = call.virtual_address(0, 0, |reg, _, _| match reg {
+        R::FS => Some(state.fs_base),
+        R::GS => Some(state.gs_base),
+        _ if reg.is_segment_register() => Some(0),
+        _ => input(reg),
+    })?;
+    let mut slot = [0; 8];
+    memory.read(at, &mut slot).ok()?;
+    Some(u64::from_le_bytes(slot))
+}
+
+/// Contiguous runs of fetched bytes, in execution order. A return can
+/// resume on a lower page, and a single instruction can cross a page.
+pub(crate) fn paths(insns: &[Instruction]) -> impl Iterator<Item = &[Instruction]> {
+    insns.chunk_by(|i, j| {
+        // Even an adjacent transfer stops decode_path. A jump over the
+        // other arm of a forward join still belongs to its original run.
+        i.next_ip() == j.ip()
+            && !matches!(i.mnemonic(), M::Call | M::Ret)
+            && !(i.is_jmp_short_or_near() && i.near_branch_target() == j.ip())
+    })
+}
+
+/// A selected taken arm becomes the linear successor. The other arm is
+/// now the explicit side exit. A prefix ending at the branch keeps its
+/// original condition and both original successors.
+pub(crate) fn orient_branches(insns: &mut [Instruction]) {
+    for n in 1..insns.len() {
+        let next = insns[n].ip();
+        let i = &mut insns[n - 1];
+        if i.is_jcc_short_or_near() && next != i.next_ip() {
+            i.negate_condition_code();
+            i.set_near_branch64(i.next_ip());
+        }
+    }
+}
+
+/// Each decoded path is contiguous, even when its last byte is u64::MAX.
+/// Watch each run separately when joining paths.
+pub(crate) fn watch_path(memory: &mut SparseMemory, path: &[Instruction]) {
+    if let Some(end) = path.last() {
+        let start = path[0].ip();
+        memory.watch_code(start, end.next_ip().wrapping_sub(start) as usize);
+    }
+}
+
+/// Speculative extensions watch only the paths they actually append.
+pub(crate) fn decode_path(
+    memory: &SparseMemory,
     start: u64,
     limit: usize,
     last: u64,
@@ -238,7 +318,6 @@ pub(crate) fn trace_until(
         if i.is_string_instruction() && !insns.is_empty() {
             break;
         }
-        memory.watch_code(rip, i.len());
         rip = i.next_ip();
         insns.push(i);
         let forward_join = i.mnemonic() == M::Jmp
@@ -313,7 +392,8 @@ pub(crate) fn gpr_facts(insns: &[Instruction]) -> (Vec<u16>, Vec<u16>) {
         if (i.is_jcc_short_or_near() || i.mnemonic() == M::Jmp)
             && let Some(to) = insns
                 .iter()
-                .position(|j| j.ip() == i.near_branch_target() && j.ip() > i.ip())
+                .position(|j| j.ip() == i.near_branch_target())
+                .filter(|&to| to > n)
         {
             before[to] &= zero;
         }

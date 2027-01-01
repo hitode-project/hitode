@@ -40,6 +40,8 @@ mod offload;
 #[cfg(native)]
 mod packed;
 #[cfg(native)]
+mod plan;
+#[cfg(native)]
 mod shadow;
 #[cfg(native)]
 mod ssa;
@@ -55,8 +57,6 @@ mod ssa_tests;
 mod store;
 #[cfg(native)]
 mod strings;
-#[cfg(native)]
-mod strip;
 #[cfg(all(native, test))]
 mod tests;
 #[cfg(native)]
@@ -81,7 +81,7 @@ pub struct ShadowReturn {
     pub return_slot_rsp: GuestVa,
 }
 
-/// Entries translated ahead of the guest, and how many of them it reached.
+/// Entries translated ahead of the guest and how many the owner observed running.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prepared {
     pub placed: usize,
@@ -134,7 +134,8 @@ impl Amd64Executor {
         self.code.native.select(bounds);
     }
 
-    /// Current executable entries, hottest first. Warming an address does
+    /// Observed executable entries, hottest first. Tier 1 uses bounded dispatch
+    /// counts and does not profile linked hops. Warming an address does
     /// not count as execution, and stale page versions contribute no hits.
     /// A code write after the last dispatch retires only what it reaches.
     pub fn observed_entries(&mut self) -> Vec<(GuestVa, u32)> {
@@ -236,8 +237,8 @@ impl Amd64Executor {
     }
 
     /// Guest instructions charged so far (PROC-CLOCK-5). Native slices add the
-    /// fuel they spent when they end. A trace, or a strip of iterations, is
-    /// charged when it is entered, so one left early counts in full.
+    /// fuel they spent when they end. Tier 1 refunds the unused tail
+    /// on side exits. Optimized iterations may count in full.
     pub fn charged_instructions(&self) -> u64 {
         #[cfg(native)]
         let native = self.code.native.charged;

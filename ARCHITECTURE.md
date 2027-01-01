@@ -109,11 +109,14 @@ fast path must check that its binding still holds.
 | `translate::opt` in [`opt`](crates/adv-cpu-a64/src/translate/opt/mod.rs) | Resident and worker lowering | Executable memory |
 | [`facts`](crates/adv-cpu-a64/src/facts.rs) | Tier-1 and resident entry keys, key guards and page range guards (A64A-ROLE-3) | Code placement |
 | [`native::store` module](crates/adv-cpu-a64/src/native/store.rs) | Native code placement and fault sites, shared resident and Tier-1 version chains, links and page watches | Guest semantics |
-| [`native::compile` module](crates/adv-cpu-a64/src/native/compile.rs) | Reusable Tier-1 build buffers and the optimized compile pool | Code placement |
+| [`native::compile` module](crates/adv-cpu-a64/src/native/compile.rs) | Reusable Tier-1 build buffers and the optimized compile pool. Both modes share [worker sizing and result delivery](crates/adv-cpu-a64/src/native/compile/workers.rs). | Code placement |
 | [`policy`](crates/adv-cpu-a64/src/policy.rs) | Translation limits, sampling budgets and static prices by evidence gate | Runtime state and code emission |
 | [`native::plan` module](crates/adv-cpu-a64/src/native/plan.rs) | Site plans and tier, version, configuration and offload decisions on plan events (A64A-ROLE-6) | Host code emission |
 | [`native::offload` module](crates/adv-cpu-a64/src/native/offload.rs) | Admission and execution of placed worker jobs using core CPU state and the runtime handoff | Tier selection |
 | [`native::run` module](crates/adv-cpu-a64/src/native/run.rs) and [`native`](crates/adv-cpu-a64/src/native.rs) | Native entry, host calls and fault recovery | Choosing guest instructions |
+| [`executor::amd64::plan` module](crates/adv-cpu-a64/src/executor/amd64/plan.rs) | Loop promotion, relinking, backoff and parallel work sizing | Guest state, code emission and placement |
+| [`executor::amd64::compile` module](crates/adv-cpu-a64/src/executor/amd64/compile.rs) | Background builds of immutable long-mode units | Code placement |
+| [`executor::amd64::store` module](crates/adv-cpu-a64/src/executor/amd64/store.rs) | Long-mode entry placement, links, invalidation and dispatch of installed forms | Instruction selection |
 | [`executor`](crates/adv-cpu-a64/src/executor.rs) | The engine's execution owner: core interpreter runs, exits, traps, fuel and deadlines. The arbiter selects first visits (A64-TR-2). | Code generation |
 | [`cpu`](crates/adv-cpu-a64/src/cpu.rs) | `Backend` and `Engine` over the executor, as the machine layer drives them | Scheduling |
 | [`runtime`](crates/adv-cpu-a64/src/runtime.rs) | The execution thread's runtime context and generated-code ABI (A64-REG-1). Native entries return the reason, remaining countdown, shadow pointer and recall deferrals in registers. Plan events arrive in stub arguments or exit payloads (A64A-ROLE-8). |  |

@@ -17,7 +17,14 @@ impl Front<'_> {
         if let (Some(src), D::Call(bits) | D::Jmp(bits)) = (inst.expects, inst.op) {
             let value = self.src(src)?;
             let pc = inst.pc.into();
-            self.func.push(self.block, Op::Expect { value, bits, pc });
+            self.func.push(
+                self.block,
+                Op::Expect {
+                    value,
+                    bits: bits.into(),
+                    pc,
+                },
+            );
         }
         let eax_before = self.state.regs[0];
         let is_fnstsw_ax = matches!(
@@ -316,7 +323,14 @@ impl Front<'_> {
                 let value = self.pop()?;
                 if let (false, Mode::Inline(bits)) = (known, inst.mode) {
                     let pc = inst.pc.into();
-                    self.func.push(self.block, Op::Expect { value, bits, pc });
+                    self.func.push(
+                        self.block,
+                        Op::Expect {
+                            value,
+                            bits: bits.into(),
+                            pc,
+                        },
+                    );
                 }
                 if release != 0 {
                     let release = self.imm(u32::from(release));

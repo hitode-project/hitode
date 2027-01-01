@@ -22,18 +22,14 @@ use crate::{
         Shift::Lsl,
         Size::{W, X},
     },
-    translate::front::amd64::{FlowControl, Instruction, K, M, TRACE, gpr, trace, width},
+    policy::amd64::{MIN_BLOCK_BYTES, MIN_PACK, MIN_ROWS, TRACE},
+    translate::front::amd64::{FlowControl, Instruction, K, M, gpr, trace, width},
 };
 use adv_cpu_core::amd64::{Access, Amd64State, GuestVa, SparseMemory};
 use std::{arch::aarch64::*, ops::Range};
 
 const PAGE: u64 = adv_cpu_core::amd64::PAGE_SIZE as u64;
 
-// Saving the registers and leasing the pages costs as much as a few dozen
-// compiled iterations. Shorter runs stay in the compiled loop.
-const MIN_BLOCK_BYTES: u64 = 4096;
-const MIN_ROWS: u64 = 28;
-const MIN_PACK: u64 = 24;
 /// Iterations in one batch of the pack kernel.
 const PACK: u64 = 8;
 const MAX_STREAMS: usize = 12;

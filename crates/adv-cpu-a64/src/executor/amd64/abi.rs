@@ -13,6 +13,23 @@ use crate::{
 use adv_cpu_core::amd64::Amd64State;
 use std::mem::offset_of;
 
+#[derive(Clone, Copy)]
+pub(super) enum Address {
+    Pointer,
+    Stack(i64),
+    Indexed(Reg),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    pub offset: usize,
+    pub width: u32,
+    pub resume: usize,
+    pub checked: Option<crate::asm::Label>,
+    pub tlb_rip: Option<u64>,
+    pub address: Address,
+}
+
 pub(super) const fn r(n: u8) -> Reg {
     Reg::new(n)
 }

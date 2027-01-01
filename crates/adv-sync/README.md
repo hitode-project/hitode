@@ -1,5 +1,7 @@
 # Thread ownership and background tasks
 
+Dedicated JIT and code index workers call `background::compilation_priority()` once on their own thread. Both guest modes use utility QoS on Apple hosts and nice 5 on Android and Linux.
+
 `background::Builder` registers up to eight independent SPSC producer ports at startup.
 Each port's urgent/background queues hold 1–64 items; `start()` creates one `adv-background` thread.
 `Sender` can move to an execution or UI owner but is neither Clone nor Sync.
