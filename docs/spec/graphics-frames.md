@@ -197,6 +197,8 @@ Eligible direct fixed-layout captures MUST copy and hash stream bytes and gather
 **Rule**: Adjacent commands in the execution plan with equal pipeline state, target and read versions MUST share a GPU draw when none reads an earlier write. Recording, versions and damage MUST stay per command.
 **Verification**: Test
 
+A draw MAY join an earlier run past draws with the same inputs. Its conservative bounds MUST be disjoint from each of theirs, and no query may separate them. Overlapping draws MUST keep their order.
+
 Runs require equal effective scissors and fit within the existing neutral draw limits. Inclusive line endpoints keep their ordered submissions. A run of one retains its original topology and indices.
 
 ### GFX-PACE-1 Vsync-locked refresh boundaries

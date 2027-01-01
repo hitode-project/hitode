@@ -2915,3 +2915,63 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+#[test]
+// spec: GFX-REC-5 GFX-REC-13
+fn alternating_blends_coalesce_only_past_disjoint_draws() {
+    let mut f = fixture();
+    let d = f.device;
+    let owner = id(&mut f);
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    for (state, value) in [(7, 0), (22, 1), (27, 1), (19, 5)] {
+        f.okay("IDirect3DDevice9::SetRenderState", &[d, state, value]);
+    }
+    let vertex = |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), color];
+    // Each sprite draws twice at one place: alpha blended, then additive.
+    // Apart, the twelve sprites form one run per blend. Stacked, each draw
+    // overlaps its predecessors and the order of every blend is visible.
+    for (stacked, expected) in [(false, 2), (true, 24)] {
+        let mut frames = Vec::new();
+        for separate_draws in [true, false] {
+            *frame(&mut env(&mut f), owner) = Recording {
+                separate_draws,
+                ..Default::default()
+            };
+            let before = f.m.ext.get::<State>().frames;
+            f.okay("IDirect3DDevice9::BeginScene", &[d]);
+            clear(&mut f, 0xff101820);
+            for i in 0..12u32 {
+                let (x, y) = if stacked {
+                    (4. + (i % 3) as f32, 4.)
+                } else {
+                    // Bounds include a margin of one pixel on each side.
+                    ((i % 4) as f32 * 4. + 0.75, (i / 4) as f32 * 4. + 0.75)
+                };
+                let color = 0x80304050 + i * 0x00050307;
+                let quad = f.packet([
+                    vertex(x, y, color),
+                    vertex(x + 1.5, y, color),
+                    vertex(x, y + 1.5, color),
+                    vertex(x + 1.5, y + 1.5, color),
+                ]);
+                for destination in [6, 2] {
+                    f.okay("IDirect3DDevice9::SetRenderState", &[d, 20, destination]);
+                    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 5, 2, quad, 20]);
+                }
+            }
+            f.okay("IDirect3DDevice9::EndScene", &[d]);
+            present(&mut f);
+            let image = f.image(f.back);
+            let pixels = f.pixels(&image);
+            let after = f.m.ext.get::<State>().frames;
+            let draws = after.gpu_draws - before.gpu_draws;
+            assert_eq!(
+                after.uncoalesced_gpu_draws - before.uncoalesced_gpu_draws,
+                24
+            );
+            assert_eq!(draws, if separate_draws { 24 } else { expected });
+            frames.push(pixels);
+        }
+        assert!(frames[0] == frames[1], "pixels, stacked {stacked}");
+    }
+}
