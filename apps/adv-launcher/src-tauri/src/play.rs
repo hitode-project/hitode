@@ -711,6 +711,7 @@ impl Playback {
         }
         options.install_dir = program_files;
         crate::drive::apply(app, &mut options)?;
+        crate::drive::require_dotnet(&options)?;
         if let Ok(cache_root) = app.path().app_cache_dir() {
             // tools/dev.py opts in just this launcher process via adb run-as.
             #[cfg(all(target_os = "android", debug_assertions))]

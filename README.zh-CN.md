@@ -66,7 +66,9 @@
 
 Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7 / 9 / 10 / 11（含 DXGI）、DirectSound、DirectMusic（MIDI）、XAudio2、WASAPI、OpenAL、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
 
-不支持：64 位程序；使用 Direct3D 12、Vulkan 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
+64 位程序为实验性支持：在 macOS、iOS 和 Android 上启动时，启动器会提示下载所需的 64 位组件，部分程序可能还无法运行。
+
+不支持：使用 Direct3D 12、Vulkan 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
 
 导入游戏试试吧。遇到问题可以先查[已知问题](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility)，[提交 issue](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml) 时请写明游戏名和具体现象。也欢迎在 [Discussions](https://github.com/hitode-project/hitode/discussions) 分享运行顺畅的游戏。
 

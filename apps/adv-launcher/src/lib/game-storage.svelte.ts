@@ -104,7 +104,6 @@ class GameStorage {
     coverBytes: 6 * MB,
     components: [
       { id: "wine-mono", version: "10.4.1", bytes: 225 * MB },
-      { id: "wine-x64", version: "11.0", bytes: 111 * MB },
     ],
   } : null);
 

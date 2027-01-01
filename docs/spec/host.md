@@ -347,11 +347,11 @@ An empty folder means unlinked. Linking MUST validate the executable and preserv
 **Verification**: Test
 
 ### HOST-LIB-2 Executable candidates
-**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST select the largest supported program excluding stems starting with `setup`, `install`, `unins` or `config`, NSIS or mostly-appended-payload packages and console programs, or null. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
+**Rule**: Top-level `.exe` candidates, all listed in scan results, MUST use case-insensitive extensions, decreasing size, automatic code pages and Machine mappings `0x14c=x86`, `0x8664=x64`, otherwise `other`. Suggestion MUST return the largest supported program or null, excluding `setup*`, `install*`, `unins*`, `config*`, `unitycrashhandler*` stems, NSIS and mostly-appended-payload packages, and console programs. Candidate and scan `inLibrary` MUST match canonical folder and case-insensitive exe, while inspection-level `inLibrary` MUST match any entry in the folder.
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
-Windows native imports, scans, linking and launches MUST leave architecture support to the Windows loader. Other hosts MUST suggest only x86 programs and keep x64 unavailable.
+Windows native imports, scans, linking and launches MUST leave architecture support to the Windows loader. Other hosts MUST support x86 and x64 programs, whether or not the components these need are installed (HOST-LIB-17, HOST-LIB-18). They MUST suggest an x64 program only when no x86 one qualifies.
 
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
 
@@ -381,7 +381,7 @@ The launcher MUST treat a running native session as active even while the librar
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
-A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll`, for which the launcher offers Wine Mono (HOST-LIB-17).
+A program whose image has a CLR header MUST fail before it starts with `missing_component:wine-mono` while its session would find no Wine Mono. Any other non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with `missing_dll:mscoree.dll`. Both offer Wine Mono (HOST-LIB-17). After an installation the launcher MUST start the program that failed, which need not be the game's main one.
 
 ### HOST-LIB-4 Stop game
 **Rule**: `stop_game` MUST request normal session closure, and force closure only when the game screen's explicit 强制结束 passes `force`. With no running session it MUST return `no game is running`. Completion MUST use the existing finish callback and `game_finished` event without quitting the launcher.
@@ -440,6 +440,8 @@ The backup of an upgraded win32 prefix (WINE-SES-3) counts as temporary: it goes
 | `wine-mono` | WineHQ | `components/mono` |
 | `wine-x64` | Hitode's GitHub Releases | `components/wine-x64` |
 
+Every component's download MUST show its progress and let the player stop it.
+
 A picked archive is checked by its contents. Wine Mono MUST have its required files, and the Win64 half the Wine version, block digests and startup files that it lists. Its archive stays installed, and the modules that startup does not need stay deferred (HOST-SES-15). Runtime cleanup MUST NOT remove installed components. The player can install, replace or uninstall either whenever no session runs, without a restart.
 
 ### HOST-LIB-18 64-bit programs
@@ -448,6 +450,8 @@ A picked archive is checked by its contents. Wine Mono MUST have its required fi
 **Verification**: Test
 
 This includes a game whose 32-bit launcher starts a 64-bit program (PROC-CREATE-6), and a disc's 64-bit setup. The combined Wine installation links the bundled i386 half and the downloaded Win64 half without copying either, and follows updates of both.
+
+Adding a 64-bit program to the library without the Win64 half MUST offer the download first, and MUST still allow adding the program alone.
 
 ### HOST-RUN-1 Presentation controls
 **Rule**: Host volume MUST scale device output without modifying source samples. Fit, integer, stretch and custom modes MUST use the same physical-pixel rectangle for presentation and pointer mapping. Integer mode and the command-line window MUST show each game pixel as the most whole device pixels that fit, else shrink proportionally.

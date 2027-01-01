@@ -18,6 +18,13 @@ const COMPONENTS: readonly { id: ComponentId; name: string; dlls: readonly strin
   { id: "wine-x64", name: "Wine x86_64", dlls: [] },
 ];
 
+/** What the player reads before a component is downloaded. */
+export const COMPONENT_SOURCES: Record<ComponentId, string> = {
+  "vc140-mfc": "从微软官方获取并安装到共享环境，所有游戏只需一次。",
+  "wine-mono": "从 WineHQ 官方获取（约 38 MB），所有游戏只需一次。",
+  "wine-x64": "从 Hitode 的 GitHub 发布页获取（约 27 MB），所有游戏只需一次。64 位游戏与其他游戏共用同一个 C 盘。",
+};
+
 /** The product name of a component; an unknown one is shown by its ID. */
 export function componentName(id: string): string {
   return COMPONENTS.find((entry) => entry.id === id)?.name ?? id;

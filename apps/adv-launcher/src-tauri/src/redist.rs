@@ -20,7 +20,8 @@ use miniz_oxide::inflate::core::{
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -54,6 +55,27 @@ const WINE_X64_SHA256: &str = match option_env!("HITODE_WINE_X64_SHA256") {
     Some(digest) => digest,
     None => "2d9d00e96e8f8e4cae8d4bae21dba759983310c47793ebc7e2c376fd6660760d",
 };
+
+/// How often a download reports how far it is.
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+/// What a download that the player stopped fails with.
+const CANCELLED: &str = "cancelled";
+
+/// How far the installation of a component is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "stage", rename_all = "camelCase")]
+pub enum Progress {
+    /// `total` is what the server announced, if it did.
+    Download { bytes: u64, total: Option<u64> },
+    /// Everything has arrived and is being checked and unpacked.
+    Install,
+}
+
+/// What a download answers to: who watches it and who may stop it.
+struct Watch<'a> {
+    cancelled: &'a AtomicBool,
+    report: &'a dyn Fn(Progress),
+}
 
 /// A runtime component the launcher can install.
 #[derive(Clone, Copy, Debug)]
@@ -133,7 +155,8 @@ impl Component {
             attempt.follow()
         });
         let builder = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
+            // Of each read, not of the whole download.
+            .timeout(Duration::from_secs(30))
             .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
             .redirect(policy);
         #[cfg(target_os = "android")]
@@ -159,12 +182,26 @@ impl Component {
         Ok(response)
     }
 
-    /// Downloads the component and installs it.
-    fn install(&self, data: &Path, system: &Path) -> Result<Vec<String>, String> {
+    /// Downloads the component to `output`; returns its SHA-256.
+    fn download(&self, limit: u64, output: impl Write, watch: &Watch) -> Result<String, String> {
+        (watch.report)(Progress::Download {
+            bytes: 0,
+            total: None,
+        });
+        let response = self.request()?;
+        let total = response.content_length();
+        let digest = fetch(response, limit, total, output, watch)?;
+        (watch.report)(Progress::Install);
+        Ok(digest)
+    }
+
+    /// Downloads the component and installs it. Only the download can be
+    /// stopped.
+    fn install(&self, data: &Path, system: &Path, watch: &Watch) -> Result<Vec<String>, String> {
         match &self.payload {
             Payload::Dlls(dlls) => {
                 let mut bundle = Vec::new();
-                fetch(self.request()?, MAX_BUNDLE_BYTES as u64, &mut bundle)?;
+                self.download(MAX_BUNDLE_BYTES as u64, &mut bundle, watch)?;
                 install_from_bundle(dlls, &bundle, system)
             }
             Payload::Archive(package, digest) => {
@@ -178,7 +215,7 @@ impl Component {
                         .truncate(true)
                         .open(&path)
                         .map_err(|e| e.to_string())?;
-                    let actual = fetch(self.request()?, MAX_ARCHIVE_BYTES, &mut file)?;
+                    let actual = self.download(MAX_ARCHIVE_BYTES, &mut file, watch)?;
                     if actual != *digest {
                         return Err(format!(
                             "the downloaded archive has an unexpected SHA-256: {actual}"
@@ -220,13 +257,31 @@ impl Component {
 }
 
 /// Writes at most `limit` bytes of `input` to `output`; returns their SHA-256.
-fn fetch(input: impl Read, limit: u64, mut output: impl Write) -> Result<String, String> {
+/// `expected` is the length to report, which binds nothing.
+fn fetch(
+    input: impl Read,
+    limit: u64,
+    expected: Option<u64>,
+    mut output: impl Write,
+    watch: &Watch,
+) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut input = input.take(limit + 1);
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     let mut total = 0;
+    let mut reported: Option<Instant> = None;
     loop {
+        if watch.cancelled.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
+            reported = Some(Instant::now());
+            (watch.report)(Progress::Download {
+                bytes: total,
+                total: expected,
+            });
+        }
         let n = match input.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => n,
@@ -685,6 +740,39 @@ fn system_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(drive.join("windows/syswow64"))
 }
 
+/// Stops the download that runs. One at most does, as it holds the activity
+/// lease.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Whether component `id` is ready to use. Only the ones that are archives
+/// can tell.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn runtime_component_installed(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<bool, String> {
+    use tauri::Manager;
+    let Some(Component {
+        payload: Payload::Archive(package, _),
+        ..
+    }) = component(&id)
+    else {
+        return Err(format!("unknown runtime component: {id}"));
+    };
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(package.version(&data).is_some())
+}
+
+/// Stops the download of a component; its installation then fails with
+/// `cancelled`. One that is being unpacked already still finishes.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub fn cancel_runtime_component() {
+    STOP.store(true, Ordering::Release);
+}
+
 /// Downloads component `id` from its publisher and installs it: DLLs into the
 /// prefix's system directory, others beside the bundled Wine.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -692,16 +780,25 @@ fn system_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 pub async fn install_runtime_component(
     app: tauri::AppHandle,
     id: String,
+    progress: tauri::ipc::Channel<Progress>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
     let component = component(&id).ok_or_else(|| format!("unknown runtime component: {id}"))?;
     let activity = app.state::<crate::game_storage::Activity>().acquire()?;
+    STOP.store(false, Ordering::Release);
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let system = system_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         // The work goes on when its caller does not wait for it.
         let _activity = activity;
-        component.install(&data, &system)
+        let report = |step| {
+            let _ = progress.send(step);
+        };
+        let watch = Watch {
+            cancelled: &STOP,
+            report: &report,
+        };
+        component.install(&data, &system, &watch)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -970,16 +1067,52 @@ mod tests {
         }
     }
 
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    const UNWATCHED: Watch = Watch {
+        cancelled: &NEVER,
+        report: &|_| {},
+    };
+
+    // spec: HOST-LIB-17
+    #[test]
+    fn a_download_reports_its_progress_and_can_be_stopped() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let cancelled = AtomicBool::new(false);
+        let report = |step| {
+            seen.borrow_mut().push(step);
+            cancelled.store(true, Ordering::Release);
+        };
+        let watch = Watch {
+            cancelled: &cancelled,
+            report: &report,
+        };
+        // The player stops it at the first report, so the rest never arrives.
+        let mut out = Vec::new();
+        let input = std::io::repeat(7).take(1 << 20);
+        let error = fetch(input, 1 << 20, Some(1 << 20), &mut out, &watch).unwrap_err();
+        assert_eq!(error, CANCELLED);
+        assert!(!out.is_empty() && out.len() < 1 << 20);
+        let first = Progress::Download {
+            bytes: 0,
+            total: Some(1 << 20),
+        };
+        assert_eq!(*seen.borrow(), [first]);
+        assert_eq!(
+            serde_json::to_string(&[first, Progress::Install]).unwrap(),
+            r#"[{"stage":"download","bytes":0,"total":1048576},{"stage":"install"}]"#
+        );
+    }
+
     // spec: HOST-LIB-17
     #[test]
     fn a_download_is_bounded_and_hashed() {
         let mut out = Vec::new();
         assert_eq!(
-            fetch(&b"abc"[..], 3, &mut out).unwrap(),
+            fetch(&b"abc"[..], 3, None, &mut out, &UNWATCHED).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(out, b"abc");
-        assert!(fetch(&b"abcd"[..], 3, &mut Vec::new()).is_err());
+        assert!(fetch(&b"abcd"[..], 3, None, &mut Vec::new(), &UNWATCHED).is_err());
     }
 
     // spec: HOST-LIB-17
@@ -1015,7 +1148,7 @@ mod tests {
             };
             let source = folder.join(component.url.rsplit('/').next().unwrap());
             let file = std::fs::File::open(&source).unwrap();
-            let actual = fetch(file, MAX_ARCHIVE_BYTES, std::io::sink()).unwrap();
+            let actual = fetch(file, MAX_ARCHIVE_BYTES, None, std::io::sink(), &UNWATCHED).unwrap();
             assert_eq!(actual, digest, "{}", component.id);
             let start = std::time::Instant::now();
             component.import(&source, &data, &data).unwrap();

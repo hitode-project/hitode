@@ -1611,6 +1611,7 @@ mod tests {
             size_of_image: 0x4_0000,
             sections: 3,
             is_dll: false,
+            dotnet: false,
         }
     }
 

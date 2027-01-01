@@ -97,7 +97,7 @@ pub(super) fn validate_exe(folder: &Path, exe: &str) -> Reply<()> {
     if !single_normal
         || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
         || fs::File::open(&path).is_err()
-        || !(cfg!(windows) || machine(&path) == "x86")
+        || !(cfg!(windows) || translated(machine(&path)))
     {
         return Err("Choose an unused folder and a supported top-level executable".into());
     }

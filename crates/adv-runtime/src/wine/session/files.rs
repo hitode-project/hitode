@@ -292,12 +292,16 @@ fn mono_package(packages: &Path) -> Option<PathBuf> {
 
 /// The Wine Mono the session's programs run on: `chosen`, which is a package
 /// or a folder of them, then the prefix's own, then the distribution's.
-fn mono_runtime(chosen: Option<&Path>, dist: &Path, drive: &Path) -> Option<PathBuf> {
+pub fn mono_runtime(
+    chosen: Option<&Path>,
+    dist: Option<&Path>,
+    drive: Option<&Path>,
+) -> Option<PathBuf> {
     let usable = |root: PathBuf| is_mono_runtime(&root).then_some(root);
     chosen
         .and_then(|dir| usable(dir.to_owned()).or_else(|| mono_package(dir)))
-        .or_else(|| usable(drive.join("windows/mono/mono-2.0")))
-        .or_else(|| mono_package(&dist.join("share/wine/mono")))?
+        .or_else(|| usable(drive?.join("windows/mono/mono-2.0")))
+        .or_else(|| mono_package(&dist?.join("share/wine/mono")))?
         .canonicalize()
         .ok()
 }
@@ -446,7 +450,11 @@ pub(super) fn prepare(
         Some(root.canonicalize().map_err(|e| e.to_string())?)
     };
     let mut mounts = Mounts::new(chosen, root.clone());
-    if let Some(mono) = mono_runtime(options.mono_dir.as_deref(), config.dist, &drive_c) {
+    if let Some(mono) = mono_runtime(
+        options.mono_dir.as_deref(),
+        Some(config.dist),
+        Some(&drive_c),
+    ) {
         mounts.attach_mono(mono);
     }
     if let Some(network) = &options.network {

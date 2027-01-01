@@ -20,6 +20,7 @@ import type { Candidate } from "./metadata";
 import { enrichAllowed, explainMetadata, linkWork } from "./metadata-link.svelte";
 import { nav } from "./nav.svelte";
 import { network } from "./network.svelte";
+import { win64Prompt } from "./runtime-install.svelte";
 import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
 
 // UI state of the three adding flows, shared by the desktop and phone pages.
@@ -72,7 +73,7 @@ export interface ScanRow {
   path: string;
   exe: string;
   /** Programs the user can pick instead of the suggested one. */
-  exes: string[];
+  exes: ExeCandidate[];
   inLib: boolean;
   noExe: boolean;
   /** No program was suggested; the row offers the others, unticked. */
@@ -92,7 +93,7 @@ function scanRow(f: ScanFound): ScanRow {
     name: f.title,
     path: f.relative || ".",
     exe: exe?.path ?? "",
-    exes: f.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)).map((e) => e.path),
+    exes: f.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)),
     inLib: f.inLibrary !== null,
     noExe: exe === null && !f.setup,
     unsure: f.exe === null && exe !== null && linkTitle === null,
@@ -184,7 +185,7 @@ export class ScanPick {
       // A folder can disappear at a shallower depth and return later.
       for (const row of this.rows) {
         this.off[row.id] ??= row.unsure;
-        if (!row.exes.includes(this.exe[row.id] ?? "")) delete this.exe[row.id];
+        if (!row.exes.some((e) => e.path === this.exe[row.id])) delete this.exe[row.id];
       }
       this.phase = "ready";
     } catch (error) {
@@ -260,6 +261,7 @@ export class ScanPick {
     this.error = "";
     const queue = this.chosen;
     try {
+      if (!(await win64Prompt.ask(queue.filter((g) => this.exeOf(g)?.arch === "x64").length))) return;
       for (const g of queue) {
         if (this.#picker.signal.aborted) return;
         const exe = this.exeOf(g);
@@ -297,8 +299,6 @@ export class ScanPick {
 export interface ExeRow {
   name: string;
   size: string;
-  /** The current host cannot run this program. */
-  disabled: boolean;
   candidate: ExeCandidate;
 }
 
@@ -330,7 +330,6 @@ export class ImportPick {
     (this.inspection?.exes ?? []).map((e) => ({
       name: e.path,
       size: sizeLabel(e.size),
-      disabled: !acceptsProgram(e.arch, device.windowsNative, true),
       candidate: e,
     })),
   );
@@ -350,7 +349,7 @@ export class ImportPick {
     : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看")
     : this.editingId ? t("保存") : t("添加到游戏库"));
   /** No program that can run: the "没找到程序" state. */
-  readonly noExe = $derived(this.phase === "ready" && !this.exes.some((e) => !e.disabled));
+  readonly noExe = $derived(this.phase === "ready" && this.exes.length === 0);
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
   readonly canAdd = $derived(this.phase === "ready" && !this.noExe && this.exe >= 0 && this.title.trim() !== "" && !this.adding);
   readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.editingId && !this.addedId && !this.adding);
@@ -433,7 +432,7 @@ export class ImportPick {
       const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
-      const sameExe = previousExe ? inspection.exes.findIndex((e) => acceptsProgram(e.arch, device.windowsNative, true) && e.path.toLowerCase() === previousExe) : -1;
+      const sameExe = previousExe ? inspection.exes.findIndex((e) => e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
       this.work = previousWork;
@@ -453,9 +452,7 @@ export class ImportPick {
     this.work = null;
     this.cover = null;
     this.addedId = null;
-    const usable = inspection.exes.findIndex((e) => acceptsProgram(e.arch, device.windowsNative, true));
-    const suggested = inspection.suggested;
-    this.exe = suggested !== null && acceptsProgram(inspection.exes[suggested]?.arch ?? "", device.windowsNative, true) ? suggested : usable;
+    this.exe = inspection.suggested ?? (inspection.exes.length ? 0 : -1);
     this.enc = encOfCodepage(inspection.exes[this.exe]?.codepage ?? 932);
     this.phase = "ready";
   }
@@ -469,7 +466,7 @@ export class ImportPick {
   /** Choosing a program also takes its detected encoding. */
   pickExe(i: number): void {
     const row = this.exes[i];
-    if (!row || row.disabled) return;
+    if (!row) return;
     this.#edit(() => {
       this.exe = i;
       this.enc = encOfCodepage(row.candidate.codepage);
@@ -509,6 +506,7 @@ export class ImportPick {
     this.adding = true;
     this.linkError = "";
     try {
+      if (!this.editingId && !(await win64Prompt.ask(exe.candidate.arch === "x64" ? 1 : 0))) return;
       const title = this.title.trim();
       const work = this.work;
       const vn = work?.novel ?? null;
@@ -621,7 +619,7 @@ export class InstallFlow {
    * What the setup installed: in the install folder, or in a folder its
    * uninstall entry names when it was told to install elsewhere.
    */
-  exes = $state<{ value: string; label: string; codepage: Codepage; folder: string; exe: string }[]>([]);
+  exes = $state<{ value: string; label: string; arch: ExeCandidate["arch"]; codepage: Codepage; folder: string; exe: string }[]>([]);
   exe = $state("");
   enc = $state<Enc>("ja");
   readonly encs = $derived(encChoices(this.title));
@@ -670,11 +668,11 @@ export class InstallFlow {
     this.target = game.path;
     this.enc = encOfCodepage(game.codepage);
     try {
-      const found = await libraryScan(game.path, 3);
+      const found = inTauri ? await libraryScan(game.path, 3) : fakeScan(2);
       const exes = found.flatMap((f) =>
         f.exes.map((x) => {
           const path = [f.relative, x.path].filter(Boolean).join("/");
-          return { value: path, label: path, codepage: x.codepage, folder: game.path, exe: path };
+          return { value: path, label: path, arch: x.arch, codepage: x.codepage, folder: game.path, exe: path };
         }),
       );
       for (const program of await libraryInstalled(gameId)) {
@@ -682,7 +680,7 @@ export class InstallFlow {
           for (const x of f.exes) {
             const exe = [f.relative, x.path].filter(Boolean).join("/");
             const value = `${program.folder}/${exe}`;
-            exes.push({ value, label: `${program.name} · ${exe}`, codepage: x.codepage, folder: program.folder, exe });
+            exes.push({ value, label: `${program.name} · ${exe}`, arch: x.arch, codepage: x.codepage, folder: program.folder, exe });
           }
         }
       }

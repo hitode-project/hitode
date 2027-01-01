@@ -5059,6 +5059,7 @@ mod tests {
             size_of_image: 0x2_0000,
             sections: 3,
             is_dll: false,
+            dotnet: false,
         };
         let key = crate::CodeCacheKey::current(meta.arch, [0x11; 32]);
         let mut machine = adv_machine::Machine::new(
@@ -5157,6 +5158,7 @@ mod tests {
             size_of_image: 0x3_0000,
             sections: 3,
             is_dll: false,
+            dotnet: false,
         };
         let key = crate::CodeCacheKey::current(meta.arch, [0x22; 32]);
 

@@ -53,6 +53,18 @@ pub(crate) fn apply(app: &AppHandle, options: &mut adv_shell::Options) -> Result
     Ok(())
 }
 
+/// Refuses a .NET program while no Wine Mono is installed, before it starts
+/// (HOST-LIB-17). Only for a run: its saves need no runtime.
+pub(crate) fn require_dotnet(options: &adv_shell::Options) -> Result<(), String> {
+    if adv_shell::lacks_dotnet(options) {
+        return Err(format!(
+            "{}this program needs the .NET runtime",
+            adv_shell::MISSING_WINE_MONO
+        ));
+    }
+    Ok(())
+}
+
 /// Unpacks what the run needs of the bundled Wine and combines it with the
 /// Win64 layer when that is installed.
 pub(crate) fn prepare_wine(

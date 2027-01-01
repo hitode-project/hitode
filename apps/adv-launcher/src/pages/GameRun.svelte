@@ -1,11 +1,12 @@
 <script lang="ts">
   import { acceptsProgram } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
+  import ArchTag from "../components/ArchTag.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
-  import { fakeRegistryFiles, loadGameSetup } from "../lib/fake-settings";
+  import { fakeArch, fakeRegistryFiles, loadGameSetup } from "../lib/fake-settings";
   import { importRegistry, libraryInspect, scriptInput, type ExeCandidate } from "../lib/host";
   import { runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
@@ -19,6 +20,7 @@
   const hidden = $derived(!!game && game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 
   let exes = $state<string[]>([]);
+  let archs = $state<Record<string, ExeCandidate["arch"]>>({});
   let scripts = $state<string[]>([]);
   let loading = $state(true);
   let busy = $state<string | null>(null);
@@ -77,6 +79,7 @@
     if (!inTauri) {
       const setup = loadGameSetup(current.id, current.codepage);
       exes = [...setup.exes];
+      archs = Object.fromEntries(setup.exes.map((name) => [name.toLowerCase(), fakeArch(name)]));
       scripts = [...(fakeRegistryFiles[current.id] ?? [])];
       loading = false;
       return;
@@ -88,6 +91,7 @@
         if (!alive) return;
         const candidates: ExeCandidate[] = found?.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)) ?? [];
         exes = candidates.map((e) => e.path);
+        archs = Object.fromEntries(candidates.map((e) => [e.path.toLowerCase(), e.arch]));
         scripts = device.nativeLaunch ? [] : found?.registryFiles ?? [];
       })
       .catch((e) => {
@@ -209,8 +213,13 @@
         {#each orderedExes as exe (exe)}
           {@const isMain = exe.toLowerCase() === mainExe.toLowerCase()}
           <div class="row sm">
-            <span class="name ellipsis">{exe}</span>
-            {#if isMain}<span class="tag">{t("主程序")}</span>{/if}
+            <span class="program">
+              <span class="ellipsis">{exe}</span>
+              <span class="tags">
+                <ArchTag arch={archs[exe.toLowerCase()]} />
+                {#if isMain}<span class="tag">{t("主程序")}</span>{/if}
+              </span>
+            </span>
             <button
               class="quiet act"
               disabled={busy !== null}
@@ -492,6 +501,25 @@
     min-height: var(--row-height-sm);
     border-bottom: 1px solid var(--line);
   }
+  /* The tags go below a name that leaves them no room. */
+  .program {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 10px;
+    padding: 6px 0;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--fg);
+  }
+  .tags {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
   .name {
     flex: 1;
     min-width: 0;
@@ -504,6 +532,7 @@
     padding: 2px 7px;
     border-radius: 6px;
     background: var(--field);
+    font-family: var(--font-ui);
     font-size: 11px;
     color: var(--fg3);
   }

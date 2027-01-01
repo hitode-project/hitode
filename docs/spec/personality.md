@@ -28,7 +28,7 @@ This spec covers the Windows identity the guest sees. It includes implementation
 
 ### PERS-SCOPE-8 Excluded targets
 
-**Rule**: The personality MUST NOT advertise x64 guests, D3D11 engines, OpenGL engines, or standalone installer compatibility as supported targets.
+**Rule**: The personality MUST NOT advertise D3D11 engines, OpenGL engines, or standalone installer compatibility as supported targets. It MUST describe x64 guests as experimental.
 **Verification**: Review — no unified test validates the advertised compatibility scope.
 
 ### PERS-SCOPE-10 Input state ownership

@@ -45,7 +45,7 @@ pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
     guest_stack_addresses,
 };
-pub use files::{is_mono_runtime, resolve_guest_c_path};
+pub use files::{is_mono_runtime, mono_runtime, resolve_guest_c_path};
 pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;

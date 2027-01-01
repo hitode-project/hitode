@@ -66,7 +66,9 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 
 Hitode does not target particular games or engines. It implements the system features 32-bit Windows visual novels commonly use: GDI, DirectDraw, Direct3D 7, 9, 10 and 11 (with DXGI), DirectSound, DirectMusic (MIDI), XAudio2, WASAPI, OpenAL, DirectInput, and video through DirectShow, Windows Media and VfW. A game built on these has a chance to run as it is, whether it uses a commercial engine, any version of one, or a brand's in-house engine.
 
-Not supported: 64-bit programs; programs that use Direct3D 12, Vulkan or OpenGL; programs that only run after bypassing a protector or DRM.
+64-bit programs are experimental: on macOS, iOS and Android the launcher offers to download the 64-bit component they need, and some may not run yet.
+
+Not supported: programs that use Direct3D 12, Vulkan or OpenGL; programs that only run after bypassing a protector or DRM.
 
 Import your game and give it a try. Check [known issues](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility) before [reporting a problem](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml). Include the game title and what happened. Share games that run well in [Discussions](https://github.com/hitode-project/hitode/discussions).
 

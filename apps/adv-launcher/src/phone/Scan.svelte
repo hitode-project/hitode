@@ -2,7 +2,8 @@
   import { displayWinPath } from "../lib/display-path";
   import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
-  import ScanExe from "../components/ScanExe.svelte";
+  import ArchTag from "../components/ArchTag.svelte";
+  import ExeSelect from "../components/ExeSelect.svelte";
   import Icon from "../components/Icon.svelte";
   import PhoneImportFooter from "../components/PhoneImportFooter.svelte";
   import PhoneImportHeader from "../components/PhoneImportHeader.svelte";
@@ -86,8 +87,9 @@
                 <span class="program">
                   {#if locked}
                     <span class="mono ell" style="color: var(--fg2)">{g.exe}</span>
+                    <ArchTag arch={scan.exeOf(g)?.arch} />
                   {:else}
-                    <ScanExe phone name={g.name} exes={g.exes} value={scan.exeOf(g)?.path ?? g.exe} onpick={(v) => scan.setExe(g, v)} />
+                    <ExeSelect size="phone" label={t("{0} 的主程序", g.name)} options={g.exes.map((e) => ({ value: e.path, label: e.path, arch: e.arch }))} value={scan.exeOf(g)?.path ?? g.exe} onpick={(v) => scan.setExe(g, v)} />
                   {/if}
                 </span>
                 {#if !locked}
@@ -277,7 +279,7 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
-  .program { display: flex; min-width: 0; flex: 1 1 auto; }
+  .program { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
   .sub {
     display: flex;
     flex-wrap: wrap;

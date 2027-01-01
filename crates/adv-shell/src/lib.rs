@@ -11,10 +11,12 @@ mod frame_pacer;
 mod frontend;
 #[cfg(target_os = "android")]
 pub use adv_device::android_asset;
+#[cfg(host_view)]
+pub use arch::lacks_dotnet;
 pub use arch::{
-    GuestArch, MISSING_WINE_X64, PeInspectionError, PeMetadata, PeSubsystem, TargetRoute,
-    WIN64_DIST_MANIFEST_PATH, check_win64_wine_dist, inspect_pe_bytes, inspect_pe_file,
-    launch_arch, route_target,
+    GuestArch, MISSING_WINE_MONO, MISSING_WINE_X64, PeInspectionError, PeMetadata, PeSubsystem,
+    TargetRoute, WIN64_DIST_MANIFEST_PATH, check_win64_wine_dist, inspect_pe_bytes,
+    inspect_pe_file, launch_arch, route_target,
 };
 pub use code_cache::{
     CACHE_FORMAT_VERSION, CACHE_MAGIC, CACHE_SCHEMA_VERSION, CacheError, CacheLookup, CacheStats,

@@ -209,7 +209,7 @@ details[open] > .sync-disclosure { margin-bottom: var(--label-gap); }
   color: var(--accent);
 }
 
-:root[data-panels="cards"] :is(.select-box, .exe > select) {
+:root[data-panels="cards"] :is(.select-box, .exe-select:not(.plain)) {
   border: 0;
   border-radius: var(--radius-control);
   background: var(--field);

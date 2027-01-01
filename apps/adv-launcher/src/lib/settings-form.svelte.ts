@@ -16,6 +16,7 @@ import {
   type GameValues,
   type LibraryRoot,
   type OverrideKey,
+  fakeArch,
 } from "./fake-settings";
 import { call, inTauri } from "./bridge";
 import { missingFonts, type FontFile, type FontSlot, type MissingFont } from "./font-setup";
@@ -209,6 +210,12 @@ export class GameForm {
   /** The library's current entry; host updates replace it. */
   get game(): Game {
     return library.get(this.#initial.id) ?? this.#initial;
+  }
+
+  /** The width of a listed program; none for one that is gone. */
+  archOf(exe: string): ExeCandidate["arch"] | undefined {
+    if (!inTauri) return fakeArch(exe);
+    return this.#candidates.find((e) => e.path.toLowerCase() === exe.toLowerCase())?.arch;
   }
 
   async #inspect(): Promise<void> {

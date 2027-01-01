@@ -8,6 +8,7 @@
   import GameSheetHeader from "./GameSheetHeader.svelte";
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
+  import ArchTag, { exeOption } from "./ArchTag.svelte";
   import Icon from "./Icon.svelte";
   import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
@@ -79,10 +80,11 @@
             <span class="t">{t("主程序")}</span>
             <label class="selw exe">
               <span class="sel-label">{form.exe}</span>
+              <ArchTag arch={form.archOf(form.exe)} />
               <Icon name="chevron-down" size={12} stroke={1.6} />
               <select aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
                 {#each form.exes as exe (exe)}
-                  <option value={exe} selected={exe === form.exe}>{exe}</option>
+                  <option value={exe} selected={exe === form.exe}>{exeOption(exe, form.archOf(exe))}</option>
                 {/each}
               </select>
             </label>

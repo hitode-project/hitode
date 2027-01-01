@@ -20,6 +20,7 @@ test("missingRuntimeComponent reads the host errors that name a component", () =
   assert.deepEqual(missingRuntimeComponent("missing_dll:mscoree.dll"), { ...mono, dll: "mscoree.dll" });
   const wide = { id: "wine-x64", name: "Wine x86_64" };
   assert.deepEqual(missingRuntimeComponent("missing_component:wine-x64"), wide);
+  assert.deepEqual(missingRuntimeComponent("missing_component:wine-mono: this program needs it"), mono);
   assert.deepEqual(missingRuntimeComponent("missing_component:wine-x64: this program needs it"), wide);
   for (const other of [
     "missing_dll:unknown.dll",

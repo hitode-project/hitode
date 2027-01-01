@@ -145,6 +145,8 @@ class Runs {
   stopping = $state<Record<string, boolean>>({});
   /** start_game calls that have not answered yet, by game id. */
   #starting: Record<string, Promise<void>> = {};
+  /** What the latest start of a game ran instead of its main program. */
+  #programs: Record<string, string | undefined> = {};
   /** The last script started from the run page. */
   script = $state<ScriptRun | null>(null);
 
@@ -186,6 +188,7 @@ class Runs {
 
   /** Starts `gameId` through the host. */
   start(gameId: string, exe?: string): Promise<void> {
+    this.#programs[gameId] = exe;
     const request = device.nativeLaunch
       ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe)
       : startGame(gameId, exe);
@@ -260,8 +263,15 @@ class Runs {
     const script = this.script?.gameId === id && !this.script.result ? this.script : null;
     if (script) {
       script.result = "error" in event
-        ? { error: stopped ? t("已停止") : event.error }
+        ? { error: stopped ? t("已停止") : launchError(event.error) }
         : { exitCode: event.exitCode, entries: event.registry?.entries ?? 0 };
+      const recovery = "error" in event && !stopped ? missingRuntimeComponent(event.error) : null;
+      if ("error" in event && recovery && "gameId" in nav.route && nav.route.gameId === id) {
+        const problem = { ...startProblem(launchError(event.error), recovery, script.file), summary: event.summary };
+        if (showing) nav.replace(problemRoute(id, problem));
+        else if (nav.route.name === "game-run") nav.go(problemRoute(id, problem));
+        return;
+      }
       // A script that never showed anything ends on the run page.
       if (!script.shown) return;
     }
@@ -277,6 +287,7 @@ class Runs {
           situation: issue.situation,
           summary,
           reason: exitReason(event, issue.situation),
+          ...(this.#programs[id] ? { exe: this.#programs[id] } : {}),
           ...(archive ? { archive } : {}),
         };
         const recovery = "error" in event ? missingRuntimeComponent(event.error) : null;
@@ -591,7 +602,7 @@ export class LaunchFlow {
   }
 
   #blocked(reason: string, recovery: LaunchRecovery): void {
-    nav.replace(problemRoute(this.#gameId(), startProblem(reason, recovery)));
+    nav.replace(problemRoute(this.#gameId(), startProblem(reason, recovery, this.#exe())));
   }
 
   #unsupported(): void {
