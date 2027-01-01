@@ -602,9 +602,9 @@ fn an_amd64_display_goes_through_the_device_manager() {
 // spec: WINE-GFX-3 WINE-GFX-4 WINE-GFX-7 WINE-IN-1
 #[test]
 fn an_amd64_window_lives_from_creation_to_destruction() {
+    let mut frames = PresentedFrames::new();
     let mut world = World::new();
     let table = world.attach();
-    let mut frames = PresentedFrames::new();
     assert_eq!(world.driver(table, "SetDesktopWindow", &[0x1_0010]), 0);
     assert_eq!(world.driver(table, "CreateWindow", &[HWND]), 1);
 

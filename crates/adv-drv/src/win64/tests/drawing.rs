@@ -17,6 +17,7 @@ struct Drawn {
 impl Drawn {
     /// A shown window with a clean surface.
     fn new() -> Self {
+        let frames = PresentedFrames::new();
         let mut world = World::new();
         let table = world.attach();
         let (rects, whole, output) = (world.data, world.data + 0x40, world.data + 0x100);
@@ -33,7 +34,7 @@ impl Drawn {
             world,
             surface,
             pixels,
-            frames: PresentedFrames::new(),
+            frames,
         }
     }
 
