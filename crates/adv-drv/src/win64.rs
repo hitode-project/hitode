@@ -122,6 +122,28 @@ impl Wide {
     }
 }
 
+/// Publish SysV driver traps as an array of guest function pointers.
+pub(crate) fn unix_table(
+    vm: &mut Vm64,
+    services: &mut Services,
+    ext: &mut Ext,
+    handlers: &[ServiceHandler],
+) -> Result<GuestVa, String> {
+    let entries = ext.get_mut::<Wide>().publish(vm, Abi::Unix, handlers)?;
+    let mut env = ServiceEnv {
+        context: 0,
+        vm,
+        services,
+        ext,
+        thunk: 0,
+    };
+    let table = crate::guest::alloc(&mut env, 8 * entries.len() as u32)?;
+    for (index, entry) in entries.iter().enumerate() {
+        crate::guest::write_pointer(&mut env, table + 8 * index as u64, entry.0)?;
+    }
+    Ok(GuestVa(table))
+}
+
 /// What [`install`] made for the session to publish.
 pub struct Drivers {
     /// The driver images, for the drive's `system32`.
@@ -130,6 +152,7 @@ pub struct Drivers {
     /// [`crate::audio64`]'s Unix call table, which the loader binds to the
     /// module [`crate::audio::MODULE`].
     pub audio_table: GuestVa,
+    pub media_tables: [(&'static str, GuestVa); 2],
     /// The start address of explorer's desktop thread, a Windows function of
     /// one argument. [`start_desktop`] creates the thread.
     pub desktop_thread: GuestVa,
@@ -162,6 +185,7 @@ pub fn install<C>(
         user,
         audio,
         audio_table,
+        media_tables: crate::media::install64(&mut machine.vm, services, ext)?,
         desktop_thread,
     })
 }

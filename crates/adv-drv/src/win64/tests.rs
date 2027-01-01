@@ -857,6 +857,26 @@ fn an_amd64_dialog_and_menu_reach_the_host() {
     assert_eq!(String::from_utf16_lossy(&file.children[0].text), "Open");
 }
 
+// spec: WINE-MEDIA-1
+#[test]
+fn amd64_media_tables_accept_parameters_above_four_gib() {
+    let mut world = World::new();
+    let args = world.data;
+    let [(wg, parser), (dmo, demuxer)] = world.drivers.media_tables;
+    assert_eq!((wg, dmo), ("winegstreamer.dll", "winedmo.dll"));
+    let init = world.u64(parser.0);
+    assert_eq!(world.call(Abi::Unix, init, &[args]), 0);
+    let create = world.u64(parser.0 + 8);
+    assert_eq!(world.call(Abi::Unix, create, &[args]), 0);
+    assert_ne!(world.u64(args), 0);
+    let destroy = world.u64(parser.0 + 16);
+    assert_eq!(world.call(Abi::Unix, destroy, &[args]), 0);
+
+    world.write(args, b"video/mp4\0");
+    let check = world.u64(demuxer.0 + 8);
+    assert_eq!(world.call(Abi::Unix, check, &[args]), 0);
+}
+
 impl World {
     /// Call entry `code` of the audio driver's Unix table with `args`.
     fn audio(&mut self, code: u64, args: u64) {

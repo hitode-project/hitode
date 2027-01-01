@@ -1347,6 +1347,7 @@ fn new_host64(
     let mut ext = adv_machine::Ext::default();
     adv_drv::codec::install(&mut ext, adv_drv::codec::Mode::Native);
     ext.insert(audio.clone());
+    adv_drv::media::set_wake(&mut ext, wake.clone());
     super::install64(&mut services, &mut ext, config.width, config.height)?;
     super::fonts::install_ext(
         &mut ext,
@@ -1556,6 +1557,7 @@ fn serve64(
 ) -> Result<bool, String> {
     let now = host.services.clock.now_us();
     host.ext.get::<adv_device::AudioControl>().sync_clock(now);
+    let media = adv_drv::media::pump(&mut host.ext, |event| host.services.set_event(event));
     let dsound = adv_dx::dsound::pump64(vm, &mut host.services, &mut host.ext, context)?;
     let midi = adv_drv::audio::midi::native_pump_services(&host.services, &mut host.ext)?;
     let xaudio = adv_dx::xaudio2::pump64(&mut host.services, &mut host.ext)?;
@@ -1565,12 +1567,12 @@ fn serve64(
     {
         let modern = adv_dx::d3d11::pump64(vm, &mut host.services, &mut host.ext, context)?;
         let d3d9 = adv_dx::d3d9::pump64(vm, &mut host.services, &mut host.ext, context)?;
-        Ok(d3d9 || modern)
+        Ok(d3d9 || modern || media)
     }
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (vm, context);
-        Ok(false)
+        Ok(media)
     }
 }
 
@@ -1598,7 +1600,7 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
     machine.ext.insert(SoundDeadline(notices));
     let video = adv_dx::dshow::pump_video(machine)?;
     machine.ext.insert(VideoDeadline(video));
-    let media = adv_drv::media::pump(machine)?;
+    let media = adv_drv::media::pump(&mut machine.ext, |event| machine.sys.set_event(event));
     let woke = machine.sys.released_waits() != released;
     #[cfg(feature = "gpu")]
     {

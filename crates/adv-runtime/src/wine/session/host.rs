@@ -503,6 +503,9 @@ impl Host {
         let drivers =
             adv_drv::win64::install(&mut machine, &mut host.services, &mut host.ext, provider)?;
         process.name_unix_table(drivers.audio.name(), drivers.audio_table);
+        for (name, table) in drivers.media_tables {
+            process.name_unix_table(name, table);
+        }
         process.name_unix_table(super::super::bcrypt::MODULE, fronts64::BCRYPT_UNIXLIB);
         let system = drive.join("windows/system32");
         let winmm = super::super::winmm::win64::install(

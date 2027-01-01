@@ -38,7 +38,7 @@ pub(super) fn request(source: &mut Source, index: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
+pub(super) fn call(env: &mut Env<'_>, code: u32, args: u64) -> Outcome {
     if code == 1 {
         let result = (|| {
             let compressed = read(env, args + 8)? & 0xff != 0;
@@ -70,8 +70,8 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
         for track in &source.tracks {
             env.ext.get_mut::<State>().streams.remove(&track.handle);
         }
-        env.sys.objects.close(source.read_event);
-        env.sys.objects.close(source.work_event);
+        env.services.objects.close(source.read_event);
+        env.services.objects.close(source.work_event);
     } else {
         env.ext.get_mut::<State>().sources.insert(source_id, source);
     }
@@ -83,7 +83,7 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
 fn execute(
     env: &mut Env<'_>,
     code: u32,
-    args: u32,
+    args: u64,
     source_id: u32,
     index: usize,
     source: &mut Source,
@@ -122,8 +122,8 @@ fn execute(
                 track.samples.clear();
                 track.eof = true;
             });
-            env.sys.set_event(source.read_event);
-            env.sys.set_event(source.work_event);
+            env.services.set_event(source.read_event);
+            env.services.set_event(source.work_event);
         }
         5 => {
             if !source.connected {
@@ -136,8 +136,8 @@ fn execute(
             }
         }
         6 => {
-            let at = read(env, args + 8)?;
-            let size = read(env, args + 12)?;
+            let at = read_pointer(env, args + 8)?;
+            let size = read(env, args + guest::pick(env.ext, 12, 16))?;
             let data = if at == 0 {
                 Vec::new()
             } else {
@@ -159,12 +159,11 @@ fn execute(
             } else {
                 source.tracks[index].format
             };
-            env.cpu
-                .write(read(env, args + 8)?, &fmt)
-                .map_err(|e| e.to_string())?;
+            let dest = read_pointer(env, args + 8)?;
+            guest::write(env, dest, &fmt)?;
         }
         11 => {
-            let format = bytes(env, read(env, args + 8)?, 120)?;
+            let format = bytes(env, read_pointer(env, args + 8)?, 120)?;
             let track = &mut source.tracks[index];
             track.output = format::output(&format, 0);
             track.enabled = true;
@@ -222,7 +221,7 @@ fn execute(
                 }
                 let track = &source.tracks[index];
                 let sample = track.samples.front().unwrap();
-                let out = read(env, args + 16)?;
+                let out = read_pointer(env, args + 16)?;
                 put_wide(env, out, sample.pts.max(0) as u64)?;
                 let duration = if sample.duration > 0 {
                     sample.duration as u64
@@ -239,21 +238,20 @@ fn execute(
                     sample.size(track.output).map_err(|e| e.to_string())? as u32,
                 )?;
                 write(env, out + 20, index as u32)?;
-                env.cpu
-                    .write(
-                        out + 24,
-                        &[
-                            u8::from(track.discontinuity),
-                            0,
-                            u8::from(!sample.key),
-                            1,
-                            u8::from(duration > 0),
-                            0,
-                            0,
-                            0,
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                guest::write(
+                    env,
+                    out + 24,
+                    &[
+                        u8::from(track.discontinuity),
+                        0,
+                        u8::from(!sample.key),
+                        1,
+                        u8::from(duration > 0),
+                        0,
+                        0,
+                        0,
+                    ],
+                )?;
             } else {
                 status = 1;
             }
@@ -266,11 +264,10 @@ fn execute(
                 sample
                     .copy(track.output, &mut data)
                     .map_err(|e| e.to_string())?;
-                let offset = read(env, args + 12)? as usize;
-                let size = read(env, args + 16)? as usize;
-                env.cpu
-                    .write(read(env, args + 8)?, &data[offset..offset + size])
-                    .map_err(|e| e.to_string())?;
+                let offset = read(env, args + guest::pick(env.ext, 12, 16))? as usize;
+                let size = read(env, args + guest::pick(env.ext, 16, 20))? as usize;
+                let dest = read_pointer(env, args + 8)?;
+                guest::write(env, dest, &data[offset..offset + size])?;
             } else {
                 status = WRONG_STATE;
             }
@@ -294,16 +291,15 @@ fn execute(
                     &track.name
                 } {
                     let needed = value.len() as u32 + 1;
-                    let size = read(env, args + 20)?;
+                    let size = read_pointer(env, args + guest::pick(env.ext, 20, 24))?;
                     if read(env, size)? < needed {
                         write(env, size, needed)?;
                         status = BUFFER_SMALL;
                     } else {
                         let mut value = value.as_bytes().to_vec();
                         value.push(0);
-                        env.cpu
-                            .write(read(env, args + 16)?, &value)
-                            .map_err(|e| e.to_string())?;
+                        let dest = read_pointer(env, args + 16)?;
+                        guest::write(env, dest, &value)?;
                     }
                 } else {
                     status = NOT_FOUND;

@@ -26,7 +26,7 @@ impl ConversionCache {
     }
 }
 
-pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
+pub(super) fn call(env: &mut Env<'_>, code: u32, args: u64) -> Outcome {
     if code == 20 {
         return create(env, args);
     }
@@ -40,8 +40,8 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
     let result = execute(env, handle, code, args, &mut source);
     if code == 21 {
         env.ext.get_or_default::<ConversionCache>().remove(handle);
-        env.sys.objects.close(source.read_event);
-        env.sys.objects.close(source.work_event);
+        env.services.objects.close(source.read_event);
+        env.services.objects.close(source.work_event);
     } else {
         env.ext.get_mut::<State>().sources.insert(handle, source);
     }
@@ -50,7 +50,7 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
         Err(e) => Outcome::Fail(format!("{}: {e}", NAMES[code as usize])),
     }
 }
-fn create(env: &mut Env<'_>, args: u32) -> Outcome {
+fn create(env: &mut Env<'_>, args: u64) -> Outcome {
     let existing = read(env, args).unwrap_or(0);
     if let Some(source) = env.ext.get::<State>().sources.get(&existing) {
         if source.error.is_some() {
@@ -63,10 +63,11 @@ fn create(env: &mut Env<'_>, args: u32) -> Outcome {
         return wait(env, event, 20, args);
     }
     let result = (|| {
+        let width = guest::pick(env.ext, 24, 32);
         let (codec, _, _, _) = format::parse_media(env, args + 8)?;
-        let (_, mut output, major, data) = format::parse_media(env, args + 32)?;
+        let (_, mut output, major, data) = format::parse_media(env, args + 8 + width)?;
         if let Output::Video { align, .. } = &mut output {
-            *align = read(env, args + 56)? + 1;
+            *align = read(env, args + 8 + 2 * width)? + 1;
         }
         let mut source = Source::new(env, false);
         let wake = env
@@ -110,9 +111,10 @@ fn execute(
     env: &mut Env<'_>,
     handle: u32,
     code: u32,
-    args: u32,
+    args: u64,
     source: &mut Source,
 ) -> Result<Outcome, String> {
+    let result_at = args + guest::pick(env.ext, 12, 16);
     let mut status = 0;
     match code {
         21 => source.worker = None,
@@ -120,15 +122,12 @@ fn execute(
             let size = source.output_type.len() as u32;
             let capacity = read(env, args + 24)?;
             write(env, args + 24, size)?;
-            env.cpu
-                .write(args + 8, &source.output_major)
-                .map_err(|e| e.to_string())?;
+            guest::write(env, args + 8, &source.output_major)?;
             if capacity < size {
                 status = BUFFER_SMALL;
             } else {
-                env.cpu
-                    .write(read(env, args + 28)?, &source.output_type)
-                    .map_err(|e| e.to_string())?;
+                let dest = read_pointer(env, args + guest::pick(env.ext, 28, 32))?;
+                guest::write(env, dest, &source.output_type)?;
             }
         }
         23 => {
@@ -141,9 +140,9 @@ fn execute(
                 .invalidate(handle);
         }
         24 => {
-            let sample = read(env, args + 8)?;
+            let sample = read_pointer(env, args + 8)?;
             if source.busy != 0 || source.tracks[0].samples.len() >= 3 {
-                write(env, args + 12, NOT_ACCEPTING)?;
+                write(env, result_at, NOT_ACCEPTING)?;
             } else {
                 let flags = read(env, sample + 20)?;
                 let pts = (flags & 2 != 0)
@@ -157,19 +156,19 @@ fn execute(
                 };
                 let data = bytes(
                     env,
-                    read(env, sample + 32)?,
+                    wide(env, sample + 32)?,
                     read(env, sample + 28)? as usize,
                 )?;
                 source.send(Command::Decode(data, pts, duration))?;
                 source.busy += 1;
-                write(env, args + 12, 0)?;
+                write(env, result_at, 0)?;
             }
         }
         25 => {
             if source.busy != 0 {
                 return Ok(wait(env, source.work_event, code, args));
             }
-            let at = read(env, args + 8)?;
+            let at = read_pointer(env, args + 8)?;
             if source.error.is_some() {
                 return Ok(Outcome::Return(UNSUCCESSFUL));
             }
@@ -180,7 +179,7 @@ fn execute(
                 let duration = sample.duration.max(0) as u64;
                 let key = sample.key;
                 let max = read(env, at + 24)? as usize;
-                let dest = read(env, at + 32)?;
+                let dest = wide(env, at + 32)?;
                 let mut cached = env
                     .ext
                     .get_or_default::<ConversionCache>()
@@ -203,10 +202,8 @@ fn execute(
                 }
                 let size = cached.len;
                 let count = max.min(size.saturating_sub(track.offset));
-                let write_res = env
-                    .cpu
-                    .write(dest, &cached.bytes[track.offset..track.offset + count])
-                    .map_err(|e| e.to_string());
+                let write_res =
+                    guest::write(env, dest, &cached.bytes[track.offset..track.offset + count]);
                 let incomplete = if write_res.is_ok() {
                     track.offset += count;
                     track.offset != size
@@ -233,10 +230,10 @@ fn execute(
                     track.samples.pop_front();
                     track.offset = 0;
                 }
-                write(env, args + 12, 0)?;
+                write(env, result_at, 0)?;
             } else {
                 write(env, at + 28, 0)?;
-                write(env, args + 12, NEED_INPUT)?;
+                write(env, result_at, NEED_INPUT)?;
             }
         }
         26 => write(
